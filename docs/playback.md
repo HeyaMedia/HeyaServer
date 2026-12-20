@@ -1,0 +1,291 @@
+# Playback and automatic hardware selection
+
+Use the playback API to start a player with a compatible source.
+The server uses the source streams and the player's capabilities to select a playback method.
+
+## Contract
+
+Use an [account session](client.md) for all requests except ticketed URLs.
+For catalog video, use the [video playback intent](client.md#video-playback-intent) to select a version, part and tracks.
+For direct requests against a specific file, use the following routes.
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/files/{id}/plan` | Predict the playback method and explain each constraint |
+| `POST /v1/files/{id}/playback` | Return HTTP 201 with `id`, final `plan`, `url`, optional `subtitle_url`, and `expires_in_seconds` |
+| `GET /v1/files/{id}/preview?at_ms=6000` | Return one JPEG frame up to 480 pixels wide |
+| `GET /v1/playback/{id}` | Return HTTP 204 while this login can play the source |
+| `DELETE /v1/playback/{id}` | Close a session that the current login started |
+
+Send the same profile to both POST routes.
+This request uses the native player preset and a 1080p bandwidth target.
+
+```json
+{
+  "preset": "native",
+  "max_width": 1920,
+  "max_height": 1080,
+  "max_kbps": 6000,
+  "hdr": false,
+  "adaptive": true
+}
+```
+
+Use `preset: "native"` for libmpv. It enables common containers and codecs, 10-bit video, and up to eight audio channels.
+Use `preset: "portable"` for MP4 or MP3, H.264, stereo AAC or MP3, and HLS fallback.
+Supply `containers`, `video_codecs`, `audio_codecs`, `max_channels`, `ten_bit`, or `hls` to override a preset.
+The three arrays replace the preset lists.
+
+Set `hdr` only when the player and current display can present HDR10 and hybrid log-gamma (HLG).
+For a native renderer that can map HDR to standard dynamic range (SDR), keep `hdr` false and set `client_tone_mapping` true.
+The server can send an original PQ or HLG file and set `plan.client_tone_mapping` true.
+It prefers a direct SDR version if available unless the user selected or resumed another version.
+Leave this capability off for renderers without verified tone mapping.
+Set `dolby_vision` with `hdr` only if the player and display also accept the source's Dolby Vision format.
+Transcoded HDR10 and HLG use tone mapping to SDR in BT.709.
+The same conversion applies to Dolby Vision profiles 7 and 8 with a usable PQ or HLG base layer.
+The native client checks OpenGL availability and libmpv tone mapping options before it requests this path.
+If OpenGL symbols are missing, the client uses the software renderer and requests server conversion for HDR.
+
+Set `audio_stream` and `subtitle_stream` to absolute FFprobe stream indices to select tracks.
+The server selects default audio when `audio_stream` is absent.
+Set `forced_subtitles` to select a flagged subtitle when `subtitle_stream` is absent.
+The server prefers a forced track that matches the selected audio language.
+Resolve returned URLs against the server origin.
+Keep tickets out of logs, diagnostics, and persistent state.
+
+| Action | Player behavior |
+| --- | --- |
+| `direct` | Open the original file and select the requested streams in the player |
+| `remux` | Open the HTTP Live Streaming (HLS) playlist with copied streams |
+| `convert_audio` | Open HLS with converted AAC audio and any copied video |
+| `transcode` | Open HLS with H.264 video and compatible audio |
+
+The desktop client checks the playback session every 10 seconds, including while paused.
+HTTP 401 means the login ended.
+HTTP 404 means the playback session is unavailable to this login.
+Either response closes the player even if it already buffered the entire file.
+A network interruption alone does not close the player.
+
+### Preparing the next video
+
+The current ticket stays active during preparation. Preparation issues no ticket and writes no progress.
+Only prepare an automatic transition that the server offered. Keep the confirmation prompt for consecutive episodes.
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/play/{id}/prepare` | Warm the next file or first HLS segment. Return HTTP 204 when ready |
+| `DELETE /v1/play/{id}/prepare?preparation=7` | Cancel a matching request or release its result |
+| `POST /v1/play/{id}/next` | Recheck the transition and replace the old ticket once |
+
+Send a new unsigned 32-bit `preparation` number and the current `part_position_ms` in the preparation request.
+For manual quality, send `preferred_height` in pixels to warm the corresponding rendition.
+Use the final 45 seconds of the current file or the closing credits.
+The server allows two concurrent preparations and four total entries per process. Each playback can hold one entry.
+Work stops after 12 seconds. Entries expire 35 seconds after the request starts.
+Direct and fragmented sources warm up to 512 KiB of file data. HLS can retain one segment up to 32 MiB.
+
+On a prepared switch, include `automatic: true`, the preparation number and the updated file position in `/next`.
+The server checks the current login, grants, file stamps, part order, episode sequence, tracks and autoplay settings again.
+A prepared multipart switch requires the last second of the current part.
+The client saves that part's progress before advancing. Only the last part can finish the title.
+The server carries matching embedded tracks across discs and honors an explicit subtitle choice of Off.
+Changed sources or plans cannot reuse the prepared segment.
+Expired or missing entries use the normal transition, including requests that reach another process.
+The original `/next` request still works without preparation.
+
+Cancel preparation on pause, seek, failure, manual changes or close.
+After a concurrent position or track update, HTTP 409 with `playback_changed` means the old transition cannot commit.
+
+### Browser playback
+
+For browsers that can play fragmented MP4 but have no HLS player, send the following profile to
+[`POST /v1/play`](client.md#video-playback-intent). List the formats the browser actually supports.
+
+```json
+{
+  "preset": "portable",
+  "hls": false,
+  "fragmented_mp4": true,
+  "containers": ["mp4", "webm"],
+  "video_codecs": ["h264", "vp9"],
+  "audio_codecs": ["aac", "mp3", "opus"],
+  "subtitle_codecs": [],
+  "max_channels": 2
+}
+```
+
+For a compatible file, the player receives the original range-capable URL.
+When the host exposes `canPlayType`, the browser sends supported combinations in `direct_formats`.
+Each entry uses the form `mp4/h264/aac`. For silent video, leave the last field empty.
+For conversion, `plan.output.container` is `fmp4`. The response has one ticketed
+`/v1/playback/{id}/stream.mp4` URL and no adaptive renditions. `GET` streams MP4 fragments with
+HTTP 200 and `Accept-Ranges: none`. `HEAD` checks the ticket without starting a converter.
+The stream uses bounded memory and creates no temporary movie file.
+
+The browser starts its clock at zero for each new stream. A seek or renewal at a nonzero offset starts
+a fresh encode so a preceding keyframe cannot change the requested start. Send that offset in milliseconds
+relative to the current file. The same offset applies to the player's displayed time and progress reports.
+For WebVTT the server trims cues before the offset and retains the visible portion of a cue crossing the seek.
+Bitmap subtitles can be burned into video. The server stops the stream when the ticket expires,
+the session ends, access changes or the client disconnects.
+
+For direct play, select `plan.audio` and `plan.subtitle` in the player by FFmpeg stream index.
+For HLS, read `subtitle_url` separately when present.
+HLS burns selected PGS, DVD, and DVB bitmap subtitles into the video when `plan.burn_subtitle` is true.
+An HLS ticket permits access to that playback session only.
+Use the final plan from the playback response.
+If the file lacks suitable keyframes, the server can change a copy plan to `transcode` during startup.
+Save progress through the [client API](client.md).
+
+### Text subtitles
+
+The default `subtitle_delivery` value is `webvtt`.
+For a host without a text track API, request `subtitle_delivery: "cues"` in the profile.
+Open the returned `subtitle_url` when present. Its ticket uses the same grant and file checks as video playback.
+After a replacement, discard the previous cues and request the new URL.
+
+`GET /v1/playback/{id}/subtitles.json` returns an array of `{start_ms, end_ms, text}` objects in start order.
+The times refer to the current file, including after a seek.
+For restarted MP4 streams, add `plan.stream_start_ms` to the player's elapsed milliseconds.
+Show all cues where `start_ms <= file_time_ms < end_ms`.
+
+Render the text as plain text with line breaks.
+The server removes styling, voice annotations and position settings.
+The selected track retains its `forced` flag. Bitmap overlays remain part of the converted video.
+
+### Quality limits
+
+`max_width` and `max_height` describe the display dimensions in pixels.
+Video conversion preserves display aspect ratio and fits the requested dimensions.
+The server limits video conversion to 3840 pixels wide and 2160 pixels high.
+Server tone mapping limits the output to 1920 by 1080. Direct files keep their original resolution.
+`max_kbps` is a bandwidth target in kilobits per second.
+The server uses the probed average rate for direct play and copies.
+The server sets an encoder rate below the requested limit to allow for HLS transport overhead.
+Short peaks and copied source rates can vary.
+
+Set `adaptive` to request up to three video renditions when the plan needs to transcode.
+The ticketed URL is an HLS master playlist when `plan.renditions` contains multiple entries.
+Pass the master URL to the HLS player for quality selection.
+All renditions use the same timeline and generate segments on demand.
+For tone-mapped video at 720p or higher, a one-second initial segment reduces startup time.
+The server retains one media playlist for copy plans and conversions with one viable rendition.
+Rendition rates and `plan.output` describe encoded media. For adaptive HLS, `plan.output` describes the highest rendition.
+
+The native player measures bytes per elapsed second or uses the demuxer's timed input rate.
+The statistics overlay shows this transfer rate separately from the video bitrate and rendition target.
+Transfer speed includes server delays. It cannot establish the maximum network speed.
+The player lowers quality for persistent stalls or a draining buffer with insufficient input.
+An increase requires eight buffered seconds, three samples with headroom and 20 seconds since the last change.
+Manual selection survives ticket renewal. If the ladder changes, the player prefers the closest resolution below the selected height.
+
+After an interruption the client requests renewal at the last file position.
+It limits automatic recovery to two attempts until playback advances 30 seconds or the file changes.
+For a repeated direct playback failure, `decoder_failed: true` on `/renew` requests compatible server conversion for that file.
+An early end preserves the position and does not advance to the next part.
+
+### Skip markers
+
+Read `markers` from the playback response or each video source on the item.
+Each marker contains `kind`, `start_ms`, `end_ms`, and `origin`.
+Offer a skip action only while the position falls inside that interval.
+Seek to `end_ms` so viewers can still watch later scenes.
+
+The server recognizes explicit intro, recap, and credit chapters during playback planning and item reads.
+Use `make cli ARGS='library markers tv'` to compare episode audio in the library named `tv`.
+The `markers` queue processes one library at a time per worker.
+It compares the beginning and end of episodes with up to two nearby episodes in the same season.
+It skips clips shorter than 90 seconds and files containing several episodes.
+Detected matches supplement named chapters.
+The marker origin is `chapter` or `chromaprint`.
+Audio matching is an estimate.
+
+Read `marker_processed`, `marker_reused`, `marker_failed`, and `marker_detected` on the job.
+The worker caches fingerprints and checks the file stamp before reuse.
+Run detection again after adding episodes.
+Removing or replacing a reference file invalidates its matches on rescan.
+
+## Defaults
+
+An empty object selects the portable preset with SDR output and a single rendition.
+The server creates segments on demand and keeps up to 128 MiB or 256 segments in memory per process.
+A single segment can use up to 32 MiB.
+Stopping playback invalidates the ticket and clears that session's cached segments.
+A ticket expires after four hours or when its login ends.
+
+### Device selection
+
+Run `make cli ARGS=hardware` to list FFmpeg candidates.
+The server checks VideoToolbox on macOS, NVIDIA devices, Linux render nodes, and Windows display adapters where available.
+A listing alone cannot confirm that a driver, codec, or filter works.
+
+On the first conversion, Heya times short FFmpeg runs on the requested source.
+It tests software, same-device processing, mixed software and hardware, and transfers between adapters.
+For compatible PQ sources, Heya can measure hardware tone mapping on a Video Acceleration API (VAAPI) device.
+Other routes can use software tone mapping with hardware decoding or encoding.
+Bitmap overlays use software decoding and composition. The encoder can still use hardware.
+The measurements include scaling and any required video filters.
+The server can continue a long calibration on later segments.
+Workloads separate the input format, frame rate, filters, audio, output size, target bitrate and transport.
+The process keeps successful measurements for 30 minutes. Failed paths shorten the measurement lifetime to three minutes.
+If all samples fail, measurement resumes after 30 seconds. Hardware cooldowns still apply.
+Device discovery refreshes after five minutes, or 30 seconds for an incomplete listing or a software-only host.
+
+The server ranks successful paths by elapsed time and active work, with device IDs breaking ties.
+It tries up to three paths if conversion fails or produces invalid output. The last attempt favors software.
+It can try a software segment after a software benchmark times out.
+A failed hardware path enters a three-minute cooldown for that workload. A failed software conversion waits 15 seconds.
+Preview jobs measure decoding separately.
+Processes under the same service account share six video or preview slots in the local user cache.
+File locks protect each slot. Closing a stream or losing its process releases the lock, so stale records carry no load.
+The cache stores device identifiers and expiring failure hashes. It contains no media paths, tickets or login data.
+Use a local cache that supports file locking. With no writable cache, each process uses its own six slots and cooldowns.
+Separate hosts or service accounts have independent capacity. Each process also has four copy, subtitle or keyframe slots.
+
+### Administration
+
+Use `GET /v1/admin/hardware` for local timings and device candidates, shared load and cooldown counts.
+The fastest sample can lose to an idle device. The score multiplies elapsed milliseconds by one plus the highest resource load.
+Quick Sync and VAAPI on one render node share that load.
+Use `GET /v1/admin/playback` for current sessions, playback plans, segment positions, seeks, bytes, errors, decoders, and encoders.
+The plan's top-level codec and container names describe the source.
+Use `plan.output` for the delivered format and target rate.
+After a successful retry, the administration plan includes `pipeline_failover` and the session reports the final decoder and encoder.
+For HLS, `last_segment_kbps` measures segment size over media duration, including transport overhead.
+It does not measure network speed.
+Direct reads report bytes in batches.
+A stopped transfer can leave a partial batch unreported.
+Use `DELETE /v1/admin/playback/{id}` to stop a session.
+Clients can still play data they already buffered.
+
+## Failure modes
+
+A missing grant or expired ticket prevents new reads.
+If the file changed, rescan the library and request a new plan.
+HTTP 422 indicates an invalid profile, invalid stream, unknown duration, unsupported subtitle, or incompatible output.
+Dolby Vision profile 5 requires a compatible direct player.
+Video conversion uses FFmpeg with `libx264` or a working hardware encoder.
+Tone mapping requires FFmpeg with `tonemap` and either `zscale` or color transfer conversion in `scale`.
+DVD and DVB overlays use reference scaling where FFmpeg supports it.
+Bitmap cues that started more than 12 seconds before a segment can disappear after a seek.
+HTTP 503 with `conversion_failed` means the server could not deliver a segment.
+Check the measured routes, installed FFmpeg codecs, device access, and source file.
+
+### Hardware readiness
+
+Driver discovery cannot confirm sustained throughput, HDR color accuracy or recovery from device loss.
+Those results remain unverified on Apple, Intel, AMD and NVIDIA hardware.
+DVD and DVB timing after a seek also depends on the source's bitmap events and FFmpeg build.
+Preparation reduces server startup work. The native player still opens the next decoder after the switch, so a short gap can remain.
+
+## Source
+
+- [Decision rules](../src/http/playback/plan.rs)
+- [Device selection](../src/accelerator.rs)
+- [Rendering and cache](../src/http/playback/render.rs)
+- [Next video preparation](../src/http/playback/intent/warm.rs)
+- [Skip marker detection](../src/library/markers/mod.rs)
+- [Generated episode tests](../tests/markers.py)
+- [Playback tests](../tests/playback.py)
+- [Native playback test](../../tests/native_video.py)

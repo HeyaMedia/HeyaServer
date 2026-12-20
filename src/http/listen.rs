@@ -1,0 +1,513 @@
+//! Personal internet radio and podcast sources.
+mod feed;
+mod net;
+mod store;
+
+use aide::axum::{
+    ApiRouter,
+    routing::{delete_with, get_with, post_with, put_with},
+};
+use axum::{
+    Json,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::StatusCode,
+};
+use reqwest::Url;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{
+    ApiError, bulk,
+    client::{Identity, Session, hidden, protected},
+};
+use store::{Episode, Podcast, Progress, Station};
+
+type Result<T> = std::result::Result<T, ApiError>;
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/radio",
+            get_with(stations, |op| {
+                protected(op)
+                    .id("listRadioStations")
+                    .tag("Listen")
+                    .summary("List the account's radio stations")
+                    .response::<200, Json<Page<Station>>>()
+            })
+            .post_with(add_station, |op| {
+                protected(op)
+                    .id("saveRadioStation")
+                    .tag("Listen")
+                    .summary("Save a public HTTPS radio station")
+                    .response::<200, Json<Station>>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/{id}/favorite",
+            put_with(favorite, |op| {
+                protected(op)
+                    .id("favoriteRadioStation")
+                    .tag("Listen")
+                    .summary("Set a radio station favorite")
+                    .response::<200, Json<Station>>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/{id}",
+            delete_with(remove_station, |op| {
+                protected(op)
+                    .id("deleteRadioStation")
+                    .tag("Listen")
+                    .summary("Delete a radio station")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts",
+            get_with(podcasts, |op| {
+                protected(op)
+                    .id("listPodcasts")
+                    .tag("Listen")
+                    .summary("List the account's podcasts")
+                    .response::<200, Json<Page<Podcast>>>()
+            })
+            .post_with(add_podcast, |op| {
+                protected(op)
+                    .id("importPodcast")
+                    .tag("Listen")
+                    .summary("Import a public HTTPS podcast feed")
+                    .response::<200, Json<Podcast>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}/subscription",
+            put_with(subscription, |op| {
+                protected(op)
+                    .id("setPodcastSubscription")
+                    .tag("Listen")
+                    .summary("Set a podcast subscription")
+                    .response::<200, Json<Podcast>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}/refresh",
+            post_with(refresh, |op| {
+                protected(op)
+                    .id("refreshPodcast")
+                    .tag("Listen")
+                    .summary("Import current episodes from a saved feed")
+                    .response::<200, Json<Podcast>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}",
+            get_with(show, |op| {
+                protected(op)
+                    .id("podcast")
+                    .tag("Listen")
+                    .summary("Read the account's episode counts and next podcast episode")
+                    .response::<200, Json<store::ProgressSummary>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}",
+            delete_with(remove_podcast, |op| {
+                protected(op)
+                    .id("deletePodcast")
+                    .tag("Listen")
+                    .summary("Delete a podcast and its episode progress")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}/played",
+            put_with(played, |op| {
+                protected(op)
+                    .id("markPodcastPlayed")
+                    .tag("Listen")
+                    .summary("Mark all saved episodes of a podcast played or unplayed")
+                    .response::<200, Json<Played>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}/played/undo",
+            post_with(bulk::undo_show, |op| {
+                protected(op)
+                    .id("undoPodcastPlayed")
+                    .tag("Listen")
+                    .summary("Restore podcast positions that have not changed since the edit")
+                    .response::<200, Json<bulk::Restored>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}/episodes",
+            get_with(episodes, |op| {
+                protected(op)
+                    .id("listPodcastEpisodes")
+                    .tag("Listen")
+                    .summary("List a page of podcast episodes")
+                    .response::<200, Json<Page<Episode>>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/{id}/episodes/{episode_id}/progress",
+            put_with(progress, |op| {
+                protected(op)
+                    .id("savePodcastProgress")
+                    .tag("Listen")
+                    .summary("Save one episode's playback position")
+                    .response::<200, Json<Progress>>()
+            }),
+        )
+        .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Paging {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    browse: Option<bool>,
+    filter: Option<EpisodeFilter>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum EpisodeFilter {
+    All,
+    Played,
+    Unplayed,
+    InProgress,
+}
+
+impl Paging {
+    fn limits(self) -> Result<(i64, i64)> {
+        let limit = self.limit.unwrap_or(50);
+        let offset = self.offset.unwrap_or_default();
+        if !(1..=100).contains(&limit) || !(0..=500).contains(&offset) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_page"));
+        }
+        Ok((offset, limit))
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "{T}Page")]
+struct Page<T> {
+    items: Vec<T>,
+    next_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    radio: Option<store::RadioBrowse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    podcasts: Option<store::PodcastBrowse>,
+}
+
+impl<T> Page<T> {
+    fn new(mut items: Vec<T>, offset: i64, limit: i64) -> Json<Self> {
+        let next_offset = (items.len() > limit as usize).then_some(offset + limit);
+        items.truncate(limit as usize);
+        Json(Self { items, next_offset, radio: None, podcasts: None })
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StationInput {
+    title: String,
+    stream_url: String,
+    genre: Option<String>,
+    description: Option<String>,
+    favorite: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FavoriteInput {
+    favorite: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PodcastInput {
+    feed_url: String,
+    subscribed: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionInput {
+    subscribed: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EpisodePath {
+    id: Uuid,
+    episode_id: Uuid,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "PodcastProgressInput")]
+struct ProgressInput {
+    position_ms: i64,
+    finished: bool,
+}
+
+fn text(value: String, max: usize) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > max
+        || value.contains(|c: char| c.is_control() && c != '\n')
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_input"));
+    }
+    Ok(value.into())
+}
+
+fn source_url(raw: &str) -> Result<Url> {
+    net::url(raw).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_source_url"))
+}
+
+async fn load_feed(pool: &PgPool, user: Uuid, url: Url) -> Result<feed::Feed> {
+    let _slot = net::IMPORTS
+        .try_acquire()
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "feed_import_busy"))?;
+    store::consume_import_slot(pool, user).await?;
+    tokio::time::timeout(net::TIMEOUT, feed::import(url))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "feed_timeout"))?
+        .map_err(|e| match e {
+            feed::Error::Invalid => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_feed"),
+            feed::Error::Fetch(net::Error::TooLarge) => {
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "feed_too_large")
+            }
+            feed::Error::Fetch(_) => ApiError::new(StatusCode::BAD_GATEWAY, "feed_unavailable"),
+        })
+}
+
+async fn stations(
+    session: Session,
+    State(pool): State<PgPool>,
+    Query(page): Query<Paging>,
+) -> Result<Json<Page<Station>>> {
+    let browse = page.browse.unwrap_or(false);
+    let (offset, limit) = page.limits()?;
+    let mut result = Page::new(
+        store::station_page(&pool, session.user, offset, limit + 1).await?,
+        offset,
+        limit,
+    );
+    if browse && offset == 0 {
+        result.radio = Some(store::radio_browse(&pool, session.user).await?);
+    }
+    Ok(result)
+}
+
+async fn add_station(
+    session: Session,
+    State(pool): State<PgPool>,
+    Json(mut input): Json<StationInput>,
+) -> Result<Json<Station>> {
+    input.title = text(input.title, 240)?;
+    input.genre = input
+        .genre
+        .take()
+        .filter(|v| !v.trim().is_empty())
+        .map(|value| text(value, 120))
+        .transpose()?;
+    input.description = input
+        .description
+        .take()
+        .filter(|v| !v.trim().is_empty())
+        .map(|value| text(value, 4000))
+        .transpose()?;
+    let url = source_url(&input.stream_url)?;
+    net::public(&url)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_source_url"))?;
+    Ok(Json(
+        store::save_station(&pool, session.user, url.as_str(), input).await?,
+    ))
+}
+
+async fn favorite(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Json(input): Json<FavoriteInput>,
+) -> Result<Json<Station>> {
+    Ok(Json(
+        store::favorite(&pool, session.user, id, input.favorite).await?,
+    ))
+}
+
+async fn remove_station(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<StatusCode> {
+    store::remove_station(&pool, session.user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn podcasts(
+    session: Session,
+    State(pool): State<PgPool>,
+    Query(page): Query<Paging>,
+) -> Result<Json<Page<Podcast>>> {
+    let browse = page.browse.unwrap_or(false);
+    let (offset, limit) = page.limits()?;
+    let mut result = Page::new(
+        store::podcast_page(&pool, session.user, offset, limit + 1).await?,
+        offset,
+        limit,
+    );
+    if browse && offset == 0 {
+        result.podcasts = Some(store::podcast_browse(&pool, session.user).await?);
+    }
+    Ok(result)
+}
+
+async fn add_podcast(
+    session: Session,
+    State(pool): State<PgPool>,
+    Json(input): Json<PodcastInput>,
+) -> Result<Json<Podcast>> {
+    let url = source_url(&input.feed_url)?;
+    if let Some(existing) = store::existing(&pool, session.user, url.as_str()).await? {
+        return Ok(Json(match input.subscribed {
+            Some(value) => store::subscription(&pool, session.user, existing.id, value).await?,
+            None => existing,
+        }));
+    }
+    store::allow_new_podcast(&pool, session.user).await?;
+    let feed = load_feed(&pool, session.user, url.clone()).await?;
+    Ok(Json(
+        store::save_podcast(
+            &pool,
+            session.user,
+            None,
+            url.as_str(),
+            input.subscribed,
+            feed,
+        )
+        .await?,
+    ))
+}
+
+async fn subscription(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Json(input): Json<SubscriptionInput>,
+) -> Result<Json<Podcast>> {
+    Ok(Json(
+        store::subscription(&pool, session.user, id, input.subscribed).await?,
+    ))
+}
+
+async fn remove_podcast(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<StatusCode> {
+    store::remove_podcast(&pool, session.user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn refresh(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<Podcast>> {
+    let url = source_url(&store::refresh_url(&pool, session.user, id).await?)?;
+    let feed = load_feed(&pool, session.user, url.clone()).await?;
+    Ok(Json(
+        store::save_podcast(&pool, session.user, Some(id), url.as_str(), None, feed).await?,
+    ))
+}
+
+async fn episodes(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Query(page): Query<Paging>,
+) -> Result<Json<Page<Episode>>> {
+    let filter = page.filter.unwrap_or(EpisodeFilter::All);
+    let (offset, limit) = page.limits()?;
+    Ok(Page::new(
+        store::episode_page(&pool, session.user, id, offset, limit + 1, filter).await?,
+        offset,
+        limit,
+    ))
+}
+
+async fn progress(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(EpisodePath { id, episode_id }): Path<EpisodePath>,
+    Json(input): Json<ProgressInput>,
+) -> Result<Json<Progress>> {
+    if !(0..=604800000).contains(&input.position_ms) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_progress"));
+    }
+    Ok(Json(
+        store::progress(
+            &pool,
+            session.user,
+            id,
+            episode_id,
+            input.position_ms,
+            input.finished,
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ShowQuery {
+    #[serde(default)]
+    return_item: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "PodcastPlayed")]
+struct Played {
+    #[serde(flatten)]
+    change: bulk::Change,
+    #[serde(flatten)]
+    show: Option<store::ProgressSummary>,
+}
+
+async fn played(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Query(query): Query<ShowQuery>,
+    Json(input): Json<bulk::Watched>,
+) -> Result<Json<Played>> {
+    let change = bulk::apply(
+        &pool,
+        session.user,
+        id,
+        bulk::Scope::Podcast,
+        input.finished,
+    )
+    .await?;
+    let show = if query.return_item {
+        Some(store::summary(&pool, session.user, id).await?)
+    } else {
+        None
+    };
+    Ok(Json(Played { change, show }))
+}
+
+async fn show(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<store::ProgressSummary>> {
+    Ok(Json(store::summary(&pool, session.user, id).await?))
+}

@@ -1,0 +1,313 @@
+use super::{Entry, Hints, LazyLock, Path, Regex, Value, dated, name, pattern, stem};
+
+fn number(value: &Value) -> Option<i32> {
+    value
+        .as_str()?
+        .split('/')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
+pub(super) fn embedded(probe: &Value) -> Option<Entry> {
+    // Vorbis comments can be on the audio stream. ID3 and MP4 tags are
+    // usually on the container. FFprobe preserves the original key casing.
+    let audio = probe["streams"]
+        .as_array()
+        .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"));
+    let mut tags = serde_json::Map::new();
+    for source in [audio.map(|s| &s["tags"]), Some(&probe["format"]["tags"])]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(fields) = source.as_object() {
+            for (key, value) in fields {
+                tags.insert(key.to_ascii_lowercase(), value.clone());
+            }
+        }
+    }
+    // Fill container-specific gaps (notably ID3 UFID and MP4 freeform
+    // MusicBrainz atoms) without replacing the credited display string.
+    let rich = &probe["music"]["tags"];
+    for (field, key) in [
+        ("title", "title"),
+        ("artist", "artist"),
+        ("albumartist", "album_artist"),
+        ("album", "album"),
+        ("tracknumber", "track"),
+        ("discnumber", "disc"),
+        ("date", "date"),
+        ("year", "date"),
+        ("releasedate", "date"),
+    ] {
+        if let Some(value) = rich[field][0].as_str() {
+            tags.entry(key).or_insert_with(|| Value::from(value));
+        }
+    }
+    // A repeated identifier is not necessarily a single artist. Never use
+    // just the first one or turn a release-track ID into a recording ID.
+    for field in [
+        "musicbrainz_albumartistid",
+        "musicbrainz_artistid",
+        "musicbrainz_albumid",
+        "musicbrainz_releasegroupid",
+        "musicbrainz_trackid",
+    ] {
+        if let Some(values) = rich[field].as_array() {
+            let first = values.first().and_then(Value::as_str);
+            let one = first
+                .filter(|id| values.iter().all(|v| v.as_str() == Some(id)))
+                .and_then(|id| uuid::Uuid::parse_str(id.trim()).ok())
+                .filter(|id| !id.is_nil());
+            tags.insert(
+                field.into(),
+                Value::from(one.map(|id| id.to_string()).unwrap_or_default()),
+            );
+        }
+    }
+    let tags = Value::Object(tags);
+    let mut hints = Hints::default();
+    let mut album_artist_id = None;
+    let mut track_artist_id = None;
+    for (key, value) in tags.as_object()? {
+        if let Some(value) = value.as_str() {
+            match key.replace(['_', ' '], "").as_str() {
+                "musicbrainzalbumartistid" => album_artist_id = Some(value),
+                "musicbrainzartistid" => track_artist_id = Some(value),
+                _ => hints.field(key, value),
+            }
+        }
+    }
+    // The catalog groups tracks by album artist. A guest's recording credit
+    // cannot identify that artist. Keep multi-credit tags in the raw probe.
+    let same_artist = hints.album_artist.as_ref().is_none_or(|album| {
+        hints
+            .artist
+            .as_ref()
+            .is_some_and(|track| album.eq_ignore_ascii_case(track))
+    });
+    let owner = album_artist_id.or(track_artist_id.filter(|_| same_artist));
+    if let Some(id) = owner
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+        .filter(|id| !id.is_nil())
+    {
+        hints
+            .ids
+            .insert("musicbrainz_artist".into(), id.to_string());
+    }
+    let track = number(&tags["track"]);
+    // A generic encoder title and album are weak evidence without a track or an ID.
+    if track.is_none() && hints.ids.is_empty() {
+        return None;
+    }
+    Some(Entry {
+        title: hints.title?,
+        year: hints.year,
+        creator: Some(hints.album_artist.or_else(|| hints.artist.clone())?),
+        artist: hints.artist,
+        album: Some(tags["album"].as_str()?.to_owned()),
+        track,
+        disc: number(&tags["disc"]).or(Some(1)),
+        ids: hints.ids,
+        ..Default::default()
+    })
+}
+
+pub fn track(path: &Path) -> Option<Entry> {
+    static DISC: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:disc|disk|cd)\s*([0-9]+)$"));
+    static ALBUM: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?i)^(.+) - (?:album|ep|single|compilation|live|soundtrack) - ([12][0-9]{3}) - (.+)$",
+        )
+    });
+    static SCENE: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?i)^(?:\[[^\]]+\][ ._-]*)?(.+?) - (.+?)(?:[-_]\([a-z0-9-]+\))?[-_.](?:single|ep|album)[-_.].*?[-_.]((?:19|20)[0-9]{2})(?:[-_.].*)?$",
+        )
+    });
+    static YEAR_FIRST: LazyLock<Regex> = LazyLock::new(|| pattern(r"^([12][0-9]{3}) - (.+)$"));
+    static TRACK: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"(?i)^([0-9]{1,4}|[a-z][0-9]{1,2})[ ._-]+(.+)$"));
+
+    let mut parent = path.parent()?;
+    let disc = DISC.captures(name(parent)).and_then(|c| c[1].parse().ok());
+    if disc.is_some()
+        || matches!(
+            name(parent).to_ascii_lowercase().as_str(),
+            "bonus disc" | "alternative quality"
+        )
+    {
+        parent = parent.parent()?;
+    }
+    let folder = name(parent);
+    let artist_dir = name(parent.parent().unwrap_or(Path::new("")));
+    let mut creator = artist_dir.split(" (").next()?.to_owned();
+    let (album, year) = if let Some(c) = ALBUM.captures(folder) {
+        creator = c[1].to_owned();
+        (c[3].to_owned(), c[2].parse().ok())
+    } else if let Some(c) = SCENE.captures(folder) {
+        creator = c[1].to_owned();
+        (c[2].to_owned(), c[3].parse().ok())
+    } else if let Some(c) = YEAR_FIRST.captures(folder) {
+        (c[2].to_owned(), c[1].parse().ok())
+    } else {
+        let (raw, year) = dated(folder);
+        let album = match raw.split_once(" - ") {
+            Some((artist, title)) => {
+                creator = artist.to_owned();
+                title
+            }
+            None => raw,
+        };
+        (album.to_owned(), year)
+    };
+    if creator.is_empty() || album.is_empty() {
+        return None;
+    }
+    let file = stem(path);
+    let mut title = file.to_owned();
+    let mut track = None;
+    let mut disc = disc.unwrap_or(1);
+    if let Some(c) = TRACK.captures(file) {
+        title = c[2].replace('_', " ");
+        if let Ok(n) = c[1].parse::<i32>() {
+            if c[1].len() == 4 && n >= 100 {
+                disc = n / 100;
+                track = Some(n % 100);
+            } else {
+                track = Some(n);
+            }
+        }
+    }
+    // Hibiki appends a short cache key to numbered file names. Preserve
+    // other bracketed text, including mix names, and never edit a tagged title.
+    if track.is_some()
+        && let Some((name, suffix)) = title.rsplit_once(" [")
+        && !name.is_empty()
+        && suffix
+            .strip_suffix(']')
+            .is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        title.truncate(name.len());
+    }
+    let mut artist = creator.clone();
+    if let Some((credit, song)) = title.split_once(" - ")
+        && (creator.eq_ignore_ascii_case("various artists")
+            || credit.eq_ignore_ascii_case(&creator))
+    {
+        artist = credit.to_owned();
+        title = song.to_owned();
+    } else if !title.contains(" - ")
+        && file.contains('_')
+        && let Some((_, song)) = title.split_once('-')
+    {
+        title = song.to_owned();
+    }
+    Some(Entry {
+        title,
+        year,
+        creator: Some(creator),
+        artist: Some(artist),
+        album: Some(album),
+        disc: Some(disc),
+        track,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extended_tags_complete_identities_without_changing_the_credit() {
+        let first = "11111111-1111-4111-8111-111111111111";
+        let second = "22222222-2222-4222-8222-222222222222";
+        let mut probe = serde_json::json!({"format":{"tags":{"artist":"A feat. B"}},
+            "music":{"tags":{"title":["A song"], "artist":["A","B"], "album":["Record"],
+            "tracknumber":["4"],"discnumber":["2"], "musicbrainz_trackid":[first],
+            "musicbrainz_releasetrackid":[second], "musicbrainz_artistid":[first,second]}}});
+        let item = embedded(&probe).unwrap();
+        assert_eq!(item.artist.as_deref(), Some("A feat. B"));
+        assert_eq!((item.track, item.disc), (Some(4), Some(2)));
+        assert_eq!(item.ids["musicbrainz_track"], first);
+        assert!(!item.ids.contains_key("musicbrainz_artist"));
+        probe["music"]["tags"]["musicbrainz_trackid"] = Value::Null;
+        assert!(
+            !embedded(&probe)
+                .unwrap()
+                .ids
+                .contains_key("musicbrainz_track")
+        );
+    }
+
+    #[test]
+    fn album_artist_id_wins_over_the_guest_list() {
+        let owner = "11111111-1111-4111-8111-111111111111";
+        let guest = "22222222-2222-4222-8222-222222222222";
+        let mut probe = serde_json::json!({"format":{"tags":{
+            "TITLE":"Example", "ALBUM":"Dawn", "TRACK":"1",
+            "ALBUM_ARTIST":"Solo", "ARTIST":"Solo & Guest",
+            "MUSICBRAINZ_ALBUMARTISTID":owner, "MUSICBRAINZ_ARTISTID":format!("{owner};{guest}")
+        }}});
+        let item = embedded(&probe).unwrap();
+        assert_eq!(item.ids["musicbrainz_artist"], owner);
+        assert_eq!(item.artist.as_deref(), Some("Solo & Guest"));
+        probe["format"]["tags"]["MUSICBRAINZ_ALBUMARTISTID"] = Value::Null;
+        probe["format"]["tags"]["MUSICBRAINZ_ARTISTID"] = guest.into();
+        assert!(
+            !embedded(&probe)
+                .unwrap()
+                .ids
+                .contains_key("musicbrainz_artist")
+        );
+        probe["format"]["tags"]["ARTIST"] = "Solo".into();
+        probe["format"]["tags"]["MUSICBRAINZ_ARTISTID"] = owner.into();
+        assert_eq!(embedded(&probe).unwrap().ids["musicbrainz_artist"], owner);
+        probe["format"]["tags"]["MUSICBRAINZ_ALBUMARTISTID"] = format!("{owner};{guest}").into();
+        assert!(
+            !embedded(&probe)
+                .unwrap()
+                .ids
+                .contains_key("musicbrainz_artist")
+        );
+    }
+
+    #[test]
+    fn only_trim_cache_keys_from_numbered_filename_titles() {
+        let parse = |file: &str| track(Path::new(file)).unwrap().title;
+        assert_eq!(
+            parse("Solo/Dawn/01 - Light [Live] [abc123def456].flac"),
+            "Light [Live]"
+        );
+        assert_eq!(parse("Solo/Dawn/02 - Light [Live].flac"), "Light [Live]");
+        assert_eq!(
+            parse("Solo/Dawn/Light [abc123def456].flac"),
+            "Light [abc123def456]"
+        );
+    }
+
+    #[test]
+    fn stream_tags_are_case_insensitive() {
+        let probe = serde_json::json!({"streams":[{"codec_type":"audio","tags":{
+            "TITLE":"Takk", "ALBUM":"Live", "ARTIST":"Example", "TRACK":"4/10", "DISC":"2/2"
+        }}]});
+        let item = embedded(&probe).unwrap();
+        assert_eq!(
+            (item.title.as_str(), item.track, item.disc),
+            ("Takk", Some(4), Some(2))
+        );
+    }
+
+    #[test]
+    fn track_and_album_artists_stay_distinct() {
+        let e = track(Path::new("Various Artists/Various Artists - Compilation - 1996 - Trainspotting/0101 - Iggy Pop - Lust for Life.flac")).unwrap();
+        assert_eq!(e.artist.as_deref(), Some("Iggy Pop"));
+        assert_eq!(e.creator.as_deref(), Some("Various Artists"));
+        assert_eq!(
+            (e.title.as_str(), e.disc, e.track),
+            ("Lust for Life", Some(1), Some(1))
+        );
+    }
+}

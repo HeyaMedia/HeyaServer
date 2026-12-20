@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "Gitleaks v8 is required before pushing." >&2
+    echo "Install it (for example: brew install gitleaks, or see https://github.com/gitleaks/gitleaks/releases) and retry." >&2
+    exit 1
+fi
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+has_remote_refs=false
+if [[ -n "$(git rev-list --max-count=1 --remotes 2>/dev/null || true)" ]]; then
+    has_remote_refs=true
+fi
+
+# Keep Git's ref stream separate from tool stdin.
+while read -r _local_ref local_oid _remote_ref remote_oid <&3; do
+    [[ "$local_oid" =~ ^0+$ ]] && continue
+
+    if git cat-file -e "$remote_oid^{commit}" 2>/dev/null; then
+        rev_args=("$remote_oid..$local_oid")
+        log_opts="--full-history -m $remote_oid..$local_oid"
+    elif [[ "$has_remote_refs" == true ]]; then
+        rev_args=("$local_oid" --not --remotes)
+        log_opts="--full-history --root -m $local_oid --not --remotes"
+    else
+        rev_args=("$local_oid")
+        log_opts="--full-history --root -m $local_oid"
+    fi
+
+    if [[ -n "$(git rev-list --max-count=1 "${rev_args[@]}")" ]]; then
+        gitleaks git --config "$repo_root/.gitleaks.toml" --redact --no-banner --log-opts="$log_opts" "$repo_root"
+    fi
+
+    commit=$(git rev-parse --verify "$local_oid^{commit}")
+    snapshot="$scratch/$commit"
+    if [[ ! -d "$snapshot" ]]; then
+        mkdir "$snapshot"
+        git archive "$commit" | tar -xf - -C "$snapshot"
+        config="$repo_root/.gitleaks.toml"
+        if [[ -f "$snapshot/.gitleaks.toml" ]]; then
+            config="$snapshot/.gitleaks.toml"
+        fi
+        "$repo_root/scripts/check-tree" "$snapshot" "$config"
+    fi
+done 3<&0

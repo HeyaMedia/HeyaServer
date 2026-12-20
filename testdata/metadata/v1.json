@@ -1,0 +1,234 @@
+{
+  "version": 1,
+  "items": {
+    "blade-runner": {
+      "path": "movies/Blade Runner (1982)",
+      "kind": "movie",
+      "edition": {
+        "record": {
+          "title": "Blade Runner",
+          "date": "1982-06-25",
+          "overview": "A detective searches a future Los Angeles for escaped replicants.",
+          "genres": ["Science Fiction", "Thriller"],
+          "ratings": [{ "system": "imdb", "value": 8.1, "scale": 10 }],
+          "detail": { "kind": "movie", "data": { "runtime": 117, "releases": [{ "region": "US", "certification": "R" }] } },
+          "artwork": [
+            { "source": "tmdb", "category": "poster", "path": "/heya-blade-poster.png" },
+            { "source": "tmdb", "category": "backdrop", "path": "/heya-blade-backdrop.png" }
+          ]
+        }
+      },
+      "credits": {
+        "collection": { "id": "tmdb:collection:422837", "label": "Blade Runner Collection" },
+        "cast": [{ "person": "test-deckard", "name": "Harrison Ford", "character": "Deckard" }],
+        "crew": [{ "person": "test-ridley", "name": "Ridley Scott", "job": "Director" }]
+      }
+    },
+    "blade-runner-2049": {
+      "path": "movies/Blade Runner 2049 (2017)",
+      "kind": "movie",
+      "edition": {
+        "record": {
+          "title": "Blade Runner 2049",
+          "date": "2017-10-06",
+          "overview": "A discovery sends a blade runner in search of a former officer.",
+          "genres": ["Science Fiction", "Drama"],
+          "ratings": [{ "system": "imdb", "value": 8.0, "scale": 10 }],
+          "detail": { "kind": "movie", "data": { "runtime": 164, "releases": [{ "region": "US", "certification": "R" }] } },
+          "artwork": [{ "source": "tmdb", "category": "poster", "path": "/heya-blade-poster.png" }]
+        }
+      },
+      "credits": {
+        "collection": { "id": "tmdb:collection:422837", "label": "Blade Runner Collection" },
+        "cast": [{ "person": "test-deckard", "name": "Harrison Ford", "character": "Deckard" }]
+      }
+    },
+    "severance": {
+      "path": "tv/Severance (2022)",
+      "kind": "tv",
+      "edition": {
+        "record": {
+          "title": "Severance",
+          "date": "2022-02-18",
+          "overview": "Office workers try to learn what happens outside their working lives.",
+          "genres": ["Drama", "Science Fiction"],
+          "ratings": [{ "system": "imdb", "value": 8.7, "scale": 10 }],
+          "detail": { "kind": "tv", "data": { "seasons": 1, "episodes": 6 } },
+          "artwork": [
+            { "source": "tmdb", "category": "poster", "path": "/heya-office-poster.png" },
+            { "source": "tmdb", "category": "backdrop", "path": "/heya-office-backdrop.png" }
+          ]
+        }
+      },
+      "credits": { "cast": [{ "person": "test-mark", "name": "Adam Scott", "character": "Mark" }] }
+    },
+    "severance-s1": {
+      "path": "tv/Severance (2022)/Season 01",
+      "kind": "season",
+      "number": 1
+    },
+    "severance-s1e1": {
+      "path": "tv/Severance (2022)/Season 01",
+      "kind": "episode",
+      "season": 1,
+      "number": 1,
+      "edition": {
+        "record": {
+          "title": "Good News About Hell",
+          "date": "2022-02-18",
+          "overview": "A new employee wakes up to an orientation interview.",
+          "detail": { "kind": "episode", "data": { "runtime": 57 } }
+        }
+      }
+    },
+    "severance-s1e2": {
+      "path": "tv/Severance (2022)/Season 01",
+      "kind": "episode",
+      "season": 1,
+      "number": 2,
+      "edition": {
+        "record": {
+          "title": "Half Loop",
+          "date": "2022-02-18",
+          "overview": "The team introduces Helly to her first day at work.",
+          "detail": { "kind": "episode", "data": { "runtime": 53 } }
+        }
+      }
+    },
+    "twin-reel": {
+      "path": "movies/Twin Reel (2019)",
+      "kind": "movie",
+      "edition": { "record": {
+        "title": "Twin Reel",
+        "date": "2019-04-04",
+        "overview": "A projectionist screens a story in two reels.",
+        "detail": { "kind": "movie", "data": { "runtime": 1 } }
+      } }
+    },
+    "two-voices": {
+      "path": "movies/Two Voices (2020)",
+      "kind": "movie",
+      "edition": { "record": {
+        "title": "Two Voices",
+        "date": "2020-05-05",
+        "overview": "Two passengers wait for the same ferry.",
+        "detail": { "kind": "movie", "data": {} }
+      } }
+    },
+    "two-voices-mp4": {
+      "path": "movies/Two Voices Web (2020).mp4",
+      "kind": "movie",
+      "edition": { "record": {
+        "title": "Two Voices Web",
+        "date": "2020-05-05",
+        "overview": "Two passengers wait for the same ferry.",
+        "detail": { "kind": "movie", "data": {} }
+      } }
+    },
+    "lantern-harbor": {
+      "path": "movies/Lantern Harbor (2020).mp4",
+      "kind": "movie",
+      "edition": { "record": {
+        "title": "Lantern Harbor",
+        "date": "2020-05-05",
+        "overview": "A light marks the harbor entrance.",
+        "detail": { "kind": "movie", "data": {} }
+      } }
+    },
+    "glass-horizon": {
+      "path": "movies/Glass Horizon (2022)",
+      "kind": "movie",
+      "edition": { "record": {
+        "title": "Glass Horizon",
+        "date": "2022-06-06",
+        "overview": "A survey crew watches the sea from a lighthouse.",
+        "detail": { "kind": "movie", "data": {} }
+      } }
+    },
+    "harbor-signal": {
+      "path": "tv/Harbor Signal (2024)",
+      "kind": "tv",
+      "edition": { "record": {
+        "title": "Harbor Signal",
+        "date": "2024-07-07",
+        "overview": "The crew opens a coastal signal station and takes turns on watch.",
+        "detail": { "kind": "tv", "data": { "seasons": 1, "episodes": 4 } }
+      } }
+    },
+    "harbor-signal-s1": { "path": "tv/Harbor Signal (2024)/Season 01", "kind": "season", "number": 1 },
+    "harbor-signal-s1e0": {
+      "path": "tv/Harbor Signal (2024)/Season 01",
+      "kind": "episode",
+      "season": 1,
+      "number": 0,
+      "edition": { "record": { "title": "Before First Watch", "detail": { "kind": "episode", "data": {} } } }
+    },
+    "harbor-signal-s1e1": {
+      "path": "tv/Harbor Signal (2024)/Season 01",
+      "kind": "episode",
+      "season": 1,
+      "number": 1,
+      "edition": { "record": { "title": "First Watch", "detail": { "kind": "episode", "data": {} } } }
+    },
+    "harbor-signal-s1e2": {
+      "path": "tv/Harbor Signal (2024)/Season 01",
+      "kind": "episode",
+      "season": 1,
+      "number": 2,
+      "edition": { "record": { "title": "Incoming Tide", "detail": { "kind": "episode", "data": {} } } }
+    },
+    "harbor-signal-s1e3": {
+      "path": "tv/Harbor Signal (2024)/Season 01",
+      "kind": "episode",
+      "season": 1,
+      "number": 3,
+      "edition": { "record": { "title": "Last Light", "detail": { "kind": "episode", "data": {} } } }
+    },
+    "hdr-crossing": { "path": "movies/HDR Crossing (2020).mp4", "kind": "movie" },
+    "paging-first": { "path": "movies-paging/2 Signal 01 (2001).mp4", "kind": "movie" },
+    "paging-second": { "path": "movies-paging/2 Signal 02 (2002).mp4", "kind": "movie" },
+    "paging-d": { "path": "movies-paging/Distant 01 (2001).mp4", "kind": "movie" },
+    "paging-f": { "path": "movies-paging/Falling 01 (2001).mp4", "kind": "movie" },
+    "paging-m": { "path": "movies-paging/Midnight 01 (2001).mp4", "kind": "movie" },
+    "paging-s": { "path": "movies-paging/Silent 02 (2002).mp4", "kind": "movie" },
+    "paging-z": {
+      "path": "movies-paging/Zero 01 (2001).mp4",
+      "kind": "movie",
+      "edition": { "record": { "title": "Zero 01", "date": "2001-01-01", "genres": ["Drama"] } },
+      "credits": { "crew": [{ "person": "test-ridley", "name": "Ridley Scott", "job": "Director" }] }
+    },
+    "paging-last": { "path": "movies-paging/Zero 24 (2024).mp4", "kind": "movie" },
+    "zebra": {
+      "path": "movies/Zebra Crossing (2020).mp4",
+      "kind": "movie",
+      "edition": {
+        "record": {
+          "title": "Zebra Crossing",
+          "date": "2020-03-10",
+          "overview": "A crossing guard helps a neighborhood reconnect.",
+          "genres": ["Drama"],
+          "ratings": [{ "system": "imdb", "value": 7.6, "scale": 10 }],
+          "detail": { "kind": "movie", "data": { "runtime": 2 } },
+          "artwork": [
+            { "source": "tmdb", "category": "poster", "path": "/heya-zebra-poster.png" },
+            { "source": "tmdb", "category": "backdrop", "path": "/heya-zebra-backdrop.png" }
+          ]
+        }
+      },
+      "credits": { "crew": [{ "person": "test-ridley", "name": "Ridley Scott", "job": "Director" }] }
+    },
+    "severance-s1e3": { "path": "tv/Severance (2022)/Season 01", "kind": "episode", "season": 1, "number": 3 },
+    "breaking-bad": { "path": "tv/Breaking Bad (2008)", "kind": "tv" },
+    "breaking-bad-s1": { "path": "tv/Breaking Bad (2008)/Season 01", "kind": "season", "number": 1 },
+    "breaking-bad-s1e1": { "path": "tv/Breaking Bad (2008)/Season 01", "kind": "episode", "season": 1, "number": 1 },
+    "battlestar-1978": { "path": "tv/Battlestar Galactica (1978)", "kind": "tv" },
+    "battlestar-1978-s1e1": { "path": "tv/Battlestar Galactica (1978)/Season 01", "kind": "episode", "season": 1, "number": 1 },
+    "long-haul": { "path": "tv/Long Haul (2015)", "kind": "tv" },
+    "long-haul-s1": { "path": "tv/Long Haul (2015)/Season 01", "kind": "season", "number": 1 },
+    "long-haul-s1e201": { "path": "tv/Long Haul (2015)/Season 01", "kind": "episode", "season": 1, "number": 201 },
+    "exhalation": { "path": "books/Ted Chiang - Exhalation (2019).epub", "kind": "book" },
+    "the-hobbit-audio": { "path": "audiobooks/J.R.R. Tolkien/The Hobbit (1937)", "kind": "audiobook" },
+    "the-martian-audio": { "path": "audiobooks/Andy Weir - The Martian (2014)", "kind": "audiobook" },
+    "name-of-the-wind": { "path": "books/Patrick Rothfuss - The Name of the Wind (2007).pdf", "kind": "book" }
+  }
+}

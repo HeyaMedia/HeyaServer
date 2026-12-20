@@ -1,0 +1,276 @@
+//! Direct catalogue reads are stateless. Library operations persist locally.
+mod display_links;
+mod hierarchy;
+mod items;
+mod recovery;
+mod snapshots;
+mod sync;
+use crate::cli::json;
+use anyhow::{Context, Result};
+use clap::{Args, Subcommand};
+pub use display_links::display_links;
+use heya_metadata_client::{
+    Client, Read, Uuid,
+    api::{LinkQuery, Search},
+};
+pub(crate) use hierarchy::queue as queue_hierarchy;
+pub(crate) use items::enqueue_library;
+pub(crate) use items::select_in;
+pub(crate) use recovery::integrated;
+pub(crate) use snapshots::{Recheck, recheck};
+pub use sync::{Report, consume};
+
+#[derive(Args)]
+pub struct Metadata {
+    /// Metadata HTTP root. Set HEYA_METADATA_TOKEN separately in the environment.
+    #[arg(
+        long,
+        env = "HEYA_METADATA_URL",
+        default_value = "http://127.0.0.1:3071"
+    )]
+    url: String,
+    #[arg(long, default_value = "en-US", global = true)]
+    language: String,
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Save a lookup locally. Evidence is Discovery JSON or "-" for stdin.
+    Enqueue {
+        item: String,
+        evidence: String,
+        /// Explicit optional resources, for example --section musicbrainz,apple.
+        #[arg(long = "section", value_delimiter = ',')]
+        sections: Vec<String>,
+        /// Permit a provider search when the text has no local matches.
+        #[arg(long)]
+        upstream: bool,
+        /// Start a fresh request even if the same evidence has already been processed.
+        #[arg(long)]
+        retry: bool,
+    },
+    /// Confirm a local ID or private candidate from a selection outcome.
+    Select { item: String, choice: Uuid },
+    /// Replace the local metadata overrides with a JSON object.
+    Edit { item: String, fields: String },
+    /// Read a local binding, snapshot and user overrides without network access.
+    Cached { item: String },
+    /// Queue a conditional read of each matched record in an enabled library.
+    Refresh { library: String },
+    /// Rebuild items and lookup requests from the last published inventory.
+    Reindex { library: String },
+    /// Queue a bounded page of parent scopes without contacting metadata.
+    Backfill {
+        /// Restrict work to one library with metadata lookups enabled.
+        #[arg(long)]
+        library: Option<String>,
+        /// Maximum number of parent scopes to queue.
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(i64).range(1..=1000))]
+        limit: i64,
+        /// Requeue scopes parked by an error.
+        #[arg(long)]
+        retry_errors: bool,
+    },
+    /// Queue display relationships for matched items without contacting metadata.
+    QueueDisplayLinks {
+        /// Restrict work to one library with metadata lookups enabled.
+        #[arg(long, conflicts_with = "item")]
+        library: Option<String>,
+        /// Queue the matched snapshot of one local item UUID.
+        #[arg(long)]
+        item: Option<Uuid>,
+        /// Maximum number of snapshots to queue.
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(i64).range(1..=1000))]
+        limit: i64,
+        /// Requeue snapshots parked by an error.
+        #[arg(long)]
+        retry_errors: bool,
+    },
+    /// Submit due work and poll both feeds now.
+    Sync,
+    /// Find a saved title, alias or provider ID.
+    Search {
+        query: String,
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Read a record by Heya UUID or get the pending lookup receipt.
+    Get { id: Uuid },
+    /// Inspect provider observations for an entity.
+    Sources { id: Uuid },
+    /// Read a page of typed links.
+    Links {
+        id: Uuid,
+        #[arg(long)]
+        relation: Option<String>,
+        #[arg(long)]
+        offset: Option<i64>,
+    },
+    /// Read an artist's grouped discography.
+    Discography { artist: Uuid },
+    /// Find a local AniDB title and mapped series.
+    AnimeTitles { title: String },
+    /// Compare a recording with other saved provider versions.
+    RecordingMatches { id: Uuid },
+}
+impl Metadata {
+    pub async fn run(self) -> Result<()> {
+        let action = match self.action {
+            Action::Enqueue {
+                item,
+                evidence,
+                sections,
+                upstream,
+                retry,
+            } => {
+                let mut d: heya_metadata_client::api::Discovery = if evidence == "-" {
+                    serde_json::from_reader(std::io::stdin().lock())?
+                } else {
+                    serde_json::from_str(&evidence)?
+                };
+                d.language.get_or_insert(self.language);
+                d.upstream |= upstream;
+                let pool = local().await?;
+                items::enqueue(&pool, &item, d, sections, retry).await?;
+                return json(&items::cached(&pool, &item).await?);
+            }
+            Action::Reindex { library } => {
+                return crate::library::reindex(&local().await?, &library).await;
+            }
+            Action::Refresh { library } => {
+                let pool = local().await?;
+                let mut tx = pool.begin().await?;
+                let id =
+                    sqlx::query_scalar("SELECT id FROM library WHERE name=$1 AND enrich FOR SHARE")
+                        .bind(library)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .context("expected a library with metadata lookups enabled")?;
+                let queued = recheck(&mut tx, Recheck::Library(id)).await?;
+                tx.commit().await?;
+                return json(&serde_json::json!({"queued":queued}));
+            }
+            Action::Backfill {
+                library,
+                limit,
+                retry_errors,
+            } => {
+                let queued =
+                    hierarchy::backfill(&local().await?, library.as_deref(), limit, retry_errors)
+                        .await?;
+                return json(&serde_json::json!({"queued": queued}));
+            }
+            Action::QueueDisplayLinks {
+                library,
+                item,
+                limit,
+                retry_errors,
+            } => {
+                let queued = display_links::queue(
+                    &local().await?,
+                    library.as_deref(),
+                    item,
+                    limit,
+                    retry_errors,
+                )
+                .await?;
+                return json(&serde_json::json!({"queued": queued}));
+            }
+            Action::Edit { item, fields } => {
+                let fields: serde_json::Value = serde_json::from_str(&fields)?;
+                anyhow::ensure!(fields.is_object(), "expected a JSON object");
+                let result =
+                    sqlx::query("UPDATE metadata_item SET local_edits=$2 WHERE local_id=$1")
+                        .bind(item)
+                        .bind(fields)
+                        .execute(&local().await?)
+                        .await?;
+                anyhow::ensure!(result.rows_affected() == 1, "unknown metadata binding");
+                return Ok(());
+            }
+            Action::Select { item, choice } => {
+                let pool = local().await?;
+                items::select(&pool, &item, choice).await?;
+                return json(&items::cached(&pool, &item).await?);
+            }
+            Action::Cached { item } => return json(&items::cached(&local().await?, &item).await?),
+            remote => remote,
+        };
+        let token = std::env::var("HEYA_METADATA_TOKEN")
+            .context("set HEYA_METADATA_TOKEN to your installation's metadata token")?;
+        let client = Client::new(&self.url, &token)?;
+        let lang = Some(self.language.as_str());
+        match action {
+            Action::Sync => json(
+                &sync::tick(
+                    &local().await?,
+                    &client,
+                    &self.url,
+                    true,
+                    &mut hierarchy::EditionCache::default(),
+                )
+                .await?,
+            ),
+            Action::Enqueue { .. }
+            | Action::Edit { .. }
+            | Action::Select { .. }
+            | Action::Reindex { .. }
+            | Action::Refresh { .. }
+            | Action::Backfill { .. }
+            | Action::QueueDisplayLinks { .. }
+            | Action::Cached { .. } => {
+                unreachable!()
+            }
+            Action::Search { query, kind } => json(
+                &client
+                    .search(&Search {
+                        q: query,
+                        kind,
+                        language: Some(self.language),
+                        ..Default::default()
+                    })
+                    .await?,
+            ),
+            Action::Get { id } => match client.record(id, lang, None).await? {
+                Read::Found { value, .. } => json(&value),
+                Read::Pending(receipt) => json(&serde_json::json!({
+                    "state":"pending","request_id":receipt.id,"retry_after":receipt.retry_after.as_secs()
+                })),
+                Read::Redirect(target) => {
+                    json(&serde_json::json!({"state":"redirect","target":target}))
+                }
+                Read::Unchanged { .. } => anyhow::bail!("unexpected conditional response"),
+            },
+            Action::Sources { id } => json(&client.sources(id, lang).await?),
+            Action::Links {
+                id,
+                relation,
+                offset,
+            } => json(
+                &client
+                    .links(
+                        id,
+                        &LinkQuery {
+                            relation,
+                            offset,
+                            language: Some(self.language),
+                            ..Default::default()
+                        },
+                    )
+                    .await?,
+            ),
+            Action::Discography { artist } => json(&client.discography(artist).await?),
+            Action::AnimeTitles { title } => json(&client.anime_titles(&title).await?),
+            Action::RecordingMatches { id } => json(&client.recording_matches(id).await?),
+        }
+    }
+}
+
+async fn local() -> Result<sqlx::PgPool> {
+    let pool = crate::db::connect().await?;
+    crate::db::ready(&pool).await?;
+    Ok(pool)
+}
+
+type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;

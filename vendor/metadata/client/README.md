@@ -1,0 +1,83 @@
+# Heya metadata client
+
+`heya-metadata-client` uses the request and response types in `heya-metadata-api`. It accepts a server root and an installation token. Keep the token on the Heya server. Use HTTPS for remote deployments. The standalone client has no SQLx or River dependency.
+
+## Try it through Heya
+
+With the Heya media server installed, use its `heya metadata` commands. Supply `HEYA_METADATA_TOKEN` through your environment. The default root is `http://127.0.0.1:3071`. Override it with `HEYA_METADATA_URL` or `heya metadata --url URL`.
+
+```sh
+heya metadata search 'Ado' --kind artist
+heya metadata anime-titles '呪術廻戦'
+heya metadata recording-matches "$RECORDING_ID"
+heya metadata get "$ID" --language en-US
+heya metadata sources "$ID"
+heya metadata links "$ID" --relation release_group
+heya metadata discography "$ID"
+```
+
+These commands use the metadata service without connecting to Heya's own database.
+A record read can queue missing details for verified provider IDs.
+For an uncached linked record, `heya metadata get` returns the pending request ID and retry delay.
+Search and status checks stay passive.
+
+## Durable library requests
+
+Persist a `Lookup` and reuse its key on transport errors. `Client::lookup` returns `Submission<LookupResult>`. Save a pending ID before polling `Client::completions` or `Client::lookup_status`. Once ready, read the entity via `Client::record`. Persist separate `Cursor` values for `Client::completions` and `Client::changes`. Each cursor stores the returned stream ID and uses the returned `next` as `after`. The [flow guide](../../docs/api.md#library-lookups) covers selection, retention, reset recovery and the Heya consumer.
+
+```no_run
+use heya_metadata_client::{Client, Submission, api::Lookup};
+
+async fn submit(client: &Client, stored: &Lookup) -> heya_metadata_client::Result<()> {
+    match client.lookup(stored).await? {
+        Submission::Complete(result) => println!("{:?}", result.state),
+        Submission::Pending(ticket) => println!("Pending {}", ticket.id),
+    }
+    Ok(())
+}
+```
+
+## Books and audiobooks
+
+Use `api::BookLookup` for one book edition or recording. Set `details.format` to `Print`, `Ebook` or `Audiobook` through `api::BookFormat`.
+Use `Client::lookup_book` with a persisted key. For an existing queue, use `BookLookup::discovery` to prepare `Lookup.evidence`.
+Both paths use the same [selection and catalog feeds](../../docs/api.md#book-and-audiobook-lookups).
+Read the saved edition through `Client::record`. Match `api::Detail::Book` or `api::Detail::Audiobook` for authors and recording credits.
+
+## One-off discovery
+
+When identifiers are available, send them together. Use a Heya UUID for subsequent reads. For a title-only search, call `Client::search` first. Caller code chooses candidates explicitly.
+
+```no_run
+use heya_metadata_client::{Client, Submission, api::Discovery};
+use std::time::Duration;
+
+async fn discover(client: &Client) -> heya_metadata_client::Result<()> {
+    let input = Discovery {
+        kind: "movie".into(),
+        ids: [("tmdb".into(), "603".into()), ("imdb".into(), "tt0133093".into())].into(),
+        ..Default::default()
+    };
+    let result = match client.discover(&input).await? {
+        Submission::Pending(receipt) => {
+            let progress = client.wait(&receipt, Duration::from_secs(30)).await?;
+            match progress.state.as_str() {
+                "ready" => client.discover(&input).await?,
+                "missing" => return Ok(println!("No provider match")),
+                "failed" => return Ok(println!("Lookup failed with {:?}", progress.error_code)),
+                _ => return Err(heya_metadata_client::Error::Protocol),
+            }
+        }
+        complete => complete,
+    };
+    match result {
+        Submission::Complete(decision) => println!("{:?}", decision),
+        Submission::Pending(receipt) => println!("Still pending {}", receipt.id),
+    }
+    Ok(())
+}
+```
+
+`Submission::Complete` contains a decision. A resolved decision carries an entity UUID. For `needs_selection`, a local hit has an `id`, while a remote hit has an expiring opaque `candidate` for `Client::resolve`. A timeout stops polling and leaves the server job alone. The client never resubmits automatically.
+
+`Client::record` accepts a saved ETag. An uncached linked item can return `Read::Pending`. Use `Client::wait` on its receipt and read the record again when ready. Handle `Read::Found`, `Read::Unchanged` and `Read::Redirect` separately. The client does not follow arbitrary redirect URLs. Keep each ETag with its requested locale. Use `available_languages` to choose another [saved translation](../../docs/api.md#languages). Keep `record.language` and `revision` together for batch comparison even when an embedded translation supplies some of the text. Use `Client::changes` to advance a stored cursor and `Client::batch` to reconcile revisions after `reset_cursor`. A service error carries the HTTP status, machine-readable code and request ID when available.

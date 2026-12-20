@@ -1,0 +1,111 @@
+# Operate Heya Server
+
+Set up a dedicated server, protect its database and recover into a separate installation. Keep Heya Metadata on its own database and release schedule.
+
+## Prerequisites
+
+- Use a dedicated PostgreSQL database and role. Keep the database URL in a private service environment as `HEYA_DATABASE_URL`.
+- Give only the service account write access to `HEYA_DATA_DIR`. Its default is `.data` under the working directory.
+- Mount media read-only. Keep the data directory separate from the media and backup volumes.
+- Install FFmpeg, `ffprobe` and `bsdtar` on hosts that process media. Keep provider credentials on the metadata service.
+- Use the same server revision for HTTP, worker and scheduler processes. Reserve up to twelve PostgreSQL connections per process plus maintenance capacity.
+
+## Procedure
+
+### Start a new installation
+
+1. Select an empty database. Recheck the host and database name without displaying credentials.
+2. For standalone local development, set `HEYA_DB_PASSWORD_FILE` to an owner-only file outside the repository.
+3. Run `make db` for that optional database. It uses `127.0.0.1:15470`, user `heya`, database `heya` and a dedicated volume.
+4. Configure `HEYA_DATABASE_URL` for the selected database through the service manager.
+5. Run `heya migrate` once. In a source checkout, use `make cli ARGS=migrate`.
+6. Run `heya setup` or `make setup` at a private terminal.
+7. Enter the administrator name and confirm the hidden password. Setup refuses a populated account table.
+8. Run `heya serve --worker --cron` or `make backend` from the standalone checkout.
+9. Sign in at the local server address. The default is `127.0.0.1:3070`.
+10. Register a library in Administration. Grant access separately, including for administrators.
+
+The combined V3 commands retain their existing watcher, database and working directory. Do not mix the standalone development database with that environment.
+The server image starts HTTP only. Mount `/var/lib/heya` with write access for user 10001. Publish the port only on an authorized interface.
+Run `worker` and `cron` separately or pass `serve --worker --cron`. Disable the image HTTP health check for non-HTTP roles.
+Use one scheduler. Give every worker the same read-only media paths and access to required shared data.
+
+### Manage access and capacity
+
+| Command or setting | Effect |
+| --- | --- |
+| `heya user list` | Show local accounts and grants. Keep the output private. |
+| `heya user grant NAME LIBRARY` | Allow one account to read a library. |
+| `heya user revoke NAME LIBRARY` | Remove access and outstanding tickets for that library. |
+| `heya session list NAME` | Show active session IDs, client labels and dates. Treat this as private account data. |
+| `heya session revoke ID` | End one sign-in and its linked tickets. |
+| `heya session revoke-all NAME` | End existing sign-ins. Use `heya user disable NAME` to prevent new ones. |
+| `heya user password NAME` | Change the password privately and revoke existing sessions. |
+| `heya cron list` and `heya cron history` | Inspect recurring work and recent results. |
+| `heya doctor` | Export allowlisted service counts, tool availability and resource details. Review the report before sharing. |
+| `HEYA_MIN_FREE_MIB` | Require free space on the data volume. Disabled when unset or zero. The server image reserves 1024 MiB. |
+
+Create the data directory before enabling the reserve. Unix uses `df -Pk`. Windows uses PowerShell and the drive containing the directory.
+Every configured process checks at startup and every 30 seconds. A failed check rejects startup or signals running roles to drain and exit.
+Configure restart backoff. Restore space or resolve the probe failure before restarting. No media or cached files are deleted.
+Monitor PostgreSQL, temporary storage and archive space independently. The data volume check cannot measure those other volumes.
+
+The hourly `cleanup` schedule needs a worker. It expires tickets and sessions and removes old administrative events and completed scans after 30 days.
+It also removes unused sonic profiles after 30 days and processes at most 5,000 old task records per run.
+Use `heya cron run cleanup` for an authorized additional run. Keep PostgreSQL autovacuum enabled. Review dead rows, long transactions, locks and write-ahead log growth.
+Schedule ordinary `VACUUM (ANALYZE)` when needed. Reserve operations that rewrite tables for a maintenance window with enough free space.
+
+### Back up the database
+
+1. Select a trusted POSIX administration host with Python 3.10 or later and compatible PostgreSQL command-line tools.
+2. Set `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` explicitly. Use an owner-only `PGPASSFILE` for authentication.
+3. Clear conflicting libpq service settings. The archive command ignores `HEYA_DATABASE_URL`.
+4. Create an encrypted, owner-only directory outside all checkouts. Set `ARCHIVES` to its absolute path.
+5. Run `python3 scripts/database.py "$ARCHIVES" backup`.
+6. Record the archive filename, application revision, PostgreSQL version and a private checksum separately.
+7. Protect a second copy off-host. Back up configuration, managed keys and nonregenerable data separately.
+8. Review `python3 scripts/database.py "$ARCHIVES" prune --days 30` before applying retention.
+9. Add `--apply` only after confirming the independent recovery copy.
+
+The command checks service identity and reserves the database size plus one GiB before writing. It creates a private PostgreSQL custom archive.
+It reads the archive directory with `pg_restore --list` before exposing the final filename. Only a separate restore can establish recoverability.
+Pruning uses modification time, accepts only generated archive names and keeps at least the two newest archives. It skips unfinished files.
+
+## Verification
+
+- Use `/health/live` for process liveness and `/health/ready` for service identity and SQLx and River migration readiness.
+- Run `heya ready --worker --cron` to require both heartbeats within 20 seconds. Omit unneeded roles. This checks the configured data volume locally.
+- Inspect `heya stats` and recent queue completions. A heartbeat alone cannot establish job completion.
+- Keep terminal logs, account listings, file paths and connection details private. Share only reviewed diagnostic fields.
+- Follow the [release readiness record](readiness.md) before approving distribution.
+
+## Recovery
+
+### Restore to a new database
+
+1. Use an isolated PostgreSQL cluster with no application traffic, scheduled tasks or provider access.
+2. Check the trusted archive against the independent checksum. Never restore an untrusted dump.
+3. Configure the recovery role with permission to create databases on that cluster.
+4. Run `python3 scripts/database.py "$ARCHIVES" restore-new ARCHIVE_FILENAME`.
+5. Record the new `heya_restore_…` name. The command accepts no target database and never cleans an existing database.
+6. Point an isolated copy of the original binary at that database. Keep workers and the scheduler stopped.
+7. Run `heya ready`. Inspect accounts, grants, library definitions and representative progress privately.
+8. Revoke restored sign-ins before reconnecting clients. Review restored jobs, secrets, mount identities and schedules.
+9. Obtain separate cutover approval. Stop writers and reconcile changes since the backup before switching any service configuration.
+
+A failed restore leaves its new database isolated for review. Repeat with a fresh name after correcting the cause.
+The archive omits role ownership and access-control lists. Reapply the intended database privileges separately.
+
+### Upgrade or roll back
+
+1. Record the previous image digest, schema revision and configuration. Confirm the last private archive can restore.
+2. Rehearse the upgrade on a new isolated restore with the candidate binary.
+3. Apply only integrated migrations with `heya migrate`. Never edit a deployed migration or copy pending SQL into service startup.
+4. Check `heya ready` and preserved account, grant and playback state.
+5. Schedule downtime. Drain writes and stop all old roles before taking a final consistent backup.
+6. Repeat the approved upgrade on a new restore of that backup. Keep the original database intact.
+7. Switch configuration only after approval. Start HTTP first, then workers and one scheduler.
+8. Recheck HTTP readiness, required heartbeats and queue progress before reopening access.
+
+If validation fails before writes resume, restore the previous binary and original database configuration.
+After new writes, isolate both databases and reconcile the changes before rollback. Never run an older binary against an incompatible schema.

@@ -1,0 +1,772 @@
+pub(super) mod discovery;
+
+use std::{collections::BTreeSet, path::Path, time::Duration};
+
+use axum::http::StatusCode;
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::{PgPool, types::Json};
+use tokio::{io::AsyncReadExt, sync::Semaphore};
+use uuid::Uuid;
+
+use super::{
+    Result, bad, files, hidden,
+    plan::{self, Action, ExternalSubtitle, Plan, Profile},
+    render,
+};
+use crate::http::ApiError;
+
+#[derive(Clone, Serialize, JsonSchema)]
+#[schemars(rename = "PlaybackChoices")]
+pub(super) struct Choices {
+    pub(super) audio_tracks: Vec<Track>,
+    pub(super) subtitle_tracks: Vec<Track>,
+    pub(super) languages: Languages,
+    pub(super) summary: Summary,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+#[schemars(rename = "PlaybackTrack")]
+pub(super) struct Track {
+    id: i32,
+    language: String,
+    label: String,
+    codec: String,
+    default: bool,
+    forced: bool,
+    external: bool,
+    selected: bool,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+#[schemars(rename = "PlaybackLanguages")]
+pub(super) struct Languages {
+    audio: Vec<Language>,
+    subtitles: Vec<Language>,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+#[schemars(rename = "PlaybackLanguage")]
+struct Language {
+    code: String,
+    label: String,
+}
+
+#[derive(Clone, Default, Serialize, JsonSchema)]
+#[schemars(rename = "PlaybackSummary")]
+pub(super) struct Summary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hdr: Option<String>,
+}
+
+// Canonical ISO 639-2 codes. Libraries also use ISO 639-1, regional tags,
+// bibliographic codes, and the display labels saved by older clients.
+const LANGUAGES: &[(&str, &str, &str)] = &[
+    ("ara", "ar", "Arabic"),
+    ("ben", "bn", "Bengali"),
+    ("bul", "bg", "Bulgarian"),
+    ("cat", "ca", "Catalan"),
+    ("zho", "zh", "Chinese"),
+    ("hrv", "hr", "Croatian"),
+    ("ces", "cs", "Czech"),
+    ("dan", "da", "Danish"),
+    ("nld", "nl", "Dutch"),
+    ("eng", "en", "English"),
+    ("est", "et", "Estonian"),
+    ("fin", "fi", "Finnish"),
+    ("fra", "fr", "French"),
+    ("deu", "de", "German"),
+    ("ell", "el", "Greek"),
+    ("heb", "he", "Hebrew"),
+    ("hin", "hi", "Hindi"),
+    ("hun", "hu", "Hungarian"),
+    ("isl", "is", "Icelandic"),
+    ("ind", "id", "Indonesian"),
+    ("ita", "it", "Italian"),
+    ("jpn", "ja", "Japanese"),
+    ("kor", "ko", "Korean"),
+    ("lav", "lv", "Latvian"),
+    ("lit", "lt", "Lithuanian"),
+    ("msa", "ms", "Malay"),
+    ("nor", "no", "Norwegian"),
+    ("nob", "nb", "Norwegian Bokmål"),
+    ("nno", "nn", "Norwegian Nynorsk"),
+    ("fas", "fa", "Persian"),
+    ("pol", "pl", "Polish"),
+    ("por", "pt", "Portuguese"),
+    ("ron", "ro", "Romanian"),
+    ("rus", "ru", "Russian"),
+    ("srp", "sr", "Serbian"),
+    ("slk", "sk", "Slovak"),
+    ("slv", "sl", "Slovenian"),
+    ("spa", "es", "Spanish"),
+    ("swe", "sv", "Swedish"),
+    ("tam", "ta", "Tamil"),
+    ("tel", "te", "Telugu"),
+    ("tha", "th", "Thai"),
+    ("tur", "tr", "Turkish"),
+    ("ukr", "uk", "Ukrainian"),
+    ("urd", "ur", "Urdu"),
+    ("vie", "vi", "Vietnamese"),
+    ("cym", "cy", "Welsh"),
+];
+
+fn normalize(raw: &str) -> String {
+    let value = raw.trim().to_ascii_lowercase();
+    let code = value.split(['-', '_']).next().unwrap_or_default();
+    let code = match code {
+        "chi" => "zho",
+        "cze" => "ces",
+        "dut" => "nld",
+        "fre" => "fra",
+        "ger" => "deu",
+        "gre" => "ell",
+        "ice" => "isl",
+        "may" => "msa",
+        "per" => "fas",
+        "rum" => "ron",
+        "slo" => "slk",
+        "wel" => "cym",
+        code => code,
+    };
+    LANGUAGES
+        .iter()
+        .find(|(canonical, short, name)| {
+            code == *canonical || code == *short || value.eq_ignore_ascii_case(name)
+        })
+        .map_or_else(
+            || {
+                if code.len() == 3 && code.bytes().all(|b| b.is_ascii_lowercase()) {
+                    code
+                } else {
+                    "und"
+                }
+            },
+            |(code, _, _)| *code,
+        )
+        .to_owned()
+}
+
+fn label(code: &str) -> &str {
+    match code {
+        "original" => "Original",
+        "off" => "Off",
+        "forced" => "Forced",
+        "und" => "Unknown",
+        code => LANGUAGES
+            .iter()
+            .find(|(value, _, _)| *value == code)
+            .map_or(code, |(_, _, name)| *name),
+    }
+}
+
+fn language(code: &str) -> Language {
+    Language {
+        code: code.into(),
+        label: label(code).into(),
+    }
+}
+
+pub(super) fn languages() -> Languages {
+    Languages {
+        audio: std::iter::once(language("original"))
+            .chain(LANGUAGES.iter().map(|(code, _, _)| language(code)))
+            .collect(),
+        subtitles: ["off", "forced"]
+            .into_iter()
+            .map(language)
+            .chain(LANGUAGES.iter().map(|(code, _, _)| language(code)))
+            .collect(),
+    }
+}
+
+fn available(tracks: &[Track], modes: &[&str]) -> Vec<Language> {
+    let codes = tracks
+        .iter()
+        .map(|t| t.language.as_str())
+        .filter(|&code| code != "und")
+        .collect::<BTreeSet<_>>();
+    let mut available: Vec<_> = codes.into_iter().map(language).collect();
+    available.sort_unstable_by(|a, b| a.label.cmp(&b.label));
+    modes
+        .iter()
+        .map(|code| language(code))
+        .chain(available)
+        .collect()
+}
+
+fn clean_tag(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn tag<'a>(stream: &'a Value, key: &str) -> Option<&'a str> {
+    stream["tags"]
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))?
+        .1
+        .as_str()
+}
+
+impl Track {
+    fn embedded(stream: &Value, kind: &str) -> Option<Self> {
+        if stream["codec_type"] != kind || stream["disposition"]["attached_pic"] == 1 {
+            return None;
+        }
+        let id = i32::try_from(stream["index"].as_u64()?).ok()?;
+        let codec = stream["codec_name"]
+            .as_str()
+            .map_or_else(String::new, clean_tag);
+        let language = normalize(tag(stream, "language").unwrap_or(""));
+        let forced = stream["disposition"]["forced"] == 1;
+        let title = tag(stream, "title").map(clean_tag).unwrap_or_default();
+        let name = if language == "und" {
+            format!(
+                "{} {}",
+                if kind == "audio" {
+                    "Audio"
+                } else {
+                    "Subtitles"
+                },
+                i64::from(id) + 1
+            )
+        } else {
+            label(&language).to_owned()
+        };
+        let label = if !title.is_empty() {
+            title
+        } else if forced && kind == "subtitle" {
+            format!("{name} · Forced")
+        } else {
+            name
+        };
+        Some(Self {
+            id,
+            language,
+            label,
+            codec,
+            forced,
+            default: stream["disposition"]["default"] == 1,
+            external: false,
+            selected: false,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ScannedSubtitle {
+    id: Uuid,
+    revision: String,
+    path: String,
+    language: Option<String>,
+    forced: bool,
+}
+
+impl ScannedSubtitle {
+    fn track(&self) -> Option<Track> {
+        let codec = sidecar_codec(&self.path)?;
+        let language = normalize(self.language.as_deref().unwrap_or_default());
+        let name = if language == "und" {
+            "External subtitles"
+        } else {
+            label(&language)
+        };
+        let label = if self.forced {
+            format!("{name} · Forced")
+        } else {
+            name.into()
+        };
+        // Negative IDs below Off are reserved for external tracks. The UUID
+        // keeps a track choice stable across listings and unrelated rescans.
+        let id = -2 - (self.id.as_u128() % (i32::MAX as u128)) as i32;
+        Some(Track {
+            id,
+            language,
+            label,
+            codec: codec.into(),
+            default: false,
+            forced: self.forced,
+            external: true,
+            selected: false,
+        })
+    }
+}
+
+fn sidecar_codec(path: &str) -> Option<&'static str> {
+    match Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "srt" => Some("subrip"),
+        "vtt" => Some("webvtt"),
+        "ass" | "ssa" => Some("ass"),
+        _ => None,
+    }
+}
+
+// Both the list and the reader require the association recorded by inventory,
+// a live subtitle row in the same library, and the account's current grant.
+const SIDECAR_FROM: &str = "
+    FROM library_file media
+    JOIN library l ON l.id=media.library_id
+    JOIN library_access a ON a.library_id=l.id
+    JOIN account u ON u.id=a.account_id
+    CROSS JOIN LATERAL jsonb_array_elements(media.companions) c
+    JOIN library_file s ON s.library_id=l.id AND s.path=c->>'path'
+    WHERE media.id=$1 AND a.account_id=$2 AND u.enabled AND NOT media.retired
+        AND media.missing_since IS NULL AND media.class IN ('primary','extra')
+        AND s.class='subtitle' AND NOT s.retired AND s.missing_since IS NULL";
+
+async fn scanned_subtitles(
+    pool: &PgPool,
+    file: Uuid,
+    account: Uuid,
+) -> Result<Vec<ScannedSubtitle>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT s.id,encode(s.revision,'hex') revision,s.path,
+                c->>'language' AS language,coalesce(c->>'forced'='true',false) forced
+         {SIDECAR_FROM} AND s.size_bytes BETWEEN 1 AND $3 ORDER BY s.path",
+    )))
+    .bind(file)
+    .bind(account)
+    .bind(render::MAX_SIDECAR as i64)
+    .fetch_all(pool)
+    .await?)
+}
+
+fn find_id(tracks: &[Track], id: i32) -> Result<&Track> {
+    let mut matches = tracks.iter().filter(|track| track.id == id);
+    let first = matches.next().ok_or_else(|| bad("invalid_stream"))?;
+    if matches.next().is_some() {
+        return Err(bad("invalid_stream"));
+    }
+    Ok(first)
+}
+
+fn preferred_audio<'a>(
+    tracks: &'a [Track],
+    streams: &[Value],
+    preferred: &str,
+) -> Option<&'a Track> {
+    let code = normalize(preferred);
+    if code != "und"
+        && let Some(track) = tracks
+            .iter()
+            .filter(|track| track.language == code)
+            .min_by_key(|track| !track.default)
+    {
+        return Some(track);
+    }
+    if preferred.eq_ignore_ascii_case("original")
+        && let Some(original) = streams.iter().find(|stream| {
+            stream["codec_type"] == "audio" && stream["disposition"]["original"] == 1
+        })
+        && let Some(track) = tracks.iter().find(|track| original["index"] == track.id)
+    {
+        return Some(track);
+    }
+    tracks.iter().min_by_key(|track| !track.default)
+}
+
+fn preferred_subtitle<'a>(
+    tracks: &'a [Track],
+    profile: &Profile,
+    preferred: Option<&str>,
+    audio: Option<&Track>,
+    has_video: bool,
+) -> Option<&'a Track> {
+    let preference = preferred.map(str::trim).filter(|value| !value.is_empty());
+    if preference.is_some_and(|value| value.eq_ignore_ascii_case("off")) {
+        return None;
+    }
+    let playable = tracks.iter().filter(|track| {
+        track.external
+            || plan::text_subtitle(&track.codec)
+            || (has_video && plan::bitmap_subtitle(&track.codec))
+            || profile.renders_subtitle(&track.codec)
+    });
+    let forced = preference.map_or(profile.forced_subtitles, |value| {
+        value.eq_ignore_ascii_case("forced")
+    });
+    if forced {
+        return playable.filter(|track| track.forced).min_by_key(|track| {
+            (
+                !audio.is_some_and(|audio| {
+                    audio.language != "und" && audio.language == track.language
+                }),
+                !track.default,
+                track.external,
+            )
+        });
+    }
+    let code = normalize(preference?);
+    if code == "und" {
+        return None;
+    }
+    playable
+        .filter(|track| track.language == code)
+        .min_by_key(|track| (track.forced, !track.default, track.external))
+}
+
+// Prefer the same named track or an unambiguous language match on the next disc.
+pub(super) fn corresponding(old: &Value, next: &Value, kind: &str, id: Option<i32>) -> Option<i32> {
+    let id = id.filter(|n| *n >= 0)?;
+    let original = old["streams"].as_array()?.iter()
+        .filter_map(|s| Track::embedded(s, kind)).find(|t| t.id == id)?;
+    let mut matches = next["streams"].as_array()?.iter()
+        .filter_map(|s| Track::embedded(s, kind))
+        .filter(|t| t.language == original.language && t.forced == original.forced);
+    let first = matches.next()?;
+    if first.label == original.label {
+        return Some(first.id);
+    }
+    let Some(second) = matches.next() else {
+        return (original.language != "und").then_some(first.id);
+    };
+    std::iter::once(second).chain(matches).find(|t| t.label == original.label).map(|t| t.id)
+}
+
+pub(super) async fn choose(
+    pool: &PgPool,
+    account: Uuid,
+    file: Uuid,
+    probe: &Value,
+    profile: &mut Profile,
+    audio_track: Option<i32>,
+    subtitle_track: Option<i32>,
+) -> Result<Choices> {
+    let saved: Vec<(String, Json<String>)> = sqlx::query_as(
+        "SELECT key,value FROM profile_entry WHERE account_id=$1 AND section='preferences'
+         AND key IN ('audioLanguage','subtitles') AND jsonb_typeof(value)='string'",
+    )
+    .bind(account)
+    .fetch_all(pool)
+    .await?;
+    let streams = probe["streams"]
+        .as_array()
+        .ok_or_else(|| bad("not_playable"))?;
+    let external = scanned_subtitles(pool, file, account).await?;
+    let mut audio_tracks = streams
+        .iter()
+        .filter_map(|s| Track::embedded(s, "audio"))
+        .collect::<Vec<_>>();
+    let mut subtitle_tracks = streams
+        .iter()
+        .filter_map(|s| Track::embedded(s, "subtitle"))
+        .collect::<Vec<_>>();
+    subtitle_tracks.extend(external.iter().filter_map(ScannedSubtitle::track));
+    // Downloaded tracks require an explicit choice. Preserve local defaults and IDs.
+    let local_count = subtitle_tracks.len();
+    let cached = discovery::listing(pool, account, file).await?;
+    for (track, _) in &cached {
+        if !subtitle_tracks.iter().any(|t| t.id == track.id) {
+            subtitle_tracks.push(track.clone());
+        }
+    }
+    let preference = |key| {
+        saved
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, Json(v))| v.as_str())
+    };
+
+    let audio = match audio_track {
+        Some(id) => Some(find_id(&audio_tracks, id)?),
+        None if profile.audio_stream.is_some() => {
+            let id = profile
+                .audio_stream
+                .and_then(|id| i32::try_from(id).ok())
+                .ok_or_else(|| bad("invalid_stream"))?;
+            Some(find_id(&audio_tracks, id)?)
+        }
+        None => preferred_audio(
+            &audio_tracks,
+            streams,
+            preference("audioLanguage").unwrap_or("Original"),
+        ),
+    };
+    let video = plan::select(streams, "video", None).map_err(bad)?;
+    let subtitle = match subtitle_track {
+        Some(-1) => None,
+        Some(id) => Some(find_id(&subtitle_tracks, id)?),
+        None if profile.subtitle_stream.is_some() => {
+            let id = profile
+                .subtitle_stream
+                .and_then(|id| i32::try_from(id).ok())
+                .ok_or_else(|| bad("invalid_stream"))?;
+            Some(find_id(&subtitle_tracks, id)?)
+        }
+        None => preferred_subtitle(
+            &subtitle_tracks[..local_count],
+            profile,
+            preference("subtitles"),
+            audio,
+            video.is_some(),
+        ),
+    };
+
+    let audio_id = audio.map(|track| track.id);
+    let subtitle_id = subtitle.map(|track| track.id);
+    let summary = Summary::of(
+        video,
+        audio_id.and_then(|id| streams.iter().find(|s| s["index"] == id)),
+    );
+    profile.audio_stream = audio_id.and_then(|id| u32::try_from(id).ok());
+    profile.subtitle_stream = subtitle_id.and_then(|id| u32::try_from(id).ok());
+    profile.external_subtitle = subtitle.filter(|track| track.external).and_then(|track| {
+        external
+            .iter()
+            .find(|row| {
+                row.track()
+                    .is_some_and(|candidate| candidate.id == track.id)
+            })
+            .map(|row| ExternalSubtitle {
+                file_id: row.id,
+                revision: row.revision.clone(),
+            })
+            .or_else(|| cached.iter().find(|(t, _)| t.id == track.id).map(|(_, selection)| selection.clone()))
+    });
+    // The chosen subtitle, including Off, is final for this working profile.
+    profile.forced_subtitles = false;
+    profile.intent_tracks = true;
+    for track in &mut audio_tracks {
+        track.selected = Some(track.id) == audio_id;
+    }
+    for track in &mut subtitle_tracks {
+        track.selected = Some(track.id) == subtitle_id;
+    }
+
+    Ok(Choices {
+        languages: Languages {
+            audio: available(&audio_tracks, &["original"]),
+            subtitles: available(&subtitle_tracks, &["off", "forced"]),
+        },
+        audio_tracks,
+        subtitle_tracks,
+        summary,
+    })
+}
+
+impl Summary {
+    fn of(video: Option<&Value>, audio: Option<&Value>) -> Self {
+        let hdr = video
+            .and_then(|video| {
+                let side_data = video["side_data_list"].as_array().into_iter().flatten();
+                if side_data
+                    .clone()
+                    .any(|entry| entry["dv_profile"].is_number())
+                {
+                    return Some("Dolby Vision");
+                }
+                match video["color_transfer"].as_str()? {
+                    "arib-std-b67" => Some("HLG"),
+                    "smpte2084"
+                        if side_data.clone().any(|s| {
+                            s["side_data_type"]
+                                .as_str()
+                                .is_some_and(|kind| kind.contains("HDR10+"))
+                        }) =>
+                    {
+                        Some("HDR10+")
+                    }
+                    "smpte2084" => Some("HDR10"),
+                    _ => None,
+                }
+            })
+            .map(str::to_owned);
+        let video = video.and_then(|video| {
+            let (_, height) = plan::display_size(video);
+            let name = codec_label(video["codec_name"].as_str()?);
+            Some(if height == 0 {
+                name
+            } else {
+                format!("{height}p · {name}")
+            })
+        });
+        let audio = audio.and_then(|audio| {
+            let codec = codec_label(audio["codec_name"].as_str()?);
+            let channels = match audio["channels"].as_u64() {
+                Some(1) => "Mono".into(),
+                Some(2) => "Stereo".into(),
+                Some(6) => "5.1".into(),
+                Some(8) => "7.1".into(),
+                Some(channels) if channels > 0 => format!("{channels} channels"),
+                _ => return Some(codec),
+            };
+            Some(format!("{codec} · {channels}"))
+        });
+        Self { video, audio, hdr }
+    }
+}
+
+fn codec_label(codec: &str) -> String {
+    match codec {
+        "h264" => "H.264".into(),
+        "ac3" => "Dolby Digital".into(),
+        "eac3" => "Dolby Digital Plus".into(),
+        "truehd" => "Dolby TrueHD".into(),
+        codec => clean_tag(codec).to_ascii_uppercase(),
+    }
+}
+
+pub(super) fn needs_vtt(plan: &Plan) -> bool {
+    !plan.burn_subtitle
+        && (plan.subtitle_vtt || (plan.action != Action::Direct && plan.subtitle.is_some()))
+}
+
+#[derive(sqlx::FromRow)]
+struct DeliverySubtitle {
+    #[sqlx(flatten)]
+    file: files::LocalFile,
+    revision: String,
+}
+
+async fn checked_sidecar(
+    pool: &PgPool,
+    account: Uuid,
+    file: Uuid,
+    selection: &ExternalSubtitle,
+) -> Result<DeliverySubtitle> {
+    let row: DeliverySubtitle = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT l.root_path,l.link_root,s.path,s.stamp,NULL::text AS container,encode(s.revision,'hex') revision
+         {SIDECAR_FROM} AND s.id=$3",
+    ))).bind(file).bind(account).bind(selection.file_id).fetch_one(pool).await?;
+    if row.revision != selection.revision {
+        return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
+    }
+    Ok(row)
+}
+
+pub(super) async fn vtt(
+    pool: &PgPool,
+    account: Uuid,
+    file: Uuid,
+    plan: &Plan,
+    checked_path: &Path,
+) -> Result<Vec<u8>> {
+    if !needs_vtt(plan) {
+        return Err(hidden());
+    }
+    if let Some(selection) = &plan.external_subtitle {
+        static READERS: Semaphore = Semaphore::const_new(4);
+        let _slot = READERS
+            .try_acquire()
+            .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
+        if let Some(bytes) = discovery::delivery(pool, account, file, selection).await? {
+            return Ok(bytes);
+        }
+        let row = checked_sidecar(pool, account, file, selection).await?;
+        let codec = sidecar_codec(&row.file.path).ok_or_else(hidden)?;
+        let (reader, _, len) = files::open(&row.file).await?;
+        if !(1..=render::MAX_SIDECAR).contains(&len) {
+            return Err(bad("unsupported_subtitle"));
+        }
+        let mut bytes = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            reader.take(render::MAX_SIDECAR + 1).read_to_end(&mut bytes),
+        )
+        .await
+        .map_err(ApiError::unavailable)?
+        .map_err(ApiError::unavailable)?;
+        if bytes.len() as u64 != len {
+            return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
+        }
+        let vtt = render::sidecar_subtitle(&bytes, codec)
+            .await
+            .map_err(ApiError::unavailable)?;
+        files::open(&row.file).await?;
+        checked_sidecar(pool, account, file, selection).await?;
+        return Ok(vtt);
+    }
+    render::subtitle(checked_path, plan.subtitle.ok_or_else(hidden)?)
+        .await
+        .map_err(ApiError::unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_probe_codes_and_saved_labels() {
+        for (raw, expected) in [
+            (" English ", "eng"),
+            ("en-US", "eng"),
+            ("DA_dk", "dan"),
+            ("ger", "deu"),
+            ("FRE", "fra"),
+            ("Japanese", "jpn"),
+            ("", "und"),
+        ] {
+            assert_eq!(normalize(raw), expected, "{raw}");
+        }
+        let choices = languages();
+        assert_eq!(choices.audio[0].code, "original");
+        assert_eq!(choices.subtitles[0].code, "off");
+        assert_eq!(choices.subtitles[1].code, "forced");
+        assert!(
+            choices
+                .audio
+                .iter()
+                .any(|entry| entry.code == "dan" && entry.label == "Danish")
+        );
+    }
+
+    #[test]
+    fn rank_language_matches_and_preserve_explicit_off() {
+        let streams = json!([
+            {"codec_type":"audio","codec_name":"aac","index":1,"tags":{"language":"eng"},
+             "disposition":{"default":1}},
+            {"codec_type":"audio","codec_name":"ac3","index":2,"tags":{"language":"da-DK","title":"Danish\n"}},
+            {"codec_type":"subtitle","codec_name":"subrip","index":3,"tags":{"language":"eng"},
+             "disposition":{"forced":1}},
+            {"codec_type":"subtitle","codec_name":"ass","index":4,"tags":{"language":"dan"},
+             "disposition":{"forced":1}},
+            {"codec_type":"subtitle","codec_name":"subrip","index":5,"tags":{"language":"da"}},
+            {"codec_type":"subtitle","codec_name":"subrip","index":6,"tags":{"language":"off"}},
+        ]);
+        let streams = streams.as_array().unwrap();
+        let audio: Vec<_> = streams
+            .iter()
+            .filter_map(|s| Track::embedded(s, "audio"))
+            .collect();
+        let subtitles: Vec<_> = streams
+            .iter()
+            .filter_map(|s| Track::embedded(s, "subtitle"))
+            .collect();
+        let danish = preferred_audio(&audio, streams, "Danish").unwrap();
+        assert_eq!((danish.id, danish.label.as_str()), (2, "Danish"));
+        assert_eq!(preferred_audio(&audio, streams, "Japanese").unwrap().id, 1);
+        let profile: Profile = serde_json::from_value(json!({"forced_subtitles":true})).unwrap();
+        assert_eq!(
+            preferred_subtitle(&subtitles, &profile, Some("Forced"), Some(danish), true)
+                .unwrap()
+                .id,
+            4
+        );
+        assert_eq!(
+            preferred_subtitle(&subtitles, &profile, Some("Danish"), Some(danish), true)
+                .unwrap()
+                .id,
+            5
+        );
+        assert!(
+            preferred_subtitle(&subtitles, &profile, Some("Off"), Some(danish), true).is_none()
+        );
+    }
+}

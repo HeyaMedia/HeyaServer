@@ -1,0 +1,962 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Preset {
+    #[default]
+    Portable,
+    Native,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SubtitleDelivery {
+    #[default]
+    Webvtt,
+    Cues,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[schemars(rename = "PlaybackProfile")]
+pub struct Profile {
+    preset: Preset,
+    containers: Option<Vec<String>>,
+    video_codecs: Option<Vec<String>>,
+    audio_codecs: Option<Vec<String>>,
+    /// Encoded audio formats the player can pass to its receiver.
+    passthrough: Option<Vec<String>>,
+    /// Subtitle codecs the player can render from a direct source.
+    subtitle_codecs: Option<Vec<String>>,
+    /// Request plain text cues in file time instead of a WebVTT track.
+    subtitle_delivery: SubtitleDelivery,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    max_kbps: Option<u32>,
+    max_channels: Option<u32>,
+    /// Optional decoder limit independent of the output channel count.
+    max_opus_channels: Option<u32>,
+    max_sample_rate: Option<u32>,
+    max_bit_depth: Option<u32>,
+    /// Require the original encoded audio. Does not verify the device mixer.
+    pub(super) bit_perfect: bool,
+    /// The client reports that it can acquire exclusive output.
+    pub(super) exclusive: bool,
+    hdr: bool,
+    /// The native renderer can map original PQ or HLG frames to SDR.
+    client_tone_mapping: bool,
+    dolby_vision: bool,
+    ten_bit: Option<bool>,
+    hls: Option<bool>,
+    /// Accept a stream of fragmented MP4, with seeks performed through renew.
+    fragmented_mp4: bool,
+    /// Compatible container/video/audio combinations reported by a browser.
+    direct_formats: Option<Vec<String>>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) stream_start_ms: u64,
+    adaptive: bool,
+    /// Absolute FFprobe stream indices. Omit audio to use the default track.
+    pub(super) audio_stream: Option<u32>,
+    pub(super) subtitle_stream: Option<u32>,
+    /// Select a forced subtitle if no subtitle index was supplied.
+    pub(super) forced_subtitles: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) external_subtitle: Option<ExternalSubtitle>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) intent_tracks: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    decoder_failed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub(super) struct ExternalSubtitle {
+    pub(super) file_id: Uuid,
+    pub(super) revision: String,
+}
+
+impl Profile {
+    pub(super) fn compatible_stream(&mut self) {
+        self.decoder_failed = true;
+    }
+
+    fn containers(&self) -> &[&str] {
+        match self.preset {
+            Preset::Portable => &["mp4", "mp3"],
+            Preset::Native => &[
+                "mp4", "mkv", "webm", "avi", "asf", "mpeg", "mpegts", "ogg", "mp3", "flac", "wav",
+                "aac", "aiff",
+            ],
+        }
+    }
+
+    fn video_codecs(&self) -> &[&str] {
+        match self.preset {
+            Preset::Portable => &["h264"],
+            Preset::Native => &[
+                "h264",
+                "hevc",
+                "av1",
+                "vp9",
+                "vp8",
+                "mpeg2video",
+                "mpeg4",
+                "vc1",
+            ],
+        }
+    }
+
+    pub(super) fn renders_subtitle(&self, codec: &str) -> bool {
+        self.subtitle_codecs.as_ref().map_or_else(
+            || {
+                matches!(self.preset, Preset::Native)
+                    && (text_subtitle(codec) || bitmap_subtitle(codec))
+            },
+            |codecs| codecs.iter().any(|entry| entry.eq_ignore_ascii_case(codec)),
+        )
+    }
+
+    fn accepts_passthrough(&self, codec: &str) -> bool {
+        matches!(codec, "ac3" | "eac3" | "dts" | "truehd")
+            && supports(&self.passthrough, &[], codec)
+    }
+
+    fn audio_codecs(&self) -> &[&str] {
+        match self.preset {
+            Preset::Portable => &["aac", "mp3"],
+            Preset::Native => &[
+                "aac",
+                "mp3",
+                "ac3",
+                "eac3",
+                "dts",
+                "flac",
+                "truehd",
+                "opus",
+                "vorbis",
+                "pcm_s16le",
+                "pcm_s24le",
+                "pcm_s32le",
+                "pcm_f32le",
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "PlaybackAction")]
+pub enum Action {
+    Direct,
+    Remux,
+    ConvertAudio,
+    Transcode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PlaybackOutput {
+    pub container: String,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub channels: Option<u32>,
+    /// Observed input rate or target elementary stream rate, in kilobits per second.
+    pub kbps: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Rendition {
+    pub width: u32,
+    pub height: u32,
+    pub kbps: u32,
+}
+impl Rendition {
+    /// Allow for transport overhead and short peaks above the encoder target.
+    pub fn bandwidth(self) -> u32 {
+        (self.kbps + self.kbps.div_ceil(8) + 16) * 1000
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "PlaybackPlan")]
+pub struct Plan {
+    pub action: Action,
+    /// File-relative time at the beginning of a restarted MP4 stream.
+    #[serde(default)]
+    pub stream_start_ms: u64,
+    pub reasons: Vec<String>,
+    pub duration_ms: u64,
+    pub video: Option<u32>,
+    pub audio: Option<u32>,
+    pub subtitle: Option<u32>,
+    #[serde(default)]
+    pub(super) subtitle_vtt: bool,
+    #[serde(default)]
+    pub(super) subtitle_delivery: SubtitleDelivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) external_subtitle: Option<ExternalSubtitle>,
+    /// Input container and codecs from FFprobe.
+    pub container: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub copy_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sample_rate: Option<u32>,
+    #[serde(default)]
+    pub passthrough: bool,
+    pub height: u32,
+    pub kbps: u32,
+    pub channels: u32,
+    pub tone_map: bool,
+    /// Render this original stream through the client's SDR tone mapper.
+    #[serde(default)]
+    pub client_tone_mapping: bool,
+    pub deinterlace: bool,
+    pub workload: String,
+    /// Absent on sessions created before output reporting.
+    #[serde(default)]
+    pub output: Option<PlaybackOutput>,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub burn_subtitle: bool,
+    #[serde(default)]
+    adaptive: bool,
+    /// Highest to lowest. Empty for direct play and single-rendition HLS.
+    #[serde(default)]
+    pub renditions: Vec<Rendition>,
+}
+
+impl Plan {
+    pub fn fragmented(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.container == "fmp4")
+    }
+
+    pub fn keyframe_fallback(&mut self, profile: &Profile) -> Result<(), &'static str> {
+        if self.kbps < 256 {
+            return Err("bitrate_too_low");
+        }
+        if self.audio.is_some() && !self.passthrough {
+            if !profile.bit_perfect
+                && supports(&profile.audio_codecs, profile.audio_codecs(), "aac")
+            {
+                self.copy_audio = false;
+                if let Some(output) = &mut self.output {
+                    output.audio_codec = Some("aac".into());
+                    output.channels = Some(self.channels);
+                }
+            } else if profile.max_kbps.is_some() {
+                return Err("no_compatible_output");
+            }
+        }
+        self.transcode();
+        self.reasons.push("keyframe_spacing".into());
+        Ok(())
+    }
+
+    pub fn transcode(&mut self) {
+        self.action = Action::Transcode;
+        if let Some(output) = &mut self.output {
+            output.video_codec = Some("h264".into());
+            output.width = (self.width > 0).then_some(self.width);
+            output.height = Some(self.height);
+            output.kbps = Some(self.kbps);
+        }
+        if !self.adaptive || self.width == 0 {
+            return;
+        }
+        let mut variants = vec![self.rendition()];
+        for height in [1080, 720, 480, 360, 240] {
+            let last = variants.last().unwrap();
+            if height * 5 > last.height * 4 {
+                continue;
+            }
+            let kbps = default_rate(height).min(last.kbps * 2 / 3);
+            if kbps < 256 {
+                break;
+            }
+            let width = even(self.width * height / self.height);
+            variants.push(Rendition {
+                width,
+                height,
+                kbps,
+            });
+            if variants.len() == 3 {
+                break;
+            }
+        }
+        if variants.len() > 1 {
+            self.renditions = variants;
+        }
+    }
+
+    pub fn rendition(&self) -> Rendition {
+        Rendition {
+            width: self.width,
+            height: self.height,
+            kbps: self.kbps,
+        }
+    }
+}
+
+fn supports(list: &Option<Vec<String>>, defaults: &[&str], value: &str) -> bool {
+    match list {
+        Some(codecs) => codecs.iter().any(|e| e.eq_ignore_ascii_case(value)),
+        None => defaults.contains(&value),
+    }
+}
+fn number(v: &Value) -> u32 {
+    v.as_u64().unwrap_or_default().min(u32::MAX as u64) as u32
+}
+pub(super) fn positive(v: &Value) -> Option<u32> {
+    let value = v
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| number(v));
+    (value > 0).then_some(value)
+}
+
+pub(super) fn bit_depth(stream: &Value) -> Option<u32> {
+    positive(&stream["bits_per_raw_sample"]).or_else(|| positive(&stream["bits_per_sample"]))
+}
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn rate(v: &Value) -> Option<u32> {
+    let bps: u64 = text(v).parse().ok()?;
+    u32::try_from(bps.div_ceil(1000)).ok().filter(|n| *n > 0)
+}
+pub(super) fn select<'a>(
+    streams: &'a [Value],
+    kind: &str,
+    index: Option<u32>,
+) -> Result<Option<&'a Value>, &'static str> {
+    let mut tracks = streams.iter().filter(|s| {
+        s["codec_type"] == kind
+            && s["disposition"]["attached_pic"] != 1
+            && s["index"]
+                .as_u64()
+                .is_some_and(|index| u32::try_from(index).is_ok())
+    });
+    if let Some(i) = index {
+        return tracks
+            .find(|s| s["index"] == i)
+            .map(Some)
+            .ok_or("invalid_stream");
+    }
+    Ok(tracks
+        .clone()
+        .find(|s| s["disposition"]["default"] == 1)
+        .or_else(|| tracks.next()))
+}
+
+fn subtitle<'a>(
+    streams: &'a [Value],
+    p: &Profile,
+    audio: &Value,
+) -> Result<Option<&'a Value>, &'static str> {
+    if p.subtitle_stream.is_some() {
+        return select(streams, "subtitle", p.subtitle_stream);
+    }
+    if !p.forced_subtitles {
+        return Ok(None);
+    }
+    let language = text(&audio["tags"]["language"]);
+    let mut forced = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "subtitle" && s["disposition"]["forced"] == 1);
+    Ok(forced
+        .clone()
+        .find(|s| !language.is_empty() && s["tags"]["language"] == language)
+        .or_else(|| forced.next()))
+}
+
+fn even(n: u32) -> u32 {
+    (n & !1).max(2)
+}
+
+pub(super) fn display_size(video: &Value) -> (u32, u32) {
+    let mut width = number(&video["width"]);
+    let mut height = number(&video["height"]);
+    if let Some((num, den)) = text(&video["sample_aspect_ratio"]).split_once(':')
+        && let (Ok(num), Ok(den)) = (num.parse::<u32>(), den.parse::<u32>())
+        && num > 0
+        && den > 0
+    {
+        width = (u64::from(width) * u64::from(num) / u64::from(den)).min(u32::MAX as u64) as u32;
+    }
+    if video["side_data_list"].as_array().is_some_and(|list| {
+        list.iter().any(|side| {
+            side["rotation"]
+                .as_i64()
+                .is_some_and(|r| r.rem_euclid(180) == 90)
+        })
+    }) {
+        std::mem::swap(&mut width, &mut height);
+    }
+    (width, height)
+}
+
+fn default_rate(height: u32) -> u32 {
+    match height {
+        0 => 160,
+        1..=240 => 600,
+        241..=360 => 1100,
+        361..=480 => 1800,
+        481..=720 => 3500,
+        721..=1080 => 6000,
+        _ => 12000,
+    }
+}
+
+pub(super) fn text_subtitle(codec: &str) -> bool {
+    matches!(
+        codec,
+        "subrip" | "ass" | "ssa" | "webvtt" | "mov_text" | "text"
+    )
+}
+
+pub(super) fn bitmap_subtitle(codec: &str) -> bool {
+    matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle")
+}
+
+pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'static str> {
+    let max_channels = p.max_channels.unwrap_or(match p.preset {
+        Preset::Portable => 2,
+        Preset::Native => 8,
+    });
+    if !(1..=32).contains(&max_channels)
+        || p.direct_formats.as_ref().is_some_and(|formats| {
+            formats.len() > 48 || formats.iter().any(|name| name.len() > 64)
+        })
+        || p.max_opus_channels.is_some_and(|n| !(1..=32).contains(&n))
+        || p.max_sample_rate
+            .is_some_and(|n| !(8000..=1_536_000).contains(&n))
+        || p.max_bit_depth.is_some_and(|n| !(8..=64).contains(&n))
+        || [p.max_width, p.max_height]
+            .into_iter()
+            .flatten()
+            .any(|n| !(64..=8192).contains(&n))
+        || p.max_kbps.is_some_and(|b| !(64..=200000).contains(&b))
+    {
+        return Err("invalid_profile");
+    }
+    let streams = probe["streams"].as_array().ok_or("not_playable")?;
+    let video = select(streams, "video", None)?;
+    let audio = select(streams, "audio", p.audio_stream)?;
+    if video.is_none() && audio.is_none() {
+        return Err("not_playable");
+    }
+    let v = video.unwrap_or(&Value::Null);
+    let a = audio.unwrap_or(&Value::Null);
+    let sub = subtitle(streams, p, a)?;
+    let fmt = &probe["format"];
+    let container = match text(&fmt["format_name"]).split(',').next().unwrap_or("") {
+        "mov" => "mp4",
+        "matroska" if extension.eq_ignore_ascii_case("webm") => "webm",
+        "matroska" => "mkv",
+        c => c,
+    };
+    let duration = text(&fmt["duration"]).parse::<f64>().unwrap_or_default();
+    let kbps = rate(&fmt["bit_rate"]);
+    let vc = text(&v["codec_name"]);
+    let ac = text(&a["codec_name"]);
+    let pixel = text(&v["pix_fmt"]);
+    let transfer = text(&v["color_transfer"]);
+    let pq_or_hlg = matches!(transfer, "smpte2084" | "arib-std-b67");
+    let dolby = v["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|side| side["dv_profile"].as_u64()))
+        .or_else(|| matches!(text(&v["codec_tag_string"]), "dvh1" | "dvhe" | "dva1" | "dvav").then_some(0));
+    let hdr = pq_or_hlg || dolby.is_some();
+    let local_map = matches!(p.preset, Preset::Native)
+        && p.client_tone_mapping
+        && !p.hdr
+        && pq_or_hlg
+        && dolby.is_none();
+    let high = text(&v["bits_per_raw_sample"])
+        .parse::<u32>()
+        .is_ok_and(|n| n > 8)
+        || ["10", "12", "14", "16", "48", "64"]
+            .iter()
+            .any(|d| pixel.contains(d));
+    let (width, height) = display_size(v);
+    let channels = number(&a["channels"]);
+    let max_channels = if ac == "opus" {
+        max_channels.min(p.max_opus_channels.unwrap_or(max_channels))
+    } else {
+        max_channels
+    };
+    let hz = positive(&a["sample_rate"]);
+    let lower_rate = p
+        .max_sample_rate
+        .is_some_and(|max| hz.is_some_and(|n| n > max));
+    let lower_depth = p
+        .max_bit_depth
+        .is_some_and(|max| bit_depth(a).is_some_and(|n| n > max));
+    let deinterlace = matches!(text(&v["field_order"]), "tt" | "bb" | "tb" | "bt");
+    let limit_rate = p.max_kbps.is_some_and(|b| kbps.is_none_or(|n| n > b));
+    let video_supports = |codec| supports(&p.video_codecs, p.video_codecs(), codec);
+    let audio_supports = |codec| supports(&p.audio_codecs, p.audio_codecs(), codec);
+
+    let mut reasons = Vec::new();
+    let mut transcode = false;
+    for (condition, reason) in [
+        (video.is_some() && p.decoder_failed, "decoder_failed"),
+        (video.is_some() && !video_supports(vc), "video_codec"),
+        (hdr && !p.hdr && !local_map, "hdr"),
+        (dolby.is_some() && !p.dolby_vision, "dolby_vision"),
+        (
+            high && !p.ten_bit.unwrap_or(matches!(p.preset, Preset::Native)),
+            "bit_depth",
+        ),
+        (
+            vc == "h264"
+                && matches!(p.preset, Preset::Portable)
+                && !high
+                && !matches!(pixel, "" | "yuv420p" | "yuvj420p"),
+            "pixel_format",
+        ),
+        (
+            p.max_height.is_some_and(|h| h < height) || p.max_width.is_some_and(|w| w < width),
+            "resolution",
+        ),
+        (video.is_some() && limit_rate, "bitrate"),
+    ] {
+        if condition {
+            reasons.push(reason.into());
+            transcode = true;
+        }
+    }
+    let passthrough = audio.is_some()
+        && p.accepts_passthrough(ac)
+        && channels <= max_channels
+        && !lower_rate
+        && !lower_depth;
+    let audio_compatible = audio.is_none()
+        || ((audio_supports(ac) || passthrough)
+            && channels <= max_channels
+            && !lower_rate
+            && !lower_depth);
+    // Portable players cannot reliably select a non-default stream from
+    // the original container. The converted stream carries just the selected track.
+    let alternate_audio = p.intent_tracks
+        && matches!(p.preset, Preset::Portable)
+        && audio.is_some_and(|track| select(streams, "audio", None).ok().flatten() != Some(track));
+    let format_mismatch = video.is_some() && p.direct_formats.as_ref().is_some_and(|formats| {
+        let combination = format!("{container}/{vc}/{ac}");
+        !formats.contains(&combination)
+    });
+    for (condition, reason) in [
+        (
+            !supports(&p.containers, p.containers(), container),
+            "container",
+        ),
+        (
+            audio.is_some() && !audio_supports(ac) && !passthrough,
+            "audio_codec",
+        ),
+        (alternate_audio, "audio_track"),
+        (format_mismatch, "browser_format"),
+        (channels > max_channels, "channels"),
+        (lower_rate, "audio_sample_rate"),
+        (lower_depth, "audio_bit_depth"),
+        (video.is_none() && limit_rate, "bitrate"),
+    ] {
+        if condition {
+            reasons.push(reason.into());
+        }
+    }
+    let mut burn_subtitle = false;
+    let mut subtitle_vtt = p.external_subtitle.is_some();
+    if let Some(s) = sub {
+        let codec = text(&s["codec_name"]);
+        let direct_subtitle = reasons.is_empty()
+            && p.renders_subtitle(codec)
+            && p.subtitle_delivery != SubtitleDelivery::Cues;
+        if !direct_subtitle {
+            if text_subtitle(codec) {
+                subtitle_vtt = true;
+            } else if bitmap_subtitle(codec) && video.is_some() {
+                burn_subtitle = true;
+                transcode = true;
+                reasons.push("subtitle_burn".into());
+            } else {
+                return Err("unsupported_subtitle");
+            }
+        }
+    }
+    let direct = reasons.is_empty();
+    // The local path only applies to an original file. Converted video
+    // uses the same server tone mapping as an ordinary SDR client.
+    if local_map && !direct {
+        reasons.push("hdr".into());
+        transcode = true;
+    }
+    let fragmented = !direct
+        && p.hls == Some(false)
+        && p.fragmented_mp4
+        && video.is_some()
+        && supports(&p.containers, p.containers(), "mp4");
+    if !direct && !fragmented && !p.hls.unwrap_or(true) {
+        return Err("no_compatible_output");
+    }
+    // A copy from an arbitrary input offset can expose frames from the
+    // preceding keyframe. Decode pre-roll and start a fresh GOP on a seek.
+    if fragmented && p.stream_start_ms > 0 && !transcode {
+        transcode = true;
+        reasons.push("precise_seek".into());
+    }
+    if !direct && !(0.05..=172800.0).contains(&duration) {
+        return Err("unknown_duration");
+    }
+    if !direct
+        && video.is_some()
+        && (vc != "h264" || !matches!(pixel, "" | "yuv420p" | "yuvj420p") || hdr || deinterlace)
+        && !transcode
+    {
+        transcode = true;
+        reasons.push(
+            if fragmented {
+                "mp4_video_format"
+            } else {
+                "hls_video_format"
+            }
+            .into(),
+        );
+    }
+    // AAC and MP3 are the portable MPEG-TS formats. AC-3 and E-AC-3
+    // can also be copied for clients that declare receiver passthrough.
+    let hls_passthrough = passthrough && matches!(ac, "ac3" | "eac3") && p.max_kbps.is_none();
+    let mut copy_audio = direct
+        || audio.is_none()
+        || hls_passthrough
+        || (audio_compatible && matches!(ac, "aac" | "mp3") && !limit_rate);
+    if fragmented && audio.is_some() && p.direct_formats.as_ref().is_some_and(|formats| {
+        !formats.contains(&format!("mp4/h264/{ac}"))
+    }) {
+        copy_audio = false;
+    }
+    if !direct && video.is_some() && !copy_audio && p.max_kbps.is_some() && !transcode {
+        transcode = true;
+        reasons.push("bitrate".into());
+    }
+    if transcode
+        && audio.is_some()
+        && !hls_passthrough
+        && (audio_supports("aac") || p.max_kbps.is_some())
+    {
+        copy_audio = false;
+    }
+    if (transcode && !video_supports("h264"))
+        || (!copy_audio && (!audio_supports("aac") || p.bit_perfect))
+    {
+        return Err("no_compatible_output");
+    }
+    if fragmented && let Some(formats) = &p.direct_formats {
+        let output_audio = if copy_audio { ac } else { "aac" };
+        if !formats.contains(&format!("mp4/h264/{output_audio}")) {
+            return Err("no_compatible_output");
+        }
+    }
+    // The portable filter uses the PQ or HLG base layer. Profile 5 has no such layer.
+    if transcode && dolby.is_some_and(|profile| match profile {
+        7 => transfer != "smpte2084",
+        8 => !pq_or_hlg,
+        _ => true,
+    }) {
+        return Err("unsupported_dolby_vision");
+    }
+    let action = if direct {
+        Action::Direct
+    } else if transcode {
+        Action::Transcode
+    } else if copy_audio {
+        Action::Remux
+    } else {
+        Action::ConvertAudio
+    };
+
+    // Reserve room in a requested bandwidth limit for the transport stream.
+    let cap = p.max_kbps.map(|n| (n - 16) * 8 / 9);
+    let network_height = match cap {
+        Some(0..=440) => 240,
+        Some(441..=850) => 360,
+        Some(851..=1600) => 480,
+        Some(1601..=3000) => 720,
+        Some(3001..=6000) => 1080,
+        _ => 2160,
+    };
+    let (width_cap, height_cap) = if hdr && transcode { (1920, 1080) } else { (3840, 2160) };
+    let scale = (f64::from(p.max_width.unwrap_or(width_cap).min(width_cap)) / f64::from(width.max(1)))
+        .min(
+            f64::from(p.max_height.unwrap_or(height_cap).min(height_cap).min(network_height))
+                / f64::from(height.max(1)),
+        )
+        .min(1.0);
+    let target_height = if height > 0 {
+        even((f64::from(height) * scale).floor() as u32)
+    } else {
+        0
+    };
+    let target_width = if width > 0 {
+        even((f64::from(width) * scale).floor() as u32)
+    } else {
+        0
+    };
+    let budget = default_rate(target_height).min(cap.unwrap_or(u32::MAX));
+    let mut plan = Plan {
+        output: Some(PlaybackOutput {
+            container: if direct {
+                container
+            } else if fragmented {
+                "fmp4"
+            } else {
+                "mpegts"
+            }
+            .into(),
+            video_codec: video.map(|_| vc.to_owned()),
+            audio_codec: audio.map(|_| if copy_audio { ac } else { "aac" }.to_owned()),
+            width: video.map(|_| number(&v["width"])),
+            height: video.map(|_| number(&v["height"])),
+            channels: audio.map(|_| {
+                if copy_audio {
+                    channels
+                } else {
+                    channels.min(max_channels).clamp(1, 2)
+                }
+            }),
+            kbps: match action {
+                Action::Direct => kbps,
+                Action::ConvertAudio if video.is_none() => Some(budget),
+                _ => None,
+            },
+        }),
+        action,
+        stream_start_ms: if fragmented { p.stream_start_ms } else { 0 },
+        reasons,
+        duration_ms: (duration * 1000.).round() as u64,
+        video: video.map(|s| number(&s["index"])),
+        audio: audio.map(|s| number(&s["index"])),
+        subtitle: sub.map(|s| number(&s["index"])),
+        subtitle_vtt,
+        subtitle_delivery: p.subtitle_delivery,
+        external_subtitle: p.external_subtitle.clone(),
+        container: container.into(),
+        video_codec: vc.into(),
+        audio_codec: ac.into(),
+        copy_audio,
+        audio_sample_rate: if copy_audio || (video.is_some() && p.max_sample_rate.is_none()) {
+            None
+        } else {
+            let limit = p.max_sample_rate.unwrap_or(96000).min(hz.unwrap_or(48000));
+            [
+                96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
+            ]
+            .into_iter()
+            .find(|rate| *rate <= limit)
+        },
+        passthrough: copy_audio && (direct && passthrough || hls_passthrough),
+        width: target_width,
+        height: target_height,
+        kbps: budget,
+        channels: channels.min(max_channels).clamp(1, 2),
+        tone_map: hdr && transcode,
+        client_tone_mapping: local_map && direct,
+        deinterlace,
+        burn_subtitle,
+        workload: format!(
+            "video/{vc}/{pixel}/{width}x{height}/{transfer}/{}/deinterlace={deinterlace}/tone={}/sub={}/{ac}/{channels}ch",
+            text(&v["avg_frame_rate"]), hdr && transcode,
+            sub.filter(|_| burn_subtitle).map_or("off", |s| text(&s["codec_name"]))
+        ),
+        adaptive: p.adaptive && !fragmented,
+        renditions: Vec::new(),
+    };
+    if transcode {
+        if budget < 256 {
+            return Err("bitrate_too_low");
+        }
+        plan.transcode();
+    }
+    Ok(plan)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn use_cheapest_compatible_path() {
+        let mut probe = json!({"format":{"format_name":"mov,mp4","duration":"181","bit_rate":"4500000"},"streams":[
+            {"codec_type":"video","index":0,"codec_name":"h264","height":1080,"pix_fmt":"yuv420p"},
+            {"codec_type":"audio","index":1,"codec_name":"aac","channels":2}]});
+        let p = Profile::default();
+        assert_eq!(decide(&probe, &p, "mkv").unwrap().action, Action::Direct);
+        probe["format"]["format_name"] = json!("matroska,webm");
+        assert_eq!(decide(&probe, &p, "mkv").unwrap().action, Action::Remux);
+        probe["streams"][1]["codec_name"] = json!("dts");
+        assert_eq!(
+            decide(&probe, &p, "mkv").unwrap().action,
+            Action::ConvertAudio
+        );
+        probe["streams"][0]["color_transfer"] = json!("smpte2084");
+        let plan = decide(&probe, &p, "mkv").unwrap();
+        assert!(plan.tone_map && plan.action == Action::Transcode && !plan.copy_audio);
+        assert!(
+            decide(
+                &probe,
+                &Profile {
+                    audio_stream: Some(0),
+                    ..p
+                },
+                "mkv"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn preserve_hdr_only_for_a_compatible_direct_player() {
+        let probe = json!({"format":{"format_name":"mov,mp4","duration":"22","bit_rate":"10000000"},"streams":[
+            {"codec_type":"video","index":0,"codec_name":"hevc","width":3840,"height":2160,
+             "pix_fmt":"yuv420p10le","color_transfer":"smpte2084"}]});
+        let native: Profile =
+            serde_json::from_value(json!({"preset": "native", "hdr": true})).unwrap();
+        let direct = decide(&probe, &native, "mp4").unwrap();
+        assert_eq!(direct.action, Action::Direct);
+        assert!(!direct.tone_map);
+        let client = Profile {
+            hdr: false,
+            client_tone_mapping: true,
+            ..native.clone()
+        };
+        let local = decide(&probe, &client, "mp4").unwrap();
+        assert_eq!(local.action, Action::Direct);
+        assert!(local.client_tone_mapping && !local.tone_map);
+        for fallback in [
+            Profile {
+                max_width: Some(1280),
+                ..client.clone()
+            },
+            Profile {
+                ten_bit: Some(false),
+                ..client.clone()
+            },
+            Profile {
+                preset: Preset::Portable,
+                ..client
+            },
+        ] {
+            let plan = decide(&probe, &fallback, "mp4").unwrap();
+            assert!(plan.tone_map && !plan.client_tone_mapping);
+            assert_eq!(plan.action, Action::Transcode);
+        }
+        let mapped = decide(
+            &probe,
+            &Profile {
+                max_width: Some(1920),
+                max_kbps: Some(4000),
+                adaptive: true,
+                ..native
+            },
+            "mp4",
+        )
+        .unwrap();
+        assert!(mapped.tone_map);
+        assert_eq!(mapped.action, Action::Transcode);
+        assert_eq!(mapped.renditions.len(), 3);
+        assert!(
+            mapped
+                .renditions
+                .iter()
+                .all(|r| r.width <= 1920 && r.bandwidth() <= 4_000_000)
+        );
+    }
+
+    #[test]
+    fn remux_compatible_audio_without_requiring_aac() {
+        let probe = json!({"format":{"format_name":"matroska","duration":"22","bit_rate":"128000"},
+            "streams":[{"codec_type":"audio","index":0,"codec_name":"mp3","channels":2}]});
+        let profile: Profile = serde_json::from_value(json!({"audio_codecs": ["mp3"]})).unwrap();
+        assert_eq!(
+            decide(&probe, &profile, "mkv").unwrap().action,
+            Action::Remux
+        );
+        let limited = Profile {
+            max_kbps: Some(100),
+            ..profile
+        };
+        assert_eq!(
+            decide(&probe, &limited, "mkv").unwrap_err(),
+            "no_compatible_output"
+        );
+    }
+
+    #[test]
+    fn plans_text_and_bitmap_differently_for_direct_and_hls() {
+        let probe = json!({"format":{"format_name":"matroska","duration":"12"},
+        "streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720},
+            {"index":1,"codec_type":"subtitle","codec_name":"ass"},
+            {"index":2,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"}
+        ]});
+        let make = |params| {
+            decide(
+                &probe,
+                &serde_json::from_value::<Profile>(params).unwrap(),
+                "mkv",
+            )
+            .unwrap()
+        };
+        let direct_web =
+            make(json!({"containers":["mkv"],"subtitle_codecs":[],"subtitle_stream":1}));
+        assert_eq!(direct_web.action, Action::Direct);
+        assert!(direct_web.subtitle_vtt && !direct_web.burn_subtitle);
+        let native = make(json!({"preset":"native","subtitle_stream":2}));
+        assert_eq!(native.action, Action::Direct);
+        assert!(!native.subtitle_vtt && !native.burn_subtitle);
+        let native_hls = make(json!({"preset":"native","containers":["mp4"],"subtitle_stream":2}));
+        assert_eq!(native_hls.action, Action::Transcode);
+        assert!(native_hls.burn_subtitle && !native_hls.subtitle_vtt);
+        let native_text_hls =
+            make(json!({"preset":"native","containers":["mp4"],"subtitle_stream":1}));
+        assert_eq!(native_text_hls.action, Action::Remux);
+        assert!(native_text_hls.subtitle_vtt);
+    }
+
+    #[test]
+    fn passes_declared_receiver_codecs_within_channel_limits() {
+        let probe = json!({"format":{"format_name":"matroska","duration":"12"},
+            "streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1280,"height":720},
+                       {"index":1,"codec_type":"audio","codec_name":"ac3","channels":6}]});
+        let make = |params| {
+            decide(
+                &probe,
+                &serde_json::from_value::<Profile>(params).unwrap(),
+                "mkv",
+            )
+            .unwrap()
+        };
+        let direct = make(json!({"preset":"native","audio_codecs":["aac"],"passthrough":["ac3"]}));
+        assert_eq!(direct.action, Action::Direct);
+        assert!(direct.passthrough);
+        let copy = make(
+            json!({"preset":"native","audio_codecs":["aac"],"passthrough":["ac3"],"containers":["mp4"]}),
+        );
+        assert_eq!(copy.action, Action::Remux);
+        assert!(copy.passthrough);
+        let convert = make(
+            json!({"preset":"native","max_channels":2,"audio_codecs":["aac"],"passthrough":["ac3"]}),
+        );
+        assert_eq!(convert.action, Action::ConvertAudio);
+        assert!(!convert.passthrough);
+    }
+}

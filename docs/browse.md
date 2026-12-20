@@ -1,0 +1,326 @@
+# Browse the catalog
+
+Browse accessible media without loading the complete catalog.
+Send the bearer token from [a client session](client.md) with each request.
+
+## Contract
+
+### Views
+
+| Request | What to render |
+| --- | --- |
+| `GET /v1/browse?view=home` | Granted libraries, catalog counts, featured titles, ratings, progress and recent shelves |
+| `GET /v1/browse?view=dashboard&group=tv` | Ordered TV and anime sections, recent activity and library destinations |
+| `GET /v1/browse?view=library&group=movies&sort=added` | Recent films across libraries |
+| `GET /v1/browse?view=library&group=tv&library_id=UUID` | One granted TV or anime library |
+| `GET /v1/browse?view=search&q=dr%20peacock` | A [search overview](#search) with a preview and count for each group |
+| `GET /v1/browse?view=search&q=dr%20peacock&group=albums` | One page of matching albums |
+| `GET /v1/browse?view=detail&id=UUID` | A local item, its children and available cached relationships |
+| `GET /v1/browse?view=person&person=PERSON_ID` | Titles in the user's libraries that credit this person |
+| `GET /v1/browse?view=saved` | The account's saved titles |
+| `GET /v1/browse?view=lists` | My list and named lists with visible totals, cover IDs and destinations |
+| `GET /v1/browse?view=saved&list=KEY` | Accessible titles from one named list, with the same filters and sorts |
+| `GET /v1/browse?view=music` | Music totals, available actions, ordered shelves and sidebar artists |
+| `GET /v1/browse?view=facets&group=movies&field=director` | Director choices with title counts for the selected group |
+| `GET /v1/browse?view=playlist&list=loved` | Loved tracks, most recent first. Supply a playlist ID for a saved playlist. |
+| `GET /v1/browse?view=shuffle&group=songs` | A bounded selection of tracks |
+
+Each key in `shelves` holds an ordered array of local item IDs.
+Look up their display records in `items`. A returned track can have an album and artist in that array.
+Only the members of the selected shelf belong in its row.
+Use `results` for library pages, the specified shelf for each search section, and `children` for item details.
+Read `people` for credited names, photos and accessible title counts.
+Use `sidebar_artists` on Home for recently played artists followed by new additions. The server removes duplicates.
+The Continue shelf has one entry per active series, plus unfinished films, books, and audiobooks.
+After an episode finishes, its series stays on the shelf with the next regular episode.
+The server orders entries by latest qualifying activity and returns up to 24.
+An unfinished video qualifies after one second. A completed series leaves the shelf.
+Hiding an episode hides the series without losing its position. The next changed playback position restores it.
+Read the [progress contract](client.md#progress-and-next-episode) before drawing progress or choosing Play.
+Use the [audiobook chapter](client.md#audiobook-chapters-and-progress) and [reader](client.md#reader-progress) fields for reading.
+
+Use `group` to select `movies`, `tv`, `series`, `anime`, `music`, `albums`, `songs`, `books`, or `audiobooks`.
+The `tv` group includes anime. Use `series` for television alone.
+Use `library_id` to select one granted library.
+For an artist's tracks, use `group=songs&sort=sequence&id=UUID`.
+Use the album ID in the same query to play one album in sequence.
+The server sets `album_playback` on tracks in this sequence and on direct children of an album detail request.
+This flag selects album gain and preserves album transitions. A track in a mix can have a parent album without this flag.
+Use `sort=shuffle` on a playlist for a single random selection of up to 100 tracks.
+For a whole-library shuffle, the server selects a random starting ID and shuffles a limited set of playable tracks.
+It can wrap to the start of the index. A shuffle response has no continuation.
+
+### Search
+
+Send `view=search` and the search text in `q`. An empty query or punctuation alone returns no matches.
+Each word must match part of the indexed text. Case, punctuation and accents do not affect a match.
+For example, `dr peacock` finds `Dr. Peacock`. The server ranks exact title matches first.
+An album match also returns the artist in the Artists group.
+
+Omit `group` or send `all` for the overview. Render `search.filters` and `search.sections` in the order supplied.
+Each nonempty group has a section. Each preview contains up to 12 results, independent of the other groups.
+Use `section.title`, `section.layout` and `section.total` for presentation.
+Use `search.total` for the sum of all section totals. A matching artist and album each count once.
+The `items` array also contains parents for navigation.
+
+| Group | Layout | Results |
+| --- | --- | --- |
+| `movies`, `series`, `anime`, `books` | `posters` | Movies, TV series, anime or books |
+| `episodes` | `episodes` | TV and anime episodes |
+| `music` | `artists` | Artists |
+| `albums` | `albums` | Albums |
+| `songs` | `tracks` | Tracks |
+| `audiobooks` | `audiobooks` | Audiobooks |
+| `people` | `people` | People with credits in accessible titles |
+| `collections` | `collections` | Collection names, visible membership counts and library destinations |
+
+For people, read the `people` array. The shelf is null.
+For collections, read `search.collections`. Use `cover_item_id` for artwork and `more` to open the full collection.
+Each collection appears once per destination group. TV includes anime.
+The query matches a visible collection name. The count includes all visible members of that collection in the destination.
+For other layouts, look up each ID from `shelves[section.shelf]` in `items`.
+When `section.more` has a value, send its fields to the browse route to open the full group.
+This request preserves the query, library scope and sort.
+Use the returned `next_offset` to request the next page of this group.
+The overview does not accept a nonzero offset.
+
+Sort by `newest`, `oldest`, `title`, `added` or `rating`. The default is `newest`.
+For people, `title` sorts by name. Other sorts use their latest, earliest, most recently added or highest rated matching credit.
+After a grant change, discard old results and request the overview again.
+
+### My list and named lists
+
+Use `view=lists` for the list directory. Each entry has `id`, `title`, `total`, `cover_item_id` and `more`.
+My list has a null ID. Empty lists have no cover. Use `next_offset` to read more lists.
+Send the fields in `more` to open the list. Include `library_id` to restrict the directory and its links to one library.
+
+The first saved page includes `saved.filters`, `saved.sorts` and `saved.sections` in display order.
+Use the filter's `more` query when switching groups. It retains the list, scope, facets, direction and random seed.
+Use the section's `shelf` for the grid and the page's `total` for its count.
+The mixed grid includes books and audiobooks. `series` selects TV alone. `tv` includes anime. `anime` selects anime alone.
+The server counts each visible ID once. It returns `404` for another account's list or a lost library grant.
+
+Named list links request `sort=manual`. This preserves the first position of each visible title in the profile.
+An omitted sort retains descending year order. `added` refers to the catalog addition date.
+The `saved.empty` values are `empty`, `no_matches`, `no_grants` and null.
+Continue to send edits and Undo through the profile operations. Refresh the page when the profile changes.
+
+### Music and reading
+
+Use `music.sections` in order. Each section supplies a shelf, a count and a scoped library query in `more`.
+Read `music.artists`, `music.albums` and `music.songs` for totals. Read `sidebar_artists` for up to four artist links.
+Offer Shuffle when `music.shuffle` is true. Use `music.radio_seed` for My Radio when present.
+The music service still selects mixes and queues.
+
+Book and audiobook detail pages include `reading`. Use `reading.primary` with the item's `reader` or `next` chapter.
+The actions are `read`, `continue`, `play`, `resume` and `replay`. Null means unavailable.
+Use `reading.restart` for restart availability. `reading.sections` excludes the open title and returns up to 12 other titles per shelf.
+
+### Podcasts and radio
+
+Add `browse=true` to the first page of `GET /v1/podcasts` or `GET /v1/radio`.
+The existing `items` and `next_offset` fields keep their paging rules.
+The account can store 64 shows and 128 stations.
+
+Read `podcasts.subscriptions` for show IDs and `podcasts.in_progress` and `podcasts.unplayed` for counts across subscriptions.
+Each preview includes `podcast_id` and an `episode` with progress.
+`continuing` returns up to 12 started episodes. `latest` returns up to six unfinished episodes.
+The show detail supplies `primary`, `next_episode` and `unplayed_count`. The primary action is `play`, `resume` or null.
+Use `filter=all`, `played`, `unplayed` or `in_progress` on `GET /v1/podcasts/{id}/episodes`. The server filters before paging.
+
+Read `radio.total`, `radio.favorites` and `radio.genres` for the station count and ordered groups.
+Each entry in `radio.actions` supplies the station ID, stream availability in `listen` and up to 12 related station IDs.
+
+### Home
+
+For `view=home`, render `home.hero` in order and use `home.sections` for the rows below it.
+The server applies the account's `homeRows` preference.
+It omits hidden and empty shelves and appends any new rows missing from an older preference.
+The Books preference also controls the Audiobooks row.
+A change to these settings changes the content revision for this account.
+
+Each section has an `id`, a `title`, a `layout` and a full `total`.
+Use `shelves[section.shelf]` for the visible items in a `continue`, `posters`, `squares` or `ranked` row.
+The server limits row lengths. For a non-null `more`, open the library view with the supplied `group` and `sort`.
+For a `summary` row, use `home.summary`. The series count includes anime. The next episode uses `up_next_id`.
+
+| `home.empty` | Action |
+| --- | --- |
+| `no_grants` | Request library access. |
+| `no_titles` | Check the library scan. |
+| `all_hidden` | Open the Home row settings. |
+| `null` | Show the returned content. |
+
+### Section dashboards
+
+Request `view=dashboard` with `group=movies`, `tv` or `books`. Set `library_id` for a single library.
+Use library IDs for navigation and names for display. The response includes all granted libraries in the group.
+The TV group includes anime. The Books group includes audiobooks.
+
+Render the root IDs in `dashboard.hero` and the counts in `dashboard.summary`.
+The count in `titles` excludes audiobooks. The separate `audiobooks` count includes them.
+Read `dashboard.empty` for `no_grants` and `no_titles`.
+Use the returned `dashboard.sections` order and each section's `layout`, `title`, `total` and `shelf`.
+Send the fields in `more` to the browse route for a complete list. Omit null fields.
+
+Each Continue row has its own limit of 24. A TV entry identifies the next episode and includes its season and series in `items`.
+Suggestions match genres from recent activity. Without a match, the server shows rated titles that the account has not started.
+For multiple libraries of the same type, the server includes up to 24 individual rows of 12 titles.
+
+The Collections row uses `dashboard.collections`. Each entry includes the collection ID, name, visible count and a `more` query.
+Look up `cover_item_id` in `items` for artwork.
+
+For Roulette, send the fields in `dashboard.roulette` to the browse route.
+The server excludes started and completed titles. Any episode activity, including specials, excludes its series.
+If the field is null, hide the action. If access or progress changes before selection, the result can be empty.
+
+### Video details
+
+Request `GET /v1/browse?view=detail&id=UUID` for a movie, TV series, anime, season or episode.
+Set `library_id` to restrict the page and its links to one library.
+Use `detail.item_id` to find the requested record in `items`.
+The server can return a play target outside the current page of episodes.
+
+Use `detail.primary.action` for the Play, Resume or Replay button. Hide the button when `primary` is null.
+The target has an `item_id`, a `position_ms` and optional episode fields `season` and `number`.
+Omit the time label if `position_ms` is null. A movie can resume in a later part without a known total position.
+Send the requested record to [video playback intent](client.md#video-playback-intent) so the server checks the latest progress and access.
+Use `start` for Replay and `resume` for Play or Resume.
+
+Render `detail.sections` in order. Each section has a title, layout, total, shelf and optional `more` query.
+Send that query to the browse route without null fields. For another page of episodes, append the returned shelf in order.
+Use `detail.previous_id` and `detail.next_id` to navigate between seasons or between episodes.
+
+| Layout | Data |
+| --- | --- |
+| `seasons` | Read season IDs from `shelves.children`. Open a season to read its episodes. |
+| `episodes` | Read `shelves[section.shelf]`. A single season with up to 200 episodes uses `previews` on the series page. |
+| `cast` | Read `details.cast` on the requested item. |
+| `extras` | Read `details.clips` on the requested item. |
+| `posters` | Read `shelves[section.shelf]` for collection members, other directing or creator credits, or related titles. |
+
+Collection members appear in release year order. The director row links to the person's complete visible credits.
+The related row preserves the order of local matches from Heya Metadata and removes duplicates.
+If there are no local matches, the server ranks other titles by shared genres and rating.
+Each poster row contains at most 16 titles.
+
+### Restore a queue
+
+Send up to 100 queue IDs or [music mix](sonic.md) tracks to `POST /v1/browse/resolve` as `{"ids":["UUID"]}`.
+Read `shelves.results` for the requested order, including repeated IDs. The server omits inaccessible entries.
+The `items` array includes display records and parents, such as a track's album and artist or an episode's season and series.
+For audiobook chapters, look up each ID in the optional `chapters` array. Each record contains the usual
+[chapter fields](client.md#audiobook-chapters-and-progress), `kind: "chapter"` and the book UUID in `parent_id`.
+The book is in `items`. Only the requested chapters appear, even for books with hundreds of chapters.
+Get a fresh playback session for the selected file.
+
+### Library and saved filters
+
+The server returns rows that satisfy every supplied filter.
+Use the identifiers from the `options` and facet responses.
+
+| Parameter | Values and source |
+| --- | --- |
+| `filter` | One quick filter from `options.filters` |
+| `genre`, `country`, `studio` | One indexed genre, country code, or studio from enrichment |
+| `year`, `decade` | One year or decade start such as `1990`. The library and enrichment supply years. |
+| `content_rating` | One certification from enrichment or a local override |
+| `collection` | One collection ID from enrichment |
+| `person` with `role` | A person ID and one role from `director`, `actor`, `writer`, or `producer` |
+| `q` | A title or search term |
+| `type` | A root row type from `options.types` |
+
+| Quick filter | Matches |
+| --- | --- |
+| `unwatched`, `in_progress`, `watched` | The current account's watch state. A series is watched when all available episodes are finished. |
+| `uhd` | A video stream at least 3,800 pixels wide or 2,160 pixels tall |
+| `hdr`, `dolby_vision`, `hdr10_plus` | Probe evidence for high dynamic range (HDR) and its formats |
+| `atmos` | An audio stream with an Atmos profile |
+| `unmatched` | An enrichment result that found no match or needs a selection |
+| `duplicates` | Multiple active source files at the same item position |
+
+### Library and saved sorts
+
+Set `sort` to one of the following fields.
+Set `order` to `asc` or `desc`.
+The server puts missing values last and breaks ties by item ID in the selected direction.
+
+| Sort | Source |
+| --- | --- |
+| `title` | The metadata sort title or the display title with a leading “The,” “A,” or “An” removed |
+| `year`, `release` | The indexed year and enrichment release date |
+| `rating`, `critic_rating`, `audience_rating` | Enrichment ratings on a common scale. IMDb takes precedence for the general rating. |
+| `content_rating` | The certification label |
+| `duration` | Probe duration or enrichment runtime |
+| `resolution`, `bitrate` | Highest available resolution and container bitrate from probes |
+| `added` | The date when the server added the title to the browse index |
+| `progress`, `viewed` | The current account's completion fraction and latest progress timestamp |
+| `random` | A stable order for the integer `seed`. Reuse the seed across pages. |
+| `plays` | Number of qualifying plays by this account. Albums and artists include all their visible tracks. |
+
+`newest` and `oldest` are aliases for `year` with descending and ascending defaults.
+
+### First page and facets
+
+Read `total` on the first library or saved page for the count after all filters.
+When sorted by title, `letters` contains `{letter, offset}` in result order.
+The offset is the zero-based row where that letter starts.
+The title index folds accents and groups digit and symbol titles under `#`.
+
+`options` describes the granted group or library before active filters and list membership.
+Its `filters` contains `{id, count}` entries with positive counts.
+Its `fields` and `sorts` contain identifiers with data.
+Its `types` contains `{id, label}` entries for the available root view.
+
+Use `view=facets` with the same `group` and `library_id` to list values for a field.
+Use `field` with `genre`, `year`, `decade`, `content_rating`, `collection`, `director`, `actor`, `writer`, `producer`, `country`, or `studio`.
+Optional `q` narrows labels with case and accents folded.
+The response contains `values` with `{id, label, count}` entries and a `next_offset`.
+Labels sort alphabetically. Years and decades sort newest first. People sort by descending title count, then by name.
+
+### Item fields
+
+| Fields in `items` | Meaning |
+| --- | --- |
+| `added_at`, `viewed_at` | Index addition time and the current account's latest progress time in ISO 8601 format |
+| `content_rating` | The enrichment certification or local override |
+| `duration_ms`, `runtime_minutes` | Source duration or known runtime, and enrichment runtime in minutes |
+| `resolution` | A video size label such as `2160p` |
+| `hdr`, `dolby_vision`, `hdr10_plus`, `atmos` | True when the active probes contain evidence for the format |
+| `watch_state`, `position`, `unit`, `finished` | The current account's watch state and saved position |
+| `next` | The selected episode or audiobook chapter and its resume position |
+| `reader`, `locator` | The selected document source and the account's saved EPUB position |
+| `rating`, `ratings` | The general numeric rating and the available provider ratings |
+
+## Defaults
+
+The library opens in ascending title order.
+Saved titles open in descending year order.
+Title and content rating default to ascending. Other sorts default to descending.
+The default random seed is zero.
+
+Start at offset zero. Pass `next_offset` as `offset` in the next request.
+A null value means the end. Library, saved, search, and facet pages default to 60 entries and accept up to 100.
+Artist details page through 100 releases. Other detail pages return up to 200 children at once.
+A series preview can include one representative episode per season. Open a season for its episodes.
+
+## Failure modes
+
+A request for an inaccessible library returns `404`.
+An invalid filter, facet, or sort returns `400`.
+
+Compare the revision on Home with `GET /v1/browse/revision`.
+A changed `content` value indicates different library content. Reload the selected shelves.
+When `grants` changes, discard protected history and local image references and request a fresh catalog.
+Requests recheck grants independently. A revision is never an access token.
+
+## Source
+
+The index updates in the same transaction as inventory, probe, and metadata changes.
+The [database schema](../migrations/0001_heya.sql) defines the index and its update triggers.
+Existing film bundles can gain collection links on their next enrichment pass.
+The browse index uses the PostgreSQL `pg_trgm` and `unaccent` extensions.
+
+Run `make backend-test` for the regular disposable integration tests.
+Run `make backend-scale` for browse tests with 400,000 tracks and 50,000 films, plus enrichment and sonic search tests.
+These tests use generated data in disposable PostgreSQL containers.

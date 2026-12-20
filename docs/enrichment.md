@@ -1,0 +1,208 @@
+# Metadata enrichment and lookup recovery
+
+Heya links library items to the shared catalog. Administrators can inspect missing evidence, recover failed lookups, and select candidates without losing local edits.
+
+## Contract
+
+### Evidence and lookup identity
+
+The scanner prefers embedded music tags and uses path evidence when tags are insufficient.
+It accepts a track artist identifier for the album artist only when the credits agree.
+It checks sidecar (NFO) claims against independent names, years, and provider identifiers.
+Conflicting claims stay out of the lookup.
+
+Movies, series, and artists can use a title search when no identifier is available.
+The year and artist help rank results. They do not prove identity.
+For music, the scanner distinguishes MusicBrainz recording identifiers from release-track identifiers.
+A release group identifies the album. A release identifies a specific edition.
+Albums and tracks without identifiers wait for parent links.
+The server skips kinds outside the metadata client's supported list.
+
+The original scanner matched artists with release overlap, confidence thresholds, and optional fingerprints.
+It compared book titles and authors. This worker requires catalog support for each kind and explicit evidence for child bindings.
+It sends neither library paths nor local overrides.
+
+The local item keeps its scanner evidence, current request, and local edits separately.
+Unchanged evidence does not restart a request. Selecting a candidate replaces the current request and keeps the original evidence.
+An active request accepts a reply only for its intent or pending receipt.
+The worker rejects conflicting identifiers, incorrect record kinds, and older revisions in the same language.
+An explicit catalog reset permits a replacement revision after a restore.
+
+### Request completion and catalog publication
+
+The private completion feed settles lookups. A ready lookup can precede publication of optional fields.
+The public catalog feed schedules independent record reads as fields arrive.
+Each feed saves page effects and its cursor together.
+After a cursor reset, the worker captures the new head before reconciling local state.
+It checks up to eight due private receipts per pass.
+It also checks receipts more than 30 minutes overdue. A receipt still pending then stops with `receipt_timeout`.
+
+The worker keeps the saved edition during refresh. A failed refresh leaves the previous edition readable.
+A replacement with a different identifier or language waits for its first usable edition before switching the visible binding.
+A newer local intent cancels that replacement.
+
+### Child bindings
+
+The metadata worker processes parent scopes in libraries with enrichment enabled. A scope contains the children of one local item.
+The worker uses the parent's catalog ID and its saved relationship lists. File paths and local edits stay in the local database.
+
+| Local child | Required evidence |
+| --- | --- |
+| TV or anime season | A season link with the same season number. Season zero contains specials. |
+| Numbered episode | The same episode number in the matched season. A supplied title must agree. Compare absolute numbers when both sides supply one. |
+| Absolute-order episode | A published absolute placement in the matched series. The local absolute-order container keeps its local identity. |
+| Album | Exact title or catalog alias, compatible year, and a link from the matched artist. An available artist credit must agree. |
+| Recording | Exact title or catalog alias, artist credit, disc number, and track position in a linked edition. |
+
+Two different catalog IDs for the same evidence leave the child unresolved. Case and whitespace differences are allowed.
+A tagged MusicBrainz release can identify the edition within a matched release group.
+Otherwise the worker compares the saved track lists of its linked editions.
+Each published list under consideration must agree on the recording at the same disc and position.
+The worker rejects a conflicting artist or recording identifier, even when titles agree.
+For large release groups, use published track lists from the artist's discography. The worker checks that each edition belongs to the matched group.
+When the catalog has no published lists for the group, the worker narrows the linked editions by album title and date.
+It accepts either the local title or the matched group's title when comparing editions.
+A single artist credit in another language can match when both names appear in the saved artist record and the credit has the same MusicBrainz artist ID.
+A conflicting artist ID prevents the match even if the spelling agrees.
+Explicit album and recording IDs can also enter the regular lookup queue during a scan.
+The worker preserves existing matches, pending lookups, selections, and local edits.
+
+### Series identity
+
+AniDB can identify part of a series. Heya keeps that ID in the inventory.
+When the scanner has a TMDB, TVDB or TVmaze series ID, it uses series identifiers for the parent lookup.
+
+A provider can publish a title before its other identifiers arrive.
+For a scanner request with multiple IDs and an identity conflict, Heya checks the same evidence again after two minutes.
+If the conflict persists, Heya makes one final attempt after 15 minutes.
+Each attempt has a new request ID. A routine scan with unchanged evidence keeps the retry count.
+
+If a lookup returns one published series, Heya can verify it against the local TMDB and TVDB IDs.
+Both must match. Only a missing TVmaze ID may be absent from the published identifiers.
+Heya submits the confirmed identifiers for a new lookup and preserves the original evidence.
+A conflicting ID or multiple candidates require review.
+
+## Defaults
+
+Pending migration `0002_metadata_recovery.sql` enables automatic recovery of failed lookups, shared receipts, staged replacements, and resumable catalog reconciliation.
+The baseline keeps failed provider requests parked.
+After integration, the worker revisits up to 16 older parent scopes per pass.
+It follows changes to linked releases even when the release group keeps its revision.
+It processes up to 16 changed scopes per pass and reconciles up to 100 local snapshots per catalog reset pass.
+
+### Retry budget
+
+The worker admits up to 16 lookups per pass and limits pending bindings to 48.
+Equivalent requests can share one receipt. Their evidence, language, sections, and selection must agree.
+Each local item retains an independent retry count.
+
+| Condition | Worker action |
+| --- | --- |
+| Uncertain submission or failed status read | Keep the intent or receipt. Delay retries by 15, 60, then 300 seconds. |
+| Expired receipt or temporary provider outcome | Create a fresh intent with the current payload. Delay retries by 60, 300, then 900 seconds. |
+| Rate limit | Wait at least 300 seconds. Pause new submissions during the delay. |
+| HTTP 202 | Save the receipt. Wait at least the supplied `Retry-After` delay before polling it. |
+| Invalid response or ambiguous candidates | Stop automatic retries. Inspect the error or choose a candidate. |
+
+These retry paths share a budget of three retries per lookup.
+Submitting a request, polling a receipt, restarting the worker, and repeating an unchanged scan do not refill it.
+The worker records `retry_exhausted_<cause>` when it runs out.
+Operator retry, a new selection, or changed scanner evidence starts a new budget.
+The series identity checks use the separate limits above.
+
+The client exposes `Retry-After` on HTTP 202 only. It discards error response headers.
+Terminal lookup results contain no provider retry delay.
+The shared catalog can keep a failed provider generation parked across new lookups.
+Only the catalog operator can release that generation.
+
+### Parent backfill
+
+The backfill command queues eligible parents without a recorded job.
+
+```sh
+heya metadata backfill --library Music --limit 100
+```
+
+Set `HEYA_DATABASE_URL` to the backend database before running the command. Omit `--library` to include all libraries with enrichment enabled.
+The limit applies to parent scopes and accepts values from 1 to 1000. The command returns a JSON object with the number of scopes queued.
+Repeat the command until `queued` is zero. Each call skips scopes recorded by an earlier call or the worker.
+The command only writes local job rows. It needs no metadata URL or token.
+
+The metadata worker processes one scope and up to 32 siblings per sync pass.
+It pauses new scopes when 100 accessible snapshots are due or waiting for providers, or when the metadata service reports a full queue.
+The worker reads up to three snapshots concurrently. It applies the results in queue order.
+During a capacity delay, the worker continues to process receipts and saved display links.
+It reuses the saved list when the scope needs another pass and shares metadata snapshots across local items.
+
+When a record read returns HTTP 202, the worker stores the request ID with the snapshot.
+It waits for the server's retry delay and checks the receipt after a restart.
+While a provider is busy, the interval between status checks doubles up to five minutes.
+A longer `Retry-After` on the record request takes precedence.
+When the receipt is ready, the worker reads the record again.
+After integration, snapshot reads allow three temporary retries and up to 12 delayed status checks per receipt cycle.
+An expired receipt schedules a delayed record read within that budget.
+A missing or invalid record stops automatic polling until a catalog change or manual refresh.
+
+After a parent match or a new parent snapshot, the worker queues the next layer with unresolved children.
+A scan can also queue a scope when it adds or changes a child.
+
+`heya metadata sync` processes a pass when the metadata URL and token are configured.
+Its `hierarchy.scopes` and `hierarchy.bound` fields show the scopes processed and the new child bindings.
+Use `heya metadata cached ITEM_ID` to inspect a completed child binding and its snapshot.
+
+## Failure modes
+
+### Administrator recovery interface
+
+All routes require an administrator session. Use the local item identifier for `{id}`.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/admin/metadata?state=blocked` | Available items without a lookup row. `state=no_match` also includes these items. |
+| `GET /v1/admin/metadata?state=failed` | Failed requests, including exhausted budgets. Use `pending`, `queued`, or `needs_selection` for other states. |
+| `GET /v1/admin/metadata/{id}` | Current binding, candidates, attempts, due time, and separate refresh status. |
+| `POST /v1/admin/metadata/{id}/retry` | Send no body. Retry a failed, deleted, or unmatched request, renew choices, or reopen an eligible idle parent scope. |
+| `POST /v1/admin/metadata/{id}/select` | Send `{"choice":"<UUID>"}`. Use the candidate token when present. Otherwise use the catalog identifier. |
+| `POST /v1/admin/metadata/{id}/refresh` | Send no body. Revalidate the matched snapshot. The response gives the number of newly queued records. |
+
+List requests also accept `library_id`, `limit`, `offset`, and `include_total=true`.
+The total appears in `X-Total-Count`.
+Successful actions return HTTP 202. Read the item again to see the result.
+HTTP 409 indicates disabled enrichment, an invalid choice, a missing match, or an ineligible retry.
+Retry keeps the current selection unless the catalog reports `candidate_not_found`.
+In that case, retry uses the original evidence to obtain new choices.
+
+| Diagnostic | Action |
+| --- | --- |
+| `unsupported_kind` | Keep the local item. Wait for typed catalog support. |
+| `missing_artist_credit`, `missing_track_position`, `missing_lookup_evidence` | Correct the local evidence before indexing again. |
+| `lookup_not_queued` | Check library enrichment and the last index publication. |
+| `parent_unmatched`, `parent_failed`, `parent_selection_required` | Resolve the parent before retrying the child. |
+| `parent_refresh_failed` | Inspect the parent's `refresh_error` and refresh the matched record. |
+| `parent_reconciliation_required`, `no_consistent_match` | Check the edition, credits, and positions. Retry the child after correcting the evidence. |
+| `sync_deferred`, `receipt_unchecked` | Check worker connectivity and the due time. Leave the existing receipt in place. |
+| `request_expired` | The private receipt disappeared. Wait for bounded recovery. |
+| `expired`, `rate_limited`, `upstream_unavailable` | The provider job failed. Check the catalog if the same failure exhausts the budget. |
+| `invalid_response`, `binding_conflict`, `identity_conflict` | Inspect the response and local identifiers before choosing a replacement or retrying. |
+
+### Parent dependencies
+
+A parent without a saved catalog record becomes eligible after the worker saves its snapshot.
+An unresolved child keeps its local title and file association.
+A completed scope stays idle until its local evidence or matched parent snapshot changes.
+The worker retries temporary errors with a delay and parks the scope after six failed attempts.
+Each attempt can read up to 53 catalog pages and compare up to eight editions.
+If too many tied editions remain, the worker parks the scope with `list_limit`.
+After resolving a catalog error, add `--retry-errors` to the backfill command to queue parked scopes within the same limit.
+
+## Source
+
+- [Local metadata state and jobs](../src/metadata/hierarchy.rs)
+- [Scanner evidence](../src/library/catalog.rs)
+- [Request recovery](../src/metadata/recovery.rs)
+- [Feed cursors](../src/metadata/sync.rs)
+- [Record refresh](../src/metadata/snapshots.rs)
+- [Administrator actions](../src/http/admin/metadata.rs)
+- [Relationship list reads](../src/metadata/hierarchy/read.rs)
+- [Matching rules](../src/metadata/hierarchy/resolve.rs)
+- [Command definitions](../src/metadata.rs)

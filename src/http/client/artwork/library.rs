@@ -1,0 +1,574 @@
+//! Keep one readable folder per item with full-size originals and generated sizes.
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant, SystemTime},
+};
+
+use axum::body::Bytes;
+use image::ImageFormat;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+
+use super::{Original, WIDTHS, cache};
+
+const MANIFEST: &str = "manifest.json";
+static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+static CURSOR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+// Folders follow the display title: local edits, then the matched snapshot.
+macro_rules! label {
+    () => {
+        "coalesce(nullif(btrim(m.local_edits->>'title'),''),
+            nullif(btrim(s.edition#>>'{record,title}'),''),c.title) AS title,
+         coalesce(c.year,substring(s.edition#>>'{record,date}' from '^[0-9]{4}')::int) AS year"
+    };
+}
+
+#[derive(Deserialize, sqlx::FromRow)]
+pub(super) struct Node {
+    id: Uuid,
+    kind: String,
+    number: Option<i32>,
+    #[serde(default)]
+    parent_id: Option<Uuid>,
+    title: String,
+    year: Option<i32>,
+}
+
+impl Node {
+    fn name(&self) -> String {
+        match (self.kind.as_str(), self.number) {
+            ("season", Some(0)) => "Specials".into(),
+            ("season", Some(n)) => format!("Season {n:02}"),
+            ("episode", Some(n)) => format!("Episode {n:02}"),
+            ("season" | "episode", None) => clean(&self.title),
+            _ => match self.year {
+                Some(year) => format!("{} ({year}) [{}]", clean(&self.title), short(self.id)),
+                None => format!("{} [{}]", clean(&self.title), short(self.id)),
+            },
+        }
+    }
+}
+
+/// The folder of an item and the file stem of one role inside it.
+#[derive(Clone)]
+pub(super) struct Place {
+    shelf: &'static str,
+    levels: Vec<(String, Uuid)>,
+    stem: String,
+    /// Tracks use the album folder and reuse its originals.
+    shared: bool,
+}
+
+impl Place {
+    /// Build from the item's ancestors, topmost first.
+    pub(super) fn new(chain: &[Node], role: &str) -> Option<Self> {
+        let (item, parents) = chain.split_last()?;
+        let (folders, stem) = match item.kind.as_str() {
+            "track" if !parents.is_empty() => (parents, format!("{role} [{}]", short(item.id))),
+            _ => (chain, role.to_owned()),
+        };
+        Some(Self {
+            shelf: shelf(&folders[0].kind),
+            levels: folders.iter().map(|node| (node.name(), node.id)).collect(),
+            shared: folders.len() < chain.len(),
+            stem,
+        })
+    }
+
+    fn owner(&self) -> Uuid {
+        self.levels.last().map_or(Uuid::nil(), |(_, id)| *id)
+    }
+
+    /// Find the folder and rename one left under an older title.
+    fn locate(&self, create: bool) -> io::Result<PathBuf> {
+        let mut dir = cache::directory().join(self.shelf);
+        for (name, id) in &self.levels {
+            let next = dir.join(name);
+            if !next.is_dir() {
+                let tag = format!("[{}]", short(*id));
+                if name.ends_with(&tag)
+                    && let Some(old) = find(&dir, &tag, *id)
+                {
+                    let _lock = lock(*id);
+                    if !next.is_dir() && fs::rename(&old, &next).is_ok() {
+                        cache::moved(&old, &next);
+                    }
+                }
+                if !next.is_dir() {
+                    if !create {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    fs::create_dir_all(&next)?;
+                    claim(&next, *id)?;
+                }
+            }
+            dir = next;
+        }
+        Ok(dir)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Manifest {
+    id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    art: BTreeMap<String, Art>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Art {
+    /// The source identity used for `v`.
+    source: String,
+    sha256: String,
+    /// The stored original. Sidecars stay next to the media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    /// Another entry with the same original and sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    same: Option<String>,
+}
+
+impl Manifest {
+    /// The entry whose original and sizes serve this place and source.
+    fn backing(&self, place: &Place, identity: &str) -> Option<(&String, &Art)> {
+        let Some((stem, art)) = self
+            .art
+            .get_key_value(&place.stem)
+            .filter(|(_, art)| art.source == identity)
+        else {
+            return self.art.iter().find(|(stem, art)| {
+                place.shared
+                    && art.source == identity
+                    && art.same.is_none()
+                    && art.file.is_some()
+                    && logo(stem) == logo(&place.stem)
+            });
+        };
+        match &art.same {
+            None => Some((stem, art)),
+            Some(other) => self
+                .art
+                .get_key_value(other)
+                .filter(|(_, target)| target.same.is_none() && target.sha256 == art.sha256),
+        }
+    }
+}
+
+pub(super) enum Stored {
+    Size(Bytes),
+    Original(Vec<u8>),
+    Missing,
+}
+
+pub(super) fn stored(place: &Place, identity: &str, width: u32) -> Stored {
+    let Ok(dir) = place.locate(false) else {
+        return Stored::Missing;
+    };
+    let manifest = read(&dir);
+    let Some((stem, art)) = manifest.backing(place, identity) else {
+        return Stored::Missing;
+    };
+    let path = sized(&dir, stem, width);
+    if let Ok(mut file) = File::open(&path)
+        && file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(cache::current)
+    {
+        let mut data = Vec::new();
+        if file.read_to_end(&mut data).is_ok()
+            && data.starts_with(b"RIFF")
+            && data.get(8..12) == Some(b"WEBP")
+        {
+            _ = file.set_modified(SystemTime::now());
+            cache::record(path, data.len() as u64);
+            return Stored::Size(data.into());
+        }
+    }
+    art.file
+        .as_ref()
+        .and_then(|file| fs::read(dir.join(file)).ok())
+        .map_or(Stored::Missing, Stored::Original)
+}
+
+/// Replace the role's original when its source changed, then store the size.
+pub(super) fn save(
+    place: &Place,
+    identity: &str,
+    original: &Original,
+    width: u32,
+) -> io::Result<()> {
+    let dir = place.locate(true)?;
+    let sha256 = hex::encode(Sha256::digest(&original.data));
+    let present = |file: &String| dir.join(file).is_file();
+    {
+        let _lock = lock(place.owner());
+        let mut manifest = read(&dir);
+        if !manifest.backing(place, identity).is_some_and(|(_, art)| {
+            art.sha256 == sha256 && art.file.as_ref().is_some_and(present) == original.copy
+        }) {
+            let previous = manifest
+                .art
+                .get(&place.stem)
+                .and_then(|art| art.file.clone());
+            let same = manifest
+                .art
+                .iter()
+                .find(|(stem, art)| {
+                    place.shared
+                        && original.copy
+                        && **stem != place.stem
+                        && art.same.is_none()
+                        && art.sha256 == sha256
+                        && art.file.as_ref().is_some_and(present)
+                        && logo(stem) == logo(&place.stem)
+                })
+                .map(|(stem, _)| stem.clone());
+            let file = (original.copy && same.is_none())
+                .then(|| format!("{}.{}", place.stem, extension(&original.data)));
+            // Drop sizes on both sides of the switch. A concurrent reader may
+            // regenerate one from the previous original in between.
+            drop_sizes(&dir, &place.stem);
+            if let Some(file) = &file {
+                write(&dir.join(file), &original.data)?;
+            }
+            if let Some(old) = previous
+                && file.as_ref() != Some(&old)
+            {
+                _ = fs::remove_file(dir.join(old));
+            }
+            // Tracks stored before their album now share the album's original.
+            if file.is_some() && !place.shared {
+                for (stem, art) in &mut manifest.art {
+                    if stem.ends_with(']')
+                        && art.same.is_none()
+                        && art.sha256 == sha256
+                        && logo(stem) == logo(&place.stem)
+                        && let Some(old) = art.file.take()
+                    {
+                        _ = fs::remove_file(dir.join(old));
+                        drop_sizes(&dir, stem);
+                        art.same = Some(place.stem.clone());
+                    }
+                }
+            }
+            manifest.id = Some(place.owner());
+            manifest.art.insert(
+                place.stem.clone(),
+                Art {
+                    source: identity.to_owned(),
+                    sha256,
+                    file,
+                    same,
+                },
+            );
+            write(&dir.join(MANIFEST), &serde_json::to_vec_pretty(&manifest)?)?;
+            drop_sizes(&dir, &place.stem);
+        }
+    }
+    keep(place, identity, width, &original.preview)
+}
+
+/// Store a generated size when the place still uses this source.
+pub(super) fn keep(place: &Place, identity: &str, width: u32, preview: &[u8]) -> io::Result<()> {
+    if preview.len() as u64 > cache::limit() {
+        return Ok(());
+    }
+    let dir = place.locate(false)?;
+    let manifest = read(&dir);
+    let (stem, _) = manifest
+        .backing(place, identity)
+        .ok_or(io::ErrorKind::NotFound)?;
+    let path = sized(&dir, stem, width);
+    fs::create_dir_all(dir.join("sizes"))?;
+    write(&path, preview)?;
+    cache::record(path, preview.len() as u64);
+    Ok(())
+}
+
+struct Found {
+    path: PathBuf,
+    id: Uuid,
+    parent: Option<Uuid>,
+}
+
+/// Remove folders of deleted items and rename folders after title changes.
+/// Each run walks at most a few seconds and continues where it stopped.
+pub(crate) async fn sweep(pool: &PgPool) -> anyhow::Result<i64> {
+    let found =
+        tokio::task::spawn_blocking(|| scan(Instant::now() + Duration::from_secs(4))).await?;
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<_> = found.iter().map(|f| f.id).collect();
+    let nodes: Vec<Node> = sqlx::query_as(concat!(
+        "SELECT c.id,c.kind,c.number,c.parent_id,",
+        label!(),
+        " FROM media_item c LEFT JOIN metadata_item m ON m.local_id=c.id::text
+         LEFT JOIN metadata_snapshot s ON s.entity_id=m.entity_id AND s.language=m.language
+         WHERE c.id=ANY($1)"
+    ))
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let nodes = nodes.into_iter().map(|node| (node.id, node)).collect();
+    Ok(tokio::task::spawn_blocking(move || apply(found, &nodes)).await?)
+}
+
+fn scan(until: Instant) -> Vec<Found> {
+    let root = cache::directory();
+    let mut cursor = CURSOR.lock().unwrap();
+    let mut tops = Vec::new();
+    for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            tops.extend(
+                fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path()),
+            );
+        } else if Instant::now() < until
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.len() == 64 && n.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            // A flat preview from the previous cache layout.
+            _ = fs::remove_file(&path);
+        }
+    }
+    tops.sort_unstable();
+    let mut found = Vec::new();
+    for top in tops {
+        if cursor.as_ref().is_some_and(|last| top <= *last) {
+            continue;
+        }
+        if Instant::now() > until {
+            return found;
+        }
+        visit(&top, None, 0, &mut found);
+        *cursor = Some(top);
+    }
+    *cursor = None;
+    found
+}
+
+fn visit(dir: &Path, parent: Option<Uuid>, depth: usize, found: &mut Vec<Found>) {
+    let Some(id) = read(dir).id else {
+        return;
+    };
+    found.push(Found {
+        path: dir.to_owned(),
+        id,
+        parent,
+    });
+    if depth < 2 {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && entry.file_name() != "sizes" {
+                visit(&entry.path(), Some(id), depth + 1, found);
+            }
+        }
+    }
+}
+
+fn apply(found: Vec<Found>, nodes: &HashMap<Uuid, Node>) -> i64 {
+    let root = cache::directory();
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut changed = 0;
+    for Found { path, id, parent } in found {
+        let path = moved
+            .iter()
+            .find_map(|(from, to)| Some(to.join(path.strip_prefix(from).ok()?)))
+            .unwrap_or(path);
+        if !path.is_dir() {
+            continue;
+        }
+        // A folder under another parent or shelf is stale. Access recreates it.
+        let wanted = nodes.get(&id).and_then(|node| {
+            let home = match (node.parent_id, parent) {
+                (None, None) => root.join(shelf(&node.kind)),
+                (Some(a), Some(b)) if a == b => path.parent()?.to_owned(),
+                _ => return None,
+            };
+            (path.parent() == Some(home.as_path())).then(|| home.join(node.name()))
+        });
+        match wanted {
+            Some(wanted) if wanted == path => continue,
+            Some(wanted)
+                if !wanted.exists()
+                    || wanted.to_string_lossy().to_lowercase()
+                        == path.to_string_lossy().to_lowercase() =>
+            {
+                if fs::rename(&path, &wanted).is_err() {
+                    continue;
+                }
+                moved.push((path, wanted));
+            }
+            _ => {
+                if fs::remove_dir_all(&path).is_err() {
+                    continue;
+                }
+            }
+        }
+        changed += 1;
+    }
+    changed
+}
+
+fn read(dir: &Path) -> Manifest {
+    fs::read(dir.join(MANIFEST))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+fn write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut temp = NamedTempFile::new_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    temp.write_all(data)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+/// Record the owner of a new folder unless another process already did.
+fn claim(dir: &Path, id: Uuid) -> io::Result<()> {
+    let path = dir.join(MANIFEST);
+    if path.exists() {
+        return Ok(());
+    }
+    let mut temp = NamedTempFile::new_in(dir)?;
+    temp.write_all(&serde_json::to_vec_pretty(&Manifest {
+        id: Some(id),
+        ..Default::default()
+    })?)?;
+    match temp.persist_noclobber(&path) {
+        Err(e) if e.error.kind() != io::ErrorKind::AlreadyExists => Err(e.error),
+        _ => Ok(()),
+    }
+}
+
+fn find(dir: &Path, tag: &str, id: Uuid) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(tag))
+                && read(path).id == Some(id)
+        })
+}
+
+fn drop_sizes(dir: &Path, stem: &str) {
+    for width in WIDTHS {
+        let path = sized(dir, stem, width);
+        if fs::remove_file(&path).is_ok() {
+            cache::forget(&path);
+        }
+    }
+}
+
+fn sized(dir: &Path, stem: &str, width: u32) -> PathBuf {
+    dir.join("sizes").join(format!("{stem}-{width}.webp"))
+}
+
+fn lock(id: Uuid) -> MutexGuard<'static, ()> {
+    LOCKS[(id.as_u128() % LOCKS.len() as u128) as usize]
+        .lock()
+        .unwrap()
+}
+
+fn extension(data: &[u8]) -> &'static str {
+    match image::guess_format(data) {
+        Ok(ImageFormat::Png) => "png",
+        Ok(ImageFormat::WebP) => "webp",
+        Ok(ImageFormat::Gif) => "gif",
+        Ok(ImageFormat::Bmp) => "bmp",
+        _ => "jpg",
+    }
+}
+
+fn logo(stem: &str) -> bool {
+    stem.starts_with("logo")
+}
+
+fn short(id: Uuid) -> String {
+    hex::encode(&id.as_bytes()[..4])
+}
+
+fn shelf(kind: &str) -> &'static str {
+    match kind {
+        "movie" => "movies",
+        "tv" | "season" | "episode" => "tv",
+        "anime" => "anime",
+        "artist" | "album" | "track" => "music",
+        "book" => "books",
+        "audiobook" => "audiobooks",
+        _ => "other",
+    }
+}
+
+/// Make a title safe as one folder name on every common filesystem.
+fn clean(title: &str) -> String {
+    let mut name = title
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut end = name.len().min(100);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    let name = name.trim_matches(['.', ' ']);
+    if name.is_empty() {
+        "Untitled".into()
+    } else {
+        name.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_names_are_portable() {
+        assert_eq!(
+            clean(" Mission: Impossible / Fallout? "),
+            "Mission Impossible Fallout"
+        );
+        assert_eq!(clean("Tab\tand\nnewline..."), "Tab and newline");
+        assert_eq!(clean("..."), "Untitled");
+        assert!(clean(&"é".repeat(80)).len() <= 100);
+        let node = |kind: &str, number, year| Node {
+            id: Uuid::parse_str("1a2b3c4d-0000-4000-8000-000000000000").unwrap(),
+            kind: kind.into(),
+            number,
+            parent_id: None,
+            title: "War Machine".into(),
+            year,
+        };
+        assert_eq!(
+            node("movie", None, Some(2017)).name(),
+            "War Machine (2017) [1a2b3c4d]"
+        );
+        assert_eq!(node("artist", None, None).name(), "War Machine [1a2b3c4d]");
+        assert_eq!(node("season", Some(1), None).name(), "Season 01");
+        assert_eq!(node("season", Some(0), None).name(), "Specials");
+        assert_eq!(node("episode", Some(3), None).name(), "Episode 03");
+    }
+}

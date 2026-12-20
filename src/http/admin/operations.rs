@@ -1,0 +1,416 @@
+use super::*;
+use crate::scheduler;
+use riverqueue::{Client, database::begin_postgres};
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/admin/queues",
+            get_with(list_queues, |op| {
+                admin(op, "adminQueues")
+                    .summary("Inspect River queue state and retained counts")
+                    .response::<200, Json<Vec<Queue>>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/queues/{name}",
+            put_with(pause, |op| {
+                admin(op, "adminPauseQueue")
+                    .summary("Pause or resume fetching jobs from one queue")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/jobs",
+            get_with(jobs, |op| {
+                admin(op, "adminJobs")
+                    .summary("List recent jobs without raw arguments or exception details")
+                    .response_with::<200, Json<Vec<Job>>, _>(total_header)
+            }),
+        )
+        .api_route(
+            "/v1/admin/jobs/{id}",
+            get_with(one_job, |op| {
+                admin(op, "adminJob")
+                    .summary("Read one retained job by ID")
+                    .response::<200, Json<Job>>()
+            })
+            .post_with(job, |op| {
+                admin(op, "adminJobAction")
+                    .summary("Cancel work or retry a failed or cancelled job")
+                    .response::<200, Json<Delivery>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/schedules",
+            get_with(schedules, |op| {
+                admin(op, "adminSchedules")
+                    .summary("Read UTC schedules and their last outcome")
+                    .response::<200, Json<Vec<scheduler::Schedule>>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/schedules/{name}",
+            put_with(set_schedule, |op| {
+                admin(op, "adminSetSchedule")
+                    .summary("Edit a UTC schedule or pause automatic dispatch")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/schedules/{name}/runs",
+            post_with(run, |op| {
+                admin(op, "adminRunTask")
+                    .summary("Run a task once without changing its schedule")
+                    .response::<202, Json<Delivery>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/runs",
+            get_with(history, |op| {
+                admin(op, "adminTaskHistory")
+                    .summary("Read scheduled task history")
+                    .response_with::<200, Json<Vec<Run>>, _>(total_header)
+            }),
+        )
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "QueueStatus")]
+pub(super) struct Queue {
+    name: String,
+    paused: bool,
+    registered: bool,
+    waiting: i64,
+    running: i64,
+    completed: i64,
+    discarded: i64,
+    cancelled: i64,
+    oldest_wait_seconds: Option<i64>,
+}
+
+pub(super) async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
+    Ok(sqlx::query_as("SELECT n.name,q.paused_at IS NOT NULL paused,q.name IS NOT NULL registered,
+        count(*) FILTER(WHERE j.state IN ('available','scheduled','pending','retryable')) waiting,
+        count(*) FILTER(WHERE j.state='running') running,count(*) FILTER(WHERE j.state='completed') completed,
+        count(*) FILTER(WHERE j.state='discarded') discarded,count(*) FILTER(WHERE j.state='cancelled') cancelled,
+        floor(extract(epoch FROM now()-min(j.scheduled_at) FILTER(WHERE j.state IN ('available','retryable','scheduled')
+            AND j.scheduled_at<now())))::bigint oldest_wait_seconds
+        FROM (VALUES ('default'),('library'),('library_processing'),('maintenance'),('sonic'),('markers')) n(name)
+        LEFT JOIN river_queue q USING(name) LEFT JOIN river_job j ON j.queue=n.name
+        GROUP BY n.name,q.name,q.paused_at ORDER BY n.name").fetch_all(pool).await?)
+}
+
+async fn list_queues(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Queue>>> {
+    Ok(Json(queues(&pool).await?))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Named {
+    name: String,
+}
+#[derive(Deserialize, JsonSchema)]
+struct Pause {
+    paused: bool,
+}
+
+fn client(pool: &PgPool) -> Result<Client> {
+    Client::builder(pool.clone())
+        .build()
+        .map_err(ApiError::unavailable)
+}
+
+async fn pause(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Named { name }): Path<Named>,
+    Json(input): Json<Pause>,
+) -> Result<StatusCode> {
+    if !matches!(
+        name.as_str(),
+        "default" | "library" | "library_processing" | "maintenance" | "sonic" | "markers"
+    ) {
+        return Err(hidden());
+    }
+    let jobs = client(&pool)?;
+    let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
+    sqlx::query("SELECT name FROM river_queue WHERE name=$1 FOR UPDATE")
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await?;
+    let action = if input.paused {
+        jobs.queues()
+            .pause(&name)
+            .tx(&mut tx)
+            .await
+            .map_err(ApiError::unavailable)?;
+        "queue.paused"
+    } else {
+        jobs.queues()
+            .resume(&name)
+            .tx(&mut tx)
+            .await
+            .map_err(ApiError::unavailable)?;
+        "queue.resumed"
+    };
+    audit(&mut tx, &actor, action, name).await?;
+    tx.commit().await.map_err(ApiError::unavailable)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+struct JobFilter {
+    offset: Option<i64>,
+    /// Include the filtered total in the X-Total-Count header.
+    include_total: Option<bool>,
+    queue: Option<String>,
+    state: Option<String>,
+    kind: Option<String>,
+    before: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct Job {
+    id: i64,
+    marker_processed: Option<i32>,
+    marker_reused: Option<i32>,
+    marker_failed: Option<i32>,
+    marker_detected: Option<i32>,
+    queue: String,
+    #[schemars(extend("enum" = ["probe","library_scan","library_process","library_probe","maintenance","sonic_analysis","detect_markers"]))]
+    kind: String,
+    #[schemars(extend("enum" = ["available","scheduled","running","completed","cancelled","discarded","pending","retryable"]))]
+    state: String,
+    attempt: i32,
+    max_attempts: i32,
+    created_at: crate::Timestamp,
+    scheduled_at: crate::Timestamp,
+    attempted_at: Option<crate::Timestamp>,
+    finalized_at: Option<crate::Timestamp>,
+    task: Option<String>,
+    library_id: Option<Uuid>,
+    #[schemars(extend("enum" = ["root_offline","empty_library","changed_during_scan","inspection_failed","database_error","io_error","scan_failed","source_unavailable","decode_failed","silent_audio","model_setup_failed","analysis_failed","job_failed",null]))]
+    error_code: Option<String>,
+}
+
+async fn jobs(
+    _: Admin,
+    State(pool): State<PgPool>,
+    Query(q): Query<JobFilter>,
+) -> Result<List<Job>> {
+    let total = if q.include_total == Some(true) {
+        Some(
+            sqlx::query_scalar(
+                "SELECT count(*) FROM river_job WHERE ($1::text IS NULL OR queue=$1) AND
+         ($2::text IS NULL OR state::text=$2) AND ($3::text IS NULL OR kind=$3)",
+            )
+            .bind(&q.queue)
+            .bind(&q.state)
+            .bind(&q.kind)
+            .fetch_one(&pool)
+            .await?,
+        )
+    } else {
+        None
+    };
+    Ok(page(find_jobs(&pool, q, None).await?, total))
+}
+async fn one_job(
+    _: Admin,
+    State(pool): State<PgPool>,
+    Path(JobId { id }): Path<JobId>,
+) -> Result<Json<Job>> {
+    find_jobs(&pool, JobFilter::default(), Some(id))
+        .await?
+        .pop()
+        .map(Json)
+        .ok_or_else(hidden)
+}
+async fn find_jobs(pool: &PgPool, q: JobFilter, id: Option<i64>) -> Result<Vec<Job>> {
+    Ok(sqlx::query_as("SELECT j.id,j.queue,j.kind,j.state::text,j.attempt::integer,j.max_attempts::integer,
+        j.created_at,j.scheduled_at,j.attempted_at,j.finalized_at,
+        t.name AS task,l.id AS library_id,
+        d.processed marker_processed,d.reused marker_reused,d.failed marker_failed,d.detected marker_detected,
+        coalesce(p.error_code,s.error_code,CASE WHEN j.state='discarded' THEN 'job_failed' END) AS error_code
+        FROM river_job j LEFT JOIN task_run t ON t.job_id=j.id
+        LEFT JOIN library l ON j.kind IN ('library_scan','library_process','library_probe','sonic_analysis','detect_markers')
+            AND l.id::text=coalesce(j.args->>'library_id',j.args->>'id')
+        LEFT JOIN marker_run d ON d.job_id=j.id
+        LEFT JOIN sonic_profile p ON p.job_id=j.id
+        LEFT JOIN LATERAL (SELECT error_code FROM scan_run WHERE job_id=j.id ORDER BY id DESC LIMIT 1) s ON true
+        WHERE ($1::text IS NULL OR j.queue=$1) AND ($2::text IS NULL OR j.state::text=$2)
+        AND ($3::text IS NULL OR j.kind=$3) AND ($4::bigint IS NULL OR j.id<$4)
+        AND ($6::bigint IS NULL OR j.id=$6)
+        ORDER BY j.id DESC LIMIT $5 OFFSET $7")
+        .bind(q.queue).bind(q.state).bind(q.kind).bind(q.before).bind(limit(q.limit)).bind(id).bind(offset(q.offset,q.before)?).fetch_all(pool).await?)
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct JobId {
+    id: i64,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "JobOperation")]
+enum Action {
+    Cancel,
+    Retry,
+}
+#[derive(Deserialize, JsonSchema)]
+struct JobAction {
+    action: Action,
+}
+#[derive(Serialize, JsonSchema)]
+struct Delivery {
+    job_id: i64,
+    #[schemars(extend("enum" = ["available","scheduled","running","completed","cancelled","discarded","pending","retryable"]))]
+    state: String,
+}
+
+async fn job(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(JobId { id }): Path<JobId>,
+    Json(input): Json<JobAction>,
+) -> Result<Json<Delivery>> {
+    let jobs = client(&pool)?;
+    let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
+    let (kind, state): (String, String) =
+        sqlx::query_as("SELECT kind,state::text FROM river_job WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let (row, action) = match input.action {
+        Action::Retry => {
+            if kind == "maintenance" {
+                return Err(conflict("run_schedule_again"));
+            }
+            if !matches!(state.as_str(), "discarded" | "cancelled" | "retryable") {
+                return Err(conflict("not_retryable"));
+            }
+            let job = jobs
+                .jobs()
+                .retry(id)
+                .tx(&mut tx)
+                .await
+                .map_err(ApiError::unavailable)?;
+            (job, "job.retried")
+        }
+        Action::Cancel => {
+            if matches!(state.as_str(), "discarded" | "completed" | "cancelled") {
+                return Err(conflict("job_finalized"));
+            }
+            let job = jobs
+                .jobs()
+                .cancel(id)
+                .tx(&mut tx)
+                .await
+                .map_err(ApiError::unavailable)?;
+            if job.state.as_str() == "cancelled" && kind == "maintenance" {
+                sqlx::query("UPDATE task_run SET finished_at=now(),outcome='cancelled' WHERE job_id=$1 AND finished_at IS NULL")
+                    .bind(id).execute(&mut *tx).await?;
+            }
+            (job, "job.cancel_requested")
+        }
+    };
+    audit(&mut tx, &actor, action, id).await?;
+    tx.commit().await.map_err(ApiError::unavailable)?;
+    Ok(Json(Delivery {
+        job_id: id,
+        state: row.state.as_str().into(),
+    }))
+}
+
+async fn schedules(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<scheduler::Schedule>>> {
+    Ok(Json(scheduler::schedules(&pool).await?))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "ScheduleSettings")]
+struct Schedule {
+    /// Omit to keep the current pause state when changing the expression.
+    enabled: Option<bool>,
+    expression: Option<String>,
+}
+async fn set_schedule(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Named { name }): Path<Named>,
+    Json(data): Json<Schedule>,
+) -> Result<StatusCode> {
+    let mut tx = pool.begin().await?;
+    if data.expression.is_none() && data.enabled.is_none() {
+        return Err(invalid());
+    }
+    let (current, now, enabled): (String, i64, bool) = sqlx::query_as(
+        "SELECT expression,floor(extract(epoch FROM now()))::bigint,next_run IS NOT NULL
+        FROM task_schedule WHERE name=$1 FOR UPDATE",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let spec = data.expression.unwrap_or(current);
+    let next = scheduler::next(&spec, now).map_err(|_| invalid())?;
+    sqlx::query("UPDATE task_schedule SET expression=$2,next_run=to_timestamp($3) WHERE name=$1")
+        .bind(&name)
+        .bind(spec)
+        .bind(data.enabled.unwrap_or(enabled).then_some(next as f64))
+        .execute(&mut *tx)
+        .await?;
+    audit(&mut tx, &actor, "schedule.configured", name).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Named { name }): Path<Named>,
+) -> Result<(StatusCode, Json<Delivery>)> {
+    let mut tx = begin_postgres(&pool).await?;
+    sqlx::query("SELECT name FROM task_schedule WHERE name=$1")
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await?;
+    let job_id = scheduler::tick_in(&mut tx, &client(&pool)?, Some(&name))
+        .await
+        .map_err(ApiError::unavailable)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| conflict("task_active"))?;
+    let state = sqlx::query_scalar("SELECT state::text FROM river_job WHERE id=$1")
+        .bind(job_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    audit(&mut tx, &actor, "task.requested", job_id).await?;
+    tx.commit().await?;
+    Ok((StatusCode::ACCEPTED, Json(Delivery { job_id, state })))
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct Run {
+    job_id: i64,
+    name: String,
+    queued_at: crate::Timestamp,
+    started_at: Option<crate::Timestamp>,
+    finished_at: Option<crate::Timestamp>,
+    #[schemars(extend("enum" = ["available","scheduled","running","completed","cancelled","discarded","pending","retryable","interrupted","failed"]))]
+    state: String,
+    affected: Option<i64>,
+}
+async fn history(_: Admin, State(pool): State<PgPool>, Query(p): Query<Page>) -> Result<List<Run>> {
+    let total = if p.include_total == Some(true) {
+        Some(
+            sqlx::query_scalar("SELECT count(*) FROM task_run")
+                .fetch_one(&pool)
+                .await?,
+        )
+    } else {
+        None
+    };
+    Ok(page(sqlx::query_as("SELECT r.job_id,r.name,r.queued_at,r.started_at,r.finished_at,
+        coalesce(r.outcome,j.state::text,'interrupted') state,r.affected FROM task_run r LEFT JOIN river_job j ON j.id=r.job_id
+        WHERE ($1::bigint IS NULL OR r.job_id<$1) ORDER BY r.job_id DESC LIMIT $2 OFFSET $3")
+        .bind(p.before).bind(limit(p.limit)).bind(offset(p.offset,p.before)?).fetch_all(&pool).await?,total))
+}

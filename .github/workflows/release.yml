@@ -1,0 +1,45 @@
+name: Server release candidate
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+permissions:
+  contents: read
+jobs:
+  inputs:
+    uses: ./.github/workflows/main.yml
+  amd64:
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a versioned commit on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")"
+          test "$GITHUB_REF_NAME" = "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          tags: heya-server:${{ github.ref_name }}
+          outputs: type=oci,dest=${{ runner.temp }}/heya-server-amd64.tar,rewrite-timestamp=true
+          build-args: SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+          cache-from: type=gha,scope=server-amd64
+          cache-to: type=gha,scope=server-amd64,mode=max
+      - run: cd "$RUNNER_TEMP" && sha256sum heya-server-amd64.tar > heya-server-amd64.tar.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: heya-server-${{ github.ref_name }}-linux-amd64
+          path: ${{ runner.temp }}/heya-server-amd64.tar*
+          if-no-files-found: error
+          retention-days: 7

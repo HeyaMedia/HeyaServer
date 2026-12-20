@@ -1,0 +1,413 @@
+#![doc = include_str!("../README.md")]
+use api::*;
+pub use heya_metadata_api as api;
+use reqwest::{RequestBuilder, Response, StatusCode, Url, header};
+use serde::de::DeserializeOwned;
+use std::time::Duration;
+pub use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid metadata server URL")]
+    Base,
+    #[error("missing or invalid metadata bearer token")]
+    Token,
+    #[error("metadata HTTP failure: {0}")]
+    Transport(#[source] reqwest::Error),
+    #[error("metadata error {status} ({code})")]
+    Service {
+        status: u16,
+        code: String,
+        request_id: Option<String>,
+    },
+    #[error("unexpected metadata response")]
+    Protocol,
+    #[error("deadline reached waiting for metadata request {0}")]
+    Timeout(Uuid),
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        if e.is_decode() {
+            Self::Protocol
+        } else {
+            Self::Transport(e.without_url())
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone)]
+pub struct Pending {
+    /// Receipt ID within the status route of the operation that returned it.
+    pub id: Uuid,
+    pub retry_after: Duration,
+}
+
+#[derive(Debug)]
+pub enum Submission<T = Decision> {
+    Complete(T),
+    Pending(Pending),
+}
+
+/// A revision is meaningful only for the selected language. Use the opaque
+/// ETag for conditional reads and preserve the original UUID on a redirect.
+#[derive(Debug)]
+pub enum Read<T> {
+    /// An unsaved linked record is being fetched. Poll with Client::status.
+    Pending(Pending),
+    Found {
+        value: T,
+        etag: String,
+        fresh: bool,
+    },
+    Unchanged {
+        etag: String,
+        fresh: bool,
+    },
+    Redirect(Uuid),
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: Url,
+}
+
+impl Client {
+    /// Supply the server root (including any deployment prefix) and a raw
+    /// installation token. No redirects, retries or implicit provider calls.
+    pub fn new(base: &str, token: &str) -> Result<Self> {
+        let mut base = Url::parse(base).map_err(|_| Error::Base)?;
+        if !matches!(base.scheme(), "http" | "https")
+            || !base.has_host()
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || !base.username().is_empty()
+            || base.password().is_some()
+        {
+            return Err(Error::Base);
+        }
+        if !base.path().ends_with('/') {
+            base.path_segments_mut().map_err(|_| Error::Base)?.push("");
+        }
+        if token.is_empty() || token.contains(char::is_whitespace) {
+            return Err(Error::Token);
+        }
+        let mut auth =
+            header::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Token)?;
+        auth.set_sensitive(true);
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, auth);
+        let http = reqwest::Client::builder()
+            .default_headers(headers)
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(Self { http, base })
+    }
+
+    fn url(&self, resource: &str) -> Url {
+        // Only static names and parsed UUIDs/integers are ever interpolated.
+        self.base
+            .join(&format!("v1/{resource}"))
+            .expect("validated service root")
+    }
+
+    /// Never queue or retry a subtitle request. Acquiring a choice can consume quota.
+    pub async fn subtitles(
+        &self,
+        input: &subtitles::SubtitleRequest,
+    ) -> Result<subtitles::SubtitleReply> {
+        let response = self.http.post(self.url("subtitles"))
+            .header(header::ACCEPT_ENCODING, "identity")
+            .json(input).send().await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(subtitles::SubtitleReply::Disabled);
+        }
+        if !response.status().is_success()
+            || !matches!(response.content_length(), Some(1..=4_194_304))
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(response.json().await?)
+    }
+
+    pub async fn search(&self, query: &Search) -> Result<Vec<Hit>> {
+        get(self.http.get(self.url("search")).query(query)).await
+    }
+    pub async fn anime_titles(&self, title: &str) -> Result<Vec<AnimeTitle>> {
+        get(self
+            .http
+            .get(self.url("anime/titles"))
+            .query(&[("q", title)]))
+        .await
+    }
+    pub async fn recording_matches(&self, id: Uuid) -> Result<Vec<RecordingMatch>> {
+        get(self.http.get(self.url(&format!("catalog/{id}/recordings")))).await
+    }
+    pub async fn discover(&self, query: &Discovery) -> Result<Submission> {
+        submit(self.http.post(self.url("discoveries")).json(query)).await
+    }
+    /// A pending lookup is tracked with lookup_status or completions.
+    pub async fn lookup(&self, input: &Lookup) -> Result<Submission<LookupResult>> {
+        submit(self.http.post(self.url("lookups")).json(input)).await
+    }
+    /// Submit an edition or recording through the same private lookup and change feeds.
+    pub async fn lookup_book(
+        &self,
+        key: Uuid,
+        book: &BookLookup,
+    ) -> Result<Submission<LookupResult>> {
+        let evidence = book.discovery().ok_or(Error::Protocol)?;
+        self.lookup(&Lookup {
+            key,
+            evidence,
+            candidate: None,
+            entity_id: None,
+            sections: Vec::new(),
+        })
+        .await
+    }
+    pub async fn lookup_status(&self, id: Uuid) -> Result<LookupResult> {
+        get(self.http.get(self.url(&format!("lookups/{id}")))).await
+    }
+    pub async fn completions(&self, cursor: &Cursor) -> Result<CompletionPage> {
+        get(self.http.get(self.url("completions")).query(cursor)).await
+    }
+    pub async fn resolve(&self, candidate: Uuid) -> Result<Submission> {
+        submit(
+            self.http
+                .post(self.url("resolutions"))
+                .json(&Selection { candidate }),
+        )
+        .await
+    }
+    pub async fn fingerprint(&self, input: &FingerprintInput) -> Result<Submission> {
+        submit(self.http.post(self.url("fingerprints")).json(input)).await
+    }
+    pub async fn ensure(
+        &self,
+        id: Uuid,
+        section: &str,
+        language: Option<&str>,
+    ) -> Result<Submission> {
+        let req = self
+            .http
+            .post(self.url(&format!("catalog/{id}/ensure")))
+            .query(&[("section", section)]);
+        submit(with_locale(req, language)).await
+    }
+    pub async fn status(&self, id: Uuid) -> Result<Progress> {
+        get(self.http.get(self.url(&format!("requests/{id}")))).await
+    }
+
+    /// Wait for a provider receipt from a record read, discovery, resolution, fingerprint or ensure.
+    /// For durable lookups use lookup_status or completions.
+    /// Missing and failed outcomes are returned unchanged. Nothing is resubmitted.
+    pub async fn wait(&self, receipt: &Pending, budget: Duration) -> Result<Progress> {
+        let poll = async {
+            loop {
+                tokio::time::sleep(receipt.retry_after.max(Duration::from_secs(1))).await;
+                let state = self.status(receipt.id).await?;
+                match state.state.as_str() {
+                    "queued" | "running" => continue,
+                    "ready" | "missing" | "failed" => return Ok(state),
+                    _ => return Err(Error::Protocol),
+                }
+            }
+        };
+        tokio::time::timeout(budget, poll)
+            .await
+            .map_err(|_| Error::Timeout(receipt.id))?
+    }
+    pub async fn record(
+        &self,
+        id: Uuid,
+        language: Option<&str>,
+        etag: Option<&str>,
+    ) -> Result<Read<Edition>> {
+        read(
+            with_locale(self.http.get(self.url(&format!("catalog/{id}"))), language),
+            etag,
+            self.base.path(),
+        )
+        .await
+    }
+    pub async fn sources(&self, id: Uuid, language: Option<&str>) -> Result<Explanation> {
+        get(with_locale(
+            self.http.get(self.url(&format!("catalog/{id}/sources"))),
+            language,
+        ))
+        .await
+    }
+    pub async fn links(&self, id: Uuid, query: &LinkQuery) -> Result<LinkPage> {
+        get(self
+            .http
+            .get(self.url(&format!("catalog/{id}/links")))
+            .query(query))
+        .await
+    }
+    pub async fn discography(&self, artist: Uuid) -> Result<Discography> {
+        get(self
+            .http
+            .get(self.url(&format!("catalog/{artist}/discography"))))
+        .await
+    }
+    pub async fn batch(&self, batch: &Batch) -> Result<Vec<BatchStatus>> {
+        get(self.http.post(self.url("batch")).json(batch)).await
+    }
+    pub async fn changes(&self, cursor: &Cursor) -> Result<ChangePage> {
+        get(self.http.get(self.url("changes")).query(cursor)).await
+    }
+    pub async fn movie(
+        &self,
+        id: i64,
+        language: Option<&str>,
+        etag: Option<&str>,
+    ) -> Result<Read<Snapshot>> {
+        read(
+            with_locale(
+                self.http.get(self.url(&format!("movies/tmdb/{id}"))),
+                language,
+            ),
+            etag,
+            self.base.path(),
+        )
+        .await
+    }
+    pub async fn ensure_movie(
+        &self,
+        id: i64,
+        language: Option<&str>,
+    ) -> Result<Submission<Snapshot>> {
+        submit(with_locale(
+            self.http
+                .post(self.url(&format!("movies/tmdb/{id}/ensure"))),
+            language,
+        ))
+        .await
+    }
+}
+
+fn with_locale(req: RequestBuilder, language: Option<&str>) -> RequestBuilder {
+    match language {
+        Some(lang) => req.query(&[("language", lang)]),
+        None => req,
+    }
+}
+
+async fn checked(req: RequestBuilder) -> Result<Response> {
+    let res = req.send().await?;
+    if res.status().is_client_error() || res.status().is_server_error() {
+        let status = res.status().as_u16();
+        let request_id = value(&res, "x-request-id").map(str::to_owned);
+        let code = res
+            .json::<Problem>()
+            .await
+            .map_or_else(|_| "invalid_response".into(), |p| p.code);
+        return Err(Error::Service {
+            status,
+            code,
+            request_id,
+        });
+    }
+    Ok(res)
+}
+
+fn value<'a>(res: &'a Response, key: &str) -> Option<&'a str> {
+    res.headers().get(key)?.to_str().ok()
+}
+
+async fn get<T: DeserializeOwned>(req: RequestBuilder) -> Result<T> {
+    let res = checked(req).await?;
+    if res.status() != StatusCode::OK {
+        return Err(Error::Protocol);
+    }
+    Ok(res.json().await?)
+}
+
+async fn receipt(res: Response) -> Result<Pending> {
+    let seconds = value(&res, "retry-after")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .ok_or(Error::Protocol)?;
+    let receipt: Receipt = res.json().await?;
+    if receipt.request_id.is_nil() {
+        return Err(Error::Protocol);
+    }
+    Ok(Pending {
+        id: receipt.request_id,
+        retry_after: Duration::from_secs(seconds),
+    })
+}
+
+async fn submit<T: DeserializeOwned>(req: RequestBuilder) -> Result<Submission<T>> {
+    let res = checked(req).await?;
+    match res.status() {
+        StatusCode::OK => Ok(Submission::Complete(res.json().await?)),
+        StatusCode::ACCEPTED => Ok(Submission::Pending(receipt(res).await?)),
+        _ => Err(Error::Protocol),
+    }
+}
+
+async fn read<T: DeserializeOwned>(
+    req: RequestBuilder,
+    etag: Option<&str>,
+    base_path: &str,
+) -> Result<Read<T>> {
+    let req = match etag {
+        Some(tag) => req.header(header::IF_NONE_MATCH, tag),
+        None => req,
+    };
+    let res = checked(req).await?;
+    if res.status() == StatusCode::ACCEPTED {
+        return Ok(Read::Pending(receipt(res).await?));
+    }
+    if res.status() == StatusCode::PERMANENT_REDIRECT {
+        let id = value(&res, "location")
+            .and_then(|location| {
+                location.strip_prefix("/v1/catalog/").or_else(|| {
+                    location
+                        .strip_prefix(base_path)?
+                        .strip_prefix("v1/catalog/")
+                })
+            })
+            .and_then(|s| s.split('?').next())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or(Error::Protocol)?;
+        return Ok(Read::Redirect(id));
+    }
+    let etag = value(&res, "etag").ok_or(Error::Protocol)?.to_owned();
+    let fresh = match value(&res, "x-heya-freshness") {
+        Some("fresh") => true,
+        Some("stale") => false,
+        _ => return Err(Error::Protocol),
+    };
+    match res.status() {
+        StatusCode::OK => Ok(Read::Found {
+            value: res.json().await?,
+            etag,
+            fresh,
+        }),
+        StatusCode::NOT_MODIFIED => Ok(Read::Unchanged { etag, fresh }),
+        _ => Err(Error::Protocol),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prefixes_and_token_validation() {
+        let client = Client::new("https://example.test/metadata", "test-token").unwrap();
+        assert_eq!(
+            client.url("search").as_str(),
+            "https://example.test/metadata/v1/search"
+        );
+        assert!(Client::new("https://user@example.test/", "test").is_err());
+        assert!(Client::new("https://example.test/", "bad\nvalue").is_err());
+    }
+}

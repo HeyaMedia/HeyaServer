@@ -1,0 +1,57 @@
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use schemars::JsonSchema;
+use serde::Serialize;
+
+#[derive(Serialize, JsonSchema)]
+pub struct Problem {
+    pub code: &'static str,
+}
+
+pub struct ApiError(StatusCode, Problem);
+
+impl ApiError {
+    pub(super) fn into_problem(self) -> (StatusCode, Problem) {
+        (self.0, self.1)
+    }
+
+    pub fn new(status: StatusCode, code: &'static str) -> Self {
+        Self(status, Problem { code })
+    }
+
+    pub fn unavailable(error: impl std::fmt::Display) -> Self {
+        tracing::error!(%error, "service unavailable");
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(self.1)).into_response()
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::RowNotFound => Self::new(StatusCode::NOT_FOUND, "not_found"),
+            sqlx::Error::Database(ref e) if e.is_unique_violation() => {
+                Self::new(StatusCode::CONFLICT, "already_exists")
+            }
+            sqlx::Error::Database(ref e)
+                if e.is_foreign_key_violation() || e.is_check_violation() =>
+            {
+                Self::new(StatusCode::BAD_REQUEST, "invalid_input")
+            }
+            e => Self::unavailable(e),
+        }
+    }
+}
+
+// Routes declare the status codes they can return.
+impl aide::OperationOutput for ApiError {
+    type Inner = Problem;
+}

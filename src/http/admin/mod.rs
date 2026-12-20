@@ -1,0 +1,229 @@
+//! Admin permissions never imply library access. Every operation authenticates
+//! an ordinary session first and checks the account's current role.
+mod accounts;
+mod dashboard;
+mod libraries;
+mod metadata;
+mod operations;
+
+use aide::{
+    OperationInput,
+    axum::{
+        ApiRouter,
+        routing::{delete_with, get_with, patch_with, post_with, put_with},
+    },
+    transform::TransformOperation,
+};
+use axum::{
+    Json,
+    extract::{FromRequestParts, Path, Query, State},
+    http::{StatusCode, request::Parts},
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use super::{
+    ApiError, Problem,
+    client::{Identity, Session, hidden},
+};
+
+type Result<T> = std::result::Result<T, ApiError>;
+pub(super) struct Admin(pub Session);
+
+impl OperationInput for Admin {}
+impl FromRequestParts<PgPool> for Admin {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self> {
+        let session = Session::from_request_parts(parts, pool).await?;
+        if !session.admin {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "admin_required"));
+        }
+        Ok(Self(session))
+    }
+}
+
+fn invalid() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
+}
+fn conflict(code: &'static str) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, code)
+}
+
+pub(super) fn errors<'a, const N: u16>(
+    op: TransformOperation<'a>,
+    codes: &[&str],
+) -> TransformOperation<'a> {
+    op.response_with::<N, Json<Problem>, _>(|mut r| {
+        r.inner()
+            .extensions
+            .insert("x-error-codes".into(), serde_json::json!(codes));
+        r.description(&format!("Problem codes include {}.", codes.join(", ")))
+    })
+}
+
+pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> TransformOperation<'a> {
+    let op = op
+        .id(id)
+        .security_requirement("session")
+        .tag("Administration");
+    let op = errors::<401>(op, &["invalid_session"]);
+    let op = errors::<403>(
+        op,
+        match id {
+            "adminAddLibrary" | "adminConfigureLibrary" => &["admin_required", "root_not_allowed"],
+            _ => &["admin_required"],
+        },
+    );
+    let mut op = errors::<503>(op, &["service_unavailable"]);
+    if !matches!(
+        id,
+        "adminQueues"
+            | "adminUsers"
+            | "adminSchedules"
+            | "adminResources"
+            | "adminDiagnostics"
+            | "adminOverview"
+            | "adminHardware"
+            | "adminSessions"
+            | "adminRoots"
+            | "adminLibraries"
+            | "adminPlayback"
+            | "adminSonic"
+    ) {
+        op = errors::<400>(
+            op,
+            if id == "adminQueueSonic" {
+                &["invalid_input", "music_library_required"]
+            } else if id == "adminDetectMarkers" {
+                &["invalid_input", "episode_library_required"]
+            } else {
+                &["invalid_input"]
+            },
+        );
+    }
+    if matches!(
+        id,
+        "adminPauseQueue"
+            | "adminJob"
+            | "adminJobAction"
+            | "adminSetSchedule"
+            | "adminRunTask"
+            | "adminChangeUser"
+            | "adminDeleteUser"
+            | "adminRevokeSession"
+            | "adminConfigureLibrary"
+            | "adminDeleteLibrary"
+            | "adminStartScan"
+            | "adminDetectMarkers"
+            | "adminLookup"
+            | "adminRefreshItem"
+            | "adminRefreshLibrary"
+            | "adminRetryLookup"
+            | "adminSelectLookup"
+            | "adminQueueSonic"
+            | "adminStopPlayback"
+            | "adminLibraryIssues"
+    ) {
+        op = errors::<404>(op, &["not_found"]);
+    }
+    if matches!(id, "adminCreateUser" | "adminChangeUser") {
+        op = errors::<429>(op, &["busy"]);
+    }
+    let conflicts: &[&str] = match id {
+        "adminCreateUser" | "adminAddLibrary" => &["already_exists"],
+        "adminChangeUser" | "adminDeleteUser" => &["cannot_remove_own_admin_access"],
+        "adminConfigureLibrary" => &["already_exists", "scan_active"],
+        "adminDeleteLibrary" => &["scan_active"],
+        "adminRefreshItem" => &["match_required", "enrichment_disabled"],
+        "adminRefreshLibrary" => &["enrichment_disabled"],
+        "adminRetryLookup" => &["not_retryable", "enrichment_disabled"],
+        "adminSelectLookup" => &["invalid_candidate", "enrichment_disabled"],
+        "adminRunTask" => &["task_active"],
+        "adminJobAction" => &["run_schedule_again", "not_retryable", "job_finalized"],
+        _ => &[],
+    };
+    if !conflicts.is_empty() {
+        op = errors::<409>(op, conflicts);
+    }
+    op
+}
+
+pub(super) async fn audit(
+    conn: &mut PgConnection,
+    actor: &Admin,
+    action: &'static str,
+    subject: impl ToString,
+) -> Result<()> {
+    sqlx::query("INSERT INTO admin_event(actor_id,action,subject) VALUES($1,$2,$3)")
+        .bind(actor.0.user)
+        .bind(action)
+        .bind(subject.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct Page {
+    /// Return records older than this numeric ID.
+    before: Option<i64>,
+    offset: Option<i64>,
+    /// Include the filtered total in the X-Total-Count header.
+    include_total: Option<bool>,
+    /// Defaults to 50. Maximum 200.
+    limit: Option<i64>,
+}
+
+fn limit(size: Option<i64>) -> i64 {
+    size.unwrap_or(50).clamp(1, 200)
+}
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/admin/hardware",
+            get_with(hardware, |op| {
+                admin(op, "adminHardware")
+                    .summary("Inspect device candidates, measured pipelines and current load")
+                    .response::<200, Json<crate::accelerator::Diagnostics>>()
+            }),
+        )
+        .merge(dashboard::routes())
+        .merge(accounts::routes())
+        .merge(libraries::routes())
+        .merge(operations::routes())
+        .merge(metadata::routes())
+}
+
+async fn hardware(_: Admin) -> Json<crate::accelerator::Diagnostics> {
+    Json(crate::accelerator::diagnostics().await)
+}
+
+type List<T> = (axum::http::HeaderMap, Json<Vec<T>>);
+fn page<T>(items: Vec<T>, total: Option<i64>) -> List<T> {
+    let mut headers = axum::http::HeaderMap::new();
+    if let Some(total) = total {
+        headers.insert("x-total-count", total.into());
+    }
+    (headers, Json(items))
+}
+
+fn offset(skip: Option<i64>, before: Option<i64>) -> Result<i64> {
+    let skip = skip.unwrap_or_default();
+    if skip < 0 || (skip != 0 && before.is_some()) {
+        return Err(invalid());
+    }
+    Ok(skip)
+}
+fn total_header<T>(
+    mut r: aide::transform::TransformResponse<'_, T>,
+) -> aide::transform::TransformResponse<'_, T> {
+    r.inner().headers.insert("X-Total-Count".into(),serde_json::from_value(serde_json::json!({
+        "description":"Number of filtered records before paging. Request with include_total=true.",
+        "schema":{"type":"integer","format":"int64","minimum":0}
+    })).expect("valid count header"));
+    r
+}

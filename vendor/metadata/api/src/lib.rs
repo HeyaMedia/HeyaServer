@@ -1,0 +1,389 @@
+//! Serializable contracts for the HTTP service and its clients.
+//! The optional server feature only adds database row decoding.
+mod books;
+mod locales;
+mod lookup;
+pub mod subtitles;
+pub use books::*;
+pub use locales::{LOCALES, locale};
+pub mod model;
+pub use lookup::*;
+pub use model::*;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Catalog kinds accepted by discovery and durable lookups.
+pub const KINDS: [&str; 16] = [
+    "movie",
+    "person",
+    "tv",
+    "anime",
+    "season",
+    "anime_season",
+    "episode",
+    "anime_episode",
+    "collection",
+    "artist",
+    "release_group",
+    "release",
+    "recording",
+    "work",
+    "book",
+    "audiobook",
+];
+
+fn kind_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type": "string", "enum": KINDS})
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Problem {
+    /// Stable error code. The HTTP status and code together describe the failure.
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(sqlx::FromRow))]
+pub struct AnimeTitle {
+    pub anidb: String,
+    pub title: String,
+    pub matched: String,
+    pub language: String,
+    /// Series with an explicit mapping for this entry. Titles alone never link records.
+    pub series: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingMatch {
+    pub id: Uuid,
+    pub title: String,
+    pub provider: String,
+    pub duration_ms: i64,
+    /// Evidence strength from 0 to 100. Candidate recordings retain separate identities.
+    pub confidence: u8,
+    pub shared_isrc: bool,
+}
+
+#[derive(Default, Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Discovery {
+    /// Catalog kind. An anime episode and a TV episode use distinct kinds.
+    #[schemars(schema_with = "kind_schema")]
+    pub kind: String,
+    /// Up to 10 external identifiers, keyed by namespace. Values are strings.
+    /// Use tmdb_order with series/season for seasons and series/season/episode for episodes.
+    #[serde(default)]
+    pub ids: Claims,
+    /// Language or locale, e.g. en-US (default), da-DK, fr-CA or ja-JP. Case-insensitive.
+    pub language: Option<String>,
+    /// Title or alias, up to 256 UTF-8 bytes when supplied for title search.
+    pub query: Option<String>,
+    /// Release or first-air year for title search.
+    pub year: Option<i32>,
+    /// Enable provider title search for movies, people, series and music kinds.
+    /// External IDs can trigger a fetch regardless of this flag.
+    #[serde(default)]
+    pub upstream: bool,
+    /// Optional local ranking evidence. These values never become identity claims.
+    pub hints: Option<Hints>,
+}
+
+#[derive(Default, Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Hints {
+    /// Edition evidence, separate from the requested display locale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book: Option<BookDetails>,
+    /// Local sources disagree. Matching identifiers may suggest an edition but cannot bind it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub book_conflict: bool,
+    pub artist: Option<String>,
+    pub cast: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub track_count: Option<i32>,
+}
+
+impl Hints {
+    pub fn valid(&self) -> bool {
+        self.book.as_ref().is_none_or(BookDetails::valid)
+            && [&self.artist, &self.cast]
+                .into_iter()
+                .flatten()
+                .all(|v| !v.trim().is_empty() && v.len() <= 256 && !v.contains('\0'))
+            && self.duration_ms.is_none_or(|n| n > 0)
+            && self.track_count.is_none_or(|n| n > 0)
+    }
+}
+#[derive(Debug, Default, Serialize, JsonSchema, Clone, Deserialize)]
+pub struct Decision {
+    /// resolved, pending, needs_selection or no_match.
+    pub state: String,
+    /// Durable Heya identifier for a resolved record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<Uuid>,
+    /// Poll the private request when pending. Repeat discovery after it becomes ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Hit>,
+}
+
+impl Decision {
+    pub fn state(state: &str) -> Self {
+        Self {
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+    pub fn matched(id: Uuid) -> Self {
+        Self {
+            entity_id: Some(id),
+            ..Self::state("resolved")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(sqlx::FromRow))]
+pub struct Hit {
+    /// Catalog address. An imported artist can use its MusicBrainz ID until first read.
+    pub id: Option<Uuid>,
+    /// MusicBrainz identifier. Use the returned record.id for change events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(default))]
+    pub musicbrainz: Option<Uuid>,
+    pub kind: String,
+    pub title: String,
+    pub date: Option<String>,
+    /// Installation-private token for a provider hit. Select within 15 minutes.
+    pub candidate: Option<Uuid>,
+}
+
+#[derive(Default, Debug, Deserialize, JsonSchema, Clone, Serialize)]
+pub struct Cursor {
+    /// Use the stream ID from the previous page when after is positive.
+    pub stream_id: Option<Uuid>,
+    #[schemars(range(min = 0))]
+    pub after: Option<i64>,
+    /// Number of events. Defaults to 100.
+    #[schemars(range(min = 1, max = 500))]
+    pub limit: Option<i64>,
+}
+impl Cursor {
+    /// Resolve an omitted page size before checking the allowed range.
+    pub fn page_size(&self) -> i64 {
+        self.limit.unwrap_or(100)
+    }
+
+    pub fn valid(&self) -> bool {
+        let after = self.after.unwrap_or_default();
+        (1..=500).contains(&self.page_size())
+            && after >= 0
+            && (after == 0 || self.stream_id.is_some())
+    }
+}
+#[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]
+#[cfg_attr(feature = "server", derive(sqlx::FromRow))]
+pub struct Change {
+    pub seq: i64,
+    pub entity_id: Uuid,
+    pub language: String,
+    pub revision: i64,
+    pub action: String,
+    pub target: Option<Uuid>,
+}
+#[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]
+pub struct ChangePage {
+    pub stream_id: Uuid,
+    pub head: i64,
+    pub next: i64,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Known {
+    pub id: Uuid,
+    /// Language of the previously read record, including und for unlocalized records.
+    /// Omit to use the batch's requested language.
+    pub language: Option<String>,
+    /// Revision from the previously read record in that language, if any.
+    #[schemars(range(min = 1))]
+    pub revision: Option<i64>,
+}
+#[derive(Debug, Deserialize, JsonSchema, Clone, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Batch {
+    /// Requested language for all current reads. Language or locale, e.g. en-US (default), da-DK, fr-CA or ja-JP. Case-insensitive.
+    pub language: Option<String>,
+    #[schemars(length(min = 1, max = 100))]
+    pub items: Vec<Known>,
+}
+impl Batch {
+    pub fn valid(&self) -> bool {
+        (1..=100).contains(&self.items.len())
+            && self.items.iter().all(|i| {
+                i.revision.is_none_or(|r| r > 0)
+                    && i.language
+                        .as_deref()
+                        .is_none_or(|l| l == "und" || locale(Some(l)) == Some(l))
+            })
+    }
+}
+#[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]
+#[cfg_attr(feature = "server", derive(sqlx::FromRow))]
+pub struct BatchStatus {
+    pub id: Uuid,
+    /// unchanged, changed, unknown, redirect or deleted.
+    pub state: String,
+    pub language: Option<String>,
+    pub revision: Option<i64>,
+    pub target: Option<Uuid>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Deserialize)]
+pub struct LinkPage {
+    pub revision: i64,
+    pub links: Vec<Link>,
+    /// Offset for the next page, or null on the last page.
+    pub next: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Deserialize)]
+pub struct Discography {
+    pub artist_id: Uuid,
+    /// Newest release date first, then title. Undated groups come last.
+    pub items: Vec<DiscographyItem>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Deserialize)]
+pub struct DiscographyItem {
+    /// Evidence strength from 0 to 100. Not a probability. Absent for ungrouped items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u8>,
+    pub title: String,
+    pub category: String,
+    pub date: Option<String>,
+    pub aliases: Vec<String>,
+    /// Evidence used for grouping these versions. This never changes identity.
+    #[serde(default)]
+    pub grouped_by: Vec<GroupingEvidence>,
+    /// Editions with a local track list, in preference order.
+    pub track_lists: Vec<Uuid>,
+    /// Preferred detail first. Only these entries represent actual entities.
+    pub versions: Vec<Link>,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupingEvidence {
+    SharedIdentity,
+    AlbumLink,
+    TitleAndYear,
+    EditionLabel,
+    CorroboratedYear,
+    TrackSequence,
+    ProductCode,
+    LocalizedAlias,
+    CrossScriptDate,
+    OperatorReview,
+}
+
+#[derive(Deserialize, JsonSchema, Debug, Clone, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FingerprintInput {
+    /// Whole seconds of the original recording.
+    #[schemars(range(min = 1, max = 86400))]
+    pub duration: i32,
+    /// Compressed, URL-safe Chromaprint string.
+    #[schemars(length(min = 16, max = 65536), regex(pattern = "^[A-Za-z0-9_-]+$"))]
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
+pub struct Movie {
+    pub id: i64,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub release_date: Option<String>,
+    pub overview: Option<String>,
+    pub runtime: Option<i32>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<Genre>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
+pub struct Genre {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]
+pub struct Snapshot {
+    pub language: String,
+    pub revision: i64,
+    pub movie: Movie,
+}
+
+#[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]
+#[cfg_attr(feature = "server", derive(sqlx::FromRow))]
+pub struct Progress {
+    pub entity_id: Option<Uuid>,
+    /// queued, running, ready, missing or failed.
+    pub state: String,
+    pub attempts: i32,
+    pub revision: i64,
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]
+pub struct Receipt {
+    pub request_id: Uuid,
+}
+
+#[derive(Default, Deserialize, JsonSchema, Debug, Clone, Serialize)]
+pub struct Search {
+    /// Title, alias or provider ID. Up to 256 UTF-8 bytes.
+    pub q: String,
+    /// Filter by catalog kind. Omit to search across kinds.
+    pub kind: Option<String>,
+    pub year: Option<i32>,
+    /// Language or locale, e.g. en-US (default), da-DK, fr-CA or ja-JP. Case-insensitive.
+    pub language: Option<String>,
+    /// Defaults to 20 results.
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<i64>,
+    #[schemars(range(min = 0, max = 10000))]
+    pub offset: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema, Debug, Clone, Serialize)]
+pub struct Selection {
+    /// The candidate token from a provider hit, scoped to this installation.
+    pub candidate: Uuid,
+}
+
+#[derive(Default, Deserialize, JsonSchema, Debug, Clone, Serialize)]
+pub struct LinkQuery {
+    /// Language or locale, e.g. en-US (default), da-DK, fr-CA or ja-JP. Case-insensitive.
+    pub language: Option<String>,
+    /// Exact link relation, for example cast, season, episode, cour or store_track.
+    pub relation: Option<String>,
+    /// Match the scheme of an episode placement, for example thexem or tvdb.
+    pub order: Option<String>,
+    /// Match the season of that same placement. Season 0 contains specials.
+    pub season: Option<i32>,
+    /// Match the episode label of that same placement, such as 1 or S1.
+    pub number: Option<String>,
+    /// Defaults to 25 links.
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<i64>,
+    /// Follow the returned next offset with the same filters and language. Restart if revision changes.
+    #[schemars(range(min = 0, max = 100000))]
+    pub offset: Option<i64>,
+}

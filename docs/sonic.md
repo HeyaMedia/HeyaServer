@@ -1,0 +1,250 @@
+# Sonic analysis
+
+Use sonic analysis to inspect track features, find similar music, and build mixes or seed radio queues.
+The worker processes local audio.
+It downloads model files from Essentia when the cache lacks a verified copy.
+It sends no tracks, filenames, or fingerprints to the model host.
+
+## Contract
+
+Run these commands from the Heya project root or `v3/`.
+
+| Command | Result |
+| --- | --- |
+| `make cli ARGS='sonic models'` | Fetch and verify the model set without a database |
+| `make cli ARGS='sonic analyze backend/testdata/media/audio/sine.flac'` | Analyze one file and print features and runtime measurements |
+| `make cli ARGS='sonic queue music'` | Queue missing profiles for the music library named `music` |
+| `make cli ARGS='sonic queue music --scheduled true'` | Queue missing profiles and include this library in future scheduled runs |
+| `make cli ARGS='cron resume sonic_analysis'` | Enable the hourly task for participating libraries |
+| `make cli ARGS='sonic status'` | Report coverage, failed jobs, timings, and the most recent provider |
+| `make cli ARGS='sonic queue music --retry'` | Include cancelled and failed profiles |
+| `make backend-sonic` | Test real model inference, rescans, restarts, grants, and ranking in a disposable database |
+
+The HTTP process and worker can run separately.
+The worker needs access to the same files at the same paths.
+Install FFmpeg on the worker.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/admin/sonic` | Report per-library coverage and measurements |
+| `POST /v1/admin/libraries/{id}/sonic` | Start a run with `{}`. Optional fields are `scheduled` and `retry`. |
+| `GET /v1/admin/jobs?queue=sonic` | View individual attempts and error codes |
+| `GET /v1/items/{id}/sonic` | Return the current track's waveform, estimated features, and tags |
+| `GET /v1/items/{id}/similar` | Return up to 20 similar tracks, albums, or artists of the same kind |
+| `GET /v1/music/mixes` | Return the personal mixes and their availability |
+| `GET /v1/music/queue` | Return an ordered array of track identifiers |
+| `POST /v1/music/query` | Match a short description against features already in the library |
+| `GET /v1/items/{id}/music-credits` | Return local artists credited on the album or the artist's releases |
+
+Client requests require library access.
+The similar items route returns `id`, `title`, `score`, `reason`, and `approximate` for each result.
+An exact search covers all indexed stamps in scope. It does not certify that two recordings are identical.
+Album and artist results use samples. The server marks them as approximate.
+
+Credits use the album's local parent and MusicBrainz artist identifiers in file tags.
+The server reads up to 512 source rows and returns up to 24 artists in accessible libraries.
+It omits unresolved guests. A shared display name cannot establish a relationship.
+The client shows credits separately from sound matches.
+It excludes the selected item.
+The score measures cosine similarity between track embeddings or sampled album and artist centroids.
+Sonic matches require a cosine score of at least 0.25.
+
+### Mixes and radio
+
+The mixes route returns objects with `id`, `title`, `description`, and `available`.
+Availability indicates that the account has eligible input for a mix.
+
+| `mix` | Queue content |
+| --- | --- |
+| `daily` | Tracks from listening history or positive feedback, plus sonic neighbors when a taste profile is available |
+| `favorites` | Loved tracks and tracks with a thumbs-up reaction |
+| `rediscover` | Tracks whose latest listening progress dates back at least 30 days |
+| `discovery` | Sonic neighbors with no listening progress or positive feedback from this account |
+| `radio` | Sonic neighbors of a granted track, album, or artist |
+
+Set `mix=radio&seed_id=<uuid>` to start radio.
+Use the media item's universally unique identifier (UUID) for the seed.
+Radio excludes an explicit seed track from the queue.
+Use `mix=<id>` for a personal mix.
+Each queue request accepts a `limit` from 1 to 100 and defaults to 50.
+
+Personal mixes use the account's latest playback progress and profile feedback.
+A thumbs-down reaction excludes a track from generated queues.
+Queues alternate artists where possible, spread tracks across albums, and use one track per file stamp.
+Queue IDs refer to currently playable tracks in granted libraries.
+Send the array as `ids` to `POST /v1/browse/resolve` to get display and playback details.
+
+### Queue pages
+
+The active profile queue can hold up to 500 entries, including hidden entries.
+A `replace` operation can include `song_page` from the last library or playlist page.
+It contains the song view, sort, scope, limit and next offset.
+The server keeps this cursor private. The queue response includes `has_more_songs` while another page fits.
+
+Send `continue_queue` with `expected_revision` and `expected_current` to load a page.
+The server runs the saved browse query with current grants. It checks the queue revision again before appending.
+The operation keeps the current index, skips removed tracks and shuffles only the new page when shuffle is active.
+Unshuffle restores the original order of each addition. A full queue stops paging.
+Changes to the source playlist can shift later offsets.
+
+When `can_extend_music` is true, send `extend_music` with the same guards.
+Album queues and queues with pending browse pages keep their original sequence.
+Set `source` to `similar` for the current song or `history` for listening history and positive reactions.
+Each request adds up to ten songs. The server excludes dislikes, queued recordings, explicit removals and songs heard within one day.
+It checks file stamps, MusicBrainz recording identifiers and matching audio fingerprints when available.
+A small library can return fewer songs or none.
+
+The queue response includes `continuation.source`, `continuation.approximate` and `continuation.available`.
+The native player requests `continue` near the end with repeat off. Each opt-in allows up to 100 generated songs.
+Use `stop` to keep queued tracks and prevent further additions. Clearing upcoming tracks or replacing the queue cancels continuation.
+The server keeps up to 500 removed identifiers. At that limit it stops adding pages until the queue changes through replacement.
+
+### Local music queries
+
+Send `{"text":"calm instrumental jazz under 100 BPM in A minor"}` to the query route.
+Use up to 200 bytes of text. The response includes up to 30 ordered `ids`, a `reason` and `approximate`.
+The server matches style words against the five leading labels. It applies mood and voice thresholds to cached classifier predictions.
+Tempo uses beats per minute (BPM). A single target allows five BPM on either side.
+Use `between 90 and 110 BPM` for a range. A missing measurement cannot satisfy a requested filter.
+
+This path uses no new models. The server limits the feature query to five seconds and ranks up to 512 candidates.
+For unrestricted descriptions, an optional CLAP model would need compatible audio and text encoders, a tokenizer and a separate versioned audio index.
+Keep those vectors separate from Discogs EffNet embeddings. A loudness update only changes `mix` in the existing profile.
+
+### Indexed search
+
+The [database schema](../migrations/0001_heya.sql) defines a library index over compact projections of audio embeddings.
+Analysis publication and catalog file changes update the index.
+The database uses its standard B-tree indexes.
+
+Searches within 512 indexed library and stamp pairs consider the full set.
+Larger searches probe up to 16 buckets per granted library.
+Each bucket contributes up to 128 stamp candidates.
+The server reads up to two eligible tracks per stamp candidate and ranks them by exact cosine similarity.
+Album and artist matches rerank the best 32 candidates using samples of up to 12 embeddings each.
+Large-catalog retrieval is approximate.
+The HTTP process runs up to eight queue and similarity searches at a time.
+
+## Defaults
+
+Scheduling starts paused.
+The default expression is `43 * * * *` in Coordinated Universal Time.
+Use `sonic queue NAME --scheduled false` for one run and exclusion from later scheduled analyses.
+The worker checks for pending batches every ten seconds.
+River holds up to 64 active analyses across libraries.
+Each worker processes one at a time.
+Use the [queue controls](admin.md#background-work) to pause, resume, or cancel jobs.
+
+The worker keys profiles by file stamp and model version.
+Multiple links to one physical file can share a profile.
+A successful rescan replaces the active stamp after a file changes.
+The cleanup task removes unreferenced profiles after 30 days.
+
+### Audio features
+
+The worker decodes up to ten minutes of mono audio at 16 kHz.
+It calculates an amplitude envelope, audible boundaries, integrated loudness, true peak, and estimates of tempo and musical key.
+These measurements describe the analysis sample.
+Do not apply mono loudness values as playback gain for the original mix.
+Low-confidence tempo and key results can be null.
+Chromaprint uses up to the first two minutes.
+
+The worker also measures the full original mix with the FFmpeg `loudnorm` filter.
+The `mix` object records integrated loudness in loudness units relative to full scale (LUFS) and true peak in decibels.
+For untagged tracks with one audio stream, playback targets −18 LUFS and limits gain to the available peak headroom.
+The player applies gain once when normalization is enabled.
+The server leaves the original audio file unchanged.
+
+### Playback details
+
+In Music, open **Audio details** while a native track plays.
+The source and delivery records include codec, bit depth, sample rate, channel count, layout and bitrate when known.
+The player distinguishes original audio from server conversion. An original encoded stream does not establish bit-perfect output.
+
+The native engine mixes stereo samples in 32-bit floating point. It downmixes multichannel sources.
+The status shows decoder format, gain, rate changes and the open device stream's format, channel count and sample rate.
+The system mixer and hardware can apply further changes.
+
+Album playback prefers tagged album gain. Other playback uses track gain.
+`gain_source` distinguishes ReplayGain, R128 and original mix measurements. `peak_limited` reports a gain reduction for peak headroom.
+The output clamps samples after processing. Equalization, bass, volume and playback speed can change the signal.
+Zero crossfade selects gapless playback. Album playback preserves boundaries within the same album when crossfade is on.
+
+Run `sonic queue NAME` to measure older profiles.
+The worker keeps existing embeddings, fingerprints and predictions.
+It limits each measurement to 90 seconds of processing time.
+If the measurement fails or the source is silent, `mix` is null.
+Use `sonic queue NAME --retry` to retry missing results.
+
+Discogs EffNet analyzes eight time windows.
+It produces a normalized 1,280-value embedding and five leading style predictions.
+Nine classifier heads estimate voice, danceability, and moods.
+Treat predictions as suggestions.
+The client API excludes embeddings, fingerprints, and device timings.
+
+### Hardware and models
+
+The worker compares ONNX Runtime providers against a CPU reference on the first track.
+Each provider gets a warmup and five timed batches.
+The fastest median wins if every window reaches 0.995 cosine similarity to the reference.
+The worker falls back to CPU if the selected provider fails.
+It releases idle models after about two minutes.
+
+| System | Candidate providers |
+| --- | --- |
+| Apple silicon | Core ML with automatic, GPU, and Neural Engine compute settings |
+| Windows | DirectML adapters |
+| Linux x86-64 | WebGPU adapters |
+| Linux ARM64 | CUDA devices |
+
+Provider availability depends on the runtime, drivers, and device access.
+A provider can assign some operations to the CPU.
+The small classifier heads use CPU.
+
+The worker keeps the models in `models/sonic` under `HEYA_DATA_DIR`, `.data` in the working directory by default.
+The worker checks SHA-256 digests before loading the versioned model set.
+The manifest pins the downloaded files.
+Review the [Essentia models](https://essentia.upf.edu/models.html) and their license terms before distributing weights.
+
+## Failure modes
+
+A missing source or failed model check prevents publication.
+After a decode error, the analyzer retries once with FFmpeg's maximum error rate set to 0.1%.
+It accepts the result only if the decoded audio is within 100 milliseconds of the expected sample length.
+The stored profile marks that result with `recovered_audio`. The source file stays unchanged.
+The worker checks the source stamp before and after processing.
+It allows three attempts for transient errors.
+Silent audio stops after one attempt.
+Resolve the reported problem before retrying.
+A library scan excludes media with failed probes from the eligible count.
+
+| Request condition | Response |
+| --- | --- |
+| Unknown or inaccessible media item | HTTP 404 |
+| Similar items seed with no analysis | HTTP 404 |
+| Granted radio seed with no usable analysis | Empty queue |
+| Personal mix with insufficient history, feedback, or sonic matches | Empty or shorter queue |
+| Invalid mix, limit, or seed combination | HTTP 400 |
+| All search slots are busy | HTTP 429 |
+
+## Source
+
+- [Pinned model digests](../src/sonic/manifest.json)
+- [Audio features](../src/sonic/dsp.rs)
+- [Inference and hardware checks](../src/sonic/inference.rs)
+- [Queue and recovery](../src/sonic/queue.rs)
+- [Authenticated music routes](../src/http/sonic.rs)
+- [Search index schema](../migrations/0001_heya.sql)
+- [Acceptance tests](../tests/sonic.py)
+- [Recommendation tests](../tests/sonic_recommendations.py)
+
+Run the recommendation tests from `v3/` to check ranking, grants, feedback, and index updates with synthetic data.
+The test starts a disposable PostgreSQL container and a server on loopback.
+
+```sh
+cargo build --locked -p heya
+HEYA_TEST_BACKEND="$PWD/target/debug/heya" python3 -u backend/tests/sonic_recommendations.py
+```
+
+Add `--scale` to exercise the index with 400,000 additional stamp keys and 3.2 million bucket entries.
+The scale test uses a three-gigabyte temporary database volume.

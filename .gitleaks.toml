@@ -1,0 +1,56 @@
+title = "Heya Server"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "heya-installation-token"
+description = "Heya installation bearer token"
+regex = '''\bheya_[0-9a-f]{64}\b'''
+keywords = ["heya_"]
+
+[[rules]]
+id = "heya-setting-secret"
+description = "Secret or credential assigned to a Heya environment variable"
+regex = '''(?i)\bHEYA_(?:[A-Z0-9_]+_)?(?:TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH)["']?\s*[:=]\s*["']?([A-Za-z0-9+/_.=-]{12,})(?:$|[\s"'\x60,}])'''
+secretGroup = 1
+keywords = ["HEYA_"]
+
+[[rules]]
+id = "heya-file-ticket-url"
+description = "Signed Heya Server file playback ticket"
+regex = '''(?i)/v1/files/[0-9a-f-]+/content\?[^"'\s]*\bticket=([0-9a-f]{64})\b'''
+secretGroup = 1
+keywords = ["ticket="]
+
+[[rules]]
+id = "heya-session-bearer"
+description = "Heya Server 64-hex session bearer token"
+regex = '''(?i)\bauthorization["']?\s*[:=]\s*["']?bearer\s+([0-9a-f]{64})\b'''
+secretGroup = 1
+keywords = ["bearer"]
+
+[[rules]]
+id = "heya-database-url-credential"
+description = "Password in HEYA_DATABASE_URL"
+regex = '''(?i)\bHEYA_(?:[A-Z0-9_]+_)?DATABASE_URL["']?\s*[:=]\s*["']?postgres(?:ql)?://[^:@/\s"']+:([^@/\s"']{8,})@'''
+secretGroup = 1
+keywords = ["DATABASE_URL"]
+
+  [[rules.allowlists]]
+  description = "Local Docker Compose development placeholder"
+  regexTarget = "secret"
+  regexes = ['''^local-dev-only$''']
+
+[[rules]]
+id = "heya-smb-credential"
+description = "Embedded password in HEYA_SMB_SHARE"
+regex = '''(?i)\bHEYA_SMB_SHARE["']?\s*[:=]\s*["']?smb://[^:@/\s"']+:([^@/\s"']{4,})@'''
+secretGroup = 1
+keywords = ["HEYA_SMB_SHARE"]
+
+[[rules]]
+id = "heya-argon2-password-hash"
+description = "Encoded Argon2 account password hash"
+regex = '''\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+'''
+keywords = ["$argon2"]

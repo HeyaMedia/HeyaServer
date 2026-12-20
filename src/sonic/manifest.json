@@ -1,0 +1,12 @@
+{
+  "danceability": "9ce9b8c44f1dd5df5ffc124e5d41d67acf254232c1b90c7e057e079ab7cead73",
+  "discogs-effnet-bsdynamic-1": "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c",
+  "mood_acoustic": "56b02abf772b9c1cf528e4d6521d6e09515cedccce47895ee5de8de33fbdf848",
+  "mood_aggressive": "de36550b5d1660791ad732ed6de6ebfdc3e65dcf50b928b2578ddf103dbfb400",
+  "mood_electronic": "4cc09140d5b078cf39e55975a23cba813e6bd4014092b78e8c415fa32a382149",
+  "mood_happy": "0ca322819ef137b4b87e9866bffe7370a630e6f1165184ec106326cef6f81e06",
+  "mood_party": "c50ac2106ec2f209dd04ad48756582df0e3f3512235310d1a4a3fcc453745f04",
+  "mood_relaxed": "8ba6515a1e5943a72b3b475e3a25fc7a2ff04142c3eaa6aa0716fca371efdfff",
+  "mood_sad": "1a50d11c23181bdfdeabc7d6032a2dad829dfc19c3776d2ee57ef1724cb08805",
+  "voice_instrumental": "20155e4c439714b0c45c08644b73c8e12d9dccb173bd4ab9934bf1e5aee837ca"
+}

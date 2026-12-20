@@ -1,0 +1,263 @@
+use super::*;
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/admin/users",
+            get_with(users, |op| {
+                admin(op, "adminUsers")
+                    .summary("List local accounts, grants and session counts")
+                    .response::<200, Json<Vec<User>>>()
+            })
+            .post_with(create, |op| {
+                admin(op, "adminCreateUser")
+                    .summary("Create an account without media access")
+                    .response::<201, Json<Created>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/users/{id}",
+            patch_with(change, |op| {
+                admin(op, "adminChangeUser")
+                    .summary("Change access, role, password or enabled state")
+                    .response::<204, ()>()
+            })
+            .delete_with(remove, |op| {
+                admin(op, "adminDeleteUser")
+                    .summary("Remove another account, its progress, grants and sessions")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/sessions",
+            get_with(sessions, |op| {
+                admin(op, "adminSessions")
+                    .summary("Inspect unexpired sign-ins across accounts")
+                    .response::<200, Json<Vec<SignIn>>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/sessions/{id}",
+            delete_with(revoke, |op| {
+                admin(op, "adminRevokeSession")
+                    .summary("Revoke one session and its file tickets")
+                    .response::<204, ()>()
+            }),
+        )
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct User {
+    id: Uuid,
+    username: String,
+    admin: bool,
+    enabled: bool,
+    library_ids: Vec<Uuid>,
+    sessions: i64,
+}
+
+async fn users(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
+    Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,enabled,
+        ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
+        (SELECT count(*) FROM login_session WHERE account_id=a.id AND expires_at>now()) sessions
+        FROM account a ORDER BY username").fetch_all(&pool).await?))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NewUser {
+    username: String,
+    password: String,
+}
+#[derive(Serialize, JsonSchema)]
+struct Created {
+    id: Uuid,
+}
+
+async fn password_hash(password: String) -> Result<String> {
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    crate::account::validate_new_password(&password).map_err(|_| invalid())?;
+    let permit = LIMIT
+        .try_acquire()
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::account::hash(&password)
+    })
+    .await
+    .map_err(ApiError::unavailable)?
+    .map_err(ApiError::unavailable)
+}
+
+async fn create(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(input): Json<NewUser>,
+) -> Result<(StatusCode, Json<Created>)> {
+    if input.username.trim() != input.username
+        || input.username.is_empty()
+        || input.username.chars().count() > 100
+        || input.username.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    let hash = password_hash(input.password).await?;
+    let mut tx = pool.begin().await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO account(username,password_hash) VALUES ($1,$2) RETURNING id",
+    )
+    .bind(input.username)
+    .bind(hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit(&mut tx, &actor, "user.created", id).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(Created { id })))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "AccountChanges")]
+struct Change {
+    enabled: Option<bool>,
+    admin: Option<bool>,
+    /// Replace the complete set of library grants. Omit to keep existing grants.
+    library_ids: Option<Vec<Uuid>>,
+    /// Resetting the password revokes all current sessions.
+    password: Option<String>,
+}
+
+async fn change(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Json(input): Json<Change>,
+) -> Result<StatusCode> {
+    if id == actor.0.user && (input.enabled == Some(false) || input.admin == Some(false)) {
+        return Err(conflict("cannot_remove_own_admin_access"));
+    }
+    let hash = match input.password {
+        Some(p) => Some(password_hash(p).await?),
+        None => None,
+    };
+    let mut tx = pool.begin().await?;
+    check_actor(&mut tx, &actor).await?;
+    let current: bool = sqlx::query_scalar("SELECT is_admin FROM account WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE account SET enabled=coalesce($2,enabled),is_admin=coalesce($3,is_admin),
+        password_hash=coalesce($4,password_hash) WHERE id=$1",
+    )
+    .bind(id)
+    .bind(input.enabled)
+    .bind(input.admin)
+    .bind(&hash)
+    .execute(&mut *tx)
+    .await?;
+    if hash.is_some()
+        || input.enabled == Some(false)
+        || input.admin.is_some_and(|admin| admin != current)
+    {
+        sqlx::query("DELETE FROM login_session WHERE account_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(grants) = input.library_ids {
+        sqlx::query("DELETE FROM library_access WHERE account_id=$1 AND NOT(library_id=ANY($2))")
+            .bind(id)
+            .bind(&grants)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO library_access(account_id,library_id) SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING")
+            .bind(id).bind(&grants).execute(&mut *tx).await?;
+        sqlx::query(
+            "DELETE FROM file_ticket t USING login_session s,library_file f WHERE s.account_id=$1
+            AND t.session_digest=s.digest AND t.file_id=f.id AND NOT(f.library_id=ANY($2))",
+        )
+        .bind(id)
+        .bind(grants)
+        .execute(&mut *tx)
+        .await?;
+        audit(&mut tx, &actor, "user.grants", id).await?;
+    }
+    if input.admin.is_some() {
+        audit(&mut tx, &actor, "user.role", id).await?;
+    }
+    if input.enabled.is_some() {
+        audit(&mut tx, &actor, "user.status", id).await?;
+    }
+    if hash.is_some() {
+        audit(&mut tx, &actor, "user.password", id).await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn check_actor(tx: &mut PgConnection, actor: &Admin) -> Result<()> {
+    // The acting administrator must still have access after concurrent edits.
+    let admins: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM account WHERE is_admin AND enabled ORDER BY id FOR UPDATE",
+    )
+    .fetch_all(tx)
+    .await?;
+    if !admins.contains(&actor.0.user) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "admin_required"));
+    }
+    Ok(())
+}
+
+async fn remove(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<StatusCode> {
+    if id == actor.0.user {
+        return Err(conflict("cannot_remove_own_admin_access"));
+    }
+    let mut tx = pool.begin().await?;
+    check_actor(&mut tx, &actor).await?;
+    audit(&mut tx, &actor, "user.deleted", id).await?;
+    sqlx::query("DELETE FROM account WHERE id=$1 RETURNING id")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct SignIn {
+    client_name: Option<String>,
+    id: Uuid,
+    user_id: Uuid,
+    username: String,
+    current: bool,
+    created_at: crate::Timestamp,
+    expires_at: crate::Timestamp,
+    valid_tickets: i64,
+}
+
+async fn sessions(actor: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<SignIn>>> {
+    Ok(Json(sqlx::query_as("SELECT s.id,s.client_name,s.account_id user_id,a.username,s.digest=$1 AS current,s.created_at,s.expires_at,
+        (SELECT count(*) FROM file_ticket t WHERE t.session_digest=s.digest AND t.expires_at>now()) valid_tickets
+        FROM login_session s JOIN account a ON a.id=s.account_id WHERE s.expires_at>now() ORDER BY s.created_at DESC")
+        .bind(actor.0.digest).fetch_all(&pool).await?))
+}
+
+async fn revoke(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<StatusCode> {
+    let mut tx = pool.begin().await?;
+    audit(&mut tx, &actor, "session.revoked", id).await?;
+    sqlx::query("DELETE FROM login_session WHERE id=$1 RETURNING id")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}

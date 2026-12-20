@@ -1,0 +1,166 @@
+mod accelerator;
+mod account;
+mod cli;
+mod db;
+mod diagnostics;
+mod http;
+mod jobs;
+mod library;
+mod metadata;
+mod operations;
+mod runtime;
+mod scheduler;
+mod sonic;
+mod stats;
+mod storage;
+
+use std::{net::SocketAddr, time::Duration};
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use cli::{Cli, Command};
+use sqlx::PgPool;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+type Timestamp = chrono::DateTime<chrono::Utc>;
+
+const NAME: &str = env!("CARGO_PKG_NAME");
+const TITLE: &str = env!("CARGO_PKG_DESCRIPTION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if matches!(cli.command, Command::Doctor | Command::Ready { .. }) {
+        // Keep driver logs and raw connection errors out of diagnostic output.
+        return operations::support(cli.command).await;
+    }
+    cli.logging()?;
+    if let Command::Sonic { action } = cli.command {
+        return sonic::command(action).await;
+    }
+    if let Command::Hardware = cli.command {
+        return cli::json(&accelerator::diagnostics().await);
+    }
+    if let Command::Openapi = cli.command {
+        return cli::json(&http::documented().1);
+    }
+    if let Command::Metadata(command) = cli.command {
+        return command.run().await;
+    }
+
+    let pool = db::connect().await?;
+    if let Command::Migrate = cli.command {
+        db::migrate(&pool).await?;
+        println!("{TITLE} · database up to date");
+        return Ok(());
+    }
+
+    db::ready(&pool)
+        .await
+        .context("check the database and run `migrate`")?;
+    match cli.command {
+        Command::Doctor | Command::Ready { .. } => unreachable!(),
+        Command::Setup => operations::setup(&pool).await?,
+        Command::Session { action } => operations::sessions(&pool, action).await?,
+        Command::User { action } => account::command(&pool, action).await?,
+        Command::Library { action } => library::command(&pool, action).await?,
+        Command::Serve {
+            listen,
+            worker,
+            cron,
+        } => {
+            run(&pool, Some(listen), worker, cron).await?;
+        }
+        Command::Worker { cron } => run(&pool, None, true, cron).await?,
+        Command::Cron { action: None } => run(&pool, None, false, true).await?,
+        Command::Cron {
+            action: Some(action),
+        } => scheduler::command(&pool, action).await?,
+        Command::QueuePing => {
+            let id = jobs::ping(pool.clone()).await?;
+            println!("Queued probe {id}");
+        }
+        Command::Stats { json } => {
+            let stats = stats::read(&pool).await?;
+            if json {
+                cli::json(&stats)?;
+            } else {
+                stats.print();
+            }
+        }
+        Command::Sonic { .. }
+        | Command::Migrate
+        | Command::Openapi
+        | Command::Hardware
+        | Command::Metadata(_) => {
+            unreachable!()
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), pool.close()).await?;
+    Ok(())
+}
+
+// Bind before starting background work. A failed role must not leave the
+// other roles running and reporting a healthy process.
+async fn run(pool: &PgPool, listen: Option<SocketAddr>, worker: bool, cron: bool) -> Result<()> {
+    let stop = CancellationToken::new();
+    let mut tasks = JoinSet::<Result<()>>::new();
+    if std::env::var_os("HEYA_MIN_FREE_MIB").is_some() {
+        operations::check_space().await?;
+        tasks.spawn(operations::disk_guard(stop.clone()));
+    }
+    if let Some(listen) = listen {
+        let socket = tokio::net::TcpListener::bind(listen)
+            .await
+            .context("bind HTTP listener")?;
+        let app = http::router(pool.clone());
+        let done = stop.clone().cancelled_owned();
+        tracing::info!(address = %socket.local_addr()?, version = VERSION, "serving {TITLE}");
+        tasks.spawn(async move {
+            axum::serve(socket, app)
+                .with_graceful_shutdown(done)
+                .await?;
+            Ok(())
+        });
+    }
+    if worker {
+        tasks.spawn(jobs::work(pool.clone(), stop.clone()));
+    }
+    if cron {
+        tasks.spawn(scheduler::run(pool.clone(), stop.clone()));
+    }
+    tasks.spawn(runtime::heartbeat(
+        pool.clone(),
+        stop.clone(),
+        listen.is_some(),
+        worker,
+        cron,
+    ));
+    let mut result = tokio::select! {
+        _ = shutdown() => Ok(()),
+        Some(joined) = tasks.join_next() => joined.unwrap_or_else(|error| Err(error.into())),
+    };
+    stop.cancel();
+    // Drain every role even if one of them failed or panicked.
+    while let Some(joined) = tasks.join_next().await {
+        result = result.and(joined.unwrap_or_else(|error| Err(error.into())));
+    }
+    result
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM listener");
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("draining active requests and jobs");
+}

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Validate an exported index or commit tree for secrets, unsafe files, and symlinks.
+set -euo pipefail
+
+root=${1:?usage: check-tree DIRECTORY [GITLEAKS_CONFIG]}
+repo_root=$(cd "$(dirname "$0")/.." && pwd -P)
+config=${2:-"$repo_root/.gitleaks.toml"}
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "Gitleaks v8 is required for repository checks." >&2
+    echo "Install it (for example: brew install gitleaks, or see https://github.com/gitleaks/gitleaks/releases) and retry." >&2
+    exit 1
+fi
+
+check_private_files() {
+    local file
+    while IFS= read -r -d '' file; do
+        case "${file##*/}" in
+            .env.example) ;;
+            .env|.env.*|*.local.toml|*.local.json|*.local.yaml|*.local.yml|*.token|*.pem|*.key|*.p12|*.pfx|*.p8|*.cer|*.crt|*.jks|*.keystore|*.mobileprovision|*.provisionprofile|*.gpg|*.asc|*.dump|*.sql.gz|*.sql.zst|*.sqlite|*.sqlite3|*.db|.netrc|.pgpass|id_rsa|id_ed25519)
+                printf 'Refusing a private configuration, credential, signing, or database file: %s\n' "${file#"$root"/}" >&2
+                return 1
+                ;;
+        esac
+    done < <(find "$root" -type f -print0)
+}
+
+check_symlinks() {
+    local link target rel rel_dir depth part
+    local -a dir_parts target_parts
+    while IFS= read -r -d '' link; do
+        rel=${link#"$root"/}
+        target=$(readlink "$link")
+        if [[ "$target" == /* ]]; then
+            printf 'Refusing absolute symlink: %s -> %s\n' "$rel" "$target" >&2
+            return 1
+        fi
+        depth=0
+        rel_dir=$(dirname "$rel")
+        if [[ "$rel_dir" != "." ]]; then
+            IFS='/' read -r -a dir_parts <<< "$rel_dir"
+            for part in "${dir_parts[@]}"; do
+                if [[ -n "$part" && "$part" != "." ]]; then
+                    depth=$((depth + 1))
+                fi
+            done
+        fi
+        IFS='/' read -r -a target_parts <<< "$target"
+        for part in "${target_parts[@]}"; do
+            case "$part" in
+                ""|".") ;;
+                "..")
+                    if [[ "$depth" -eq 0 ]]; then
+                        printf 'Refusing out-of-repository symlink: %s -> %s\n' "$rel" "$target" >&2
+                        return 1
+                    fi
+                    depth=$((depth - 1))
+                    ;;
+                *)
+                    depth=$((depth + 1))
+                    ;;
+            esac
+        done
+    done < <(find "$root" -type l -print0)
+}
+
+check_formatting() {
+    # Configured for future formatting enforcement; disabled by default until readiness.
+    if [[ "${HEYA_HOOK_FORMAT:-0}" != "1" ]]; then
+        return 0
+    fi
+    if ! command -v rustfmt >/dev/null 2>&1; then
+        echo "rustfmt is required when HEYA_HOOK_FORMAT=1. Install the rustfmt component via rustup and retry." >&2
+        return 1
+    fi
+    local -a rs_files=()
+    local file
+    while IFS= read -r -d '' file; do
+        rs_files+=("$file")
+    done < <(find "$root" -type f -name '*.rs' -print0)
+    if [[ ${#rs_files[@]} -gt 0 ]]; then
+        rustfmt --edition 2024 --check "${rs_files[@]}"
+    fi
+}
+
+check_private_files
+check_symlinks
+gitleaks dir --config "$config" --redact --no-banner --max-archive-depth 2 "$root"
+check_formatting

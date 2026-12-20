@@ -1,0 +1,233 @@
+mod admin;
+mod bulk;
+mod client;
+mod error;
+mod events;
+mod files;
+mod health;
+mod listen;
+mod playback;
+mod profile;
+mod sonic;
+mod traffic;
+
+use std::time::{Duration, Instant};
+
+use aide::{
+    axum::{ApiRouter, routing::get_with},
+    openapi::OpenApi,
+};
+use axum::{
+    Json, Router,
+    extract::{MatchedPath, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{Redirect, Response},
+    routing::get,
+};
+use sqlx::PgPool;
+use tower_http::timeout::TimeoutLayer;
+use uuid::Uuid;
+
+use crate::stats::{self, Stats};
+pub(crate) use client::sweep_artwork;
+use error::{ApiError, Problem};
+
+pub fn documented() -> (Router<PgPool>, OpenApi) {
+    let mut spec = OpenApi::default();
+    spec.info.title = crate::TITLE.into();
+    spec.info.version = crate::VERSION.into();
+    let router = ApiRouter::new()
+        .api_route(
+            "/health/live",
+            get_with(health::live, |op| {
+                op.id("liveness")
+                    .tag("Service")
+                    .summary("Check the HTTP process")
+                    .response::<200, Json<health::Health>>()
+            }),
+        )
+        .api_route(
+            "/health/ready",
+            get_with(health::ready, |op| {
+                op.id("readiness")
+                    .tag("Service")
+                    .summary("Check PostgreSQL and migrations")
+                    .response::<200, Json<health::Health>>()
+                    .response::<503, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/stats",
+            get_with(statistics, |op| {
+                op.id("statistics")
+                    .tag("Service")
+                    .summary("Read library totals, queue counts and UTC schedules")
+                    .response::<200, Json<Stats>>()
+                    .response::<503, Json<Problem>>()
+            }),
+        )
+        .merge(client::routes())
+        .merge(profile::routes())
+        .merge(events::routes())
+        .merge(listen::routes())
+        .merge(admin::routes())
+        .merge(sonic::routes())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(10),
+        ))
+        .merge(playback::routes())
+        .finish_api_with(&mut spec, |api| {
+            api.security_scheme(
+                "session",
+                aide::openapi::SecurityScheme::Http {
+                    scheme: "bearer".into(),
+                    bearer_format: None,
+                    description: Some("Sign in at POST /v1/sessions.".into()),
+                    extensions: Default::default(),
+                },
+            )
+        });
+    (router, spec)
+}
+
+pub fn router(pool: PgPool) -> Router {
+    let (api, spec) = documented();
+    let docs = scalar_api_reference::axum::router(
+        "/docs",
+        &serde_json::json!({
+            "url": "/openapi.json", "withDefaultFonts": false,
+            "showDeveloperTools": "never", "agent": { "disabled": true },
+        }),
+    );
+    api.with_state(pool)
+        .route("/", get(|| async { Redirect::temporary("/docs") }))
+        .route("/openapi.json", get(move || async move { Json(spec) }))
+        .merge(docs)
+        .method_not_allowed_fallback(|| async {
+            ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+        })
+        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "route_not_found") })
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(55),
+        ))
+        .layer(middleware::from_fn(access_log))
+}
+
+async fn statistics(State(pool): State<PgPool>) -> Result<Json<Stats>, ApiError> {
+    stats::read(&pool)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
+}
+
+async fn access_log(request: Request, next: Next) -> Response {
+    let id = Uuid::new_v4().to_string();
+    let start = Instant::now();
+    let method = request.method().clone();
+    // Log the route pattern only. The URL can contain private identifiers or signed grants.
+    let path = request.extensions().get::<MatchedPath>().cloned();
+    let private = request.uri().path().starts_with("/v1/");
+    let mut response = next.run(request).await;
+    // Give native clients a stable JSON error for invalid path, query and body extractors.
+    if private
+        && matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST
+                | StatusCode::UNPROCESSABLE_ENTITY
+                | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        )
+        && response
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"))
+    {
+        use axum::response::IntoResponse;
+        response = ApiError::new(StatusCode::BAD_REQUEST, "invalid_input").into_response();
+    }
+    traffic::record(response.status());
+    if private {
+        // A protected thumbnail may opt into private caching. Other account
+        // responses, including failed artwork requests, are never stored.
+        let cacheable = path
+            .as_ref()
+            .is_some_and(|p| p.as_str() == "/v1/items/{id}/artwork/{role}")
+            && (response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED)
+            && response
+                .headers()
+                .get("cache-control")
+                .is_some_and(|h| h.as_bytes().starts_with(b"private,"));
+        if !cacheable {
+            response.headers_mut().insert(
+                "cache-control",
+                axum::http::HeaderValue::from_static("private, no-store"),
+            );
+        }
+        response.headers_mut().insert(
+            "referrer-policy",
+            axum::http::HeaderValue::from_static("no-referrer"),
+        );
+    }
+    response
+        .headers_mut()
+        .insert("x-request-id", id.parse().unwrap());
+    tracing::info!(%id, %method, route = path.as_ref().map_or("-", MatchedPath::as_str),
+        status = response.status().as_u16(), duration_ms = start.elapsed().as_millis(), "request");
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn unsupported_methods_return_a_json_error() {
+        let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
+        let response = router(pool)
+            .oneshot(Request::post("/stats").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(response.headers().contains_key("x-request-id"));
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            "method_not_allowed"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_and_docs_are_available_without_a_database() {
+        let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
+        let app = router(pool);
+        for path in [
+            "/health/live",
+            "/docs",
+            "/docs/scalar.js",
+            "/openapi.json",
+            "/missing",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert!(res.headers().contains_key("x-request-id"));
+            assert_eq!(res.status(), if path == "/missing" { 404 } else { 200 });
+            let body = to_bytes(res.into_body(), 16 << 20).await.unwrap();
+            assert!(!body.is_empty());
+            if path == "/openapi.json" {
+                let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(spec["paths"]["/stats"]["get"]["operationId"], "statistics");
+                assert!(spec["paths"]["/health/ready"]["get"]["responses"]["503"].is_object());
+            }
+        }
+    }
+}

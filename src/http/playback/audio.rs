@@ -1,0 +1,569 @@
+//! Start one track or chapter. Reading a sequence and issuing a ticket does
+//! not select the queue entry. Both decks can stay live during a transition.
+use super::*;
+use crate::http::{
+    client::{Item, audio_item, audio_label, reading::Chapter},
+    profile::playback_queue,
+};
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/play/audio",
+            post_with(start_audio, |op| {
+                protected(op)
+                    .id("playAudio")
+                    .tag("Playback")
+                    .summary("Start or preload a track or audiobook chapter")
+                    .response::<201, Json<AudioPlay>>()
+                    .response::<409, Json<Problem>>()
+                    .response::<422, Json<Problem>>()
+                    .response::<503, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/play/audio/order",
+            post_with(audio_order, |op| {
+                protected(op)
+                    .id("audioOrder")
+                    .tag("Playback")
+                    .summary("Refresh the listening order without opening a stream")
+                    .response::<200, Json<AudioOrder>>()
+                    .response::<422, Json<Problem>>()
+            }),
+        )
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum AudioIntent {
+    Start,
+    Resume,
+}
+
+#[derive(Default, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Repeat {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Order {
+    Queue,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AudioRequest {
+    #[serde(flatten)]
+    order: AudioOrderRequest,
+    profile: Profile,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AudioOrderRequest {
+    item: Uuid,
+    /// Optional track in an album or chapter in a book.
+    member: Option<Uuid>,
+    intent: AudioIntent,
+    /// Follow the visible profile queue instead of the album or book.
+    context: Option<Order>,
+    #[serde(default)]
+    repeat: Repeat,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct AudioContext {
+    kind: &'static str,
+    id: Option<Uuid>,
+    purpose: Option<&'static str>,
+    revision: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct AudioPlay {
+    item: Item,
+    file_id: Uuid,
+    chapter: Option<Chapter>,
+    playback: Started,
+    /// Milliseconds within the track or chapter.
+    position_ms: i64,
+    /// Absolute seek position in the file, including the chapter offset.
+    file_position_ms: i64,
+    #[serde(flatten)]
+    order: AudioOrder,
+    quality: AudioQuality,
+    loudness: loudness::Loudness,
+    gapless: loudness::Gapless,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct AudioOrder {
+    context: AudioContext,
+    member: Uuid,
+    index: usize,
+    total: usize,
+    previous_id: Option<Uuid>,
+    next_id: Option<Uuid>,
+}
+
+struct Sequence {
+    context: AudioContext,
+    ids: Vec<Uuid>,
+    index: usize,
+}
+
+impl Sequence {
+    fn new(kind: &'static str, root: Uuid, ids: Vec<Uuid>, member: Option<Uuid>) -> Result<Self> {
+        let index = match member {
+            Some(id) => ids.iter().position(|v| *v == id).ok_or_else(hidden)?,
+            None if ids.is_empty() => return Err(bad("missing_source")),
+            None => 0,
+        };
+        Ok(Self {
+            context: AudioContext {
+                kind,
+                id: Some(root),
+                purpose: (kind == "album").then_some("album_playback"),
+                revision: None,
+            },
+            ids,
+            index,
+        })
+    }
+
+    fn neighbors(&self, repeat: Repeat) -> (Option<Uuid>, Option<Uuid>) {
+        match repeat {
+            Repeat::One => (Some(self.ids[self.index]), Some(self.ids[self.index])),
+            Repeat::All => {
+                let n = self.ids.len();
+                (
+                    Some(self.ids[(self.index + n - 1) % n]),
+                    Some(self.ids[(self.index + 1) % n]),
+                )
+            }
+            Repeat::Off => (
+                self.index.checked_sub(1).map(|i| self.ids[i]),
+                self.ids.get(self.index + 1).copied(),
+            ),
+        }
+    }
+
+    fn snapshot(self, repeat: Repeat) -> AudioOrder {
+        let (previous_id, next_id) = self.neighbors(repeat);
+        AudioOrder {
+            member: self.ids[self.index],
+            index: self.index,
+            total: self.ids.len(),
+            context: self.context,
+            previous_id,
+            next_id,
+        }
+    }
+
+    async fn album(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Self> {
+        // Use the entire playable album, including discs outside the client's page.
+        let rows = sqlx::query_as::<_, (Uuid, Option<chrono::DateTime<chrono::Utc>>, bool)>(
+            "SELECT i.id, p.updated_at, coalesce(p.finished,false)
+             FROM media_item root JOIN library_access a ON a.library_id=root.library_id
+             JOIN media_item i ON i.parent_id=root.id AND i.library_id=root.library_id
+             LEFT JOIN media_progress p ON p.account_id=a.account_id AND p.item_id=i.id
+             WHERE root.id=$1 AND a.account_id=$2 AND root.kind='album' AND root.available
+               AND i.available AND i.kind='track' AND EXISTS (
+                 SELECT FROM media_source s JOIN library_file f ON f.id=s.file_id
+                 WHERE s.item_id=i.id AND f.library_id=i.library_id AND f.class='primary'
+                   AND NOT f.retired AND f.missing_since IS NULL AND NOT (f.probe ? 'error')
+                   AND f.probe->>'encrypted' IS DISTINCT FROM 'true')
+             ORDER BY i.disc,i.number,i.title,i.id",
+        )
+        .bind(req.item)
+        .bind(user)
+        .fetch_all(pool)
+        .await?;
+        let mut order = Self::new(
+            "album",
+            req.item,
+            rows.iter().map(|r| r.0).collect(),
+            req.member,
+        )?;
+        if req.member.is_none()
+            && req.intent == AudioIntent::Resume
+            && let Some((index, row)) = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.1.is_some())
+                .max_by_key(|(_, r)| r.1)
+        {
+            order.index = (index + usize::from(row.2)) % rows.len();
+        }
+        Ok(order)
+    }
+
+    async fn queue(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Self> {
+        let (ids, album, revision) = playback_queue(pool, user).await?;
+        let mut order = Self::new("queue", req.item, ids, Some(req.member.unwrap_or(req.item)))?;
+        order.context.id = None;
+        order.context.purpose = album.then_some("album_playback");
+        order.context.revision = Some(revision);
+        Ok(order)
+    }
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+struct AudioFormat {
+    codec: String,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u32>,
+    channels: Option<u32>,
+    channel_layout: Option<String>,
+    bit_rate: Option<u32>,
+    label: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct AudioQuality {
+    source: AudioFormat,
+    delivered: AudioFormat,
+    /// The original encoded audio reaches the client without conversion.
+    original_audio: bool,
+}
+
+impl AudioQuality {
+    fn from_stream(stream: &Value, plan: &Plan) -> Self {
+        let codec = plan.audio_codec.clone();
+        let sample_rate = plan::positive(&stream["sample_rate"]);
+        let bit_depth = plan::bit_depth(stream);
+        let source = AudioFormat {
+            label: audio_label(
+                &codec,
+                bit_depth,
+                sample_rate,
+                plan::positive(&stream["bit_rate"]),
+            ),
+            codec,
+            sample_rate,
+            bit_depth,
+            channels: plan::positive(&stream["channels"]),
+            channel_layout: stream["channel_layout"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+            bit_rate: plan::positive(&stream["bit_rate"]),
+        };
+        let delivered = if plan.copy_audio {
+            source.clone()
+        } else {
+            AudioFormat {
+                codec: "aac".into(),
+                sample_rate: plan.audio_sample_rate,
+                bit_depth: None,
+                channels: Some(plan.channels),
+                channel_layout: None,
+                bit_rate: Some(plan.kbps * 1000),
+                label: audio_label("aac", None, plan.audio_sample_rate, Some(plan.kbps * 1000)),
+            }
+        };
+        Self {
+            source,
+            delivered,
+            original_audio: plan.copy_audio,
+        }
+    }
+}
+
+struct Candidate {
+    file_id: Uuid,
+    source: Source,
+    plan: Plan,
+    pending: bool,
+}
+
+impl Candidate {
+    fn stream(&self) -> &Value {
+        let Some(stream) = self.source.probe["streams"].as_array().and_then(|streams| {
+            streams
+                .iter()
+                .find(|s| s["index"].as_u64() == self.plan.audio.map(u64::from))
+        }) else {
+            return &Value::Null;
+        };
+        stream
+    }
+
+    fn rank(&self) -> (bool, bool, u32, u32, u32, bool) {
+        let stream = self.stream();
+        let codec = self.plan.audio_codec.as_str();
+        (
+            self.plan.copy_audio,
+            matches!(codec, "flac" | "alac" | "wavpack" | "ape") || codec.starts_with("pcm_"),
+            plan::bit_depth(stream).unwrap_or_default(),
+            plan::positive(&stream["sample_rate"]).unwrap_or_default(),
+            plan::positive(&stream["bit_rate"]).unwrap_or_default(),
+            self.plan.action == Action::Direct,
+        )
+    }
+}
+
+async fn choose(
+    pool: &PgPool,
+    user: Uuid,
+    item: Uuid,
+    file: Option<Uuid>,
+    profile: &Profile,
+) -> Result<Candidate> {
+    let ids = sqlx::query_as::<_, (Uuid, bool)>(
+        "SELECT f.id, f.probe @> '{\"pending\":true}'::jsonb
+         FROM media_source s JOIN media_item i ON i.id=s.item_id
+         JOIN library_access a ON a.library_id=i.library_id
+         JOIN library_file f ON f.id=s.file_id AND f.library_id=i.library_id
+         WHERE i.available AND i.id=$1 AND a.account_id=$2 AND ($3::uuid IS NULL OR f.id=$3)
+           AND f.class='primary' AND NOT f.retired AND f.missing_since IS NULL
+           AND NOT (f.probe ? 'error')
+         ORDER BY s.position, f.id",
+    )
+    .bind(item)
+    .bind(user)
+    .bind(file)
+    .fetch_all(pool)
+    .await?;
+    let mut best: Option<Candidate> = None;
+    let mut reason = "missing_source";
+    for (file_id, pending) in ids {
+        let src = source(pool, user, file_id).await?;
+        if src.probe["encrypted"] == true {
+            reason = "encrypted";
+            continue;
+        }
+        let plan = match plan::decide(
+            &src.probe,
+            profile,
+            src.file.path.rsplit('.').next().unwrap_or_default(),
+        ) {
+            Ok(p) if p.audio.is_some() && p.video.is_none() => p,
+            Ok(_) => {
+                reason = "not_playable";
+                continue;
+            }
+            Err("invalid_profile") => return Err(bad("invalid_profile")),
+            Err(error) => {
+                reason = error;
+                continue;
+            }
+        };
+        let candidate = Candidate {
+            file_id,
+            source: src,
+            plan,
+            pending,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|old| candidate.rank() > old.rank())
+        {
+            best = Some(candidate);
+        }
+    }
+    best.ok_or_else(|| bad(reason))
+}
+
+struct Selection {
+    id: Uuid,
+    item: Item,
+    order: Sequence,
+    chapter: Option<Chapter>,
+}
+
+async fn select(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Selection> {
+    let kind: String = sqlx::query_scalar(
+        "SELECT kind FROM media_item JOIN library_access USING(library_id)
+         WHERE id=$1 AND account_id=$2 AND available",
+    )
+    .bind(req.item)
+    .bind(user)
+    .fetch_one(pool)
+    .await?;
+    let queued = req.context.is_some();
+    let queue = if queued {
+        Some(Sequence::queue(pool, user, req).await?)
+    } else {
+        None
+    };
+    match kind.as_str() {
+        "track" | "album" => {
+            let order = match (queue, kind.as_str()) {
+                (Some(_), "album") => return Err(bad("invalid_context")),
+                (Some(queue), _) if queue.ids[queue.index] != req.item => return Err(hidden()),
+                (Some(queue), _) => queue,
+                (None, "album") => Sequence::album(pool, user, req).await?,
+                _ => Sequence::new("track", req.item, vec![req.item], req.member)?,
+            };
+            let id = order.ids[order.index];
+            let album = (kind == "album").then_some(req.item);
+            let (item, _) =
+                audio_item(pool, user, id, album, order.context.purpose.is_some()).await?;
+            Ok(Selection {
+                id,
+                item,
+                order,
+                chapter: None,
+            })
+        }
+        "audiobook" => {
+            let (item, book) = audio_item(pool, user, req.item, None, false).await?;
+            let member = req
+                .member
+                .filter(|m| !queued || *m != req.item)
+                .or_else(|| {
+                    if req.intent == AudioIntent::Resume {
+                        book.next
+                    } else {
+                        None
+                    }
+                });
+            let chapters = Sequence::new(
+                "audiobook",
+                req.item,
+                book.chapters.iter().map(|c| c.id).collect(),
+                member,
+            )?;
+            let chapter = book.chapters[chapters.index].clone();
+            Ok(Selection {
+                id: req.item,
+                item,
+                order: queue.unwrap_or(chapters),
+                chapter: Some(chapter),
+            })
+        }
+        _ => Err(bad("not_playable")),
+    }
+}
+
+async fn audio_order(
+    session: Session,
+    State(pool): State<PgPool>,
+    Json(req): Json<AudioOrderRequest>,
+) -> Result<Json<AudioOrder>> {
+    let order = if req.context.is_some() && req.member.unwrap_or(req.item) == req.item {
+        // The normal refresh after a queue edit needs neither the source
+        // probe nor the display data for the current song.
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT i.id FROM media_item i JOIN library_access a USING(library_id)
+            WHERE i.id=$1 AND a.account_id=$2 AND i.kind IN ('track','audiobook') AND i.available",
+        )
+        .bind(req.item)
+        .bind(session.user)
+        .fetch_one(&pool)
+        .await?;
+        Sequence::queue(&pool, session.user, &req).await?
+    } else {
+        select(&pool, session.user, &req).await?.order
+    };
+    Ok(Json(order.snapshot(req.repeat)))
+}
+
+async fn start_audio(
+    session: Session,
+    State(pool): State<PgPool>,
+    Json(mut req): Json<AudioRequest>,
+) -> Result<(StatusCode, Json<AudioPlay>)> {
+    let mut selection = select(&pool, session.user, &req.order).await?;
+    let candidate = choose(
+        &pool,
+        session.user,
+        selection.id,
+        selection.chapter.as_ref().map(|c| c.file_id),
+        &req.profile,
+    )
+    .await?;
+    if candidate.pending {
+        // A first probe may split a whole-file placeholder into embedded chapters.
+        // Never return the placeholder ID after it has ceased to be a valid target.
+        if selection.chapter.is_some()
+            && req.order.member == Some(candidate.file_id)
+            && req.order.context.is_none()
+        {
+            req.order.member = None;
+        }
+        let previous = selection.id;
+        selection = select(&pool, session.user, &req.order).await?;
+        if selection.id != previous
+            || selection
+                .chapter
+                .as_ref()
+                .is_some_and(|c| c.file_id != candidate.file_id)
+        {
+            return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
+        }
+    }
+    issue(&pool, &session, req, selection, candidate).await
+}
+
+async fn issue(
+    pool: &PgPool,
+    session: &Session,
+    req: AudioRequest,
+    selection: Selection,
+    candidate: Candidate,
+) -> Result<(StatusCode, Json<AudioPlay>)> {
+    let Selection {
+        id,
+        item,
+        order,
+        chapter,
+    } = selection;
+    let quality = AudioQuality::from_stream(candidate.stream(), &candidate.plan);
+    let (mut loudness, gapless) = loudness::describe(
+        &candidate.source.probe,
+        candidate.stream(),
+        order.context.purpose.is_some() && chapter.is_none(),
+    );
+    if req.profile.bit_perfect {
+        loudness.unity();
+    } else if chapter.is_none() {
+        loudness
+            .fallback(pool, &candidate.source.file.stamp, &candidate.source.probe)
+            .await?;
+    }
+    let file_id = candidate.file_id;
+    let prepared = prepare(pool, file_id, candidate.source, &req.profile).await?;
+    let duration = chapter
+        .as_ref()
+        .and_then(|c| c.duration_ms)
+        .unwrap_or_else(|| i64::try_from(prepared.plan.duration_ms).unwrap_or(i64::MAX));
+    let resume = chapter.as_ref().map_or_else(
+        || item.resume_position.unwrap_or_default(),
+        |c| c.resume_position,
+    );
+    let position_ms = if req.order.intent == AudioIntent::Resume
+        && resume > 0
+        && (duration == 0 || resume < duration)
+    {
+        resume
+    } else {
+        0
+    };
+    let file_position_ms = chapter
+        .as_ref()
+        .map_or(0, |c| c.start_ms)
+        .saturating_add(position_ms);
+    let playback = prepared
+        .issue(pool, session, PlayScope::Audio(id), None)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(AudioPlay {
+            item,
+            file_id,
+            chapter,
+            playback,
+            position_ms,
+            file_position_ms,
+            order: order.snapshot(req.order.repeat),
+            quality,
+            loudness,
+            gapless,
+        }),
+    ))
+}

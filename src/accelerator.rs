@@ -1,0 +1,1196 @@
+//! Select a working FFmpeg pipeline by measuring the actual job. A binary's
+//! list of encoders is only a way to narrow down candidates.
+use anyhow::{Result, bail};
+use schemars::JsonSchema;
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    process::Command,
+    sync::Semaphore,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    Software,
+    VideoToolbox,
+    Nvidia,
+    Vaapi,
+    QuickSync,
+    Amf,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct Device {
+    pub id: String,
+    pub engine: Engine,
+    pub index: u32,
+    pub name: String,
+    pub decode: bool,
+    pub encode: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Route {
+    decode: Option<Device>,
+    encode: Option<Device>,
+}
+impl Device {
+    fn cpu() -> Self {
+        Self {
+            id: "cpu".into(),
+            engine: Engine::Software,
+            index: 0,
+            name: "CPU".into(),
+            decode: true,
+            encode: true,
+        }
+    }
+    fn init(&self, cmd: &mut Command, name: &str) {
+        let n = self.index;
+        match self.engine {
+            Engine::Vaapi | Engine::QuickSync if cfg!(target_os = "linux") => {
+                cmd.args([
+                    "-init_hw_device",
+                    &format!("vaapi={name}:/dev/dri/renderD{n}"),
+                ]);
+            }
+            Engine::QuickSync | Engine::Amf => {
+                cmd.args(["-init_hw_device", &format!("d3d11va={name}:{n}")]);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Route {
+    fn cpu() -> Self {
+        Self {
+            decode: None,
+            encode: None,
+        }
+    }
+    pub fn decoder(&self) -> &str {
+        self.decode.as_ref().map_or("cpu", |d| &d.id)
+    }
+    pub fn encoder(&self) -> &str {
+        self.encode.as_ref().map_or("cpu", |d| &d.id)
+    }
+
+    pub fn native_scale(&self) -> Option<(&'static str, &'static str)> {
+        if self.decoder() != self.encoder() {
+            return None;
+        }
+        match self.encode.as_ref()?.engine {
+            Engine::VideoToolbox => Some(("videotoolbox_vld", "scale_vt")),
+            Engine::Nvidia => Some(("cuda", "scale_cuda")),
+            Engine::Vaapi => Some(("vaapi", "scale_vaapi")),
+            _ => None,
+        }
+    }
+
+    pub fn native_hdr(&self) -> Option<(&'static str, &'static str)> {
+        self.native_scale().filter(|(format, _)| *format == "vaapi")
+    }
+
+    pub fn input(&self, cmd: &mut Command) {
+        use Engine::*;
+        let same = self.decoder() == self.encoder();
+        if let Some(device) = &self.encode {
+            device.init(cmd, "outdev");
+            match device.engine {
+                QuickSync => {
+                    cmd.args([
+                        "-init_hw_device",
+                        "qsv=qs@outdev",
+                        "-filter_hw_device",
+                        "qs",
+                    ]);
+                }
+                Amf | Vaapi => {
+                    cmd.args(["-filter_hw_device", "outdev"]);
+                }
+                _ => {}
+            }
+        }
+        let Some(device) = &self.decode else {
+            return;
+        };
+        let name = if same { "outdev" } else { "indev" };
+        if !same {
+            device.init(cmd, name);
+        }
+        match device.engine {
+            Vaapi | QuickSync if cfg!(target_os = "linux") => {
+                cmd.args(["-hwaccel", "vaapi", "-hwaccel_device", name]);
+            }
+            QuickSync | Amf => {
+                cmd.args(["-hwaccel", "d3d11va", "-hwaccel_device", name]);
+            }
+            Nvidia => {
+                cmd.args([
+                    "-hwaccel",
+                    "cuda",
+                    "-hwaccel_device",
+                    &device.index.to_string(),
+                ]);
+            }
+            VideoToolbox => {
+                cmd.args(["-hwaccel", "videotoolbox"]);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn video(&self, cmd: &mut Command, filters: &mut Vec<String>, native: bool) {
+        use Engine::*;
+        let engine = self.encode.as_ref().map_or(Software, |d| d.engine);
+        match engine {
+            Software => {
+                filters.push("format=yuv420p".into());
+                cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-threads:v", "2"]);
+            }
+            VideoToolbox => {
+                if !native {
+                    filters.push("format=nv12".into());
+                }
+                cmd.args([
+                    "-c:v",
+                    "h264_videotoolbox",
+                    "-allow_sw",
+                    "0",
+                    "-realtime",
+                    "1",
+                ]);
+            }
+            Nvidia => {
+                if !native {
+                    filters.push("format=nv12".into());
+                }
+                cmd.args([
+                    "-c:v",
+                    "h264_nvenc",
+                    "-gpu",
+                    &self.encode.as_ref().unwrap().index.to_string(),
+                    "-preset",
+                    "p4",
+                ]);
+            }
+            Vaapi | QuickSync | Amf => {
+                if !native {
+                    filters.push("format=nv12,hwupload=extra_hw_frames=32".into());
+                }
+                cmd.args([
+                    "-c:v",
+                    match engine {
+                        Vaapi => "h264_vaapi",
+                        QuickSync => "h264_qsv",
+                        _ => "h264_amf",
+                    },
+                ]);
+            }
+        }
+    }
+}
+
+async fn listing(binary: &str, args: &[&str]) -> String {
+    let mut cmd = Command::new(binary);
+    cmd.args(args);
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::library::probe::output(cmd, 1024 * 1024),
+    )
+    .await
+    {
+        Ok(Ok(Some(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+        _ => String::new(),
+    }
+}
+
+static DEVICES: tokio::sync::Mutex<Option<(Instant, Vec<Device>)>> = tokio::sync::Mutex::const_new(None);
+
+pub async fn devices() -> Vec<Device> {
+    let mut cached = DEVICES.lock().await;
+    if let Some((until, devices)) = &*cached && *until > Instant::now() {
+        return devices.clone();
+    }
+    let (enc, dec) = tokio::join!(
+        listing("ffmpeg", &["-hide_banner", "-encoders"]),
+        listing("ffmpeg", &["-hide_banner", "-hwaccels"]),
+    );
+    let incomplete = enc.is_empty() || dec.is_empty();
+    let devices = discover(&enc, &dec).await;
+    let ttl = if incomplete || devices.len() == 1 { 30 } else { 300 };
+    if cached.as_ref().is_some_and(|(_, old)| {
+        !old.iter().map(|d| (&d.id, &d.name, d.decode, d.encode))
+            .eq(devices.iter().map(|d| (&d.id, &d.name, d.decode, d.encode)))
+    }) {
+        STATE.lock().unwrap().samples.clear();
+    }
+    *cached = Some((Instant::now() + Duration::from_secs(ttl), devices.clone()));
+    devices
+}
+
+async fn discover(enc: &str, dec: &str) -> Vec<Device> {
+    let mut devices = vec![Device::cpu()];
+    devices[0].encode = enc.split_whitespace().any(|name| name == "libx264");
+    let mut add =
+        |id: String, engine, index, name: String, decoder: &str, encoder: &str| {
+            let decode = dec.lines().any(|l| l.trim() == decoder);
+            let encode = enc.split_whitespace().any(|s| s == encoder);
+            if decode || encode {
+                devices.push(Device {
+                    id,
+                    engine,
+                    index,
+                    name,
+                    decode,
+                    encode,
+                });
+            }
+        };
+    use Engine::*;
+    if cfg!(target_os = "macos") {
+        add(
+            "videotoolbox".into(),
+            VideoToolbox,
+            0,
+            "Apple VideoToolbox".into(),
+            "videotoolbox",
+            "h264_videotoolbox",
+        );
+    }
+    if enc.contains("h264_nvenc") || dec.contains("cuda") {
+        let cards = listing(
+            "nvidia-smi",
+            &[
+                "--query-gpu=index,name,uuid,pci.bus_id",
+                "--format=csv,noheader,nounits",
+            ],
+        )
+        .await;
+        let mut names: Vec<_> = cards
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(',').map(str::trim);
+                Some((
+                    fields.next()?.to_owned(),
+                    fields.next()?.to_owned(),
+                    fields.next()?.to_owned(),
+                    fields.next().unwrap_or_default().to_ascii_lowercase(),
+                ))
+            })
+            .collect();
+        // CUDA exposes logical ordinals after visibility filtering.
+        if let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") {
+            names = visible
+                .split(',')
+                .map(str::trim)
+                .take_while(|v| v.parse::<u32>().is_ok() || v.starts_with("GPU-") || v.starts_with("MIG-"))
+                .take(32)
+                .map(|v| {
+                    names
+                        .iter()
+                        .find(|(i, _, u, _)| i == v || u.starts_with(v))
+                        .cloned()
+                        .unwrap_or_else(|| (v.into(), "NVIDIA".into(), String::new(), String::new()))
+                })
+                .collect();
+        } else if names.is_empty() {
+            let count = std::fs::read_dir("/dev")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .strip_prefix("nvidia")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some()
+                })
+                .count();
+            names.resize(
+                if cfg!(windows) || std::path::Path::new("/dev/dxg").exists() { count.max(1) } else { count },
+                (String::new(), "NVIDIA".into(), String::new(), String::new()),
+            );
+        }
+        let mut aliases = HashMap::new();
+        for (i, (ordinal, name, _, bus)) in names.into_iter().enumerate() {
+            let physical = render_node(&bus).unwrap_or_else(|| {
+                let index = ordinal.parse::<usize>().unwrap_or(i);
+                format!("cuda:{index}")
+            });
+            aliases.insert(format!("cuda:{i}"), physical);
+            add(
+                format!("cuda:{i}"),
+                Nvidia,
+                i as u32,
+                name,
+                "cuda",
+                "h264_nvenc",
+            );
+        }
+        *CUDA.lock().unwrap() = aliases;
+    }
+    if cfg!(target_os = "linux") {
+        let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("renderD")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .collect();
+        nodes.sort_unstable();
+        for n in nodes {
+            let vendor =
+                std::fs::read_to_string(format!("/sys/class/drm/renderD{n}/device/vendor"))
+                    .unwrap_or_default();
+            let name = match vendor.trim() {
+                "0x8086" => "Intel",
+                "0x1002" => "AMD",
+                "0x10de" => "NVIDIA",
+                _ => "DRM",
+            };
+            add(
+                format!("vaapi:{n}"),
+                Vaapi,
+                n,
+                format!("{name} renderD{n}"),
+                "vaapi",
+                "h264_vaapi",
+            );
+            if vendor.trim() == "0x8086" || vendor.is_empty() {
+                add(
+                    format!("qsv:{n}"),
+                    QuickSync,
+                    n,
+                    format!("{name} renderD{n}"),
+                    "vaapi",
+                    "h264_qsv",
+                );
+            }
+        }
+    }
+    if cfg!(windows) {
+        let controllers = listing(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance Win32_VideoController).Name",
+            ],
+        )
+        .await;
+        for n in 0..controllers.lines().count().clamp(1, 32) as u32 {
+            for (id, engine, encoder) in
+                [("qsv", QuickSync, "h264_qsv"), ("amf", Amf, "h264_amf")]
+            {
+                add(
+                    format!("{id}:{n}"),
+                    engine,
+                    n,
+                    format!("Direct3D adapter {n}"),
+                    "d3d11va",
+                    encoder,
+                );
+            }
+        }
+    }
+    devices
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct Measurement {
+    pub decoder: String,
+    pub encoder: String,
+    pub elapsed_ms: u64,
+    /// The FFmpeg sample succeeded. Load and recent failures affect selection separately.
+    pub usable: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    route: Option<Route>,
+}
+
+#[derive(Default)]
+struct State {
+    samples: HashMap<String, (Instant, Vec<Measurement>, bool)>,
+    loads: HashMap<String, u32>,
+    failures: HashMap<(String, String, String), Instant>,
+}
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+static CALIBRATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const CAPACITY: usize = 6;
+static SLOTS: Semaphore = Semaphore::const_new(CAPACITY);
+pub fn active_jobs() -> i32 {
+    (CAPACITY - SLOTS.available_permits()) as i32
+}
+
+// A Linux adapter can appear through both CUDA and DRM. CUDA's logical
+// ordinal also changes when processes have different visibility lists.
+fn render_node(bus: &str) -> Option<String> {
+    if !cfg!(target_os = "linux") || bus.is_empty() {
+        return None;
+    }
+    let nodes = std::fs::read_dir("/sys/class/drm").ok()?;
+    for node in nodes.flatten() {
+        let name = node.file_name();
+        let Some(index) = name.to_str().and_then(|s| s.strip_prefix("renderD"))
+            .and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(device) = node.path().join("device").canonicalize() else { continue };
+        if device.file_name().and_then(|n| n.to_str())
+            .is_some_and(|pci| pci.trim_start_matches('0') == bus.trim_start_matches('0'))
+        {
+            return Some(format!("render:{index}"));
+        }
+    }
+    None
+}
+
+static CUDA: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+fn physical(id: &str) -> String {
+    match id.split_once(':') {
+        Some(("cuda", _)) => CUDA.lock().unwrap().get(id).cloned().unwrap_or_else(|| id.into()),
+        Some(("qsv" | "vaapi" | "amf", i)) => format!("render:{i}"),
+        _ => id.into(),
+    }
+}
+fn resources(sample: &Measurement) -> Vec<String> {
+    let mut v = vec![physical(&sample.decoder), physical(&sample.encoder)];
+    v.retain(|d| d != "copy" && d != "none");
+    v.dedup();
+    v
+}
+
+fn workload_resources(key: &str, sample: &Measurement) -> Vec<String> {
+    let mut keys = resources(sample);
+    if key.contains("/cpu-filter/") && !keys.iter().any(|k| k == "cpu") {
+        keys.push("cpu".into());
+    }
+    keys
+}
+
+// The gate serializes reading the slot table and claiming a slot. Separate
+// per-slot locks live as long as FFmpeg does. The OS releases them on crash,
+// so a stale record never counts as active work. No paths or tickets are stored.
+mod host {
+    use super::*;
+    use std::{
+        fs::{File, OpenOptions},
+        hash::{DefaultHasher, Hash, Hasher},
+        io::{self, Read, Seek, Write},
+        path::{Path, PathBuf},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[derive(serde::Deserialize, Serialize, Default)]
+    struct Table {
+        jobs: [Vec<String>; CAPACITY],
+        failed: Vec<(u64, u64)>,
+    }
+
+    pub(super) struct Snapshot {
+        gate: File,
+        table: Table,
+        free: Option<(usize, File)>,
+        pub loads: HashMap<String, u32>,
+    }
+
+    fn directory() -> Option<PathBuf> {
+        let path = crate::storage::dir("accelerator-v1");
+        std::fs::create_dir_all(&path).ok()?;
+        Some(path)
+    }
+
+    fn open(path: &Path) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+
+    fn now() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    }
+
+    fn signature(key: &str, m: &Measurement) -> u64 {
+        let mut h = DefaultHasher::new();
+        let device = |id: &str| if id.starts_with("cuda:") { physical(id) } else { id.to_owned() };
+        (key, device(&m.decoder), device(&m.encoder)).hash(&mut h);
+        h.finish()
+    }
+
+    impl Snapshot {
+        pub fn read() -> Option<Self> {
+            let dir = directory()?;
+            let mut gate = open(&dir.join("devices")).ok()?;
+            gate.lock().ok()?;
+            let mut bytes = vec![];
+            (&mut gate).take(64 * 1024).read_to_end(&mut bytes).ok()?;
+            let mut table: Table = serde_json::from_slice(&bytes).unwrap_or_default();
+            let at = now();
+            table.failed.retain(|&(_, until)| until > at && until <= at + 180);
+            let mut free = None;
+            let mut loads = HashMap::new();
+            for (index, resources) in table.jobs.iter_mut().enumerate() {
+                let slot = open(&dir.join(format!("slot-{index}"))).ok()?;
+                match slot.try_lock() {
+                    Ok(()) => {
+                        resources.clear();
+                        if free.is_none() {
+                            free = Some((index, slot));
+                        }
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        for resource in resources.iter().take(3) {
+                            *loads.entry(resource.clone()).or_default() += 1;
+                        }
+                    }
+                    Err(std::fs::TryLockError::Error(_)) => return None,
+                }
+            }
+            Some(Self { gate, table, free, loads })
+        }
+
+        fn save(&mut self) -> io::Result<()> {
+            let bytes = serde_json::to_vec(&self.table)?;
+            self.gate.rewind()?;
+            self.gate.write_all(&bytes)?;
+            self.gate.set_len(bytes.len() as u64)
+        }
+
+        pub fn full(&self) -> bool {
+            self.free.is_none()
+        }
+
+        pub fn claim(mut self, keys: &[String]) -> Option<File> {
+            let (index, lock) = self.free.take()?;
+            self.table.jobs[index] = keys.to_vec();
+            let _ = self.save();
+            Some(lock)
+        }
+
+        pub fn cooling(&self, key: &str, m: &Measurement) -> bool {
+            let sig = signature(key, m);
+            self.table.failed.iter().any(|&(id, _)| id == sig)
+        }
+
+        pub fn failures(&self) -> usize {
+            self.table.failed.len()
+        }
+
+        pub fn failed(mut self, key: &str, m: &Measurement) {
+            let sig = signature(key, m);
+            self.table.failed.retain(|&(id, _)| id != sig);
+            if self.table.failed.len() >= 256 {
+                self.table.failed.remove(0);
+            }
+            self.table.failed.push((sig, now() + cooldown(&m.decoder, &m.encoder).as_secs()));
+            let _ = self.save();
+        }
+    }
+
+    pub fn calibrator() -> io::Result<Option<File>> {
+        let Some(dir) = directory() else { return Ok(None) };
+        let Ok(file) = open(&dir.join("calibrate")) else { return Ok(None) };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+        }
+    }
+}
+
+fn cooldown(decoder: &str, encoder: &str) -> Duration {
+    Duration::from_secs(if decoder == "cpu" && matches!(encoder, "cpu" | "none") { 15 } else { 180 })
+}
+
+struct Reservation(Vec<String>, Option<std::fs::File>);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut s = STATE.lock().unwrap();
+        for key in &self.0 {
+            if let Some(load) = s.loads.get_mut(key) {
+                *load = load.saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl State {
+    fn choose(&mut self, key: &str, samples: &[Measurement]) -> Option<(Measurement, Reservation)> {
+        self.choose_loaded(key, samples, None)
+    }
+
+    fn choose_loaded(
+        &mut self,
+        key: &str,
+        samples: &[Measurement],
+        host: Option<&host::Snapshot>,
+    ) -> Option<(Measurement, Reservation)> {
+        self.failures
+            .retain(|(_, d, e), when| when.elapsed() < cooldown(d, e));
+        let best = samples
+            .iter()
+            .filter(|m| {
+                m.usable
+                    && !host.is_some_and(|h| h.cooling(key, m))
+                    && !self.failures.contains_key(&(
+                        key.into(),
+                        m.decoder.clone(),
+                        m.encoder.clone(),
+                    ))
+            })
+            .min_by(|a, b| {
+                let score = |m: &Measurement| {
+                    let load = workload_resources(key, m)
+                        .iter()
+                        .map(|k| {
+                            let local = self.loads.get(k).copied().unwrap_or_default();
+                            local.max(host.and_then(|h| h.loads.get(k)).copied().unwrap_or_default())
+                        })
+                        .max()
+                        .unwrap_or_default();
+                    m.elapsed_ms.max(1).saturating_mul(1 + u64::from(load))
+                };
+                score(a)
+                    .cmp(&score(b))
+                    .then_with(|| a.decoder.cmp(&b.decoder))
+                    .then_with(|| a.encoder.cmp(&b.encoder))
+            })?
+            .clone();
+        let keys = workload_resources(key, &best);
+        for id in &keys {
+            *self.loads.entry(id.clone()).or_default() += 1;
+        }
+        Some((best, Reservation(keys, None)))
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Diagnostics {
+    pub devices: Vec<Device>,
+    /// Measured paths in probe order. Lower elapsed_ms is faster among usable paths.
+    pub benchmarks: BTreeMap<String, Vec<Measurement>>,
+    /// Active reservations by physical device. QSV, AMF and VAAPI share render:<index>.
+    pub active: HashMap<String, u32>,
+    pub cooling_down: usize,
+}
+use std::collections::BTreeMap;
+pub async fn diagnostics() -> Diagnostics {
+    let devices = devices().await;
+    let shared = tokio::task::spawn_blocking(host::Snapshot::read).await.ok().flatten();
+    let state = STATE.lock().unwrap();
+    Diagnostics {
+        devices,
+        benchmarks: state
+            .samples
+            .iter()
+            .map(|(k, (_, v, _))| (k.clone(), v.clone()))
+            .collect(),
+        active: shared.as_ref().map_or_else(|| state.loads.clone(), |h| h.loads.clone()),
+        cooling_down: state
+            .failures
+            .iter()
+            .filter(|((_, d, e), t)| t.elapsed() < cooldown(d, e))
+            .count().max(shared.as_ref().map_or(0, host::Snapshot::failures)),
+    }
+}
+
+// Try native decode and encode together on each adapter before mixing
+// hardware with software. Cross-adapter copies must earn their cost.
+fn candidates(
+    devices: &[Device],
+    encode: bool,
+    hardware_decode: bool,
+) -> std::collections::VecDeque<Route> {
+    let mut routes = std::collections::VecDeque::from([Route::cpu()]);
+    let hardware = &devices[1..devices.len().min(33)];
+    let decoders: Vec<_> = hardware
+        .iter()
+        .filter(|d| {
+            hardware_decode
+                && d.decode
+                && (d.engine != Engine::QuickSync
+                    || !hardware.iter().any(|other| {
+                        other.engine != Engine::QuickSync
+                            && other.decode
+                            && physical(&other.id) == physical(&d.id)
+                    }))
+        })
+        .collect();
+    let encoders: Vec<_> = hardware.iter().filter(|d| encode && d.encode).collect();
+    for &d in &encoders {
+        if hardware_decode && d.decode {
+            routes.push_back(Route {
+                decode: Some(d.clone()),
+                encode: Some(d.clone()),
+            });
+        }
+    }
+    for &d in &encoders {
+        routes.push_back(Route {
+            decode: None,
+            encode: Some(d.clone()),
+        });
+    }
+    for &d in &decoders {
+        routes.push_back(Route {
+            decode: Some(d.clone()),
+            encode: None,
+        });
+    }
+    for &src in &decoders {
+        for &dst in &encoders {
+            if physical(&src.id) != physical(&dst.id) {
+                routes.push_back(Route {
+                    decode: Some(src.clone()),
+                    encode: Some(dst.clone()),
+                });
+            }
+        }
+    }
+    routes
+}
+
+fn unmeasured_cpu(encode: bool) -> Measurement {
+    Measurement {
+        decoder: "cpu".into(),
+        encoder: if encode { "cpu" } else { "none" }.into(),
+        elapsed_ms: 0,
+        usable: false,
+        route: Some(Route::cpu()),
+    }
+}
+
+async fn measure(
+    key: &str,
+    encode: bool,
+    hardware_decode: bool,
+    build: &impl Fn(&Route, bool) -> Command,
+) -> Vec<Measurement> {
+    let devices = devices().await;
+    let cached = || {
+        STATE
+            .lock()
+            .unwrap()
+            .samples
+            .get(key)
+            .filter(|(at, samples, done)| {
+                let ttl = if *done && !samples.iter().any(|m| m.usable) {
+                    30
+                } else if samples.iter().any(|m| !m.usable) {
+                    180
+                } else {
+                    1800
+                };
+                at.elapsed() < Duration::from_secs(ttl)
+            })
+            .cloned()
+    };
+    if let Some((_, v, true)) = cached() {
+        return v;
+    }
+    // Do not block a working stream behind further benchmarking.
+    let guard = match CALIBRATE.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            if let Some((_, v, _)) = cached() {
+                return v;
+            }
+            let Ok(guard) = tokio::time::timeout(Duration::from_secs(2), CALIBRATE.lock()).await else {
+                return vec![unmeasured_cpu(encode)];
+            };
+            guard
+        }
+    };
+    let mut samples = match cached() {
+        Some((_, v, true)) => return v,
+        Some((_, v, false)) => v,
+        None => Vec::new(),
+    };
+    let Ok(Ok(_process_guard)) = tokio::task::spawn_blocking(host::calibrator).await else {
+        return if samples.is_empty() { vec![unmeasured_cpu(encode)] } else { samples };
+    };
+    let budget = Instant::now();
+    let mut complete = true;
+    let mut routes = candidates(&devices, encode, hardware_decode);
+    if routes.len() > 1 {
+        routes.swap(0, 1);
+    }
+    let mut probes = 0;
+    while let Some(route) = routes.pop_front() {
+        if samples
+            .iter()
+            .any(|m| m.decoder == route.decoder() && (!encode || m.encoder == route.encoder()))
+        {
+            continue;
+        }
+        // Spread slow driver probes over later segments on multi-card hosts.
+        if probes >= 6 || (budget.elapsed() >= Duration::from_secs(3) && samples.len() >= 2) {
+            complete = false;
+            break;
+        }
+        let mut sample = Measurement {
+            decoder: route.decoder().into(),
+            encoder: if encode { route.encoder().into() } else { "none".into() },
+            elapsed_ms: 0,
+            usable: false,
+            route: Some(route.clone()),
+        };
+        let probe = sample.clone();
+        let workload = key.to_owned();
+        let Ok(Some((cooling, _slot))) = tokio::task::spawn_blocking(move || {
+            let Some(host) = host::Snapshot::read() else { return Some((false, None)) };
+            if host.cooling(&workload, &probe) {
+                return Some((true, None));
+            }
+            if host.full() {
+                return None;
+            }
+            Some((false, host.claim(&workload_resources(&workload, &probe))))
+        }).await else {
+            complete = false;
+            break;
+        };
+        if cooling {
+            // Revisit a skipped path after expiry without recording a fake
+            // failed probe or invalidating successful samples.
+            complete = false;
+            continue;
+        }
+        probes += 1;
+        let start = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3)
+                .saturating_sub(budget.elapsed())
+                .max(Duration::from_secs(1)),
+            crate::library::probe::output(build(&route, true), 4096),
+        )
+        .await;
+        sample.elapsed_ms = start.elapsed().as_millis() as u64;
+        sample.usable = matches!(result, Ok(Ok(Some(_))));
+        if !sample.usable && (route.decode.is_some() || route.encode.is_some()) {
+            failed(key.to_owned(), sample.clone()).await;
+        }
+        samples.push(sample);
+    }
+    if !samples.is_empty() {
+        let mut state = STATE.lock().unwrap();
+        if state.samples.len() >= 64 {
+            if let Some(oldest) = state.samples.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| k.clone()) {
+                state.samples.remove(&oldest);
+            }
+        }
+        state
+            .samples
+            .insert(key.into(), (Instant::now(), samples.clone(), complete));
+    }
+    drop(guard);
+    samples
+}
+
+pub async fn run(
+    key: &str,
+    encode: bool,
+    hardware_decode: bool,
+    limit: u64,
+    build: impl Fn(&Route, bool) -> Command,
+    valid: impl Fn(&[u8]) -> bool,
+) -> Result<(Vec<u8>, Measurement)> {
+    let (bytes, selected, _) = run_report(key, encode, hardware_decode, limit, build, valid).await?;
+    Ok((bytes, selected))
+}
+
+pub(crate) async fn run_report(
+    key: &str,
+    encode: bool,
+    hardware_decode: bool,
+    limit: u64,
+    build: impl Fn(&Route, bool) -> Command,
+    valid: impl Fn(&[u8]) -> bool,
+) -> Result<(Vec<u8>, Measurement, usize)> {
+    let (bytes, selected, lease) = launch(key, encode, hardware_decode, build, |cmd| {
+        let valid = &valid;
+        async move {
+            let bytes = crate::library::probe::output(cmd, limit).await.ok()??;
+            valid(&bytes).then_some(bytes)
+        }
+    })
+    .await?;
+    Ok((bytes, selected, lease.retries))
+}
+
+/// Keep both global capacity and the selected devices reserved while a
+/// long-running FFmpeg process is streaming to a client.
+pub(crate) struct Lease {
+    _permit: tokio::sync::SemaphorePermit<'static>,
+    _hold: Reservation,
+    workload: String,
+    selected: Measurement,
+    pub retries: usize,
+}
+
+impl Lease {
+    pub async fn failed(&self) {
+        failed(self.workload.clone(), self.selected.clone()).await;
+    }
+}
+
+async fn failed(key: String, selected: Measurement) {
+    {
+        let mut state = STATE.lock().unwrap();
+        if state.failures.len() >= 256
+            && let Some(oldest) = state.failures.iter().min_by_key(|(_, when)| *when)
+                .map(|(key, _)| key.clone())
+        {
+            state.failures.remove(&oldest);
+        }
+        state.failures.insert(
+            (key.clone(), selected.decoder.clone(), selected.encoder.clone()),
+            Instant::now(),
+        );
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(host) = host::Snapshot::read() {
+            host.failed(&key, &selected);
+        }
+    }).await;
+}
+
+fn reserve(key: &str, samples: &[Measurement]) -> Result<(Measurement, Reservation)> {
+    let host = host::Snapshot::read();
+    if host.as_ref().is_some_and(host::Snapshot::full) {
+        bail!("media conversion capacity exhausted");
+    }
+    let choice = {
+        let mut state = STATE.lock().unwrap();
+        if let Some(shared) = &host {
+            state.choose_loaded(key, samples, Some(shared))
+        } else {
+            state.choose(key, samples)
+        }
+    };
+    let Some((selected, mut reservation)) = choice else {
+        bail!("no working media pipeline");
+    };
+    reservation.1 = host.and_then(|h| h.claim(&reservation.0));
+    Ok((selected, reservation))
+}
+
+pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
+    key: &str,
+    encode: bool,
+    hardware_decode: bool,
+    build: impl Fn(&Route, bool) -> Command,
+    start: impl Fn(Command) -> F,
+) -> Result<(T, Measurement, Lease)> {
+    let permit = tokio::time::timeout(Duration::from_secs(3), SLOTS.acquire()).await??;
+    let mut samples = measure(key, encode, hardware_decode, &build).await;
+    // A real short segment can succeed even when a longer CPU benchmark
+    // times out. Retain the CPU as a last resort in that case.
+    let cpu = |m: &Measurement| m.decoder == "cpu" && matches!(m.encoder.as_str(), "cpu" | "none");
+    if let Some(fallback) = samples.iter_mut().find(|m| cpu(m) && !m.usable) {
+        fallback.usable = true;
+        fallback.elapsed_ms = u64::MAX;
+    }
+    // Reserve the last attempt for software on multi-adapter systems.
+    for retries in 0..3 {
+        if retries == 2 {
+            for m in &mut samples {
+                m.elapsed_ms = if cpu(m) { 1 } else { u64::MAX };
+            }
+        }
+        let available = samples.clone();
+        let workload = key.to_owned();
+        let (selected, hold) = tokio::task::spawn_blocking(move || reserve(&workload, &available)).await??;
+        let route = selected.route.as_ref().expect("measured route");
+        let attempt = start(build(route, false));
+        let output = if !cpu(&selected) && samples.len() > 1 {
+            tokio::time::timeout(Duration::from_secs(8), attempt).await.ok().flatten()
+        } else {
+            attempt.await
+        };
+        if let Some(output) = output {
+            return Ok((
+                output,
+                selected.clone(),
+                Lease {
+                    _permit: permit,
+                    _hold: hold,
+                    workload: key.to_owned(),
+                    selected,
+                    retries,
+                },
+            ));
+        }
+        failed(key.to_owned(), selected.clone()).await;
+        samples.retain(|m| m.decoder != selected.decoder || m.encoder != selected.encoder);
+    }
+    bail!("media pipeline retry limit reached")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn candidate(id: &str, ms: u64) -> Measurement {
+        Measurement {
+            decoder: id.into(),
+            encoder: id.into(),
+            elapsed_ms: ms,
+            usable: true,
+            route: None,
+        }
+    }
+    #[test]
+    fn three_cards_change_order_with_workload_and_contention() {
+        let mut state = State::default();
+        let routes = [
+            candidate("cuda:1", 35),
+            candidate("vaapi:129", 51),
+            candidate("cuda:0", 60),
+            candidate("cpu", 90),
+        ];
+        let (first, _busy) = state.choose("hevc", &routes).unwrap();
+        assert_eq!(first.encoder, "cuda:1");
+        assert_eq!(
+            state.choose("hevc", &routes).unwrap().0.encoder,
+            "vaapi:129"
+        );
+        state.failures.insert(
+            ("hevc".into(), "vaapi:129".into(), "vaapi:129".into()),
+            Instant::now(),
+        );
+        assert_eq!(state.choose("hevc", &routes).unwrap().0.encoder, "cuda:0");
+        assert_eq!(
+            state
+                .choose(
+                    "av1",
+                    &[candidate("cuda:0", 100), candidate("vaapi:129", 14)]
+                )
+                .unwrap()
+                .0
+                .encoder,
+            "vaapi:129"
+        );
+    }
+
+    fn device(id: &str, engine: Engine, index: u32) -> Device {
+        Device {
+            id: id.into(),
+            engine,
+            index,
+            name: id.into(),
+            decode: true,
+            encode: true,
+        }
+    }
+
+    #[test]
+    fn mixed_cards_select_both_adapters_explicitly() {
+        let devices = [
+            Device::cpu(),
+            device("cuda:0", Engine::Nvidia, 0),
+            device("cuda:1", Engine::Nvidia, 1),
+            device("vaapi:128", Engine::Vaapi, 128),
+        ];
+        let routes = candidates(&devices, true, true);
+        assert_eq!(routes.len(), 16);
+        let route = routes
+            .iter()
+            .find(|r| r.decoder() == "cuda:0" && r.encoder() == "cuda:1")
+            .unwrap();
+        assert_eq!(route.native_scale(), None);
+        let mut cmd = Command::new("ffmpeg");
+        route.input(&mut cmd);
+        route.video(&mut cmd, &mut Vec::new(), false);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect();
+        assert!(args.windows(2).any(|p| p == ["-hwaccel_device", "0"]));
+        assert!(args.windows(2).any(|p| p == ["-gpu", "1"]));
+        let previews = candidates(&devices, false, true);
+        assert_eq!(previews.len(), 4);
+        assert!(previews.iter().all(|r| r.encode.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_device_retries_and_cools_down() {
+        let key = "synthetic-failure";
+        let routes = [
+            Some(device("mock:0", Engine::Nvidia, 0)),
+            Some(device("mock:1", Engine::Nvidia, 1)),
+            None,
+        ];
+        let samples = routes
+            .into_iter()
+            .enumerate()
+            .map(|(i, card)| {
+                let route = Route {
+                    decode: card.clone(),
+                    encode: card,
+                };
+                Measurement {
+                    decoder: route.decoder().into(),
+                    encoder: route.encoder().into(),
+                    elapsed_ms: i as u64 + 1,
+                    usable: true,
+                    route: Some(route),
+                }
+            })
+            .collect();
+        STATE
+            .lock()
+            .unwrap()
+            .samples
+            .insert(key.into(), (Instant::now(), samples, true));
+        let calls = std::sync::Mutex::new(Vec::new());
+        for _ in 0..2 {
+            let (body, selected) = run(
+                key,
+                true,
+                true,
+                32,
+                |route, sample| {
+                    assert!(!sample);
+                    calls.lock().unwrap().push(route.encoder().to_owned());
+                    if route.encoder() == "mock:1" {
+                        Command::new("false")
+                    } else {
+                        let mut cmd = Command::new("printf");
+                        cmd.arg(if route.encoder() == "cpu" {
+                            "success"
+                        } else {
+                            "invalid output"
+                        });
+                        cmd
+                    }
+                },
+                |bytes| bytes == b"success",
+            )
+            .await
+            .unwrap();
+            assert_eq!(body, b"success");
+            assert_eq!(selected.encoder, "cpu");
+        }
+        assert_eq!(*calls.lock().unwrap(), ["mock:0", "mock:1", "cpu", "cpu"]);
+        assert!(STATE.lock().unwrap().loads.values().all(|n| *n == 0));
+    }
+}

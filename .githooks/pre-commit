@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+if git rev-parse --verify HEAD >/dev/null 2>&1; then
+    base="HEAD"
+else
+    base=$(git hash-object -t tree /dev/null)
+fi
+
+git diff --cached --check "$base"
+
+staged_list=$(mktemp)
+snapshot=$(mktemp -d)
+trap 'rm -rf "$snapshot" "$staged_list"' EXIT
+
+# Check only staged additions and modifications, including initial and partial commits.
+git diff --cached --name-only --diff-filter=ACMR -z "$base" > "$staged_list"
+if [[ ! -s "$staged_list" ]]; then
+    exit 0
+fi
+
+git checkout-index --prefix="$snapshot/" --stdin -z < "$staged_list"
+
+config="$repo_root/.gitleaks.toml"
+if [[ -f "$snapshot/.gitleaks.toml" ]]; then
+    config="$snapshot/.gitleaks.toml"
+fi
+
+"$repo_root/scripts/check-tree" "$snapshot" "$config"

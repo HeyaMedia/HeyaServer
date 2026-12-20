@@ -1,0 +1,137 @@
+use std::{io, net::SocketAddr};
+
+use anyhow::Result;
+use clap::{
+    Parser, Subcommand,
+    builder::{Styles, styling::AnsiColor},
+};
+use tracing_subscriber::EnvFilter;
+
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Yellow.on_default().bold())
+    .usage(AnsiColor::Yellow.on_default().bold())
+    .literal(AnsiColor::Cyan.on_default().bold())
+    .placeholder(AnsiColor::Blue.on_default());
+
+#[derive(Parser)]
+#[command(
+    version, about, styles = STYLES,
+    after_help = "Set HEYA_DATABASE_URL for database commands. Run migrate once before starting the service."
+)]
+pub struct Cli {
+    /// Write structured JSON logs to stderr.
+    #[arg(long, global = true, env = "HEYA_LOG_JSON")]
+    log_json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Discover local FFmpeg devices without connecting to PostgreSQL.
+    Hardware,
+    /// Print a support report without paths, account names or secrets.
+    Doctor,
+    /// Check database identity, migrations, disk reserve and required roles.
+    Ready {
+        /// Require a recent worker heartbeat.
+        #[arg(long)]
+        worker: bool,
+        /// Require a recent scheduler heartbeat.
+        #[arg(long)]
+        cron: bool,
+    },
+    /// Guide the first administrator through setup after migration.
+    Setup,
+    /// Inspect and revoke sign-ins.
+    Session {
+        #[command(subcommand)]
+        action: crate::operations::Session,
+    },
+    /// Inspect music and manage sonic analysis.
+    Sonic {
+        #[command(subcommand)]
+        action: crate::sonic::Command,
+    },
+    /// Manage local accounts and library access.
+    User {
+        #[command(subcommand)]
+        action: crate::account::Command,
+    },
+    /// Register local and read-only SMB media directories and inspect scans.
+    Library {
+        #[command(subcommand)]
+        action: crate::library::Command,
+    },
+    /// Query the catalogue or manage local metadata bindings.
+    Metadata(crate::metadata::Metadata),
+    /// Serve the API and local documentation.
+    Serve {
+        /// HTTP socket address.
+        #[arg(long, env = "HEYA_LISTEN", default_value = "127.0.0.1:3070")]
+        listen: SocketAddr,
+        /// Process River jobs alongside HTTP.
+        #[arg(long, env = "HEYA_WORKER")]
+        worker: bool,
+        /// Run the UTC scheduler alongside HTTP.
+        #[arg(long, env = "HEYA_CRON")]
+        cron: bool,
+    },
+    /// Process queued jobs until interrupted.
+    Worker {
+        /// Schedule recurring work alongside the queue worker.
+        #[arg(long, env = "HEYA_CRON")]
+        cron: bool,
+    },
+    /// Run the UTC scheduler or manage recurring jobs.
+    #[command(alias = "scheduler")]
+    Cron {
+        #[command(subcommand)]
+        action: Option<crate::scheduler::Command>,
+    },
+    /// Apply embedded database and River migrations.
+    Migrate,
+    /// Inspect the service, queue and recurring jobs.
+    Stats {
+        /// Print machine-readable results.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enqueue one diagnostic job to verify a worker.
+    QueuePing,
+    /// Print the OpenAPI contract without opening the database.
+    Openapi,
+}
+
+impl Cli {
+    pub fn logging(&self) -> Result<()> {
+        let filter = EnvFilter::builder()
+            .with_default_directive(tracing::Level::INFO.into())
+            .from_env()?
+            .add_directive("ort=error".parse()?);
+        let logger = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(io::stderr);
+        if self.log_json {
+            logger.json().init();
+        } else {
+            logger.compact().init();
+        }
+        Ok(())
+    }
+}
+
+pub fn json(value: &impl serde::Serialize) -> Result<()> {
+    serde_json::to_writer_pretty(io::stdout().lock(), value)?;
+    println!();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    #[test]
+    fn valid_cli() {
+        super::Cli::command().debug_assert();
+    }
+}

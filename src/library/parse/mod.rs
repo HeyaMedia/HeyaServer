@@ -1,0 +1,621 @@
+mod music;
+mod video;
+
+use std::{collections::HashMap, path::Path, sync::LazyLock};
+
+use regex::Regex;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{
+    Kind,
+    sidecar::{Hints, Ids},
+};
+
+pub type Sidecars = HashMap<String, Hints>;
+
+#[derive(Debug, Default, Serialize)]
+pub struct Entry {
+    pub title: String,
+    year: Option<i32>,
+    creator: Option<String>,
+    album: Option<String>,
+    artist: Option<String>,
+    disc: Option<i32>,
+    track: Option<i32>,
+    part: Option<i32>,
+    season: Option<i32>,
+    episodes: Vec<i32>,
+    absolute: Option<i32>,
+    episode_title: Option<String>,
+    ids: Ids,
+}
+
+fn pattern(value: &str) -> Regex {
+    Regex::new(value).expect("static scanner pattern")
+}
+
+fn name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+}
+
+fn stem(path: &Path) -> &str {
+    path.file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+}
+
+fn dated(value: &str) -> (&str, Option<i32>) {
+    static YEAR: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"(?:[ ._(\[]|^)((?:18|19|20)[0-9]{2})\b"));
+    let Some(c) = YEAR.captures_iter(value).last() else {
+        return (value.trim(), None);
+    };
+    (
+        value[..c.get(0).unwrap().start()].trim_end_matches([' ', '.', '_', '-']),
+        c[1].parse().ok(),
+    )
+}
+
+fn nearby<'a>(sidecars: &'a Sidecars, path: &Path, file: &str) -> Option<&'a Hints> {
+    path.ancestors()
+        .skip(1)
+        .find_map(|dir| lookup(sidecars, &dir.join(file)))
+}
+
+pub fn lookup<'a>(sidecars: &'a Sidecars, path: &Path) -> Option<&'a Hints> {
+    let key = path.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+    sidecars.get(&key.to_ascii_lowercase())
+}
+
+fn book(path: &Path, audio: bool) -> Option<Entry> {
+    static PART: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"(?i)(?:^|[ ._-])(?:chapter|part|cd|disc)[ ._-]*([0-9]+)\b|^([0-9]+)\b")
+    });
+    let parent = path.parent()?;
+    let (folder, year) = dated(name(parent));
+    let use_folder = (audio && !folder.is_empty()) || year.is_some();
+    let (raw, year) = if use_folder {
+        (folder, year)
+    } else {
+        dated(stem(path))
+    };
+    let (author, title) = if let Some(pair) = raw.split_once(" - ") {
+        pair
+    } else if use_folder {
+        (parent.parent().map(name).unwrap_or_default(), raw)
+    } else {
+        (name(parent), raw)
+    };
+    let part = audio
+        .then(|| PART.captures(stem(path)))
+        .flatten()
+        .and_then(|c| c.get(1).or_else(|| c.get(2))?.as_str().parse().ok());
+    Some(Entry {
+        title: title.trim().to_owned(),
+        year,
+        part,
+        creator: (!author.is_empty()).then(|| author.trim().to_owned()),
+        ..Default::default()
+    })
+}
+
+fn title_key(title: &str) -> String {
+    static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?i)(?:^|[ ._\[(-])(?:[0-9]{3,4}p|[248]k|blu[ ._-]?ray|web[ ._-]?(?:dl|rip)|hdtv|remux|x26[45]|hevc)\b.*$",
+        )
+    });
+    let text = NOISE.replace(title, "");
+    let text = video::clean(&text)
+        .replace('&', " and ")
+        .replace('⅓', "1/3")
+        .replace('⅔', "2/3")
+        .replace('½', "1/2")
+        .replace('¼', "1/4")
+        .replace('¾', "3/4");
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn equal_title(left: &str, right: &str) -> bool {
+    let left = title_key(left);
+    !left.is_empty() && left == title_key(right)
+}
+
+fn generic(title: &str) -> bool {
+    let title = title_key(title);
+    matches!(
+        title.as_str(),
+        "" | "movie"
+            | "feature"
+            | "video"
+            | "main"
+            | "unknown"
+            | "untitled"
+            | "movies"
+            | "tv"
+            | "anime"
+            | "music"
+            | "books"
+            | "audiobooks"
+            | "album"
+            | "track"
+            | "episode"
+            | "series"
+            | "show"
+            | "specials"
+            | "extras"
+            | "downloads"
+            | "randomdownloads"
+            | "unsorted"
+            | "misc"
+            | "media"
+            | "videos"
+            | "tvshows"
+            | "loosetoplevel"
+            | "loosefansubs"
+    ) || title.bytes().all(|c| c.is_ascii_digit())
+        || title
+            .strip_prefix("season")
+            .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn series_folder(path: &Path) -> Option<&str> {
+    path.ancestors()
+        .skip(1)
+        .map(name)
+        .find(|folder| !generic(dated(folder).0))
+}
+
+const CONFLICT: &str = "sidecar_conflict";
+const WEAK: &str = "sidecar_unverified";
+
+fn title_matches(hints: &Hints, name: &str) -> bool {
+    !generic(name)
+        && [&hints.title, &hints.original_title]
+            .into_iter()
+            .flatten()
+            .any(|title| equal_title(title, name))
+}
+
+fn dates_disagree(first: Option<i32>, second: Option<i32>) -> bool {
+    first.zip(second).is_some_and(|(a, b)| a != b)
+}
+
+fn ids_disagree(base: &Ids, hints: &Hints) -> bool {
+    hints
+        .ids
+        .iter()
+        .any(|(key, value)| base.get(key).is_some_and(|id| id != value))
+}
+
+fn id_agrees(base: &Ids, hints: &Hints) -> bool {
+    hints
+        .ids
+        .iter()
+        .any(|(key, value)| base.get(key) == Some(value))
+}
+
+fn video_hints(
+    entry: &Entry,
+    folder: Option<&str>,
+    hints: &Hints,
+    kind: &str,
+) -> Result<(), &'static str> {
+    if hints.kind != kind
+        || dates_disagree(entry.year, hints.year)
+        || ids_disagree(&entry.ids, hints)
+    {
+        return Err(CONFLICT);
+    }
+    let filename_matches = title_matches(hints, &entry.title);
+    let matching_id = id_agrees(&entry.ids, hints);
+    let has_title = hints.title.is_some() || hints.original_title.is_some();
+    let folder_matches = folder.is_some_and(|folder| title_matches(hints, dated(folder).0));
+    if filename_matches || (matching_id && !has_title) || (folder_matches && generic(&entry.title))
+    {
+        // A dated folder provides a separate identity. When it differs from
+        // the filename, require either an original title or a matching ID.
+        if folder.is_some_and(|folder| {
+            let (title, year) = dated(folder);
+            !generic(title)
+                && (dates_disagree(entry.year, year)
+                    || (year.is_some() && has_title && !folder_matches))
+        }) && !matching_id
+        {
+            return Err(CONFLICT);
+        }
+        if !hints.ids.is_empty()
+            && !matching_id
+            && !folder_matches
+            && !entry.year.zip(hints.year).is_some_and(|(a, b)| a == b)
+        {
+            return Err(WEAK);
+        }
+        return Ok(());
+    }
+    Err(
+        if has_title && !generic(&entry.title) && entry.year.is_some() {
+            CONFLICT
+        } else {
+            WEAK
+        },
+    )
+}
+
+fn apply_video(entry: &mut Entry, hints: &Hints) {
+    if let Some(title) = &hints.title {
+        entry.title.clone_from(title);
+    }
+    entry.year = entry.year.or(hints.year);
+    entry.ids.extend(hints.ids.clone());
+}
+
+fn episode_hints(entry: &Entry, hints: &Hints) -> Result<(), &'static str> {
+    if hints.kind != "episodedetails"
+        || dates_disagree(entry.season, hints.season)
+        || hints
+            .show_title
+            .as_ref()
+            .is_some_and(|title| !equal_title(title, &entry.title))
+    {
+        return Err(CONFLICT);
+    }
+    let episodes = if entry.episodes.is_empty() {
+        entry.absolute.as_slice()
+    } else {
+        &entry.episodes
+    };
+    if hints.episodes.iter().any(|n| !episodes.contains(n)) {
+        return Err(CONFLICT);
+    }
+    if hints.episodes.is_empty() || (entry.season.is_some() && hints.season.is_none()) {
+        return Err(WEAK);
+    }
+    Ok(())
+}
+
+fn apply_music(
+    entry: &mut Entry,
+    path_entry: Option<&Entry>,
+    hints: &Hints,
+    kind: &str,
+) -> Result<(), &'static str> {
+    if hints.kind != kind || ids_disagree(&entry.ids, hints) {
+        return Err(CONFLICT);
+    }
+    let Some(path_entry) = path_entry else {
+        return Err(WEAK);
+    };
+    let creator = path_entry.creator.as_deref().unwrap_or_default();
+    if kind == "artist" {
+        if !title_matches(hints, creator) {
+            return Err(if hints.title.is_some() && !generic(creator) {
+                CONFLICT
+            } else {
+                WEAK
+            });
+        }
+        entry.ids.extend(
+            hints
+                .ids
+                .iter()
+                .filter(|(k, _)| matches!(k.as_str(), "musicbrainz_artist" | "itunes_artist"))
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        return Ok(());
+    }
+    let album = path_entry.album.as_deref().unwrap_or_default();
+    let owner = hints.album_artist.as_deref().or(hints.artist.as_deref());
+    let owner_differs =
+        owner.is_some_and(|artist| !generic(creator) && !equal_title(artist, creator));
+    if dates_disagree(path_entry.year, hints.year) {
+        return Err(CONFLICT);
+    }
+    if owner_differs {
+        static CREDIT: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\s+(?:and|&|\+)\s+"));
+        // An album artist can be one member of a credited collaboration.
+        // Require independent evidence for the full credit and release year.
+        let corroborated = hints
+            .artist
+            .as_ref()
+            .is_some_and(|name| equal_title(name, creator))
+            && CREDIT
+                .split(creator)
+                .any(|member| owner.is_some_and(|owner| equal_title(member, owner)))
+            && path_entry.year.is_some()
+            && path_entry.year == hints.year;
+        if !corroborated || entry.creator != path_entry.creator {
+            return Err(CONFLICT);
+        }
+    }
+    if !title_matches(hints, album) {
+        return Err(if hints.title.is_some() && !generic(album) {
+            CONFLICT
+        } else {
+            WEAK
+        });
+    }
+    if owner_differs {
+        entry.creator = owner.map(str::to_owned);
+    }
+    entry.year = entry.year.or(hints.year);
+    entry.ids.extend(
+        hints
+            .ids
+            .iter()
+            .filter(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "musicbrainz_artist"
+                        | "musicbrainz_album"
+                        | "musicbrainz_release_group"
+                        | "itunes_album"
+                        | "itunes_artist"
+                )
+            })
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    Ok(())
+}
+
+pub fn identify(
+    kind: Kind,
+    path: &str,
+    sidecars: &Sidecars,
+    probe: Option<&Value>,
+) -> (Option<Entry>, Option<&'static str>) {
+    let path = Path::new(path);
+    let path_track = (kind == Kind::Music).then(|| music::track(path)).flatten();
+    let mut file_series = None;
+    let mut entry = match kind {
+        Kind::Movies => video::movie(path),
+        Kind::Anime | Kind::Tv => {
+            video::episode(path, kind == Kind::Anime).map(|(entry, title, year)| {
+                file_series = Some((title, year));
+                entry
+            })
+        }
+        Kind::Music => probe
+            .and_then(music::embedded)
+            .or_else(|| music::track(path)),
+        Kind::Books | Kind::Audiobooks => book(path, kind == Kind::Audiobooks),
+    };
+    let Some(ref mut entry) = entry else {
+        return (None, Some("unrecognized_name"));
+    };
+    let mut issue = None;
+    let mut review = |result: Result<(), &'static str>| {
+        if let Err(reason) = result
+            && (issue.is_none() || reason == CONFLICT)
+        {
+            issue = Some(reason);
+        }
+    };
+    let own = lookup(sidecars, &path.with_extension("nfo"));
+    match kind {
+        Kind::Movies => {
+            let folder = path.parent().map(name);
+            let mut verified = false;
+            if let Some(hints) = own.or_else(|| nearby(sidecars, path, "movie.nfo")) {
+                let allowed = video_hints(entry, folder, hints, "movie");
+                verified = allowed.is_ok();
+                if verified {
+                    apply_video(entry, hints);
+                }
+                review(allowed);
+            }
+            let file_year = dated(stem(path)).1;
+            let reliable_folder = folder.is_some_and(|folder| {
+                let (name, year) = dated(folder);
+                year.is_some() && (generic(stem(path)) || equal_title(name, &entry.title))
+            });
+            if file_year.is_none() && !reliable_folder && !verified {
+                return (None, issue.or(Some("unrecognized_name")));
+            }
+        }
+        Kind::Tv | Kind::Anime => {
+            // Validate both hints against the same independent series evidence.
+            let folder = series_folder(path);
+            let sources = [
+                nearby(sidecars, path, ".plexmatch"),
+                nearby(sidecars, path, "tvshow.nfo"),
+            ];
+            let checked = sources.map(|hints| {
+                hints.map(|hints| {
+                    let allowed = video_hints(entry, folder, hints, "tvshow").and_then(|()| {
+                        let Some((title, year)) = &file_series else {
+                            return Ok(());
+                        };
+                        if (!generic(title)
+                            && !title_matches(hints, title)
+                            && !equal_title(title, &entry.title))
+                            || (entry.season != Some(0) && dates_disagree(entry.year, *year))
+                        {
+                            return Err(CONFLICT);
+                        }
+                        Ok(())
+                    });
+                    (hints, allowed)
+                })
+            });
+            for (hints, allowed) in checked.into_iter().flatten() {
+                if allowed.is_ok() && !ids_disagree(&entry.ids, hints) {
+                    apply_video(entry, hints);
+                } else {
+                    review(allowed.and(Err(CONFLICT)));
+                }
+            }
+            if let Some(hints) = own {
+                let allowed = episode_hints(entry, hints);
+                if allowed.is_ok() {
+                    entry.episode_title.clone_from(&hints.title);
+                }
+                review(allowed);
+            }
+            if let Some(hints) = nearby(sidecars, path, "season.nfo")
+                && (hints.kind != "season" || dates_disagree(entry.season, hints.season))
+            {
+                review(Err(CONFLICT));
+            }
+        }
+        Kind::Music => {
+            for (kind, hints) in [
+                ("artist", nearby(sidecars, path, "artist.nfo")),
+                ("album", nearby(sidecars, path, "album.nfo")),
+            ] {
+                if let Some(hints) = hints {
+                    review(apply_music(entry, path_track.as_ref(), hints, kind));
+                }
+            }
+        }
+        Kind::Books | Kind::Audiobooks => {
+            if kind == Kind::Books
+                && let Some(data) = probe
+            {
+                // Prefer a structured library path over embedded data from shared sample files.
+                if entry.creator.is_none() && entry.year.is_none() {
+                    if let Some(title) = data["title"].as_str().filter(|s| !s.trim().is_empty()) {
+                        entry.title = title.to_owned();
+                    }
+                    entry.creator = data["author"].as_str().map(str::to_owned);
+                    entry.year = data["year"]
+                        .as_str()
+                        .or_else(|| data["date"].as_str())
+                        .and_then(|s| s.get(..4)?.parse().ok());
+                }
+            }
+        }
+    }
+    if entry.title.trim().is_empty()
+        || (matches!(kind, Kind::Tv | Kind::Anime) && generic(&entry.title))
+    {
+        return (None, issue.or(Some("unrecognized_name")));
+    }
+    (Some(std::mem::take(entry)), issue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn movie_nfo_needs_independent_evidence() {
+        let path = "Batman Returns (1992)/Batman.Returns.1992.1080p.mkv";
+        for (xml, issue, title, id) in [
+            (
+                "<movie><title>The Boondock Saints</title><year>1999</year><tmdbid>8374</tmdbid></movie>",
+                Some(CONFLICT),
+                "Batman Returns",
+                None,
+            ),
+            (
+                "<movie><title>Batman Returns</title><year>1992</year><tmdbid>364</tmdbid></movie>",
+                None,
+                "Batman Returns",
+                Some("364"),
+            ),
+            (
+                "<movie><title>Batman vender tilbage</title><originaltitle>Batman Returns</originaltitle><year>1992</year><tmdbid>364</tmdbid></movie>",
+                None,
+                "Batman vender tilbage",
+                Some("364"),
+            ),
+            (
+                "<movie><tmdbid>8374</tmdbid></movie>",
+                Some(WEAK),
+                "Batman Returns",
+                None,
+            ),
+            (
+                "<tvshow><title>Batman Returns</title><year>1992</year><tmdbid>364</tmdbid></tvshow>",
+                Some(CONFLICT),
+                "Batman Returns",
+                None,
+            ),
+            ("<movie>", None, "Batman Returns", None),
+        ] {
+            let sidecars = super::super::sidecar::parse(xml, false)
+                .map(|hints| HashMap::from([("batman returns (1992)/movie.nfo".into(), hints)]))
+                .unwrap_or_default();
+            let (entry, actual_issue) = identify(Kind::Movies, path, &sidecars, None);
+            let entry = entry.unwrap();
+            assert_eq!(actual_issue, issue, "{xml}");
+            assert_eq!(entry.title, title, "{xml}");
+            assert_eq!(entry.ids.get("tmdb").map(String::as_str), id, "{xml}");
+        }
+        let hints = super::super::sidecar::parse(
+            "<movie><title>Batman Returns</title><year>1992</year><tmdbid>364</tmdbid></movie>",
+            false,
+        )
+        .unwrap();
+        let (entry, issue) = identify(
+            Kind::Movies,
+            "Batman Returns (1992) {tmdb-8374}/main.mkv",
+            &HashMap::from([("batman returns (1992) {tmdb-8374}/movie.nfo".into(), hints)]),
+            None,
+        );
+        assert_eq!(issue, Some(CONFLICT));
+        assert_eq!(entry.unwrap().ids["tmdb"], "8374");
+    }
+
+    #[test]
+    fn episode_sidecar_cannot_supply_a_series_identity() {
+        let cases = [
+            (
+                "<episodedetails><title>Pilot</title><season>1</season><episode>2</episode><tmdbid>999</tmdbid></episodedetails>",
+                None,
+                Some("Pilot"),
+            ),
+            (
+                "<episodedetails><title>Wrong episode</title><season>1</season><episode>3</episode></episodedetails>",
+                Some(CONFLICT),
+                None,
+            ),
+            (
+                "<episodedetails><title>Weak</title></episodedetails>",
+                Some(WEAK),
+                None,
+            ),
+        ];
+        for (xml, issue, title) in cases {
+            let hints = super::super::sidecar::parse(xml, false).unwrap();
+            let (entry, reason) = identify(
+                Kind::Tv,
+                "Twin Peaks (1990)/Season 01/Twin.Peaks.S01E02.mkv",
+                &HashMap::from([(
+                    "twin peaks (1990)/season 01/twin.peaks.s01e02.nfo".into(),
+                    hints,
+                )]),
+                None,
+            );
+            let entry = entry.unwrap();
+            assert_eq!(reason, issue);
+            assert_eq!(entry.title, "Twin Peaks");
+            assert_eq!(entry.episode_title.as_deref(), title);
+            assert!(entry.ids.is_empty());
+        }
+    }
+
+    #[test]
+    fn authors_and_chapters() {
+        let path = Path::new("J.R.R. Tolkien/The Hobbit (1937)/Part 2.mp3");
+        let entry = book(path, true).unwrap();
+        assert_eq!(entry.creator.as_deref(), Some("J.R.R. Tolkien"));
+        assert_eq!(
+            (entry.title.as_str(), entry.year, entry.part),
+            ("The Hobbit", Some(1937), Some(2))
+        );
+        let entry = book(
+            Path::new("Frank Herbert/Dune (1965)/Dune - Frank Herbert.epub"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(entry.creator.as_deref(), Some("Frank Herbert"));
+        assert_eq!(entry.title, "Dune");
+    }
+}

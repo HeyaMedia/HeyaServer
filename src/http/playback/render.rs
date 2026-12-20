@@ -1,0 +1,748 @@
+use super::plan::{Action, Plan, Profile, Rendition};
+use crate::{
+    accelerator::{self, Route},
+    library::probe,
+};
+use anyhow::{Context, Result, ensure};
+use axum::body::Bytes;
+use std::{
+    collections::VecDeque,
+    path::Path,
+    process::Stdio,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::Semaphore,
+};
+use uuid::Uuid;
+
+pub const SEGMENT: u64 = 4000;
+const MAX_CHUNK: u64 = 32 << 20;
+const MAX_CACHE: usize = 128 << 20;
+static COPIES: Semaphore = Semaphore::const_new(4);
+
+#[derive(Clone, Copy, Default)]
+struct Filters {
+    zscale: bool,
+    vaapi: bool,
+    scale_bitmap: bool,
+}
+
+async fn filters(plan: &Plan) -> Filters {
+    if !plan.tone_map && !plan.burn_subtitle {
+        return Filters::default();
+    }
+    static FILTERS: tokio::sync::Mutex<Option<(Instant, Filters)>> = tokio::sync::Mutex::const_new(None);
+    let mut cached = FILTERS.lock().await;
+    if let Some((until, filters)) = *cached && until > Instant::now() {
+        return filters;
+    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-filters"]);
+    let bytes = tokio::time::timeout(Duration::from_secs(3), probe::output(cmd, 256 << 10))
+        .await.ok().and_then(Result::ok).flatten().unwrap_or_default();
+    let list = String::from_utf8_lossy(&bytes);
+    let has = |name| list.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
+    let filters = Filters {
+        zscale: has("zscale") && has("tonemap"),
+        vaapi: has("tonemap_vaapi") && has("scale_vaapi"),
+        scale_bitmap: has("scale2ref"),
+    };
+    let ttl = if bytes.is_empty() { 30 } else { 300 };
+    *cached = Some((Instant::now() + Duration::from_secs(ttl), filters));
+    filters
+}
+
+fn input(
+    path: &Path,
+    start: u64,
+    route: Option<&Route>,
+    native: Option<(&str, &str)>,
+    tone_map: bool,
+) -> Command {
+    let threads = if tone_map {
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+        (cpus / accelerator::active_jobs().max(1) as usize).clamp(2, 10)
+    } else {
+        2
+    }
+    .to_string();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-abort_on",
+        "empty_output",
+        "-filter_threads",
+        &threads,
+        "-filter_complex_threads",
+        &threads,
+        "-threads",
+        "2",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        probe::FORMATS,
+    ]);
+    if let Some(route) = route {
+        route.input(&mut cmd);
+    }
+    if let Some((format, _)) = native {
+        cmd.args(["-hwaccel_output_format", format]);
+    }
+    cmd.args(["-ss", &format!("{:.3}", start as f64 / 1000.), "-i"])
+        .arg(path);
+    cmd
+}
+
+#[derive(Clone, Copy)]
+struct Segment<'a> {
+    plan: &'a Plan,
+    rendition: Rendition,
+    start: u64,
+    end: u64,
+    filters: Filters,
+}
+
+impl Segment<'_> {
+    fn workload(self) -> String {
+        let p = self.plan;
+        let r = self.rendition;
+        let mux = if p.fragmented() { "fmp4" } else { "ts" };
+        let filter = if p.tone_map || p.deinterlace || p.burn_subtitle { "cpu-filter" } else { "scale" };
+        let audio = if p.copy_audio { "copy" } else { "aac" };
+        format!("{}/{mux}/h264/{}x{}/{}/{filter}/zscale={}/vaapi-hdr={}/{audio}-{}ch",
+            p.workload, r.width, r.height, r.kbps, self.filters.zscale, self.filters.vaapi, p.channels)
+    }
+}
+
+fn segment(path: &Path, work: Segment<'_>, route: Option<&Route>, sample: bool) -> Command {
+    let Segment {
+        plan,
+        rendition,
+        start,
+        end,
+        filters: available,
+    } = work;
+    let audio_rate = if plan.video.is_some() && !plan.copy_audio {
+        (rendition.kbps / 4).clamp(48, 160)
+    } else {
+        rendition.kbps.min(160)
+    };
+    let native = route
+        .filter(|_| !plan.deinterlace && !plan.burn_subtitle && rendition.width > 0)
+        .and_then(|route| {
+            if !plan.tone_map {
+                route.native_scale()
+            } else if available.vaapi && plan.workload.contains("/smpte2084/")
+                && !plan.reasons.iter().any(|r| r == "dolby_vision")
+            {
+                route.native_hdr()
+            } else {
+                None
+            }
+        });
+    // Bitmap events can begin before this segment. Decode a bounded pre-roll to
+    // retain events that overlap the cut and trim the filtered output afterward.
+    let seek = if plan.burn_subtitle {
+        start.saturating_sub(12_000)
+    } else {
+        start
+    };
+    let mut cmd = input(path, seek, route, native, plan.tone_map);
+    // Input seeking rewinds to the preceding video keyframe. The decoder
+    // discards pre-roll, but copied AAC packets otherwise start too early.
+    if seek < start {
+        cmd.args(["-ss", &format!("{:.3}", (start - seek) as f64 / 1000.)]);
+    } else if start > 0 && route.is_some() && plan.audio.is_some() && plan.copy_audio {
+        cmd.args(["-ss", "0"]);
+    }
+    if let Some(video) = plan.video {
+        if let Some(route) = route {
+            let mut filters = Vec::new();
+            if plan.deinterlace {
+                filters.push("yadif".to_string());
+            }
+            // Scale high-bit-depth frames before the RGB float conversion.
+            // Bitmap overlays still need the source's full coordinates.
+            let early_scale = plan.tone_map && native.is_none() && !plan.burn_subtitle && rendition.width > 0;
+            if early_scale {
+                filters.push(format!(
+                    "scale={}:{},setsar=1",
+                    rendition.width, rendition.height
+                ));
+            }
+            if plan.tone_map {
+                let tone_map = if native.is_some() {
+                    "tonemap_vaapi=format=nv12:p=bt709:t=bt709:m=bt709"
+                } else if available.zscale {
+                    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=2,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+                } else {
+                    "scale=out_transfer=linear,format=gbrpf32le,tonemap=mobius:desat=2,scale=out_primaries=bt709:out_transfer=bt709:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+                };
+                filters.push(tone_map.into());
+                cmd.args([
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-colorspace",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                ]);
+            }
+            let prefix = if let Some(subtitle) = plan.subtitle.filter(|_| plan.burn_subtitle) {
+                if filters.is_empty() {
+                    filters.push("null".into());
+                }
+                // DVD and DVB can describe a smaller bitmap canvas than
+                // the coded picture. Align both before resizing the result.
+                let overlay = if available.scale_bitmap &&
+                    (plan.workload.contains("/sub=dvd_subtitle/") || plan.workload.contains("/sub=dvb_subtitle/"))
+                {
+                    format!("[0:{subtitle}][base]scale2ref=w=iw:h=ih[bitmap][picture];[picture][bitmap]")
+                } else {
+                    format!("[base][0:{subtitle}]")
+                };
+                let prefix = format!("[0:{video}]{}[base];{overlay}", filters.join(","));
+                filters.clear();
+                filters.push("overlay=eof_action=pass:shortest=0:repeatlast=0".into());
+                Some(prefix)
+            } else {
+                None
+            };
+            if let Some((_, filter)) = native {
+                filters.push(format!(
+                    "{filter}=w={}:h={}",
+                    rendition.width, rendition.height
+                ));
+                filters.push("setsar=1".into());
+            } else if rendition.width > 0 && !early_scale {
+                filters.push(format!(
+                    "scale={}:{},setsar=1",
+                    rendition.width, rendition.height
+                ));
+            } else if !early_scale {
+                filters.push(format!(
+                    "scale=-2:'min(ih,{})':force_divisible_by=2,setsar=1",
+                    rendition.height.max(2)
+                ));
+            }
+            route.video(&mut cmd, &mut filters, native.is_some());
+            if let Some(prefix) = prefix {
+                cmd.args([
+                    "-filter_complex",
+                    &format!("{prefix}{}[out]", filters.join(",")),
+                    "-map",
+                    "[out]",
+                ]);
+            } else {
+                cmd.args(["-map", &format!("0:{video}"), "-vf", &filters.join(",")]);
+            }
+            let reserve = if plan.audio.is_some() { audio_rate } else { 0 };
+            let budget = rendition.kbps.saturating_sub(reserve).clamp(96, 24000);
+            let rate = format!("{budget}k");
+            cmd.args([
+                "-b:v",
+                &rate,
+                "-maxrate",
+                &rate,
+                "-bufsize",
+                &format!("{}k", budget),
+                "-profile:v",
+                "high",
+                "-g",
+                "96",
+                "-bf",
+                "0",
+            ]);
+        } else {
+            cmd.args(["-map", &format!("0:{video}"), "-c:v", "copy"]);
+        }
+    }
+    if let Some(audio) = plan.audio {
+        cmd.args(["-map", &format!("0:{audio}")]);
+        if plan.copy_audio {
+            cmd.args(["-c:a", "copy"]);
+        } else {
+            cmd.args([
+                "-c:a",
+                "aac",
+                "-ac",
+                &plan.channels.to_string(),
+                "-b:a",
+                &format!("{audio_rate}k"),
+            ]);
+            if plan.video.is_some() && (start > 0 || plan.burn_subtitle) {
+                cmd.args(["-af", "aresample=async=1:first_pts=0"]);
+            }
+            if let Some(rate) = plan.audio_sample_rate {
+                cmd.args(["-ar", &rate.to_string()]);
+            }
+        }
+    }
+    cmd.args(["-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"]);
+    if sample {
+        let duration = if plan.tone_map { "0.5" } else { "2" };
+        cmd.args(["-t", duration, "-f", "null", "-"]);
+    } else if plan.fragmented() {
+        cmd.args([
+            "-movflags",
+            "+empty_moov+default_base_moof+frag_keyframe+skip_trailer",
+            "-frag_duration",
+            "1000000",
+            "-flush_packets",
+            "1",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]);
+    } else {
+        cmd.args([
+            "-t",
+            &format!("{:.3}", (end - start) as f64 / 1000.),
+            "-output_ts_offset",
+            &format!("{:.3}", start as f64 / 1000.),
+            "-muxdelay",
+            "0",
+            "-mpegts_flags",
+            "+resend_headers",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ]);
+    }
+    cmd
+}
+
+// Copied video must start at a real random access point. Use a transcoded
+// timeline when the source has sparse, missing or unreadable keyframes.
+async fn keyframes(path: &Path, video: u32, duration: u64) -> Result<Vec<i64>> {
+    let _slot = COPIES.acquire().await?;
+    let mut command = Command::new("ffprobe");
+    command
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            probe::FORMATS,
+            "-select_streams",
+            &video.to_string(),
+            "-show_entries",
+            "packet=pts_time,flags",
+            "-of",
+            "csv=p=0",
+            "-i",
+        ])
+        .arg(path);
+    let bytes = probe::output(command, 16 << 20)
+        .await?
+        .context("no keyframe index")?;
+    let mut offsets = vec![0];
+    let mut first = None;
+    for line in std::str::from_utf8(&bytes)?.lines() {
+        let Some((pts, flags)) = line.split_once(',') else {
+            continue;
+        };
+        if !flags.starts_with('K') {
+            continue;
+        }
+        let Ok(t) = pts.parse::<f64>() else {
+            continue;
+        };
+        let origin = *first.get_or_insert(t);
+        let ms = ((t - origin) * 1000.).round() as i64;
+        if ms >= offsets.last().unwrap() + SEGMENT as i64 - 50 && ms + 150 < duration as i64 {
+            offsets.push(ms);
+        }
+    }
+    offsets.push(duration as i64);
+    ensure!(
+        first.is_some() && offsets.windows(2).all(|p| p[1] - p[0] <= 12000),
+        "unsupported keyframe intervals"
+    );
+    Ok(offsets)
+}
+
+pub async fn boundaries(
+    path: &Path,
+    plan: &mut Plan,
+    profile: &Profile,
+) -> Result<Vec<i64>, &'static str> {
+    if plan.action == Action::Direct || plan.fragmented() {
+        return Ok(vec![]);
+    }
+    if let Some(video) = plan.video
+        && plan.action != Action::Transcode
+    {
+        if let Ok(v) = keyframes(path, video, plan.duration_ms).await {
+            return Ok(v);
+        }
+        plan.keyframe_fallback(profile)?;
+    }
+    let mut times: Vec<_> = (0..plan.duration_ms)
+        .step_by(SEGMENT as usize)
+        .map(|v| v as i64)
+        .collect();
+    if times.len() > 1 && plan.duration_ms - (*times.last().unwrap() as u64) < 250 {
+        times.pop();
+    }
+    // Keep later four-second boundaries aligned across renditions. Deliver
+    // the first second promptly on expensive SDR conversions.
+    if plan.tone_map && plan.height >= 720 && plan.duration_ms >= SEGMENT {
+        times.insert(1, 1000);
+    }
+    times.push(plan.duration_ms as i64);
+    Ok(times)
+}
+
+pub fn master(renditions: &[Rendition], ticket: &str) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    for (n, rendition) in renditions.iter().enumerate() {
+        let _ = writeln!(
+            text,
+            "#EXT-X-STREAM-INF:BANDWIDTH={},RESOLUTION={}x{}\nindex.m3u8?ticket={ticket}&rendition={n}",
+            rendition.bandwidth(),
+            rendition.width,
+            rendition.height,
+        );
+    }
+    text
+}
+
+pub fn playlist(times: &[i64], ticket: &str, variant: Option<usize>, independent: bool) -> String {
+    let target = times.windows(2).map(|p| p[1] - p[0]).max().unwrap_or(0);
+    let mut text = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n",
+        (target + 999) / 1000
+    );
+    if independent {
+        text.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
+    }
+    let query = variant.map_or_else(
+        || format!("ticket={ticket}"),
+        |n| format!("ticket={ticket}&rendition={n}"),
+    );
+    for (n, p) in times.windows(2).enumerate() {
+        let seconds = (p[1] - p[0]) as f64 / 1000.;
+        if n > 0 {
+            text.push_str("#EXT-X-DISCONTINUITY\n");
+        }
+        text.push_str(&format!("#EXTINF:{seconds:.3},\nsegments/{n}.ts?{query}\n"));
+    }
+    text.push_str("#EXT-X-ENDLIST\n");
+    text
+}
+
+#[derive(Clone)]
+pub struct Chunk {
+    pub data: Bytes,
+    pub decoder: String,
+    pub encoder: String,
+    pub retries: usize,
+}
+#[derive(Default)]
+struct Cache {
+    entries: VecDeque<(SegmentKey, Chunk)>,
+    bytes: usize,
+}
+type SegmentKey = (Uuid, usize, Option<usize>);
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+static LOCKS: LazyLock<Vec<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| (0..64).map(|_| tokio::sync::Mutex::new(())).collect());
+
+pub fn clear(id: Uuid) {
+    let mut cache = CACHE.lock().unwrap();
+    cache.entries.retain(|((key, _, _), _)| *key != id);
+    cache.bytes = cache.entries.iter().map(|(_, c)| c.data.len()).sum();
+}
+
+pub async fn chunk(
+    id: Uuid,
+    index: usize,
+    variant: Option<usize>,
+    path: &Path,
+    plan: &Plan,
+    times: &[i64],
+) -> Result<Chunk> {
+    let key = (id, index, variant);
+    let stripe = ((id.as_u128() as usize) ^ index ^ (variant.unwrap_or(0) * 13)) % LOCKS.len();
+    let _guard = LOCKS[stripe].lock().await;
+    if let Some((_, chunk)) = CACHE
+        .lock()
+        .unwrap()
+        .entries
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        return Ok(chunk.clone());
+    }
+    let rendition = variant.map_or_else(|| plan.rendition(), |n| plan.renditions[n]);
+    let transport = |bytes: &[u8]| {
+        !bytes.is_empty()
+            && bytes.len().is_multiple_of(188)
+            && bytes
+                .as_chunks::<188>()
+                .0
+                .iter()
+                .all(|packet| packet[0] == 0x47)
+    };
+    let work = Segment {
+        plan,
+        rendition,
+        start: times[index] as u64,
+        end: times[index + 1] as u64,
+        filters: filters(plan).await,
+    };
+    let chunk = if plan.action == Action::Transcode {
+        let (data, chosen, retries) = accelerator::run_report(
+            &work.workload(),
+            true,
+            !plan.burn_subtitle,
+            MAX_CHUNK,
+            |r, sample| segment(path, work, Some(r), sample),
+            transport,
+        )
+        .await?;
+        Chunk {
+            data: data.into(),
+            decoder: chosen.decoder,
+            encoder: chosen.encoder,
+            retries,
+        }
+    } else {
+        let _slot = COPIES.acquire().await?;
+        let data = probe::output(segment(path, work, None, false), MAX_CHUNK)
+            .await?
+            .context("segment failed")?;
+        Chunk {
+            data: data.into(),
+            decoder: "copy".into(),
+            encoder: if plan.copy_audio { "copy" } else { "aac" }.into(),
+            retries: 0,
+        }
+    };
+    ensure!(transport(&chunk.data), "invalid transport stream");
+    remember(key, chunk.clone());
+    Ok(chunk)
+}
+
+pub(super) fn remember_first(id: Uuid, variant: Option<usize>, chunk: Chunk) {
+    remember((id, 0, variant), chunk);
+}
+
+fn remember(key: SegmentKey, chunk: Chunk) {
+    let mut cache = CACHE.lock().unwrap();
+    while cache.bytes + chunk.data.len() > MAX_CACHE || cache.entries.len() >= 256 {
+        let Some((_, old)) = cache.entries.pop_front() else {
+            break;
+        };
+        cache.bytes -= old.data.len();
+    }
+    cache.bytes += chunk.data.len();
+    cache.entries.push_back((key, chunk));
+}
+
+pub(super) struct Pipe {
+    pub child: tokio::process::Child,
+    pub stdout: tokio::process::ChildStdout,
+    pub initial: Bytes,
+    pub decoder: String,
+    pub encoder: String,
+    pub lease: Option<accelerator::Lease>,
+    _copy: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+async fn start_pipe(mut command: Command) -> Option<Pipe> {
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Validate a real fragment before committing the HTTP headers. An encoder
+    // that only emits the initialization segment can still be retried here.
+    let mut bytes = Vec::with_capacity(64 * 1024);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while bytes.len() < 512 * 1024 {
+            if stdout.read_buf(&mut bytes).await.ok()? == 0 {
+                return None;
+            }
+            if bytes.get(4..8) == Some(b"ftyp") && bytes.windows(4).any(|w| w == b"moof") {
+                return Some(());
+            }
+        }
+        None
+    })
+    .await
+    .ok()??;
+    Some(Pipe {
+        child,
+        stdout,
+        initial: bytes.into(),
+        decoder: "copy".into(),
+        encoder: "copy".into(),
+        lease: None,
+        _copy: None,
+    })
+}
+
+pub(super) async fn stream(path: &Path, plan: &Plan) -> Result<Pipe> {
+    ensure!(
+        plan.fragmented() && plan.stream_start_ms < plan.duration_ms,
+        "invalid MP4 stream"
+    );
+    let work = Segment {
+        plan,
+        rendition: plan.rendition(),
+        start: plan.stream_start_ms,
+        end: plan.duration_ms,
+        filters: filters(plan).await,
+    };
+    if plan.action == Action::Transcode {
+        let (mut pipe, selected, lease) = accelerator::launch(
+            &work.workload(),
+            true,
+            !plan.burn_subtitle,
+            |r, sample| segment(path, work, Some(r), sample),
+            start_pipe,
+        )
+        .await?;
+        pipe.decoder = selected.decoder;
+        pipe.encoder = selected.encoder;
+        pipe.lease = Some(lease);
+        Ok(pipe)
+    } else {
+        let permit = COPIES.acquire().await?;
+        let mut pipe = start_pipe(segment(path, work, None, false))
+            .await
+            .context("MP4 remux failed")?;
+        pipe._copy = Some(permit);
+        Ok(pipe)
+    }
+}
+
+const MAX_VTT: u64 = 8 << 20;
+pub(super) const MAX_SIDECAR: u64 = 4 << 20;
+
+pub async fn subtitle(path: &Path, stream: u32) -> Result<Vec<u8>> {
+    let _slot = COPIES.acquire().await?;
+    let mut cmd = input(path, 0, None, None, false);
+    cmd.args(["-map", &format!("0:{stream}"), "-f", "webvtt", "pipe:1"]);
+    probe::output(cmd, MAX_VTT)
+        .await?
+        .filter(|data| data.starts_with(b"WEBVTT"))
+        .context("subtitle conversion failed")
+}
+
+/// Convert bytes obtained from the already checked descriptor. FFmpeg never
+/// gets a sidecar pathname and can only open its input and output pipes.
+pub(super) async fn sidecar_subtitle(bytes: &[u8], codec: &str) -> Result<Vec<u8>> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= MAX_SIDECAR,
+        "invalid subtitle size"
+    );
+    let demuxer = match codec {
+        "subrip" => "srt",
+        "ass" => "ass",
+        "webvtt" => "webvtt",
+        _ => anyhow::bail!("unsupported subtitle sidecar"),
+    };
+    let _slot = COPIES.acquire().await?;
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "pipe",
+        "-f",
+        demuxer,
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:s:0",
+        "-f",
+        "webvtt",
+        "pipe:1",
+    ]);
+    let mut child = ffmpeg
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start subtitle converter")?;
+    let mut stdin = child.stdin.take().context("missing subtitle input")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("missing subtitle output")?
+        .take(MAX_VTT + 1);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let write = async move {
+            stdin.write_all(bytes).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let read = async {
+            let mut output = Vec::new();
+            stdout.read_to_end(&mut output).await?;
+            ensure!(
+                output.len() as u64 <= MAX_VTT,
+                "subtitle output exceeds size limit"
+            );
+            Ok::<_, anyhow::Error>(output)
+        };
+        let ((), output) = tokio::try_join!(write, read)?;
+        ensure!(
+            child.wait().await?.success() && output.starts_with(b"WEBVTT"),
+            "subtitle conversion failed"
+        );
+        Ok(output)
+    })
+    .await
+    .context("subtitle conversion timed out")?
+}
+
+pub async fn preview(path: &Path, at: u64, video: u32, key: &str) -> Result<Vec<u8>> {
+    let (data, _) = accelerator::run(
+        &format!("preview/{key}"),
+        false,
+        true,
+        2 << 20,
+        |route, sample| {
+            let mut cmd = input(path, at, Some(route), None, false);
+            cmd.args([
+                "-map",
+                &format!("0:{video}"),
+                "-an",
+                "-sn",
+                "-vf",
+                "scale='min(480,iw)':-2",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "mjpeg",
+            ]);
+            if sample {
+                cmd.args(["-f", "null", "-"]);
+            } else {
+                cmd.args(["-f", "image2pipe", "pipe:1"]);
+            }
+            cmd
+        },
+        |bytes| bytes.starts_with(b"\xff\xd8") && bytes.ends_with(b"\xff\xd9"),
+    )
+    .await?;
+    Ok(data)
+}
