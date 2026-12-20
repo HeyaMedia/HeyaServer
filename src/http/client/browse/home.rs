@@ -11,6 +11,59 @@ const DEFAULT_ROWS: [&str; 7] = [
     "books",
 ];
 
+/// Kinds on Home's Continue row.
+pub(super) const CONTINUE: [&str; 4] = ["movie", "episode", "book", "audiobook"];
+/// The rows of one kind, newest first.
+const NEWEST: [(&str, &str); 6] = [
+    ("movies", "movie"),
+    ("series", "tv"),
+    ("albums", "album"),
+    ("anime", "anime"),
+    ("books", "book"),
+    ("audiobooks", "audiobook"),
+];
+
+/// Each kind's newest roots. Home's first page and a row's later pages share this order.
+pub(super) async fn newest(
+    pool: &PgPool,
+    libs: &[Uuid],
+    kinds: &[&str],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<(String, Vec<Uuid>)>> {
+    sqlx::query_as(
+        "SELECT k,ARRAY(SELECT b.id FROM browse_item b WHERE b.kind=k AND b.library_id=ANY($1)
+         ORDER BY b.added_at DESC,b.year DESC NULLS LAST,b.id LIMIT $3 OFFSET $4)
+         FROM unnest($2::text[]) k",
+    )
+    .bind(libs)
+    .bind(kinds)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// Rated films and series, best first, after their count.
+pub(super) async fn top_rated(
+    pool: &PgPool,
+    libs: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<(i64, Vec<Uuid>)> {
+    sqlx::query_as(
+        "WITH rated AS NOT MATERIALIZED (SELECT id,rating FROM browse_item WHERE library_id=ANY($1)
+           AND kind IN ('tv','anime','movie') AND rating IS NOT NULL)
+         SELECT (SELECT count(*) FROM rated),
+           ARRAY(SELECT id FROM rated ORDER BY rating DESC NULLS LAST,id LIMIT $2 OFFSET $3)",
+    )
+    .bind(libs)
+    .bind(limit)
+    .bind(offset)
+    .fetch_one(pool)
+    .await
+}
+
 #[derive(Deserialize)]
 struct Preference {
     id: String,
@@ -75,6 +128,44 @@ fn visible(rows: Vec<Preference>) -> Vec<&'static str> {
 }
 
 impl Page {
+    /// One page of a Home section, in the order of the row on Home.
+    pub(super) async fn home_section(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+    ) -> Result<(), ApiError> {
+        let (limit, offset, take) = section_window(f);
+        let (total, ids) = match f.section.as_deref() {
+            Some("watching") => {
+                let mut totals = BTreeMap::new();
+                let ids =
+                    progress::continuing(pool, user, libs, &mut totals, &CONTINUE, offset, take)
+                        .await?;
+                (totals.values().sum(), ids)
+            }
+            Some("top-rated") => top_rated(pool, libs, offset, take).await?,
+            section => {
+                let (_, kind) = NEWEST
+                    .into_iter()
+                    .find(|(id, _)| Some(*id) == section)
+                    .ok_or_else(invalid)?;
+                let total = sqlx::query_scalar(
+                    "SELECT count(*) FROM browse_item WHERE library_id=ANY($1) AND kind=$2",
+                )
+                .bind(libs)
+                .bind(kind)
+                .fetch_one(pool)
+                .await?;
+                let mut rows = newest(pool, libs, &[kind], offset, take).await?;
+                (total, rows.pop().map(|row| row.1).unwrap_or_default())
+            }
+        };
+        self.section_page(f, limit, total, ids);
+        Ok(())
+    }
+
     pub(super) async fn home_layout(&self, pool: &PgPool, user: Uuid) -> sqlx::Result<Home> {
         let saved: Option<SqlJson<Vec<Preference>>> = sqlx::query_scalar(
             "SELECT value FROM profile_entry WHERE account_id=$1 AND section='preferences' AND key='homeRows'",

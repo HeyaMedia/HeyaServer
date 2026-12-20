@@ -239,12 +239,10 @@ async fn inspect_pending(
 }
 
 fn decision(source: &Source, p: &Profile) -> Result<Plan> {
-    plan::decide(
-        &source.probe,
-        p,
-        source.file.path.rsplit('.').next().unwrap_or(""),
-    )
-    .map_err(bad)
+    let extension = source.file.path.rsplit('.').next().unwrap_or("");
+    let mut plan = plan::decide(&source.probe, p, extension).map_err(bad)?;
+    plan.offer_qualities(&source.probe, p, extension);
+    Ok(plan)
 }
 async fn explain(
     session: Session,
@@ -294,6 +292,7 @@ struct Prepared {
 enum PlayScope<'a> {
     File,
     Video(&'a intent::StateData),
+    Quality(&'a intent::StateData, Uuid, &'a Value),
     Audio(Uuid),
 }
 
@@ -368,9 +367,13 @@ impl Prepared {
             markers,
             boundaries,
         } = self;
+        let stage = match &scope {
+            PlayScope::Quality(_, old, snapshot) => Some((*old, *snapshot)),
+            _ => None,
+        };
         let (stored, item) = match scope {
             PlayScope::File => (intent::stored_plan(&plan, None)?, None),
-            PlayScope::Video(state) => (
+            PlayScope::Video(state) | PlayScope::Quality(state, ..) => (
                 intent::stored_plan(&plan, Some(state))?,
                 Some(state.item_id),
             ),
@@ -383,6 +386,20 @@ impl Prepared {
         let token = account::token();
         let playback = Uuid::new_v4();
         let mut tx = pool.begin().await?;
+        if let Some((old, expected)) = stage {
+            // Lock in the same order as progress and replacement. Normal progress
+            // updates can continue while the quality candidate is being prepared.
+            sqlx::query("SELECT t.digest FROM file_ticket t JOIN playback p ON p.ticket=t.digest
+                 WHERE p.id=$1 AND t.file_id=$2 AND t.stamp=$3 AND t.session_digest=$4
+                   AND t.expires_at>clock_timestamp() FOR UPDATE OF t")
+                .bind(old).bind(id).bind(&stamp).bind(&session.digest)
+                .fetch_optional(&mut *tx).await?
+                .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "playback_changed"))?;
+            sqlx::query("SELECT id FROM playback WHERE id=$1
+                 AND (plan->'_intent')-'last_observed_at'=($2::jsonb-'last_observed_at') FOR UPDATE")
+                .bind(old).bind(expected).fetch_optional(&mut *tx).await?
+                .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "playback_changed"))?;
+        }
         if let Some((old, expected)) = &replacing {
             // Progress writes lock the ticket before the playback. Use the same
             // order and reject a seek or track change during preparation.

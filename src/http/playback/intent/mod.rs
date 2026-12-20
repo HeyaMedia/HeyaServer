@@ -115,6 +115,8 @@ pub(super) struct StateData {
     profile: Profile,
     audio_track: Option<i32>,
     subtitle_track: Option<i32>,
+    #[serde(default)]
+    selected_tracks: Option<(Option<i32>, Option<i32>)>,
     consecutive: u32,
     following: Option<Uuid>,
 }
@@ -178,6 +180,7 @@ struct Pending {
     choices: tracks::Choices,
     prepared: Prepared,
     state: StateData,
+    staging_from: Option<(Uuid, Value)>,
 }
 
 async fn build(
@@ -270,6 +273,7 @@ async fn build(
         profile: request.profile,
         audio_track: request.audio_track,
         subtitle_track: request.subtitle_track,
+        selected_tracks: Some(choices.selected()),
         consecutive,
         following: selection.following,
     };
@@ -280,6 +284,7 @@ async fn build(
         choices,
         prepared,
         state,
+        staging_from: None,
     })
 }
 
@@ -292,6 +297,7 @@ impl Pending {
             choices,
             prepared,
             state,
+            staging_from,
         } = self;
         let (action, next) = state.transition();
         let card = match next {
@@ -323,9 +329,11 @@ impl Pending {
             .start_ms
             .unwrap_or_default()
             .saturating_add(part_position_ms);
-        let playback = prepared
-            .issue(pool, session, PlayScope::Video(&state), previous)
-            .await?;
+        let scope = match &staging_from {
+            Some((old, snapshot)) => PlayScope::Quality(&state, *old, snapshot),
+            None => PlayScope::Video(&state),
+        };
+        let playback = prepared.issue(pool, session, scope, previous).await?;
         Ok(Play {
             item,
             file_id: state.file_id,

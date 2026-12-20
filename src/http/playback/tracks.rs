@@ -26,6 +26,13 @@ pub(super) struct Choices {
     pub(super) summary: Summary,
 }
 
+impl Choices {
+    pub(super) fn selected(&self) -> (Option<i32>, Option<i32>) {
+        let selected = |tracks: &[Track]| tracks.iter().find(|t| t.selected).map(|t| t.id);
+        (selected(&self.audio_tracks), selected(&self.subtitle_tracks))
+    }
+}
+
 #[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackTrack")]
 pub(super) struct Track {

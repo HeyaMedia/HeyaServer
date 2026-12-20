@@ -12,6 +12,8 @@ use sqlx::{Postgres, QueryBuilder, types::Json as SqlJson};
 use std::collections::{BTreeMap, HashSet};
 
 const DETAIL_LIMIT: u32 = 200;
+/// Rows in a Home or dashboard section page that names no limit.
+const SECTION_PAGE: u32 = 24;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -146,6 +148,8 @@ struct Browse {
     sort: Option<String>,
     order: Option<Direction>,
     seed: Option<i64>,
+    /// A Home or dashboard section ID: one page of that section from `offset`.
+    section: Option<String>,
     limit: Option<u32>,
     offset: u32,
 }
@@ -176,6 +180,9 @@ struct Page {
     dashboard: Option<dashboard::Dashboard>,
     #[serde(skip_serializing_if = "Option::is_none")]
     home: Option<home::Home>,
+    /// A page of a dashboard's Collections section, with their covers in `results`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collections: Option<Vec<dashboard::DashboardCollection>>,
     people: Vec<PersonHit>,
     revision: Option<Revision>,
     /// Display records, including ancestors of the selected items.
@@ -232,9 +239,25 @@ fn kinds(group: Option<&str>) -> Result<Vec<&'static str>, ApiError> {
     })
 }
 
+/// A section page's limit and offset, and the rows to read: one past the page tells whether more follow.
+fn section_window(f: &Browse) -> (u32, i64, i64) {
+    let limit = f.limit.unwrap_or(SECTION_PAGE).clamp(1, 100);
+    (limit, i64::from(f.offset), i64::from(limit) + 1)
+}
+
 impl Page {
     fn put(&mut self, key: &str, ids: Vec<Uuid>) {
         self.shelves.insert(key.to_string(), ids);
+    }
+
+    /// One page of a section in `results`. `ids` may hold a row past the page.
+    fn section_page(&mut self, f: &Browse, limit: u32, total: i64, mut ids: Vec<Uuid>) {
+        if ids.len() > limit as usize {
+            ids.truncate(limit as usize);
+            self.next_offset = Some(f.offset + limit);
+        }
+        self.total = Some(total);
+        self.put("results", ids);
     }
 
     async fn home(&mut self, pool: &PgPool, user: Uuid, libs: &[Uuid]) -> Result<(), ApiError> {
@@ -251,15 +274,17 @@ impl Page {
           .bind(user).bind(libs).fetch_all(pool).await?;
         self.totals.extend(counts);
         // Independent limits keep even a library of hundreds of thousands of songs bounded.
-        let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(
-            "SELECT k,ARRAY(SELECT b.id FROM browse_item b WHERE b.kind=k AND b.library_id=ANY($1)
-             ORDER BY b.added_at DESC,b.year DESC NULLS LAST,b.id LIMIT 16)
-             FROM unnest(ARRAY['movie','tv','anime','artist','album','book','audiobook']) k",
-        )
-        .bind(libs)
-        .fetch_all(pool)
-        .await?;
-        self.shelves.extend(rows);
+        let kinds = &[
+            "movie",
+            "tv",
+            "anime",
+            "artist",
+            "album",
+            "book",
+            "audiobook",
+        ];
+        let newest = home::newest(pool, libs, kinds, 0, 16).await?;
+        self.shelves.extend(newest);
         let shows = sqlx::query_scalar(
             "SELECT id FROM browse_item WHERE kind IN ('tv','anime') AND library_id=ANY($1)
         ORDER BY added_at DESC,year DESC NULLS LAST,id LIMIT 16",
@@ -275,24 +300,12 @@ impl Page {
              FROM library l WHERE l.id=ANY($1) AND kind IN ('movies','tv','anime','books') ORDER BY l.name LIMIT 36")
             .bind(libs).fetch_all(pool).await?;
         self.shelves.extend(rows);
-        let top = sqlx::query_as::<_, (Uuid, i64)>(
-            "SELECT id,count(*) OVER () FROM browse_item WHERE library_id=ANY($1) AND kind IN ('tv','anime','movie')
-            AND rating IS NOT NULL ORDER BY rating DESC NULLS LAST,id LIMIT 16",
-        )
-        .bind(libs)
-        .fetch_all(pool)
-        .await?;
-        self.totals
-            .insert("top".into(), top.first().map_or(0, |row| row.1));
-        self.put("top", top.into_iter().map(|row| row.0).collect());
-        let continuing = progress::continuing(
-            pool,
-            user,
-            libs,
-            &mut self.totals,
-            &["movie", "episode", "book", "audiobook"],
-        )
-        .await?;
+        let (rated, top) = home::top_rated(pool, libs, 0, 16).await?;
+        self.totals.insert("top".into(), rated);
+        self.put("top", top);
+        let continuing =
+            progress::continuing(pool, user, libs, &mut self.totals, &home::CONTINUE, 0, 24)
+                .await?;
         self.put("continuing", continuing);
         let recent: Vec<Uuid>=sqlx::query_scalar("SELECT b.id FROM media_progress p JOIN browse_item b ON b.id=p.item_id
             WHERE account_id=$1 AND library_id=ANY($2) AND b.kind='track' ORDER BY updated_at DESC LIMIT 24")
@@ -604,7 +617,11 @@ async fn browse(
                 facet_page(&pool, &libs, &f).await?,
             )));
         }
+        View::Home if f.section.is_some() => page.home_section(&pool, user, &libs, &f).await?,
         View::Home => page.home(&pool, user, &libs).await?,
+        View::Dashboard if f.section.is_some() => {
+            page.dashboard_section(&pool, user, &libs, &f).await?
+        }
         View::Dashboard => page.dashboard(&pool, user, &libs, &f).await?,
         View::Shuffle if f.filter.as_deref() == Some("unwatched") => page.put(
             "results",
@@ -621,8 +638,11 @@ async fn browse(
     page.hydrate(&pool, user, false).await?;
     if matches!(f.view, View::Dashboard) {
         page.finish_dashboard();
-    } else if matches!(f.view, View::Home) {
+    } else if matches!(f.view, View::Home) && f.section.is_none() {
         page.home = Some(page.home_layout(&pool, user).await?);
+    }
+    if f.section.is_some() {
+        page.libraries.clear();
     }
     if let Some(links) = links {
         let row = page

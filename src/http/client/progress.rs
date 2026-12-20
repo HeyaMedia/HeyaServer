@@ -144,12 +144,15 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
 
 // Keep the shelf and its counts in one snapshot, including the next unseen
 // episode of an unfinished show. Only expand series with account activity.
+// Every page of the shelf ranks the same way, so pages neither repeat nor skip.
 pub(super) async fn continuing(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
     totals: &mut BTreeMap<String, i64>,
     kinds: &[&str],
+    offset: i64,
+    limit: i64,
 ) -> sqlx::Result<Vec<Uuid>> {
     let sql = concat!("WITH viewer AS (SELECT $1::uuid account_id),
         activity AS (
@@ -171,11 +174,13 @@ pub(super) async fn continuing(
             WHERE watched<total AND shelf_time IS NOT NULL AND NOT hidden
         ), results AS (SELECT id,updated_at,row_number() OVER (ORDER BY updated_at DESC,id) AS n FROM shelf)
         SELECT 'in_progress_'||kind AS key,count(*) AS total,NULL::uuid AS id,0 AS n FROM shelf GROUP BY kind
-        UNION ALL SELECT NULL,0,id,n FROM results WHERE n<=24 ORDER BY n");
+        UNION ALL SELECT NULL,0,id,n FROM results WHERE n>$4 AND n<=$4+$5 ORDER BY n");
     let rows = sqlx::query_as::<_, (Option<String>, i64, Option<Uuid>, i64)>(sql)
         .bind(user)
         .bind(libs)
         .bind(kinds)
+        .bind(offset)
+        .bind(limit)
         .fetch_all(pool)
         .await?;
     let mut ids = Vec::new();

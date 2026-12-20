@@ -27,6 +27,18 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/play/{id}/quality",
+            post_with(switch_quality, |op| {
+                protected(op)
+                    .id("changeVideoQuality")
+                    .tag("Playback")
+                    .summary("Stage playback at a different quality without closing the current session")
+                    .response::<201, Json<Play>>()
+                    .response::<409, Json<Problem>>()
+                    .response::<422, Json<Problem>>()
+            }),
+        )
+        .api_route(
             "/v1/play/{id}/tracks",
             post_with(switch_tracks, |op| {
                 protected(op)
@@ -161,6 +173,7 @@ pub(super) async fn successor(
         )
     };
     let mut profile = state.profile;
+    profile.allow_quality_fallback = true;
     // Stream indices are local to the old file, even for consecutive discs.
     let audio = state.audio_track.or_else(|| profile.audio_stream.and_then(|n| n.try_into().ok()));
     let sub = state.subtitle_track.or_else(|| profile.subtitle_stream.and_then(|n| n.try_into().ok()));
@@ -225,6 +238,7 @@ async fn renew(
     let current = active(&pool, &session, id).await?;
     discard(id);
     let mut state = current.state.0;
+    state.profile.allow_quality_fallback = true;
     if input.decoder_failed && current.plan.action == Action::Direct
         || current.plan.reasons.iter().any(|r| r == "decoder_failed")
     {
@@ -244,6 +258,46 @@ async fn renew(
         StatusCode::CREATED,
         Json(pending.start(&pool, &session, Some((id, current.snapshot))).await?),
     ))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct QualityChange {
+    quality: plan::Quality,
+    part_position_ms: i64,
+}
+
+async fn switch_quality(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Json(input): Json<QualityChange>,
+) -> Result<(StatusCode, Json<Play>)> {
+    let current = active(&pool, &session, id).await?;
+    let state = current.state.0;
+    let requested = (state.audio_track, state.subtitle_track);
+    let selected = state.selected_tracks;
+    let consecutive = state.consecutive;
+    let mut request = state.replay();
+    if current.plan.reasons.iter().any(|reason| reason == "decoder_failed") {
+        request.profile.compatible_stream();
+    }
+    request.profile.quality = input.quality;
+    if let Some((audio, subtitle)) = selected {
+        request.audio_track = audio;
+        request.subtitle_track = Some(subtitle.unwrap_or(-1));
+    } else {
+        // Older plans did not save resolved track IDs. Embedded stream IDs
+        // are still available in the delivery plan.
+        request.audio_track = current.plan.audio.and_then(|id| i32::try_from(id).ok()).or(request.audio_track);
+        if current.plan.external_subtitle.is_none() {
+            request.subtitle_track = Some(current.plan.subtitle.and_then(|id| i32::try_from(id).ok()).unwrap_or(-1));
+        }
+    }
+    let mut pending = build(&pool, &session, request, Some(input.part_position_ms), consecutive, None).await?;
+    (pending.state.audio_track, pending.state.subtitle_track) = requested;
+    pending.staging_from = Some((id, current.snapshot));
+    Ok((StatusCode::CREATED, Json(pending.start(&pool, &session, None).await?)))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -276,6 +330,7 @@ async fn switch_tracks(
     discard(id);
     let consecutive = current.state.consecutive;
     let mut request = current.state.0.replay();
+    request.profile.allow_quality_fallback = true;
     if current.plan.reasons.iter().any(|r| r == "decoder_failed") {
         request.profile.compatible_stream();
     }

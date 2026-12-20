@@ -33,9 +33,13 @@ pub struct Profile {
     subtitle_codecs: Option<Vec<String>>,
     /// Request plain text cues in file time instead of a WebVTT track.
     subtitle_delivery: SubtitleDelivery,
+    pub(super) quality: Quality,
     max_width: Option<u32>,
     max_height: Option<u32>,
     max_kbps: Option<u32>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) allow_quality_fallback: bool,
     max_channels: Option<u32>,
     /// Optional decoder limit independent of the output channel count.
     max_opus_channels: Option<u32>,
@@ -159,8 +163,61 @@ pub enum Action {
     Transcode,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "VideoQuality")]
+pub(super) enum Quality {
+    #[default]
+    Auto,
+    Original,
+    #[serde(rename = "2160p")]
+    P2160,
+    #[serde(rename = "1440p")]
+    P1440,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "480p")]
+    P480,
+    #[serde(rename = "360p")]
+    P360,
+    #[serde(rename = "240p")]
+    P240,
+}
+
+const QUALITY_PRESETS: [(Quality, &str, u32, u32, u32); 7] = [
+    (Quality::P2160, "2160p", 3840, 2160, 20_000),
+    (Quality::P1440, "1440p", 2560, 1440, 14_000),
+    (Quality::P1080, "1080p", 1920, 1080, 8_000),
+    (Quality::P720, "720p", 1280, 720, 4_000),
+    (Quality::P480, "480p", 854, 480, 2_500),
+    (Quality::P360, "360p", 640, 360, 1_400),
+    (Quality::P240, "240p", 426, 240, 700),
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+struct QualityOption {
+    id: Quality,
+    label: String,
+    max_kbps: Option<u32>,
+    output: PlaybackOutput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DynamicRange {
+    Sdr,
+    Hdr10,
+    Hlg,
+    DolbyVision,
+    Unknown,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PlaybackOutput {
+    #[serde(default)]
+    pub(super) dynamic_range: Option<DynamicRange>,
     pub container: String,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
@@ -189,6 +246,12 @@ impl Rendition {
 #[schemars(rename = "PlaybackPlan")]
 pub struct Plan {
     pub action: Action,
+    #[serde(default)]
+    quality: Quality,
+    #[serde(default)]
+    quality_options: Vec<QualityOption>,
+    #[serde(default)]
+    pub(super) source_dynamic_range: Option<DynamicRange>,
     /// File-relative time at the beginning of a restarted MP4 stream.
     #[serde(default)]
     pub stream_start_ms: u64,
@@ -258,6 +321,11 @@ impl Plan {
             }
         }
         self.transcode();
+        if let Some(output) = self.output.as_ref()
+            && let Some(choice) = self.quality_options.iter_mut().find(|q| q.id == self.quality)
+        {
+            choice.output = output.clone();
+        }
         self.reasons.push("keyframe_spacing".into());
         Ok(())
     }
@@ -428,7 +496,60 @@ pub(super) fn bitmap_subtitle(codec: &str) -> bool {
     matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle")
 }
 
-pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'static str> {
+pub fn decide(probe: &Value, profile: &Profile, extension: &str) -> Result<Plan, &'static str> {
+    let result = decide_quality(probe, profile, extension);
+    if result.is_err() && profile.allow_quality_fallback && profile.quality != Quality::Auto {
+        let mut fallback = profile.clone();
+        fallback.quality = Quality::Auto;
+        let mut plan = decide_quality(probe, &fallback, extension)?;
+        plan.reasons.push("quality_fallback".into());
+        return Ok(plan);
+    }
+    result
+}
+
+impl Plan {
+    pub(super) fn offer_qualities(&mut self, probe: &Value, profile: &Profile, extension: &str) {
+        let Some(video) = probe["streams"].as_array().and_then(|streams| {
+            let index = self.video?;
+            streams.iter().find(|stream| stream["index"] == index)
+        }) else {
+            return;
+        };
+        let (width, height) = display_size(video);
+        let (long, short) = (width.max(height), width.min(height));
+        let known_size = short > 0;
+        let hdr = matches!(self.source_dynamic_range, Some(DynamicRange::Hdr10 | DynamicRange::Hlg | DynamicRange::DolbyVision));
+        let presets = [(Quality::Auto, "Automatic", 0, 0, 0), (Quality::Original, "Original", 0, 0, 0)]
+            .into_iter()
+            .chain(QUALITY_PRESETS);
+        for (id, label, w, h, kbps) in presets {
+            let current = id == self.quality;
+            if !current && kbps > 0 && (!known_size || hdr && h > 1080
+                || id != Quality::P240 && long < w && short < h)
+            {
+                continue;
+            }
+            let output = if current {
+                self.output.clone()
+            } else {
+                let mut candidate = profile.clone();
+                candidate.quality = id;
+                decide_quality(probe, &candidate, extension).ok().and_then(|plan| plan.output)
+            };
+            if let Some(output) = output {
+                self.quality_options.push(QualityOption {
+                    id,
+                    label: label.into(),
+                    max_kbps: if id == Quality::Auto { profile.max_kbps } else { (kbps > 0).then_some(kbps) },
+                    output,
+                });
+            }
+        }
+    }
+}
+
+fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'static str> {
     let max_channels = p.max_channels.unwrap_or(match p.preset {
         Preset::Portable => 2,
         Preset::Native => 8,
@@ -477,6 +598,14 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
         .and_then(|list| list.iter().find_map(|side| side["dv_profile"].as_u64()))
         .or_else(|| matches!(text(&v["codec_tag_string"]), "dvh1" | "dvhe" | "dva1" | "dvav").then_some(0));
     let hdr = pq_or_hlg || dolby.is_some();
+    let source_dynamic_range = video.map(|_| match (dolby, transfer) {
+        (Some(_), _) => DynamicRange::DolbyVision,
+        (_, "smpte2084") => DynamicRange::Hdr10,
+        (_, "arib-std-b67") => DynamicRange::Hlg,
+        (_, "bt709" | "gamma22" | "gamma28" | "smpte170m" | "smpte240m" | "iec61966-2-1"
+            | "bt2020-10" | "bt2020-12") => DynamicRange::Sdr,
+        _ => DynamicRange::Unknown,
+    });
     let local_map = matches!(p.preset, Preset::Native)
         && p.client_tone_mapping
         && !p.hdr
@@ -489,6 +618,27 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
             .iter()
             .any(|d| pixel.contains(d));
     let (width, height) = display_size(v);
+    let portrait = height > width;
+    let manual = QUALITY_PRESETS.iter().find(|preset| preset.0 == p.quality);
+    if p.quality != Quality::Auto && video.is_none()
+        || manual.is_some() && (width < 2 || height < 2)
+    {
+        return Err("quality_unavailable");
+    }
+    let (max_width, max_height, max_kbps) = match manual {
+        Some(&(_, _, w, h, kbps)) if portrait => (Some(h), Some(w), Some(kbps)),
+        Some(&(_, _, w, h, kbps)) => (Some(w), Some(h), Some(kbps)),
+        None if p.quality == Quality::Original => (None, None, None),
+        None => (p.max_width, p.max_height, p.max_kbps),
+    };
+    // Missing transfer tags alone are common. Wide-gamut high-bit-depth material
+    // or HDR side data without a recognized transfer cannot be mapped faithfully.
+    let ambiguous_hdr = source_dynamic_range == Some(DynamicRange::Unknown)
+        && (high && v["color_primaries"] == "bt2020"
+            || v["side_data_list"].as_array().is_some_and(|sides| sides.iter().any(|side| {
+                matches!(text(&side["side_data_type"]),
+                    "Mastering display metadata" | "Content light level metadata" | "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)")
+            })));
     let channels = number(&a["channels"]);
     let max_channels = if ac == "opus" {
         max_channels.min(p.max_opus_channels.unwrap_or(max_channels))
@@ -503,13 +653,14 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
         .max_bit_depth
         .is_some_and(|max| bit_depth(a).is_some_and(|n| n > max));
     let deinterlace = matches!(text(&v["field_order"]), "tt" | "bb" | "tb" | "bt");
-    let limit_rate = p.max_kbps.is_some_and(|b| kbps.is_none_or(|n| n > b));
+    let limit_rate = max_kbps.is_some_and(|b| kbps.is_none_or(|n| n > b));
     let video_supports = |codec| supports(&p.video_codecs, p.video_codecs(), codec);
     let audio_supports = |codec| supports(&p.audio_codecs, p.audio_codecs(), codec);
 
     let mut reasons = Vec::new();
     let mut transcode = false;
     for (condition, reason) in [
+        (manual.is_some(), "manual_quality"),
         (video.is_some() && p.decoder_failed, "decoder_failed"),
         (video.is_some() && !video_supports(vc), "video_codec"),
         (hdr && !p.hdr && !local_map, "hdr"),
@@ -526,7 +677,7 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
             "pixel_format",
         ),
         (
-            p.max_height.is_some_and(|h| h < height) || p.max_width.is_some_and(|w| w < width),
+            max_height.is_some_and(|h| h < height) || max_width.is_some_and(|w| w < width),
             "resolution",
         ),
         (video.is_some() && limit_rate, "bitrate"),
@@ -595,6 +746,12 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
         }
     }
     let direct = reasons.is_empty();
+    if p.quality == Quality::Original && !direct {
+        return Err("quality_unavailable");
+    }
+    if ambiguous_hdr && (!direct || !p.hdr) {
+        return Err("unsupported_dynamic_range");
+    }
     // The local path only applies to an original file. Converted video
     // uses the same server tone mapping as an ordinary SDR client.
     if local_map && !direct {
@@ -635,7 +792,7 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
     }
     // AAC and MP3 are the portable MPEG-TS formats. AC-3 and E-AC-3
     // can also be copied for clients that declare receiver passthrough.
-    let hls_passthrough = passthrough && matches!(ac, "ac3" | "eac3") && p.max_kbps.is_none();
+    let hls_passthrough = !fragmented && passthrough && matches!(ac, "ac3" | "eac3") && max_kbps.is_none();
     let mut copy_audio = direct
         || audio.is_none()
         || hls_passthrough
@@ -645,14 +802,14 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
     }) {
         copy_audio = false;
     }
-    if !direct && video.is_some() && !copy_audio && p.max_kbps.is_some() && !transcode {
+    if !direct && video.is_some() && !copy_audio && max_kbps.is_some() && !transcode {
         transcode = true;
         reasons.push("bitrate".into());
     }
     if transcode
         && audio.is_some()
         && !hls_passthrough
-        && (audio_supports("aac") || p.max_kbps.is_some())
+        && (audio_supports("aac") || max_kbps.is_some())
     {
         copy_audio = false;
     }
@@ -686,7 +843,7 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
     };
 
     // Reserve room in a requested bandwidth limit for the transport stream.
-    let cap = p.max_kbps.map(|n| (n - 16) * 8 / 9);
+    let cap = max_kbps.map(|n| (n - 16) * 8 / 9);
     let network_height = match cap {
         Some(0..=440) => 240,
         Some(441..=850) => 360,
@@ -695,12 +852,15 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
         Some(3001..=6000) => 1080,
         _ => 2160,
     };
-    let (width_cap, height_cap) = if hdr && transcode { (1920, 1080) } else { (3840, 2160) };
-    let scale = (f64::from(p.max_width.unwrap_or(width_cap).min(width_cap)) / f64::from(width.max(1)))
-        .min(
-            f64::from(p.max_height.unwrap_or(height_cap).min(height_cap).min(network_height))
-                / f64::from(height.max(1)),
-        )
+    let (mut width_cap, mut height_cap) = if hdr && transcode { (1920, 1080) } else { (3840, 2160) };
+    if manual.is_some() && portrait {
+        std::mem::swap(&mut width_cap, &mut height_cap);
+    }
+    if manual.is_none() {
+        height_cap = height_cap.min(network_height);
+    }
+    let scale = (f64::from(max_width.unwrap_or(width_cap).min(width_cap)) / f64::from(width.max(1)))
+        .min(f64::from(max_height.unwrap_or(height_cap).min(height_cap)) / f64::from(height.max(1)))
         .min(1.0);
     let target_height = if height > 0 {
         even((f64::from(height) * scale).floor() as u32)
@@ -712,9 +872,17 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
     } else {
         0
     };
-    let budget = default_rate(target_height).min(cap.unwrap_or(u32::MAX));
+    let budget = if manual.is_some() {
+        cap.expect("manual presets specify bandwidth")
+    } else {
+        default_rate(target_height).min(cap.unwrap_or(u32::MAX))
+    };
     let mut plan = Plan {
+        quality: p.quality,
+        quality_options: Vec::new(),
+        source_dynamic_range,
         output: Some(PlaybackOutput {
+            dynamic_range: if hdr && transcode { Some(DynamicRange::Sdr) } else { source_dynamic_range },
             container: if direct {
                 container
             } else if fragmented {
@@ -778,7 +946,7 @@ pub fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'sta
             text(&v["avg_frame_rate"]), hdr && transcode,
             sub.filter(|_| burn_subtitle).map_or("off", |s| text(&s["codec_name"]))
         ),
-        adaptive: p.adaptive && !fragmented,
+        adaptive: p.adaptive && !fragmented && p.quality == Quality::Auto,
         renditions: Vec::new(),
     };
     if transcode {

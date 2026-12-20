@@ -49,6 +49,17 @@ impl DashboardGroup {
             Self::Books => &["book"],
         }
     }
+    /// The Continue rows: section ID, title, progress kind and count key.
+    fn continuing(self) -> &'static [(&'static str, &'static str, &'static str, &'static str)] {
+        match self {
+            Self::Movies => &[("watching", "Continue watching", "movie", "movie")],
+            Self::Tv => &[("watching", "Continue watching", "episode", "tv")],
+            Self::Books => &[
+                ("reading", "Continue reading", "book", "book"),
+                ("listening", "Continue listening", "audiobook", "audiobook"),
+            ],
+        }
+    }
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -110,12 +121,132 @@ struct DashboardSection {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct DashboardCollection {
+pub(super) struct DashboardCollection {
     id: String,
     name: String,
     count: i64,
     cover_item_id: Uuid,
     more: Destination,
+}
+
+/// A collection's ID, name, size and first title.
+type CollectionRow = (String, String, i64, Uuid);
+
+impl DashboardCollection {
+    fn new(
+        group: DashboardGroup,
+        library_id: Option<Uuid>,
+        (id, name, count, cover_item_id): CollectionRow,
+    ) -> Self {
+        Self {
+            more: Destination {
+                view: "library",
+                group: group.name(),
+                sort: "title",
+                library_id,
+                collection: Some(id.clone()),
+            },
+            id,
+            name,
+            count,
+            cover_item_id,
+        }
+    }
+}
+
+// Each shelf's first page and its later section pages share one query, so
+// their order matches. Every order ends on the item ID.
+
+/// Saved roots, the newest addition first, and how many are saved.
+async fn saved_shelf(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    roots: &[&str],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<(i64, Vec<Uuid>)> {
+    let rows = sqlx::query_as::<_, (Uuid, i64)>(
+        "SELECT b.id,count(*) OVER () FROM browse_item b
+         WHERE b.library_id=ANY($1) AND b.kind=ANY($2) AND EXISTS(
+             SELECT FROM profile_entry u WHERE u.account_id=$3 AND u.section='saved' AND u.item_id=b.id)
+         ORDER BY b.added_at DESC,b.id DESC LIMIT $4 OFFSET $5",
+    )
+    .bind(libs)
+    .bind(roots)
+    .bind(user)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((
+        rows.first().map_or(0, |r| r.1),
+        rows.into_iter().map(|r| r.0).collect(),
+    ))
+}
+
+/// The newest roots, for Recently added and Audiobooks.
+async fn recent_shelf(
+    pool: &PgPool,
+    libs: &[Uuid],
+    roots: &[&str],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM browse_item WHERE library_id=ANY($1) AND kind=ANY($2)
+         ORDER BY added_at DESC,id DESC LIMIT $3 OFFSET $4",
+    )
+    .bind(libs)
+    .bind(roots)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// Each library's newest titles, one shelf per library in the given order.
+async fn library_shelves(
+    pool: &PgPool,
+    ids: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<Vec<Uuid>>> {
+    sqlx::query_scalar(
+        "SELECT ARRAY(SELECT b.id FROM browse_item b WHERE b.library_id=l.id
+         AND b.kind IN ('movie','tv','anime','book','audiobook')
+         ORDER BY b.added_at DESC,b.id DESC LIMIT $2 OFFSET $3)
+         FROM unnest($1::uuid[]) WITH ORDINALITY l(id,n) ORDER BY n",
+    )
+    .bind(ids)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// The largest collections first, and how many there are.
+async fn collection_shelf(
+    pool: &PgPool,
+    libs: &[Uuid],
+    roots: &[&str],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<(i64, Vec<CollectionRow>)> {
+    let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(
+        "SELECT collection_id,min(collection_name),count(*),
+         (array_agg(id ORDER BY year NULLS LAST,id))[1],count(*) OVER ()
+         FROM browse_item WHERE library_id=ANY($1) AND kind=ANY($2)
+           AND collection_id IS NOT NULL AND collection_name IS NOT NULL
+         GROUP BY collection_id ORDER BY count(*) DESC,min(collection_name),collection_id LIMIT $3 OFFSET $4")
+    .bind(libs).bind(roots).bind(limit).bind(offset).fetch_all(pool).await?;
+    let total = rows.first().map_or(0, |r| r.4);
+    Ok((
+        total,
+        rows.into_iter()
+            .map(|(id, name, count, cover, _)| (id, name, count, cover))
+            .collect(),
+    ))
 }
 
 pub(super) async fn libraries(
@@ -171,6 +302,8 @@ async fn picks(
     user: Uuid,
     libs: &[Uuid],
     group: DashboardGroup,
+    offset: i64,
+    limit: i64,
 ) -> sqlx::Result<Picks> {
     sqlx::query_as(concat!(include_str!("unstarted.sql"),
         ", recent AS (
@@ -188,9 +321,9 @@ async fn picks(
          )
          SELECT personalized,eligible,CASE WHEN personalized THEN matches ELSE rated END AS total,ARRAY(
             SELECT id FROM ranked WHERE CASE WHEN personalized THEN genre_match ELSE rating IS NOT NULL END
-            ORDER BY rating DESC NULLS LAST,added_at DESC,id LIMIT 12
+            ORDER BY rating DESC NULLS LAST,added_at DESC,id LIMIT $4 OFFSET $5
          ) AS items FROM stats"))
-        .bind(user).bind(libs).bind(group.roots()).fetch_one(pool).await
+        .bind(user).bind(libs).bind(group.roots()).bind(limit).bind(offset).fetch_one(pool).await
 }
 
 impl Dashboard {
@@ -209,16 +342,9 @@ impl Dashboard {
         user: Uuid,
         libs: &[Uuid],
     ) -> sqlx::Result<()> {
-        let shelves: &[(&str, &str, &str, &str)] = match self.group {
-            DashboardGroup::Movies => &[("watching", "Continue watching", "movie", "movie")],
-            DashboardGroup::Tv => &[("watching", "Continue watching", "episode", "tv")],
-            DashboardGroup::Books => &[
-                ("reading", "Continue reading", "book", "book"),
-                ("listening", "Continue listening", "audiobook", "audiobook"),
-            ],
-        };
-        for &(id, title, kind, key) in shelves {
-            let ids = progress::continuing(pool, user, libs, &mut page.totals, &[kind]).await?;
+        for &(id, title, kind, key) in self.group.continuing() {
+            let ids =
+                progress::continuing(pool, user, libs, &mut page.totals, &[kind], 0, 24).await?;
             let total = page
                 .totals
                 .get(&format!("in_progress_{key}"))
@@ -240,28 +366,10 @@ impl Dashboard {
         pool: &PgPool,
         libs: &[Uuid],
     ) -> sqlx::Result<()> {
-        let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(
-            "SELECT collection_id,min(collection_name),count(*),
-             (array_agg(id ORDER BY year NULLS LAST,id))[1],count(*) OVER ()
-             FROM browse_item WHERE library_id=ANY($1) AND kind=ANY($2)
-               AND collection_id IS NOT NULL AND collection_name IS NOT NULL
-             GROUP BY collection_id ORDER BY count(*) DESC,min(collection_name),collection_id LIMIT 16")
-        .bind(libs).bind(self.group.roots()).fetch_all(pool).await?;
-        let total = rows.first().map_or(0, |r| r.4);
-        for (id, name, count, cover_item_id, _) in rows {
-            self.collections.push(DashboardCollection {
-                more: Destination {
-                    view: "library",
-                    group: self.group.name(),
-                    sort: "title",
-                    library_id: self.library_id,
-                    collection: Some(id.clone()),
-                },
-                id,
-                name,
-                count,
-                cover_item_id,
-            });
+        let (total, rows) = collection_shelf(pool, libs, self.group.roots(), 0, 16).await?;
+        for row in rows {
+            self.collections
+                .push(DashboardCollection::new(self.group, self.library_id, row));
         }
         self.add(
             page,
@@ -345,7 +453,7 @@ impl Page {
             return Ok(());
         }
         dashboard.progress(self, pool, user, libs).await?;
-        let recommendations = picks(pool, user, libs, group).await?;
+        let recommendations = picks(pool, user, libs, group, 0, 12).await?;
         if recommendations.eligible > 0 {
             dashboard.roulette = Some(Roulette {
                 view: "shuffle",
@@ -390,13 +498,7 @@ impl Page {
                     "saved",
                 )
             };
-            let rows=sqlx::query_as::<_,(Uuid,i64)>(
-                "SELECT b.id,count(*) OVER () FROM browse_item b
-                 WHERE b.library_id=ANY($1) AND b.kind=ANY($2) AND EXISTS(
-                     SELECT FROM profile_entry u WHERE u.account_id=$3 AND u.section='saved' AND u.item_id=b.id)
-                 ORDER BY b.added_at DESC,b.id DESC LIMIT 16")
-                .bind(libs).bind(roots).bind(user).fetch_all(pool).await?;
-            let count = rows.first().map_or(0, |r| r.1);
+            let (count, kept) = saved_shelf(pool, user, libs, roots, 0, 16).await?;
             dashboard.summary.saved += count;
             dashboard.add(
                 self,
@@ -407,16 +509,9 @@ impl Page {
                     count,
                 )
                 .more("saved", name, f.library_id),
-                rows.into_iter().map(|r| r.0).collect(),
+                kept,
             );
-            let items = sqlx::query_scalar(
-                "SELECT id FROM browse_item WHERE library_id=ANY($1) AND kind=ANY($2)
-                 ORDER BY added_at DESC,id DESC LIMIT 16",
-            )
-            .bind(libs)
-            .bind(roots)
-            .fetch_all(pool)
-            .await?;
+            let items = recent_shelf(pool, libs, roots, 0, 16).await?;
             dashboard.add(
                 self,
                 DashboardSection::new(id, title, layout, total).more("library", name, f.library_id),
@@ -456,15 +551,7 @@ impl Page {
         }
         if !rows.is_empty() {
             let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
-            let shelves: Vec<Vec<Uuid>> = sqlx::query_scalar(
-                "SELECT ARRAY(SELECT b.id FROM browse_item b WHERE b.library_id=l.id
-                 AND b.kind IN ('movie','tv','anime','book','audiobook')
-                 ORDER BY b.added_at DESC,b.id DESC LIMIT 12)
-                 FROM unnest($1::uuid[]) WITH ORDINALITY l(id,n) ORDER BY n",
-            )
-            .bind(ids)
-            .fetch_all(pool)
-            .await?;
+            let shelves = library_shelves(pool, &ids, 0, 12).await?;
             for ((_, row), items) in rows.into_iter().zip(shelves) {
                 dashboard.add(self, row, items);
             }
@@ -473,7 +560,84 @@ impl Page {
         Ok(())
     }
 
+    /// One page of a dashboard section, in the order of the row on the dashboard.
+    pub(super) async fn dashboard_section(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+    ) -> Result<(), ApiError> {
+        let group = DashboardGroup::read(f)?;
+        let id = f.section.as_deref().unwrap_or_default();
+        let (limit, offset, take) = section_window(f);
+        let roots = if matches!(id, "audiobooks" | "saved-audiobooks") {
+            &["audiobook"][..]
+        } else {
+            group.roots()
+        };
+        let shelf = group.continuing().iter().find(|row| row.0 == id);
+        let (total, ids) = if let Some(&(_, _, kind, key)) = shelf {
+            let ids =
+                progress::continuing(pool, user, libs, &mut self.totals, &[kind], offset, take)
+                    .await?;
+            let total = self.totals.get(&format!("in_progress_{key}"));
+            (total.copied().unwrap_or_default(), ids)
+        } else {
+            match id {
+                "suggested" | "top-rated" => {
+                    let picks = picks(pool, user, libs, group, offset, take).await?;
+                    (picks.total, picks.items)
+                }
+                "saved" | "saved-audiobooks" => {
+                    saved_shelf(pool, user, libs, roots, offset, take).await?
+                }
+                "recent" | "audiobooks" => (
+                    sqlx::query_scalar(
+                        "SELECT count(*) FROM browse_item WHERE library_id=ANY($1) AND kind=ANY($2)",
+                    )
+                    .bind(libs)
+                    .bind(roots)
+                    .fetch_one(pool)
+                    .await?,
+                    recent_shelf(pool, libs, roots, offset, take).await?,
+                ),
+                "collections" => {
+                    let (total, rows) = collection_shelf(pool, libs, roots, offset, take).await?;
+                    let collections: Vec<_> = rows
+                        .into_iter()
+                        .map(|row| DashboardCollection::new(group, f.library_id, row))
+                        .collect();
+                    let ids = collections.iter().map(|c| c.cover_item_id).collect();
+                    self.collections = Some(collections);
+                    (total, ids)
+                }
+                _ => {
+                    // A library row exists only beside its group's other libraries.
+                    let library = id
+                        .strip_prefix("library-")
+                        .and_then(|key| Uuid::parse_str(key).ok())
+                        .and_then(|key| self.libraries.iter().find(|l| l.id == key))
+                        .filter(|l| libs.contains(&l.id))
+                        .ok_or_else(invalid)?;
+                    let (total, key) = (library.roots, library.id);
+                    let mut rows = library_shelves(pool, &[key], offset, take).await?;
+                    (total, rows.pop().unwrap_or_default())
+                }
+            }
+        };
+        self.section_page(f, limit, total, ids);
+        if let Some(collections) = &mut self.collections {
+            collections.truncate(limit as usize);
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_dashboard(&mut self) {
+        if let Some(collections) = &mut self.collections {
+            let shown = self.shelves.get("results");
+            collections.retain(|c| shown.is_some_and(|ids| ids.contains(&c.cover_item_id)));
+        }
         let Some(dashboard) = &mut self.dashboard else {
             return;
         };
