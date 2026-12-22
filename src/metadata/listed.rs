@@ -6,8 +6,8 @@
 //! - Several are, and agree in length. A file that says explicit or clean gets
 //!   the recording of that kind. Otherwise it gets the one on the most
 //!   editions, and a tie stays for the user.
-//! - The lookup had no candidate, and one recording on the list has the song's
-//!   title and length.
+//! - No candidate of the lookup is on the list, or it had none, and one
+//!   recording on the list has the song's title and length.
 //!
 //! A new song is compared before its lookup. The other songs are compared by a
 //! pass beside the metadata consumer, once for each state of the song and its
@@ -35,6 +35,8 @@ pub(super) const CHOICE: &str = "recording_choice";
 const SLACK_MS: i64 = 2_000;
 const PAUSE: Duration = Duration::from_secs(60);
 const SOON: Duration = Duration::from_secs(5);
+/// The longest wait of a song or album that gives no answer.
+const LONGEST: Duration = Duration::from_secs(3_600);
 /// What one run may spend, so that the service has room for matching.
 const BUDGET: Duration = Duration::from_secs(10);
 /// Words that name another version of a song.
@@ -155,6 +157,7 @@ struct Song {
     id: Uuid,
     album: Uuid,
     title: String,
+    album_title: String,
     duration_ms: Option<i64>,
     disc: Option<i32>,
     number: Option<i32>,
@@ -164,9 +167,11 @@ impl Song {
     async fn read(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Self>> {
         // A file that an administrator placed keeps its own decision.
         sqlx::query_as(
-            "SELECT t.id,t.parent_id AS album,t.title,t.duration_ms::bigint AS duration_ms,
+            "SELECT t.id,t.parent_id AS album,t.title,al.title AS album_title,
+                    t.duration_ms::bigint AS duration_ms,
                     tr.disc_number AS disc,tr.track_number AS number
              FROM entities t JOIN music_tracks tr ON tr.id=t.id
+             JOIN entities al ON al.id=t.parent_id
              WHERE t.id=$1 AND t.available AND NOT EXISTS (SELECT FROM entity_files x
                  JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
                  WHERE x.entity_id=t.id)",
@@ -180,6 +185,15 @@ impl Song {
         self.duration_ms
             .zip(link.duration_ms)
             .is_some_and(|(a, b)| a > 0 && b > 0 && (a - b).abs() <= SLACK_MS)
+    }
+
+    /// The version words of a title. One that the album's own title holds
+    /// tells no versions apart.
+    fn versions(&self, title: &str) -> BTreeSet<&'static str> {
+        let album = versions(&self.album_title);
+        let mut words = versions(title);
+        words.retain(|word| !album.contains(word));
+        words
     }
 }
 
@@ -218,11 +232,25 @@ fn titled(song: &Song, links: &[Link]) -> Option<Uuid> {
         let Some(id) = found.next() else {
             continue;
         };
+        // A store's copy of the same song is not another version of it.
+        let length = recordings(links)
+            .find(|(other, _)| *other == id)
+            .and_then(|(_, link)| link.duration_ms);
+        let copy = |link: &Link| {
+            link.relation == "store_track"
+                && key(&link.title).0 == wanted
+                && length
+                    .zip(link.duration_ms)
+                    .is_some_and(|(a, b)| (a - b).abs() <= SLACK_MS)
+        };
         // "(Original Mix)" is the bare title only when no other version of
         // the song has this length.
         let other = dropped
             && recordings(links).any(|(other, link)| {
-                other != id && song.fits(link) && base(&link.title) == base(&song.title)
+                other != id
+                    && song.fits(link)
+                    && !copy(link)
+                    && base(&link.title) == base(&song.title)
             });
         return (found.next().is_none() && !other).then_some(id);
     }
@@ -233,6 +261,8 @@ fn titled(song: &Song, links: &[Link]) -> Option<Uuid> {
 #[derive(Debug)]
 enum Offer {
     Nothing,
+    /// The list holds no candidate.
+    Unlisted,
     /// The list holds no other candidate.
     Only(Uuid),
     Several(Vec<Uuid>),
@@ -257,12 +287,13 @@ fn offered(song: &Song, candidates: &[Hit], links: &[Link]) -> Offer {
     for (id, link) in recordings(links) {
         if candidates.iter().any(|hit| is(hit, id, link)) {
             on.insert(id);
-            if song.fits(link) && versions(&link.title) == versions(&song.title) {
+            if song.fits(link) && song.versions(&link.title) == song.versions(&song.title) {
                 fitting.insert(id);
             }
         }
     }
     match (on.len(), fitting.len()) {
+        (0, _) => Offer::Unlisted,
         (1, 1) => fitting.pop_first().map_or(Offer::Nothing, Offer::Only),
         (_, 2..) => Offer::Several(fitting.into_iter().collect()),
         _ => Offer::Nothing,
@@ -500,7 +531,24 @@ struct Waiting {
 struct Pass {
     /// Songs compared, as their row and album record were then.
     seen: HashMap<Uuid, (String, Uuid)>,
+    /// Songs and albums that gave no answer: not before when, and the pause
+    /// that led there. Others get their turn meanwhile.
+    later: HashMap<Uuid, (Instant, Duration)>,
     cache: hierarchy::EditionCache,
+}
+
+impl Pass {
+    fn waits(&self, id: Uuid, now: Instant) -> bool {
+        self.later.get(&id).is_some_and(|(until, _)| *until > now)
+    }
+
+    fn put_off(&mut self, id: Uuid) {
+        let pause = self
+            .later
+            .get(&id)
+            .map_or(PAUSE, |(_, pause)| (*pause * 2).min(LONGEST));
+        self.later.insert(id, (Instant::now() + pause, pause));
+    }
 }
 
 /// Compare one song, and bind it. False when an answer is missing.
@@ -551,13 +599,12 @@ async fn settle(
         _ => Vec::new(),
     };
     let language = heya_metadata_client::api::locale(job.language.as_deref());
-    let offer = if candidates.is_empty() {
-        titled(&song, links).map_or(Offer::Nothing, Offer::Only)
-    } else {
-        offered(&song, &candidates, links)
+    let offer = match offered(&song, &candidates, links) {
+        Offer::Unlisted => titled(&song, links).map_or(Offer::Nothing, Offer::Only),
+        offer => offer,
     };
     let ids = match &offer {
-        Offer::Nothing => return Ok(true),
+        Offer::Nothing | Offer::Unlisted => return Ok(true),
         Offer::Only(id) => std::slice::from_ref(id),
         Offer::Several(ids) => ids.as_slice(),
     };
@@ -572,7 +619,10 @@ async fn settle(
         };
         // A version note that the file does not share, such as "clean", is
         // read by the advisory rule; "live" or "instrumental" rules it out.
-        if versions(&read.note).is_subset(&versions(&song.title)) {
+        if song
+            .versions(&read.note)
+            .is_subset(&song.versions(&song.title))
+        {
             found.push(read);
         }
     }
@@ -623,9 +673,11 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
         .bind(PROVIDER_ORDINAL)
         .fetch_all(pool)
         .await?;
+    let now = Instant::now();
     let new: Vec<Waiting> = waiting
         .into_iter()
         .filter(|w| state.seen.get(&w.song) != Some(&(w.version.clone(), w.record)))
+        .filter(|w| !state.waits(w.song, now) && !state.waits(w.album, now))
         .collect();
     let until = Instant::now() + BUDGET;
     for album in new.chunk_by(|a, b| a.album == b.album) {
@@ -638,15 +690,26 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
             Ok(editions) => editions,
             Err(error) => {
                 tracing::debug!(%error, album=%first.album, "could not read a track list");
+                state.put_off(first.album);
                 continue;
             }
         };
+        state.later.remove(&first.album);
         let links: Vec<Link> = editions.concat();
         for song in album {
-            if settle(pool, client, &mut state.cache, song, &editions, &links).await? {
-                state
-                    .seen
-                    .insert(song.song, (song.version.clone(), song.record));
+            let settled = settle(pool, client, &mut state.cache, song, &editions, &links).await;
+            match settled {
+                Ok(true) => {
+                    state.later.remove(&song.song);
+                    state
+                        .seen
+                        .insert(song.song, (song.version.clone(), song.record));
+                }
+                Ok(false) => state.put_off(song.song),
+                Err(error) => {
+                    tracing::warn!(%error, song=%song.song, "could not compare a song");
+                    state.put_off(song.song);
+                }
             }
         }
     }
