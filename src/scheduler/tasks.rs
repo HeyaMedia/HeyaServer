@@ -64,7 +64,12 @@ impl Worker<Task> for Maintenance {
 pub(super) const VACUUM: &str = "vacuum";
 
 fn limit(name: &str) -> Duration {
-    Duration::from_secs(if name == VACUUM { 6 * 3600 } else { 10 })
+    Duration::from_secs(match name {
+        VACUUM => 6 * 3600,
+        // Walks every stored document and artwork folder, which grow with the libraries.
+        "cleanup" => 15 * 60,
+        _ => 10,
+    })
 }
 
 /// Stops the server side of a statement whose future is dropped.

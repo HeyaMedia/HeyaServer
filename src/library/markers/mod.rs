@@ -300,12 +300,7 @@ async fn season(pool: &PgPool, season: Uuid, run: &Run) -> Result<i32> {
     let mut evidence = Evidence::new();
     let mut failed = 0;
     for episode in &rows {
-        let clock = std::time::Instant::now(); // TEMPDIAG
         let result = audio::signature(pool, episode).await;
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/private/tmp/claude-501/-Users-karbowiak-Projects-Heya/8d06ce12-e166-4b5b-9db8-b331fa8af859/scratchpad/markers.diag") { let _ = writeln!(f, "{season} e{} {}ms dur={} {:?}", episode.number, clock.elapsed().as_millis(), episode.duration_ms, result.as_ref().map(|r| r.1).map_err(|e| format!("{e:#}"))); }
-        } // TEMPDIAG
         run.processed(pool, matches!(result, Ok((_, true))), result.is_err())
             .await?;
         let signature = match result {

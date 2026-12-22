@@ -6,8 +6,12 @@ use crate::library::volume::{MediaInput, Purpose, Volume};
 use anyhow::{Context, Result, ensure};
 use rusty_chromaprint::{Configuration, Fingerprinter, match_fingerprints};
 use sqlx::PgPool;
-use std::{collections::HashSet, path::Path};
-use tokio::process::Command;
+use std::{collections::HashSet, ffi::OsStr, path::Path, process::Stdio, time::Duration};
+use tokio::{io::AsyncReadExt, process::Command};
+
+/// One window decodes up to ten minutes of audio, and reads the video between
+/// it. Network storage needs far longer for that than a probe.
+const DECODE_LIMIT: Duration = Duration::from_secs(600);
 
 pub(super) struct Signature {
     pub(super) opening: Vec<i32>,
@@ -47,9 +51,7 @@ async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
             "s16le",
             "pipe:1",
         ]);
-    let bytes = probe::output(ffmpeg, 14 << 20)
-        .await?
-        .context("audio unavailable")?;
+    let bytes = decode(ffmpeg, input.as_ref()).await?;
     ensure!(bytes.len() >= 22050, "missing audio");
     tokio::task::spawn_blocking(move || {
         let config = Configuration::preset_test2();
@@ -69,6 +71,47 @@ async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
         Ok(fp.fingerprint().iter().map(|&v| v as i32).collect())
     })
     .await?
+}
+
+/// Run ffmpeg and keep the end of what it reports, so that a failure says why.
+async fn decode(mut ffmpeg: Command, input: &OsStr) -> Result<Vec<u8>> {
+    let mut child = ffmpeg
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run ffmpeg from PATH")?;
+    let mut stdout = child.stdout.take().context("missing audio output")?;
+    let mut stderr = child.stderr.take().context("missing error output")?;
+    let mut bytes = Vec::new();
+    let mut report = Vec::new();
+    let status = tokio::time::timeout(DECODE_LIMIT, async {
+        let audio = async {
+            (&mut stdout).take(14 << 20).read_to_end(&mut bytes).await?;
+            // Never let a full pipe stall the decoder.
+            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await
+        };
+        let errors = async {
+            let mut chunk = [0; 4096];
+            loop {
+                let read = stderr.read(&mut chunk).await?;
+                if read == 0 {
+                    return std::io::Result::Ok(());
+                }
+                report.extend_from_slice(&chunk[..read]);
+                report.drain(..report.len().saturating_sub(600));
+            }
+        };
+        tokio::try_join!(audio, errors)?;
+        child.wait().await
+    })
+    .await
+    .context("audio decoding timed out")??;
+    // The input can be an address that grants access to the file.
+    let report = String::from_utf8_lossy(&report).replace(&*input.to_string_lossy(), "<input>");
+    ensure!(status.success(), "ffmpeg {status}: {}", report.trim());
+    Ok(bytes)
 }
 
 pub(super) async fn signature(pool: &PgPool, episode: &Episode) -> Result<(Signature, bool)> {
