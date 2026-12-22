@@ -781,6 +781,17 @@ async fn publish(
             if value == other {
                 continue;
             }
+            if key == "musicbrainz"
+                && kind == "recording"
+                && record
+                    .evidence
+                    .get(&format!("ids.musicbrainz.{value}"))
+                    .is_some_and(|proof| {
+                        proof.source == "musicbrainz" && proof.rule == "permanent_redirect"
+                    })
+            {
+                continue;
+            }
             if corroborated_series(wanted, record, key) {
                 continue;
             }
