@@ -67,6 +67,7 @@ pub(super) async fn read(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Marker>>
          SELECT segment.kind, segment.start_ms, segment.end_ms, 'chromaprint' AS origin
          FROM file_segments segment JOIN current_file own ON own.id = segment.file_id
          WHERE segment.file_id = $1 AND segment.kind IN ('intro', 'credits')
+           AND segment.source = 'local'
            AND segment.end_ms <= own.duration_ms
            AND EXISTS (
                SELECT FROM peers peer
@@ -124,7 +125,8 @@ pub(super) async fn replace(
 
     let ids: Vec<_> = rows.iter().map(|file| file.id).collect();
     sqlx::query(
-        "DELETE FROM file_segments WHERE file_id = ANY($1) AND kind IN ('intro', 'credits')",
+        "DELETE FROM file_segments
+         WHERE file_id = ANY($1) AND kind IN ('intro', 'credits') AND source = 'local'",
     )
     .bind(&ids)
     .execute(&mut *tx)

@@ -300,6 +300,15 @@ impl Pending {
             staging_from,
         } = self;
         let (action, next) = state.transition();
+        // Have the next episode's markers ready before it starts.
+        if action == Transition::NextEpisode
+            && let Some(id) = next
+            && crate::library::markers::online::enabled(pool).await?
+            && let Ok(work) = versions::choose(pool, session.user, id, None, &state.profile).await
+            && let Some(part) = work.parts.first()
+        {
+            crate::library::markers::online::prefetch(pool, part.file_id);
+        }
         let card = match next {
             Some(id) => Some(play_item(pool, session.user, id).await?),
             None => None,

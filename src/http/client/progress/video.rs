@@ -96,13 +96,16 @@ async fn ended(
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM file_segments WHERE file_id=$1
            AND (kind='credits' OR kind='chapter' AND lower(btrim(title))=ANY($5))
-           AND start_ms>=$2 AND start_ms<=$3 AND end_ms>=$4)",
+           AND start_ms>=CASE WHEN source='local' THEN $2 ELSE $6 END
+           AND start_ms<=$3 AND end_ms>=$4)",
     )
     .bind(file)
     .bind(duration / 2)
     .bind(position)
     .bind(duration - 1000)
     .bind(crate::library::markers::CREDITS)
+    // A wrong time from an online service must not finish a film early.
+    .bind(duration / 4 * 3)
     .fetch_one(db)
     .await
 }

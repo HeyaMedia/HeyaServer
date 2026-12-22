@@ -1,7 +1,9 @@
 //! Explicit video chapters take precedence. Cross-episode evidence must
 //! still point at current files in the same season when a player reads it.
+//! Stored times from public services fill what is left.
 mod audio;
 mod cache;
+pub(crate) mod online;
 mod segments;
 
 use anyhow::{Result, ensure};
@@ -26,7 +28,7 @@ pub struct Marker {
     pub kind: String,
     pub start_ms: i64,
     pub end_ms: i64,
-    #[schemars(extend("enum"=["chapter","chromaprint"]))]
+    #[schemars(extend("enum"=["chapter","chromaprint","online"]))]
     pub origin: String,
 }
 
@@ -83,7 +85,8 @@ fn chapters(probe: &Value) -> Vec<Marker> {
 
 pub async fn for_file(pool: &PgPool, file: Uuid, probe: &Value) -> sqlx::Result<Vec<Marker>> {
     let mut all = chapters(probe);
-    for marker in segments::read(pool, file).await? {
+    let local = segments::read(pool, file).await?;
+    for marker in local.into_iter().chain(online::read(pool, file).await?) {
         if all.iter().all(|c| {
             c.kind != marker.kind && (c.end_ms <= marker.start_ms || c.start_ms >= marker.end_ms)
         }) {

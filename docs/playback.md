@@ -249,8 +249,15 @@ The `markers` queue processes one library at a time per worker.
 It compares the beginning and end of episodes with up to two nearby episodes in the same season.
 It skips clips shorter than 90 seconds and files containing several episodes.
 Detected matches supplement named chapters.
-The marker origin is `chapter` or `chromaprint`.
+The marker origin is `chapter`, `chromaprint` or `online`.
 Audio matching is an estimate.
+
+The server can also look markers up at TheIntroDB, SkipMeDB and AniSkip.
+This is off by default, because a lookup tells these services which title is played.
+Read the setting with `GET /v1/admin/markers`. Send `{"online_markers":true}` with `PUT` to turn lookups on.
+A lookup runs when a file plays and holds up playback for at most 1.5 seconds. A late result is kept for the next time.
+The server keeps results for 30 days, asks again after 7 days when nothing was found, and after an hour when a lookup failed.
+Chapters and local detection take precedence. The server ignores times for a cut of another length.
 
 Read `marker_processed`, `marker_reused`, `marker_failed`, and `marker_detected` on the job.
 The worker caches fingerprints and checks the file stamp before reuse.

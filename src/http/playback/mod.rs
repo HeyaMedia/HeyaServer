@@ -428,6 +428,7 @@ async fn prepare_video(
 ) -> Result<Prepared> {
     let mut plan = decision(&src, profile)?;
     let markers = if plan.video.is_some() {
+        crate::library::markers::online::refresh(pool, id).await;
         crate::library::markers::for_file(pool, id, &src.probe).await?
     } else {
         vec![]

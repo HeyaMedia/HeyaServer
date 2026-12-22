@@ -409,12 +409,14 @@ async fn documents(
     assert_eq!(started["position"], 0);
     assert_eq!(started["locator"], locator);
     assert_eq!(started["watch_state"], "in_progress");
-    let weights = epub_file["probe"]["spine"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["chars"].as_f64().unwrap())
-        .collect::<Vec<_>>();
+    let weights: Vec<f64> = sqlx::query_scalar(
+        "SELECT value::float8 FROM library_files_details
+         WHERE file_id=$1 AND key='book_spine_chars' ORDER BY ordinal",
+    )
+    .bind(uuid(&epub_file["id"]))
+    .fetch_all(db)
+    .await
+    .unwrap();
     let total: f64 = weights.iter().sum();
     assert!(
         (started["progress_fraction"].as_f64().unwrap() - weights[0] * 0.4 / total).abs() < 1e-8

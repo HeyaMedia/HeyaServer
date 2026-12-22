@@ -97,6 +97,7 @@ impl<'name> Key<'name> {
             (Server, "video_jobs") => VideoJobs,
             (Server, "video_engine") => VideoEngine,
             (Server, "video_prepare") => Choice(&["on_demand", "all"]),
+            (Server, "online_markers") => Bool,
             (Server, "sonic_tracks") => SonicTracks,
             (Account, name) => account_kind(name).ok_or(unknown)?,
             (

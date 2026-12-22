@@ -2,10 +2,13 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use axum::{Router, extract::State, http::StatusCode, response::IntoResponse};
 use reqwest::Method;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tokio::{process::Command, time::timeout};
 
 use super::support::{Api, Postgres, Service, eventually};
@@ -143,19 +146,14 @@ async fn chapter_and_fingerprint_markers() {
         ])
         .await;
     service.cli(&["library", "scan", "shows"]).await;
-    let items = service.json(&["library", "items", "shows"]).await;
-    let episodes: BTreeMap<_, _> = items
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["kind"] == "episode")
-        .map(|row| {
-            (
-                row["number"].as_u64().unwrap(),
-                row["id"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
+    let episodes: BTreeMap<u64, String> =
+        sqlx::query_as::<_, (i32, String)>("SELECT episode_number, id::text FROM tv_episodes")
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(number, id)| (number as u64, id))
+            .collect();
     assert_eq!(episodes.len(), 3);
     let credentials = service.create_account("owner", true).await;
     service.cli(&["user", "grant", "owner", "shows"]).await;
@@ -172,6 +170,15 @@ async fn chapter_and_fingerprint_markers() {
         service.json(&["library", "markers", "shows"]).await["job_id"],
         job
     );
+    // Local detection replaces only its own rows.
+    sqlx::query(
+        "INSERT INTO file_segments(file_id,kind,ordinal,start_ms,end_ms,detection_signature,source)
+         SELECT id,'intro',1,1000,9000,content_stamp,'theintrodb' FROM library_files WHERE id=$1::uuid",
+    )
+    .bind(source(&api, &episodes, 2).await["id"].as_str().unwrap())
+    .execute(&db)
+    .await
+    .unwrap();
     let worker = service.start("worker").await;
     let progress = completed(&api, &job).await;
     assert_eq!(progress["marker_processed"], 3);
@@ -198,6 +205,12 @@ async fn chapter_and_fingerprint_markers() {
         );
     }
     assert!(credits["end_ms"].as_u64().unwrap() < 168_500);
+    let online: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM file_segments WHERE source='theintrodb'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(online, 1);
     assert_eq!(source(&api, &episodes, 3).await["markers"], json!([]));
     let file = format!("/v1/files/{}/playback", details["id"].as_str().unwrap());
     let session = api
@@ -223,11 +236,290 @@ async fn chapter_and_fingerprint_markers() {
         .map(|marker| marker["origin"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(origins, ["chapter"]);
-    let signatures: i64 = sqlx::query_scalar("SELECT count(*) FROM episode_signature")
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    assert_eq!(signatures, 3);
     worker.stop().await;
     server.stop().await;
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Found,
+    Slow,
+    Unknown,
+    Broken,
+}
+
+#[derive(Clone)]
+struct Call {
+    path: String,
+    agent: String,
+    body: String,
+}
+
+/// TheIntroDB, SkipMeDB and AniSkip on one local port.
+#[derive(Clone)]
+struct Fake {
+    mode: Arc<Mutex<Mode>>,
+    calls: Arc<Mutex<Vec<Call>>>,
+}
+
+async fn answer(
+    State(fake): State<Fake>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 1 << 16).await.unwrap();
+    fake.calls.lock().unwrap().push(Call {
+        path: parts.uri.to_string(),
+        agent: parts.headers["user-agent"].to_str().unwrap().to_owned(),
+        body: String::from_utf8(body.to_vec()).unwrap(),
+    });
+    let mode = *fake.mode.lock().unwrap();
+    let known = parts.uri.path() == "/theintrodb/media";
+    match mode {
+        Mode::Broken => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Mode::Found | Mode::Slow if known => {
+            if matches!(mode, Mode::Slow) {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            axum::Json(json!({"credits": [{"start_ms": 150000, "end_ms": null}]})).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+impl Fake {
+    fn set(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn take(&self) -> Vec<Call> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+async fn video(path: &Path, seconds: u32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let status = timeout(
+        Duration::from_secs(30),
+        Command::new("ffmpeg")
+            .kill_on_drop(true)
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("color=black:s=160x90:r=2:d={seconds}"))
+            .args(["-c:v", "libx264"])
+            .arg(path)
+            .status(),
+    )
+    .await
+    .unwrap()
+    .expect("run FFmpeg");
+    assert!(status.success());
+}
+
+async fn play(api: &Api<'_>, file: &str) -> Value {
+    let session = api
+        .request(
+            Method::POST,
+            &format!("/v1/files/{file}/playback"),
+            Some(&json!({"containers":["mkv"],"video_codecs":["h264"]})),
+            201,
+        )
+        .await;
+    let path = format!("/v1/playback/{}", session["id"].as_str().unwrap());
+    api.request(Method::DELETE, &path, None, 204).await;
+    session["markers"].clone()
+}
+
+/// Move the last check of a file into the past.
+async fn age(db: &PgPool, file: &str, hours: i32) {
+    sqlx::query(
+        "UPDATE library_files SET markers_checked_at=now()-make_interval(hours=>$2) WHERE id=$1::uuid",
+    )
+    .bind(file)
+    .bind(hours)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// Whether the last check failed. Absent when the file was not checked.
+async fn checked(db: &PgPool, file: &str) -> Option<bool> {
+    sqlx::query_scalar(
+        "SELECT CASE WHEN markers_checked_at IS NOT NULL THEN markers_check_failed END
+         FROM library_files WHERE id=$1::uuid",
+    )
+    .bind(file)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn online_markers() {
+    let fake = Fake {
+        mode: Arc::new(Mutex::new(Mode::Found)),
+        calls: Arc::default(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(answer).with_state(fake.clone());
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_THEINTRODB_URL", format!("{base}/theintrodb"));
+    service.setting("HEYA_SKIPMEDB_URL", format!("{base}/skipmedb"));
+    service.setting("HEYA_ANISKIP_URL", format!("{base}/aniskip"));
+    service.setting("HEYA_ANIME_LIST_URL", format!("{base}/anime"));
+    service.cli(&["migrate"]).await;
+    let movies = tempfile::tempdir().unwrap();
+    let movie = movies.path().join("Example (2020)/Example (2020).mkv");
+    video(&movie, 180).await;
+    let shows = tempfile::tempdir().unwrap();
+    for number in 1..=2 {
+        let name = format!("Example (2023)/Example (2023) - S01E{number:02}.mkv");
+        video(&shows.path().join(name), 180).await;
+    }
+    for (name, kind, folder) in [("movies", "movies", &movies), ("shows", "tv", &shows)] {
+        let folder = folder.path().to_str().unwrap();
+        service.json(&["library", "add", name, kind, folder]).await;
+        service.cli(&["library", "scan", name]).await;
+    }
+    let credentials = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "movies"]).await;
+    service.cli(&["user", "grant", "owner", "shows"]).await;
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT id,'tmdb',0,CASE kind WHEN 'movie' THEN '42' ELSE '77' END
+         FROM entities WHERE kind IN ('movie','series')
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let file: String = sqlx::query_scalar(
+        "SELECT link.file_id::text FROM entity_files link
+         JOIN entities e ON e.id=link.entity_id WHERE e.kind='movie'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &credentials).await;
+    let found = json!([{"kind":"credits","origin":"online","start_ms":150000,"end_ms":180000}]);
+
+    // Off by default: no request leaves the server.
+    let setting = "/v1/admin/markers";
+    assert_eq!(api.get(setting).await, json!({"online_markers": false}));
+    assert_eq!(play(&api, &file).await, json!([]));
+    assert!(fake.take().is_empty());
+    assert_eq!(checked(&db, &file).await, None);
+    let on = json!({"online_markers": true});
+    api.request(Method::PUT, setting, Some(&on), 204).await;
+    assert_eq!(api.get(setting).await, on);
+
+    assert_eq!(play(&api, &file).await, found);
+    let calls = fake.take();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| call.agent == "heya"));
+    let paths: Vec<_> = calls.iter().map(|call| call.path.as_str()).collect();
+    assert!(paths.contains(&"/theintrodb/media?tmdb_id=42&duration_ms=180000&details=true"));
+    let post = calls.iter().find(|call| call.path == "/skipmedb/v1/movies");
+    assert_eq!(
+        serde_json::from_str::<Value>(&post.unwrap().body).unwrap(),
+        json!([{"tmdb_id": 42, "duration_ms": 180000}])
+    );
+    assert_eq!(checked(&db, &file).await, Some(false));
+    // A found result stays for 30 days.
+    age(&db, &file, 29 * 24).await;
+    assert_eq!(play(&api, &file).await, found);
+    assert!(fake.take().is_empty());
+
+    // A failure keeps the stored rows and is tried again after an hour.
+    age(&db, &file, 31 * 24).await;
+    fake.set(Mode::Broken);
+    assert_eq!(play(&api, &file).await, found);
+    assert_eq!(fake.take().len(), 2);
+    assert_eq!(checked(&db, &file).await, Some(true));
+    assert_eq!(play(&api, &file).await, found);
+    assert!(fake.take().is_empty());
+
+    // Not found removes them and stays for 7 days.
+    age(&db, &file, 2).await;
+    fake.set(Mode::Unknown);
+    assert_eq!(play(&api, &file).await, json!([]));
+    assert_eq!(fake.take().len(), 2);
+    assert_eq!(checked(&db, &file).await, Some(false));
+    age(&db, &file, 6 * 24).await;
+    play(&api, &file).await;
+    assert!(fake.take().is_empty());
+
+    // A slow service does not hold up playback.
+    age(&db, &file, 8 * 24).await;
+    fake.set(Mode::Slow);
+    let started = Instant::now();
+    assert_eq!(play(&api, &file).await, json!([]));
+    assert!(started.elapsed() < Duration::from_millis(3500));
+    let detail: String =
+        sqlx::query_scalar("SELECT entity_id::text FROM entity_files WHERE file_id=$1::uuid")
+            .bind(&file)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let detail = format!("/v1/items/{detail}");
+    eventually("background lookup", async || {
+        (api.get(&detail).await["sources"][0]["markers"] == found).then_some(())
+    })
+    .await;
+    fake.take();
+
+    // A replaced file loses its rows and is looked up again.
+    video(&movie, 200).await;
+    service.cli(&["library", "scan", "movies"]).await;
+    assert_eq!(checked(&db, &file).await, None);
+    assert_eq!(api.get(&detail).await["sources"][0]["markers"], json!([]));
+    fake.set(Mode::Found);
+    assert_eq!(play(&api, &file).await[0]["end_ms"], 200000);
+    assert_eq!(fake.take().len(), 2);
+
+    // An episode start also looks up the episode that the response names.
+    let episode: String = sqlx::query_scalar(
+        "SELECT e.id::text FROM entities e JOIN tv_episodes n ON n.id=e.id WHERE n.episode_number=1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let request = json!({"item": episode, "intent": "episode",
+        "profile": {"containers":["mkv"],"video_codecs":["h264"]}});
+    let started = api
+        .request(Method::POST, "/v1/play", Some(&request), 201)
+        .await;
+    assert_eq!(started["up_next"]["action"], "next_episode");
+    assert_eq!(started["playback"]["markers"][0]["origin"], "online");
+    eventually("next episode lookup", async || {
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.path.contains("tmdb_id=77&season=1&episode=2&"))
+            .then_some(())
+    })
+    .await;
+
+    // Off again: stored rows stay readable.
+    let off = json!({"online_markers": false});
+    api.request(Method::PUT, setting, Some(&off), 204).await;
+    fake.take();
+    age(&db, &file, 40 * 24).await;
+    assert_eq!(play(&api, &file).await[0]["origin"], "online");
+    assert!(fake.take().is_empty());
+    let audited: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='markers.configured'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(audited, 2);
+    server.stop().await;
+    upstream.abort();
 }

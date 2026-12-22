@@ -1,17 +1,31 @@
-//! Controls for video conversion, the video cache, preview pictures and music
-//! analysis. Settings apply to this process at once and to others within a few
-//! seconds.
+//! Controls for video conversion, the video cache, preview pictures, music
+//! analysis and online markers. Settings apply to this process at once and to
+//! others within a few seconds.
 use super::*;
 use crate::http::prepared::{self, LimitSource, Removed};
 use crate::{
     accelerator::{self, Device, Engine},
     jobs::{media, settings},
     keys::{Key, Scope},
+    library::markers::online,
     sonic,
 };
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
+        .api_route(
+            "/v1/admin/markers",
+            get_with(markers, |op| {
+                admin(op, "adminMarkers")
+                    .summary("Read whether intro and credits times are looked up online")
+                    .response::<200, Json<OnlineMarkers>>()
+            })
+            .put_with(set_markers, |op| {
+                admin(op, "adminSetMarkers")
+                    .summary("Turn online lookups of intro and credits times on or off")
+                    .response::<204, ()>()
+            }),
+        )
         .api_route(
             "/v1/admin/video-cache",
             get_with(video_cache, |op| {
@@ -122,6 +136,35 @@ async fn save(
     tx.commit().await?;
     settings::apply(pool).await.map_err(ApiError::unavailable)?;
     Ok(())
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OnlineMarkers {
+    /// Ask public services for the times when a movie or episode plays. A
+    /// lookup tells them which title is played. Off by default.
+    online_markers: bool,
+}
+
+async fn markers(_: Admin, State(pool): State<PgPool>) -> Result<Json<OnlineMarkers>> {
+    Ok(Json(OnlineMarkers {
+        online_markers: online::enabled(&pool).await?,
+    }))
+}
+
+async fn set_markers(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<OnlineMarkers>,
+) -> Result<StatusCode> {
+    save(
+        &pool,
+        &actor,
+        "markers.configured",
+        &[(online::SETTING, Some(data.online_markers.to_string()))],
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize, JsonSchema)]
