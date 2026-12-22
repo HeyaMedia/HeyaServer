@@ -45,7 +45,8 @@ impl Copies {
             "WITH roots AS MATERIALIZED (
                 SELECT e.id, e.parent_id, p.parent_id AS ancestor FROM entities e
                 LEFT JOIN entities p ON p.id=e.parent_id
-                WHERE e.library_id=ANY($1) AND e.available AND (e.id=$2 OR e.id IN (
+                WHERE e.library_id=ANY($1) AND e.available AND e.id=ANY(ARRAY(
+                    SELECT $2::uuid UNION ALL
                     SELECT peer.entity_id FROM entity_metadata root JOIN entity_metadata peer
                       ON peer.provider_entity_key=root.provider_entity_key AND peer.match_state='ready'
                     JOIN entities owner ON owner.id=root.entity_id AND owner.library_id=ANY($1)
@@ -55,15 +56,20 @@ impl Copies {
                 WHERE match_state='ready' AND provider_entity_key IS NOT NULL
                 GROUP BY provider_entity_key HAVING count(*)>1
              ) SELECT e.kind, array_agg(e.id ORDER BY (m.document_key IS NOT NULL) DESC, e.id)
-             FROM shared k JOIN entity_metadata m USING(provider_entity_key)
-             JOIN entities e ON e.id=m.entity_id
-             LEFT JOIN entity_metadata p ON p.entity_id=e.parent_id AND p.match_state='ready'
+             -- Few keys are shared, so rows of the large tables are looked up by key.
+             -- OFFSET 0 keeps the planner from scanning them on its overestimate.
+             FROM shared k
+             CROSS JOIN LATERAL (SELECT entity_id,document_key FROM entity_metadata
+                 WHERE provider_entity_key=k.provider_entity_key AND match_state='ready' OFFSET 0) m
+             CROSS JOIN LATERAL (SELECT id,kind,parent_id FROM entities
+                 WHERE id=m.entity_id AND available AND library_id=ANY($1) AND kind=ANY($3) OFFSET 0) e
+             LEFT JOIN LATERAL (SELECT provider_entity_key FROM entity_metadata
+                 WHERE entity_id=e.parent_id AND match_state='ready' OFFSET 0) p ON true
              LEFT JOIN music_tracks t ON t.id=e.id
              LEFT JOIN tv_series s ON s.id=e.id
-             LEFT JOIN tv_seasons n ON n.id=e.id LEFT JOIN tv_episodes ep ON ep.id=e.id
-             LEFT JOIN entities parent ON parent.id=e.parent_id
-             WHERE m.match_state='ready' AND e.available AND e.library_id=ANY($1)
-               AND e.kind=ANY($3)
+             LEFT JOIN tv_seasons n ON n.id=e.id
+             LEFT JOIN LATERAL (SELECT episode_number FROM tv_episodes WHERE id=e.id OFFSET 0) ep ON true
+             LEFT JOIN LATERAL (SELECT parent_id FROM entities WHERE id=e.parent_id OFFSET 0) parent ON true
              GROUP BY e.kind,k.provider_entity_key,coalesce(p.provider_entity_key,e.parent_id),
                       s.anime,n.season_number,ep.episode_number,t.disc_number,t.track_number
              HAVING count(*)>1 AND ($2::uuid IS NULL OR bool_or(

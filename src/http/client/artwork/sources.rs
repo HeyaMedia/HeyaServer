@@ -222,9 +222,14 @@ impl Item {
             "SELECT f.id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
                     f.size_bytes,f.modified_at,false AS can_extract
              FROM unnest($1::uuid[],$2::text[]) dirs(root,folder)
-             JOIN library_files f ON f.library_path_id=dirs.root AND f.status='ok' AND f.class='artwork'
-               AND (dirs.folder='' OR (f.path >= dirs.folder||'/' AND f.path < dirs.folder||'0'))
-               AND regexp_replace(f.path,'(^|/)[^/]*$','')=dirs.folder
+             -- One index range per folder; a library root spans every path.
+             CROSS JOIN LATERAL (
+                 SELECT * FROM library_files WHERE library_path_id=dirs.root
+                   AND status<>'missing' AND status='ok' AND class='artwork'
+                   AND path >= CASE WHEN dirs.folder='' THEN '' ELSE dirs.folder||'/' END
+                   AND path < CASE WHEN dirs.folder='' THEN U&'\\+10FFFF' ELSE dirs.folder||'0' END
+                   AND regexp_replace(path,'(^|/)[^/]*$','')=dirs.folder
+                 OFFSET 0) f
              WHERE f.library_id=$3 ORDER BY length(f.path),f.path,f.id",
         )
         .bind(paths)

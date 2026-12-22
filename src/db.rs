@@ -2,7 +2,11 @@ use std::{env, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
-use sqlx::{PgConnection, PgPool, migrate::Migrator, postgres::PgPoolOptions};
+use sqlx::{
+    PgConnection, PgPool,
+    migrate::Migrator,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use uuid::Uuid;
 
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
@@ -10,10 +14,16 @@ static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 pub async fn connect() -> Result<PgPool> {
     let url = env::var("HEYA_DATABASE_URL")
         .context("set HEYA_DATABASE_URL to a dedicated PostgreSQL database")?;
+    // JIT compiles a statement on every run. Planner overestimates trigger it on
+    // short statements, where compiling takes far longer than running.
+    let options = url
+        .parse::<PgConnectOptions>()
+        .context("read HEYA_DATABASE_URL")?
+        .options([("jit", "off")]);
     PgPoolOptions::new()
         .max_connections(12)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(&url)
+        .connect_with(options)
         .await
         .context("connect to PostgreSQL")
 }
