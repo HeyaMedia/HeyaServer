@@ -132,19 +132,20 @@ Turn it on or off with `PATCH /v1/account/scrobbling/listenbrainz`:
 
 The answer is the connection, which includes `loves`. HTTP 409 `not_connected` means that no token is stored.
 
-### Playlist pins and covers
+### Pins and covers
 
-Pinned playlists come first, in the order that the account chooses. Send these operations to `POST /v1/profile/playlists/ops`:
+Pinned playlists come first, in the order that the account chooses. Pinned lists get a [Home row](browse.md#pinned-lists).
+Send these operations to `POST /v1/profile/playlists/ops` or `POST /v1/profile/lists/ops`:
 
 ```json
 {"op_id":"<UUIDv7>","op":"pin","id":"playlist-…","before":"playlist-…"}
 {"op_id":"<UUIDv7>","op":"unpin","id":"playlist-…"}
 ```
 
-`pin` also moves a pinned playlist. Without `before`, the playlist goes last.
+Playlists and lists have separate orders. `pin` also moves a pinned entry. Without `before`, the entry goes last.
 If `before` is no longer pinned, the answer is HTTP 409 `target_changed`.
 
-A playlist entry has `pinned`, its place from 0, and `cover`, the address of its own picture:
+A list or playlist entry has `pinned`, its place from 0. A playlist entry also has `cover`, the address of its own picture:
 
 ```json
 {"name":"Road","count":2,"tracks":["…"],"pinned":0,"cover":"/v1/playlists/playlist-…/cover?v=cac8d36827c4"}
@@ -392,17 +393,20 @@ Send `expected_revision` as a decimal string when a revision guard is required. 
 | Op for `lists` or `playlists` | Fields | Effect | Required guard |
 | --- | --- | --- | --- |
 | `create` | `name`, optional `items` | Create a collection with the supplied members | |
-| `create` | `name`, `rules` | Create a smart playlist | |
-| `set_rules` | `id`, `rules` | Change the rules of a smart playlist | |
+| `create` | `name`, `rules` | Create a smart playlist or smart list | |
+| `set_rules` | `id`, `rules` | Change the rules of a smart playlist or list | |
+| `pin` | `id`, optional `before` | Pin, or move a pinned entry | `before` must be pinned |
+| `unpin` | `id` | Unpin | |
 | `rename` | `id`, `name` | Rename the collection | |
 | `delete` | `id` | Delete the collection and its members | `expected_revision` |
 | `add` | `id`, `items`, optional `before` | Insert new members in request order | |
 | `remove` | `id`, `item` | Remove the member | |
 | `move` | `id`, `item`, optional `before` | Move the member | `item` and any `before` must remain visible members |
 
-A smart playlist picks its songs on each read, so its `tracks` stay empty and its entry carries `rules`.
-Read the songs with `GET /v1/browse?view=smart&list=<id>`. See [smart lists](browse.md#smart-lists) for the shape of the rules.
-Adding, removing or moving a song in one returns `400 invalid_input`.
+A smart playlist or list picks its members on each read. Its `tracks` or `items` stay empty, and its entry carries `rules`.
+A playlist takes [song rules](browse.md#smart-lists). A list takes [rules with `media`](browse.md#smart-lists-of-movies-and-series).
+The other kind returns `400 invalid_input`. So does adding, removing or moving a member.
+Read the members with `GET /v1/browse?view=smart&list=<id>`.
 
 Use the returned ID for later operations. Existing lists and playlists keep their IDs.
 An omitted or null `before` places members at the end. Use a visible member ID to place them before that member.

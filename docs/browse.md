@@ -76,14 +76,15 @@ Saved playlists keep their manual order. Album detail keeps disc and track order
 
 ### Smart lists
 
-Use `view=smart` for songs that rules pick on each read. Send one of these:
+Use `view=smart` for songs, or movies and series, that rules pick on each read. Send one of these:
 
-- `list`: an automatic list, `recently_added`, `recently_played` or `fresh`, or the ID of a smart playlist.
+- `list`: an automatic list, `recently_added`, `recently_played` or `fresh`, or the ID of a smart playlist or smart list.
 - `rules`: a JSON object with `match` (`all` or `any`), up to 20 `rules`, a `sort` and a `limit` of up to 500 songs.
 
 `fresh` holds favorites the account has not heard for 30 days, in an order that changes daily.
 A favorite is loved, has a thumbs up, or was played at least five times.
-The first page gives the list's `duration_ms`. Every page gives its `total` and the rules it used in `smart`.
+The first page of a song list gives its `duration_ms`. Every page gives its `total` and the rules it used in `smart`.
+Rules without `media` pick songs, as follows.
 
 | `field` | Values | Picks |
 | --- | --- | --- |
@@ -98,7 +99,45 @@ The first page gives the list's `duration_ms`. Every page gives its `total` and 
 
 Add `"not": true` to a rule to pick the other songs. Disliked songs never appear.
 Without a `sort`, a list with a sound rule puts the closest songs first. Other lists start with the newest.
-Heya does not store rules yet. The client sends them with each read.
+A smart playlist stores its rules. Change them with a [profile operation](profile.md#operations).
+
+### Smart lists of movies and series
+
+Add `media` to the rules to pick movies and series. A smart list is a named list that stores such rules.
+
+| `media` | Picks |
+| --- | --- |
+| `movies` | Movies |
+| `shows` | Series that are not anime |
+| `anime` | Anime series |
+| `video` | All three |
+
+The response has the library grid's items in `shelves.results`, with `total` and `next_offset`.
+It has no seasons or episodes. `q` searches inside the list.
+`match`, `rules`, `not` and the 20-rule maximum work as for songs.
+
+| `field` | Values | Picks | Choices from |
+| --- | --- | --- | --- |
+| `genre`, `country`, `studio`, `network`, `content_rating`, `collection`, `status` | `text` | Titles with that value | The facet of the same name |
+| `resolution`, `hdr`, `audio_language`, `subtitle_language` | `text` | Titles with such a file | The facet of the same name |
+| `person` | `id` | Titles that credit the person | The `actor`, `director`, `writer` or `producer` facet |
+| `watched` | `text`: `unwatched`, `in_progress` or `watched` | The account's watch state | Fixed |
+| `keyword` | `text` | A keyword, without regard to case | Free text |
+| `text` | `text` | Words of the title | Free text |
+| `year` | `from`, `to` or both | Release year | |
+| `rating` | `from`, `to` or both, 0 to 100 | Primary rating, on the scale of `min_rating` | |
+| `length` | `from`, `to` or both | Minutes. Series have no length. | |
+| `added` | `days` | Added within the days. A show counts by its newest episode. | |
+| `played` | `days` | Watched or marked within the days | |
+| `saved` | none | Titles in My list | |
+
+Read the choices with `view=facets&group=…&field=…`. Use the group `movies`, `series`, `anime` or `video`.
+A title without a value does not match a rule, so `not` picks it.
+`year`, `rating` and `length` use the catalog values. Titles have no thumbs, so there is no `liked` field.
+
+`sort` is `added` (the default), `year`, `title`, `rating`, `random` (a new order each day), `played` or `length`.
+A list has no limit unless `limit` sets one of 1 to 500.
+Copies of a title in several libraries appear once. As in a library view, the title matches when one copy passes every filter.
 
 ### Moods and tempo
 
@@ -266,6 +305,7 @@ After a grant change, discard old results and request the overview again.
 ### My list and named lists
 
 Use `view=lists` for the list directory. Each entry has `id`, `title`, `total`, `cover_item_id` and `more`.
+For a [smart list](#smart-lists-of-movies-and-series), `more` opens `view=smart`. `view=saved` does not open it.
 My list has a null ID. Empty lists have no cover. Use `next_offset` to read more lists.
 Send the fields in `more` to open the list. Include `library_id` to restrict the directory and its links to one library.
 
@@ -503,6 +543,17 @@ For a `summary` row, use `home.summary`. The series count includes anime. The ne
 | `no_titles` | Check the library scan. |
 | `all_hidden` | Open the Home row settings. |
 | `null` | Show the returned content. |
+
+### Pinned lists
+
+Every [pinned list](profile.md#pins-and-covers) with a title has a Home section after For you, in pinned order.
+The layout is `posters`. The `id` and `shelf` are the list ID, and `title` is its name. The shelf holds 16 titles.
+
+`more` names the view that opens the list: `{"view":"smart","list":"list-…","group":"all","sort":"rating"}`.
+An ordinary list has `"view":"saved"` and `"sort":"manual"`. Other sections have no `view` or `list` in `more`.
+To continue the row, use `view=home&section=list-…`.
+
+Stream rules on shows, such as `resolution`, read the files of every episode. Such a pinned list can slow Home.
 
 ### Shelves from listening history
 

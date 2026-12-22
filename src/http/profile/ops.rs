@@ -47,7 +47,8 @@ enum Action {
         name: Option<String>,
         #[serde(default)]
         items: Vec<String>,
-        /// Playlists only: pick the songs by rules, in place of items.
+        /// Pick by rules, in place of items: songs for a playlist, movies and
+        /// series (rules with `media`) for a list.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rules: Option<SmartRules>,
         /// Playlists only.
@@ -66,7 +67,7 @@ enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tags: Option<Vec<String>>,
     },
-    /// Change the rules of a smart playlist.
+    /// Change the rules of a smart playlist or list.
     SetRules {
         id: String,
         rules: SmartRules,
@@ -78,7 +79,7 @@ enum Action {
     Delete {
         id: String,
     },
-    /// Pin a playlist, or move a pinned one, before another pinned playlist.
+    /// Pin a playlist or list, or move a pinned one, before another pinned one.
     /// Without `before` it goes last.
     Pin {
         id: String,
@@ -211,7 +212,9 @@ impl Action {
                     ..
                 } => {
                     rules.as_ref().is_none_or(|rules| {
-                        section == Section::Playlists && items.is_empty() && rules.valid()
+                        items.is_empty()
+                            && rules.valid()
+                            && rules.titles_only() == (section == Section::Lists)
                     }) && ((description.is_none() && tags.is_none())
                         || section == Section::Playlists
                             && describable(description.as_deref(), tags.as_deref()))
@@ -222,8 +225,9 @@ impl Action {
                     section == Section::Playlists
                         && describable(description.as_deref(), tags.as_deref())
                 }
-                Self::SetRules { rules, .. } => section == Section::Playlists && rules.valid(),
-                Self::Pin { .. } | Self::Unpin { .. } => section == Section::Playlists,
+                Self::SetRules { rules, .. } => {
+                    rules.valid() && rules.titles_only() == (section == Section::Lists)
+                }
                 _ => self.id().is_some(),
             },
             Section::Loved | Section::LovedAlbums | Section::LovedArtists => matches!(
@@ -730,7 +734,7 @@ impl Store<'_> {
             )
         } else {
             let (name, members, rules) = match self.entry(&id).await? {
-                Some(Entry::List(list)) => (list.name, list.items, None),
+                Some(Entry::List(list)) => (list.name, list.items, list.rules),
                 Some(Entry::Playlist(list)) => (list.name, list.tracks, list.rules),
                 _ if matches!(action, Action::Move { .. }) => return Err(target_changed()),
                 _ if matches!(action, Action::Remove { .. }) => return Ok((id, false)),
@@ -743,7 +747,7 @@ impl Store<'_> {
                     .await?;
                 return Ok((id, changed));
             }
-            // Rules pick the songs of a smart playlist, and only of those.
+            // Rules pick the members of a smart playlist or list, and only of those.
             match (action, rules) {
                 (Action::SetRules { rules, .. }, Some(_)) => {
                     let entry = collection_entry(self.section, name, members, Some(rules.clone()));
@@ -833,7 +837,7 @@ impl Store<'_> {
         Ok(true)
     }
 
-    /// Put a playlist in the pinned order, or take it out, and number the rest.
+    /// Put a playlist or list in the pinned order, or take it out, and number the rest.
     async fn pin(&mut self, id: &str, pinned: bool, before: Option<&str>) -> Result<bool, Fault> {
         let kind = lists::named_kind(self.section);
         let list = lists::named_id(id, kind).ok_or_else(invalid)?;
@@ -1434,6 +1438,8 @@ fn collection_entry(
         Entry::List(NamedList {
             name,
             items: members,
+            rules,
+            pinned: None,
         })
     } else {
         Entry::Playlist(Playlist {

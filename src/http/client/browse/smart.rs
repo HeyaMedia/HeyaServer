@@ -1,7 +1,9 @@
-//! Smart playlists: songs picked by rules each time they are read. The three
-//! automatic lists are rules too, so a client can show and change any of them.
+//! Smart playlists and lists: songs, or movies and series, picked by rules each
+//! time they are read. The three automatic song lists are rules too, so a client
+//! can show and change any of them.
 use super::*;
 use crate::http::sonic;
+use filters::LibraryFilters;
 use std::collections::HashMap;
 
 const MAX_RULES: usize = 20;
@@ -25,7 +27,8 @@ enum SmartMatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum SmartSort {
-    /// Newest in the library first, albums kept together.
+    /// Newest in the library first, albums kept together. A show counts by its
+    /// newest episode.
     Added,
     /// Last played first.
     Played,
@@ -38,6 +41,34 @@ enum SmartSort {
     Random,
     /// The closest sound first. Needs a `describe` or `similar` rule.
     Closest,
+    /// Movies and series only: highest primary rating first.
+    Rating,
+    /// Movies and series only: longest first.
+    Length,
+}
+
+/// What a list of titles holds. Rules without it pick songs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum SmartMedia {
+    Movies,
+    /// Series that are not anime.
+    Shows,
+    Anime,
+    /// Movies, shows and anime.
+    Video,
+}
+
+impl SmartMedia {
+    /// The library group of the same titles.
+    fn group(self) -> &'static str {
+        match self {
+            Self::Movies => "movies",
+            Self::Shows => "series",
+            Self::Anime => "anime",
+            Self::Video => "video",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -71,6 +102,31 @@ enum SmartField {
     Mood,
     /// The tempo in the file's tags, in BPM between `from` and `to`.
     Tempo,
+    /// The fields from here are for movies and series. A keyword in `text`.
+    Keyword,
+    /// Primary rating between `from` and `to`, 0 to 100.
+    Rating,
+    /// unwatched, in_progress or watched in `text`.
+    Watched,
+    /// 2160p, 1080p, 720p or sd in `text`.
+    Resolution,
+    /// dolby_vision, hdr, hdr10, hdr10_plus, hlg or sdr in `text`.
+    Hdr,
+    /// A language code in `text`.
+    AudioLanguage,
+    SubtitleLanguage,
+    Country,
+    Studio,
+    Network,
+    ContentRating,
+    /// Any credit of the person in `id`.
+    Person,
+    /// The collection ID in `text`.
+    Collection,
+    /// Series status in `text`.
+    Status,
+    /// In My list.
+    Saved,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -95,13 +151,17 @@ struct SmartRule {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(in crate::http) struct SmartRules {
+    /// The titles to pick. Without it the rules pick songs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media: Option<SmartMedia>,
     #[serde(default, rename = "match")]
     matching: SmartMatch,
     #[serde(default)]
     rules: Vec<SmartRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sort: Option<SmartSort>,
-    /// The most songs to pick, up to 500.
+    /// The most songs or titles to pick, up to 500. Songs default to 100;
+    /// titles have no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     limit: Option<u32>,
 }
@@ -119,7 +179,42 @@ impl SmartRule {
         }
     }
 
-    fn valid(&self) -> bool {
+    /// The library filter behind a title rule.
+    fn filter(&self) -> Result<Option<LibraryFilters>, ApiError> {
+        use SmartField::*;
+        if !matches!(
+            self.field,
+            Genre
+                | Watched
+                | Resolution
+                | Hdr
+                | AudioLanguage
+                | SubtitleLanguage
+                | Country
+                | Studio
+                | Network
+                | ContentRating
+                | Collection
+                | Status
+        ) {
+            return Ok(None);
+        }
+        let field = serde_json::to_value(self.field).map_err(ApiError::unavailable)?;
+        let values = HashMap::from([(field.as_str().unwrap_or_default(), [&self.text])]);
+        let json = serde_json::to_string(&values).map_err(ApiError::unavailable)?;
+        LibraryFilters::parse(&json).map(Some)
+    }
+
+    fn valid(&self, titles: bool) -> bool {
+        use SmartField::*;
+        let shared = matches!(self.field, Added | Played | Year | Length | Genre | Text);
+        let songs = matches!(
+            self.field,
+            Plays | Loved | Liked | Favorite | Describe | Similar | Mood | Tempo
+        );
+        if !shared && titles == songs {
+            return false;
+        }
         let days = self.days.is_some_and(|days| (1..=3650).contains(&days));
         let range = (self.from.is_some() || self.to.is_some())
             && [self.from, self.to]
@@ -142,15 +237,37 @@ impl SmartRule {
             SmartField::Plays | SmartField::Year | SmartField::Length | SmartField::Tempo => {
                 range && only(false, true, false, false)
             }
+            SmartField::Rating => {
+                range
+                    && [self.from, self.to].into_iter().flatten().all(|n| n <= 100)
+                    && only(false, true, false, false)
+            }
+            SmartField::Saved => only(false, false, false, false),
+            SmartField::Person => only(false, false, false, true),
+            SmartField::Keyword => text && only(false, false, true, false),
+            SmartField::Genre if !titles => text && only(false, false, true, false),
+            SmartField::Genre
+            | SmartField::Watched
+            | SmartField::Resolution
+            | SmartField::Hdr
+            | SmartField::AudioLanguage
+            | SmartField::SubtitleLanguage
+            | SmartField::Country
+            | SmartField::Studio
+            | SmartField::Network
+            | SmartField::ContentRating
+            | SmartField::Collection
+            | SmartField::Status => {
+                self.filter().is_ok_and(|filter| filter.is_some())
+                    && only(false, false, true, false)
+            }
             SmartField::Mood => {
                 self.text.as_deref().is_some_and(sound::is_mood) && only(false, false, true, false)
             }
             SmartField::Loved | SmartField::Liked | SmartField::Favorite => {
                 only(false, false, false, false)
             }
-            SmartField::Genre | SmartField::Text | SmartField::Describe => {
-                text && only(false, false, true, false)
-            }
+            SmartField::Text | SmartField::Describe => text && only(false, false, true, false),
             SmartField::Similar => only(false, false, false, true),
         }
     }
@@ -164,6 +281,7 @@ impl SmartRules {
     /// The rules behind an automatic list.
     fn named(name: &str) -> Option<Self> {
         let list = |rules, sort| Self {
+            media: None,
             matching: SmartMatch::All,
             rules,
             sort: Some(sort),
@@ -195,26 +313,73 @@ impl SmartRules {
     }
 
     pub(in crate::http) fn valid(&self) -> bool {
-        self.rules.len() <= MAX_RULES
+        let titles = self.titles_only();
+        let sorted = match self.sort {
+            Some(SmartSort::Closest) => {
+                !titles && self.rules.iter().any(|rule| rule.sound() && !rule.not)
+            }
+            Some(SmartSort::Plays) => !titles,
+            Some(SmartSort::Rating | SmartSort::Length) => titles,
+            _ => true,
+        };
+        sorted
+            && self.rules.len() <= MAX_RULES
             && self
                 .limit
                 .is_none_or(|limit| (1..=MAX_SONGS).contains(&limit))
-            && self.rules.iter().all(SmartRule::valid)
-            && (self.sort != Some(SmartSort::Closest)
-                || self.rules.iter().any(|rule| rule.sound() && !rule.not))
+            && self.rules.iter().all(|rule| rule.valid(titles))
     }
 
-    /// The rules of a smart playlist, which its account alone can read.
+    /// Rules for a list of movies and series, not for a playlist.
+    pub(in crate::http) fn titles_only(&self) -> bool {
+        self.media.is_some()
+    }
+
+    /// The group whose copies a read merges, for a list of titles.
+    pub(super) fn group(&self) -> Option<&'static str> {
+        self.media.map(SmartMedia::group)
+    }
+
+    /// The order a list of titles is in.
+    pub(super) fn title_sort(&self) -> &'static str {
+        match self.sort {
+            Some(SmartSort::Year) => "year",
+            Some(SmartSort::Title) => "title",
+            Some(SmartSort::Rating) => "rating",
+            Some(SmartSort::Random) => "random",
+            Some(SmartSort::Played) => "played",
+            Some(SmartSort::Length) => "length",
+            _ => "added",
+        }
+    }
+
+    /// The rules of a request: a saved list, an automatic list or `rules`.
+    pub(super) async fn of(pool: &PgPool, user: Uuid, f: &Browse) -> Result<Self, ApiError> {
+        if let (Some(name), None) = (&f.list, &f.rules)
+            && let Some(rules) = Self::saved(pool, user, name).await?
+        {
+            return Ok(rules);
+        }
+        Self::read(f)
+    }
+
+    /// The rules of a smart playlist or list, which its account alone can read.
     async fn saved(pool: &PgPool, user: Uuid, name: &str) -> Result<Option<Self>, ApiError> {
-        let Some(id) = crate::http::profile::named_id(name, "playlist") else {
+        let kind = if name.starts_with("list-") {
+            "list"
+        } else {
+            "playlist"
+        };
+        let Some(id) = crate::http::profile::named_id(name, kind) else {
             return Ok(None);
         };
         let rules: SqlJson<Self> = sqlx::query_scalar(
             "SELECT rules FROM lists
-             WHERE id=$1 AND account_id=$2 AND type='playlist' AND rules IS NOT NULL",
+             WHERE id=$1 AND account_id=$2 AND type=$3 AND rules IS NOT NULL",
         )
         .bind(id)
         .bind(user)
+        .bind(kind)
         .fetch_one(pool)
         .await?;
         Ok(Some(rules.0))
@@ -233,6 +398,253 @@ impl SmartRules {
         } else {
             Err(invalid())
         }
+    }
+}
+
+/// One rule on a title row `b`. `words` are those of a `text` rule.
+fn title_condition(
+    sql: &mut QueryBuilder<Postgres>,
+    user: Uuid,
+    rule: &SmartRule,
+    filter: Option<&LibraryFilters>,
+    words: Vec<String>,
+    streams: &str,
+    hidden: &[Uuid],
+) {
+    // As for songs, `not` picks the titles without a value.
+    sql.push(if rule.not {
+        "NOT coalesce((true"
+    } else {
+        "coalesce((true"
+    });
+    let within = |sql: &mut QueryBuilder<Postgres>| {
+        sql.push(" > now() - make_interval(days => ")
+            .push_bind(rule.days.unwrap_or_default())
+            .push(")");
+    };
+    let text = rule.text.as_deref().unwrap_or_default().trim();
+    match rule.field {
+        SmartField::Added => {
+            sql.push(" AND (");
+            home::arrival_key(sql, Direction::Desc, hidden);
+            sql.push(")");
+            within(sql);
+        }
+        SmartField::Played => {
+            sql.push(" AND h.viewed");
+            within(sql);
+        }
+        SmartField::Year => {
+            sql.push(" AND ");
+            between(sql, YEAR, rule);
+        }
+        SmartField::Rating => {
+            sql.push(" AND ");
+            between(sql, "b.rating", rule);
+        }
+        SmartField::Length => {
+            sql.push(" AND ");
+            between(sql, "(b.duration_ms/60000.0)", rule);
+        }
+        SmartField::Text if words.is_empty() => {
+            sql.push(" AND false");
+        }
+        SmartField::Text => {
+            sql.push(" AND b.search_terms LIKE ALL(")
+                .push_bind(words)
+                .push(")");
+        }
+        SmartField::Keyword => keyword_filter(sql, text),
+        SmartField::Person => {
+            sql.push(" AND EXISTS(SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=")
+                .push_bind(rule.id.unwrap_or_default())
+                .push(")");
+        }
+        SmartField::Saved => {
+            // A saved season or episode stands for its series.
+            sql.push(" AND b.id IN (SELECT ")
+                .push(saved::COVER)
+                .push(
+                    " FROM lists l JOIN list_items m ON m.list_id=l.id
+                     JOIN entities b ON b.id=m.entity_id WHERE l.type='saved' AND l.account_id=",
+                )
+                .push_bind(user)
+                .push(")");
+        }
+        _ => match filter {
+            Some(filter) => filter.apply_with(sql, streams),
+            None => {
+                sql.push(" AND false");
+            }
+        },
+    }
+    sql.push("),false)");
+}
+
+impl SmartRules {
+    /// The movies and series of a list, in order, each title once however many
+    /// copies it has. With `words`, only those of the list that match them.
+    pub(super) async fn titles(
+        &self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+        words: Vec<String>,
+    ) -> Result<Vec<Uuid>, ApiError> {
+        let group = self.group().ok_or_else(invalid)?;
+        let kinds = kinds(Some(group))?;
+        let mut filters = Vec::with_capacity(self.rules.len());
+        let mut texts = Vec::with_capacity(self.rules.len());
+        for rule in &self.rules {
+            filters.push(rule.filter()?);
+            texts.push(match rule.field {
+                SmartField::Text => {
+                    search_words(pool, rule.text.as_deref().unwrap_or_default())
+                        .await?
+                        .1
+                }
+                _ => Vec::new(),
+            });
+        }
+        let sort = self.sort.unwrap_or(SmartSort::Added);
+        let history = sort == SmartSort::Played
+            || self
+                .rules
+                .iter()
+                .any(|rule| matches!(rule.field, SmartField::Played | SmartField::Watched));
+        let mut sql = QueryBuilder::new("");
+        if history {
+            start_history(&mut sql, user, libs, &kinds);
+            sql.push(", ");
+        } else {
+            sql.push("WITH ");
+        }
+        if filters.iter().flatten().any(LibraryFilters::needs_flags) {
+            media_flags(&mut sql, libs);
+            sql.push(", ");
+        }
+        let streams: Vec<String> = (0..filters.len()).map(|i| format!("streams_{i}")).collect();
+        let certified = filters
+            .iter()
+            .flatten()
+            .any(LibraryFilters::needs_certification);
+        // `b` with the joins and scope that the rules read.
+        let from = |sql: &mut QueryBuilder<Postgres>| {
+            sql.push(" FROM entities b");
+            if certified {
+                sql.push(CONTENT_RATING);
+            }
+            if history {
+                sql.push(" LEFT JOIN history h ON h.item_id=b.id");
+            }
+            scope(sql, libs, &kinds);
+        };
+        // Every rule, or only those that need no files.
+        let matching = |sql: &mut QueryBuilder<Postgres>, files: bool| {
+            let each = self.rules.iter().zip(&filters).zip(&texts).zip(&streams);
+            let mut first = true;
+            for (((rule, filter), words), streams) in each {
+                let filter = filter.as_ref();
+                if !files && filter.is_some_and(LibraryFilters::needs_streams) {
+                    continue;
+                }
+                sql.push(match (first, self.matching) {
+                    (true, _) => " AND (",
+                    (false, SmartMatch::Any) => " OR ",
+                    (false, SmartMatch::All) => " AND ",
+                });
+                first = false;
+                title_condition(
+                    sql,
+                    user,
+                    rule,
+                    filter,
+                    words.clone(),
+                    streams,
+                    copies.hidden(),
+                );
+            }
+            if !first {
+                sql.push(")");
+            }
+        };
+        if filters.iter().flatten().any(LibraryFilters::needs_streams) {
+            // Reading the files of every episode is the slow part. When all
+            // rules must match, read only those of titles that pass the others.
+            sql.push("scoped AS MATERIALIZED (SELECT b.id,b.kind");
+            from(&mut sql);
+            if self.matching == SmartMatch::All {
+                matching(&mut sql, false);
+            }
+            sql.push("), ");
+            filters::scoped_files(&mut sql);
+        }
+        for (filter, name) in filters.iter().zip(&streams) {
+            if let Some(filter) = filter.as_ref().filter(|f| f.needs_streams()) {
+                filter.stream_cte(&mut sql, name);
+            }
+        }
+        sql.push("found AS (SELECT b.id,");
+        if words.is_empty() {
+            sql.push("true");
+        } else {
+            sql.push("b.search_terms LIKE ALL(")
+                .push_bind(words)
+                .push(")");
+        }
+        sql.push(" AS hit,row_number() OVER (ORDER BY ");
+        match sort {
+            SmartSort::Title => {
+                sql.push("b.sort_title");
+            }
+            SmartSort::Year => {
+                sql.push(YEAR).push(" DESC NULLS LAST");
+            }
+            SmartSort::Rating => {
+                sql.push("b.rating DESC NULLS LAST");
+            }
+            SmartSort::Length => {
+                sql.push("b.duration_ms DESC NULLS LAST");
+            }
+            SmartSort::Played => {
+                sql.push("h.viewed DESC NULLS LAST");
+            }
+            SmartSort::Random => {
+                sql.push("hashtextextended(b.id::text||current_date::text,0)");
+            }
+            SmartSort::Added | SmartSort::Plays | SmartSort::Closest => {
+                home::arrival_key(&mut sql, Direction::Desc, copies.hidden());
+                sql.push(" DESC");
+            }
+        }
+        // Ties go the way of the library view's order.
+        sql.push(match sort {
+            SmartSort::Title | SmartSort::Random => ",b.id",
+            _ => ",b.id DESC",
+        })
+        .push(") AS place");
+        from(&mut sql);
+        matching(&mut sql, true);
+        sql.push(") SELECT id,hit FROM found ORDER BY place");
+        let mut tx = filters::transaction(pool).await?;
+        sqlx::query("SET LOCAL statement_timeout='10s'")
+            .execute(&mut *tx)
+            .await?;
+        let rows: Vec<(Uuid, bool)> = sql.build_query_as().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        let hits: HashSet<Uuid> = rows
+            .iter()
+            .filter(|row| row.1)
+            .map(|row| copies.primary(row.0))
+            .collect();
+        let mut ids: Vec<Uuid> = rows.into_iter().map(|row| row.0).collect();
+        copies.unique(&mut ids);
+        if let Some(limit) = self.limit {
+            ids.truncate(limit as usize);
+        }
+        ids.retain(|id| hits.contains(id));
+        Ok(ids)
     }
 }
 
@@ -311,6 +723,10 @@ fn condition(sql: &mut QueryBuilder<Postgres>, user: Uuid, rule: &SmartRule, fou
                 sql.push("false");
             }
         },
+        // Title fields, which `valid` keeps out of song rules.
+        _ => {
+            sql.push("false");
+        }
     }
     sql.push(",false)");
 }
@@ -323,15 +739,28 @@ impl Page {
         libs: &[Uuid],
         f: &Browse,
     ) -> Result<(), ApiError> {
-        let saved = match (&f.list, &f.rules) {
-            (Some(name), None) => SmartRules::saved(pool, user, name).await?,
-            _ => None,
-        };
-        let kept = saved.is_some();
-        let rules = match saved {
+        let kept = f.list.is_some();
+        let rules = match self.smart.take() {
             Some(rules) => rules,
-            None => SmartRules::read(f)?,
+            None => SmartRules::of(pool, user, f).await?,
         };
+        if rules.titles_only() {
+            let (_, words) = search_words(pool, &f.q).await?;
+            let ids = rules.titles(pool, user, libs, &f.copies, words).await?;
+            let limit = f.limit.unwrap_or(60).clamp(1, 100);
+            let end = f.offset.saturating_add(limit);
+            self.total = i64::try_from(ids.len()).ok();
+            self.next_offset = (ids.len() > end as usize).then_some(end);
+            self.put(
+                "results",
+                ids.into_iter()
+                    .skip(f.offset as usize)
+                    .take(limit as usize)
+                    .collect(),
+            );
+            self.smart = Some(rules);
+            return Ok(());
+        }
         let mut scores = HashMap::<Uuid, f32>::new();
         let mut found = Vec::with_capacity(rules.rules.len());
         for rule in &rules.rules {
@@ -403,6 +832,10 @@ impl Page {
             }
             SmartSort::Closest => {
                 sql.push("sound.score DESC NULLS LAST");
+            }
+            // Title sorts, which `valid` keeps out of song rules.
+            SmartSort::Rating | SmartSort::Length => {
+                sql.push("b.title");
             }
         }
         sql.push(

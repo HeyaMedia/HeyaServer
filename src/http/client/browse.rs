@@ -139,7 +139,7 @@ enum View {
     Music,
     Shuffle,
     Playlist,
-    /// Songs picked by rules: an automatic `list`, or `rules`.
+    /// Songs, or movies and series, picked by rules: a `list`, or `rules`.
     Smart,
     Person,
     Facets,
@@ -174,7 +174,7 @@ struct Browse {
     #[serde(skip)]
     copies: copies::Copies,
     view: View,
-    /// movies, tv, series, anime, music, albums, songs, books or audiobooks.
+    /// movies, tv, series, anime, video (movies, series and anime), music, albums, songs, books or audiobooks.
     /// Search also accepts episodes, collections, people, playlists and music_all.
     /// Omit the group for an overview across the library.
     group: Option<String>,
@@ -182,8 +182,8 @@ struct Browse {
     /// Detail item or optional artist/album for a queue.
     id: Option<Uuid>,
     q: String,
-    /// A playlist. For the smart view, a smart playlist or an automatic list:
-    /// recently_added, recently_played or fresh.
+    /// A playlist or list. For the smart view, a smart playlist, a smart list or
+    /// an automatic list: recently_added, recently_played or fresh.
     list: Option<String>,
     /// Smart view only: the rules as JSON, in the shape the page returns in `smart`.
     rules: Option<String>,
@@ -284,6 +284,9 @@ struct Page {
     letters: Option<Vec<Letter>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<LibraryOptions>,
+    /// Home's pinned lists, in order.
+    #[serde(skip)]
+    pinned: Vec<home::PinnedRow>,
     /// The rules a smart view used.
     #[serde(skip_serializing_if = "Option::is_none")]
     smart: Option<smart::SmartRules>,
@@ -319,6 +322,7 @@ async fn resolve(
 fn kinds(group: Option<&str>) -> Result<Vec<&'static str>, ApiError> {
     Ok(match group.unwrap_or("all") {
         "movies" => vec!["movie"],
+        "video" => vec!["movie", "tv", "anime"],
         "tv" => vec!["tv", "anime"],
         "series" => vec!["tv"],
         "anime" => vec!["anime"],
@@ -954,6 +958,14 @@ async fn browse(
         allowed
     };
     let mut f = f;
+    // The rules say which copies to merge.
+    if matches!(f.view, View::Smart) {
+        let rules = smart::SmartRules::of(&pool, user, &f).await?;
+        if let Some(group) = rules.group() {
+            f.group = Some(group.into());
+        }
+        page.smart = Some(rules);
+    }
     f.copies = copies::Copies::load(&pool, &libs, &f).await?;
     let mut links = None;
     match f.view {
@@ -963,7 +975,13 @@ async fn browse(
             return Ok(Json(BrowseResponse::Facets(facets)));
         }
         View::Home if f.section.is_some() => page.home_section(&pool, user, &libs, &f).await?,
-        View::Home => page.home(&pool, user, &libs, &f.copies).await?,
+        View::Home => {
+            let (pinned, ()) = tokio::try_join!(
+                home::pinned_lists(&pool, user, &libs, &f.copies),
+                page.home(&pool, user, &libs, &f.copies),
+            )?;
+            page.put_pinned(pinned);
+        }
         View::Dashboard if f.section.is_some() => {
             page.dashboard_section(&pool, user, &libs, &f).await?
         }

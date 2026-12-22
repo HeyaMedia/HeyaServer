@@ -199,20 +199,19 @@ async fn named_entry(
         .into_iter()
         .map(|row| Reference::canonical(row.entity_id))
         .collect();
+    type Fields = (
+        Option<Json<SmartRules>>,
+        Option<i32>,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+    );
+    let (rules, pinned, cover, description, tags): Fields =
+        sqlx::query_as("SELECT rules,pin_position,cover,description,tags FROM lists WHERE id=$1")
+            .bind(list)
+            .fetch_one(conn)
+            .await?;
     Ok(if kind == "playlist" {
-        type Fields = (
-            Option<Json<SmartRules>>,
-            Option<i32>,
-            Option<String>,
-            Option<String>,
-            Vec<String>,
-        );
-        let (rules, pinned, cover, description, tags): Fields = sqlx::query_as(
-            "SELECT rules,pin_position,cover,description,tags FROM lists WHERE id=$1",
-        )
-        .bind(list)
-        .fetch_one(conn)
-        .await?;
         Entry::Playlist(Playlist {
             name,
             tracks: members,
@@ -226,6 +225,8 @@ async fn named_entry(
         Entry::List(NamedList {
             name,
             items: members,
+            rules: rules.map(|rules| rules.0),
+            pinned,
         })
     })
 }
@@ -272,7 +273,7 @@ async fn save_named(
     let kind = named_kind(section);
     let id = named_id(key, kind).ok_or_else(invalid)?;
     let (name, refs, rules, role) = match entry {
-        Entry::List(list) => (list.name, list.items, None, Role::Saved),
+        Entry::List(list) => (list.name, list.items, list.rules, Role::Saved),
         Entry::Playlist(list) => (list.name, list.tracks, list.rules, Role::Song),
         _ => return Err(invalid()),
     };
@@ -284,7 +285,12 @@ async fn save_named(
             .fetch_optional(&mut *conn)
             .await?;
     let (old_name, old_rules) = old.unzip();
-    let same_rules = old_rules.flatten().map(|rules| rules.0) == rules;
+    let old_rules = old_rules.flatten().map(|rules| rules.0);
+    // Rules pick the titles of a smart list, so it takes no items.
+    if kind == "list" && old_rules.is_some() && !refs.is_empty() {
+        return Err(invalid());
+    }
+    let same_rules = old_rules == rules;
     let rules = rules.map(Json);
     let old_members = if old_name.is_some() {
         items(conn, id).await?

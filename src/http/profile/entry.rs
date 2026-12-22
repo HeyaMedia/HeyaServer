@@ -140,10 +140,9 @@ impl Section {
             }
             Self::Playlists => {
                 let list: Playlist = decode(value)?;
-                let mixed = list
-                    .rules
-                    .as_ref()
-                    .is_some_and(|rules| !rules.valid() || !list.tracks.is_empty());
+                let mixed = list.rules.as_ref().is_some_and(|rules| {
+                    !rules.valid() || rules.titles_only() || !list.tracks.is_empty()
+                });
                 if mixed || !valid_collection(&list.name) {
                     return Err(invalid());
                 }
@@ -151,7 +150,11 @@ impl Section {
             }
             Self::Lists => {
                 let list: NamedList = decode(value)?;
-                if !valid_collection(&list.name)
+                let mixed = list.rules.as_ref().is_some_and(|rules| {
+                    !rules.valid() || !rules.titles_only() || !list.items.is_empty()
+                });
+                if mixed
+                    || !valid_collection(&list.name)
                     || list.items.iter().any(|item| item.single().is_none())
                 {
                     return Err(invalid());
@@ -251,6 +254,12 @@ pub(super) struct Playlist {
 pub(super) struct NamedList {
     pub(super) name: String,
     pub(super) items: Vec<Reference>,
+    /// A smart list has rules in place of items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rules: Option<crate::http::client::SmartRules>,
+    /// The place among the pinned lists, from 0. Only `pin` changes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pinned: Option<i32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -438,7 +447,14 @@ impl Entry {
         Some(match self {
             Self::List(list) => {
                 let items = visible_members(&list.items, Role::Saved, media);
-                json!({"name": list.name, "count": items.len(), "items": items})
+                let mut value = json!({"name": list.name, "count": items.len(), "items": items});
+                if let Some(rules) = list.rules {
+                    value["rules"] = json!(rules);
+                }
+                if let Some(pinned) = list.pinned {
+                    value["pinned"] = json!(pinned);
+                }
+                value
             }
             Self::Playlist(list) => {
                 let tracks = visible_members(&list.tracks, Role::Song, media);
@@ -524,7 +540,12 @@ impl Entry {
                 }
                 (&mut new.tracks, old.tracks, Role::Song)
             }
-            (Self::List(new), Some(Self::List(old))) => (&mut new.items, old.items, Role::Saved),
+            (Self::List(new), Some(Self::List(old))) => {
+                if new.items.is_empty() && new.rules.is_none() {
+                    new.rules = old.rules;
+                }
+                (&mut new.items, old.items, Role::Saved)
+            }
             _ => return,
         };
         let mut visible = std::mem::take(new_items).into_iter();

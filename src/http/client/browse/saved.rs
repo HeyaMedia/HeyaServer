@@ -100,7 +100,7 @@ pub(super) async fn named_list(
     let id = crate::http::profile::named_id(list, "list").ok_or_else(invalid)?;
     let row = sqlx::query_as(
         "SELECT id,coalesce(name,'List') AS name FROM lists
-         WHERE account_id=$1 AND type='list' AND id=$2",
+         WHERE account_id=$1 AND type='list' AND id=$2 AND rules IS NULL",
     )
     .bind(user)
     .bind(id)
@@ -234,16 +234,24 @@ impl Page {
         let limit = f.limit.unwrap_or(60).clamp(1, 100);
         // Cards carry the ID that the profile uses for the same list.
         // Keep empty lists. Page owned lists before looking up their visible members.
-        let rows: Vec<(Option<String>, String, i64, Option<Uuid>, i64)> = sqlx::query_as(
+        type Card = (
+            Option<String>,
+            String,
+            i64,
+            Option<Uuid>,
+            i64,
+            Option<SqlJson<SmartRules>>,
+        );
+        let mut rows: Vec<Card> = sqlx::query_as(
             concat!("WITH directory AS (
-                SELECT NULL::uuid AS id,'My list' AS name
-                UNION ALL SELECT id,coalesce(name,'List') FROM lists
+                SELECT NULL::uuid AS id,'My list' AS name,NULL::jsonb AS rules
+                UNION ALL SELECT id,coalesce(name,'List'),rules FROM lists
                     WHERE account_id=$1 AND type='list'
             ), cards AS (
                 SELECT *,count(*) OVER () AS total FROM directory
                 ORDER BY id IS NOT NULL,lower(name),id LIMIT $3 OFFSET $4
             )
-            SELECT 'list-'||c.id,c.name,m.n,m.cover,c.total FROM cards c
+            SELECT 'list-'||c.id,c.name,m.n,m.cover,c.total,c.rules FROM cards c
             CROSS JOIN LATERAL (
                 SELECT count(*) n,(array_agg(", cover_id!(), " ORDER BY a.position,", effective_year!("b"), " DESC NULLS LAST,b.id DESC))[1] AS cover
                 FROM (
@@ -258,14 +266,29 @@ impl Page {
         )
         .bind(user).bind(libs).bind(i64::from(limit)).bind(i64::from(f.offset))
         .fetch_all(pool).await?;
+        // Rules pick the titles of a smart list, so it counts what they find.
+        if rows.iter().any(|row| row.5.is_some()) {
+            let request = Browse {
+                group: Some("video".into()),
+                ..Browse::default()
+            };
+            let copies = copies::Copies::load(pool, libs, &request).await?;
+            for row in &mut rows {
+                if let Some(rules) = &row.5 {
+                    let ids = rules.titles(pool, user, libs, &copies, Vec::new()).await?;
+                    row.2 = ids.len() as i64;
+                    row.3 = ids.first().copied();
+                }
+            }
+        }
         self.total = rows.first().map(|r| r.4);
         self.next_offset = (i64::from(f.offset + limit) < self.total.unwrap_or_default())
             .then_some(f.offset + limit);
         self.put("covers", rows.iter().filter_map(|r| r.3).collect());
         self.lists = Some(
             rows.into_iter()
-                .map(|(id, title, total, cover_item_id, _)| {
-                    let more = destination(
+                .map(|(id, title, total, cover_item_id, _, rules)| {
+                    let mut more = destination(
                         &Browse {
                             list: id.clone(),
                             library_id: f.library_id,
@@ -274,6 +297,13 @@ impl Page {
                         "all",
                         if id.is_some() { "manual" } else { "newest" },
                     );
+                    if rules.is_some()
+                        && let Some(fields) = more.as_object_mut()
+                    {
+                        fields.insert("view".into(), "smart".into());
+                        fields.remove("group");
+                        fields.remove("sort");
+                    }
                     ListCard {
                         id,
                         title,

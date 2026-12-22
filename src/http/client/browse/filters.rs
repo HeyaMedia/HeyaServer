@@ -311,6 +311,11 @@ impl LibraryFilters {
         kinds: &[&str],
     ) {
         title_files(sql, libs, kinds);
+        self.stream_cte(sql, "stream_matches");
+    }
+
+    /// `stream_matches` under another name, after one `title_files`.
+    pub(super) fn stream_cte(&self, sql: &mut QueryBuilder<Postgres>, name: &str) {
         // Read only the stream kinds that a field asks about.
         let read: Vec<&str> = [
             (
@@ -326,13 +331,14 @@ impl LibraryFilters {
         .into_iter()
         .filter_map(|(kind, needed)| needed.then_some(kind))
         .collect();
-        sql.push(
-            "stream_matches AS MATERIALIZED (
+        sql.push(name)
+            .push(
+                " AS MATERIALIZED (
                 SELECT t.title AS id FROM title_files t
                 JOIN file_streams s ON s.file_id=t.file_id AND s.kind=ANY(",
-        )
-        .push_bind(read)
-        .push(") GROUP BY t.title HAVING true");
+            )
+            .push_bind(read)
+            .push(") GROUP BY t.title HAVING true");
         if !self.resolution.is_empty() {
             sql.push(" AND bool_or(s.kind='video' AND s.source='embedded' AND (")
                 .push(RESOLUTION)
@@ -412,8 +418,15 @@ impl LibraryFilters {
 
     /// The conditions on a title row `b`, after `stream_matches`.
     pub(super) fn apply(&self, sql: &mut QueryBuilder<Postgres>) {
+        self.apply_with(sql, "stream_matches");
+    }
+
+    /// `apply` with the stream CTE of another name.
+    pub(super) fn apply_with(&self, sql: &mut QueryBuilder<Postgres>, streams: &str) {
         if self.needs_streams() {
-            sql.push(" AND b.id IN (SELECT id FROM stream_matches)");
+            sql.push(" AND b.id IN (SELECT id FROM ")
+                .push(streams)
+                .push(")");
         }
         for (key, values) in [
             ("genre", &self.genre),
@@ -542,8 +555,14 @@ fn title_files(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], kinds: &[&str]) 
     // `history` already has a `roots` CTE.
     sql.push("scoped AS MATERIALIZED (SELECT b.id,b.kind FROM entities b");
     scope(sql, libs, kinds);
+    sql.push("), ");
+    scoped_files(sql);
+}
+
+/// The playable files of the titles in a CTE `scoped` of `id` and `kind`.
+pub(super) fn scoped_files(sql: &mut QueryBuilder<Postgres>) {
     sql.push(
-        "), title_files AS MATERIALIZED (
+        "title_files AS MATERIALIZED (
             SELECT sources.title,sources.file_id FROM (
                 SELECT r.id AS title,m.file_id FROM scoped r JOIN entity_files m ON m.entity_id=r.id
                 UNION ALL

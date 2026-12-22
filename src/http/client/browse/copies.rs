@@ -31,6 +31,7 @@ impl Copies {
             Some("music") => vec!["artist", "album"],
             Some("albums" | "songs") => vec!["artist", "album", "track"],
             Some("movies") => vec!["movie"],
+            Some("video") => vec!["movie", "series", "season", "episode"],
             Some("tv" | "series" | "anime" | "episodes") => vec!["series", "season", "episode"],
             _ if matches!(request.view, View::Music | View::Smart) => {
                 vec!["artist", "album", "track"]

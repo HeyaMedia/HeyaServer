@@ -310,10 +310,10 @@ pub(super) enum HomeLayout {
 
 #[derive(Serialize, JsonSchema)]
 struct HomeSection {
-    id: &'static str,
+    id: std::borrow::Cow<'static, str>,
     title: std::borrow::Cow<'static, str>,
     layout: HomeLayout,
-    shelf: Option<&'static str>,
+    shelf: Option<std::borrow::Cow<'static, str>>,
     total: i64,
     more: Option<HomeDestination>,
 }
@@ -322,6 +322,84 @@ struct HomeSection {
 struct HomeDestination {
     group: &'static str,
     sort: &'static str,
+    /// For a pinned list: the view that opens `list`, saved or smart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    list: Option<String>,
+}
+
+/// A pinned list with its row on Home.
+pub(super) struct PinnedRow {
+    key: String,
+    name: String,
+    /// The order of a smart list.
+    smart: Option<&'static str>,
+    ids: Vec<Uuid>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PinnedList {
+    id: Uuid,
+    name: String,
+    rules: Option<SqlJson<SmartRules>>,
+}
+
+/// Every title of a list's Home row, in the list's order.
+async fn list_titles(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    copies: &copies::Copies,
+    list: &PinnedList,
+) -> Result<Vec<Uuid>, ApiError> {
+    if let Some(rules) = &list.rules {
+        return rules.titles(pool, user, libs, copies, Vec::new()).await;
+    }
+    let mut ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT b.id FROM list_items m JOIN entities b ON b.id=m.entity_id
+         WHERE m.list_id=$1 AND b.available AND b.library_id=ANY($2)
+         ORDER BY m.position,b.id",
+    )
+    .bind(list.id)
+    .bind(libs)
+    .fetch_all(pool)
+    .await?;
+    copies.unique(&mut ids);
+    Ok(ids)
+}
+
+/// The account's pinned lists with their titles, in pinned order. A few are
+/// read at once, beside the rest of Home, so a slow rule adds little to it.
+pub(super) async fn pinned_lists(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    copies: &copies::Copies,
+) -> Result<Vec<PinnedRow>, ApiError> {
+    let lists: Vec<PinnedList> = sqlx::query_as(
+        "SELECT id,coalesce(name,'List') AS name,rules FROM lists
+         WHERE account_id=$1 AND type='list' AND pin_position IS NOT NULL
+         ORDER BY pin_position,id",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await?;
+    let mut rows = Vec::with_capacity(lists.len());
+    for some in lists.chunks(3) {
+        let titles = futures_util::future::try_join_all(
+            some.iter()
+                .map(|list| list_titles(pool, user, libs, copies, list)),
+        )
+        .await?;
+        rows.extend(some.iter().zip(titles).map(|(list, ids)| PinnedRow {
+            key: format!("list-{}", list.id),
+            name: list.name.clone(),
+            smart: list.rules.as_ref().map(|rules| rules.title_sort()),
+            ids,
+        }));
+    }
+    Ok(rows)
 }
 
 fn visible(rows: Vec<Preference>) -> Vec<&'static str> {
@@ -373,6 +451,16 @@ impl Page {
             self.put(key, ids);
         }
         Ok(())
+    }
+
+    /// A shelf for each pinned list. An empty one gets no row.
+    pub(super) fn put_pinned(&mut self, rows: Vec<PinnedRow>) {
+        for mut row in rows {
+            self.totals.insert(row.key.clone(), row.ids.len() as i64);
+            row.ids.truncate(16);
+            self.put(&row.key, std::mem::take(&mut row.ids));
+            self.pinned.push(row);
+        }
     }
 
     /// The newest shows: all of them and each TV library's own shelf.
@@ -529,6 +617,26 @@ impl Page {
             }
             Some("top-rated") => top_rated(pool, libs, f.copies.hidden(), offset, take).await?,
             Some("for-you") => for_you(pool, user, libs, offset, take).await?,
+            Some(key) if key.starts_with("list-") => {
+                let id = crate::http::profile::named_id(key, "list").ok_or_else(invalid)?;
+                let list: PinnedList = sqlx::query_as(
+                    "SELECT id,coalesce(name,'List') AS name,rules FROM lists
+                     WHERE id=$1 AND account_id=$2 AND type='list'",
+                )
+                .bind(id)
+                .bind(user)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(hidden)?;
+                let ids = list_titles(pool, user, libs, &f.copies, &list).await?;
+                let total = ids.len() as i64;
+                let page = ids
+                    .into_iter()
+                    .skip(offset as usize)
+                    .take(take as usize)
+                    .collect();
+                (total, page)
+            }
             Some("artists") => recent_artists(pool, libs, f.copies.hidden(), offset, take).await?,
             Some(id) if HISTORY.iter().any(|row| row.0 == id) => {
                 let (_, shelf) = HISTORY
@@ -590,7 +698,7 @@ impl Page {
             .map(count)
             .sum::<i64>();
         let mut sections = Vec::new();
-        let mut push = |id,
+        let mut push = |id: &'static str,
                         title: std::borrow::Cow<'static, str>,
                         layout,
                         key: Option<&'static str>,
@@ -600,12 +708,17 @@ impl Page {
                 && key.is_none_or(|k| self.shelves.get(k).is_some_and(|ids| !ids.is_empty()))
             {
                 sections.push(HomeSection {
-                    id,
+                    id: id.into(),
                     title,
                     layout,
-                    shelf: key,
+                    shelf: key.map(Into::into),
                     total,
-                    more: more.map(|(group, sort)| HomeDestination { group, sort }),
+                    more: more.map(|(group, sort)| HomeDestination {
+                        group,
+                        sort,
+                        view: None,
+                        list: None,
+                    }),
                 });
             }
         };
@@ -720,6 +833,40 @@ impl Page {
                 _ => {}
             }
         }
+        // Pinned lists follow For you, or Continue when For you is hidden.
+        let at = sections
+            .iter()
+            .rposition(|row| matches!(row.id.as_ref(), "for-you" | "watching"))
+            .map_or(0, |n| n + 1);
+        let pinned: Vec<HomeSection> = self
+            .pinned
+            .iter()
+            .filter_map(|row| {
+                let total = count(&row.key);
+                let shown = self
+                    .shelves
+                    .get(&row.key)
+                    .is_some_and(|ids| !ids.is_empty());
+                (total > 0 && shown).then(|| HomeSection {
+                    id: row.key.clone().into(),
+                    title: row.name.clone().into(),
+                    layout: Posters,
+                    shelf: Some(row.key.clone().into()),
+                    total,
+                    more: Some(HomeDestination {
+                        group: "all",
+                        sort: row.smart.unwrap_or("manual"),
+                        view: Some(if row.smart.is_some() {
+                            "smart"
+                        } else {
+                            "saved"
+                        }),
+                        list: Some(row.key.clone()),
+                    }),
+                })
+            })
+            .collect();
+        sections.splice(at..at, pinned);
         let hero = self.shelves["featured"].clone();
         let empty = if self.libraries.is_empty() {
             Some(HomeEmpty::NoGrants)
