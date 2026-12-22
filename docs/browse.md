@@ -273,6 +273,12 @@ The first saved page includes `saved.filters`, `saved.sorts` and `saved.sections
 Use the filter's `more` query when switching groups. It retains the list, scope, facets, direction and random seed.
 Use the section's `shelf` for the grid and the page's `total` for its count.
 The mixed grid includes books and audiobooks. `series` selects TV alone. `tv` includes anime. `anime` selects anime alone.
+A saved season or episode counts with its series in these groups and in `type=shows`.
+`items` includes the parents of each result: the season and series of an episode, and the series of a season.
+Read `number` on the season and episode rows for the season and episode numbers. Read the title and poster from the series row.
+In the list directory and in `saved.filters`, `cover_item_id` names the series of a season or an episode.
+A saved season matches the watch filters through its episodes. It is `watched` when the account finished all of them.
+The TV dashboard's `saved` section also holds saved seasons and episodes.
 The server counts each visible ID once. It returns `404` for another account's list or a lost library grant.
 
 Named list links request `sort=manual`. This preserves the first position of each visible title in the profile.

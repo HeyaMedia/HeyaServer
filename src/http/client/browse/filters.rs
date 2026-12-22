@@ -552,6 +552,11 @@ fn title_files(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], kinds: &[&str]) 
                 LEFT JOIN entities episode ON episode.parent_id=season.id AND episode.available
                 JOIN entity_files m ON m.entity_id=coalesce(episode.id,season.id)
                 WHERE r.kind='series'
+                UNION ALL
+                SELECT r.id,m.file_id FROM scoped r
+                JOIN entities episode ON episode.parent_id=r.id AND episode.available
+                JOIN entity_files m ON m.entity_id=episode.id
+                WHERE r.kind='season'
             ) sources JOIN library_files f ON f.id=sources.file_id AND f.status='ok'
         ), ",
     );

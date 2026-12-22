@@ -78,7 +78,10 @@ pub(super) enum Role {
 impl Role {
     fn accepts(self, kind: &str) -> bool {
         match self {
-            Self::Saved => matches!(kind, "movie" | "series" | "artist" | "book" | "audiobook"),
+            Self::Saved => matches!(
+                kind,
+                "movie" | "series" | "season" | "episode" | "artist" | "book" | "audiobook"
+            ),
             Self::Song => kind == "track",
             Self::Album => kind == "album",
             Self::Artist => kind == "artist",
@@ -262,6 +265,13 @@ impl Media {
             }
             _ => return None,
         };
+        // A feed entry can also have the kind `episode`. Only a TV episode can be saved.
+        if matches!(role, Role::Saved)
+            && found.kind == "episode"
+            && found.parent_kind.as_deref() != Some("season")
+        {
+            return None;
+        }
         role.accepts(&found.kind).then_some(found.id)
     }
 

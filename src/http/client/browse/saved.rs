@@ -2,6 +2,25 @@
 use super::*;
 
 pub(super) const ROOTS: &[&str] = &["movie", "tv", "anime", "artist", "book", "audiobook"];
+
+/// The group of a saved member. A season or an episode belongs with its series.
+pub(super) const KIND: &str = "CASE
+    WHEN b.kind IN ('series','season','episode') THEN
+        CASE WHEN EXISTS (SELECT FROM tv_series s WHERE s.anime AND s.id=CASE b.kind
+            WHEN 'series' THEN b.id WHEN 'season' THEN b.parent_id
+            ELSE (SELECT parent_id FROM entities WHERE id=b.parent_id) END)
+        THEN 'anime' ELSE 'tv' END
+    ELSE b.kind END";
+
+/// The title whose artwork stands for a member `b`: the series of a season or episode.
+macro_rules! cover_id {
+    () => {
+        "CASE b.kind WHEN 'season' THEN b.parent_id
+         WHEN 'episode' THEN (SELECT parent_id FROM entities WHERE id=b.parent_id)
+         ELSE b.id END"
+    };
+}
+pub(super) const COVER: &str = cover_id!();
 const GROUPS: &[(&str, &str, &str)] = &[
     ("movies", "Movies", "movie"),
     ("series", "TV", "tv"),
@@ -226,7 +245,7 @@ impl Page {
             )
             SELECT 'list-'||c.id,c.name,m.n,m.cover,c.total FROM cards c
             CROSS JOIN LATERAL (
-                SELECT count(*) n,(array_agg(b.id ORDER BY a.position,", effective_year!("b"), " DESC NULLS LAST,b.id DESC))[1] AS cover
+                SELECT count(*) n,(array_agg(", cover_id!(), " ORDER BY a.position,", effective_year!("b"), " DESC NULLS LAST,b.id DESC))[1] AS cover
                 FROM (
                     SELECT i.entity_id,min(CASE WHEN c.id IS NOT NULL THEN i.position END) AS position
                     FROM lists l JOIN list_items i ON i.list_id=l.id
@@ -234,7 +253,7 @@ impl Page {
                     GROUP BY i.entity_id
                 ) a JOIN entities b ON b.id=a.entity_id
                 WHERE b.available AND b.library_id=ANY($2)
-                    AND b.kind IN ('movie','series','artist','book','audiobook')
+                    AND b.kind IN ('movie','series','season','episode','artist','book','audiobook')
             ) m ORDER BY c.id IS NOT NULL,lower(c.name),c.id"),
         )
         .bind(user).bind(libs).bind(i64::from(limit)).bind(i64::from(f.offset))

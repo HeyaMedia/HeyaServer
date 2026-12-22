@@ -322,7 +322,9 @@ Named list and playlist IDs accept up to 128 ASCII letters, digits, hyphens, or 
 
 A thumb on an album or artist covers their songs. See [thumbs on albums and artists](sonic.md#thumbs-on-albums-and-artists). Browse and item responses do not carry reactions. Read them from `GET /v1/profile/reactions`.
 
+`saved` accepts movies, series, seasons, TV episodes, artists, books and audiobooks. Send the UUID of the title, also for a season or an episode.
 Named lists accept the same title types as `saved`. Each list keeps its own ordered membership.
+`loved` accepts songs only.
 
 | Preference names | Accepted values |
 | --- | --- |

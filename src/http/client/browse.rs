@@ -363,7 +363,7 @@ impl Page {
         self.totals
             .extend(catalog_totals(pool, libs, copies).await?);
         let counts: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT 'saved_'||CASE WHEN b.kind='series' THEN 'tv' ELSE b.kind END,count(DISTINCT b.id)
+            "SELECT 'saved_'||CASE WHEN b.kind IN ('series','season','episode') THEN 'tv' ELSE b.kind END,count(DISTINCT b.id)
              FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
              WHERE l.account_id=$1 AND l.type='saved' AND b.available AND b.library_id=ANY($2) GROUP BY 1",
         )
@@ -1466,8 +1466,7 @@ fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid]) {
     .push("))");
 }
 
-const UNWATCHED: &str =
-    "h.state IS NULL AND b.kind IN ('movie','series','episode','book','audiobook','track')";
+const UNWATCHED: &str = "h.state IS NULL AND b.kind IN ('movie','series','season','episode','book','audiobook','track')";
 const QUICK_FILTERS: &[(&str, &str)] = &[
     ("unwatched", UNWATCHED),
     ("in_progress", "h.state='in_progress'"),
@@ -1625,6 +1624,17 @@ fn start_history(sql: &mut QueryBuilder<Postgres>, user: Uuid, libs: &[Uuid], ki
         sql.push(
             " UNION ALL SELECT root,CASE WHEN watched=total THEN 'watched' ELSE 'in_progress' END,
             fraction,viewed FROM episode_summary WHERE viewed IS NOT NULL",
+        );
+    }
+    if kinds.contains(&"season") {
+        sql.push(
+            " UNION ALL SELECT s.id,
+            CASE WHEN count(*) FILTER(WHERE a.state='watched')=n.total THEN 'watched' ELSE 'in_progress' END,
+            sum(a.progress)/n.total,max(a.viewed)
+            FROM activity a JOIN entities s ON s.id=a.parent_id AND s.available AND s.kind='season'
+            CROSS JOIN LATERAL (SELECT count(*) total FROM entities e
+                WHERE e.parent_id=s.id AND e.available AND e.kind='episode') n
+            WHERE a.kind='episode' GROUP BY s.id,n.total",
         );
     }
     sql.push(") ");
@@ -1994,6 +2004,9 @@ impl Page {
             selected.retain(|kind| kinds.contains(kind));
             visible.retain(|kind| kinds.contains(kind));
         }
+        if visible.iter().any(|kind| matches!(*kind, "tv" | "anime")) {
+            visible.extend(["season", "episode"]);
+        }
         let sort = f
             .sort
             .as_deref()
@@ -2127,7 +2140,7 @@ impl Page {
         })
         .push("SELECT b.id,");
         if saved {
-            sql.push(BROWSE_KIND).push(" AS kind,");
+            sql.push(saved::KIND).push(" AS kind,");
         }
         // Added goes by what arrived, as the Home rows do.
         if sort == "added" && !saved && home::by_arrival(&selected) {
@@ -2142,7 +2155,9 @@ impl Page {
         if saved && first {
             sql.push(",")
                 .push(YEAR)
-                .push(" IS NOT NULL AS has_year,b.rating IS NOT NULL AS has_rating");
+                .push(" IS NOT NULL AS has_year,b.rating IS NOT NULL AS has_rating,")
+                .push(saved::COVER)
+                .push(" AS art");
         }
         if sequence {
             sql.push(",b.parent_id,tr.disc_number AS disc,tr.track_number AS number");
@@ -2261,7 +2276,7 @@ impl Page {
             sql.push(", (SELECT coalesce(jsonb_agg(g),'[]'::jsonb) FROM (
                 SELECT coalesce(kind,'all') AS kind,count(*) AS total,
                        bool_or(has_year) AS has_year,bool_or(has_rating) AS has_rating,
-                       (array_agg(id ORDER BY sort_key")
+                       (array_agg(art ORDER BY sort_key")
                 .push(order.sql()).push(" NULLS LAST,id").push(order.sql())
                 .push("))[1] AS cover FROM visible GROUP BY GROUPING SETS ((kind),()) HAVING count(*)>0) g)");
         } else {

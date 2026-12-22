@@ -159,7 +159,8 @@ impl DashboardCollection {
 // Each shelf's first page and its later section pages share one query, so
 // their order matches. Every order ends on the item ID.
 
-/// Saved roots, the newest addition first, and how many are saved.
+/// Saved titles, the newest addition first, and how many are saved. Saved
+/// seasons and episodes count with series.
 async fn saved_shelf(
     pool: &PgPool,
     user: Uuid,
@@ -168,6 +169,10 @@ async fn saved_shelf(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<(i64, Vec<Uuid>)> {
+    let mut kinds = roots.to_vec();
+    if roots.contains(&"series") {
+        kinds.extend(["season", "episode"]);
+    }
     sqlx::query_as(
         "WITH kept AS NOT MATERIALIZED (
             SELECT b.id,b.added_at FROM entities b
@@ -178,7 +183,7 @@ async fn saved_shelf(
          FROM kept",
     )
     .bind(libs)
-    .bind(roots)
+    .bind(kinds)
     .bind(user)
     .bind(limit)
     .bind(offset)
