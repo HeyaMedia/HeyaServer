@@ -337,6 +337,52 @@ pub(super) async fn album_fits(
     Ok((!waiting).then_some(false))
 }
 
+/// Whether a record lists tracks and not one of our songs is among them, by
+/// title or by length. An unknown length proves nothing.
+pub(super) async fn none_listed(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    tracks: &[Link],
+) -> sqlx::Result<bool> {
+    if tracks.is_empty() {
+        return Ok(false);
+    }
+    let ours: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT title,duration_ms::bigint FROM entities
+         WHERE parent_id=$1 AND kind='track' AND available",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    // A short title inside a longer one is the same song with another note.
+    let same =
+        |a: &str, b: &str| a == b || a.len() >= 4 && b.contains(a) || b.len() >= 4 && a.contains(b);
+    // Another mix of a song is still a song of this record.
+    let base = |name: &str| {
+        let bare = plain(name.split(['(', '[']).next().unwrap_or_default());
+        if bare.is_empty() { plain(name) } else { bare }
+    };
+    // Titles in two scripts, as "veronica" and "ベロニカ", cannot be compared.
+    let foreign = |name: &str| {
+        name.chars().any(char::is_alphabetic)
+            && !name.chars().any(|c| c.is_alphabetic() && c < '\u{250}')
+    };
+    Ok(!ours.is_empty()
+        && ours.iter().all(|(name, length)| {
+            let title = base(name);
+            // A bonus track is often missing from the listed edition.
+            !name.to_lowercase().contains("bonus")
+                && tracks.iter().all(|track| {
+                    !std::iter::once(&track.title)
+                        .chain(track.titles.values())
+                        .any(|other| foreign(other) != foreign(name) || same(&title, &base(other)))
+                        && length
+                            .zip(track.duration_ms)
+                            .is_some_and(|(a, b)| a.abs_diff(b as i64) > 5_000)
+                })
+        }))
+}
+
 /// The links of one relation, or None for a record that is not published yet.
 async fn listed(client: &Client, id: Uuid, relation: &str) -> anyhow::Result<Option<Vec<Link>>> {
     let mut links = Vec::new();

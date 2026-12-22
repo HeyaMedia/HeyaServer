@@ -874,7 +874,9 @@ pub(super) async fn bind_credited(
          JOIN entity_files x ON x.entity_id=t.id
          JOIN library_files_details d ON d.file_id=x.file_id
            AND d.key='probe_music_tag_musicbrainz_albumartistid'
-         WHERE a.parent_id=$1",
+         WHERE a.parent_id=$1 AND NOT EXISTS (SELECT FROM entities_details r
+             WHERE r.entity_id=$1 AND r.key='musicbrainz_rejected'
+               AND r.value=lower(btrim(d.value)))",
     )
     .bind(job.id)
     .fetch_all(pool)
@@ -1174,6 +1176,10 @@ async fn publish(
         Some(children) => children,
         None => hierarchy::prepare(pool, client, job.id, &edition, cache).await?,
     };
+    // A wrong release ID in the tags: none of our songs is on the record.
+    if job.document_key.is_none() && job.review_choice_key.is_none() && children.tracks_differ() {
+        return super::items::reject_unproven(pool, job).await;
+    }
     let mut doc = serde_json::to_value(&edition)?;
     doc["etag"] = Value::String(etag.to_owned());
     doc["display_links"] = display.clone();

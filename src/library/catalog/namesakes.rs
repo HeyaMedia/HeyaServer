@@ -1,7 +1,7 @@
 //! Artists that share one name. The album artist IDs in the tags tell them
 //! apart.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use sqlx::PgConnection;
@@ -22,6 +22,66 @@ pub(super) struct Namesake {
     pub id: Option<Uuid>,
     /// Its album names another artist than the one that keeps the name.
     pub split: bool,
+}
+
+/// IDs that files give to a name although they are of another artist: an
+/// entry of the name has rejected them, and no entry of the name holds them.
+/// `metadata::wrong_artists` and the album credits record the rejections.
+async fn disregarded(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    names: &[String],
+) -> sqlx::Result<HashSet<(String, Uuid)>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT lower(btrim(e.title)),r.value FROM entities e
+         JOIN entities_details r ON r.entity_id=e.id AND r.key='musicbrainz_rejected'
+         WHERE e.library_id=$1 AND e.kind='artist' AND lower(btrim(e.title))=ANY($2)
+           AND NOT EXISTS (SELECT FROM entities o
+               JOIN entities_details h ON h.entity_id=o.id AND h.key='musicbrainz'
+                 AND lower(h.value)=r.value
+               WHERE o.library_id=$1 AND o.kind='artist'
+                 AND lower(btrim(o.title))=lower(btrim(e.title)))",
+    )
+    .bind(library_id)
+    .bind(names)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(name, id)| Some((name, crate::metadata::tag_mbid(&id)?)))
+        .collect())
+}
+
+/// Take the disregarded IDs off the planned artists, so that a scan does not
+/// bring them back.
+pub(super) async fn disregard(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    plan: &mut Plan,
+) -> Result<()> {
+    let tagged = |item: &super::plan::Item| {
+        let id = item.details.get("musicbrainz")?;
+        Some((
+            item.title.trim().to_lowercase(),
+            crate::metadata::tag_mbid(id)?,
+        ))
+    };
+    let names: Vec<String> = plan
+        .0
+        .values()
+        .filter(|item| item.layout == Layout::Artist)
+        .filter_map(|item| Some(tagged(item)?.0))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let wrong = disregarded(conn, library_id, &names).await?;
+    for item in plan.0.values_mut() {
+        if item.layout == Layout::Artist && tagged(item).is_some_and(|id| wrong.contains(&id)) {
+            item.details.remove("musicbrainz");
+        }
+    }
+    Ok(())
 }
 
 /// Look at every name in `names` whose files carry more than one album artist
@@ -55,6 +115,7 @@ pub(super) async fn load(
     if shared.is_empty() {
         return Ok(found);
     }
+    let wrong = disregarded(conn, library_id, &shared).await?;
     type Row = (
         Uuid,
         Uuid,
@@ -100,19 +161,18 @@ pub(super) async fn load(
     }
     let mut artists: BTreeMap<String, BTreeMap<String, Album>> = BTreeMap::new();
     for (file, root, path, name, title, ids, performers, artist) in rows {
+        let own = |id: &String| {
+            crate::metadata::tag_mbid(id).filter(|id| !wrong.contains(&(name.clone(), *id)))
+        };
+        let album_id = match ids.as_slice() {
+            // A file that lists several IDs credits several artists.
+            [id] => own(id).filter(|id| *id != VARIOUS),
+            _ => None,
+        };
+        let performers: Vec<Uuid> = performers.iter().filter_map(own).collect();
         let album = artists.entry(name).or_default().entry(title).or_default();
-        // A file that lists several IDs credits several artists.
-        if let [id] = ids.as_slice()
-            && let Some(id) = crate::metadata::tag_mbid(id)
-            && id != VARIOUS
-        {
-            album.ids.insert(id);
-        }
-        album.performers.extend(
-            performers
-                .iter()
-                .filter_map(|id| crate::metadata::tag_mbid(id)),
-        );
+        album.ids.extend(album_id);
+        album.performers.extend(performers);
         album.artists.extend(artist);
         album.files.push((file, root, path));
     }

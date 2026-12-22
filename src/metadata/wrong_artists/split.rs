@@ -25,6 +25,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 pub(super) const SOON: Duration = Duration::from_secs(5);
 const AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -33,11 +34,130 @@ const PROOF: usize = 2;
 const HITS: i64 = 50;
 
 /// An artist record.
-pub(super) struct Profile {
+pub(in crate::metadata) struct Profile {
     record: Uuid,
-    mbid: Option<Uuid>,
+    pub(in crate::metadata) mbid: Option<Uuid>,
     ids: BTreeMap<String, String>,
     names: HashSet<String>,
+}
+
+/// The words of a name, without case, accents and punctuation.
+fn words(name: &str) -> Vec<String> {
+    name.nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+        .replace('&', " and ")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The name has Latin letters.
+fn latin(words: &[String]) -> bool {
+    words
+        .iter()
+        .flat_map(|word| word.chars())
+        .any(|c| c.is_alphabetic() && c < '\u{250}')
+}
+
+/// At most one letter apart, as "Travellers" and "Travelers".
+fn near(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if long == short {
+        return true;
+    }
+    if short.len() < 5 || long.len() - short.len() > 1 {
+        return false;
+    }
+    let at = long.iter().zip(&short).take_while(|(a, b)| a == b).count();
+    let rest = if long.len() == short.len() {
+        at + 1
+    } else {
+        at
+    };
+    long.get(at + 1..) == short.get(rest..)
+}
+
+impl Profile {
+    /// Its title or an alias spells this name.
+    pub(in crate::metadata) fn spells(&self, name: &str) -> bool {
+        let ours = words(name).concat();
+        !ours.is_empty() && self.names.iter().any(|n| words(n).concat() == ours)
+    }
+
+    /// Its title or an alias is this name, but for one letter. A name in
+    /// another script says nothing.
+    pub(super) fn close(&self, name: &str) -> bool {
+        let ours = words(name);
+        let mut compared = false;
+        for theirs in self.names.iter().map(|name| words(name)) {
+            if ours.is_empty() || theirs.is_empty() || latin(&theirs) != latin(&ours) {
+                continue;
+            }
+            compared = true;
+            if near(&ours.concat(), &theirs.concat()) {
+                return true;
+            }
+        }
+        !compared
+    }
+
+    /// The record can be of the artist of this name. Only names that are all
+    /// unlike it say otherwise. A name that holds all words of the other is
+    /// like it, as "A feat. B" and "A". A name in another script says nothing.
+    pub(in crate::metadata) fn fits(&self, name: &str) -> bool {
+        let ours = words(name);
+        let within = |a: &[String], b: &[String]| a.iter().all(|word| b.contains(word));
+        let mut compared = false;
+        for theirs in self.names.iter().map(|name| words(name)) {
+            if ours.is_empty() || theirs.is_empty() || latin(&theirs) != latin(&ours) {
+                continue;
+            }
+            compared = true;
+            if within(&ours, &theirs)
+                || within(&theirs, &ours)
+                || near(&ours.concat(), &theirs.concat())
+            {
+                return true;
+            }
+        }
+        !compared
+    }
+}
+
+/// Read an artist record, by its ID here or at MusicBrainz. None means that
+/// the service has no answer yet. An unknown ID gives a record without names.
+pub(in crate::metadata) async fn profile(client: &Client, id: Uuid) -> Option<Profile> {
+    let read = tokio::time::timeout(PATIENCE, client.record(id, None, None));
+    Some(match read.await {
+        Ok(Ok(Read::Found { value, .. })) => {
+            let record = value.record;
+            Profile {
+                record: record.id,
+                mbid: record.ids.get("musicbrainz").and_then(|id| tag_mbid(id)),
+                names: record
+                    .aliases
+                    .iter()
+                    .chain(record.original_title.iter())
+                    .chain([&record.title])
+                    .map(|name| fold(name))
+                    .collect(),
+                ids: record.ids,
+            }
+        }
+        Ok(Err(Error::Service {
+            status: 404 | 410, ..
+        })) => Profile {
+            record: id,
+            mbid: None,
+            ids: BTreeMap::new(),
+            names: HashSet::new(),
+        },
+        _ => return None,
+    })
 }
 
 /// One entry of a discography.
@@ -55,7 +175,7 @@ pub(super) struct Seen {
 }
 
 /// A title without the edition notes that stores add.
-fn title(text: &str) -> String {
+pub(super) fn title(text: &str) -> String {
     let mut text = fold(text);
     loop {
         let cut = [('(', ')'), ('[', ']'), ('（', '）')]
@@ -154,34 +274,7 @@ impl Reader<'_> {
         if self.late() {
             return None;
         }
-        let read = tokio::time::timeout(PATIENCE, self.client.record(id, None, None));
-        let profile = match read.await {
-            Ok(Ok(Read::Found { value, .. })) => {
-                let record = value.record;
-                Profile {
-                    record: record.id,
-                    mbid: record.ids.get("musicbrainz").and_then(|id| tag_mbid(id)),
-                    names: record
-                        .aliases
-                        .iter()
-                        .chain(record.original_title.iter())
-                        .chain([&record.title])
-                        .map(|name| fold(name))
-                        .collect(),
-                    ids: record.ids,
-                }
-            }
-            Ok(Err(Error::Service {
-                status: 404 | 410, ..
-            })) => Profile {
-                record: id,
-                mbid: None,
-                ids: BTreeMap::new(),
-                names: HashSet::new(),
-            },
-            _ => return None,
-        };
-        let profile = Arc::new(profile);
+        let profile = Arc::new(profile(self.client, id).await?);
         self.seen
             .profiles
             .insert(id, (Instant::now() + AGE, profile.clone()));

@@ -281,6 +281,7 @@ async fn apply_batch(
     }
 
     let left = if matches!(kind, Kind::Music) {
+        namesakes::disregard(conn, library_id, &mut plan).await?;
         let chosen = assigned.keys().copied().collect();
         namesakes::apart(conn, library_id, &mut plan, &chosen).await?
     } else {

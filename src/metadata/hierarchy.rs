@@ -94,6 +94,8 @@ struct Scope {
     number: Option<i32>,
     order_choice: Option<String>,
     parent_key: Option<String>,
+    /// No edition of this item is saved.
+    first: bool,
 }
 
 #[derive(Default, Serialize, schemars::JsonSchema)]
@@ -202,9 +204,15 @@ pub(super) struct Prepared {
     order: Option<SeriesOrder>,
     saved_artist_credit: bool,
     guard: Option<guard::Guard>,
+    tracks_differ: bool,
 }
 
 impl Prepared {
+    /// The album's record lists tracks, and no song of ours is one of them.
+    pub(super) fn tracks_differ(&self) -> bool {
+        self.tracks_differ
+    }
+
     pub(super) fn confirms_artist(&self) -> bool {
         self.saved_artist_credit || self.bindings.iter().any(|binding| binding.confirms_artist)
     }
@@ -237,7 +245,7 @@ pub(super) async fn prepare(
         return Ok(Prepared::default());
     }
     let Some(local) = sqlx::query_as::<_,Scope>("SELECT e.kind,e.title,e.year,s.season_number AS number,
-        m.season_order AS order_choice,p.document_key AS parent_key
+        m.season_order AS order_choice,p.document_key AS parent_key,m.document_key IS NULL AS first
         FROM entities e LEFT JOIN tv_seasons s ON s.id=e.id
         LEFT JOIN entity_metadata m ON m.entity_id=e.id LEFT JOIN entity_metadata p ON p.entity_id=e.parent_id
         WHERE e.id=$1 AND e.available").bind(scope).fetch_optional(pool).await? else { return Ok(Prepared::default()); };
@@ -300,7 +308,9 @@ pub(super) async fn prepare(
         }
     }
     // A matched season can still contain files in another provider's order.
-    if children.is_empty() && saved.is_empty() && local.kind != "series" {
+    // A new album shows its tracks even when its songs have their own lookups.
+    let new_album = local.kind == "album" && local.first;
+    if children.is_empty() && saved.is_empty() && local.kind != "series" && !new_album {
         return Ok(Prepared {
             guard,
             ..Prepared::default()
@@ -354,14 +364,16 @@ pub(super) async fn prepare(
         artist_record,
     };
     let mut sources = BTreeSet::new();
-    let links = match read::scope(client, &parent, cache, &mut sources, &children).await {
-        Ok(links) => links,
-        Err(read::Error::Limit | read::Error::Invalid | read::Error::Pending) => {
-            return Ok(Prepared::default());
-        }
-        Err(read::Error::Remote(err)) => return Err(err.into()),
-        Err(read::Error::Changed) => bail!("metadata hierarchy revision changed"),
-    };
+    let mut listed = Vec::new();
+    let links =
+        match read::scope(client, &parent, cache, &mut sources, &children, &mut listed).await {
+            Ok(links) => links,
+            Err(read::Error::Limit | read::Error::Invalid | read::Error::Pending) => {
+                return Ok(Prepared::default());
+            }
+            Err(read::Error::Remote(err)) => return Err(err.into()),
+            Err(read::Error::Changed) => bail!("metadata hierarchy revision changed"),
+        };
     // A season synthesized from TVDB placements must use the same evidence
     // check as its series, even when only the season gets refreshed.
     if matches!(
@@ -388,6 +400,7 @@ pub(super) async fn prepare(
             ..Prepared::default()
         });
     }
+    let tracks_differ = new_album && super::storefront::none_listed(pool, scope, &listed).await?;
     let ids: Vec<_> = children.iter().map(|child| child.id).collect();
     let facts: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT DISTINCT ON (entity_id,key) entity_id,key,value
@@ -588,6 +601,7 @@ pub(super) async fn prepare(
         order,
         saved_artist_credit,
         guard,
+        tracks_differ,
     })
 }
 

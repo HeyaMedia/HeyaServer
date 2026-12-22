@@ -18,7 +18,7 @@ pub(crate) use catalog::{
     retry_aired,
 };
 mod joint_split;
-pub(crate) use joint_split::{republish_albums, split_joint_artist};
+pub(crate) use joint_split::{republish_albums, republish_artist, split_joint_artist};
 
 pub(crate) fn scan_lock(id: uuid::Uuid) -> sqlx::postgres::PgAdvisoryLock {
     sqlx::postgres::PgAdvisoryLock::new(format!("heya:library:{id}"))

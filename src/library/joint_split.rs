@@ -15,6 +15,23 @@ pub(crate) async fn split_joint_artist(
     parts: &[Credited],
 ) -> Result<()> {
     let mut conn = pool.acquire().await?;
+    let entries = of_artist(&mut conn, artist).await?;
+    catalog::split_artist(&mut conn, library, artist, parts, &entries).await
+}
+
+/// Publish the songs of an artist again, after what its tags say about it
+/// changed.
+pub(crate) async fn republish_artist(pool: &PgPool, library: Uuid, artist: Uuid) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let entries = of_artist(&mut conn, artist).await?;
+    catalog::republish(&mut conn, library, &entries).await
+}
+
+/// The parsed files of an artist's albums and songs.
+async fn of_artist(
+    conn: &mut PgConnection,
+    artist: Uuid,
+) -> Result<Vec<(Uuid, Option<parse::Entry>)>> {
     let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "WITH songs AS (
              SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
@@ -30,8 +47,7 @@ pub(crate) async fn split_joint_artist(
     .bind(artist)
     .fetch_all(&mut *conn)
     .await?;
-    let entries = read(&mut conn, files).await?;
-    catalog::split_artist(&mut conn, library, artist, parts, &entries).await
+    read(conn, files).await
 }
 
 /// Publish the songs of these albums again, after their artist changed.

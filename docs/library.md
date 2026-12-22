@@ -230,6 +230,16 @@ The artist moves to the credited artist only if all of these are true:
 
 Heya keeps the wrong ID as `musicbrainz_rejected`, so a later scan does not restore it. An artist that an administrator chose never changes.
 
+A tagged ID can also belong to an artist with a wholly other name, such as a guest's ID on the album artist.
+Heya compares the name with the record's title, original title and aliases. Accents, punctuation and one letter do not count.
+A name in another script decides nothing.
+If one name only holds all words of the other one, a matched album or song must be by that record.
+The record must credit it, or list it in its discography.
+If no name is alike, or that support is missing, Heya rejects the ID. The files go to the artist that keeps the name, or that artist is matched by name.
+Heya takes another tagged ID from its files only if that record spells the name.
+If another entry of this name has that ID, the albums move to that entry.
+A split of a joint credit pairs each ID with the name that its record spells, whatever the tag order.
+
 #### Two artists in one entry
 
 One entry can hold the albums of two artists with the same name. The bound artist and the other artist must both be on MusicBrainz, under different IDs.
@@ -252,6 +262,12 @@ An artist without a match is bound to the record that its matched albums credit.
 An artist with two such records, a joint credit or another name stays in review. A tagged ID that the record does not have also keeps it there.
 
 These checks run beside the metadata consumer. Heya keeps the credits of an album record as `artist_credits` and reads them once.
+
+#### A wrong release ID in the tags
+
+When an album first binds, Heya reads the tracks of its record. It leaves the album for review with `album_tracks_differ` if no song agrees with any track.
+A song agrees by its title, or by a length within five seconds. An unknown length counts as agreement.
+Titles in two scripts and songs marked as bonus tracks decide nothing.
 
 #### Names and release folders
 

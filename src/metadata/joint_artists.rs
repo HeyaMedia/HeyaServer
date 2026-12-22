@@ -3,7 +3,7 @@
 //! the file tags or the matched credit separate it with MusicBrainz IDs, or
 //! every part is a known artist. A known combined name always stays whole.
 
-use super::work::ACTIVE_LIBRARIES;
+use super::{work::ACTIVE_LIBRARIES, wrong_artists};
 use crate::library::{Credited, alike, arrange, artist_key, is_joint, pieces};
 use anyhow::Result;
 use futures_util::{StreamExt, stream};
@@ -94,8 +94,14 @@ async fn in_library(pool: &PgPool, library: Uuid, name: &str) -> Result<Option<O
     .map(|(_, mbid, _)| mbid.as_deref().and_then(super::tag_mbid)))
 }
 
-/// Separate MusicBrainz artist IDs in the tags of the files.
-async fn tagged(pool: &PgPool, tracks: &[Uuid], credit: &str) -> Result<Option<Vec<Credited>>> {
+/// Separate MusicBrainz artist IDs in the tags of the files. None while the
+/// record of an ID is still being read.
+async fn tagged(
+    pool: &PgPool,
+    client: &Client,
+    tracks: &[Uuid],
+    credit: &str,
+) -> Result<Option<Option<Vec<Credited>>>> {
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT d.file_id,substr(d.key,17),btrim(d.value) FROM entity_files x
          JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
@@ -126,6 +132,7 @@ async fn tagged(pool: &PgPool, tracks: &[Uuid], credit: &str) -> Result<Option<V
             .push(value);
     }
     let mut result: Option<Vec<Credited>> = None;
+    let mut records = HashMap::new();
     for tags in files.values() {
         let list = |tag: &str| tags.get(tag).map_or(&[][..], Vec::as_slice);
         for (name, names, ids) in [
@@ -148,22 +155,54 @@ async fn tagged(pool: &PgPool, tracks: &[Uuid], credit: &str) -> Result<Option<V
             if ids.len() < 2 || distinct.len() != ids.len() || names.len() != ids.len() {
                 continue;
             }
-            let pairs: Vec<_> = names
+            // The two tags can list the artists in different orders, so an ID
+            // goes to the name that its record spells. An ID that spells none
+            // of the names says nothing.
+            for &id in &ids {
+                if !records.contains_key(&id) {
+                    let Some(found) = wrong_artists::profile(client, id).await else {
+                        return Ok(None);
+                    };
+                    records.insert(id, found);
+                }
+            }
+            let mut pairs: Vec<(String, Option<Uuid>)> = names
                 .iter()
-                .cloned()
-                .zip(ids.into_iter().map(Some))
+                .map(|name| {
+                    let mut own = ids.iter().filter(|id| records[*id].spells(name));
+                    let id = own.next().copied().filter(|_| own.next().is_none());
+                    (name.clone(), id)
+                })
                 .collect();
+            let taken: Vec<_> = pairs.iter().filter_map(|pair| pair.1).collect();
+            for pair in &mut pairs {
+                pair.1 = pair
+                    .1
+                    .filter(|id| taken.iter().filter(|other| *other == id).count() == 1);
+            }
+            if pairs.iter().all(|pair| pair.1.is_none()) {
+                continue;
+            }
             let Some(found) = arrange(credit, &pairs) else {
                 continue;
             };
-            let ids = |parts: &[Credited]| parts.iter().map(|p| p.mbid).collect::<BTreeSet<_>>();
-            if result.as_ref().is_some_and(|r| ids(r) != ids(&found)) {
-                return Ok(None);
+            let Some(saved) = &mut result else {
+                result = Some(found);
+                continue;
+            };
+            // Files can complete each other, but not disagree.
+            if saved.len() != found.len() {
+                return Ok(Some(None));
             }
-            result = Some(found);
+            for (part, other) in saved.iter_mut().zip(found) {
+                if part.mbid.zip(other.mbid).is_some_and(|(a, b)| a != b) {
+                    return Ok(Some(None));
+                }
+                part.mbid = part.mbid.or(other.mbid);
+            }
         }
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 /// The artist credit of a matched recording or release.
@@ -383,6 +422,8 @@ async fn decide(
     pool: &PgPool,
     client: &Client,
     artist: &Candidate,
+    // Set when the record of a tagged ID is still being read.
+    waiting: &mut bool,
 ) -> Result<Option<(Vec<Credited>, &'static str)>> {
     let credit = artist.title.trim();
     let matched: bool = sqlx::query_scalar(
@@ -410,7 +451,11 @@ async fn decide(
     .bind(&tracks)
     .fetch_all(pool)
     .await?;
-    let (parts, evidence) = if let Some(parts) = tagged(pool, &tracks, credit).await? {
+    let Some(by_tags) = tagged(pool, client, &tracks, credit).await? else {
+        *waiting = true;
+        return Ok(None);
+    };
+    let (parts, evidence) = if let Some(parts) = by_tags {
         (parts, "tags")
     } else if !artist.settled {
         // Only a guest needs no matched song.
@@ -494,11 +539,13 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
     let mut decisions = stream::iter(due)
         .take_while(|_| std::future::ready(now.elapsed() <= BUDGET))
         .map(|artist| async move {
-            let decided = tokio::time::timeout(PATIENCE, decide(pool, client, &artist)).await;
-            (artist, decided)
+            let mut waiting = false;
+            let decided =
+                tokio::time::timeout(PATIENCE, decide(pool, client, &artist, &mut waiting)).await;
+            (artist, waiting, decided)
         })
         .buffer_unordered(AT_ONCE);
-    while let Some((artist, decided)) = decisions.next().await {
+    while let Some((artist, waiting, decided)) = decisions.next().await {
         let again = match decided {
             Ok(Ok(Some((parts, evidence)))) => {
                 let names: Vec<_> = parts.iter().map(|p| p.name.as_str()).collect();
@@ -511,7 +558,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                 }
                 AGE
             }
-            Ok(Ok(None)) if artist.settled => AGE,
+            Ok(Ok(None)) if artist.settled && !waiting => AGE,
             // Its songs are still being matched, or the service was too slow.
             Ok(Ok(None)) | Err(_) => SOON,
             // The service can be restarting or busy.

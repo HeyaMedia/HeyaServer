@@ -1,7 +1,8 @@
 //! Move an artist that a wrong tag bound to another artist of the same name.
 //! The credits of the matched albums decide. A wrong match is worse than none,
 //! so mixed or thin evidence changes nothing, and an administrator's choice
-//! stays. `split` handles an entry that holds the work of two such artists, and
+//! stays. `split` handles an entry that holds the work of two such artists,
+//! `foreign` one whose tagged ID is of an artist with another name, and
 //! `unmatched` an artist that only its albums can identify.
 //!
 //! The pass runs beside the metadata consumer, so matching does not wait for
@@ -9,8 +10,11 @@
 //! `artist_credits`, and looks at an artist again only when its albums or their
 //! matches changed.
 
+mod foreign;
 mod split;
 mod unmatched;
+
+pub(super) use split::profile;
 
 use super::{
     PROVIDER_ORDINAL, hierarchy,
@@ -73,6 +77,7 @@ pub(super) struct Fill {
 enum Check {
     Whole,
     Albums,
+    Foreign,
     Unmatched,
 }
 
@@ -303,6 +308,7 @@ pub(super) async fn pass(
     state.down = false;
     let until = now + BUDGET;
     whole(pool, client, state, cache, until).await?;
+    foreign::pass(pool, client, state, until).await?;
     // It has few albums to read, so it goes before the longer checks.
     unmatched::pass(pool, client, state, cache, until).await?;
     split::pass(pool, client, state, cache, until).await?;

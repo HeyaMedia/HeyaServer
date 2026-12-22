@@ -307,6 +307,7 @@ impl Reader<'_> {
         parent: &Parent,
         cache: &mut EditionCache,
         children: &[Child],
+        listed: &mut Vec<Link>,
     ) -> Result<Vec<Link>, Error> {
         let links = self.links(parent.entity_id, &["release"]).await?;
         let claim = parent.ids.get("musicbrainz_release");
@@ -328,6 +329,9 @@ impl Reader<'_> {
         if claim.is_some() && editions.len() != 1 {
             return Ok(vec![]);
         }
+        // A choice among editions leaves some of the record's tracks out.
+        let mut whole = editions.len() <= MAX_EDITIONS;
+        let mut all = Vec::new();
         if editions.len() > MAX_EDITIONS {
             let saved = match parent.artist_id {
                 Some(artist) => cache.saved(self.client, artist, parent.entity_id).await?,
@@ -379,6 +383,8 @@ impl Reader<'_> {
             if list.is_empty() && compare {
                 return Ok(Vec::new());
             }
+            whole &= !list.is_empty();
+            all.extend(list.iter().cloned());
             if list.is_empty() || (compare && !resolve::same_edition(parent, children, &list)) {
                 continue;
             }
@@ -400,6 +406,9 @@ impl Reader<'_> {
             } else {
                 tracks = Some(list);
             }
+        }
+        if whole {
+            *listed = all;
         }
         Ok(tracks.unwrap_or_default())
     }
@@ -470,6 +479,8 @@ pub(super) async fn scope(
     cache: &mut EditionCache,
     sources: &mut BTreeSet<Uuid>,
     children: &[Child],
+    // Every track of an album's record, when all of it could be read.
+    listed: &mut Vec<Link>,
 ) -> Result<Vec<Link>, Error> {
     let mut reader = Reader {
         client,
@@ -499,10 +510,15 @@ pub(super) async fn scope(
         {
             &["track", "store_track"]
         }
-        ("album", Detail::ReleaseGroup(_)) => return reader.group(parent, cache, children).await,
+        ("album", Detail::ReleaseGroup(_)) => {
+            return reader.group(parent, cache, children, listed).await;
+        }
         _ => return Err(Error::Invalid),
     };
     let mut links = reader.links(parent.entity_id, relations).await?;
+    if parent.kind == "album" {
+        listed.clone_from(&links);
+    }
     if matches!(parent.kind.as_str(), "anime" | "tv")
         && (parent.record.ids.contains_key("tvdb")
             || links

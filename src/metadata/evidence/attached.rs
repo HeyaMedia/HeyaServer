@@ -119,7 +119,11 @@ pub(crate) async fn performer(pool: &sqlx::PgPool, id: Uuid) -> sqlx::Result<Opt
          JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND NOT f.rescan_needed
          JOIN library_files_details artist ON artist.file_id=f.id AND artist.key='probe_music_tag_artist'
          JOIN library_files_details mb ON mb.file_id=f.id AND mb.key='probe_music_tag_musicbrainz_artistid'
-         WHERE c.artist_id=$1 AND c.role='performer' LIMIT 2",
+         WHERE c.artist_id=$1 AND c.role='performer'
+           -- A tag that proved wrong says nothing.
+           AND NOT EXISTS (SELECT FROM entities_details r WHERE r.entity_id=a.id
+               AND r.key='musicbrainz_rejected' AND r.value=lower(mb.value))
+         LIMIT 2",
     ).bind(id).fetch_all(pool).await?;
     let [(artist, tag, raw)] = rows.as_slice() else {
         return Ok(None);
