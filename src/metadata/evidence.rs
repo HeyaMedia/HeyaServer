@@ -127,22 +127,39 @@ fn album_key(title: &str) -> String {
     name_key(&format!("{}{tail}", &lower[..at]))
 }
 
+/// The text before the source tag that ends a rip's title: "X WEB", "X [CDM]"
+/// or "X-Promo CDS". Brackets mark a tag in any spelling. Without them only
+/// capitals do.
+fn cut_tag(title: &str) -> Option<&str> {
+    let title = title.trim();
+    if let Some(inner) = title.strip_suffix([')', ']'])
+        && let Some((head, tag)) = inner.rsplit_once(['(', '['])
+    {
+        return source_tag(&tag.trim().to_ascii_uppercase()).then(|| head.trim_end());
+    }
+    let (head, tag) = title.rsplit_once([' ', '-'])?;
+    source_tag(tag).then(|| head.trim_end_matches([' ', '-']))
+}
+
+fn source_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "WEB" | "CDS" | "CDM" | "CDR" | "VLS" | "VINYL" | "PROMO CDS" | "PROMO CDM"
+    )
+}
+
 /// Other readings of an album title that ends in the source tag of a rip:
 /// "X EP WEB" reads "X EP" and then "X". A title can truly end in such a
 /// word, so a caller tries the untouched title first.
 pub(super) fn untagged(title: &str) -> Vec<&str> {
-    let Some((head, tag)) = title.trim().rsplit_once(' ') else {
+    let Some(head) = cut_tag(title).filter(|head| !head.is_empty()) else {
         return Vec::new();
     };
-    if !matches!(tag, "WEB" | "CDS" | "CDM" | "CDR" | "VINYL") {
-        return Vec::new();
-    }
-    let head = head.trim_end();
     let mut readings = vec![head];
-    if let Some((short, last)) = head.rsplit_once(' ')
-        && last.eq_ignore_ascii_case("ep")
+    if let Some((short, last)) = head.rsplit_once([' ', '-'])
+        && (last.eq_ignore_ascii_case("ep") || last.eq_ignore_ascii_case("promo"))
     {
-        readings.push(short.trim_end());
+        readings.push(short.trim_end_matches([' ', '-']));
     }
     readings
 }
