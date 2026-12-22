@@ -6,7 +6,7 @@ const MAX_LABEL_BYTES: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum MusicLabelKind {
+pub(super) enum MusicLabelKind {
     Genre,
     Mood,
     Style,
@@ -94,7 +94,7 @@ pub(super) async fn build_mix(
     Ok(Json(ids))
 }
 
-fn label_key(value: &str) -> String {
+pub(super) fn label_key(value: &str) -> String {
     value.trim().to_lowercase()
 }
 
@@ -194,7 +194,7 @@ async fn for_item(
     Ok(queue)
 }
 
-async fn item_tracks(
+pub(super) async fn item_tracks(
     conn: &mut PgConnection,
     id: Uuid,
     kind: search::Kind,
@@ -236,7 +236,7 @@ async fn for_label(
     let expected = label_key(value);
     let mut ids = sample(conn, user, "track", 24, false).await?;
     if kind == MusicLabelKind::Genre {
-        ids.extend(genre_tracks(conn, user, value.trim()).await?);
+        ids.extend(genre_tracks(conn, user, value.trim(), 256).await?);
         ids.sort_unstable();
         ids.dedup();
     }
@@ -270,15 +270,16 @@ async fn for_label(
 }
 
 /// Exact genre values can also seed a mix outside the title sample.
-async fn genre_tracks(
+pub(super) async fn genre_tracks(
     conn: &mut PgConnection,
     user: Uuid,
     genre: &str,
+    matches: i64,
 ) -> Result<Vec<Uuid>, ApiError> {
     Ok(sqlx::query_scalar(
         "WITH indexed AS MATERIALIZED (
              SELECT entity_id FROM entities_details WHERE key = 'genre' AND value = $2
-               AND octet_length(value) <= 2500 ORDER BY entity_id LIMIT 256
+               AND octet_length(value) <= 2500 ORDER BY entity_id LIMIT $3
          ), granted AS MATERIALIZED (
              SELECT e.id, e.kind FROM indexed d JOIN entities e ON e.id = d.entity_id AND e.available
              JOIN library_access g ON g.library_id = e.library_id AND g.account_id = $1
@@ -294,7 +295,7 @@ async fn genre_tracks(
              SELECT id FROM entities WHERE parent_id = a.id AND kind = 'track' AND available
              ORDER BY id LIMIT 12
          ) t",
-    ).bind(user).bind(genre).fetch_all(conn).await?)
+    ).bind(user).bind(genre).bind(matches).fetch_all(conn).await?)
 }
 
 async fn label_sample(conn: &mut PgConnection, user: Uuid) -> Result<Vec<mixes::Track>, ApiError> {
@@ -302,7 +303,7 @@ async fn label_sample(conn: &mut PgConnection, user: Uuid) -> Result<Vec<mixes::
     mixes::tracks(conn, user, &ids).await
 }
 
-async fn labels<T: std::borrow::Borrow<mixes::Track>>(
+pub(super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
     conn: &mut PgConnection,
     items: &[T],
     kind: Option<MusicLabelKind>,

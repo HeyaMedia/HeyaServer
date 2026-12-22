@@ -35,9 +35,7 @@ macro_rules! ranked_shows {
                 WHERE s.kind='season' AND s.available AND s.library_id=ANY($1)
                 GROUP BY s.parent_id
              ), ranked AS MATERIALIZED (
-                SELECT b.id,b.library_id,coalesce(a.at,b.added_at) AS at,",
-            effective_year!("b"),
-            " AS year,
+                SELECT b.id,b.library_id,coalesce(a.at,b.added_at) AS at,
                     EXISTS(SELECT FROM tv_series t WHERE t.id=b.id AND t.anime) AS anime
                 FROM entities b LEFT JOIN arrived a ON a.id=b.id
                 WHERE b.available AND b.kind='series' AND b.library_id=ANY($1) AND b.id<>ALL($2)
@@ -56,7 +54,7 @@ pub(super) async fn recent_shows(
 ) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(concat!(
         ranked_shows!(),
-        "SELECT id FROM ranked ORDER BY at DESC,year DESC NULLS LAST,id LIMIT $3 OFFSET $4"
+        "SELECT id FROM ranked ORDER BY at DESC,id DESC LIMIT $3 OFFSET $4"
     ))
     .bind(libs)
     .bind(hidden)
@@ -77,7 +75,7 @@ pub(super) async fn recent_shows_by_library(
     sqlx::query_scalar(concat!(
         ranked_shows!(),
         "SELECT ARRAY(SELECT id FROM ranked r WHERE r.library_id=l.id
-            ORDER BY at DESC,year DESC NULLS LAST,id LIMIT $3 OFFSET $4)
+            ORDER BY at DESC,id DESC LIMIT $3 OFFSET $4)
          FROM unnest($1::uuid[]) WITH ORDINALITY l(id,n) ORDER BY n"
     ))
     .bind(ids)
@@ -106,7 +104,7 @@ async fn recent_artists(
             WHERE b.available AND b.id<>ALL($2)
          )
          SELECT (SELECT count(*) FROM shown),
-            ARRAY(SELECT id FROM shown ORDER BY at DESC,id LIMIT $3 OFFSET $4)",
+            ARRAY(SELECT id FROM shown ORDER BY at DESC,id DESC LIMIT $3 OFFSET $4)",
     )
     .bind(libs)
     .bind(hidden)
@@ -114,6 +112,34 @@ async fn recent_artists(
     .bind(offset)
     .fetch_one(pool)
     .await
+}
+
+/// Whether a library list holds titles that are as new as their contents.
+pub(super) fn by_arrival(kinds: &[&str]) -> bool {
+    kinds
+        .iter()
+        .any(|kind| matches!(*kind, "tv" | "anime" | "artist"))
+}
+
+/// The library list's Added key for the root `b`, in the order of the Home
+/// rows: a show by its newest episode, an artist by their newest album. An
+/// artist without an album of their own comes last in either direction.
+pub(super) fn arrival_key(sql: &mut QueryBuilder<Postgres>, order: Direction, hidden: &[Uuid]) {
+    sql.push(
+        "CASE b.kind WHEN 'series' THEN coalesce((SELECT max(n.added_at) FROM entities s
+            CROSS JOIN LATERAL (SELECT e.added_at FROM entities e
+                WHERE e.parent_id=s.id AND e.kind='episode' AND e.available
+                ORDER BY e.id DESC LIMIT 1) n
+            WHERE s.parent_id=b.id AND s.kind='season' AND s.available),b.added_at)
+         WHEN 'artist' THEN coalesce((SELECT max(r.added_at) FROM entities r
+            WHERE r.parent_id=b.id AND r.kind='album' AND r.available AND r.id<>ALL(",
+    )
+    .push_bind(hidden.to_vec())
+    .push(match order {
+        Direction::Asc => ")),'infinity')",
+        Direction::Desc => ")),'-infinity')",
+    })
+    .push(" ELSE b.added_at END");
 }
 
 /// Unstarted movies and shows that match the account's recent genres, after
@@ -189,7 +215,7 @@ pub(super) async fn newest(
         let found: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
             ranked_shows!(),
             "SELECT k,ARRAY(SELECT id FROM ranked WHERE anime=(k='anime')
-                ORDER BY at DESC,year DESC NULLS LAST,id LIMIT $3 OFFSET $4)
+                ORDER BY at DESC,id DESC LIMIT $3 OFFSET $4)
              FROM unnest($5::text[]) k"
         ))
         .bind(libs)
@@ -324,6 +350,37 @@ impl Page {
         Ok(())
     }
 
+    /// The newest shows: all of them and each TV library's own shelf.
+    pub(super) async fn home_shows(
+        &mut self,
+        pool: &PgPool,
+        libs: &[Uuid],
+        hidden: &[Uuid],
+    ) -> sqlx::Result<()> {
+        let keys: Vec<String> = std::iter::once("shows".into())
+            .chain(
+                self.libraries
+                    .iter()
+                    .filter(|l| libs.contains(&l.id) && matches!(l.kind.as_str(), "tv" | "anime"))
+                    .take(36)
+                    .map(|l| l.id.to_string()),
+            )
+            .collect();
+        let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
+            ranked_shows!(),
+            "SELECT k,ARRAY(SELECT id FROM ranked r WHERE k='shows' OR r.library_id::text=k
+                ORDER BY at DESC,id DESC LIMIT CASE k WHEN 'shows' THEN 16 ELSE 12 END)
+             FROM unnest($3::text[]) k"
+        ))
+        .bind(libs)
+        .bind(hidden)
+        .bind(keys)
+        .fetch_all(pool)
+        .await?;
+        self.shelves.extend(rows);
+        Ok(())
+    }
+
     /// Say what is new in each show on a recently added shelf.
     pub(super) async fn mark_arrivals(
         &mut self,
@@ -336,9 +393,13 @@ impl Page {
         let library = |id: &str| id == "recent" || id.starts_with("library-");
         let tv = f.group.as_deref() == Some("tv");
         let shelves: Vec<&Vec<Uuid>> = match f.view {
-            View::Home if section.is_none() => ["tv", "anime"]
+            View::Home if section.is_none() => self
+                .shelves
                 .iter()
-                .filter_map(|key| self.shelves.get(*key))
+                .filter(|(key, _)| {
+                    matches!(key.as_str(), "tv" | "anime" | "shows") || Uuid::parse_str(key).is_ok()
+                })
+                .map(|(_, ids)| ids)
                 .collect(),
             View::Home if matches!(section, Some("series" | "anime")) => {
                 self.shelves.get("results").into_iter().collect()

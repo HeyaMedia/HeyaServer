@@ -39,6 +39,52 @@ impl Choices {
     }
 }
 
+impl Choices {
+    /// The language settings that a switch asks to keep: only what differs from
+    /// the tracks that were playing. `asked` uses -1 for subtitles off.
+    pub(super) fn picked(
+        &self,
+        before: (Option<i32>, Option<i32>),
+        asked: (Option<i32>, Option<i32>),
+    ) -> Vec<(&'static str, String)> {
+        let mut picked = Vec::new();
+        if asked.0.is_some()
+            && asked.0 != before.0
+            && let Some(track) = self.audio_tracks.iter().find(|t| t.selected)
+            // A commentary is for one viewing, not for every later episode.
+            && !track.commentary
+        {
+            if track.language != "und" {
+                picked.push(("audio_language", track.language.clone()));
+            }
+            let commentary = |t: &Track| Some(t.id) == before.0 && t.commentary;
+            if self.audio_tracks.iter().any(commentary) {
+                picked.push(("audio_commentary", "false".to_owned()));
+            }
+        }
+        // Deleting the download that was showing is not a wish for no subtitles.
+        let deleted = before.1.is_some_and(|id| {
+            downloads::gone(id) && !self.subtitle_tracks.iter().any(|t| t.id == id)
+        });
+        if let Some(id) = asked.1
+            && id != before.1.unwrap_or(-1)
+            && !deleted
+        {
+            let value = match self.subtitle_tracks.iter().find(|t| t.selected) {
+                None => Some("off".to_owned()),
+                Some(track) if track.forced => Some("forced".to_owned()),
+                Some(track) => (track.language != "und").then(|| track.language.clone()),
+            };
+            if let Some(value) = value {
+                picked.push(("subtitles", value));
+                // A picked subtitle also shows when the audio has its language.
+                picked.push(("subtitles_foreign_only", "false".to_owned()));
+            }
+        }
+        picked
+    }
+}
+
 #[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackTrack")]
 pub(super) struct Track {

@@ -96,6 +96,71 @@ Add `"not": true` to a rule to pick the other songs. Disliked songs never appear
 Without a `sort`, a list with a sound rule puts the closest songs first. Other lists start with the newest.
 Heya does not store rules yet. The client sends them with each read.
 
+### Mix builder
+
+Send `POST /v1/music/mix/preview` to get an ordered list of songs from one to ten seeds. The server stores nothing.
+
+```json
+{
+  "seeds": [{"kind": "track", "id": "UUID"}, {"kind": "genre", "value": "jazz"}],
+  "songs": 30,
+  "exclude": {"artists": ["UUID"], "genres": ["pop"]},
+  "shuffle_seed": 7
+}
+```
+
+| Request field | Rule |
+| --- | --- |
+| `seeds` | `track`, `album` or `artist` with `id`, or `genre` with `value`. The kinds may differ. |
+| `songs` | 1 to 500 songs. The default is 50. |
+| `minutes` | 1 to 1,440 minutes, instead of `songs`. The list stops at 500 songs. |
+| `exclude` | Optional `tracks`, `albums` and `artists` IDs, and `genres` names. |
+| `shuffle_seed` | A 32-bit number. The default is 0. |
+
+The same request gives the same list while the library and the account's marks are unchanged.
+Disliked songs never appear. Each recording appears once.
+
+| Response field | Meaning |
+| --- | --- |
+| `songs` | IDs in playing order, each with `duration_ms` and `reason` |
+| `items` | [Item fields](#item-fields) of the songs, their albums and their artists |
+| `duration_ms` | Total length of the list |
+| `complete` | False when the library ran out before the requested length |
+| `analysis` | `sound`, `partial` or `metadata`: how many seeds had sonic analysis |
+| `seeds` | For each seed, `sound` and the number of `songs` it brought |
+
+`reason.seed` is the position of the seed in the request, from zero.
+
+| `reason.match` | The song |
+| --- | --- |
+| `seed` | Is the seed song |
+| `seed_album`, `seed_artist` | Is from the seed album or artist |
+| `sound` | Sounds like the seed |
+| `same_artist` | Is by the artist of the seed song or album |
+| `related_artist` | Is by an artist who shares a performer credit with the seed's artist |
+| `genre` | Has the seed genre, or a main genre of the seed |
+
+#### Order
+
+Sound similarity leads for songs, albums and artists. A genre seed starts with songs of that genre.
+Metadata adds songs when a seed has no analysis or too few close songs.
+The seeds take turns. A song near several seeds counts for the seed that ranks it best.
+A list takes one song from each seed song. Seed albums and artists share about a quarter of the list.
+They give more when nothing else is left.
+An artist plays at most twice in a row. Songs under 1 minute or over 20 minutes are left out, except seed songs.
+A `minutes` list ends at the song that lands closest to the length.
+
+#### Save and play
+
+Use the song IDs in their order with these [profile operations](profile.md). Both take up to 500 IDs.
+
+| Task | Request | Body |
+| --- | --- | --- |
+| Save a playlist | `POST /v1/profile/playlists/ops` | `{"op":"create","op_id":…,"name":…,"items":[…]}` |
+| Play now | `POST /v1/profile/queue/ops` | `{"op":"replace","op_id":…,"expected_revision":…,"items":[…],"index":0}` |
+| Play next | `POST /v1/profile/queue/ops` | `{"op":"insert_next","op_id":…,"expected_current":…,"items":[…]}` |
+| Add to the queue | `POST /v1/profile/queue/ops` | `{"op":"append","op_id":…,"items":[…]}` |
+
 ### Search
 
 Send `view=search` and the search text in `q`. An empty query or punctuation alone returns no matches.
@@ -469,6 +534,7 @@ Each row holds its first page. Read later items with [section pages](#section-pa
 
 ### What is new in a show
 
+The library sorted by `added` uses the same order. An artist without an album comes last.
 Shows on Home and on the `tv` dashboard's Recently added rows are ordered by their newest episode.
 There, an item can carry `recently_added`. Episodes added less than 12 hours apart count as one addition.
 
@@ -536,7 +602,9 @@ Show a repeated ID once.
 | Section | Order |
 | --- | --- |
 | `watching`, `reading`, `listening` | Latest qualifying activity |
-| Home `movies`, `series`, `anime`, `albums`, `books`, `audiobooks` | Newest addition, then newest year |
+| Home `movies`, `albums`, `books`, `audiobooks` | Newest addition, then newest year |
+| Home `series`, `anime` | Newest episode |
+| Home `artists` | Newest album |
 | Home `top-rated` | Highest rating |
 | Dashboard `recent`, `audiobooks`, `saved`, `saved-audiobooks`, `library-UUID` | Newest addition, with descending IDs |
 | Dashboard `suggested` or `top-rated` | Highest rating, then newest addition |

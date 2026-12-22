@@ -441,6 +441,7 @@ async fn switch_tracks(
     let current = active(&pool, &session, id).await?;
     discard(id);
     let consecutive = current.state.consecutive;
+    let (item, before) = (current.state.item_id, current.state.selected_tracks);
     let mut request = current.state.replay();
     request.profile.allow_quality_fallback = true;
     if current.plan.reasons.iter().any(|r| r == "decoder_failed") {
@@ -492,6 +493,14 @@ async fn switch_tracks(
             .await?;
         (replacement.choices.clone(), Some(replacement))
     };
+    let picked = choices.picked(before, (input.audio_track, input.subtitle_track));
+    // The tracks have switched; a choice that cannot be saved must not undo that.
+    if languages::remember(&pool, session.user, item, picked)
+        .await
+        .is_err()
+    {
+        tracing::warn!(%item, "could not keep the track choice");
+    }
     Ok(Json(Switched {
         reused,
         plan,

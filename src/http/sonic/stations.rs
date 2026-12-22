@@ -1,3 +1,4 @@
+mod builder;
 mod seeds;
 
 use std::collections::{BTreeMap, HashSet};
@@ -31,6 +32,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Music")
                     .summary("Generate a radio queue from a catalog item or music label")
                     .response::<200, Json<Vec<Uuid>>>()
+                    .response::<400, Json<super::super::Problem>>()
+                    .response::<404, Json<super::super::Problem>>()
+                    .response::<429, Json<super::super::Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/music/mix/preview",
+            post_with(builder::preview, |op| {
+                protected(op)
+                    .id("previewMusicMix")
+                    .tag("Music")
+                    .summary("Preview a mix from up to ten seeds, to save or play")
+                    .response::<200, Json<builder::MixPreview>>()
                     .response::<400, Json<super::super::Problem>>()
                     .response::<404, Json<super::super::Problem>>()
                     .response::<429, Json<super::super::Problem>>()

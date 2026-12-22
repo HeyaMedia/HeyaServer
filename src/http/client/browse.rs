@@ -377,20 +377,13 @@ impl Page {
         let newest = home::newest(pool, libs, kinds, copies.hidden(), 0, 16).await?;
         self.shelves.extend(newest);
         self.home_picks(pool, user, libs, copies).await?;
-        let shows = sqlx::query_scalar(concat!(
-            "SELECT b.id FROM entities b WHERE b.available AND b.kind='series' AND b.library_id=ANY($1)
-             ORDER BY b.added_at DESC,", effective_year!("b"), " DESC NULLS LAST,b.id LIMIT 16"
-        ))
-        .bind(libs)
-        .fetch_all(pool)
-        .await?;
-        self.put("shows", shows);
+        self.home_shows(pool, libs, copies.hidden()).await?;
         let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
             "SELECT l.id::text,ARRAY(SELECT id FROM entities b WHERE b.available AND b.library_id=l.id
-             AND b.kind=CASE l.kind WHEN 'movies' THEN 'movie' WHEN 'books' THEN 'book' ELSE 'series' END
+             AND b.kind=CASE l.kind WHEN 'movies' THEN 'movie' ELSE 'book' END
              ORDER BY b.added_at DESC,", effective_year!("b"), " DESC NULLS LAST,b.id LIMIT 12)
              FROM libraries l WHERE l.removed_at IS NULL AND l.id=ANY($1)
-             AND l.kind IN ('movies','tv','anime','books') ORDER BY l.name LIMIT 36"
+             AND l.kind IN ('movies','books') ORDER BY l.name LIMIT 36"
         ))
         .bind(libs)
         .fetch_all(pool)
@@ -2061,7 +2054,12 @@ impl Page {
         if saved {
             sql.push(BROWSE_KIND).push(" AS kind,");
         }
-        sql.push(sort_key);
+        // Added goes by what arrived, as the Home rows do.
+        if sort == "added" && !saved && home::by_arrival(&selected) {
+            home::arrival_key(&mut sql, order, f.copies.hidden());
+        } else {
+            sql.push(sort_key);
+        }
         if sort == "random" {
             sql.push_bind(f.seed.unwrap_or_default()).push(")");
         }

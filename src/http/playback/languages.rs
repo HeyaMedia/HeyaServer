@@ -1,5 +1,6 @@
-//! Which tracks an account gets when it does not choose any. A series and a
-//! library can each have languages that differ from the account's own.
+//! Which tracks an account gets when it does not choose any. A film, a series
+//! and a library can each have languages that differ from the account's own.
+//! Switching tracks during playback saves the choice for the film or series.
 use std::collections::BTreeMap;
 
 use super::{tracks::languages, *};
@@ -13,7 +14,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 protected(op)
                     .id("languageRules")
                     .tag("Playback")
-                    .summary("List the libraries and series with their own languages")
+                    .summary("List the libraries, series and films with their own languages")
                     .response::<200, Json<Vec<Rule>>>()
             }),
         )
@@ -23,7 +24,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 protected(op)
                     .id("setLanguageRule")
                     .tag("Playback")
-                    .summary("Set the track choices of a library or a series for this account")
+                    .summary("Set the track choices of a library, series or film for this account")
                     .response::<204, ()>()
                     .response::<400, Json<Problem>>()
                     .response::<404, Json<Problem>>()
@@ -36,7 +37,7 @@ const SUBTITLES: &str = "subtitles";
 const FOREIGN_ONLY: &str = "subtitles_foreign_only";
 const COMMENTARY: &str = "audio_commentary";
 
-/// The config key of a library's or a series' own setting.
+/// The config key of a library's, series' or film's own setting.
 fn scoped(base: &str, id: Uuid) -> String {
     format!("{base}_{}", id.simple())
 }
@@ -44,9 +45,9 @@ fn scoped(base: &str, id: Uuid) -> String {
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "LanguageRule")]
 struct Rule {
-    /// The ID of the library or the series.
+    /// The ID of the library, series or film.
     id: Uuid,
-    #[schemars(extend("enum" = ["library","series"]))]
+    #[schemars(extend("enum" = ["library","series","movie"]))]
     kind: String,
     title: String,
     /// Null follows the library, then the account.
@@ -58,14 +59,14 @@ struct Rule {
     commentary: Option<bool>,
 }
 
-/// The libraries and series that the account can open.
+/// The libraries, series and films that the account can open.
 const VISIBLE: &str = "
     SELECT l.id,'library' AS kind,l.name AS title FROM libraries l
     JOIN library_access a ON a.library_id=l.id AND a.account_id=$1 WHERE l.removed_at IS NULL
     UNION ALL
-    SELECT e.id,'series',e.display_title FROM entities e JOIN libraries l ON l.id=e.library_id
+    SELECT e.id,e.kind,e.display_title FROM entities e JOIN libraries l ON l.id=e.library_id
     JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-    WHERE l.removed_at IS NULL AND e.kind='series'";
+    WHERE l.removed_at IS NULL AND e.kind IN ('series','movie')";
 
 async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<Rule>>> {
     let rules = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -159,6 +160,37 @@ async fn change(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Keeps what an account picked while playing an item: for the film, or for the
+/// series of an episode. `PUT /v1/languages/rules/{id}` removes it.
+pub(super) async fn remember(
+    pool: &PgPool,
+    account: Uuid,
+    item: Uuid,
+    picked: Vec<(&'static str, String)>,
+) -> Result<()> {
+    if picked.is_empty() {
+        return Ok(());
+    }
+    let (bases, values): (Vec<&str>, Vec<String>) = picked.into_iter().unzip();
+    sqlx::query(
+        "INSERT INTO config(account_id,key,value)
+         SELECT $1,p.base||'_'||replace(t.id::text,'-',''),p.value
+         FROM (SELECT CASE WHEN e.kind='episode' THEN s.parent_id ELSE e.id END AS id
+               FROM entities e LEFT JOIN entities s ON s.id=e.parent_id
+               WHERE e.id=$2 AND e.kind IN ('movie','episode')) t
+         CROSS JOIN unnest($3::text[],$4::text[]) AS p(base,value)
+         WHERE t.id IS NOT NULL
+         ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=now()",
+    )
+    .bind(account)
+    .bind(item)
+    .bind(bases)
+    .bind(values)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// What the account wants for one file.
 #[derive(Default)]
 pub(super) struct Wanted(BTreeMap<String, String>);
@@ -187,7 +219,7 @@ impl Wanted {
 }
 
 pub(super) async fn wanted(pool: &PgPool, account: Uuid, file: Uuid) -> Result<Wanted> {
-    // The series comes first, then the library, then the account.
+    // The series or film comes first, then the library, then the account.
     let rows: Vec<(String, String)> = sqlx::query_as(
         "WITH RECURSIVE up(id,parent_id,kind) AS (
             SELECT e.id,e.parent_id,e.kind FROM entity_files m
@@ -196,7 +228,7 @@ pub(super) async fn wanted(pool: &PgPool, account: Uuid, file: Uuid) -> Result<W
          ), scope(suffix,rank) AS (
             SELECT '',2
             UNION ALL SELECT '_'||replace(library_id::text,'-',''),1 FROM library_files WHERE id=$2
-            UNION ALL SELECT '_'||replace(id::text,'-',''),0 FROM up WHERE kind='series'
+            UNION ALL SELECT '_'||replace(id::text,'-',''),0 FROM up WHERE kind IN ('series','movie')
          ), wanted AS (
             SELECT DISTINCT ON (base) base,c.value
             FROM unnest(ARRAY['audio_language','subtitles','subtitles_foreign_only',

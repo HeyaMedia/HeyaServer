@@ -92,10 +92,13 @@ Keep tickets out of logs, diagnostics, and persistent state.
 | `convert_audio` | Open HLS with converted AAC audio and any copied video |
 | `transcode` | Open HLS with H.264 video and compatible audio |
 
-### Library and series rules
+### Library, series and film rules
 
-A rule replaces the account preferences for one library or series. Read the rules with `GET /v1/languages/rules`.
-Send all fields to `PUT /v1/languages/rules/{id}` with a library or series ID. A null or absent field removes that value.
+A rule replaces the account preferences for one library, series or film. Read the rules with `GET /v1/languages/rules`.
+Send all fields to `PUT /v1/languages/rules/{id}` with a library, series or film ID. A null or absent field removes that value.
+
+When you switch tracks with `POST /v1/play/{id}/tracks`, the server saves the change as the rule for the film or series.
+It does not save a switch to a commentary track.
 
 ```json
 {"audio":"jpn","subtitles":"eng","subtitles_foreign_only":true,"commentary":null}

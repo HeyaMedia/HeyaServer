@@ -601,6 +601,30 @@ macro_rules! visible {
     WHERE i.available ",$filter)};
 }
 
+/// The display records of songs, their albums and their artists, as
+/// `POST /v1/browse/resolve` gives them.
+pub(in crate::http) async fn song_items(
+    pool: &PgPool,
+    user: Uuid,
+    songs: &[Uuid],
+) -> Result<Vec<Item>, ApiError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT k FROM entities t JOIN entities a ON a.id=t.parent_id
+         CROSS JOIN LATERAL unnest(ARRAY[t.id,a.id,a.parent_id]) k
+         WHERE t.id=ANY($1) AND k IS NOT NULL",
+    )
+    .bind(songs)
+    .fetch_all(pool)
+    .await?;
+    let mut items: Vec<Item> = sqlx::query_as(visible!("AND i.id=ANY($2)"))
+        .bind(user)
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    display::decorate_selection(pool, user, &mut items, true, &mut Default::default()).await?;
+    Ok(items)
+}
+
 mod browse;
 pub(super) use browse::{SmartRules, SongPage, album_copies, queue_page};
 pub(crate) use display::choose as choose_artwork;
