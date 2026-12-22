@@ -151,6 +151,7 @@ async fn fill(
         "WITH eligible AS NOT MATERIALIZED (", eligible_files!("$5"), ")
          SELECT f.file_id,f.content_stamp FROM eligible f
          LEFT JOIN sonic_analysis p ON p.file_id=f.file_id AND p.model_version=$2 AND p.file_id >= $5
+             AND p.clap_embedding IS NOT NULL
          LEFT JOIN LATERAL (
              SELECT id,state FROM river_job WHERE queue='sonic' AND kind='sonic_analysis'
                AND args->>'id'=$1::uuid::text AND args->>'version'=$2
@@ -312,9 +313,9 @@ async fn store(
              waveform_summary, embedding, tags, tag_scores, styles, style_scores,
              analyzed_ms, active_start_ms, active_end_ms, mono_lufs, mono_true_peak,
              true_peak_dbtp, elapsed_ms, provider_name, timing_providers, timing_verified,
-             timing_us, timing_cosine, timing_errors, projection_bands
+             timing_us, timing_cosine, timing_errors, projection_bands, clap_embedding
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                   $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+                   $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
          ON CONFLICT (file_id) DO UPDATE SET
              model_version = excluded.model_version,
              fingerprint = coalesce(nullif(excluded.fingerprint, ''::bytea), sonic_analysis.fingerprint),
@@ -330,7 +331,8 @@ async fn store(
              elapsed_ms = excluded.elapsed_ms, provider_name = excluded.provider_name,
              timing_providers = excluded.timing_providers, timing_verified = excluded.timing_verified,
              timing_us = excluded.timing_us, timing_cosine = excluded.timing_cosine,
-             timing_errors = excluded.timing_errors, projection_bands = excluded.projection_bands",
+             timing_errors = excluded.timing_errors, projection_bands = excluded.projection_bands,
+             clap_embedding = excluded.clap_embedding",
     )
     .bind(file_id)
     .bind(VERSION)
@@ -358,6 +360,7 @@ async fn store(
     .bind(cosine)
     .bind(errors)
     .bind(bands)
+    .bind(profile.clap)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -389,12 +392,21 @@ async fn process(
     stamp: &str,
 ) -> Result<WorkOutcome> {
     let started = Instant::now();
-    let source = {
+    let (source, existing) = {
         let mut conn = pool.acquire().await?;
         if !eligible(&mut conn, library_id, file_id, stamp).await? {
             return Ok(WorkOutcome::Complete);
         }
-        Source::load(&mut conn, file_id).await?
+        let existing = sqlx::query_as::<_, (i64, bool, bool)>(
+            "SELECT coalesce(analyzed_ms, 0), clap_embedding IS NULL,
+                    loudness_lufs IS NULL OR true_peak_dbtp IS NULL
+             FROM sonic_analysis WHERE file_id=$1 AND model_version=$2",
+        )
+        .bind(file_id)
+        .bind(VERSION)
+        .fetch_optional(&mut *conn)
+        .await?;
+        (Source::load(&mut conn, file_id).await?, existing)
     };
     let Some(source) = source.filter(|source| source.stamp == stamp) else {
         return Ok(WorkOutcome::Complete);
@@ -403,7 +415,26 @@ async fn process(
         .checked(pool, Purpose::Playback)
         .await
         .context("source_unavailable")?;
-    let profile = analyze(&file).await?;
+    // A legacy profile already has Discogs, fingerprint and timing data.
+    // Only decode the missing features. Do not refresh its analysis timestamp.
+    let (mut profile, mut clap, mut mix) = (None, None, None);
+    if let Some((duration, missing_clap, missing_mix)) = existing {
+        if missing_clap {
+            let dir = if inference::audio_loaded() {
+                super::models::directory()?
+            } else {
+                super::models::prepare_for(false)
+                    .await
+                    .context("model_setup_failed")?
+            };
+            clap = Some(super::semantic::audio(&file, duration as u64, dir).await?);
+        }
+        if missing_mix {
+            mix = super::mix::measure(&file.input().await?, None).await;
+        }
+    } else {
+        profile = Some(analyze(&file).await?);
+    }
     let current = source
         .checked(pool, Purpose::Playback)
         .await
@@ -424,13 +455,31 @@ async fn process(
     }
     // The scanner invalidates analysis under the same row lock when it changes the stamp.
     if eligible(&mut tx, library_id, file_id, stamp).await? {
-        store(
-            &mut tx,
-            file_id,
-            profile,
-            started.elapsed().as_millis() as i64,
-        )
-        .await?;
+        if let Some(profile) = profile {
+            store(
+                &mut tx,
+                file_id,
+                profile,
+                started.elapsed().as_millis() as i64,
+            )
+            .await?;
+        }
+        if let Some(vector) = clap {
+            sqlx::query(
+                "UPDATE sonic_analysis SET clap_embedding=$3
+                WHERE file_id=$1 AND model_version=$2 AND clap_embedding IS NULL",
+            )
+            .bind(file_id)
+            .bind(VERSION)
+            .bind(vector)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(mix) = mix {
+            super::basics::Measurement::Loudness(mix)
+                .save(&mut tx, file_id)
+                .await?;
+        }
     }
     tx.commit().await?;
     Ok(WorkOutcome::Complete)

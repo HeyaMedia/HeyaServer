@@ -19,12 +19,25 @@ fn window(n: usize) -> Vec<f32> {
         .map(|i| (0.5 - 0.5 * (TAU * i as f32 / (n - 1) as f32).cos()) / 32768.)
         .collect()
 }
-fn mel_bank() -> Vec<Vec<(usize, f32)>> {
+pub(super) fn mel_bank(
+    bands: usize,
+    frame: usize,
+    rate: usize,
+    low: f32,
+    high: f32,
+) -> Vec<Vec<(usize, f32)>> {
     let step = 6.4_f32.ln() / 27.;
-    let high = 15. + 8_f32.ln() / step;
-    let edges: Vec<_> = (0..BANDS + 2)
+    let mel = |hz: f32| {
+        if hz < 1000. {
+            hz * 3. / 200.
+        } else {
+            15. + (hz / 1000.).ln() / step
+        }
+    };
+    let (low, high) = (mel(low), mel(high));
+    let edges: Vec<_> = (0..bands + 2)
         .map(|i| {
-            let m = high * i as f32 / (BANDS + 1) as f32;
+            let m = low + (high - low) * i as f32 / (bands + 1) as f32;
             if m < 15. {
                 m * 200. / 3.
             } else {
@@ -35,9 +48,9 @@ fn mel_bank() -> Vec<Vec<(usize, f32)>> {
     edges
         .windows(3)
         .map(|v| {
-            (0..=FRAME / 2)
+            (0..=frame / 2)
                 .filter_map(|k| {
-                    let f = (k * RATE) as f32 / FRAME as f32;
+                    let f = (k * rate) as f32 / frame as f32;
                     let response = ((f - v[0]) / (v[1] - v[0])).min((v[2] - f) / (v[2] - v[1]));
                     (response > 0.).then_some((k, response * 2. / (v[2] - v[0])))
                 })
@@ -49,7 +62,7 @@ fn mel_bank() -> Vec<Vec<(usize, f32)>> {
 pub fn patches(pcm: &[i16]) -> Vec<f32> {
     let fft = FftPlanner::new().plan_fft_forward(FRAME);
     let hann = window(FRAME);
-    let bank = mel_bank();
+    let bank = mel_bank(BANDS, FRAME, RATE, 0., 8000.);
     let mut buffer = [Complex32::default(); FRAME];
     let mut out = Vec::with_capacity(BATCH * FRAMES * BANDS);
     let last = pcm.len().saturating_sub(FRAMES * HOP);

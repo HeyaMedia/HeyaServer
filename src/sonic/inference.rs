@@ -119,7 +119,18 @@ fn adapter_count() -> i32 {
     drm.max(nvidia)
 }
 
-fn session(
+// ort permits one environment per process. Keep it across idle session reloads.
+pub(super) fn environment() -> Result<&'static ort::environment::Environment> {
+    static ENV: LazyLock<ort::Result<ort::environment::Environment>> = LazyLock::new(|| {
+        ort::init()
+            .with_telemetry(false)
+            .with_name("heya-sonic")
+            .build()
+    });
+    ENV.as_ref().map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+pub(super) fn session(
     env: &ort::environment::Environment,
     path: &Path,
     provider: Option<ep::ExecutionProviderDispatch>,
@@ -161,7 +172,9 @@ fn predict(session: &mut Session, input: &[f32]) -> Result<Output> {
     Ok((embedding.to_vec(), probs.to_vec()))
 }
 
-fn timed(session: &mut Session, input: &[f32]) -> Result<(Output, u64)> {
+type Predict = fn(&mut Session, &[f32]) -> Result<Output>;
+
+fn timed(session: &mut Session, input: &[f32], predict: Predict) -> Result<(Output, u64)> {
     predict(session, input)?;
     let mut samples = [0; 5];
     let mut result = None;
@@ -195,31 +208,30 @@ struct Engine {
 
 impl Engine {
     fn load(dir: &Path, input: &[f32]) -> Result<Self> {
-        let env = ort::init()
-            .with_telemetry(false)
-            .with_name("heya-sonic")
-            .build()?;
-        let path = models::path(dir, models::BASE);
-        let mut cpu = session(&env, &path, None)?;
-        let (reference, mut best) = timed(&mut cpu, input)?;
+        Self::select(dir, input, models::BASE, WIDTH, predict)
+    }
+
+    fn select(dir: &Path, input: &[f32], model: &str, width: usize, run: Predict) -> Result<Self> {
+        let env = environment()?;
+        let path = models::path(dir, model);
+        let mut cpu = session(env, &path, None)?;
+        let (reference, mut best) = timed(&mut cpu, input, run)?;
         let mut selected = "cpu".to_owned();
         let mut timings = json!({"cpu":{"us":best,"verified":true}});
         let mut winner = None;
         for (name, provider) in providers() {
-            let Ok(mut candidate) = session(&env, &path, Some(provider)) else {
+            let Ok(mut candidate) = session(env, &path, Some(provider)) else {
                 timings[&name] = json!({"verified":false,"error":"provider_unavailable"});
                 continue;
             };
-            let Ok((result, elapsed)) = timed(&mut candidate, input) else {
+            let Ok((result, elapsed)) = timed(&mut candidate, input, run) else {
                 timings[&name] = json!({"verified":false,"error":"inference_failed"});
                 continue;
             };
             let similarity = reference
                 .0
-                .as_chunks::<WIDTH>()
-                .0
-                .iter()
-                .zip(result.0.as_chunks::<WIDTH>().0)
+                .chunks_exact(width)
+                .zip(result.0.chunks_exact(width))
                 .map(|(cpu, accelerated)| cosine(cpu, accelerated))
                 .fold(1_f32, f32::min);
             let verified = similarity >= 0.995;
@@ -235,11 +247,11 @@ impl Engine {
             None => (cpu, None),
         };
         let mut heads = Vec::new();
-        for name in models::manifest().into_keys().filter(|s| s != models::BASE) {
-            heads.push((
-                name.clone(),
-                session(&env, &models::path(dir, &name), None)?,
-            ));
+        for name in models::manifest()
+            .into_keys()
+            .filter(|s| model == models::BASE && s != models::BASE && !s.starts_with("clap/"))
+        {
+            heads.push((name.clone(), session(env, &models::path(dir, &name), None)?));
         }
         Ok(Self {
             primary,
@@ -251,19 +263,23 @@ impl Engine {
         })
     }
 
-    fn analyze(&mut self, input: &[f32]) -> Result<(Vec<f32>, Value)> {
+    fn run(&mut self, input: &[f32], predict: Predict) -> Result<Output> {
         self.last_used = Instant::now();
-        let (embeddings, styles) = match predict(&mut self.primary, input) {
-            Ok(x) => x,
+        match predict(&mut self.primary, input) {
+            Ok(x) => Ok(x),
             Err(err) => {
                 let Some(cpu) = self.backup.take() else {
                     return Err(err);
                 };
                 self.primary = cpu;
                 self.selected = "cpu".into();
-                predict(&mut self.primary, input)?
+                predict(&mut self.primary, input)
             }
-        };
+        }
+    }
+
+    fn analyze(&mut self, input: &[f32]) -> Result<(Vec<f32>, Value)> {
+        let (embeddings, styles) = self.run(input, predict)?;
         let mut tags = json!({});
         for (name, head) in &mut self.heads {
             let input = TensorRef::from_array_view(([BATCH, WIDTH], embeddings.as_slice()))?;
@@ -321,17 +337,60 @@ fn mean(data: &[f32], width: usize) -> Vec<f32> {
 }
 
 static MODEL: LazyLock<Mutex<Option<Engine>>> = LazyLock::new(Default::default);
+static AUDIO: LazyLock<Mutex<Option<Engine>>> = LazyLock::new(Default::default);
+
 pub fn loaded() -> bool {
     MODEL.try_lock().is_ok_and(|s| s.is_some())
 }
+pub fn audio_loaded() -> bool {
+    AUDIO.try_lock().is_ok_and(|s| s.is_some())
+}
 pub fn unload() {
-    if let Ok(mut engine) = MODEL.try_lock()
-        && engine
-            .as_ref()
-            .is_some_and(|e| e.last_used.elapsed() > Duration::from_secs(120))
-    {
-        *engine = None;
+    for model in [&MODEL, &AUDIO] {
+        if let Ok(mut engine) = model.try_lock()
+            && engine
+                .as_ref()
+                .is_some_and(|e| e.last_used.elapsed() > Duration::from_secs(120))
+        {
+            *engine = None;
+        }
     }
+}
+
+fn predict_audio(session: &mut Session, input: &[f32]) -> Result<Output> {
+    let tensor = TensorRef::from_array_view(([1, 1, 1001, 64], input))?;
+    let out = session.run(ort::inputs!["input_features" => tensor])?;
+    let embedding = out
+        .get("audio_embeds")
+        .context("missing CLAP audio embedding")?
+        .try_extract_tensor::<f32>()?
+        .1;
+    Ok((super::semantic::normalize(embedding.to_vec())?, Vec::new()))
+}
+
+pub fn audio(dir: &Path, windows: &[Vec<f32>]) -> Result<Vec<f32>> {
+    let mut slot = AUDIO.lock().unwrap();
+    if slot.is_none() {
+        let first = windows.first().context("missing CLAP input")?;
+        let engine = Engine::select(
+            dir,
+            first,
+            models::AUDIO,
+            super::semantic::WIDTH,
+            predict_audio,
+        )?;
+        tracing::info!(provider = engine.selected, timings = %engine.timings, "CLAP audio provider");
+        *slot = Some(engine);
+    }
+    let engine = slot.as_mut().unwrap();
+    let mut sum = vec![0.; super::semantic::WIDTH];
+    for window in windows {
+        let (embedding, _) = engine.run(window, predict_audio)?;
+        for (total, x) in sum.iter_mut().zip(embedding) {
+            *total += x;
+        }
+    }
+    super::semantic::normalize(sum)
 }
 pub fn analyze(dir: &Path, input: &[f32]) -> Result<(Vec<f32>, Value)> {
     let mut session = MODEL.lock().unwrap();

@@ -105,7 +105,6 @@ impl Features {
             }
         }
         if filters.description().is_empty()
-            || filters.styles.len() > 8
             || filters
                 .lower
                 .zip(filters.upper)
@@ -114,6 +113,36 @@ impl Features {
             return Err(invalid());
         }
         Ok(filters)
+    }
+
+    // A named Discogs style remains a filter. Other words describe the sound
+    // and must not be required to appear verbatim in a classifier label.
+    fn named_styles(&self) -> Vec<&str> {
+        static LABELS: std::sync::LazyLock<std::collections::HashSet<String>> =
+            std::sync::LazyLock::new(|| {
+                let labels: Vec<String> =
+                    serde_json::from_str(include_str!("../../sonic/genres.json"))
+                        .expect("Discogs labels");
+                labels
+                    .iter()
+                    .flat_map(|label| label.split("---"))
+                    .map(str::to_lowercase)
+                    .collect()
+            });
+        let whole = LABELS.contains(&self.styles.join(" "));
+        self.styles
+            .iter()
+            .map(String::as_str)
+            .filter(|word| whole || LABELS.contains(*word))
+            .collect()
+    }
+
+    async fn encode(&self, prompt: &str) -> Option<sonic::text::Query> {
+        // A request made entirely of explicit filters needs no model.
+        if self.styles.is_empty() {
+            return None;
+        }
+        sonic::text::embed(prompt.trim()).await
     }
 
     fn description(&self) -> String {
@@ -144,6 +173,7 @@ async fn scores(
     conn: &mut PgConnection,
     user: Uuid,
     filters: &Features,
+    query: Option<sonic::text::Query>,
 ) -> Result<Vec<(Uuid, f32)>, ApiError> {
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut *conn)
@@ -152,9 +182,11 @@ async fn scores(
     let mut tags = filters.tags.clone();
     tags.sort_unstable();
     tags.dedup();
-    let rows = sqlx::query_as(
-        "SELECT t.id, max(coalesce(style.score, 0) + coalesce(mood.score, 0)
-                   + CASE WHEN $8 THEN 1 - mood.voice ELSE 0 END)::real
+    // Keep the permission, availability and measured feature conditions identical
+    // for text ranking and the label fallback. Only static SQL varies here.
+    macro_rules! songs {
+        ($columns:literal, $words:expr, $condition:literal) => {
+        sqlx::query_as(concat!("SELECT ", $columns, "
          FROM entities t
          JOIN library_access g ON g.library_id = t.library_id AND g.account_id = $1
          JOIN libraries l ON l.id = t.library_id AND l.kind = 'music' AND l.removed_at IS NULL
@@ -177,6 +209,8 @@ async fn scores(
          WHERE t.kind = 'track' AND t.available AND f.class = 'primary' AND f.status = 'ok'
            AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
            AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
+           AND NOT EXISTS (SELECT FROM lists d JOIN list_items m ON m.list_id=d.id
+               WHERE d.account_id=$1 AND d.type='disliked' AND m.entity_id=t.id)
            AND (cardinality($3) = 0 OR style.score IS NOT NULL)
            AND mood.hits = cardinality($4)
            AND ($5::real IS NULL OR p.tempo_bpm >= $5)
@@ -184,19 +218,92 @@ async fn scores(
            AND ($7::text IS NULL OR lower(p.musical_key) = $7
                 OR split_part(lower(p.musical_key), ' ', 2) = $7)
            AND (NOT $8::boolean OR mood.voice < 0.5)
-         GROUP BY t.id ORDER BY 2 DESC, t.id LIMIT 512",
-    )
-    .bind(user)
-    .bind(VERSION)
-    .bind(&filters.styles)
-    .bind(&tags)
-    .bind(filters.lower)
-    .bind(filters.upper)
-    .bind(&filters.key)
-    .bind(filters.instrumental)
-    .fetch_all(conn)
-    .await?;
-    Ok(rows)
+         ", $condition))
+        .bind(user).bind(VERSION).bind($words).bind(&tags)
+        .bind(filters.lower).bind(filters.upper).bind(&filters.key).bind(filters.instrumental)
+        };
+    }
+    let mut ranked = Vec::new();
+    let mut semantic = false;
+    if let Some(query) = query {
+        let candidates = songs!(
+            "t.id, p.file_id, p.xmin::text::bigint",
+            filters.named_styles(),
+            "AND p.clap_embedding IS NOT NULL"
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        if !candidates.is_empty() {
+            semantic = true;
+            ranked = query.rank(conn, &candidates).await?;
+            keep_matches(&mut ranked);
+        }
+    }
+    if ranked.len() < 512 {
+        // A library may be only partly backfilled. Exact label matches on files
+        // without CLAP remain usable, below matches in the shared vector space.
+        let labels: Vec<(Uuid, f32)> = songs!(
+            "t.id, max(coalesce(style.score, 0) + coalesce(mood.score, 0)
+                + CASE WHEN $8 THEN 1 - mood.voice ELSE 0 END)::real",
+            &filters.styles,
+            "AND (NOT $9 OR p.clap_embedding IS NULL) GROUP BY t.id ORDER BY 2 DESC, t.id LIMIT 512"
+        )
+        .bind(semantic)
+        .fetch_all(conn)
+        .await?;
+        if !semantic {
+            return Ok(labels);
+        }
+        let seen: std::collections::HashSet<_> = ranked.iter().map(|row| row.0).collect();
+        ranked.extend(
+            labels
+                .into_iter()
+                .filter(|(id, _)| !seen.contains(id))
+                .map(|(id, score)| (id, 0.17 * score / (1. + score))),
+        );
+    }
+    ranked.truncate(512);
+    Ok(ranked)
+}
+
+fn keep_matches(ranked: &mut Vec<(Uuid, f32)>) {
+    // Text-to-audio cosines have a different range from Discogs neighbors.
+    // See docs/sonic.md for the calibration set and its limitations.
+    if let Some(&(_, best)) = ranked.first() {
+        let floor = 0.18_f32.max(best - 0.08);
+        ranked.retain(|&(_, score)| score >= floor);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn description_filters_and_similarity_floor() {
+    let filters = Features::parse("rainy night drive instrumental jazz under 100 BPM in A minor")
+        .ok()
+        .unwrap();
+    assert_eq!(filters.named_styles(), ["jazz"]);
+    assert_eq!(filters.upper, Some(100.));
+    assert!(filters.instrumental);
+    assert_eq!(filters.key.as_deref(), Some("a minor"));
+    assert!(
+        Features::parse("epic cinematic battle music")
+            .ok()
+            .unwrap()
+            .named_styles()
+            .is_empty()
+    );
+    for (scores, count) in [
+        (vec![0.17, 0.1], 0),
+        (vec![0.203, 0.19, 0.17], 2),
+        (vec![0.66, 0.62, 0.45], 2),
+    ] {
+        let mut rows: Vec<_> = scores
+            .into_iter()
+            .map(|score| (Uuid::now_v7(), score))
+            .collect();
+        keep_matches(&mut rows);
+        assert_eq!(rows.len(), count);
+    }
 }
 
 /// The songs a description such as "calm jazz under 100 BPM" fits, best first.
@@ -207,8 +314,9 @@ pub(in crate::http) async fn described(
 ) -> Result<Vec<(Uuid, f32)>, ApiError> {
     let filters = Features::parse(text)?;
     let _slot = search_slot()?;
+    let query = filters.encode(text).await;
     let mut tx = snapshot(pool).await?;
-    let found = scores(&mut tx, user, &filters).await?;
+    let found = scores(&mut tx, user, &filters, query).await?;
     tx.commit().await?;
     Ok(found)
 }
@@ -220,8 +328,9 @@ pub(super) async fn query(
 ) -> Result<Json<Matches>, ApiError> {
     let filters = Features::parse(&input.text)?;
     let _slot = search_slot()?;
+    let query = filters.encode(&input.text).await;
     let mut tx = snapshot(&pool).await?;
-    let scores = scores(&mut tx, session.user, &filters)
+    let scores = scores(&mut tx, session.user, &filters, query)
         .await?
         .into_iter()
         .collect();

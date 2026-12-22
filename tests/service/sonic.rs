@@ -39,8 +39,9 @@ async fn audio(root: &Path, artist: &str, title: &str, signal: &str) -> PathBuf 
     file
 }
 
+#[track_caller]
 fn rows(value: &Value) -> &[Value] {
-    value.as_array().unwrap()
+    value.as_array().expect("expected a JSON array")
 }
 
 struct Check<'a> {
@@ -101,24 +102,28 @@ async fn run(real: bool) {
     service.cli(&["migrate"]).await;
     let folder = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     if real {
-        let models = data.path().join("models");
-        fs::create_dir(&models).unwrap();
+        let models = data.path().join("models/sonic/v1");
+        fs::create_dir_all(models.join("clap")).unwrap();
         if let Some(cache) = std::env::var_os("HEYA_TEST_MODELS_SOURCE")
             .map(PathBuf::from)
             .filter(|path| path.is_dir())
         {
-            for entry in fs::read_dir(cache).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                if entry.file_type().unwrap().is_file()
-                    && path.extension().is_some_and(|ext| ext == "onnx")
-                {
-                    fs::copy(path, models.join(entry.file_name())).unwrap();
+            let manifest: Value =
+                serde_json::from_str(include_str!("../../src/sonic/manifest.json")).unwrap();
+            for name in manifest.as_object().unwrap().keys() {
+                let file = if name.ends_with(".json") {
+                    name.clone()
+                } else {
+                    format!("{name}.onnx")
+                };
+                let source = cache.join("sonic/v1").join(&file);
+                if source.is_file() {
+                    fs::copy(source, models.join(file)).unwrap();
                 }
             }
         }
-        service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
         service
             .cli_timeout(&["sonic", "models"], true, Duration::from_secs(300))
             .await;
@@ -273,22 +278,46 @@ async fn queue_capacity(check: &Check<'_>, first: &Path) {
         cancel(&check.admin, row).await;
     }
     assert_eq!(check.coverage().await["queued"], 61);
-    let worker = check.service.start("worker").await;
-    eventually("sonic queue refill", async || {
-        (check.coverage().await["pending"] == false).then_some(())
-    })
-    .await;
+    // A paused River queue cannot run the dispatcher. An explicit request
+    // fills the three open slots synchronously without loading real models.
+    assert_eq!(check.cli_queue("music").await, 3);
     let coverage = check.coverage().await;
+    assert_eq!(coverage["pending"], true);
     assert_eq!(coverage["queued"], 64);
     assert_eq!(coverage["failed"], 3);
+    assert_eq!(coverage["eligible"], 67);
+    assert_eq!(coverage["analyzed"], 0);
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sonic_analysis")
-            .fetch_one(check.db)
-            .await
-            .unwrap(),
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(DISTINCT args#>>'{target,file_id}')
+        FROM river_job WHERE queue='sonic' AND kind='sonic_analysis'"
+        )
+        .fetch_one(check.db)
+        .await
+        .unwrap(),
         67
     );
-    worker.stop().await;
+
+    // No model exists in this server's data directory. An existing vector
+    // must not suppress the legacy measured-label path.
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM entities WHERE title='Noise' AND kind='track'")
+            .fetch_one(check.db)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO sonic_analysis(file_id,model_version,styles,style_scores,clap_embedding)
+        SELECT file_id,'discogs-1-mel96-v1',ARRAY['Jazz'],ARRAY[0.9]::real[],array_fill(1::real,ARRAY[512])
+        FROM entity_files WHERE entity_id=$1").bind(id).execute(check.db).await.unwrap();
+    let response = check
+        .viewer
+        .request(
+            Method::POST,
+            "/v1/music/query",
+            Some(&json!({"text":"jazz"})),
+            200,
+        )
+        .await;
+    assert_eq!(response["ids"], json!([id]));
 }
 
 async fn trailing_audio(service: &Service, root: &Path) {
@@ -325,8 +354,82 @@ async fn trailing_audio(service: &Service, root: &Path) {
     assert!(result["analyzed_ms"].as_u64().unwrap().abs_diff(40_000) <= 100);
     assert!(result["mix"]["true_peak_dbtp"].as_f64().unwrap() < 0.0);
     assert_eq!(result["dimensions"], 1280);
+    let embedding = rows(&result["clap_embedding"]);
+    assert_eq!(embedding.len(), 512);
+    let norm = embedding
+        .iter()
+        .map(|x| x.as_f64().unwrap().powi(2))
+        .sum::<f64>();
+    assert!((norm - 1.).abs() < 1e-5);
     fs::write(&sample, [0; 1024]).unwrap();
     service.cli_result(&args, false).await;
+}
+
+async fn descriptions(check: &Check<'_>) {
+    // Largest positive dimensions of the pinned OldHeya text encoder for this
+    // prompt. Sparse synthetic vectors keep the ranking deterministic.
+    let prompt = "rainy night drive";
+    let mut positive = vec![0_f32; 512];
+    for i in [303, 383, 492, 97] {
+        positive[i] = 0.5;
+    }
+    let mut weaker = positive.clone();
+    weaker[97] = 0.;
+    let negative: Vec<_> = positive.iter().map(|v| -v).collect();
+    sqlx::query("UPDATE sonic_analysis s SET clap_embedding=CASE t.title
+        WHEN 'Copy' THEN $1::real[] WHEN 'Noise' THEN $2::real[] ELSE $3::real[] END,
+        tempo_bpm=105, musical_key='A minor', tags=ARRAY['voice'], tag_scores=ARRAY[0.1]::real[]
+        FROM entities t JOIN entity_files f ON t.id=f.entity_id WHERE t.kind='track' AND f.file_id=s.file_id")
+        .bind(&negative).bind(weaker).bind(positive).execute(check.db).await.unwrap();
+    let noise: Uuid =
+        sqlx::query_scalar("SELECT id FROM entities WHERE title='Noise' AND kind='track'")
+            .fetch_one(check.db)
+            .await
+            .unwrap();
+    let results = async |text: &str| {
+        check
+            .viewer
+            .request(
+                Method::POST,
+                "/v1/music/query",
+                Some(&json!({"text":text})),
+                200,
+            )
+            .await["ids"]
+            .clone()
+    };
+    let rules = json!({"rules":[{"field":"describe","text":prompt}],"sort":"closest"});
+    let url =
+        reqwest::Url::parse_with_params("http://heya/", [("rules", rules.to_string())]).unwrap();
+    let path = format!("/v1/browse?view=smart&{}", url.query().unwrap());
+    let smart = async || check.viewer.get(&path).await["shelves"]["results"].clone();
+    assert_eq!(results(prompt).await, json!([check.track, noise]));
+    assert_eq!(smart().await, json!([check.track, noise]));
+    for suffix in ["under 90 BPM", "in D major", "with vocals"] {
+        assert_eq!(results(&format!("{prompt} {suffix}")).await, json!([]));
+    }
+    let prior = check.viewer.get("/v1/profile/reactions").await;
+    check
+        .viewer
+        .request(
+            Method::PATCH,
+            "/v1/profile/reactions",
+            Some(&json!({"revision":prior["revision"],"set":{(check.track.to_string()):-1}})),
+            200,
+        )
+        .await;
+    assert_eq!(results(prompt).await, json!([noise]));
+    assert_eq!(smart().await, json!([noise]));
+    // A changed row must invalidate the cached vector immediately.
+    sqlx::query("UPDATE sonic_analysis s SET clap_embedding=$1 FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$2")
+        .bind(negative).bind(noise).execute(check.db).await.unwrap();
+    assert_eq!(results(prompt).await, json!([]));
+    sqlx::query("UPDATE sonic_analysis s SET clap_embedding=NULL, styles=ARRAY['Jazz'],style_scores=ARRAY[0.9]::real[]
+        FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$1").bind(noise).execute(check.db).await.unwrap();
+    assert_eq!(
+        results("instrumental jazz under 110 BPM in A minor").await,
+        json!([noise])
+    );
 }
 
 async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
@@ -386,7 +489,7 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
             204,
         )
         .await;
-    assert_eq!(rows(&profile["inference"]["tags"]).len(), 9);
+    assert_eq!(profile["inference"]["tags"].as_object().unwrap().len(), 9);
     assert_eq!(rows(&profile["inference"]["styles"]).len(), 5);
     assert!(profile["inference"].get("timings").is_none());
     assert!(profile["inference"].get("provider").is_none());
@@ -409,12 +512,45 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
         sqlx::query_scalar::<_,Value>("SELECT jsonb_build_array(md5(s.embedding::text),s.analyzed_at) FROM sonic_analysis s JOIN entity_files f ON f.file_id=s.file_id WHERE f.entity_id=$1").bind(check.track).fetch_one(check.db)
     };
     let original = saved().await.unwrap();
+    assert!(profile.get("clap_embedding").is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM sonic_analysis WHERE cardinality(clap_embedding)=512"
+        )
+        .fetch_one(check.db)
+        .await
+        .unwrap(),
+        4
+    );
+    // Simulate a completed job from before the CLAP migration. Check every
+    // other stored field, including the original profiling timestamp.
+    let before: Value = sqlx::query_scalar(
+        "UPDATE sonic_analysis AS s SET clap_embedding=NULL
+        FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$1
+        RETURNING to_jsonb(s) - 'clap_embedding'",
+    )
+    .bind(check.track)
+    .fetch_one(check.db)
+    .await
+    .unwrap();
+    assert_eq!(check.coverage().await["analyzed"], 2);
+    assert_eq!(check.cli_queue("music").await, 1);
+    let after = eventually("CLAP backfill", async || {
+        sqlx::query_scalar::<_, Value>("SELECT to_jsonb(s) - 'clap_embedding' FROM sonic_analysis s
+            JOIN entity_files f ON s.file_id=f.file_id WHERE f.entity_id=$1 AND cardinality(clap_embedding)=512")
+            .bind(check.track).fetch_optional(check.db).await.unwrap()
+    }).await;
+    assert_eq!(before, after);
+    assert_eq!(check.coverage().await["analyzed"], 3);
+    assert_eq!(check.cli_queue("music").await, 0);
     sqlx::query("UPDATE sonic_analysis s SET loudness_lufs=NULL,true_peak_dbtp=NULL FROM entity_files f WHERE s.file_id=f.file_id AND f.entity_id=$1").bind(check.track).execute(check.db).await.unwrap();
     let repair = check
         .service
         .json(&["sonic", "queue", "music", "--retry"])
         .await;
-    assert_eq!(repair["queued"], 1);
+    // --retry includes the previously failed silent track as well as the
+    // track with missing loudness. The other two profiles remain complete.
+    assert_eq!(repair["queued"], 2);
     assert_eq!(check.cli_queue("music").await, 0);
     eventually("loudness measurement", async || {
         (&check.viewer.get(&route).await["mix"] == mix).then_some(())
@@ -453,4 +589,5 @@ async fn analyze(check: &Check<'_>, music: &Path, first: &Path) {
         4
     );
     worker.stop().await;
+    descriptions(check).await;
 }

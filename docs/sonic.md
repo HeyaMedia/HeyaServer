@@ -2,8 +2,9 @@
 
 Use sonic analysis to inspect track features, find similar music, and build mixes or seed radio queues.
 The worker processes local audio.
-It downloads model files from Essentia when the cache lacks a verified copy.
-It sends no tracks, filenames, or fingerprints to the model host.
+It downloads missing or invalid models from Essentia and Hugging Face.
+The server compares descriptions with audio using Contrastive Language-Audio Pretraining (CLAP).
+Tracks, filenames, fingerprints and search text stay local.
 
 ## Contract
 
@@ -36,7 +37,7 @@ Install FFmpeg on the worker.
 | `GET /v1/music/stations/queue` | Start a station from granted music libraries |
 | `POST /v1/music/mix` | Build a radio queue from a catalog item or music label |
 | `GET /v1/music/seeds` | Suggest genre, mood, or style labels for a mix |
-| `POST /v1/music/query` | Match a short description against features already in the library |
+| `POST /v1/music/query` | Find songs by sound and filter them by measured features |
 | `GET /v1/items/{id}/music-credits` | Return local artists credited on the album or the artist's releases |
 
 Client requests require library access.
@@ -170,15 +171,34 @@ The server keeps up to 500 removed identifiers. At that limit it stops adding pa
 
 ### Local music queries
 
-Send `{"text":"calm instrumental jazz under 100 BPM in A minor"}` to the query route.
+Send `{"text":"rainy night drive"}` or `{"text":"epic cinematic battle music"}` to `POST /v1/music/query`.
 Use up to 200 bytes of text. The response includes up to 30 ordered `ids`, a `reason` and `approximate`.
-The server matches style words against the five leading labels. It applies mood and voice thresholds to cached classifier predictions.
+Use the IDs to start a mix. The `describe` smart playlist rule uses the same search.
+Choose `closest` to put the best matches first.
+The server excludes disliked songs and checks current library grants and file availability on each search.
+
+Add filters such as `instrumental jazz under 100 BPM in A minor`.
 Tempo uses beats per minute (BPM). A single target allows five BPM on either side.
 Use `between 90 and 110 BPM` for a range. A missing measurement cannot satisfy a requested filter.
+The server checks named styles against the five leading labels. It applies mood and voice thresholds to cached classifier predictions.
+Requests with only tempo, key, mood or voice filters use the measured features directly.
 
-This path uses no new models. The server limits the feature query to five seconds and ranks up to 512 candidates.
-For unrestricted descriptions, an optional CLAP model would need compatible audio and text encoders, a tokenizer and a separate versioned audio index.
-Keep those vectors separate from Discogs EffNet embeddings. A loudness update only changes `mix` in the existing profile.
+The server loads the text encoder and its tokenizer on the first description. It runs inference on a separate thread.
+It compares the normalized text vector with each eligible CLAP audio vector by cosine similarity.
+It reads missing vectors in batches of 1,024 and caches up to 100,000 vectors by file and row revision.
+The cache holds about 195 MiB of vector data at that limit. The server releases the encoder and cache after two idle minutes.
+The search keeps at most 512 matches for queue selection or playlist rules.
+
+A semantic match needs a cosine of at least 0.18 and must fall within 0.08 of the best eligible score.
+On 40 recordings by six artists, `rainy night drive` peaked at 0.203 and `epic cinematic battle music` at 0.660.
+The relative limit kept the top three battle scores above 0.62 and excluded the median of 0.32.
+`dogs barking and cats meowing` peaked at 0.115. These thresholds cannot reject all unrelated prompts.
+For example, `the sound of an airplane taking off` reached 0.224.
+
+When the encoder is unavailable, the server matches words against the analyzed style labels.
+Files without CLAP vectors can still match by label during backfill.
+Run `make cli ARGS='sonic queue music'` to update an existing library named `music`.
+The worker fills the missing vector without recomputing Discogs, tempo, key or fingerprints.
 
 ### Indexed search
 
@@ -204,10 +224,8 @@ River holds up to 64 active analyses across libraries.
 Each worker processes one at a time.
 Use the [queue controls](admin.md#background-work) to pause, resume, or cancel jobs.
 
-The worker keys profiles by file stamp and model version.
-Multiple links to one physical file can share a profile.
-A successful rescan replaces the active stamp after a file changes.
-The cleanup task removes unreferenced profiles after 30 days.
+The worker stores a profile for each library file. It checks the file stamp and model version before publication.
+A changed file loses its previous analysis when the scanner updates its stamp.
 
 ### Audio features
 
@@ -245,6 +263,12 @@ It limits each measurement to 90 seconds of processing time.
 If the measurement fails or the source is silent, `mix` is null.
 Use `sonic queue NAME --retry` to retry missing results.
 
+CLAP uses ten-second mono windows centered at 20%, 50% and 80% of the track.
+The worker decodes each distinct window at 48 kHz and computes 64 mel bands from 50 to 14,000 Hz.
+Short tracks repeat as many whole times as fit. The worker pads the remainder with silence.
+It normalizes each window vector, averages the vectors and normalizes the result.
+The `clap_embedding` column stores the 512 values separately from Discogs. The CLI prints them under the same name.
+
 Discogs EffNet analyzes eight time windows.
 It produces a normalized 1,280-value embedding and five leading style predictions.
 Nine classifier heads estimate voice, danceability, and moods.
@@ -255,7 +279,8 @@ The client API excludes embeddings, fingerprints, and device timings.
 
 The worker compares ONNX Runtime providers against a CPU reference on the first track.
 Each provider gets a warmup and five timed batches.
-The fastest median wins if every window reaches 0.995 cosine similarity to the reference.
+The fastest median wins if each test input reaches 0.995 cosine similarity to the reference.
+Discogs uses eight windows for this check. CLAP tests its first window separately.
 The worker falls back to CPU if the selected provider fails.
 It releases idle models after about two minutes.
 
@@ -270,7 +295,11 @@ Provider availability depends on the runtime, drivers, and device access.
 A provider can assign some operations to the CPU.
 The small classifier heads use CPU.
 
-The worker keeps the models in `models/sonic` under `HEYA_DATA_DIR`, `.data` in the working directory by default.
+The worker keeps the models in `models/sonic/v1` under `HEYA_DATA_DIR`, `.data` in the working directory by default.
+When the server and worker use separate storage, run `sonic models` on the server too.
+The HTTP process reads verified files from disk. It never downloads models during search.
+The [CLAP model](https://huggingface.co/Xenova/clap-htsat-unfused/tree/c28f2883575e590e04d3146ff0713c2448d691ba) uses full-precision audio and text encoders and a RoBERTa tokenizer.
+The tokenizer adds special tokens. The encoder reads the first 77 tokens.
 The worker checks SHA-256 digests before loading the versioned model set.
 The manifest pins the downloaded files.
 Review the [Essentia models](https://essentia.upf.edu/models.html) and their license terms before distributing weights.
@@ -301,6 +330,9 @@ A library scan excludes media with failed probes from the eligible count.
 - [Pinned model digests](../src/sonic/manifest.json)
 - [Audio features](../src/sonic/dsp.rs)
 - [Inference and hardware checks](../src/sonic/inference.rs)
+- [CLAP audio windows](../src/sonic/semantic.rs)
+- [Text inference and ranking](../src/sonic/text.rs)
+- [CLAP storage](../migrations/0008_sonic_clap.sql)
 - [Queue and recovery](../src/sonic/queue.rs)
 - [Authenticated music routes](../src/http/sonic.rs)
 - [Search index schema](../migrations/0001_heya.sql)

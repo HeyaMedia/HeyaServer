@@ -89,7 +89,10 @@ BEGIN
         SELECT format('JSON/JSONB column %s.%I (%s)', a.qualified_name, a.attname,
                       format_type(a.atttypid, NULL))
         FROM application_columns a
-        WHERE EXISTS (
+        -- The rules of a smart playlist are the one approved JSON value.
+        WHERE (a.qualified_name, a.attname::text) <> ('lists', 'rules')
+          AND (a.qualified_name, a.attname::text) <> ('public.lists', 'rules')
+          AND EXISTS (
             SELECT 1 FROM column_types ct
             WHERE ct.table_oid = a.table_oid AND ct.attnum = a.attnum
               AND ct.type_oid IN ('json'::regtype, 'jsonb'::regtype)

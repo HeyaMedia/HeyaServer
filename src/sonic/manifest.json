@@ -1,4 +1,7 @@
 {
+  "clap/audio_model": "a1c2b43c44f71e0fa841a4b86700886c199bf87699ea45632c4d831bc6c88957",
+  "clap/text_model": "6df7c51f2d78e236a03f2b816e613d538c815639d13644fe7c2124f439da9648",
+  "clap/text_words.json": "dc239041d98de27ffc3975473a1a23e3db4c937b23c138c38bbc66588bd247e5",
   "danceability": "9ce9b8c44f1dd5df5ffc124e5d41d67acf254232c1b90c7e057e079ab7cead73",
   "discogs-effnet-bsdynamic-1": "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c",
   "mood_acoustic": "56b02abf772b9c1cf528e4d6521d6e09515cedccce47895ee5de8de33fbdf848",

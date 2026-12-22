@@ -5,6 +5,8 @@ mod mix;
 pub(crate) use mix::Mix;
 mod models;
 pub(crate) mod projection;
+mod semantic;
+pub(crate) mod text;
 
 // Apply a dispatch boundary to every ordered input. Otherwise a merge join
 // can read the entire processed prefix on one side before returning a file.
@@ -94,6 +96,7 @@ pub async fn command(action: Command) -> Result<()> {
         Command::Analyze { path } => {
             let mut profile = analyze(&Volume::open_path(&path).await?).await?;
             profile.details["dimensions"] = json!(profile.vector.len());
+            profile.details["clap_embedding"] = json!(profile.clap);
             profile.details["fingerprint_words"] = json!(profile.fingerprint.len() / 4);
             crate::cli::json(&profile.details)
         }
@@ -103,6 +106,7 @@ pub async fn command(action: Command) -> Result<()> {
 struct Profile {
     details: Value,
     vector: Vec<f32>,
+    clap: Vec<f32>,
     fingerprint: Vec<u8>,
 }
 
@@ -162,12 +166,13 @@ async fn analyze(file: &File) -> Result<Profile> {
         }
     };
     ensure!(bytes.len() >= 16000, "need at least half a second of audio");
-    let dir = if inference::loaded() {
+    let dir = if inference::loaded() && inference::audio_loaded() {
         models::directory()?
     } else {
         models::prepare().await.context("model_setup_failed")?
     };
-    let mut profile = tokio::task::spawn_blocking(move || -> Result<Profile> {
+    let discogs = dir.clone();
+    let (mut details, vector, fingerprint) = tokio::task::spawn_blocking(move || -> Result<_> {
         let samples: Vec<_> = bytes
             .as_chunks::<2>()
             .0
@@ -181,18 +186,25 @@ async fn analyze(file: &File) -> Result<Profile> {
             details["recovered_audio"] = json!(true);
         }
         let patches = dsp::patches(&samples);
-        let (vector, predicted) = inference::analyze(&dir, &patches)?;
+        let (vector, predicted) = inference::analyze(&discogs, &patches)?;
         details["model"] = json!(models::VERSION);
         details["inference"] = predicted;
-        Ok(Profile {
-            details,
-            vector,
-            fingerprint,
-        })
+        Ok((details, vector, fingerprint))
     })
     .await??;
-    profile.details["mix"] = json!(mix::measure(&input, recovered).await);
-    Ok(profile)
+    let clap = semantic::audio(
+        file,
+        details["analyzed_ms"].as_u64().unwrap_or_default(),
+        dir,
+    )
+    .await?;
+    details["mix"] = json!(mix::measure(&input, recovered).await);
+    Ok(Profile {
+        details,
+        vector,
+        clap,
+        fingerprint,
+    })
 }
 
 pub(crate) async fn mix_for_file(
@@ -278,6 +290,7 @@ pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
                 avg(p.elapsed_ms)::float8 AS mean_ms
             FROM eligible f
             LEFT JOIN sonic_analysis p ON p.file_id = f.file_id AND p.model_version = $1
+                AND p.clap_embedding IS NOT NULL
             LEFT JOIN last_job j ON j.library_key = f.library_id::text AND j.file_key = f.file_id::text
                 AND j.stamp = f.content_stamp
             GROUP BY f.library_id
