@@ -513,7 +513,7 @@ A `library-UUID` row needs a library of the group inside the request's scope.
 For Roulette, send the fields in `dashboard.roulette` to the browse route.
 The server excludes started and completed titles. Any episode activity, including specials, excludes its series.
 Set `limit` up to 30 to draw several titles in random order, for example to fill a spinning reel.
-To narrow the draw, add `genre`, `decade`, `min_rating` (the primary rating, 0 to 100) or `max_minutes`.
+To narrow the draw, add `genre`, `keyword`, `decade`, `min_rating` (the primary rating, 0 to 100) or `max_minutes`.
 `max_minutes` leaves out movies longer than that and movies with no known runtime. It never leaves out series.
 Set `filter` to `unwatched_everyone` to draw only titles that no account on the server has started.
 If the field is null, hide the action. If access or progress changes before selection, the result can be empty.
@@ -567,6 +567,7 @@ Use the identifiers from the `options` and facet responses.
 | --- | --- |
 | `filter` | One quick filter from `options.filters` |
 | `genre`, `country`, `studio` | One indexed genre, country code, or studio from enrichment |
+| `keyword` | One movie or series keyword, compared without case. No filter list offers keywords. Take one from the `keywords` of an item. |
 | `year`, `decade` | One year or decade start such as `1990`. The library and enrichment supply years. |
 | `content_rating` | One certification from enrichment or a local override |
 | `collection` | One collection ID from enrichment |

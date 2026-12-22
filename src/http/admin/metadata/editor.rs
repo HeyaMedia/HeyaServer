@@ -81,6 +81,7 @@ fn names(kind: &str) -> &'static [&'static str] {
             "tagline",
             "content_rating",
             "genres",
+            "keywords",
         ],
         "season" => &["title", "sort_title", "year", "release_date", "overview"],
         "episode" => &[
@@ -120,6 +121,7 @@ fn slots(kind: &str) -> &'static [&'static str] {
 fn stored(name: &str) -> &str {
     match name {
         "genres" => "genre",
+        "keywords" => "keyword",
         "original_language" => "language",
         "album_type" => "release_type",
         other => other,
@@ -283,7 +285,7 @@ async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
                     };
                     (kind.into(), "provider")
                 }
-                "genres" => {
+                "genres" | "keywords" => {
                     let mut genres: Vec<&str> = Vec::new();
                     for row in rows.iter().filter(|row| row.0 == lookup) {
                         if !genres.contains(&row.2.as_str()) {
@@ -303,7 +305,9 @@ async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
             }
             let value = match edit {
                 None => fallback.clone(),
-                Some(text) if name == "genres" => serde_json::from_str(text).unwrap_or_default(),
+                Some(text) if matches!(name, "genres" | "keywords") => {
+                    serde_json::from_str(text).unwrap_or_default()
+                }
                 Some(text) if name == "year" => text.parse::<i32>().ok().into(),
                 Some(text) => text.as_str().into(),
             };
@@ -369,7 +373,8 @@ fn parse(name: &str, value: &Value) -> Option<String> {
                 .find(|kind| kind.eq_ignore_ascii_case(&wanted))
                 .map(str::to_owned)
         }
-        "genres" => {
+        "genres" | "keywords" => {
+            let limit = if name == "genres" { 50 } else { 200 };
             let mut genres: Vec<&str> = Vec::new();
             for genre in value.as_array()? {
                 let genre = genre.as_str()?.trim();
@@ -383,7 +388,7 @@ fn parse(name: &str, value: &Value) -> Option<String> {
                     genres.push(genre);
                 }
             }
-            (genres.len() <= 50)
+            (genres.len() <= limit)
                 .then(|| serde_json::to_string(&genres).ok())
                 .flatten()
         }

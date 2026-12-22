@@ -271,7 +271,7 @@ The answer is the same as the field read:
 
 | Kind | Fields |
 | --- | --- |
-| Movie, series | `title`, `sort_title`, `original_title`, `original_language`, `year`, `release_date`, `overview`, `tagline`, `content_rating`, `genres` |
+| Movie, series | `title`, `sort_title`, `original_title`, `original_language`, `year`, `release_date`, `overview`, `tagline`, `content_rating`, `genres`, `keywords` |
 | Season | `title`, `sort_title`, `year`, `release_date`, `overview` |
 | Episode | `title`, `sort_title`, `original_title`, `release_date`, `overview`, `content_rating` |
 | Artist | `title`, `sort_title`, `overview`, `genres` |

@@ -78,6 +78,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         result = media::maintain(&pool) => result,
         result = media::artwork::maintain(&pool) => result,
         result = crate::metadata::consume(&pool) => result,
+        result = crate::metadata::fill_keywords(&pool) => result,
         result = crate::library::watch::run(&pool) => result,
         result = crate::library::deferred::maintain(&pool) => result,
         result = crate::scrobble::maintain(&pool) => result,

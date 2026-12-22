@@ -122,6 +122,7 @@ impl<'name> Key<'name> {
             (
                 Entity,
                 "genre"
+                | "keyword"
                 | "tagline"
                 | "network"
                 | "content_rating"

@@ -131,6 +131,15 @@ fn facet_values<'a>(
         .map(move |value| (key, value.to_owned()))
 }
 
+/// Keywords of a video record, as they are stored.
+pub(super) fn keywords<'a>(
+    values: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = (&'static str, String)> {
+    facet_values("keyword", values)
+        .filter(|(_, value)| value.len() <= 2500)
+        .take(200)
+}
+
 pub(super) async fn apply(
     tx: &mut Tx<'_>,
     id: Uuid,
@@ -223,6 +232,7 @@ pub(super) async fn apply(
     }
     match &record.detail {
         Detail::Movie(film) => {
+            values.extend(keywords(film.keywords.iter().map(String::as_str)));
             values.extend(film.tagline.clone().map(|v| ("tagline", v)));
             values.extend(film.original_language.clone().map(|v| ("language", v)));
             values.extend(
@@ -239,6 +249,7 @@ pub(super) async fn apply(
                 .bind(&series.status)
                 .execute(&mut **tx)
                 .await?;
+            values.extend(keywords(series.keywords.iter().map(String::as_str)));
             values.extend(series.original_language.clone().map(|v| ("language", v)));
             values.extend(
                 series

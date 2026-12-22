@@ -186,6 +186,8 @@ struct Browse {
     rules: Option<String>,
     person: Option<String>,
     genre: Option<String>,
+    /// A movie or series keyword, compared without case.
+    keyword: Option<String>,
     year: Option<i32>,
     decade: Option<i32>,
     content_rating: Option<String>,
@@ -871,6 +873,7 @@ async fn browse(
     if f.q.len() > 256
         || f.offset > 10_000_000
         || f.genre.as_ref().is_some_and(|v| v.len() > 256)
+        || f.keyword.as_ref().is_some_and(|v| v.len() > 256)
         || (f.after.is_some()
             && (f.offset != 0 || !matches!(f.view, View::Library | View::Saved | View::Search)))
         || (f.filters.is_some() && !matches!(f.view, View::Library | View::Saved))
@@ -1814,6 +1817,12 @@ fn library_filters(
             }
         }
     }
+    if let Some(value) = &f.keyword {
+        if value.is_empty() || value.len() > 256 {
+            return Err(invalid());
+        }
+        keyword_filter(sql, value);
+    }
     match (f.person.as_deref(), f.role) {
         (Some(person), Some(role)) => {
             let id = Uuid::parse_str(person).map_err(|_| invalid())?;
@@ -1844,6 +1853,15 @@ fn detail_filter(sql: &mut QueryBuilder<Postgres>, key: &'static str, value: &st
     sql.push(" AND d.value=")
         .push_bind(value.to_owned())
         .push(")");
+}
+
+fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
+    sql.push(
+        " AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='keyword'
+            AND lower(d.value)=lower(",
+    )
+    .push_bind(keyword.to_owned())
+    .push("))");
 }
 
 fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genre: &str) {
@@ -2007,6 +2025,7 @@ impl Page {
             && (!words.is_empty()
                 || quick.is_some()
                 || f.genre.is_some()
+                || f.keyword.is_some()
                 || f.year.is_some()
                 || f.decade.is_some()
                 || f.country.is_some()
@@ -2206,6 +2225,9 @@ fn restrict(sql: &mut QueryBuilder<Postgres>, request: &Browse) {
             detail_filter(sql, "genre", genre);
         }
     }
+    if let Some(keyword) = &request.keyword {
+        keyword_filter(sql, keyword);
+    }
     if let Some(id) = request.id {
         parent_filter(sql, request.copies.members(id));
     }
@@ -2285,6 +2307,7 @@ impl Page {
             && f.id.is_none()
             && (f.offset == 0 || f.seed.is_some())
             && f.genre.is_none()
+            && f.keyword.is_none()
             && f.q.trim().is_empty()
             && f.sort.is_none()
         {

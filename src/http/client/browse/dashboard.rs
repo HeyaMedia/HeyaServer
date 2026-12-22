@@ -288,6 +288,9 @@ pub(super) async fn roulette(
         || f.genre
             .as_deref()
             .is_some_and(|g| g.is_empty() || g.len() > 256)
+        || f.keyword
+            .as_deref()
+            .is_some_and(|k| k.is_empty() || k.len() > 256)
     {
         return Err(invalid());
     }
@@ -297,6 +300,8 @@ pub(super) async fn roulette(
           WHERE ($4::text IS NULL OR EXISTS(SELECT FROM entities_details d
                   WHERE d.entity_id=b.id AND d.key='genre' AND octet_length(d.value)<=2500
                     AND d.value=$4))
+            AND ($9::text IS NULL OR EXISTS(SELECT FROM entities_details d
+                  WHERE d.entity_id=b.id AND d.key='keyword' AND lower(d.value)=lower($9)))
             AND ($5::integer IS NULL OR (",
         effective_year!("b"),
         "/10*10)=$5)
@@ -312,6 +317,7 @@ pub(super) async fn roulette(
     .bind(f.min_rating.map(f32::from))
     .bind(f.max_minutes.map(|minutes| i64::from(minutes) * 60_000))
     .bind(i64::from(limit))
+    .bind(f.keyword.as_deref())
     .fetch_all(pool)
     .await?)
 }

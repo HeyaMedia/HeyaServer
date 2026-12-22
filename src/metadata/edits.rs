@@ -14,9 +14,11 @@ use super::{documents, writer};
 
 /// Edited detail rows start here, above scanner, NFO and provider rows.
 pub(crate) const EDIT_ORDINAL: i32 = 20_000;
-/// Override keys that are also `entities_details` keys. `genre` holds a JSON array.
-pub(crate) const DETAIL_KEYS: [&str; 5] = [
+/// Override keys that are also `entities_details` keys. `genre` and `keyword`
+/// hold a JSON array.
+pub(crate) const DETAIL_KEYS: [&str; 6] = [
     "genre",
+    "keyword",
     "tagline",
     "original_title",
     "language",
@@ -84,7 +86,7 @@ pub(crate) async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::
         "INSERT INTO entities_details(entity_id,key,ordinal,value)
          SELECT o.entity_id,o.key,$3+v.n::integer-1,v.value FROM entity_overrides o
          CROSS JOIN LATERAL jsonb_array_elements_text(
-             CASE WHEN o.key='genre' THEN o.value::jsonb ELSE jsonb_build_array(o.value) END
+             CASE WHEN o.key IN ('genre','keyword') THEN o.value::jsonb ELSE jsonb_build_array(o.value) END
          ) WITH ORDINALITY v(value,n)
          WHERE o.entity_id=ANY($1) AND o.key=ANY($2)",
     )
