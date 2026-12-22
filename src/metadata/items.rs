@@ -1106,6 +1106,38 @@ pub(super) async fn seed_unlisted_songs(pool: &PgPool) {
     }
 }
 
+/// Leave an album for review whose record could not show our tracks. A binding
+/// its artist made is taken back, with the songs bound through it, and no
+/// artist refresh takes it up again.
+pub(super) async fn reject_unproven(pool: &PgPool, job: &Job) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if !job.lock(&mut tx).await? {
+        return Ok(());
+    }
+    let songs: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM entity_metadata m USING entities t
+         WHERE t.id=m.entity_id AND t.parent_id=$1 AND t.kind='track'
+           AND m.lookup_request_key IS NULL AND m.provider_entity_key IS NOT NULL
+         RETURNING m.entity_id",
+    )
+    .bind(job.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in songs.into_iter().chain([job.id]) {
+        snapshots::clear_projection(&mut tx, id).await?;
+    }
+    sqlx::query(
+        "UPDATE entity_metadata SET provider_entity_key=NULL,document_key=NULL WHERE entity_id=$1",
+    )
+    .bind(job.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let mut job = Job::find(pool, job.id).await?;
+    job.provider = None;
+    terminal(pool, &job, "needs_review", Some("album_tracks_differ")).await
+}
+
 async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) -> Result<()> {
     let mut tx = pool.begin().await?;
     if job.lock(&mut tx).await? {

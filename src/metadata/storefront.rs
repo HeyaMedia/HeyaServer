@@ -1,7 +1,7 @@
 //! Recover exact music store links that are present only on the audio files.
 use heya_metadata_client::{
     Client,
-    api::{Claims, Detail, Discovery, LinkQuery, Record},
+    api::{Claims, Detail, Discovery, Link, LinkQuery, Record},
 };
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -237,6 +237,136 @@ pub(super) async fn refusal(
         Some(false) => Some("store_code_differs"),
         None => named,
     })
+}
+
+/// Whether an album must show its tracks before it binds. Its name was only
+/// found by dropping the source tag of a rip, or the store ID in its files led
+/// nowhere and the name is all that is left.
+pub(super) async fn needs_tracks(
+    pool: &sqlx::PgPool,
+    job: &super::work::Job,
+    record: &Record,
+) -> sqlx::Result<bool> {
+    if !matches!(record.detail, Detail::Release(_) | Detail::ReleaseGroup(_)) {
+        return Ok(false);
+    }
+    let title: Option<String> =
+        sqlx::query_scalar("SELECT title FROM entities WHERE id=$1 AND kind='album'")
+            .bind(job.id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(title.is_some_and(|title| {
+        job.last_error.as_deref() == Some(super::evidence::STORE_ID_GONE)
+            || !super::evidence::untagged(&title).is_empty()
+                && !std::iter::once(&record.title)
+                    .chain(record.original_title.iter())
+                    .chain(&record.aliases)
+                    .any(|name| plain(name) == plain(&title))
+    }))
+}
+
+/// Whether the editions of the record hold all our songs by title and length.
+/// An edition with more than twice as many songs does not count. None while an
+/// edition is still being fetched.
+pub(super) async fn album_fits(
+    client: &Client,
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    record: &Record,
+) -> anyhow::Result<Option<bool>> {
+    let ours: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT title,duration_ms::bigint FROM entities
+         WHERE parent_id=$1 AND kind='track' AND available",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    if ours.is_empty() {
+        return Ok(Some(false));
+    }
+    let editions: Vec<Uuid> = match record.detail {
+        Detail::Release(_) => vec![record.id],
+        _ => listed(client, record.id, "release")
+            .await?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|link| link.target.as_ref().is_some_and(|t| t.kind == "release"))
+            .filter_map(|link| link.entity_id)
+            .take(12)
+            .collect(),
+    };
+    let mut waiting = editions.is_empty();
+    let mut found = vec![false; ours.len()];
+    for edition in editions {
+        let mut tracks = listed(client, edition, "track").await?;
+        if tracks.is_none() {
+            // Reading the record lets the metadata service publish it.
+            client.record(edition, None, None).await?;
+            tracks = listed(client, edition, "track").await?;
+        }
+        let Some(mut tracks) = tracks else {
+            waiting = true;
+            continue;
+        };
+        if tracks.is_empty() {
+            tracks = listed(client, edition, "store_track")
+                .await?
+                .unwrap_or_default();
+        }
+        if tracks.len() > ours.len() * 2 {
+            continue;
+        }
+        let mut used = vec![false; tracks.len()];
+        for ((title, length), found) in ours.iter().zip(&mut found) {
+            let at = tracks.iter().enumerate().position(|(at, track)| {
+                !used[at]
+                    && plain(&track.title) == plain(title)
+                    && length
+                        .zip(track.duration_ms)
+                        .is_some_and(|(a, b)| a.abs_diff(b as i64) <= 3_000)
+            });
+            if let Some(at) = at {
+                used[at] = true;
+                *found = true;
+            }
+        }
+        if found.iter().all(|found| *found) {
+            return Ok(Some(true));
+        }
+    }
+    Ok((!waiting).then_some(false))
+}
+
+/// The links of one relation, or None for a record that is not published yet.
+async fn listed(client: &Client, id: Uuid, relation: &str) -> anyhow::Result<Option<Vec<Link>>> {
+    let mut links = Vec::new();
+    let mut offset = Some(0);
+    while let Some(at) = offset.filter(|at| *at < 500) {
+        let query = LinkQuery {
+            relation: Some(relation.into()),
+            offset: Some(at),
+            limit: Some(100),
+            ..Default::default()
+        };
+        match client.links(id, &query).await {
+            Ok(page) => {
+                offset = page.next.filter(|next| *next > at);
+                links.extend(page.links);
+            }
+            Err(heya_metadata_client::Error::Service { status: 404, .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(links))
+}
+
+// "Original mix" names the song itself. Other mixes are other recordings.
+fn plain(value: &str) -> String {
+    let mut text = fold(value);
+    for same in ["(original mix)", "[original mix]", " - original mix"] {
+        text = text.replace(same, "");
+    }
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 // Guest names come and go between a file tag and a store title.

@@ -668,7 +668,7 @@ async fn defer(pool: &PgPool, job: &Job, receipt: Option<Uuid>, delay: Duration)
         sqlx::query("UPDATE entity_metadata SET
             attempts=CASE WHEN last_error='queue_full' AND refresh_request_key IS NULL
                           AND $3::uuid IS NOT NULL THEN 1 ELSE attempts+1 END,
-            last_error=CASE WHEN last_error='catalog_stream_reset' THEN last_error END,
+            last_error=CASE WHEN last_error IN ('catalog_stream_reset','store_id_gone') THEN last_error END,
             refresh_request_key=$3,
             next_retry_at=date_bin(
                 interval '10 seconds',
@@ -1127,6 +1127,18 @@ async fn publish(
         if !compatible || conflict || rejected_store {
             work::failure(pool, job, "binding_conflict", false).await?;
             return Ok(());
+        }
+    }
+    if job.document_key.is_none()
+        && job.review_choice_key.is_none()
+        && super::storefront::needs_tracks(pool, job, record).await?
+    {
+        match super::storefront::album_fits(client, pool, job.id, record).await? {
+            Some(true) => {}
+            None if job.attempts < 5 => {
+                return defer(pool, job, None, Duration::from_secs(60)).await;
+            }
+            _ => return super::items::reject_unproven(pool, job).await,
         }
     }
     let load = async {
