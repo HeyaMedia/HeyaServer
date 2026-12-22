@@ -605,6 +605,83 @@ Send `next` as `before` to read older progress. Positions use milliseconds. Writ
 Set `days` to a number from 1 to 3650, or omit it for everything. Set `group` to count one kind of title.
 Send `utc_offset` in minutes, so days and hours follow the reader's clock.
 
+### Play history
+
+The play history has one entry for each play of the signed-in account.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/profile/plays` | Lists plays, newest first |
+| `DELETE /v1/profile/plays/{id}` | Removes one play. Returns HTTP 204. |
+| `DELETE /v1/profile/plays` | Removes all plays, or those that started before `before`. Returns HTTP 204. |
+
+`GET` accepts the following query parameters.
+
+| Parameter | Value |
+| --- | --- |
+| `kind` | `video` for movies and episodes, `music` for songs, or `all`. The default is `all`. |
+| `q` | Part of a title, series, artist or album name, ignoring case |
+| `before` | The `next` value of the page before |
+| `limit` | From 1 to 100. The default is 50. |
+
+The response has `entries` and `next`. A `null` value of `next` marks the last page.
+The list omits plays of items that the account cannot see.
+
+Each entry has `id`, `item_id`, `kind`, `title`, `started_at`, `played_ms`, `duration_ms`, `completed` and `device`.
+It also has `poster`, `backdrop`, `logo` and `artwork`, like other browse answers.
+A song uses album artwork that it lacks. An episode uses series artwork that it lacks.
+The following fields appear when they apply.
+
+| Kind | Fields |
+| --- | --- |
+| Episode | `series_id`, `series_title`, `season_id`, `season`, `number` |
+| Song | `artist_id`, `artist_title`, `album_id`, `album_title`, `number`, `creator` |
+| Book or audiobook | `creator` |
+
+```json
+{
+  "entries": [{
+    "id": "01a29d60-af77-723e-ae89-c43b8f1d42cb",
+    "item_id": "01a29578-014f-77c8-beef-3e6f80fb822d",
+    "kind": "track",
+    "title": "adore u",
+    "creator": "Fred Again, Obongjayar",
+    "artist_id": "01a29578-014f-77c8-beef-3e118ffcafea",
+    "artist_title": "Fred Again",
+    "album_id": "01a29578-014f-77c8-beef-3e2e7e216ec7",
+    "album_title": "Ten Days",
+    "number": 2,
+    "poster": null,
+    "backdrop": null,
+    "logo": null,
+    "artwork": {
+      "cover": "/v1/items/01a29578-014f-77c8-beef-3e6f80fb822d/artwork/cover?w=480&v=36c13709f2b1"
+    },
+    "started_at": "2026-12-22T09:51:29.012486Z",
+    "played_ms": 180000,
+    "duration_ms": 220653,
+    "completed": true,
+    "device": "Living room"
+  }],
+  "next": null
+}
+```
+
+The `before` parameter of `DELETE` is a UTC timestamp, not a page cursor.
+
+#### What removal changes
+
+- Each removed play with `completed` set to `true` lowers the play count of its title by one.
+- The last played time changes only when a removed play set it.
+- It then moves to the newest remaining play, or becomes empty.
+- Watched marks and resume positions stay.
+- Listens that ListenBrainz or Last.fm already received stay there.
+- A removed play that still waits for one of those services is not sent.
+- A later ListenBrainz history import can add a removed listen again.
+- A title that is still playing starts a new play with its next report.
+
+A removal raises the profile revision, so the event stream tells other devices.
+
 ## Defaults
 
 - Each section starts empty at revision `"0"`. The client applies its defaults for missing preferences.
@@ -625,6 +702,7 @@ Send `utc_offset` in minutes, so days and hours follow the reader's clock.
 | `409 token_limit` | The account already has 50 live API tokens |
 | `404 not_found` | A supplied media reference is unavailable, outside the user's grants, or unrelated to its parent |
 | `404 not_found` | A session selected for revocation is absent or belongs to another account |
+| `404 not_found` | A play selected for removal is absent or belongs to another account |
 | `409 conflict` | The revision or an operation target changed. Review the current state before retrying. |
 | `409 name_taken` | The account already has a collection with that name in this section |
 | `409 op_id_reused` | The operation ID belongs to a different successful request in this account |

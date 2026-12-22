@@ -19,10 +19,7 @@ impl Copies {
     ) -> Result<Self, ApiError> {
         let mut copies = Self::default();
         if libs.is_empty()
-            || matches!(
-                request.view,
-                View::Playlist | View::Saved | View::Lists | View::Facets
-            )
+            || matches!(request.view, View::Playlist | View::Saved | View::Lists)
             || matches!(request.group.as_deref(), Some("books" | "audiobooks"))
         {
             return Ok(copies);
@@ -146,6 +143,27 @@ impl Copies {
         &self.hidden
     }
 
+    /// Each copy that is not shown, and the title that is shown in its place.
+    /// A count in SQL joins these so that it counts shown titles.
+    pub(super) fn pairs(&self) -> (Vec<Uuid>, Vec<Uuid>) {
+        let shown = self.hidden.iter().map(|id| self.primary(*id)).collect();
+        (self.hidden.clone(), shown)
+    }
+
+    /// The rule for every list and total: a title counts once, however many
+    /// copies the account's libraries hold. Takes a whole list in order, copies
+    /// included, and returns one page of it with the length of the list.
+    pub(super) fn page(&self, mut ids: Vec<Uuid>, offset: i64, limit: i64) -> (Vec<Uuid>, i64) {
+        self.unique(&mut ids);
+        let total = ids.len() as i64;
+        let page = ids
+            .into_iter()
+            .skip(offset.max(0) as usize)
+            .take(limit.max(0) as usize)
+            .collect();
+        (page, total)
+    }
+
     pub(super) fn unique(&self, ids: &mut Vec<Uuid>) {
         if self.aliases.is_empty() {
             return;
@@ -179,9 +197,9 @@ impl Copies {
         year: bool,
         sequence: bool,
     ) {
-        let preferred: Vec<_> = self.hidden.iter().map(|id| self.primary(*id)).collect();
+        let (copies, shown) = self.pairs();
         sql.push(", aliases AS (SELECT * FROM unnest(")
-            .push_bind(self.hidden.clone()).push("::uuid[],").push_bind(preferred)
+            .push_bind(copies).push("::uuid[],").push_bind(shown)
             .push("::uuid[]) AS link(id,winner)), ")
             .push(if search { "hits" } else { "matches" })
             .push(" AS (SELECT DISTINCT ON (coalesce(a.winner,r.id)) coalesce(a.winner,r.id) AS id,r.sort_key");

@@ -21,6 +21,7 @@ mod filters;
 mod home;
 mod media;
 mod playlist_files;
+mod plays;
 mod recommend;
 mod saved;
 mod search;
@@ -42,6 +43,7 @@ const SECTION_PAGE: u32 = 24;
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(playlist_files::routes())
+        .merge(plays::routes())
         .api_route(
             "/v1/items/{id}/continue",
             put_with(set_continue, |op| {
@@ -372,7 +374,7 @@ impl Page {
             "book",
             "audiobook",
         ];
-        let newest = home::newest(pool, libs, kinds, 0, 16).await?;
+        let newest = home::newest(pool, libs, kinds, copies.hidden(), 0, 16).await?;
         self.shelves.extend(newest);
         let shows = sqlx::query_scalar(concat!(
             "SELECT b.id FROM entities b WHERE b.available AND b.kind='series' AND b.library_id=ANY($1)
@@ -393,11 +395,11 @@ impl Page {
         .fetch_all(pool)
         .await?;
         self.shelves.extend(rows);
-        let (rated, top) = home::top_rated(pool, libs, 0, 16).await?;
+        let (rated, top) = home::top_rated(pool, libs, copies.hidden(), 0, 16).await?;
         self.totals.insert("top".into(), rated);
         self.put("top", top);
         for (_, shelf) in home::HISTORY {
-            if let Some((title, ids, total)) = shelf.preview(pool, user, libs, 16).await? {
+            if let Some((title, ids, total)) = shelf.preview(pool, user, libs, copies, 16).await? {
                 let (key, _) = shelf.label();
                 self.headings.insert(key, title);
                 self.totals.insert(key.into(), total);
@@ -1284,8 +1286,15 @@ async fn facet_page(pool: &PgPool, libs: &[Uuid], f: &Browse) -> Result<FacetPag
         .push(" AS id,min(")
         .push(label)
         .push(") AS label,");
-    sql.push("count(DISTINCT b.id) AS count FROM entities b")
-        .push(join);
+    // Copies of one title count once, as the lists show them.
+    let (copies, shown) = f.copies.pairs();
+    sql.push("count(DISTINCT coalesce(copy.shown,b.id)) AS count FROM entities b")
+        .push(join)
+        .push(" LEFT JOIN unnest(")
+        .push_bind(copies)
+        .push("::uuid[],")
+        .push_bind(shown)
+        .push("::uuid[]) AS copy(id,shown) ON copy.id=b.id");
     scope(&mut sql, libs, &kinds);
     sql.push(" AND ")
         .push(id)

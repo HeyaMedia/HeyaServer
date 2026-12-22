@@ -54,6 +54,39 @@ pub(super) struct Display {
     has_lyrics: bool,
 }
 
+/// The artwork of an item, for answers that list something else.
+#[derive(Default, Serialize, JsonSchema)]
+pub(super) struct Art {
+    poster: Option<String>,
+    backdrop: Option<String>,
+    logo: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    artwork: BTreeMap<String, String>,
+}
+
+impl Art {
+    /// Take from a parent what this item lacks.
+    pub(super) fn fill(&mut self, parent: Art) {
+        self.poster = self.poster.take().or(parent.poster);
+        self.backdrop = self.backdrop.take().or(parent.backdrop);
+        self.logo = self.logo.take().or(parent.logo);
+        for (slot, url) in parent.artwork {
+            self.artwork.entry(slot).or_insert(url);
+        }
+    }
+}
+
+impl Display {
+    pub(super) fn art(&self) -> Art {
+        Art {
+            poster: self.poster.clone(),
+            backdrop: self.backdrop.clone(),
+            logo: self.logo.clone(),
+            artwork: self.artwork.clone(),
+        }
+    }
+}
+
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 struct BrowseVideoVersion {
     item_id: Uuid,

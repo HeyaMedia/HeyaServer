@@ -1,6 +1,8 @@
 mod music;
 mod video;
 
+pub(in crate::library) use video::edition;
+
 use std::{collections::HashMap, path::Path, sync::LazyLock};
 
 use regex::Regex;

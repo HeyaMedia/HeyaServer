@@ -305,7 +305,8 @@ pub(super) fn series_key(anime: bool, entry: &Entry) -> String {
     )
 }
 
-fn edition_label(path: &str) -> Option<String> {
+/// The `{edition-…}` tag of a file or its folder.
+fn edition_tag(path: &str) -> Option<String> {
     let file_name = path.rsplit('/').next()?;
     let (_, tag) = file_name
         .rsplit_once("{edition-")
@@ -504,9 +505,15 @@ impl Plan {
         probe: Option<&Value>,
     ) {
         let part = entry.part.filter(|n| *n > 0);
-        let edition = (kind == Kind::Movies)
-            .then(|| edition_label(path))
-            .flatten();
+        let movie = kind == Kind::Movies;
+        let tag = movie.then(|| edition_tag(path)).flatten();
+        // Words in the name label the file. Only a tag says that two files of
+        // one title are one item.
+        let edition = tag.clone().or_else(|| {
+            movie
+                .then(|| crate::library::parse::edition(std::path::Path::new(path)))
+                .flatten()
+        });
         let link = Link {
             file_id: file,
             part: part.unwrap_or(1),
@@ -533,7 +540,7 @@ impl Plan {
                 let mut item = Item::new(layout, None, title);
                 item.year = entry.year;
                 let namespace = match layout {
-                    Layout::Movie if part.is_none() && link.edition.is_none() => file.to_string(),
+                    Layout::Movie if part.is_none() && tag.is_none() => file.to_string(),
                     _ => creator.unwrap_or_default().to_lowercase(),
                 };
                 item.details = if layout == Layout::Movie {

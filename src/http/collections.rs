@@ -1,4 +1,5 @@
-//! The films of a provider collection that an account cannot see in its libraries.
+//! A film collection against an account's libraries: what it holds, what is
+//! watched and which films of the provider's collection it lacks.
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
@@ -50,7 +51,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .id("missingCollectionFilms")
                     .tag("Library")
                     .summary(
-                        "List the films of a collection that are not in this account’s libraries",
+                        "Read how much of a film collection this account has and watched, and the films it lacks",
                     )
                     .response::<200, Json<Missing>>()
                     .response::<404, Json<Problem>>()
@@ -99,10 +100,27 @@ enum Availability {
 struct Missing {
     state: Availability,
     overview: Option<String>,
-    /// All films of the collection, including those in the library.
+    /// All films of the collection, including those in the library. Zero while
+    /// the state is not `ready`.
     total: usize,
+    /// The films of the collection that are in the account's libraries, each
+    /// counted once.
+    owned: usize,
+    /// The films in the libraries that this account has finished.
+    watched: usize,
+    /// The first film in release order that is in the libraries and not finished.
+    next: Option<NextFilm>,
     /// The films that are not in the library, oldest first. Undated films are last.
     parts: Vec<Part>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "NextCollectionFilm")]
+struct NextFilm {
+    item_id: Uuid,
+    title: String,
+    date: Option<NaiveDate>,
+    year: Option<i32>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -116,17 +134,6 @@ struct Part {
     released: bool,
     /// Path of the poster preview.
     image: Option<String>,
-}
-
-impl Missing {
-    fn without_films(state: Availability) -> Json<Self> {
-        Json(Self {
-            state,
-            overview: None,
-            total: 0,
-            parts: Vec::new(),
-        })
-    }
 }
 
 /// What the metadata service knows. It is the same for every account.
@@ -248,46 +255,48 @@ async fn missing(
     Path(Key { key }): Path<Key>,
 ) -> Result<Json<Missing>, ApiError> {
     let seeds = visible(&pool, session.user, &key).await?;
-    let unavailable = || Ok(Missing::without_films(Availability::Unavailable));
+    let (state, collection) = known(&key, &seeds).await;
+    let answer = answer(&pool, session.user, &key, state, collection.as_deref()).await?;
+    Ok(Json(answer))
+}
+
+/// The provider's record of the collection, when it can be had now.
+async fn known(key: &str, seeds: &[Seed]) -> (Availability, Option<Arc<Collection>>) {
+    let unavailable = (Availability::Unavailable, None);
     let Some(tmdb) = key
         .strip_prefix("tmdb:collection:")
         .filter(|id| id.parse::<u64>().is_ok())
     else {
-        return unavailable();
+        return unavailable;
     };
-    let (films, language) = matched(&seeds);
+    let (films, language) = matched(seeds);
     if films.is_empty() {
-        return unavailable();
+        return unavailable;
     }
-    let entry = (key.clone(), language.map(str::to_owned));
-    let collection = match cached(&entry) {
-        Some(collection) => collection,
-        None => {
-            let Some(client) = client() else {
-                return unavailable();
-            };
-            match tokio::time::timeout(DEADLINE, fetch(&client, &films, tmdb, language)).await {
-                Ok(Ok(Fetched::Ready(collection))) => {
-                    let collection = Arc::new(collection);
-                    remember(entry, collection.clone());
-                    collection
-                }
-                Ok(Ok(Fetched::Pending)) => {
-                    return Ok(Missing::without_films(Availability::Pending));
-                }
-                Ok(Ok(Fetched::Unknown)) => return unavailable(),
-                Ok(Err(error)) => {
-                    tracing::warn!(collection = %key, %error, "could not read a film collection");
-                    return unavailable();
-                }
-                Err(_) => {
-                    tracing::warn!(collection = %key, "timed out reading a film collection");
-                    return unavailable();
-                }
-            }
-        }
+    let entry = (key.to_owned(), language.map(str::to_owned));
+    if let Some(collection) = cached(&entry) {
+        return (Availability::Ready, Some(collection));
+    }
+    let Some(client) = client() else {
+        return unavailable;
     };
-    Ok(Json(absent(&pool, session.user, &key, &collection).await?))
+    match tokio::time::timeout(DEADLINE, fetch(&client, &films, tmdb, language)).await {
+        Ok(Ok(Fetched::Ready(collection))) => {
+            let collection = Arc::new(collection);
+            remember(entry, collection.clone());
+            (Availability::Ready, Some(collection))
+        }
+        Ok(Ok(Fetched::Pending)) => (Availability::Pending, None),
+        Ok(Ok(Fetched::Unknown)) => unavailable,
+        Ok(Err(error)) => {
+            tracing::warn!(collection = %key, %error, "could not read a film collection");
+            unavailable
+        }
+        Err(_) => {
+            tracing::warn!(collection = %key, "timed out reading a film collection");
+            unavailable
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -415,67 +424,143 @@ fn films_of(links: Vec<Link>) -> Vec<Film> {
     films
 }
 
-/// Remove the films in any library that the account can open now.
-async fn absent(
+/// A copy of a film that the account's libraries hold.
+#[derive(sqlx::FromRow)]
+struct Held {
+    id: Uuid,
+    title: String,
+    date: Option<NaiveDate>,
+    year: Option<i32>,
+    record: Option<Uuid>,
+    numbers: Vec<String>,
+    finished: bool,
+}
+
+/// The granted films of this collection: those the catalog lists in it, and
+/// those whose provider record is one of the collection's films.
+async fn held_films(
     pool: &PgPool,
     user: Uuid,
     key: &str,
-    collection: &Collection,
-) -> sqlx::Result<Missing> {
-    let tmdb: Vec<_> = collection
-        .films
-        .iter()
-        .map(|f| f.tmdb.to_string())
-        .collect();
-    let entities: Vec<_> = collection.films.iter().filter_map(|f| f.entity).collect();
-    let owned: Vec<(Option<String>, Option<Uuid>)> = sqlx::query_as(
+    collection: Option<&Collection>,
+) -> sqlx::Result<Vec<Held>> {
+    let films = collection.map_or(&[][..], |c| &c.films);
+    let tmdb: Vec<_> = films.iter().map(|f| f.tmdb.to_string()).collect();
+    let records: Vec<_> = films.iter().filter_map(|f| f.entity).collect();
+    sqlx::query_as(
         "WITH granted AS NOT MATERIALIZED (
             SELECT e.id FROM entities e
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-            WHERE e.kind='movie' AND e.available)
-         SELECT d.value,NULL::uuid FROM entities_details d JOIN granted g ON g.id=d.entity_id
-         WHERE d.key='tmdb' AND d.value=ANY($2)
-         UNION ALL
-         SELECT NULL,m.provider_entity_key FROM entity_metadata m JOIN granted g ON g.id=m.entity_id
-         WHERE m.provider_entity_key=ANY($3)",
+            WHERE e.kind='movie' AND e.available
+         ), found AS (
+            SELECT i.entity_id AS id FROM lists c JOIN list_items i ON i.list_id=c.id
+            WHERE c.type='collection' AND coalesce(c.collection_key,c.id::text)=$2
+            UNION SELECT entity_id FROM entities_details WHERE key='tmdb' AND value=ANY($3)
+            UNION SELECT entity_id FROM entity_metadata WHERE provider_entity_key=ANY($4)
+         )
+         SELECT e.id,e.display_title AS title,e.release_date AS date,e.year,
+                m.provider_entity_key AS record,
+                ARRAY(SELECT d.value FROM entities_details d
+                      WHERE d.entity_id=e.id AND d.key='tmdb') AS numbers,
+                coalesce(p.finished,false) AS finished
+         FROM found f JOIN granted g ON g.id=f.id JOIN entities e ON e.id=g.id
+         LEFT JOIN entity_metadata m ON m.entity_id=e.id
+         LEFT JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=e.id
+         ORDER BY e.id",
     )
     .bind(user)
+    .bind(key)
     .bind(tmdb)
-    .bind(entities)
+    .bind(records)
     .fetch_all(pool)
-    .await?;
-    let (mut numbers, mut records) = (HashSet::new(), HashSet::new());
-    for (number, record) in owned {
-        numbers.extend(number.and_then(|n| n.parse::<u64>().ok()));
-        records.extend(record);
+    .await
+}
+
+/// One film of the collection as the libraries have it.
+struct Owned {
+    next: NextFilm,
+    watched: bool,
+}
+
+/// The library's films and what is missing. With the provider's record the films
+/// are its films; without it they are the ones the catalog lists, and nothing
+/// can be said to be missing.
+async fn answer(
+    pool: &PgPool,
+    user: Uuid,
+    key: &str,
+    state: Availability,
+    collection: Option<&Collection>,
+) -> sqlx::Result<Missing> {
+    let held = held_films(pool, user, key, collection).await?;
+    let films = collection.map_or(&[][..], |c| &c.films);
+    // Copies of one film share the provider's number, or else its record.
+    let mut owned = HashMap::<String, Owned>::new();
+    for copy in held {
+        let film = films.iter().find(|film| {
+            copy.numbers.iter().any(|n| n.parse() == Ok(film.tmdb))
+                || film.entity.is_some_and(|id| copy.record == Some(id))
+        });
+        if collection.is_some() && film.is_none() {
+            continue;
+        }
+        let identity = match film {
+            Some(film) => film.tmdb.to_string(),
+            None => copy.record.unwrap_or(copy.id).to_string(),
+        };
+        let date = film.and_then(|f| f.date).or(copy.date);
+        let entry = owned.entry(identity).or_insert_with(|| Owned {
+            next: NextFilm {
+                item_id: copy.id,
+                title: copy.title,
+                date,
+                year: date.map(|date| date.year()).or(copy.year),
+            },
+            watched: false,
+        });
+        entry.watched |= copy.finished;
     }
     let today = Utc::now().date_naive();
+    let parts = films
+        .iter()
+        .filter(|film| !owned.contains_key(&film.tmdb.to_string()))
+        .map(|film| Part {
+            title: film.title.clone(),
+            date: film.date,
+            year: film.date.map(|date| date.year()),
+            tmdb_id: film.tmdb,
+            released: film.date.is_some_and(|date| date <= today),
+            image: film.poster.as_deref().map(|source| {
+                format!(
+                    "/v1/collections/{key}/missing/{}/poster?{}",
+                    film.tmdb,
+                    remote_poster_query(source)
+                )
+            }),
+        })
+        .collect();
+    let count = owned.len();
+    let watched = owned.values().filter(|film| film.watched).count();
+    let next = owned
+        .into_values()
+        .filter(|film| !film.watched)
+        .map(|film| film.next)
+        .min_by_key(|film| {
+            (
+                film.year.unwrap_or(i32::MAX),
+                film.date.unwrap_or(NaiveDate::MAX),
+                film.title.to_lowercase(),
+                film.item_id,
+            )
+        });
     Ok(Missing {
-        state: Availability::Ready,
-        overview: collection.overview.clone(),
-        total: collection.films.len(),
-        parts: collection
-            .films
-            .iter()
-            .filter(|film| {
-                !numbers.contains(&film.tmdb)
-                    && !film.entity.is_some_and(|id| records.contains(&id))
-            })
-            .map(|film| Part {
-                title: film.title.clone(),
-                date: film.date,
-                year: film.date.map(|date| date.year()),
-                tmdb_id: film.tmdb,
-                released: film.date.is_some_and(|date| date <= today),
-                image: film.poster.as_deref().map(|source| {
-                    format!(
-                        "/v1/collections/{key}/missing/{}/poster?{}",
-                        film.tmdb,
-                        remote_poster_query(source)
-                    )
-                }),
-            })
-            .collect(),
+        state,
+        overview: collection.and_then(|c| c.overview.clone()),
+        total: films.len(),
+        owned: count,
+        watched,
+        next,
+        parts,
     })
 }

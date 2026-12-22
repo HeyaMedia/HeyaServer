@@ -688,8 +688,17 @@ pub(super) async fn stream_facets(
     } else {
         sql.push("coded AS (SELECT title,id FROM found), ");
     }
+    let (copies, shown) = f.copies.pairs();
     sql.push(
-        "counted AS (SELECT id,count(DISTINCT title) AS count FROM coded WHERE id IS NOT NULL GROUP BY id)
+        "counted AS (SELECT id,count(DISTINCT coalesce(copy.shown,title)) AS count FROM coded
+         LEFT JOIN unnest(",
+    )
+    .push_bind(copies)
+    .push("::uuid[],")
+    .push_bind(shown)
+    .push(
+        "::uuid[]) AS copy(source,shown) ON copy.source=coded.title
+         WHERE id IS NOT NULL GROUP BY id)
          SELECT counted.id,coalesce(n.label,counted.id) AS label,counted.count FROM counted
          LEFT JOIN unnest(",
     )

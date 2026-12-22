@@ -37,6 +37,7 @@ pub(super) async fn newest(
     pool: &PgPool,
     libs: &[Uuid],
     kinds: &[&str],
+    hidden: &[Uuid],
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<Vec<(String, Vec<Uuid>)>> {
@@ -44,6 +45,7 @@ pub(super) async fn newest(
         "SELECT k,ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
          AND b.kind=CASE WHEN k IN ('tv','anime') THEN 'series' ELSE k END
          AND (b.kind<>'series' OR (k='anime')=EXISTS(SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))
+         AND b.id<>ALL($5)
          ORDER BY b.added_at DESC,", effective_year!("b"), " DESC NULLS LAST,b.id LIMIT $3 OFFSET $4)
          FROM unnest($2::text[]) k"
     ))
@@ -51,6 +53,7 @@ pub(super) async fn newest(
     .bind(kinds)
     .bind(limit)
     .bind(offset)
+    .bind(hidden)
     .fetch_all(pool)
     .await
 }
@@ -59,18 +62,20 @@ pub(super) async fn newest(
 pub(super) async fn top_rated(
     pool: &PgPool,
     libs: &[Uuid],
+    hidden: &[Uuid],
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<(i64, Vec<Uuid>)> {
     sqlx::query_as(
         "WITH rated AS NOT MATERIALIZED (SELECT id,rating FROM entities WHERE available AND library_id=ANY($1)
-           AND kind IN ('series','movie') AND rating IS NOT NULL)
+           AND kind IN ('series','movie') AND rating IS NOT NULL AND id<>ALL($4))
          SELECT (SELECT count(*) FROM rated),
            ARRAY(SELECT id FROM rated ORDER BY rating DESC NULLS LAST,id LIMIT $2 OFFSET $3)",
     )
     .bind(libs)
     .bind(limit)
     .bind(offset)
+    .bind(hidden)
     .fetch_one(pool)
     .await
 }
@@ -156,13 +161,15 @@ impl Page {
                         .await?;
                 (totals.values().sum(), ids)
             }
-            Some("top-rated") => top_rated(pool, libs, offset, take).await?,
+            Some("top-rated") => top_rated(pool, libs, f.copies.hidden(), offset, take).await?,
             Some(id) if HISTORY.iter().any(|row| row.0 == id) => {
                 let (_, shelf) = HISTORY
                     .into_iter()
                     .find(|row| row.0 == id)
                     .ok_or_else(invalid)?;
-                let (ids, total) = shelf.read(pool, user, libs, offset, take).await?;
+                let (ids, total) = shelf
+                    .read(pool, user, libs, &f.copies, offset, take)
+                    .await?;
                 (total, ids)
             }
             section => {
@@ -174,13 +181,15 @@ impl Page {
                     "SELECT count(*) FROM entities b WHERE b.available AND b.library_id=ANY($1)
                      AND b.kind=CASE WHEN $2 IN ('tv','anime') THEN 'series' ELSE $2 END
                      AND (b.kind<>'series' OR ($2='anime')=EXISTS(
-                         SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))",
+                         SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))
+                     AND b.id<>ALL($3)",
                 )
                 .bind(libs)
                 .bind(kind)
+                .bind(f.copies.hidden())
                 .fetch_one(pool)
                 .await?;
-                let mut rows = newest(pool, libs, &[kind], offset, take).await?;
+                let mut rows = newest(pool, libs, &[kind], f.copies.hidden(), offset, take).await?;
                 (total, rows.pop().map(|row| row.1).unwrap_or_default())
             }
         };

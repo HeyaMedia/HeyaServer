@@ -351,6 +351,15 @@ pub(super) async fn subscriptions_changed(conn: &mut PgConnection, user: Uuid) -
     Ok(())
 }
 
+/// Removing plays changes what other devices show, so they read it again.
+pub(super) async fn history_changed(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<()> {
+    sqlx::query("UPDATE accounts SET profile_revision=profile_revision+1 WHERE id=$1")
+        .bind(user)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

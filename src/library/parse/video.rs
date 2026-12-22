@@ -105,6 +105,83 @@ pub fn movie(path: &Path) -> Option<Entry> {
     })
 }
 
+/// The edition that a movie's file name gives it in words, such as `Extended`
+/// or `Director's Cut`. A title may use the same words, so only the words after
+/// the release year or after the folder's title count, and without either only
+/// those in brackets or after a dash.
+pub fn edition(path: &Path) -> Option<String> {
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(concat!(
+            r"(?i)\b(?:director[’']?s?[ ](?:cut|edition)|extended(?:[ ](?:cut|edition|version))?",
+            r"|theatrical(?:[ ](?:cut|edition|version|release))?|unrated(?:[ ](?:cut|edition))?",
+            r"|uncut|uncensored|remastered|restored|imax(?:[ ](?:enhanced|edition))?|final[ ]cut",
+            r"|ultimate[ ](?:cut|edition)|special[ ]edition|collector[’']?s[ ]edition",
+            r"|(?:[0-9]{1,3}(?:st|nd|rd|th)[ ])?anniversary(?:[ ]edition)?|redux|despecialized",
+            r"|open[ ]matte|fan[ ]?edit|criterion(?:[ ](?:collection|edition))?)\b"
+        ))
+    });
+    static ASIDE: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}| - .*$"));
+
+    let file = IDENTIFIER.replace_all(stem(path), "");
+    let (before, year) = dated(&file);
+    let folder = path.parent().map_or("", |folder| dated(name(folder)).0);
+    let folder = folder.trim_end_matches([' ', '.', '_', '-', '(', '[']);
+    let after_folder = (!folder.is_empty())
+        .then(|| file.split_at_checked(folder.len()))
+        .flatten()
+        .filter(|(start, _)| start.eq_ignore_ascii_case(folder))
+        .map(|(_, rest)| rest);
+    let tail = if year.is_some() && !before.is_empty() {
+        file[before.len()..].to_owned()
+    } else if let Some(rest) = after_folder {
+        rest.to_owned()
+    } else {
+        ASIDE
+            .find_iter(&file)
+            .map(|aside| aside.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut names: Vec<String> = Vec::new();
+    for found in WORDS.find_iter(&tail.replace(['.', '_'], " ")) {
+        let name = edition_name(found.as_str());
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// One spelling for each edition, however a file name writes it.
+fn edition_name(words: &str) -> String {
+    let words = words.to_ascii_lowercase();
+    let first = words.split(' ').next().unwrap_or_default();
+    match first {
+        "extended" => "Extended".into(),
+        "theatrical" => "Theatrical".into(),
+        "unrated" => "Unrated".into(),
+        "uncut" => "Uncut".into(),
+        "uncensored" => "Uncensored".into(),
+        "remastered" => "Remastered".into(),
+        "restored" => "Restored".into(),
+        "imax" => "IMAX".into(),
+        "final" => "Final Cut".into(),
+        "ultimate" if words.ends_with("cut") => "Ultimate Cut".into(),
+        "ultimate" => "Ultimate Edition".into(),
+        "special" => "Special Edition".into(),
+        "redux" => "Redux".into(),
+        "despecialized" => "Despecialized".into(),
+        "open" => "Open Matte".into(),
+        "criterion" => "Criterion".into(),
+        _ if first.starts_with("director") => "Director's Cut".into(),
+        _ if first.starts_with("collector") => "Collector's Edition".into(),
+        _ if first.starts_with("fan") => "Fan Edit".into(),
+        "anniversary" => "Anniversary Edition".into(),
+        number => format!("{number} Anniversary Edition"),
+    }
+}
+
 fn numbers(text: &str) -> Option<Vec<i32>> {
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)(-)?[ex]?([0-9]+)"));
     let mut result = Vec::new();
