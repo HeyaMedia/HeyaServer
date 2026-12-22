@@ -179,10 +179,20 @@ struct Event {
 
 async fn recent(pool: &PgPool, before: Option<Uuid>, size: i64, skip: i64) -> Result<Vec<Event>> {
     Ok(sqlx::query_as(
+        // The object keeps its ID in the log. Its name is read as it is now.
         "SELECT e.id,e.created_at AS occurred_at,e.account_id AS actor_id,a.username,
-                e.action,e.object_key AS subject,e.summary AS subject_name
-         FROM audit_log e LEFT JOIN accounts a ON a.id=e.account_id
-         WHERE ($1::uuid IS NULL OR e.id<$1) ORDER BY e.id DESC LIMIT $2 OFFSET $3",
+                e.action,e.object_key AS subject,coalesce(e.summary,
+                  (SELECT coalesce(s.title||' · '||i.title,i.title) FROM entities i
+                     LEFT JOIN entities s ON s.id=i.parent_id WHERE i.id=e.object_id),
+                  (SELECT name FROM libraries WHERE id=e.object_id),
+                  (SELECT l.name||' · '||regexp_replace(p.path,'^.*/','') FROM library_paths p
+                     JOIN libraries l ON l.id=p.library_id WHERE p.id=e.object_id),
+                  (SELECT regexp_replace(path,'^.*/','') FROM library_files WHERE id=e.object_id),
+                  (SELECT username FROM accounts WHERE id=e.object_id)) AS subject_name
+         FROM (SELECT *,CASE WHEN object_key ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 THEN object_key::uuid END AS object_id FROM audit_log
+               WHERE ($1::uuid IS NULL OR id<$1) ORDER BY id DESC LIMIT $2 OFFSET $3) e
+         LEFT JOIN accounts a ON a.id=e.account_id ORDER BY e.id DESC",
     )
     .bind(before)
     .bind(size)
