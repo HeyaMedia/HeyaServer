@@ -467,6 +467,10 @@ pub(in crate::http) struct Item {
     next_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     season: Option<i32>,
+    /// An episode's position across all regular seasons, where one is known.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absolute_number: Option<i32>,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     total_count: Option<i64>,

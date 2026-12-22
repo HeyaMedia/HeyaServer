@@ -295,8 +295,13 @@ Bare numbers follow stricter rules than marked numbers:
 
 The scanner does not read `103` as season 1, episode 3.
 
-A file with only an absolute number goes to season 1 under that number. A [published episode order](enrichment.md#series-episode-order) can move it to its season.
-Without one, a number past the end of season 1 stays unmatched. Season 0 holds specials only.
+A file with only an absolute number goes to season 1 under that number. Season 0 holds specials only.
+It gets a match in one of these cases:
+
+- The series has one regular season.
+- A [published episode order](enrichment.md#series-episode-order) places the number. The episode then moves to that season.
+
+Otherwise the episode stays unmatched and appears in [match review](#review-matches).
 
 Some anime names stay `unrecognized_name`:
 

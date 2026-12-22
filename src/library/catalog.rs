@@ -7,7 +7,7 @@ mod project;
 mod store;
 
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
-pub(crate) use order::place_episodes;
+pub(crate) use order::{absolute_only, place_episodes};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

@@ -143,6 +143,73 @@ fn index(
     slots
 }
 
+// Absolute positions that the metadata service verified against the provider's
+// own seasons.
+fn published(anime: bool, links: &[Link]) -> BTreeMap<i32, Option<Destination>> {
+    let season_kind = if anime { "anime_season" } else { "season" };
+    let episode_kind = if anime { "anime_episode" } else { "episode" };
+    let mut seasons = BTreeMap::new();
+    for link in links.iter().filter(|l| l.relation == "season") {
+        if let (Some(n), Some(id)) = (link.position, link.entity_id)
+            && n > 0
+            && !id.is_nil()
+            && link.target.as_ref().is_some_and(|t| t.kind == season_kind)
+        {
+            claim(&mut seasons, n, id);
+        }
+    }
+    let mut positions = BTreeMap::new();
+    for link in links.iter().filter(|l| l.relation == "placement") {
+        if !link.target.as_ref().is_some_and(|t| t.kind == episode_kind) {
+            continue;
+        }
+        for p in &link.placements {
+            if p.scheme == "heya_absolute"
+                && let Ok(n) = p.episode.parse::<i32>()
+                && let Some(absolute) = p.absolute.as_deref().and_then(|a| a.parse().ok())
+                && let Some(&season) = seasons.get(&p.season)
+            {
+                let target = Destination {
+                    slot: (p.season, n),
+                    episode: link.entity_id.filter(|id| !id.is_nil()),
+                    season,
+                };
+                claim(&mut positions, absolute, target);
+            }
+        }
+    }
+    positions
+}
+
+/// Episodes in season 1 of an anime series, or of that season, whose files
+/// give only an absolute number.
+pub(crate) async fn absolute_only(
+    conn: &mut PgConnection,
+    scope: Uuid,
+) -> sqlx::Result<BTreeSet<Uuid>> {
+    let files: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT e.id,f.path FROM entities s
+         JOIN tv_seasons n ON n.id=s.id AND n.season_number=1
+         JOIN tv_series tv ON tv.id=s.parent_id AND tv.anime
+         JOIN entities e ON e.parent_id=s.id JOIN tv_episodes t ON t.id=e.id
+         JOIN entity_files ef ON ef.entity_id=e.id
+         JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status<>'missing'
+         WHERE (s.id=$1 OR s.parent_id=$1) AND t.absolute_number=t.episode_number",
+    )
+    .bind(scope)
+    .fetch_all(conn)
+    .await?;
+    // One file that names the season is enough to keep its slot.
+    let mut episodes = BTreeMap::new();
+    for (id, path) in files {
+        *episodes.entry(id).or_insert(true) &= crate::library::parse::absolute_only(&path);
+    }
+    Ok(episodes
+        .into_iter()
+        .filter_map(|(id, only)| only.then_some(id))
+        .collect())
+}
+
 #[derive(sqlx::FromRow)]
 struct Local {
     id: Uuid,
@@ -151,6 +218,7 @@ struct Local {
     title: String,
     season: i32,
     number: i32,
+    absolute: Option<i32>,
     protected: bool,
 }
 
@@ -173,11 +241,17 @@ pub(crate) async fn place_episodes(
         "SELECT e.library_id,e.entity_key,s.anime FROM entities e JOIN tv_series s ON s.id=e.id WHERE e.id=$1",
     ).bind(series).fetch_one(&mut *conn).await?;
     let slots = index(&key, anime, links, ranges);
-    if slots.is_empty() {
+    let positions = published(anime, links);
+    if slots.is_empty() && positions.is_empty() {
         return Ok(Vec::new());
     }
+    let bare = if positions.is_empty() {
+        BTreeSet::new()
+    } else {
+        absolute_only(&mut *conn, series).await?
+    };
     let episodes: Vec<Local> = sqlx::query_as(
-        "SELECT e.id,e.parent_id,e.entity_key,e.title,s.season_number AS season,t.episode_number AS number,
+        "SELECT e.id,e.parent_id,e.entity_key,e.title,s.season_number AS season,t.episode_number AS number,t.absolute_number AS absolute,
             (sm.season_order IS NOT NULL OR sm.review_choice_key IS NOT NULL OR sm.dismissed_fingerprint IS NOT NULL
              OR m.review_choice_key IS NOT NULL OR m.dismissed_fingerprint IS NOT NULL
              OR coalesce(m.match_state NOT IN ('ready','no_match'),false) OR coalesce(m.last_error='deleted',false)) AS protected
@@ -189,11 +263,14 @@ pub(crate) async fn place_episodes(
     let mut occupied = BTreeSet::new();
     let mut moves = Vec::new();
     for local in &episodes {
-        let dest = slots
-            .get(&local.entity_key)
-            .copied()
-            .flatten()
-            .filter(|_| !local.protected);
+        let dest = match slots.get(&local.entity_key) {
+            Some(slot) => *slot,
+            None => local
+                .absolute
+                .filter(|_| bare.contains(&local.id))
+                .and_then(|n| positions.get(&n).copied().flatten()),
+        }
+        .filter(|_| !local.protected);
         let slot = dest.map_or((local.season, local.number), |d| d.slot);
         if !occupied.insert(slot) {
             // Mixed source orders must never collapse two local files into one episode.
@@ -253,8 +330,11 @@ pub(crate) async fn place_episodes(
             ));
         }
     }
-    sqlx::query("UPDATE tv_series SET episode_order='thexem' WHERE id=$1 AND episode_order IS DISTINCT FROM 'thexem'")
+    // A position that keeps its slot is not another episode order.
+    if !slots.is_empty() || !ids.is_empty() {
+        sqlx::query("UPDATE tv_series SET episode_order='thexem' WHERE id=$1 AND episode_order IS DISTINCT FROM 'thexem'")
         .bind(series).execute(&mut *conn).await?;
+    }
     if !ids.is_empty() {
         sqlx::query(
             "UPDATE entities e SET parent_id=x.parent,changed_at=now()

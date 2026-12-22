@@ -97,6 +97,7 @@ The server verifies the grant and the scanned file identity on each read and all
 The `v` query parameter changes when the local image changes.
 
 List and detail results include `parent_title` and the episode field `series_title` when available.
+Episodes include `absolute_number`, their position across all regular seasons, when one is known.
 Audio and video items include `duration_ms` from the first usable source when available.
 The `playable` field indicates that the server found a source that passed inspection.
 Use the playback plan to check compatibility with a specific player.

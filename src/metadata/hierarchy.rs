@@ -272,6 +272,15 @@ pub(super) async fn prepare(
     } else {
         Vec::new()
     };
+    // `Title - 05` gives no season. It is season 1 only when the series has
+    // one regular season. Otherwise a published absolute position places it.
+    let mut children = children;
+    if local.kind == "season" && !absolute {
+        let bare = crate::library::absolute_only(&mut *pool.acquire().await?, scope).await?;
+        if !bare.is_empty() && !single_season(local.parent_key.as_deref()).await? {
+            children.retain(|child| !bare.contains(&child.id));
+        }
+    }
     // A matched season can still contain files in another provider's order.
     if children.is_empty() && saved.is_empty() && local.kind != "series" {
         return Ok(Prepared::default());
@@ -553,6 +562,18 @@ pub(super) async fn prepare(
     })
 }
 
+async fn single_season(series_key: Option<&str>) -> Result<bool> {
+    let Some(key) = series_key else {
+        return Ok(false);
+    };
+    let edition: Edition = serde_json::from_value(documents::document(key).await?)?;
+    Ok(matches!(
+        edition.record.detail,
+        Detail::Tv(series) | Detail::Anime(series)
+            if series.seasons == Some(1) && series.season_order.is_empty()
+    ))
+}
+
 /// Do not mistake a partially collected album or a guest appearance for
 /// an eponymous single. The file must independently identify the artist.
 async fn local_single(pool: &PgPool, album: Uuid, artist: &str) -> sqlx::Result<Option<Child>> {
@@ -669,7 +690,9 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
     {
         let mapped = if !ranges.is_empty()
             || links.iter().any(|link| {
-                link.relation == "placement" && link.source.as_deref() == Some("thexem")
+                link.relation == "placement"
+                    && (link.source.as_deref() == Some("thexem")
+                        || link.placements.iter().any(|p| p.scheme == "heya_absolute"))
             }) {
             crate::library::place_episodes(tx, series, &links, &ranges).await?
         } else {

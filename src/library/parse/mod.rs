@@ -151,6 +151,15 @@ fn equal_title(left: &str, right: &str) -> bool {
     !left.is_empty() && left == title_key(right)
 }
 
+/// An anime file whose name gives only an absolute number, with no season in
+/// the name or the folder. Only a published order shows where it belongs.
+pub(in crate::library) fn absolute_only(path: &str) -> bool {
+    let path = Path::new(path);
+    path.parent().and_then(video::season_folder).is_none()
+        && video::episode(path, true)
+            .is_some_and(|(entry, ..)| entry.season.is_none() && entry.absolute.is_some())
+}
+
 fn generic(title: &str) -> bool {
     let title = title_key(title);
     matches!(

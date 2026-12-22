@@ -1165,6 +1165,25 @@ pub(super) async fn decorate_selection(
             }
         }
     }
+    let episodes: Vec<_> = index
+        .values()
+        .filter(|i| i.kind == "episode")
+        .map(|i| i.id)
+        .collect();
+    if !episodes.is_empty() {
+        let numbers: Vec<(Uuid, i32)> = sqlx::query_as(
+            "SELECT id,absolute_number FROM tv_episodes
+             WHERE id=ANY($1) AND absolute_number IS NOT NULL",
+        )
+        .bind(&episodes)
+        .fetch_all(pool)
+        .await?;
+        for (id, number) in numbers {
+            if let Some(row) = index.get_mut(&id) {
+                row.absolute_number = Some(number);
+            }
+        }
+    }
     let downloaded = catalog_details(pool, &mut index).await?;
     book_credits(pool, &mut index).await?;
     music_creators(pool, &mut index).await?;

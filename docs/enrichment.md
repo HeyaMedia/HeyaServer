@@ -103,7 +103,16 @@ The worker checks up to eight such candidates per artist refresh. It leaves trac
 
 A matched series can publish season ranges and TheXEM placements. Heya uses those boundaries to group available episodes while retaining each local episode ID, file link and playback history. Specials keep their own season. Conflicting placements and explicit local choices stay put.
 
-After applying season boundaries, Heya can match a translated episode by TVDB ID. The episode ID, season and number in the adjacent NFO must agree with one TVDB placement on the matched series. The same check applies when refreshing a season built from TVDB placements. Heya skips shared files, conflicting sidecars and IDs already in use in that library. An explicit title override wins. A generic provider label such as `Episode 4` leaves a descriptive local title visible.
+The metadata service also publishes TVDB absolute positions for some anime series. All these conditions must hold:
+
+- TheXEM does not split the series.
+- The positions run from 1 without a gap or a repeat, and include every regular TVDB episode.
+- TVDB and TMDB have the same season numbers and episode total.
+- Each season starts on the same date in both, within one day.
+
+Heya uses these positions only for files whose names give an absolute number and no season.
+
+After applying season boundaries, Heya can match a translated episode by TVDB ID. The episode ID, season and number in the adjacent NFO must agree with one TVDB placement on the matched series. The same check applies when refreshing a season built from TVDB placements. An anime sidecar can omit the episode number. The number in the filename must then point to the same TVDB ID. Heya skips shared files, conflicting sidecars and IDs already in use in that library. An explicit title override wins. A generic provider label such as `Episode 4` leaves a descriptive local title visible.
 
 For example, the continuous episode 12 of *86 EIGHTY-SIX* becomes Season 2, Episode 1. Its scanner key still refers to the original file numbering. A rescan reuses that key.
 
