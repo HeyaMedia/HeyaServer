@@ -274,6 +274,31 @@ Work tracks follow the movement number, then disc and track.
 A malformed key returns `400`. An unknown or inaccessible key returns `404`.
 Resolve album and track IDs with `POST /v1/browse/resolve`.
 
+### Artist popular songs and releases
+
+`GET /v1/music/artists/{id}/catalog` matches an artist's published chart and releases to the account's songs.
+Copies of the artist in other granted libraries count, when they share a metadata match.
+Songs that credit the artist as a performer on another album also count.
+
+| Field | Content |
+| --- | --- |
+| `top_tracks` | Up to 20 popular songs in chart order: `rank`, `title`, `track_id`, `album_id` |
+| `played` | Up to 20 songs that the account played most: `track_id`, `album_id`, `plays` |
+| `discography` | One group for each release type: `type`, `total`, `owned`, `items` |
+
+Each item in `discography` has `id`, `title`, `date`, `cover` and `album_id`.
+`track_id` and `album_id` are null when the account does not have the song or release.
+Resolve local IDs with `POST /v1/browse/resolve`.
+
+A title match ignores case, punctuation, guest notes and remaster notes.
+Live versions, remixes and other versions stay distinct.
+A release matches by metadata ID, or else by title and release type.
+
+The metadata service sends up to 12 releases of each type, newest first. `total` counts all of them.
+`owned` counts only the listed items. One title and date appear once.
+An artist without a metadata match has an empty chart and discography.
+An unknown or inaccessible artist returns `404`.
+
 ### Podcasts and radio
 
 Add `browse=true` to the first page of `GET /v1/podcasts` or `GET /v1/radio`.

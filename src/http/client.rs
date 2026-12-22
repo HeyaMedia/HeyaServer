@@ -22,6 +22,7 @@ pub(crate) use artwork::{sweep as sweep_artwork, warm as warm_artwork};
 mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;
+mod music_artist;
 mod music_detail;
 pub(in crate::http) use music_detail::preferred_file;
 mod music_people;
@@ -190,6 +191,9 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/items/{id}/lyrics",get_with(lyrics::read,|op|protected(op).id("trackLyrics").tag("Playback")
             .summary("Read scanned local lyrics for a granted track")
             .response::<200,Json<Vec<lyrics::LyricLine>>>().response::<409,Json<Problem>>().response::<422,Json<Problem>>()))
+        .api_route("/v1/music/artists/{id}/catalog",get_with(music_artist::read,|op|protected(op).id("musicArtistCatalog").tag("Library")
+            .summary("Match an artist's popular songs and releases to the library")
+            .response::<200,Json<music_artist::ArtistCatalog>>()))
         .api_route("/v1/items/{id}/chapters",get_with(reading::chapters,|op|protected(op).id("audiobookChapters").tag("Library")
             .summary("Read a page of audiobook chapters and account progress")
             .response::<200,Json<reading::ChapterPage>>().response::<404,Json<Problem>>()))
