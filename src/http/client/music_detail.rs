@@ -246,11 +246,9 @@ pub(super) async fn load(
         match key.as_str() {
             "probe_music_tag_discsubtitle" => track.disc_subtitle = unique.then_some(value),
             "probe_music_tag_musicbrainz_trackid" => {
-                track.recording_id = Uuid::parse_str(&value)
-                    .ok()
-                    .filter(|v| unique && !v.is_nil());
+                track.recording_id = crate::metadata::tag_mbid(&value).filter(|_| unique);
             }
-            "probe_music_tag_isrc" => track.isrcs.push(value),
+            "probe_music_tag_isrc" => super::recording::add_isrc(&mut track.isrcs, &value),
             _ => {}
         }
         previous = Some((track_id, key));

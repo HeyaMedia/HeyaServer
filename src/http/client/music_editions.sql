@@ -1,12 +1,18 @@
 -- Narrow by indexed catalogue identity or local key before reading file tags.
 -- A local key alone never proves that two albums are the same release group.
-WITH requested AS MATERIALIZED (
-    SELECT a.id,a.entity_key,m.provider_entity_key,d.value AS mb_group
+-- Match tag_mbid's version and variant checks. Padded store numbers can
+-- look like UUIDs without corresponding to any MusicBrainz release.
+WITH groups AS NOT MATERIALIZED (
+    SELECT entity_id,lower(value) AS mb_group FROM entities_details
+    WHERE key='musicbrainz' AND ordinal=0
+      AND value ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+), requested AS MATERIALIZED (
+    SELECT a.id,a.entity_key,m.provider_entity_key,d.mb_group
     FROM entities a
     JOIN library_access g ON g.library_id=a.library_id AND g.account_id=$1
     JOIN libraries l ON l.id=a.library_id AND l.removed_at IS NULL
     LEFT JOIN entity_metadata m ON m.entity_id=a.id AND m.match_state='ready'
-    LEFT JOIN entities_details d ON d.entity_id=a.id AND d.key='musicbrainz' AND d.ordinal=0
+    LEFT JOIN groups d ON d.entity_id=a.id
     WHERE a.id=$2 AND a.kind='album' AND a.available
 ), candidates AS (
     SELECT id FROM requested
@@ -17,18 +23,16 @@ WITH requested AS MATERIALIZED (
     SELECT a.id FROM requested r
     JOIN library_access g ON g.account_id=$1
     JOIN entities a ON a.library_id=g.library_id AND a.entity_key=r.entity_key
-    JOIN entities_details d ON d.entity_id=a.id AND d.key='musicbrainz' AND d.ordinal=0
-        AND d.value=r.mb_group AND d.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-        AND d.value<>'00000000-0000-0000-0000-000000000000'
+    JOIN groups d ON d.entity_id=a.id AND d.mb_group=r.mb_group
 ), albums AS MATERIALIZED (
     SELECT a.id,a.library_id,a.display_title,a.year
     FROM requested r CROSS JOIN candidates c
     JOIN entities a ON a.id=c.id AND a.kind='album' AND a.available
     JOIN library_access g ON g.library_id=a.library_id AND g.account_id=$1
     JOIN libraries l ON l.id=a.library_id AND l.removed_at IS NULL
-    LEFT JOIN entities_details d ON d.entity_id=a.id AND d.key='musicbrainz' AND d.ordinal=0
+    LEFT JOIN groups d ON d.entity_id=a.id
     LEFT JOIN entity_metadata m ON m.entity_id=a.id AND m.match_state='ready'
-    WHERE (r.mb_group IS NULL OR d.value IS NULL OR r.mb_group=d.value)
+    WHERE (r.mb_group IS NULL OR d.mb_group IS NULL OR r.mb_group=d.mb_group)
       AND (r.provider_entity_key IS NULL OR m.provider_entity_key IS NULL
            OR r.provider_entity_key=m.provider_entity_key)
 ), sources AS (
@@ -49,9 +53,10 @@ WITH requested AS MATERIALIZED (
         WHERE file_id=f.id AND kind='audio' ORDER BY is_default DESC,stream_index LIMIT 1
     ) s ON true
     CROSS JOIN LATERAL (
-        SELECT max(value::uuid::text) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid'
-                   AND value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-                   AND value<>'00000000-0000-0000-0000-000000000000')::uuid AS release_id,
+        SELECT CASE WHEN count(DISTINCT lower(value)) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid')=1
+                   THEN (min(value) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid'
+                       AND value ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))::uuid
+               END AS release_id,
                max(value) FILTER (WHERE key='probe_music_tag_label') AS label,
                max(value) FILTER (WHERE key='probe_music_tag_media') AS media,
                max(value::int) FILTER (WHERE key='probe_stream_sample_rate' AND ordinal=s.stream_index

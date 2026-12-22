@@ -39,6 +39,21 @@ fn values(field: &Value) -> Vec<String> {
     result
 }
 
+/// Normalize the same codes used for album matching. Some taggers also
+/// put video URLs or unrelated identifiers in this field.
+pub(super) fn add_isrc(codes: &mut Vec<String>, value: &str) {
+    let code = value.replace(['-', ' '], "").to_ascii_uppercase();
+    let bytes = code.as_bytes();
+    if bytes.len() == 12
+        && bytes[..2].iter().all(u8::is_ascii_alphabetic)
+        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[5..].iter().all(u8::is_ascii_digit)
+        && !codes.contains(&code)
+    {
+        codes.push(code);
+    }
+}
+
 impl RecordingInfo {
     pub(super) fn new(probe: &Value, record: &Value) -> Self {
         let tags = &probe["music"]["tags"];
@@ -48,13 +63,7 @@ impl RecordingInfo {
             .into_iter()
             .chain(values(&record["detail"]["data"]["isrcs"]))
         {
-            let code = code.replace(['-', ' '], "").to_ascii_uppercase();
-            if code.len() == 12
-                && code.bytes().all(|c| c.is_ascii_alphanumeric())
-                && !isrcs.contains(&code)
-            {
-                isrcs.push(code);
-            }
+            add_isrc(&mut isrcs, &code);
         }
         let mut labels = values(&tags["label"]);
         if labels.is_empty() {
