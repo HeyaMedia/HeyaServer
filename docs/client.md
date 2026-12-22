@@ -102,7 +102,7 @@ The `lyrics-source` response header is `sidecar`, `embedded`, `catalog` or `lrcl
 | Answer | Meaning |
 | --- | --- |
 | Lines | Lyrics. An instrumental is one line, `Instrumental`, without a time. |
-| `[]` | No record matches. The server asks again after seven days. |
+| `[]` | No record matches. The server asks again after seven days, or sooner after a change to the matching rules. |
 | 503 `lyrics_pending` | The lookup is still running. Request the lyrics again. |
 | 503 `lyrics_unavailable` | The metadata service or the provider did not answer. |
 

@@ -16,6 +16,10 @@ use std::{
 const PATIENCE: Duration = Duration::from_secs(4);
 /// How long a song without a record is left alone.
 pub(super) const MISS_SECONDS: i64 = 7 * 24 * 3600;
+// The saved result carries the version of the matching rules. A miss or a text
+// from older rules is asked again.
+const FOUND: &str = "found2";
+const MISSING: &str = "missing2:";
 
 static ASKING: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Default::default);
 
@@ -105,14 +109,16 @@ pub(super) async fn read(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Lyri
     .fetch_optional(pool)
     .await?
     .ok_or_else(hidden)?;
-    if let Some(lines) = song.saved.as_deref().and_then(parse) {
+    if song.result.as_deref() == Some(FOUND)
+        && let Some(lines) = song.saved.as_deref().and_then(parse)
+    {
         return Ok(lines);
     }
     match song.result.as_deref() {
-        Some("instrumental") => return Ok(instrumental()),
+        Some("instrumental2") => return Ok(instrumental()),
         Some(result)
             if result
-                .strip_prefix("missing:")
+                .strip_prefix(MISSING)
                 .and_then(|at| at.parse::<i64>().ok())
                 .is_some_and(|at| now() - at < MISS_SECONDS) =>
         {
@@ -174,12 +180,12 @@ async fn fetch(
                 .filter(|text| text.len() <= MAX_BYTES && !text.contains('\0'))
                 .find_map(|text| parse(&text).map(|lines| (lines, text)));
             match usable {
-                Some((lines, text)) => (lines, Some(text), "found".to_owned()),
-                None if wordless => (instrumental(), None, "instrumental".to_owned()),
-                None => (Vec::new(), None, format!("missing:{}", now())),
+                Some((lines, text)) => (lines, Some(text), FOUND.to_owned()),
+                None if wordless => (instrumental(), None, "instrumental2".to_owned()),
+                None => (Vec::new(), None, format!("{MISSING}{}", now())),
             }
         }
-        LyricsReply::Missing => (Vec::new(), None, format!("missing:{}", now())),
+        LyricsReply::Missing => (Vec::new(), None, format!("{MISSING}{}", now())),
         LyricsReply::Busy { .. } => return Err(pending()),
         LyricsReply::Disabled | LyricsReply::Unavailable => return Err(unavailable()),
     };

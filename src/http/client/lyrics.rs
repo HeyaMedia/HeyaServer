@@ -48,11 +48,11 @@ pub(super) async fn available(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<U
         stored!(),
         // A song that can still be looked up counts, so that its lyrics can be opened.
         ") OR EXISTS (SELECT FROM entities_details o WHERE o.entity_id=i.id
-                AND o.key='lyrics_lrclib_result' AND o.value IN ('found','instrumental'))
+                AND o.key='lyrics_lrclib_result' AND o.value IN ('found2','instrumental'))
            OR (EXISTS (SELECT FROM libraries_config c WHERE c.library_id=i.library_id
                 AND c.library_path_id IS NULL AND c.key='metadata_lookups' AND c.value='true')
               AND NOT EXISTS (SELECT FROM entities_details o WHERE o.entity_id=i.id
-                AND o.key='lyrics_lrclib_result' AND o.value LIKE 'missing:%'
+                AND o.key='lyrics_lrclib_result' AND o.value LIKE 'missing2:%'
                 AND split_part(o.value,':',2)::bigint>extract(epoch FROM now())-$3)))",
     ))
     .bind(ids)
