@@ -109,23 +109,42 @@ pub(super) struct Media {
     feed_episodes: HashMap<Uuid, Uuid>,
 }
 
-/// Whole-file audiobook aliases are playable, but only real segment aliases have a chapter FK.
+/// The chapter an audiobook's queue item or bookmark names: a marked segment,
+/// or a whole file without marks.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Chapter {
+    pub(super) segment: Option<Uuid>,
+    pub(super) file: Option<Uuid>,
+}
+
+impl Chapter {
+    /// The ID clients use for the chapter.
+    pub(super) fn id(self) -> Option<Uuid> {
+        self.segment.or(self.file)
+    }
+}
+
 pub(super) async fn chapter_for(
     conn: &mut PgConnection,
     entity: Uuid,
     alias: Option<Uuid>,
-) -> sqlx::Result<Option<Uuid>> {
+) -> sqlx::Result<Chapter> {
     let Some(alias) = alias.filter(|&alias| alias != entity) else {
-        return Ok(None);
+        return Ok(Chapter::default());
     };
-    sqlx::query_scalar(
-        "SELECT s.chapter_ref FROM file_segments s JOIN entity_files ef ON ef.file_id=s.file_id
-         WHERE s.chapter_ref=$1 AND ef.entity_id=$2",
+    let segment: Option<bool> = sqlx::query_scalar(
+        "SELECT true FROM file_segments s JOIN entity_files ef ON ef.file_id=s.file_id
+         WHERE s.chapter_ref=$1 AND ef.entity_id=$2
+         UNION ALL SELECT false FROM entity_files WHERE file_id=$1 AND entity_id=$2 LIMIT 1",
     )
     .bind(alias)
     .bind(entity)
     .fetch_optional(conn)
-    .await
+    .await?;
+    Ok(Chapter {
+        segment: segment.filter(|&marked| marked).map(|_| alias),
+        file: segment.filter(|&marked| !marked).map(|_| alias),
+    })
 }
 
 impl Media {

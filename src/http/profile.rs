@@ -443,6 +443,12 @@ async fn change(
             .await?;
             entry.validate(&media)?;
             entry.keep_hidden_members(old, &media);
+        } else if section == Section::Queue {
+            // Saving keeps stored items that lost their grant. A client can
+            // only write items that it can read now.
+            let media = Media::load(&mut tx, user, entry.references(), true, true).await?;
+            queue::reject_podcasts(entry.references(), &media)?;
+            entry.validate(&media)?;
         }
         changed |= lists::save(&mut tx, user, section, &key, entry).await?;
     }

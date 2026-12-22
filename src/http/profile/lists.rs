@@ -7,7 +7,7 @@ use super::{
     ApiError, Page, conflict,
     entry::{AudioBookmark, BookBookmark, Entry, NamedList, Playlist, Section},
     hidden, invalid,
-    media::{Media, Reference, Role},
+    media::{Chapter, Media, Reference, Role},
     queue,
 };
 use crate::http::client::SmartRules;
@@ -22,6 +22,7 @@ pub(super) struct Item {
     pub(super) note: Option<String>,
     pub(super) bookmark_page: Option<f64>,
     pub(super) bookmark_chapter_id: Option<Uuid>,
+    pub(super) bookmark_file_id: Option<Uuid>,
     pub(super) queue_removed: bool,
     pub(super) queue_shuffle_added: bool,
     pub(super) queue_dj_added: bool,
@@ -38,10 +39,28 @@ impl Item {
             note: None,
             bookmark_page: None,
             bookmark_chapter_id: None,
+            bookmark_file_id: None,
             queue_removed: false,
             queue_shuffle_added: false,
             queue_dj_added: false,
         }
+    }
+
+    pub(super) fn chapter(&self) -> Chapter {
+        Chapter {
+            segment: self.bookmark_chapter_id,
+            file: self.bookmark_file_id,
+        }
+    }
+
+    pub(super) fn set_chapter(&mut self, chapter: Chapter) {
+        self.bookmark_chapter_id = chapter.segment;
+        self.bookmark_file_id = chapter.file;
+    }
+
+    /// The chapter or the title that the item plays.
+    pub(super) fn asset(&self) -> Uuid {
+        self.chapter().id().unwrap_or(self.entity_id)
     }
 }
 
@@ -75,7 +94,7 @@ pub(super) fn named_kind(section: Section) -> &'static str {
 pub(super) async fn items(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Item>> {
     sqlx::query_as(
         "SELECT id,entity_id,position,original_position,offset_ms,note,bookmark_page,bookmark_chapter_id,
-                queue_removed,queue_shuffle_added,queue_dj_added FROM list_items WHERE list_id=$1 ORDER BY position",
+                bookmark_file_id,queue_removed,queue_shuffle_added,queue_dj_added FROM list_items WHERE list_id=$1 ORDER BY position",
     ).bind(list).fetch_all(conn).await
 }
 
@@ -117,7 +136,7 @@ async fn insert(conn: &mut PgConnection, list: Uuid, rows: &[Item]) -> sqlx::Res
     }
     let mut query = QueryBuilder::new(
         "INSERT INTO list_items (id,list_id,entity_id,position,original_position,offset_ms,note,
-            bookmark_page,bookmark_chapter_id,queue_removed,queue_shuffle_added,queue_dj_added) ",
+            bookmark_page,bookmark_chapter_id,bookmark_file_id,queue_removed,queue_shuffle_added,queue_dj_added) ",
     );
     query.push_values(rows, |mut out, item| {
         out.push_bind(item.id)
@@ -129,6 +148,7 @@ async fn insert(conn: &mut PgConnection, list: Uuid, rows: &[Item]) -> sqlx::Res
             .push_bind(item.note.as_deref())
             .push_bind(item.bookmark_page)
             .push_bind(item.bookmark_chapter_id)
+            .push_bind(item.bookmark_file_id)
             .push_bind(item.queue_removed)
             .push_bind(item.queue_shuffle_added)
             .push_bind(item.queue_dj_added);
@@ -451,9 +471,7 @@ async fn audio_mark(
     let offset = mark.at as i64;
     let old = items(conn, list).await?;
     if let Some(row) = old.into_iter().find(|row| {
-        row.entity_id == entity
-            && row.bookmark_chapter_id == chapter
-            && row.offset_ms == Some(offset)
+        row.entity_id == entity && row.chapter() == chapter && row.offset_ms == Some(offset)
     }) {
         if row.note.as_deref() == Some(mark.title.as_str()) {
             return Ok(false);
@@ -465,7 +483,7 @@ async fn audio_mark(
             .await?;
     } else {
         let mut row = Item::new(entity, next_position(conn, list).await?);
-        row.bookmark_chapter_id = chapter;
+        row.set_chapter(chapter);
         row.offset_ms = Some(offset);
         row.note = Some(mark.title);
         insert(conn, list, &[row]).await?;
@@ -539,12 +557,14 @@ pub(super) async fn remove(
             let chapter = super::media::chapter_for(conn, entity, reference.single()).await?;
             let changed = sqlx::query(
                 "DELETE FROM list_items WHERE list_id=$1 AND entity_id=$2 AND offset_ms=$3
-                 AND bookmark_chapter_id IS NOT DISTINCT FROM $4",
+                 AND bookmark_chapter_id IS NOT DISTINCT FROM $4
+                 AND bookmark_file_id IS NOT DISTINCT FROM $5",
             )
             .bind(list)
             .bind(entity)
             .bind(offset)
-            .bind(chapter)
+            .bind(chapter.segment)
+            .bind(chapter.file)
             .execute(&mut *conn)
             .await?
             .rows_affected();
@@ -674,7 +694,7 @@ pub(super) async fn rows(
                     let Some(at) = item.offset_ms else {
                         continue;
                     };
-                    let asset = item.bookmark_chapter_id.unwrap_or(item.entity_id);
+                    let asset = item.asset();
                     (
                         format!("{asset}@{at}"),
                         Entry::AudioBookmark(AudioBookmark {

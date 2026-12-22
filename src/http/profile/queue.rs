@@ -78,14 +78,13 @@ pub(super) async fn load(
     let mut queue = Queue::default();
     let mut original = Vec::new();
     for item in items {
-        if item.bookmark_chapter_id.is_some()
-            && super::media::chapter_for(conn, item.entity_id, item.bookmark_chapter_id)
-                .await?
-                .is_none()
+        let chapter = item.chapter();
+        if chapter.id().is_some()
+            && super::media::chapter_for(conn, item.entity_id, chapter.id()).await? != chapter
         {
             continue;
         }
-        let asset = item.bookmark_chapter_id.unwrap_or(item.entity_id);
+        let asset = item.asset();
         if item.queue_removed {
             queue.removed.push(asset);
         } else {
@@ -195,14 +194,13 @@ pub(super) async fn save(
             .map(|id| (id, asset.filter(|asset| *asset != id)))
             .or_else(|| {
                 old_items.iter().find_map(|item| {
-                    (Some(item.bookmark_chapter_id.unwrap_or(item.entity_id)) == asset)
-                        .then_some((item.entity_id, item.bookmark_chapter_id))
+                    (Some(item.asset()) == asset).then_some((item.entity_id, item.chapter().id()))
                 })
             })
             .ok_or_else(hidden)?;
         let mut item = Item::new(resolved.0, position as i32);
         // Queue playback and audio bookmarks both retain an optional chapter alias.
-        item.bookmark_chapter_id = super::media::chapter_for(conn, resolved.0, resolved.1).await?;
+        item.set_chapter(super::media::chapter_for(conn, resolved.0, resolved.1).await?);
         item.queue_removed = position >= queue.items.len();
         item.queue_dj_added =
             !item.queue_removed && asset.is_some_and(|id| queue.dj_songs.contains(&id));
