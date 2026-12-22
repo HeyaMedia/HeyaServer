@@ -129,6 +129,30 @@ pub(crate) fn artist_key(name: &str) -> String {
     key(Layout::Artist, None, &[&name.trim().to_lowercase()])
 }
 
+/// Whether `credit` is `name` followed by its own short form in brackets, as
+/// in "Dream Dance Alliance (D.D. Alliance)". The short form must spell every
+/// word, with at least one written as dotted initials. Both are lowercase.
+fn abbreviated(credit: &str, name: &str) -> bool {
+    let Some(short) = credit
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix(" (")?.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let mut words = name.split_whitespace();
+    let mut initials = false;
+    short.split_whitespace().all(|token| {
+        if !token.ends_with('.') {
+            return words.next() == Some(token);
+        }
+        initials = true;
+        token.split_terminator('.').all(|letter| {
+            letter.chars().count() == 1 && words.next().is_some_and(|word| word.starts_with(letter))
+        })
+    }) && initials
+        && words.next().is_none()
+}
+
 /// The key of an artist that shares its name, told apart by its ID.
 pub(super) fn mbid_key(name: &str, id: Uuid) -> String {
     let name = name.trim().to_lowercase();
@@ -717,7 +741,10 @@ impl Plan {
                 track.artist_hint = Some(track_artist.to_owned());
                 let track_credit = track_artist.to_lowercase();
                 track.performers = self.add_parts(&track_credit, file);
-                if track.performers.is_empty() && track_credit != album_credit {
+                if track.performers.is_empty()
+                    && track_credit != album_credit
+                    && !abbreviated(&track_credit, &album_credit)
+                {
                     let performer_key = self::artist_key(track_artist);
                     self.add(
                         performer_key.clone(),

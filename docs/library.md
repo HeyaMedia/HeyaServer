@@ -218,6 +218,24 @@ An album stays with the first artist if only its album artist tag names the othe
 A part of a joint credit without an ID goes to the artist that keeps the name. With an ID it goes to the artist that has it.
 An `artist.nfo` does not apply to a joint album credit in its folder.
 
+#### A wrong artist ID in the tags
+
+A tag can name another artist of the same name. After matching, Heya compares each matched artist with the artist credits of its matched albums.
+The artist moves to the credited artist only if all of these are true:
+
+- No matched album credits the artist that the tag chose.
+- The albums that credit an artist of this name agree on one other MusicBrainz ID.
+- At least two albums say so, or one album that was matched by its own MusicBrainz ID in the tags.
+- No album of the artist is still waiting for a match.
+
+Heya keeps the wrong ID as `musicbrainz_rejected`, so a later scan does not restore it. An artist that an administrator chose never changes.
+
+#### Names and release folders
+
+A track artist such as `Name Sound System (N.S. System)`, on an album by `Name Sound System`, is the album artist. The initials must spell the name.
+When a folder gives the album title, a source mark at its end is removed: `-WEB`, `-CD`, `-CDM` or `-CDS`, in capitals, also after `_`.
+A title from a file tag stays as it is.
+
 #### Choose the artist when you assign
 
 The credit of the picked record decides the artist. The first credited artist counts, not a featured one.

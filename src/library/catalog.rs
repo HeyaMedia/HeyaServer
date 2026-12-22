@@ -302,7 +302,9 @@ async fn apply_batch(
         let changed: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM entities WHERE id=$1) AND (SELECT lower(value)
                  FROM entities_details WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0)
-                 IS DISTINCT FROM $2",
+                 IS DISTINCT FROM $2
+              AND NOT EXISTS (SELECT FROM entities_details
+                  WHERE entity_id=$1 AND key='musicbrainz_rejected' AND value=$2)",
         )
         .bind(artist)
         .bind(&claim)

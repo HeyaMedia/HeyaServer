@@ -806,6 +806,84 @@ pub(super) async fn confirm_artist(
     Ok(Proof::Bound)
 }
 
+/// Move an artist from the record that a wrong tag chose to `target`. The
+/// wrong ID is remembered, so that the next scan does not restore it.
+pub(super) async fn rebind_artist(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    target: Uuid,
+    mbid: Uuid,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<Proof> {
+    let language = heya_metadata_client::api::locale(job.language.as_deref());
+    let (value, etag) = match open(client, target, language).await {
+        Ok(found) => found,
+        Err(proof) => return Ok(proof),
+    };
+    let record = &value.record;
+    if record.id != target
+        || value.revision <= 0
+        || record.language.is_empty()
+        || evidence::detail_kind(&record.detail) != "artist"
+        || record.ids.get("musicbrainz") != Some(&mbid.to_string())
+    {
+        return Ok(Proof::No);
+    }
+    let mut tx = pool.begin().await?;
+    if !job.lock(&mut tx).await? {
+        return Ok(Proof::No);
+    }
+    sqlx::query(
+        "WITH wrong AS (
+             SELECT DISTINCT lower(value) AS value FROM entities_details
+             WHERE entity_id=$1 AND key='musicbrainz' AND lower(value)<>$2
+         ), dropped AS (
+             DELETE FROM entities_details
+             WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0 AND lower(value)<>$2
+         )
+         INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT $1,'musicbrainz_rejected',
+                coalesce((SELECT max(ordinal)+1 FROM entities_details
+                    WHERE entity_id=$1 AND key='musicbrainz_rejected'),0)
+                    +(row_number() OVER (ORDER BY value))::integer-1,value
+         FROM wrong WHERE NOT EXISTS (SELECT FROM entities_details r
+             WHERE r.entity_id=$1 AND r.key='musicbrainz_rejected' AND r.value=wrong.value)",
+    )
+    .bind(job.id)
+    .bind(mbid.to_string())
+    .execute(&mut *tx)
+    .await?;
+    // An artist's year comes from its record.
+    sqlx::query(
+        "UPDATE entities SET year=NULL WHERE id=$1 AND NOT EXISTS (
+             SELECT FROM entity_overrides WHERE entity_id=$1 AND key='year')",
+    )
+    .bind(job.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    publish(pool, client, job, (value, &etag), None, cache, None).await?;
+    let bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entity_metadata
+             WHERE entity_id=$1 AND provider_entity_key=$2 AND match_state='ready')",
+    )
+    .bind(job.id)
+    .bind(target)
+    .fetch_one(pool)
+    .await?;
+    if bound {
+        // Their songs are matched again with the right artist.
+        let albums: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM entities WHERE parent_id=$1 AND kind='album'")
+                .bind(job.id)
+                .fetch_all(pool)
+                .await?;
+        hierarchy::queue(&mut *pool.acquire().await?, albums).await?;
+    }
+    Ok(if bound { Proof::Bound } else { Proof::No })
+}
+
 /// Bind the one candidate whose title, year and artist equal ours.
 pub(super) async fn confirm_title(
     pool: &PgPool,

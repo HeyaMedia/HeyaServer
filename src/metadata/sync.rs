@@ -1,5 +1,8 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
-use super::{Tx, acoustic, episodes, hierarchy, items, joint_artists, music_credits, snapshots};
+use super::{
+    Tx, acoustic, episodes, hierarchy, items, joint_artists, music_credits, snapshots,
+    wrong_artists,
+};
 use anyhow::{Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
 use serde::Serialize;
@@ -28,6 +31,7 @@ pub(super) struct Consumer {
     episode_lists: episodes::Fill,
     music_credits: music_credits::Fill,
     joint_artists: joint_artists::Fill,
+    wrong_artists: wrong_artists::Fill,
 }
 
 impl Consumer {
@@ -286,6 +290,7 @@ pub(super) async fn tick(
     }
     // Before the passes that stop the tick when the service fails them.
     joint_artists::pass(pool, client, &mut state.joint_artists).await?;
+    wrong_artists::pass(pool, client, &mut state.wrong_artists, &mut state.editions).await?;
     // Matching waits for these. A pass that is cut off goes on in a later tick.
     const TURN: Duration = Duration::from_secs(20);
     let lists = episodes::pass(pool, client, &mut state.episode_lists);

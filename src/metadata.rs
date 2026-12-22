@@ -17,6 +17,7 @@ mod storefront;
 mod sync;
 mod work;
 mod writer;
+mod wrong_artists;
 use crate::cli::json;
 pub(crate) use acoustic::{
     FingerprintCandidate, FingerprintMatch, FingerprintSummary,

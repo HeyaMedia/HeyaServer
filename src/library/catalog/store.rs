@@ -240,6 +240,9 @@ async fn save_details(
         sqlx::query(
             "INSERT INTO entities_details AS d (entity_id,key,ordinal,value)
              SELECT entity_id,key,0,value FROM unnest($1::uuid[],$2::text[],$3::text[]) AS v(entity_id,key,value)
+             -- A tag that the album credits proved wrong stays out.
+             WHERE NOT EXISTS (SELECT FROM entities_details r WHERE r.entity_id=v.entity_id
+                 AND v.key='musicbrainz' AND r.key='musicbrainz_rejected' AND r.value=lower(v.value))
              ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value
              WHERE d.value<>excluded.value",
         )

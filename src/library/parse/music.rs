@@ -244,6 +244,13 @@ pub fn track(path: &Path) -> Option<Entry> {
         };
         (album.to_owned(), year)
     };
+    // Release folders can end in where the files came from. Capitals joined by
+    // a hyphen or underscore, so that a title such as "Spider-Web" stays.
+    static SOURCE: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"^(.*[^-_ ])[-_](?:WEB|CD|CDM|CDS)$"));
+    let album = SOURCE
+        .captures(&album)
+        .map_or(album.clone(), |c| c[1].to_owned());
     if creator.is_empty() || album.is_empty() {
         return None;
     }
