@@ -783,8 +783,10 @@ async fn save_receipt(pool: &PgPool, job: &mut Job, receipt: Uuid, delay: f64) -
         return Ok(false);
     }
     job.version = sqlx::query_scalar("UPDATE entity_metadata SET match_state='pending',lookup_request_key=$2,
-        next_retry_at=now()+make_interval(secs=>$3),last_error=NULL WHERE entity_id=$1 RETURNING xmin::text")
-        .bind(job.id).bind(receipt).bind(delay).fetch_one(&mut *tx).await?;
+        next_retry_at=now()+make_interval(secs=>$3),
+        last_error=CASE WHEN last_error=$4 THEN last_error END WHERE entity_id=$1 RETURNING xmin::text")
+        .bind(job.id).bind(receipt).bind(delay).bind(evidence::STORE_ID_GONE)
+        .fetch_one(&mut *tx).await?;
     tx.commit().await?;
     job.match_state = "pending".to_owned();
     job.lookup_request_key = Some(receipt);
@@ -965,7 +967,11 @@ async fn outcome(
             terminal(pool, job, "needs_review", result.error_code.as_deref()).await?;
         }
         LookupState::NoMatch => {
-            terminal(pool, job, "no_match", result.error_code.as_deref()).await?
+            if result.error_code.is_none() && tagged_id_only(pool, job).await? {
+                restart(pool, job, evidence::STORE_ID_GONE).await?;
+            } else {
+                terminal(pool, job, "no_match", result.error_code.as_deref()).await?
+            }
         }
         LookupState::Failed => {
             let error = result.error_code.as_deref().unwrap_or("provider_failed");
@@ -994,6 +1000,31 @@ async fn outcome(
         _ => work::failure(pool, job, "invalid_response", false).await?,
     }
     Ok(())
+}
+
+/// Whether an album or song was asked for by nothing but a store ID from its
+/// file tags. Stores replace and withdraw records, and the name can still
+/// find the current one.
+async fn tagged_id_only(pool: &PgPool, job: &Job) -> Result<bool> {
+    if choice(job).is_some() || job.provider.is_some() || job.document_key.is_some() {
+        return Ok(false);
+    }
+    let mut conn = pool.acquire().await?;
+    let saved = evidence::local_details(&mut conn, job.id).await?;
+    if saved.contains_key("apple") || saved.contains_key("deezer") {
+        return Ok(false);
+    }
+    Ok(evidence::load(&mut conn, job.id, job.language.as_deref())
+        .await?
+        .is_some_and(|wanted| {
+            matches!(wanted.kind.as_str(), "release" | "recording")
+                && wanted.query.is_some()
+                && !wanted.ids.is_empty()
+                && wanted
+                    .ids
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "apple" | "deezer"))
+        }))
 }
 
 async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
@@ -1046,6 +1077,33 @@ async fn wait(pool: &PgPool, job: &Job) -> Result<()> {
         tx.commit().await?;
     }
     Ok(())
+}
+
+/// A matched album can lack some of our songs: a remix, a bonus track or
+/// another edition. Once it has settled, each gets its own lookup. Not at
+/// publication, where a queued row would block the binding through the album.
+pub(super) async fn seed_unlisted_songs(pool: &PgPool) {
+    loop {
+        let seeded = sqlx::query(
+            "INSERT INTO entity_metadata(entity_id,language,next_retry_at)
+             SELECT t.id,m.language,now() FROM entity_metadata m
+             JOIN entities a ON a.id=m.entity_id AND a.kind='album' AND a.available
+             JOIN entities t ON t.parent_id=a.id AND t.kind='track' AND t.available
+             JOIN libraries l ON l.id=t.library_id AND l.removed_at IS NULL
+             JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+               AND c.key='metadata_lookups' AND c.value='true'
+             WHERE m.match_state='ready' AND m.next_retry_at IS NULL
+               AND m.refreshed_at<=now()-interval '10 minutes'
+               AND NOT EXISTS (SELECT FROM entity_metadata x WHERE x.entity_id=t.id)
+             LIMIT 100 ON CONFLICT(entity_id) DO NOTHING",
+        )
+        .execute(pool)
+        .await;
+        if let Err(error) = seeded {
+            tracing::warn!(%error, "could not queue the songs that albums lack");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
 }
 
 async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) -> Result<()> {

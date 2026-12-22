@@ -185,6 +185,30 @@ pub(super) enum Error {
     Remote(ClientError),
 }
 
+/// A store can list the same songs beside MusicBrainz, without a disc number
+/// and as records of its own. Its copy of a song must not make that song
+/// ambiguous. A store list that says something else in a slot still does.
+fn without_echoes(mut links: Vec<Link>) -> Vec<Link> {
+    let own: Vec<Link> = links
+        .iter()
+        .filter(|link| link.relation == "track")
+        .cloned()
+        .collect();
+    links.retain(|store| {
+        store.relation != "store_track"
+            || !own.iter().any(|track| {
+                store.position == track.position
+                    && store.medium.is_none_or(|n| track.medium == Some(n))
+                    && resolve::title(&store.title, track)
+                    && store
+                        .duration_ms
+                        .zip(track.duration_ms)
+                        .is_some_and(|(a, b)| a.abs_diff(b) <= 1500)
+            })
+    });
+    links
+}
+
 struct Reader<'a> {
     client: &'a Client,
     language: &'a str,
@@ -201,15 +225,17 @@ impl Reader<'_> {
             && (id != self.owner || item.edition.revision == self.revision)
             && item.edition.record.language == self.language
         {
-            return Ok(relations
-                .iter()
-                .flat_map(|relation| {
-                    item.links
-                        .iter()
-                        .filter(move |link| link.relation == *relation)
-                })
-                .cloned()
-                .collect());
+            return Ok(without_echoes(
+                relations
+                    .iter()
+                    .flat_map(|relation| {
+                        item.links
+                            .iter()
+                            .filter(move |link| link.relation == *relation)
+                    })
+                    .cloned()
+                    .collect(),
+            ));
         }
         let mut links = vec![];
         let mut revision = (id == self.owner).then_some(self.revision);
@@ -250,7 +276,7 @@ impl Reader<'_> {
                 }
             }
         }
-        Ok(links)
+        Ok(without_echoes(links))
     }
 
     async fn edition(&mut self, id: Uuid, only_edition: bool) -> Result<Vec<Link>, Error> {

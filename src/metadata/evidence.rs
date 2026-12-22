@@ -23,6 +23,9 @@ struct Local {
     season_order: Option<String>,
 }
 
+/// Kept in `last_error` while an item is looked up without its tagged store ID.
+pub(super) const STORE_ID_GONE: &str = "store_id_gone";
+
 pub(super) fn detail_kind(detail: &Detail) -> &'static str {
     match detail {
         Detail::Movie(_) => "movie",
@@ -107,7 +110,41 @@ fn album_key(title: &str) -> String {
     .iter()
     .filter_map(|marker| lower.find(marker))
     .min();
-    name_key(guest.map_or(lower.as_str(), |at| &lower[..at]))
+    let Some(at) = guest else {
+        return name_key(&lower);
+    };
+    // A remix or edition note after the guest still names another release.
+    let rest = &lower[at..];
+    let tail = if rest.starts_with(['(', '[']) {
+        rest.find([')', ']']).map_or("", |end| &rest[end + 1..])
+    } else {
+        [" (", " [", " - "]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .map_or("", |start| &rest[start..])
+    };
+    name_key(&format!("{}{tail}", &lower[..at]))
+}
+
+/// Other readings of an album title that ends in the source tag of a rip:
+/// "X EP WEB" reads "X EP" and then "X". A title can truly end in such a
+/// word, so a caller tries the untouched title first.
+pub(super) fn untagged(title: &str) -> Vec<&str> {
+    let Some((head, tag)) = title.trim().rsplit_once(' ') else {
+        return Vec::new();
+    };
+    if !matches!(tag, "WEB" | "CDS" | "CDM" | "CDR" | "VINYL") {
+        return Vec::new();
+    }
+    let head = head.trim_end();
+    let mut readings = vec![head];
+    if let Some((short, last)) = head.rsplit_once(' ')
+        && last.eq_ignore_ascii_case("ep")
+    {
+        readings.push(short.trim_end());
+    }
+    readings
 }
 
 pub(super) fn year(date: Option<&str>) -> Option<i32> {
@@ -147,23 +184,31 @@ pub(super) fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid>
     }
     // Local IDs already had their chance. A different record would contradict them.
     let key = if album { album_key } else { name_key };
-    let title = key(wanted.query.as_deref().filter(|_| wanted.ids.is_empty())?);
+    let query = wanted.query.as_deref().filter(|_| wanted.ids.is_empty())?;
     let released = wanted.year?;
     let artist = wanted.hints.as_ref().and_then(|h| h.artist.as_deref());
-    if title.is_empty() || (album && artist.is_none()) {
+    if album && artist.is_none() {
         return None;
     }
-    let mut same = candidates.iter().filter(|hit| {
-        hit.kind == wanted.kind
-            && key(&hit.title) == title
-            && year(hit.date.as_deref()) == Some(released)
-            && (!album
-                || artist
-                    .zip(hit.artist.as_deref())
-                    .is_some_and(|(ours, credit)| credited(ours, credit)))
-    });
-    let hit = same.next()?;
-    same.next().is_none().then_some(hit.id).flatten()
+    let readings = if album { untagged(query) } else { Vec::new() };
+    for title in std::iter::once(query).chain(readings).map(key) {
+        if title.is_empty() {
+            continue;
+        }
+        let mut same = candidates.iter().filter(|hit| {
+            hit.kind == wanted.kind
+                && key(&hit.title) == title
+                && year(hit.date.as_deref()) == Some(released)
+                && (!album
+                    || artist
+                        .zip(hit.artist.as_deref())
+                        .is_some_and(|(ours, credit)| credited(ours, credit)))
+        });
+        if let Some(hit) = same.next() {
+            return same.next().is_none().then_some(hit.id).flatten();
+        }
+    }
+    None
 }
 
 /// What the local item would be searched with.
@@ -212,7 +257,16 @@ pub(super) async fn load(
          WHERE e.id=$1 AND e.available",
     ).bind(id).fetch_optional(&mut *conn).await? else { return Ok(None); };
     let mut details = local_details(conn, id).await?;
-    if matches!(local.kind.as_str(), "artist" | "album" | "track")
+    // The store no longer has the ID in the file tags. Search by name instead.
+    let store_id_gone: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entity_metadata WHERE entity_id=$1 AND last_error=$2)",
+    )
+    .bind(id)
+    .bind(STORE_ID_GONE)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !store_id_gone
+        && matches!(local.kind.as_str(), "artist" | "album" | "track")
         && !["musicbrainz", "musicbrainz_release", "apple", "deezer"]
             .iter()
             .any(|key| details.contains_key(*key))

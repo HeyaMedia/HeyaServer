@@ -493,7 +493,16 @@ fn credited_group(parent: &Parent, child: &Child, ids: &Claims, links: &[Link]) 
         return None;
     }
     let mut group = None;
-    for link in links.iter().filter(|l| l.relation == "release_group") {
+    // The untouched title first: it can truly end in a word that rips append.
+    let readings = crate::metadata::evidence::untagged(&child.title);
+    for (local, link) in std::iter::once(child.title.as_str())
+        .chain(readings)
+        .flat_map(|local| links.iter().map(move |link| (local, link)))
+        .filter(|(_, l)| l.relation == "release_group")
+    {
+        if local != child.title && group.is_some_and(|(_, _, matched)| matched != local) {
+            break;
+        }
         let Some(target) = link.target.as_ref() else {
             continue;
         };
@@ -539,16 +548,16 @@ fn credited_group(parent: &Parent, child: &Child, ids: &Claims, links: &[Link]) 
             .title
             .strip_suffix(" (Dolby Atmos)")
             .is_some_and(|title| !title.is_empty() && album_title(title, link));
-        if !album_title(&child.title, link) && !mix && !translated() {
+        if !album_title(local, link) && !mix && !translated() {
             continue;
         }
         let id = link.entity_id.filter(|id| !id.is_nil())?;
-        if group.is_some_and(|(previous, _)| previous != id) {
+        if group.is_some_and(|(previous, _, _)| previous != id) {
             return None;
         }
-        group = Some((id, link));
+        group = Some((id, link, local));
     }
-    let (id, link) = group?;
+    let (id, link, _) = group?;
     let mut binding = Binding::new(parent, child, id, link);
     binding.confirms_artist = true;
     Some(binding)
