@@ -426,6 +426,8 @@ A missing grant or expired ticket prevents new reads.
 If the file changed, rescan the library and request a new plan.
 HTTP 422 indicates an invalid profile, invalid stream, unknown duration, unsupported subtitle, or incompatible output.
 Dolby Vision profile 5 requires a compatible direct player.
+A request that needs conversion returns HTTP 422 with `dolby_vision_profile_5`.
+Conversion needs a filter that applies the Dolby Vision data, such as FFmpeg `libplacebo`, which the server does not use yet.
 The `native` preset does not qualify, because libmpv draws profile 5 with wrong colors in the app.
 Video conversion uses FFmpeg with `libx264` or a working hardware encoder.
 Tone mapping requires FFmpeg with `tonemap` and either `zscale` or color transfer conversion in `scale`.

@@ -1056,7 +1056,11 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
             return Err("no_compatible_output");
         }
     }
-    // The portable filter uses the PQ or HLG base layer. Profile 5 has no such layer.
+    // The portable filter uses the PQ or HLG base layer. Profile 5 has no such layer:
+    // converting it needs a filter that applies the Dolby Vision data (libplacebo).
+    if transcode && dolby == Some(5) {
+        return Err("dolby_vision_profile_5");
+    }
     if transcode
         && dolby.is_some_and(|profile| match profile {
             7 => transfer != "smpte2084",
