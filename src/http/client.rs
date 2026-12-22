@@ -15,6 +15,7 @@ macro_rules! available_source {
 }
 
 mod artwork;
+use artwork::extra_pictures;
 pub(crate) use artwork::sweep_uploads;
 pub(in crate::http) use artwork::{
     PreviewQuery, cover_url, preview_url, prune_uploads, remote_poster, remote_poster_query,
@@ -945,7 +946,16 @@ async fn detail(
     };
     let extras = match extras_of {
         Some((owner, series, season)) => {
-            crate::library::extras::list(&pool, item.library_id, owner, series, season).await?
+            let mut extras =
+                crate::library::extras::list(&pool, item.library_id, owner, series, season).await?;
+            if !extras.is_empty() {
+                let ids: Vec<_> = extras.iter().map(|extra| extra.id).collect();
+                let mut pictures = extra_pictures(&pool, session.user, owner, &ids).await?;
+                for extra in &mut extras {
+                    extra.picture = pictures.remove(&extra.id);
+                }
+            }
+            extras
         }
         None => Vec::new(),
     };

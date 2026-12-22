@@ -35,7 +35,7 @@ pub(crate) enum ExtraType {
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct Extra {
     /// The file to request a playback ticket for.
-    id: Uuid,
+    pub(crate) id: Uuid,
     #[serde(rename = "type")]
     kind: ExtraType,
     /// Read from the filename.
@@ -47,6 +47,9 @@ pub(crate) struct Extra {
     duration_ms: Option<i64>,
     size_bytes: i64,
     extension: String,
+    /// A frame of the video, as an artwork path. Null until the server has
+    /// made it: reading the item asks for it, so read the item again.
+    pub(crate) picture: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -198,6 +201,7 @@ fn belonging(
                 season: number,
                 duration_ms: row.duration_ms,
                 size_bytes: row.size_bytes,
+                picture: None,
                 extension: row
                     .path
                     .rsplit_once('.')

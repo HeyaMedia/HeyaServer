@@ -1311,6 +1311,10 @@ pub fn calibrated(key: &str) -> bool {
         .is_some_and(|(_, samples, _)| samples.iter().any(|m| m.usable))
 }
 
+/// FFmpeg ran on every pipeline and gave nothing. Other errors of [`launch`]
+/// say that the server could not try.
+pub(crate) const NO_PIPELINE_LEFT: &str = "media pipeline retry limit reached";
+
 pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
     key: &str,
     encode: bool,
@@ -1370,7 +1374,7 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
         failed(key.to_owned(), selected.clone()).await;
         samples.retain(|m| m.decoder != selected.decoder || m.encoder != selected.encoder);
     }
-    bail!("media pipeline retry limit reached")
+    bail!(NO_PIPELINE_LEFT)
 }
 
 #[cfg(test)]

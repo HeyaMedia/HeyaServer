@@ -94,6 +94,15 @@ impl Place {
         })
     }
 
+    /// A further picture in the folder of the last item of `chain`, under
+    /// its own file stem. Equal originals in one folder are stored once.
+    pub(super) fn named(chain: &[Node], stem: String) -> Option<Self> {
+        Some(Self {
+            shared: true,
+            ..Self::new(chain, &stem)?
+        })
+    }
+
     /// A film that is in no library. It keeps no original, so the size budget
     /// bounds what it uses, and the sweep of item folders leaves it alone.
     pub(super) fn external(tmdb: u64) -> Self {
@@ -277,6 +286,52 @@ pub(super) fn stored(place: &Place, identity: &str, width: u32) -> Stored {
         .as_ref()
         .and_then(|file| fs::read(dir.join(file)).ok())
         .map_or(Stored::Missing, Stored::Original)
+}
+
+/// Whether the original of this place and source is stored.
+pub(super) fn has_original(place: &Place, identity: &str) -> bool {
+    let Ok(dir) = place.locate(false) else {
+        return false;
+    };
+    read(&dir)
+        .backing(place, identity)
+        .and_then(|(_, art)| art.file.as_ref())
+        .is_some_and(|file| dir.join(file).is_file())
+}
+
+/// How often this source gave no picture. A changed source starts again.
+pub(super) fn failures(place: &Place, identity: &str) -> u32 {
+    let Ok(dir) = place.locate(false) else {
+        return 0;
+    };
+    fs::read_to_string(dir.join(format!("{}.failed", place.stem)))
+        .ok()
+        .and_then(|data| {
+            let (source, count) = data.split_once('\n')?;
+            (source == identity).then(|| count.parse().ok())?
+        })
+        .unwrap_or(0)
+}
+
+/// Count a failure, at most one an hour: a restart or a busy moment can fail
+/// several tries in a row without anything being wrong with the source.
+pub(super) fn record_failure(place: &Place, identity: &str) -> io::Result<()> {
+    let count = failures(place, identity);
+    let dir = place.locate(true)?;
+    let path = dir.join(format!("{}.failed", place.stem));
+    let recent = fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|time| {
+            time.elapsed()
+                .is_ok_and(|age| age < Duration::from_secs(3600))
+        });
+    if count > 0 && recent {
+        return Ok(());
+    }
+    write(
+        &path,
+        format!("{identity}\n{}", count.saturating_add(1)).as_bytes(),
+    )
 }
 
 /// Replace the role's original when its source changed, then store the size.

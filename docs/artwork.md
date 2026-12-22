@@ -28,6 +28,16 @@ The response contains WebP. Opaque artwork uses quality 82. Logos and images wit
 
 Send `If-None-Match` to revalidate an existing preview. A matching preview returns HTTP 304. Successful responses use `Cache-Control: private, max-age=604800`. The server adds `immutable` when `v` matches the source revision.
 
+## Local extras
+
+Each entry in the `extras` of a movie, series or season has a `picture` path, or `null` while the server has no picture. The path is the `still` route of the movie or series with `extra={file_id}`. Access follows the library grant of that item.
+
+Reading the item asks for the missing pictures. The server makes two at a time, so read the item again after a few seconds. Work hours do not apply, and no background job walks the library. The queue holds 256 pictures. A later read asks for the rest.
+
+A picture is a frame from the [seek preview](playback.md) frame grabber, up to 480 pixels wide. The server takes it at 12% of the length. It passes over dark and plain frames and tries 18%, 30%, 50% and 70%. If all are dark or plain, it keeps the one with the most detail.
+
+The frame is stored as `extra {file_id}.jpg` in the item folder, and a changed video gets a new one. A failed video is tried again after ten minutes or a restart. When FFmpeg ran and made no picture, the server counts a failure in `extra {file_id}.failed`, at most one an hour. After three, the picture stays `null` until the video changes.
+
 ## Storage
 
 All artwork is in the `artwork` folder of `HEYA_DATA_DIR`. Each item has one folder below the folder for its kind.

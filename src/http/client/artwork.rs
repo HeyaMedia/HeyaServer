@@ -1,6 +1,7 @@
 //! Serve authenticated artwork from the file inventory and catalog details.
 mod cache;
 mod embedded;
+mod extras;
 #[macro_use]
 mod library;
 mod palette;
@@ -8,6 +9,7 @@ mod provider;
 mod sources;
 mod upload;
 
+pub(in crate::http) use extras::extra_pictures;
 pub(crate) use upload::sweep_uploads;
 pub(in crate::http) use upload::{prune_uploads, save_upload};
 
@@ -156,6 +158,17 @@ pub(in crate::http) struct PreviewQuery {
     v: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ItemQuery {
+    /// Requested width in pixels. The server selects the nearest preview size.
+    w: Option<u32>,
+    /// Source revision from the browse response.
+    v: Option<String>,
+    /// A local extra of this movie or series, for the `still` role.
+    extra: Option<Uuid>,
+}
+
 fn snap(width: u32) -> u32 {
     WIDTHS
         .into_iter()
@@ -246,16 +259,32 @@ async fn preview(
     session: Session,
     State(pool): State<PgPool>,
     Path(ArtworkPath { id, role }): Path<ArtworkPath>,
-    Query(query): Query<PreviewQuery>,
+    Query(query): Query<ItemQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let width = snap(query.w.unwrap_or_else(|| role.default_width()));
     let item = sources::Item::get(&pool, id, session.user)
         .await?
         .ok_or_else(hidden)?;
-    let (bytes, identity) = image_for(&pool, &item, id, role, width)
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    let found = match query.extra {
+        None => image_for(&pool, &item, id, role, width).await?,
+        Some(extra) if matches!(role, Role::Still) => {
+            let series = match item.kind.as_str() {
+                "movie" => false,
+                "tv" | "anime" => true,
+                _ => return Err(hidden()),
+            };
+            let belongs = async {
+                let list = crate::library::extras::list(&pool, item.library_id(), id, series, None)
+                    .await?;
+                Ok(list.iter().any(|found| found.id == extra))
+            };
+            extras::read(&pool, &item, extra, width, belongs).await?
+        }
+        Some(_) => None,
+    };
+    let (bytes, identity) =
+        found.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
     respond(bytes, &identity, role, query.v.as_deref(), &headers)
 }
 

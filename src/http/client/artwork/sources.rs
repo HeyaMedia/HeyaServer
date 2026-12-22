@@ -139,6 +139,14 @@ impl Item {
         Place::new(&self.chain, role.name())
     }
 
+    pub(super) fn named_place(&self, stem: String) -> Option<Place> {
+        Place::named(&self.chain, stem)
+    }
+
+    pub(super) fn library_id(&self) -> Uuid {
+        self.library_id
+    }
+
     /// Movies and series prefer the files that the owner put beside them to
     /// downloaded artwork.
     pub(super) fn sidecars_first(&self) -> bool {
