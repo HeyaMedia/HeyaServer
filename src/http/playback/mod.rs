@@ -74,6 +74,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(languages::routes())
         .merge(tracks::discovery::routes())
         .merge(tracks::downloads::routes())
+        .merge(tracks::item::routes())
         .merge(tracks::styled::routes())
         // Outside the OpenAPI document: only the native player reads it.
         .route(
@@ -249,6 +250,7 @@ macro_rules! source_access {
         )
     };
 }
+use source_access;
 
 async fn stored_probe(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Value> {
     crate::library::inventory::facts::load(conn, &[id])

@@ -1,5 +1,6 @@
 pub(super) mod discovery;
 pub(super) mod downloads;
+pub(super) mod item;
 mod signs;
 pub(super) mod styled;
 
@@ -583,6 +584,40 @@ pub(super) fn corresponding(old: &Value, next: &Value, kind: &str, id: Option<i3
         .map(|t| t.id)
 }
 
+/// Every subtitle of one media file, and where the external ones come from.
+struct Subtitles {
+    tracks: Vec<Track>,
+    external: Vec<ScannedSubtitle>,
+    cached: Vec<(Track, ExternalSubtitle)>,
+}
+
+/// Embedded tracks, then sidecars, then downloads.
+async fn subtitles(
+    pool: &PgPool,
+    account: Uuid,
+    file: Uuid,
+    streams: &[Value],
+) -> Result<Subtitles> {
+    let external = scanned_subtitles(pool, file, account).await?;
+    let mut tracks = streams
+        .iter()
+        .filter_map(|s| Track::embedded(s, "subtitle"))
+        .collect::<Vec<_>>();
+    tracks.extend(external.iter().filter_map(ScannedSubtitle::track));
+    // Downloads follow the sidecars, so a sidecar wins between equal choices.
+    let cached = downloads::listing(pool, account, file).await?;
+    for (track, _) in &cached {
+        if !tracks.iter().any(|t| t.id == track.id) {
+            tracks.push(track.clone());
+        }
+    }
+    Ok(Subtitles {
+        tracks,
+        external,
+        cached,
+    })
+}
+
 pub(super) async fn choose(
     pool: &PgPool,
     account: Uuid,
@@ -596,23 +631,15 @@ pub(super) async fn choose(
     let streams = probe["streams"]
         .as_array()
         .ok_or_else(|| bad("not_playable"))?;
-    let external = scanned_subtitles(pool, file, account).await?;
     let mut audio_tracks = streams
         .iter()
         .filter_map(|s| Track::embedded(s, "audio"))
         .collect::<Vec<_>>();
-    let mut subtitle_tracks = streams
-        .iter()
-        .filter_map(|s| Track::embedded(s, "subtitle"))
-        .collect::<Vec<_>>();
-    subtitle_tracks.extend(external.iter().filter_map(ScannedSubtitle::track));
-    // Downloads follow the sidecars, so a sidecar wins between equal choices.
-    let cached = downloads::listing(pool, account, file).await?;
-    for (track, _) in &cached {
-        if !subtitle_tracks.iter().any(|t| t.id == track.id) {
-            subtitle_tracks.push(track.clone());
-        }
-    }
+    let Subtitles {
+        tracks: mut subtitle_tracks,
+        external,
+        cached,
+    } = subtitles(pool, account, file, streams).await?;
     let audio = match audio_track {
         Some(id) => Some(find_id(&audio_tracks, id)?),
         None if profile.audio_stream.is_some() => {

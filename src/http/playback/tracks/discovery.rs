@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use super::super::{
     ApiError, Identity, Result, Session, bad, files, live, preference, protected, render,
+    source_access,
 };
 use super::{LANGUAGES, Language, clean_tag, downloads, external_track_id, language, normalize};
 
@@ -47,7 +48,7 @@ pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum DiscoveryRequest {
+pub(super) enum DiscoveryRequest {
     Status,
     Search {
         language: String,
@@ -61,7 +62,7 @@ enum DiscoveryRequest {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
-enum Discovery {
+pub(super) enum Discovery {
     Ready {
         languages: Vec<Language>,
         preferred: String,
@@ -89,7 +90,7 @@ enum Discovery {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "SubtitleMatch")]
-struct Match {
+pub(super) struct Match {
     choice: Uuid,
     release: String,
     confidence: &'static str,
@@ -147,23 +148,46 @@ impl Video {
 
 // Require the item, source, grant, session and current file stamp in the same snapshot.
 // A series ID cannot stand in for an episode without both numbers.
-async fn video(pool: &PgPool, session: &Session, playback: Uuid) -> Result<Video> {
-    let video = sqlx::query_as(files::active_ticket!(
+async fn video(pool: &PgPool, session: &Session, scope: Scope) -> Result<Video> {
+    let (file, item) = match scope {
+        Scope::Playback(playback) => {
+            sqlx::query_as::<_, (Uuid, Uuid)>(files::active_ticket!(
+                "SELECT f.id,p.entity_id",
+                "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.entity_id IS NOT NULL"
+            ))
+            .bind(playback)
+            .bind(session.id)
+            .bind(&session.digest)
+            .fetch_one(pool)
+            .await?
+        }
+        Scope::Item { item, file, .. } => (file, item),
+    };
+    let video = sqlx::query_as(source_access!(
         "SELECT f.id AS file_id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
             i.id AS item_id,i.kind,se.season_number AS season,ep.episode_number AS episode,
             (SELECT value FROM entities_details WHERE entity_id=owner.id AND key='tmdb' ORDER BY ordinal LIMIT 1) AS tmdb,
             (SELECT value FROM entities_details WHERE entity_id=owner.id AND key='imdb' ORDER BY ordinal LIMIT 1) AS imdb,
-            (SELECT value FROM config WHERE account_id=p.account_id AND key='subtitles') AS preference",
-        "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND i.kind IN ('movie','episode')",
-        "JOIN entities i ON i.id=p.entity_id AND i.library_id=l.id AND i.available
+            (SELECT value FROM config WHERE account_id=a.id AND key='subtitles') AS preference",
+        "AND i.id=$4 AND i.kind IN ('movie','episode')",
+        "JOIN entity_files link ON link.file_id=f.id
+         JOIN entities i ON i.id=link.entity_id AND i.library_id=l.id AND i.available
          LEFT JOIN tv_episodes ep ON ep.id=i.id
          LEFT JOIN entities season ON i.kind='episode' AND season.id=i.parent_id AND season.kind='season'
               AND season.library_id=l.id AND season.available
          LEFT JOIN tv_seasons se ON se.id=season.id
          LEFT JOIN entities owner ON owner.id=CASE WHEN i.kind='movie' THEN i.id ELSE season.parent_id END
               AND owner.library_id=l.id AND owner.available AND owner.kind IN ('movie','series')"
-    )).bind(playback).bind(session.id).bind(&session.digest).fetch_one(pool).await?;
-    live::require(playback)?;
+    ))
+    .bind(file)
+    .bind(session.id)
+    .bind(&session.digest)
+    .bind(item)
+    .fetch_one(pool)
+    .await?;
+    if let Scope::Playback(playback) = scope {
+        live::require(playback)?;
+    }
     Ok(video)
 }
 
@@ -202,8 +226,19 @@ struct Binding {
     hash: Option<String>,
 }
 
+/// What a lookup is for: a running playback, or one file of an item's page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Playback(Uuid),
+    Item {
+        session: Uuid,
+        item: Uuid,
+        file: Uuid,
+    },
+}
+
 struct Offer {
-    playback: Uuid,
+    scope: Scope,
     choice: Uuid,
     binding: Binding,
     language: String,
@@ -256,10 +291,19 @@ async fn discover(
     Path(Identity { id }): Path<Identity>,
     Json(request): Json<DiscoveryRequest>,
 ) -> Result<Json<Discovery>> {
+    respond(&pool, &session, Scope::Playback(id), request).await
+}
+
+pub(super) async fn respond(
+    pool: &PgPool,
+    session: &Session,
+    scope: Scope,
+    request: DiscoveryRequest,
+) -> Result<Json<Discovery>> {
     let _slot = SLOTS
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
-    let current = video(&pool, &session, id).await?;
+    let current = video(pool, session, scope).await?;
     let Some(client) = metadata() else {
         return Ok(Json(failure(SubtitleReply::Disabled)));
     };
@@ -301,7 +345,7 @@ async fn discover(
         stamp: current.file.stamp.clone(),
         item: current.item_id,
         identity,
-        hash: fingerprint(&pool, &current).await?,
+        hash: fingerprint(pool, &current).await?,
     };
     match request {
         DiscoveryRequest::Status => unreachable!(),
@@ -329,16 +373,16 @@ async fn discover(
             let SubtitleReply::Matches { candidates } = response else {
                 return Ok(Json(failure(response)));
             };
-            check(&pool, &session, id, &binding).await?;
+            check(pool, session, scope, &binding).await?;
             let mut offers = OFFERS.lock().await;
-            offers.retain(|entry| entry.until > Instant::now() && entry.playback != id);
+            offers.retain(|entry| entry.until > Instant::now() && entry.scope != scope);
             let mut matches = Vec::new();
             for candidate in candidates.into_iter().take(12) {
                 if offers.len() >= 512 {
                     offers.pop_front();
                 }
                 offers.push_back(Offer {
-                    playback: id,
+                    scope,
                     choice: candidate.choice,
                     binding: binding.clone(),
                     language: language.clone(),
@@ -371,7 +415,7 @@ async fn discover(
                 let mut offers = OFFERS.lock().await;
                 let index = offers.iter().position(|o| {
                     o.choice == choice
-                        && o.playback == id
+                        && o.scope == scope
                         && o.binding == binding
                         && o.until > Instant::now()
                 });
@@ -383,7 +427,7 @@ async fn discover(
             let _acquire = ACQUIRE
                 .try_lock()
                 .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
-            if !downloads::room(&pool, binding.file).await? {
+            if !downloads::room(pool, binding.file).await? {
                 return Ok(Json(Discovery::Failed {
                     reason: "cache_full",
                 }));
@@ -407,32 +451,53 @@ async fn discover(
                 }
                 _ => return Ok(Json(failure(SubtitleReply::InvalidSubtitle))),
             };
-            check(&pool, &session, id, &binding).await?;
+            check(pool, session, scope, &binding).await?;
             let release = Some(clean_tag(&offer.release)).filter(|name| !name.is_empty());
             let mut tx = pool.begin().await?;
             let name = downloads::store(&mut tx, vtt).await?;
             // The same text twice keeps one row, and its first downloader.
-            let subtitle: Uuid = sqlx::query_scalar(files::active_ticket!(
-                "INSERT INTO file_streams (file_id,kind,source,codec,external_path,language,title,
-                    is_forced,hearing_impaired,provider,downloaded_by)
-                 SELECT f.id,'subtitle','download','webvtt',$6,$7,$8,$9,$10,'opensubtitles',a.id",
-                "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.entity_id=$4 AND f.content_stamp=$5
-                 ON CONFLICT (file_id,source,stream_index,external_path) DO UPDATE
-                    SET downloaded_by=coalesce(file_streams.downloaded_by,excluded.downloaded_by)
-                 RETURNING id"
-            ))
-            .bind(id)
-            .bind(session.id)
-            .bind(&session.digest)
-            .bind(binding.item)
-            .bind(&binding.stamp)
-            .bind(name)
-            .bind(offer.language)
-            .bind(release)
-            .bind(offer.forced)
-            .bind(offer.hearing_impaired)
-            .fetch_one(&mut *tx)
-            .await?;
+            let (target, insert) = match scope {
+                Scope::Playback(playback) => (
+                    playback,
+                    files::active_ticket!(
+                        "INSERT INTO file_streams (file_id,kind,source,codec,external_path,language,
+                            title,is_forced,hearing_impaired,provider,downloaded_by)
+                         SELECT f.id,'subtitle','download','webvtt',$6,$7,$8,$9,$10,'opensubtitles',a.id",
+                        "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.entity_id=$4
+                           AND f.content_stamp=$5
+                         ON CONFLICT (file_id,source,stream_index,external_path) DO UPDATE
+                            SET downloaded_by=coalesce(file_streams.downloaded_by,excluded.downloaded_by)
+                         RETURNING id"
+                    ),
+                ),
+                Scope::Item { file, .. } => (
+                    file,
+                    source_access!(
+                        "INSERT INTO file_streams (file_id,kind,source,codec,external_path,language,
+                            title,is_forced,hearing_impaired,provider,downloaded_by)
+                         SELECT f.id,'subtitle','download','webvtt',$6,$7,$8,$9,$10,'opensubtitles',a.id",
+                        "AND f.content_stamp=$5 AND EXISTS (SELECT FROM entity_files link
+                             JOIN entities e ON e.id=link.entity_id AND e.library_id=l.id AND e.available
+                             WHERE link.file_id=f.id AND e.id=$4)
+                         ON CONFLICT (file_id,source,stream_index,external_path) DO UPDATE
+                            SET downloaded_by=coalesce(file_streams.downloaded_by,excluded.downloaded_by)
+                         RETURNING id"
+                    ),
+                ),
+            };
+            let subtitle: Uuid = sqlx::query_scalar(insert)
+                .bind(target)
+                .bind(session.id)
+                .bind(&session.digest)
+                .bind(binding.item)
+                .bind(&binding.stamp)
+                .bind(name)
+                .bind(offer.language)
+                .bind(release)
+                .bind(offer.forced)
+                .bind(offer.hearing_impaired)
+                .fetch_one(&mut *tx)
+                .await?;
             tx.commit().await?;
             Ok(Json(Discovery::Acquired {
                 track: external_track_id(subtitle),
@@ -443,8 +508,8 @@ async fn discover(
     }
 }
 
-async fn check(pool: &PgPool, session: &Session, playback: Uuid, binding: &Binding) -> Result<()> {
-    let fresh = video(pool, session, playback).await?;
+async fn check(pool: &PgPool, session: &Session, scope: Scope, binding: &Binding) -> Result<()> {
+    let fresh = video(pool, session, scope).await?;
     if fresh.file_id != binding.file
         || fresh.file.stamp != binding.stamp
         || fresh.item_id != binding.item

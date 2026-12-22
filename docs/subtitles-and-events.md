@@ -29,6 +29,22 @@ Each choice includes a release label, download count, trusted flag and confidenc
 Only an explicit selection requests a download link. Use the returned track with `POST /v1/play/{id}/tracks` at the current position.
 The existing playback contract controls ticket replacement, WebVTT delivery and cue delivery.
 
+### Lookup before playback
+
+A film's or an episode's page can use the same lookup without a playback session. It needs the same library access as the player.
+
+`GET /v1/items/{id}/subtitles` returns `file_id` and `subtitles` for one file of the item. The entries have the shape of `subtitle_tracks`.
+A `downloaded` object marks a download. Other entries with `external: true` are files beside the video. The rest are embedded tracks.
+A file that was never played or inspected is inspected first.
+
+`POST /v1/items/{id}/subtitles` takes the `status`, `search` and `acquire` actions and returns the same results as the player's lookup.
+A `choice` works only for the sign-in, item and file that searched for it.
+
+Both requests accept `?file={file}`. Without it, the server uses the saved version, else the first part in its highest resolution.
+An item or file that the account cannot see returns HTTP 404. HTTP 422 gives `missing_source`, `encrypted`, `not_playable` or `invalid_language`.
+
+A download appears in the player for that file. Remove it with the request below.
+
 ### Stored subtitles
 
 The server keeps each download for its media file. Every account that can see the file gets the track, like a sidecar.
@@ -187,4 +203,5 @@ The server-sent event feed samples every two seconds and sends keepalive comment
 - [Playback intent](client.md#video-playback-intent)
 - [OpenSubtitles API reference](https://ai.opensubtitles.com/api-docs)
 - [Playback discovery](../src/http/playback/tracks/discovery.rs)
+- [Item subtitles](../src/http/playback/tracks/item.rs)
 - [Event stream](../src/http/events.rs)
