@@ -156,6 +156,9 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 | `reduceTransparency` | Boolean |
 | `audioLanguage`, `subtitles`, `preferredEdition` | Text |
 | `textScale`, `crossfade`, `bass`, `textSize`, `leading` | Number |
+| `loudnessMode` | `track`, `album`, `auto`; `normalize` turns loudness adjustment on or off |
+| `loudnessTarget` | Number, -23 to -11 LUFS |
+| `crossfeed` | Boolean |
 | `subtitleSize` | `Small`, `Medium`, `Large` |
 | `subtitleFormat` | `any`, `text`, `styled`, `image` |
 | `subtitleStyle` | `None`, `Outline`, `Box` |

@@ -58,6 +58,7 @@ pub(crate) enum ValueKind {
     TextScale,
     Crossfade,
     Bass,
+    LoudnessTarget,
     TextSize,
     Leading,
     ScanSchedule,
@@ -228,6 +229,9 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         "text_scale" => TextScale,
         "crossfade" => Crossfade,
         "bass" => Bass,
+        "crossfeed" => Bool,
+        "loudness_mode" => Choice(&["track", "album", "auto"]),
+        "loudness_target" => LoudnessTarget,
         "text_size" => TextSize,
         "leading" => Leading,
         "eq_band_1" | "eq_band_2" | "eq_band_3" | "eq_band_4" | "eq_band_5" | "eq_band_6"
@@ -603,6 +607,7 @@ impl ValueKind {
             Self::TextScale => Number(decimal_in(raw, 0.0, 3.0)?),
             Self::Crossfade => Number(decimal_in(raw, 0.0, 12.0)?),
             Self::Bass => Number(decimal_in(raw, 0.0, 1.0)?),
+            Self::LoudnessTarget => Number(decimal_in(raw, -23.0, -11.0)?),
             Self::TextSize => Number(decimal_in(raw, 14.0, 30.0)?),
             Self::Leading => Number(decimal_in(raw, 1.4, 1.9)?),
             Self::ScanSchedule => {

@@ -585,6 +585,7 @@ fn preference(key: &str) -> Option<Preference> {
         | "autoplay"
         | "radioStreams"
         | "normalize"
+        | "crossfeed"
         | "reduceTransparency"
         | "skipIntros"
         | "subtitlesForeignOnly" => Boolean,
@@ -597,6 +598,8 @@ fn preference(key: &str) -> Option<Preference> {
         "textScale" => Number(0., 3.),
         "crossfade" => Number(0., 12.),
         "bass" => Number(0., 1.),
+        "loudnessMode" => Choice(&["track", "album", "auto"]),
+        "loudnessTarget" => Number(-23., -11.),
         "textSize" => Number(14., 30.),
         "leading" => Number(1.4, 1.9),
         "subtitleFormat" => Choice(&["any", "text", "styled", "image"]),
