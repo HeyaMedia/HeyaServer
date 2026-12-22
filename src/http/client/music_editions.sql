@@ -5,6 +5,7 @@
 WITH groups AS NOT MATERIALIZED (
     SELECT entity_id,lower(value) AS mb_group FROM entities_details
     WHERE key='musicbrainz' AND ordinal=0
+      AND left(replace(lower(value),'-',''),20)<>repeat(lower(left(value,1)),20)
       AND value ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
 ), requested AS MATERIALIZED (
     SELECT a.id,a.entity_key,m.provider_entity_key,d.mb_group
@@ -55,6 +56,7 @@ WITH groups AS NOT MATERIALIZED (
     CROSS JOIN LATERAL (
         SELECT CASE WHEN count(DISTINCT lower(value)) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid')=1
                    THEN (min(value) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid'
+                       AND left(replace(lower(value),'-',''),20)<>repeat(lower(left(value,1)),20)
                        AND value ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))::uuid
                END AS release_id,
                max(value) FILTER (WHERE key='probe_music_tag_label') AS label,

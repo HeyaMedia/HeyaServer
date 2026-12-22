@@ -59,7 +59,13 @@ pub(crate) fn scope_series_ids(kind: &str, ids: &mut Claims) {
 /// MusicBrainz UUIDs. Keep the tags, but never use them as provider keys.
 pub(crate) fn tag_mbid(value: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(value).ok()?;
-    (id.get_variant() == uuid::Variant::RFC4122 && (1..=8).contains(&id.get_version_num()))
+    // A repeated digit can even encode a valid UUID version and variant.
+    let prefix = &id.as_bytes()[..10];
+    let byte = prefix[0];
+    let padded = byte >> 4 == byte & 15 && prefix.iter().all(|&b| b == byte);
+    (id.get_variant() == uuid::Variant::RFC4122
+        && (1..=8).contains(&id.get_version_num())
+        && !padded)
         .then_some(id)
 }
 
