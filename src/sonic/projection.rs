@@ -1,4 +1,4 @@
-const BANDS: usize = 8;
+pub(crate) const BANDS: usize = 8;
 const BITS: usize = 12;
 
 // Each bit records the sign of a different deterministic random projection.

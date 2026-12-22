@@ -212,8 +212,9 @@ The server scores all eligible files when the account can play up to 512 analyze
 For larger libraries, [migration 0011](../migrations/0011_sonic_neighbors.sql) adds a cosine HNSW index when PostgreSQL has the `vector` extension and `halfvec` type.
 Only the index uses half precision. The original 1,280 values stay at full precision.
 
-The server checks library grants, file availability and dislikes before ranking candidates.
+Every candidate must pass the library grant, file availability and dislike checks.
 If the index is absent or fewer than 128 candidates qualify, it also searches the [projection bands](../migrations/0001_heya.sql).
+It first checks the 8,192 best band matches. If they hold too few eligible files, it ranks every eligible match.
 It fills sparse results from the eligible sample and ranks up to two tracks per shortlisted file by full-precision cosine similarity.
 Album and artist matches rerank the best 32 candidates using samples of up to 12 embeddings each.
 Large-catalog retrieval is approximate.

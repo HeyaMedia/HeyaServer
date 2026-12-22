@@ -9,6 +9,8 @@ use super::{ApiError, VERSION, hidden};
 
 const DIMENSIONS: usize = 1280;
 const SHORTLIST: i64 = 512;
+/// Projection matches that are ranked before their access is checked.
+const RANKED: i64 = 16 * SHORTLIST;
 const SEED_SAMPLES: i64 = 48;
 const GROUP_LIMIT: usize = 32;
 const GROUP_SAMPLES: i64 = 12;
@@ -139,9 +141,28 @@ pub(super) struct Neighbor {
     pub approximate: bool,
 }
 
+/// The weight of a track's matching bands: one for a probed bucket, two for the
+/// exact one. A subquery over `unnest` costs three times as much per track.
+fn band_score() -> String {
+    (1..=crate::sonic::projection::BANDS)
+        .map(|band| {
+            format!(
+                "coalesce((projection_bands[{band}]=ANY($3::integer[]))::int
+                     +(projection_bands[{band}]=ANY($5::integer[]))::int,0)"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 /// Resolve grant-scoped candidates before retrieving full vectors. Use exact
 /// scoring through SHORTLIST. Large catalogs can use a half-precision HNSW
 /// index with projection bands as a fallback for sparse grants or plain SQL.
+///
+/// The playable check costs too much to run on every track of a large catalog.
+/// The best RANKED projection matches are checked first. Only when they hold
+/// too few playable tracks, as for an account with little access, are all of
+/// the account's tracks ranked.
 pub(super) async fn neighbors(
     conn: &mut PgConnection,
     user: Uuid,
@@ -159,13 +180,14 @@ pub(super) async fn neighbors(
     let nearest = if hnsw {
         "SELECT file_id FROM sonic_analysis
          WHERE embedding IS NOT NULL AND cardinality(embedding)=1280
-           AND model_version=$2 AND (SELECT count(*) FROM small)>$4
-         ORDER BY embedding::halfvec(1280) <=> ($6::real[])::halfvec(1280) LIMIT $4"
+           AND model_version=$2 AND (SELECT count(*) FROM few)>$4
+         ORDER BY embedding::halfvec(1280) <=> ($7::real[])::halfvec(1280) LIMIT $4"
     } else {
         "SELECT NULL::uuid AS file_id WHERE false"
     };
-    // Only the two static subqueries above are interpolated. The same access,
-    // inspection and dislike filters apply to every candidate source.
+    // Only static SQL is interpolated. The same access, inspection and dislike
+    // filters apply to every candidate source.
+    let score = band_score();
     let sql = format!(
         "WITH disliked AS MATERIALIZED (
              SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
@@ -185,30 +207,60 @@ pub(super) async fn neighbors(
                    WHERE m.file_id = f.id AND t.library_id = r.library_id AND t.available AND t.kind = 'track'
                      AND NOT EXISTS (SELECT FROM disliked d WHERE d.entity_id = t.id)
                )
-         ), small AS MATERIALIZED (
-             SELECT file_id, library_id, stamp FROM playable ORDER BY file_id LIMIT $4 + 1
+         ), few AS MATERIALIZED (
+             -- Any order: this is every track of a small catalog, or else the
+             -- proof that the catalog is large.
+             SELECT file_id, library_id, stamp FROM playable LIMIT $4 + 1
          ), nearest AS MATERIALIZED ({nearest}), vector_hits AS MATERIALIZED (
              SELECT file_id, library_id, stamp FROM nearest JOIN playable USING (file_id)
-         ), indexed AS MATERIALIZED (
-             SELECT file_id, library_id, stamp FROM playable
-             WHERE (SELECT count(*) FROM small) > $4 AND projection_bands && $3::integer[]
-               AND (SELECT count(*) FROM vector_hits) < 128
-               AND NOT EXISTS (SELECT FROM vector_hits h WHERE h.file_id=playable.file_id)
-             ORDER BY (SELECT sum(CASE WHEN band = ANY($5::integer[]) THEN 2 ELSE 1 END)
-                       FROM unnest(projection_bands) AS band WHERE band = ANY($3)) DESC, file_id
+         ), ranked AS MATERIALIZED (
+             SELECT file_id, {score} AS score FROM sonic_analysis
+             WHERE (SELECT count(*) FROM few) > $4 AND (SELECT count(*) FROM vector_hits) < 128
+               AND model_version = $2 AND embedding IS NOT NULL AND projection_bands && $3::integer[]
+             ORDER BY score DESC, file_id LIMIT $6
+         ), best AS MATERIALIZED (
+             SELECT p.* FROM (SELECT * FROM ranked ORDER BY score DESC, file_id) r
+             CROSS JOIN LATERAL (
+                 SELECT file_id, library_id, stamp FROM playable
+                 WHERE playable.file_id = r.file_id LIMIT 1
+             ) p
+             WHERE NOT EXISTS (SELECT FROM vector_hits h WHERE h.file_id = r.file_id)
+             ORDER BY r.score DESC, r.file_id
              LIMIT $4 - (SELECT count(*) FROM vector_hits)
+         ), complete AS MATERIALIZED (
+             SELECT (SELECT count(*) FROM best) >= $4 - (SELECT count(*) FROM vector_hits)
+                    OR (SELECT count(*) FROM ranked) < $6 AS ok
+         ), indexed AS MATERIALIZED (
+             SELECT * FROM best WHERE (SELECT ok FROM complete)
+             UNION ALL (
+                 SELECT file_id, library_id, stamp FROM playable
+                 WHERE NOT (SELECT ok FROM complete) AND projection_bands && $3::integer[]
+                   AND NOT EXISTS (SELECT FROM vector_hits h WHERE h.file_id=playable.file_id)
+                 ORDER BY {score} DESC, file_id
+                 LIMIT $4 - (SELECT count(*) FROM vector_hits)
+             )
          ), candidates AS MATERIALIZED (
              SELECT * FROM vector_hits UNION ALL SELECT * FROM indexed
          ), shortlist AS MATERIALIZED (
              SELECT * FROM candidates
              UNION ALL (
-                 SELECT * FROM small s WHERE (SELECT count(*) FROM candidates) < 128
-                   AND NOT EXISTS (SELECT FROM candidates c WHERE c.file_id=s.file_id)
+                 SELECT * FROM few WHERE (SELECT count(*) FROM few) <= $4
+                 ORDER BY file_id
+             )
+             UNION ALL (
+                 -- A large catalog with few matches is filled from its first files.
+                 SELECT * FROM (
+                     SELECT file_id, library_id, stamp FROM playable
+                     WHERE (SELECT count(*) FROM few) > $4
+                       AND (SELECT count(*) FROM candidates) < 128
+                     ORDER BY file_id LIMIT $4 + 1
+                 ) s
+                 WHERE NOT EXISTS (SELECT FROM candidates c WHERE c.file_id=s.file_id)
                  ORDER BY file_id LIMIT $4 - (SELECT count(*) FROM candidates)
              )
          )
          SELECT t.*, s.library_id, s.stamp, p.embedding,
-                (SELECT count(*) FROM small) > $4 AS approximate
+                (SELECT count(*) FROM few) > $4 AS approximate
          FROM shortlist s JOIN sonic_analysis p ON p.file_id = s.file_id
          CROSS JOIN LATERAL (
              SELECT i.id, i.display_title AS title, a.id AS album, a.display_title AS album_title,
@@ -229,17 +281,24 @@ pub(super) async fn neighbors(
         .bind(VERSION)
         .bind(probes)
         .bind(SHORTLIST)
-        .bind(exact);
-    if !hnsw {
-        return Ok(query.fetch_all(conn).await?);
-    }
-    // The default HNSW search can return only 40 rows before grants, dislikes
-    // and duplicate recordings are filtered. Keep the larger budget local.
+        .bind(exact)
+        .bind(RANKED);
     let mut tx = sqlx::Connection::begin(conn).await?;
-    sqlx::query("SET LOCAL hnsw.ef_search = 256")
-        .execute(&mut *tx)
-        .await?;
-    let rows = query.bind(vector).fetch_all(&mut *tx).await?;
+    // The planner's cost for this query starts JIT compilation, which takes
+    // longer than the compiled expressions save.
+    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
+    let query = if hnsw {
+        // The default HNSW search can return only 40 rows before grants,
+        // dislikes and duplicate recordings are filtered. Keep the larger
+        // budget local.
+        sqlx::query("SET LOCAL hnsw.ef_search = 256")
+            .execute(&mut *tx)
+            .await?;
+        query.bind(vector)
+    } else {
+        query
+    };
+    let rows = query.fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(rows)
 }
