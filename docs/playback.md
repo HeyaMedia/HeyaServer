@@ -36,13 +36,21 @@ Use `preset: "portable"` for MP4 or MP3, H.264, stereo AAC or MP3, and HLS fallb
 Supply `containers`, `video_codecs`, `audio_codecs`, `max_channels`, `ten_bit`, or `hls` to override a preset.
 The three arrays replace the preset lists.
 
+Set `video_limits` to state the highest level and bit depth that each video codec decodes.
+The server applies an entry to direct play and copies. The entry replaces `ten_bit` for that codec.
+Levels use FFprobe numbers: 153 is HEVC 5.1, 13 is AV1 5.1, and 51 is VP9 5.1.
+
+```json
+{"video_limits": [{"codec": "hevc", "max_level": 153, "bit_depth": 10}]}
+```
+
 Set `hdr` only when the player and current display can present HDR10 and hybrid log-gamma (HLG).
 For a native renderer that can map HDR to standard dynamic range (SDR), keep `hdr` false and set `client_tone_mapping` true.
 The server can send an original PQ or HLG file and set `plan.client_tone_mapping` true.
 It prefers a direct SDR version if available unless the user selected or resumed another version.
 Leave this capability off for renderers without verified tone mapping.
 Set `dolby_vision` with `hdr` only if the player and display also accept the source's Dolby Vision format.
-Transcoded HDR10 and HLG use tone mapping to SDR in BT.709.
+Transcoded HDR10 and HLG use tone mapping to SDR in BT.709. Copied HEVC, AV1 and VP9 keep their range.
 The same conversion applies to Dolby Vision profiles 7 and 8 with a usable PQ or HLG base layer.
 Read `plan.source_dynamic_range` for the source and `plan.output.dynamic_range` for the delivered stream.
 Video range values are `sdr`, `hdr10`, `hlg`, `dolby_vision`, and `unknown`. Audio-only plans use `null`.
@@ -69,6 +77,35 @@ Keep tickets out of logs, diagnostics, and persistent state.
 | `remux` | Open the HTTP Live Streaming (HLS) playlist with copied streams |
 | `convert_audio` | Open HLS with converted AAC audio and any copied video |
 | `transcode` | Open HLS with H.264 video and compatible audio |
+
+### Copied video
+
+The server copies video when the player decodes it and no other rule requires conversion.
+H.264 copies use MPEG transport stream segments. HEVC, AV1 and VP9 copies use fragmented MP4.
+
+| Source and player | Video result |
+| --- | --- |
+| H.264, 8-bit 4:2:0, SDR | Copy |
+| HEVC, AV1 or VP9, 4:2:0, 8-bit or 10-bit, `native` preset | Copy |
+| The same source, `portable` preset with a matching `video_limits` entry | Copy |
+| Codec, level, bit depth or resolution outside the profile | Convert |
+| HDR10 or HLG with `hdr` false | Convert with tone mapping |
+| Quality preset, rate limit, bitmap subtitle burn or deinterlacing | Convert |
+| Restarted MP4 stream at a nonzero offset | Convert |
+| Dolby Vision profile 7 or 8.1, `portable` preset with `hdr` | Copy the HDR10 base layer |
+| Other Dolby Vision in a plan that is not direct | Convert, or reject profile 5 |
+
+A copy also requires an MP4, Matroska, WebM or MPEG transport stream source.
+Copied HEVC has the `hvc1` tag. A `portable` player receives a remux for MP4 sources with another HEVC tag.
+
+The server removes Dolby Vision data with the FFmpeg `dovi_rpu` and `filter_units` filters.
+The plan reports `dolby_vision_removed` and an `hdr10` output. Without these filters, the server converts the video.
+The `native` preset keeps its earlier Dolby Vision rules.
+
+For fragmented MP4 HLS, `plan.output.container` is `mp4`. The master playlist declares `CODECS`, `VIDEO-RANGE` and `RESOLUTION`.
+Its media playlist refers to `init.mp4` and numbered `.m4s` segments. Each segment starts at a source keyframe.
+One copied segment can use up to 128 MiB. The server converts a file whose segments can exceed this size.
+The plan then reports `segment_size`.
 
 The desktop client checks the playback session every 10 seconds, including while paused.
 HTTP 401 means the login ended.
@@ -100,6 +137,7 @@ A prepared multipart switch requires the last second of the current part.
 The client saves that part's progress before advancing. Only the last part can finish the title.
 The server carries matching embedded tracks across discs and honors an explicit subtitle choice of Off.
 Changed sources or plans cannot reuse the prepared segment.
+Preparation does not retain a copied segment larger than 32 MiB.
 Expired or missing entries use the normal transition, including requests that reach another process.
 The original `/next` request still works without preparation.
 
@@ -123,6 +161,10 @@ For browsers that can play fragmented MP4 but have no HLS player, send the follo
   "max_channels": 2
 }
 ```
+
+The web client probes HEVC, AV1 and VP9 levels with `canPlayType` and sends the confirmed `video_limits`.
+It claims at most level 5.1. It sets `hdr` only for a high dynamic range display with a 10-bit decoder.
+Without an entry, the server does not copy that codec into the fragmented MP4 stream.
 
 For a compatible file, the player receives the original range-capable URL.
 When the host exposes `canPlayType`, the browser sends supported combinations in `direct_formats`.
@@ -239,6 +281,7 @@ An increase requires eight buffered seconds, three samples with headroom and 20 
 After an interruption the client requests renewal at the last file position.
 It limits automatic recovery to two attempts until playback advances 30 seconds or the file changes.
 For a repeated direct playback failure, `decoder_failed: true` on `/renew` requests compatible server conversion for that file.
+The server also accepts it for a copied HEVC, AV1 or VP9 plan.
 An early end preserves the position and does not advance to the next part.
 
 ### Skip markers
@@ -273,7 +316,7 @@ Removing or replacing a reference file invalidates its matches on rescan.
 
 An empty object selects the portable preset with SDR output and a single rendition.
 The server creates segments on demand and keeps up to 128 MiB or 256 segments in memory per process.
-A single segment can use up to 32 MiB.
+A converted or MPEG transport stream segment can use up to 32 MiB. A copied MP4 segment can use 128 MiB.
 Stopping playback invalidates the ticket and clears that session's cached segments.
 A ticket expires after four hours or when its login ends.
 
@@ -339,6 +382,8 @@ Check the measured routes, installed FFmpeg codecs, device access, and source fi
 
 Driver discovery cannot confirm sustained throughput, HDR color accuracy or recovery from device loss.
 Those results remain unverified on Apple, Intel, AMD and NVIDIA hardware.
+Copied HEVC, AV1, VP9 and HDR playback remain unverified in browsers and the native player.
+Dolby Vision removal remains unverified with a Dolby Vision source.
 DVD and DVB timing after a seek also depends on the source's bitmap events and FFmpeg build.
 Preparation reduces server startup work. The native player still opens the next decoder after the switch, so a short gap can remain.
 
@@ -347,6 +392,7 @@ Preparation reduces server startup work. The native player still opens the next 
 - [Decision rules](../src/http/playback/plan.rs)
 - [Device selection](../src/accelerator.rs)
 - [Rendering and cache](../src/http/playback/render.rs)
+- [Copied MP4 segments](../src/http/playback/mp4.rs)
 - [Next video preparation](../src/http/playback/intent/warm.rs)
 - [Skip marker detection](../src/library/markers/mod.rs)
 - [Generated episode tests](../tests/service/markers.rs)

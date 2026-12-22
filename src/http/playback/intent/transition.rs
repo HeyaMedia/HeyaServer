@@ -286,7 +286,8 @@ async fn renew(
     discard(id);
     let mut state = current.state;
     state.profile.allow_quality_fallback = true;
-    if input.decoder_failed && current.plan.action == Action::Direct
+    if input.decoder_failed
+        && (current.plan.action == Action::Direct || current.plan.copies_modern_video())
         || current.plan.reasons.iter().any(|r| r == "decoder_failed")
     {
         state.profile.compatible_stream();

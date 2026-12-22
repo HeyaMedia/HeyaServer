@@ -59,6 +59,9 @@ pub struct Profile {
     fragmented_mp4: bool,
     /// Compatible container/video/audio combinations reported by a browser.
     direct_formats: Option<Vec<String>>,
+    /// Decoder limits by video codec. A listed codec plays only within its limits.
+    /// Players other than libmpv need an entry to receive copied HEVC, AV1 or VP9.
+    video_limits: Option<Vec<VideoLimit>>,
     #[serde(skip)]
     #[schemars(skip)]
     pub(super) stream_start_ms: u64,
@@ -77,6 +80,31 @@ pub struct Profile {
     #[serde(skip)]
     #[schemars(skip)]
     decoder_failed: bool,
+}
+
+/// What one video decoder accepts.
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VideoLimit {
+    /// FFmpeg codec name.
+    codec: String,
+    /// Highest level as FFprobe reports it: 153 is HEVC 5.1, 13 is AV1 5.1.
+    max_level: u32,
+    /// Highest bits per sample, with 4:2:0 chroma.
+    bit_depth: u32,
+}
+
+/// Delivery details for copied video. The server derives them again for each plan.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct CopyHints {
+    /// Remove Dolby Vision data and deliver the HDR10 base layer.
+    pub(super) dolby_strip: bool,
+    /// RFC 6381 name of the delivered audio.
+    pub(super) audio_codec: Option<&'static str>,
+    /// Average source rate, when FFprobe reports it.
+    pub(super) source_kbps: Option<u32>,
+    /// Time of the first video keyframe, relative to the start of the file.
+    pub(super) origin_us: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -301,6 +329,9 @@ pub struct Plan {
     /// Highest to lowest. Empty for direct play and single-rendition HLS.
     #[serde(default)]
     pub renditions: Vec<Rendition>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(super) copy: CopyHints,
 }
 
 impl Plan {
@@ -322,7 +353,27 @@ impl Plan {
         self.output.as_ref().is_some_and(|o| o.container == "fmp4")
     }
 
+    /// Copied video in fragmented MP4 HLS segments. TS carries only H.264.
+    pub fn segmented_mp4(&self) -> bool {
+        self.action != Action::Direct && self.output.as_ref().is_some_and(|o| o.container == "mp4")
+    }
+
+    /// Whether the player decodes HEVC, AV1 or VP9 from a repackaged stream.
+    pub fn copies_modern_video(&self) -> bool {
+        matches!(self.action, Action::Remux | Action::ConvertAudio)
+            && self.video.is_some()
+            && modern_codec(&self.video_codec)
+    }
+
     pub fn keyframe_fallback(&mut self, profile: &Profile) -> Result<(), &'static str> {
+        self.convert_video(profile, "keyframe_spacing")
+    }
+
+    /// Replace a copy plan with conversion when the copy cannot be delivered.
+    pub fn convert_video(&mut self, profile: &Profile, reason: &str) -> Result<(), &'static str> {
+        if !supports(&profile.video_codecs, profile.video_codecs(), "h264") {
+            return Err("no_compatible_output");
+        }
         if self.height < 2 {
             return Err("unknown_video_size");
         }
@@ -342,6 +393,30 @@ impl Plan {
                 return Err("no_compatible_output");
             }
         }
+        // Converted HDR is tone mapped, at no more than 1080p.
+        if matches!(
+            self.source_dynamic_range,
+            Some(DynamicRange::Hdr10 | DynamicRange::Hlg | DynamicRange::DolbyVision)
+        ) {
+            let (mut cap_width, mut cap_height) = (1920, 1080);
+            if self.height > self.width {
+                std::mem::swap(&mut cap_width, &mut cap_height);
+            }
+            let scale = (f64::from(cap_width) / f64::from(self.width.max(1)))
+                .min(f64::from(cap_height) / f64::from(self.height))
+                .min(1.0);
+            if self.width > 0 {
+                self.width = even((f64::from(self.width) * scale).floor() as u32);
+            }
+            self.height = even((f64::from(self.height) * scale).floor() as u32);
+            self.kbps = self.kbps.min(default_rate(self.height));
+            self.tone_map = true;
+            self.workload = self.workload.replace("/tone=false/", "/tone=true/");
+            if let Some(output) = &mut self.output {
+                output.dynamic_range = Some(DynamicRange::Sdr);
+            }
+        }
+        self.copy.dolby_strip = false;
         self.transcode();
         if let Some(output) = self.output.as_ref()
             && let Some(choice) = self
@@ -351,13 +426,16 @@ impl Plan {
         {
             choice.output = output.clone();
         }
-        self.reasons.push("keyframe_spacing".into());
+        self.reasons.push(reason.into());
         Ok(())
     }
 
     pub fn transcode(&mut self) {
         self.action = Action::Transcode;
         if let Some(output) = &mut self.output {
+            if output.container == "mp4" {
+                output.container = "mpegts".into();
+            }
             output.video_codec = Some("h264".into());
             output.width = (self.width > 0).then_some(self.width);
             output.height = (self.height > 0).then_some(self.height);
@@ -405,6 +483,9 @@ fn supports(list: &Option<Vec<String>>, defaults: &[&str], value: &str) -> bool 
         Some(codecs) => codecs.iter().any(|e| e.eq_ignore_ascii_case(value)),
         None => defaults.contains(&value),
     }
+}
+fn modern_codec(codec: &str) -> bool {
+    matches!(codec, "hevc" | "av1" | "vp9")
 }
 fn number(v: &Value) -> u32 {
     v.as_u64().unwrap_or_default().min(u32::MAX as u64) as u32
@@ -596,6 +677,9 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         || p.direct_formats
             .as_ref()
             .is_some_and(|formats| formats.len() > 48 || formats.iter().any(|name| name.len() > 64))
+        || p.video_limits
+            .as_ref()
+            .is_some_and(|limits| limits.len() > 16 || limits.iter().any(|l| l.codec.len() > 16))
         || p.max_opus_channels.is_some_and(|n| !(1..=32).contains(&n))
         || p.max_sample_rate
             .is_some_and(|n| !(8000..=1_536_000).contains(&n))
@@ -712,6 +796,37 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
     let limit_rate = max_kbps.is_some_and(|b| kbps.is_none_or(|n| n > b));
     let video_supports = |codec| supports(&p.video_codecs, p.video_codecs(), codec);
     let audio_supports = |codec| supports(&p.audio_codecs, p.audio_codecs(), codec);
+    let decoder = p.video_limits.as_ref().and_then(|limits| {
+        limits
+            .iter()
+            .find(|limit| limit.codec.eq_ignore_ascii_case(vc))
+    });
+    let video_depth = positive(&v["bits_per_raw_sample"]).unwrap_or(match pixel {
+        p if p.contains("p12") => 12,
+        _ if high => 10,
+        _ => 8,
+    });
+    let chroma_420 = matches!(
+        pixel,
+        "yuv420p" | "yuvj420p" | "yuv420p10le" | "yuv420p12le"
+    );
+    // FFprobe seldom reports a VP9 level. Bound those files by size instead.
+    let level = number(&v["level"]);
+    let above_level = decoder.is_some_and(|limit| {
+        if level == 0 {
+            vc != "vp9" || width.max(height) > 4096
+        } else {
+            level > limit.max_level
+        }
+    });
+    // Profile 7 and profile 8.1 carry an HDR10 picture under the Dolby Vision
+    // data. The desktop player keeps the original rules.
+    let base_layer = vc == "hevc"
+        && matches!(p.preset, Preset::Portable)
+        && p.hdr
+        && transfer == "smpte2084"
+        && matches!(dolby, Some(7 | 8))
+        && matches!(text(&v["color_primaries"]), "" | "bt2020");
 
     let mut reasons = Vec::new();
     let mut transcode = false;
@@ -720,11 +835,19 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         (video.is_some() && p.decoder_failed, "decoder_failed"),
         (video.is_some() && !video_supports(vc), "video_codec"),
         (hdr && !p.hdr && !local_map, "hdr"),
-        (dolby.is_some() && !p.dolby_vision, "dolby_vision"),
         (
-            high && !p.ten_bit.unwrap_or(matches!(p.preset, Preset::Native)),
+            dolby.is_some() && !p.dolby_vision && !base_layer,
+            "dolby_vision",
+        ),
+        (
+            decoder.map_or_else(
+                || high && !p.ten_bit.unwrap_or(matches!(p.preset, Preset::Native)),
+                |limit| video_depth > limit.bit_depth,
+            ),
             "bit_depth",
         ),
+        (above_level, "video_level"),
+        (decoder.is_some() && !chroma_420, "pixel_format"),
         (
             vc == "h264"
                 && matches!(p.preset, Preset::Portable)
@@ -774,6 +897,15 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         ),
         (alternate_audio, "audio_track"),
         (format_mismatch, "browser_format"),
+        (base_layer && !p.dolby_vision, "dolby_vision_removed"),
+        // Safari plays HEVC in MP4 only under the hvc1 tag.
+        (
+            vc == "hevc"
+                && matches!(p.preset, Preset::Portable)
+                && container == "mp4"
+                && !matches!(text(&v["codec_tag_string"]), "hvc1" | "dvh1"),
+            "codec_tag",
+        ),
         (channels > max_channels, "channels"),
         (lower_rate, "audio_sample_rate"),
         (lower_depth, "audio_bit_depth"),
@@ -832,8 +964,21 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
     if !direct && !(0.05..=172800.0).contains(&duration) {
         return Err("unknown_duration");
     }
+    let copies_modern = video.is_some()
+        && modern_codec(vc)
+        && matches!(pixel, "yuv420p" | "yuvj420p" | "yuv420p10le")
+        && !deinterlace
+        && (dolby.is_none() || base_layer)
+        && matches!(container, "mp4" | "mkv" | "webm" | "mpegts")
+        && (matches!(p.preset, Preset::Native) || decoder.is_some())
+        && (!fragmented
+            || p.direct_formats.as_ref().is_none_or(|formats| {
+                let audio = if audio.is_some() { "aac" } else { "" };
+                formats.contains(&format!("mp4/{vc}/{audio}"))
+            }));
     if !direct
         && video.is_some()
+        && !copies_modern
         && (vc != "h264" || !matches!(pixel, "" | "yuv420p" | "yuvj420p") || hdr || deinterlace)
         && !transcode
     {
@@ -857,9 +1002,14 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         || (audio_compatible && matches!(ac, "aac" | "mp3") && !limit_rate);
     if fragmented
         && audio.is_some()
-        && p.direct_formats
-            .as_ref()
-            .is_some_and(|formats| !formats.contains(&format!("mp4/h264/{ac}")))
+        && p.direct_formats.as_ref().is_some_and(|formats| {
+            let video = if copies_modern && !transcode {
+                vc
+            } else {
+                "h264"
+            };
+            !formats.contains(&format!("mp4/{video}/{ac}"))
+        })
     {
         copy_audio = false;
     }
@@ -880,8 +1030,13 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         return Err("no_compatible_output");
     }
     if fragmented && let Some(formats) = &p.direct_formats {
-        let output_audio = if copy_audio { ac } else { "aac" };
-        if !formats.contains(&format!("mp4/h264/{output_audio}")) {
+        let output_audio = match audio {
+            None => "",
+            Some(_) if copy_audio => ac,
+            Some(_) => "aac",
+        };
+        let output_video = if transcode { "h264" } else { vc };
+        if video.is_some() && !formats.contains(&format!("mp4/{output_video}/{output_audio}")) {
             return Err("no_compatible_output");
         }
     }
@@ -955,13 +1110,33 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         default_rate(target_height)
     };
     let budget = rate_target.min(cap.unwrap_or(u32::MAX));
+    let copied = !direct && !transcode && video.is_some();
+    let dolby_strip = base_layer && copied;
     let mut plan = Plan {
+        copy: CopyHints {
+            dolby_strip,
+            audio_codec: audio.map(|a| match (copy_audio, ac) {
+                (true, "mp3") => "mp4a.40.34",
+                (true, "ac3") => "ac-3",
+                (true, "eac3") => "ec-3",
+                (true, _) => match text(&a["profile"]) {
+                    "HE-AAC" => "mp4a.40.5",
+                    "HE-AACv2" => "mp4a.40.29",
+                    _ => "mp4a.40.2",
+                },
+                (false, _) => "mp4a.40.2",
+            }),
+            source_kbps: kbps,
+            origin_us: 0,
+        },
         quality: p.quality,
         quality_options: Vec::new(),
         source_dynamic_range,
         output: Some(PlaybackOutput {
             dynamic_range: if hdr && transcode {
                 Some(DynamicRange::Sdr)
+            } else if dolby_strip {
+                Some(DynamicRange::Hdr10)
             } else {
                 source_dynamic_range
             },
@@ -969,6 +1144,8 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
                 container
             } else if fragmented {
                 "fmp4"
+            } else if copied && modern_codec(vc) {
+                "mp4"
             } else {
                 "mpegts"
             }

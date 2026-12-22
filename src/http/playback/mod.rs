@@ -4,6 +4,7 @@ mod intent;
 mod languages;
 mod live;
 mod loudness;
+mod mp4;
 mod plan;
 pub(crate) mod prepared;
 mod progressive;
@@ -156,8 +157,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 ticketed(op)
                     .id("playbackSegment")
                     .tag("Playback")
-                    .summary("Read a ticketed MPEG-TS segment by number")
-                    .response_with::<200, Bytes, _>(|r| media_types(r, &["video/mp2t"]))
+                    .summary("Read a ticketed MPEG-TS or MP4 segment")
+                    .response_with::<200, Bytes, _>(|r| {
+                        media_types(r, &["video/mp2t", "video/mp4"])
+                    })
                     .response::<409, Json<Problem>>()
             }),
         )
@@ -641,6 +644,8 @@ struct Key {
 impl Key {
     fn variant(&self, plan: &Plan) -> Result<Option<usize>> {
         match self.rendition {
+            // The one variant in the master playlist of a copied stream.
+            Some(0) if plan.segmented_mp4() => Ok(None),
             Some(n) if n < plan.renditions.len() => Ok(Some(n)),
             None if plan.renditions.is_empty() => Ok(None),
             _ => Err(hidden()),
@@ -669,6 +674,11 @@ impl std::ops::Deref for Live {
     fn deref(&self) -> &Self::Target {
         &self.runtime
     }
+}
+
+fn conversion_failed(live: &Live) -> ApiError {
+    live.record(|stats| stats.error_code = Some("conversion_failed".into()));
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "conversion_failed")
 }
 
 fn playback_changed() -> ApiError {
@@ -746,7 +756,21 @@ async fn playlist(
     }
     files::open(&pool, &live.file).await?;
     load(&pool, id, &key).await?;
-    let text = if !live.plan.renditions.is_empty() && key.rendition.is_none() {
+    let text = if live.plan.segmented_mp4() {
+        key.variant(&live.plan)?;
+        if key.rendition.is_some() {
+            render::playlist_mp4(&live.boundaries, &key.ticket)
+        } else {
+            // The master names the codecs, which the first segment records.
+            let input = files::input(&pool, &live.file).await?;
+            let first = render::chunk(id, 0, None, &input, &live.plan, &live.boundaries)
+                .await
+                .map_err(|_| conversion_failed(&live))?;
+            load(&pool, id, &key).await?;
+            render::master_mp4(&live.plan, &live.boundaries, &first, &key.ticket)
+                .map_err(|_| conversion_failed(&live))?
+        }
+    } else if !live.plan.renditions.is_empty() && key.rendition.is_none() {
         render::master(&live.plan.renditions, &key.ticket)
     } else {
         render::playlist(
@@ -769,7 +793,8 @@ async fn playlist(
 #[derive(Deserialize, JsonSchema)]
 struct Part {
     id: Uuid,
-    /// A zero-based segment number followed by .ts.
+    /// A zero-based segment number followed by .ts, or by .m4s for copied
+    /// video in MP4. The name init.mp4 returns the MP4 initialization segment.
     part: String,
 }
 
@@ -778,14 +803,19 @@ async fn segment(
     Path(Part { id, part }): Path<Part>,
     Query(key): Query<Key>,
 ) -> Result<Response> {
-    let n: usize = part
-        .strip_suffix(".ts")
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(hidden)?;
     let live = load(&pool, id, &key).await?;
     if live.plan.action == Action::Direct || live.plan.fragmented() {
         return Err(hidden());
     }
+    let mp4 = live.plan.segmented_mp4();
+    let init = mp4 && part == "init.mp4";
+    let n: usize = if init {
+        0
+    } else {
+        part.strip_suffix(if mp4 { ".m4s" } else { ".ts" })
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(hidden)?
+    };
     let variant = key.variant(&live.plan)?;
     if n >= live.boundaries.len().saturating_sub(1) {
         return Err(hidden());
@@ -801,13 +831,7 @@ async fn segment(
     };
     let chunk = match result {
         Ok(chunk) => chunk,
-        Err(_) => {
-            live.record(|stats| stats.error_code = Some("conversion_failed".into()));
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "conversion_failed",
-            ));
-        }
+        Err(_) => return Err(conversion_failed(&live)),
     };
     if let Err(error) = load(&pool, id, &key).await {
         render::clear(id);
@@ -817,13 +841,18 @@ async fn segment(
         clear(id);
         return Err(hidden());
     }
-    let bytes = chunk.data.len() as i64;
+    let data = if init { chunk.init } else { chunk.data };
+    let bytes = data.len() as i64;
+    let kind = if mp4 { "video/mp4" } else { "video/mp2t" };
     live.record(|stats| {
         stats.decoder = Some(chunk.decoder.to_owned());
         stats.encoder = Some(chunk.encoder.to_owned());
         stats.error_code = None;
         stats.pipeline_failover |= chunk.retries > 0;
         stats.delivered_bytes = stats.delivered_bytes.saturating_add(bytes);
+        if init {
+            return;
+        }
         let current = n as i32;
         if current
             != stats
@@ -839,10 +868,10 @@ async fn segment(
     });
     Ok((
         [
-            (header::CONTENT_TYPE, "video/mp2t"),
+            (header::CONTENT_TYPE, kind),
             (header::CACHE_CONTROL, "private, no-store"),
         ],
-        chunk.data,
+        data,
     )
         .into_response())
 }

@@ -116,7 +116,13 @@ pub(super) async fn select(
            JOIN library_access a ON a.library_id=e.library_id
            WHERE a.account_id=$1 AND e.id=$2 AND e.available), ",
         include_str!("../../client/episode_progress.sql"),
-        " SELECT m.id,m.following FROM ordered_members m JOIN episode_summary s USING(root)
+        " SELECT m.id,(SELECT n.id FROM ordered_members n
+             WHERE n.root=m.root AND (n.season,n.number,n.id)>(m.season,m.number,m.id)
+               AND NOT EXISTS (SELECT FROM entity_files a JOIN entity_files b
+                   ON b.file_id=a.file_id AND b.library_id=a.library_id
+                   WHERE a.entity_id=m.id AND b.entity_id=n.id)
+             ORDER BY n.season,n.number,n.id LIMIT 1)
+          FROM ordered_members m JOIN episode_summary s USING(root)
           WHERE ($3<>'episode' OR m.id=$4) AND ($3<>'resume' OR m.id=s.next_id)
             AND ($3<>'random' OR EXISTS (
                 SELECT FROM entity_files link JOIN library_files f ON f.id=link.file_id

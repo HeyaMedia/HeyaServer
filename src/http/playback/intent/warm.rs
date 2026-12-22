@@ -40,7 +40,10 @@ pub(in super::super) struct Warm {
 
 impl Warm {
     pub(in super::super) fn matches(&self, file: Uuid, stamp: &str, plan: &Plan) -> bool {
-        self.file == file && self.stamp == stamp && *plan == self.plan
+        // A new plan has not read the keyframe origin yet.
+        let mut candidate = plan.clone();
+        candidate.copy.origin_us = self.plan.copy.origin_us;
+        self.file == file && self.stamp == stamp && candidate == self.plan
     }
 
     pub(in super::super) fn reuse(
@@ -51,6 +54,7 @@ impl Warm {
         profile: &Profile,
     ) -> bool {
         if self.matches(file, stamp, plan) {
+            *plan = self.plan.clone();
             return true;
         }
         // A sparse keyframe index changes a copy plan into a transcode.
@@ -277,7 +281,8 @@ async fn warm(
         let key = Uuid::new_v4();
         let chunk = render::chunk(key, 0, variant, &media, plan, &prepared.boundaries).await;
         render::clear(key);
-        Some(chunk.map_err(ApiError::unavailable)?)
+        // A large copied segment is read again on the switch.
+        Some(chunk.map_err(ApiError::unavailable)?).filter(|c| c.data.len() <= 32 << 20)
     } else {
         // Prime the file header and trailing index without keeping a handle.
         let mut block = vec![0; 256 * 1024];
