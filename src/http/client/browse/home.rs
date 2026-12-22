@@ -13,6 +13,11 @@ const DEFAULT_ROWS: [&str; 7] = [
 
 /// Kinds on Home's Continue row.
 pub(super) const CONTINUE: [&str; 4] = ["movie", "episode", "book", "audiobook"];
+/// Rows from listening history. They follow the albums row's preference.
+pub(super) const HISTORY: [(&str, media::MusicAlbumShelf); 2] = [
+    ("on-this-day", media::MusicAlbumShelf::OnThisDay),
+    ("not-lately", media::MusicAlbumShelf::NotLately),
+];
 /// The rows of one kind, newest first.
 const NEWEST: [(&str, &str); 6] = [
     ("movies", "movie"),
@@ -148,6 +153,14 @@ impl Page {
                 (totals.values().sum(), ids)
             }
             Some("top-rated") => top_rated(pool, libs, offset, take).await?,
+            Some(id) if HISTORY.iter().any(|row| row.0 == id) => {
+                let (_, shelf) = HISTORY
+                    .into_iter()
+                    .find(|row| row.0 == id)
+                    .ok_or_else(invalid)?;
+                let (ids, total) = shelf.read(pool, user, libs, offset, take).await?;
+                (total, ids)
+            }
             section => {
                 let (_, kind) = NEWEST
                     .into_iter()
@@ -196,24 +209,25 @@ impl Page {
             .map(count)
             .sum::<i64>();
         let mut sections = Vec::new();
-        let mut push =
-            |id, title, layout, key: Option<&'static str>, total, group: Option<&'static str>| {
-                if total > 0
-                    && key.is_none_or(|k| self.shelves.get(k).is_some_and(|ids| !ids.is_empty()))
-                {
-                    sections.push(HomeSection {
-                        id,
+        let mut push = |id,
                         title,
                         layout,
-                        shelf: key,
+                        key: Option<&'static str>,
                         total,
-                        more: group.map(|group| HomeDestination {
-                            group,
-                            sort: "added",
-                        }),
-                    });
-                }
-            };
+                        more: Option<(&'static str, &'static str)>| {
+            if total > 0
+                && key.is_none_or(|k| self.shelves.get(k).is_some_and(|ids| !ids.is_empty()))
+            {
+                sections.push(HomeSection {
+                    id,
+                    title,
+                    layout,
+                    shelf: key,
+                    total,
+                    more: more.map(|(group, sort)| HomeDestination { group, sort }),
+                });
+            }
+        };
         use HomeLayout::*;
         for row in rows {
             match row {
@@ -238,7 +252,7 @@ impl Page {
                     Posters,
                     Some("movie"),
                     count("movie"),
-                    Some("movies"),
+                    Some(("movies", "added")),
                 ),
                 "top-rated" => push(
                     "top-rated",
@@ -254,23 +268,36 @@ impl Page {
                     Posters,
                     Some("tv"),
                     count("tv"),
-                    Some("series"),
+                    Some(("series", "added")),
                 ),
-                "albums" => push(
-                    "albums",
-                    "Recently added albums",
-                    Squares,
-                    Some("album"),
-                    count("album"),
-                    Some("albums"),
-                ),
+                "albums" => {
+                    push(
+                        "albums",
+                        "Recently added albums",
+                        Squares,
+                        Some("album"),
+                        count("album"),
+                        Some(("albums", "added")),
+                    );
+                    for (id, shelf) in HISTORY {
+                        let (key, title) = shelf.label();
+                        push(
+                            id,
+                            title,
+                            Squares,
+                            Some(key),
+                            count(key),
+                            Some(("albums", key)),
+                        );
+                    }
+                }
                 "anime" => push(
                     "anime",
                     "Anime",
                     Posters,
                     Some("anime"),
                     count("anime"),
-                    Some("anime"),
+                    Some(("anime", "added")),
                 ),
                 "books" => {
                     push(
@@ -279,7 +306,7 @@ impl Page {
                         Posters,
                         Some("book"),
                         count("book"),
-                        Some("books"),
+                        Some(("books", "added")),
                     );
                     push(
                         "audiobooks",
@@ -287,7 +314,7 @@ impl Page {
                         Squares,
                         Some("audiobook"),
                         count("audiobook"),
-                        Some("audiobooks"),
+                        Some(("audiobooks", "added")),
                     );
                 }
                 _ => {}

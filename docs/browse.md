@@ -326,6 +326,7 @@ For `view=home`, render `home.hero` in order and use `home.sections` for the row
 The server applies the account's `homeRows` preference.
 It omits hidden and empty shelves and appends any new rows missing from an older preference.
 The Books preference also controls the Audiobooks row.
+The albums preference also controls the two [history shelves](#shelves-from-listening-history).
 A change to these settings changes the content revision for this account.
 
 Each section has an `id`, a `title`, a `layout` and a full `total`.
@@ -340,6 +341,68 @@ For a `summary` row, use `home.summary`. The series count includes anime. The ne
 | `no_titles` | Check the library scan. |
 | `all_hidden` | Open the Home row settings. |
 | `null` | Show the returned content. |
+
+### Shelves from listening history
+
+Home and Music each have two album shelves for the current account.
+
+| Shelf | Title | Albums | Order |
+| --- | --- | --- | --- |
+| `on_this_day` | On this day | Played on today's date in an earlier year | Current month first, then most plays |
+| `not_lately` | You haven't played in a while | Three or more track plays, none in the last 30 days | Most plays |
+
+If fewer than four albums were played on this date in earlier years, `on_this_day` also takes the same day of earlier months.
+The server reads dates in UTC from play events and from the last play of each track.
+A shelf with fewer than four albums stays off both pages.
+
+On Music, each shelf is an entry in `music.sections`, in the same shape as the other album shelves.
+Open its `more` view with `view=library&group=albums&sort=on_this_day` or `sort=not_lately`.
+On Home, the sections are `on-this-day` and `not-lately`, with the layout `squares` and the shelf keys above.
+
+### Playlist files
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/music/playlists/{id}/m3u8` | The playlist as an M3U8 file |
+| `POST /v1/music/playlists/import` | A new playlist from the text of an M3U or M3U8 file |
+
+The `{id}` is `playlist-<uuid>` or the bare UUID. Only the owner of a playlist can export it.
+
+Each entry has `#EXTINF` with the length in seconds, then `Artist - Title`.
+The path is relative to the library folder. It never gives a location on the server.
+If all folders of a library have the same parent, each path starts with the folder name.
+A smart playlist exports the songs that its rules find at that moment, at most 500.
+Tracks that the account cannot play are left out.
+
+Send an import as JSON:
+
+```json
+{"op_id":"<uuid>","name":"Evening","content":"#EXTM3U\n..."}
+```
+
+Send a new `op_id` for each import. A retry with the same `op_id` makes no second playlist.
+The body limit is 1 MiB. A file can have at most 500 entries.
+The server compares the text of each path. It opens no file from the upload.
+
+1. Match the end of the path against files in libraries that the account can see. The folder and the file name must agree. An entry that is only a file name must fit one track.
+2. Else match the artist and title from `#EXTINF`. Lengths must agree within three seconds when both are known.
+3. Without an artist, the length is required and only one track can fit.
+
+| Field | Meaning |
+| --- | --- |
+| `playlist_id` | The new playlist, or `null` if no entry matched |
+| `entries` | Entries in the file |
+| `matched_by_path`, `matched_by_tags` | Entries that each step matched |
+| `unmatched` | `line`, `path`, `title` and `seconds` of each other entry, as the file gives them |
+
+The playlist holds one copy of each track, in the order of the file.
+
+| Status and `code` | Cause |
+| --- | --- |
+| 400 `too_many_entries` | The file has more than 500 entries. |
+| 400 `invalid_input` | The file has no entry, or the name is not valid. |
+| 409 | The `op_id` was used for another change. |
+| 413 | The body is larger than 1 MiB. |
 
 ### Section dashboards
 

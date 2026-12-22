@@ -38,7 +38,12 @@ pub(super) enum MusicAlbumShelf {
     LatestReleases,
     RecentlyAdded,
     RecentlyPlayed,
+    OnThisDay,
+    NotLately,
 }
+
+/// A shelf from listening history stays off the page below this many albums.
+pub(super) const HISTORY_MIN: i64 = 4;
 
 impl MusicAlbumShelf {
     /// The shelf whose order an album library `sort` names. Recently added uses the plain `added` sort.
@@ -46,19 +51,23 @@ impl MusicAlbumShelf {
         match key {
             "latest_releases" => Some(Self::LatestReleases),
             "recently_played" => Some(Self::RecentlyPlayed),
+            "on_this_day" => Some(Self::OnThisDay),
+            "not_lately" => Some(Self::NotLately),
             _ => None,
         }
     }
 
-    fn label(self) -> (&'static str, &'static str) {
+    pub(super) fn label(self) -> (&'static str, &'static str) {
         match self {
             Self::LatestReleases => ("latest_releases", "Latest releases"),
             Self::RecentlyAdded => ("releases", "Recently added"),
             Self::RecentlyPlayed => ("recently_played", "Recently played"),
+            Self::OnThisDay => ("on_this_day", "On this day"),
+            Self::NotLately => ("not_lately", "You haven't played in a while"),
         }
     }
 
-    async fn read(
+    pub(super) async fn read(
         self,
         pool: &PgPool,
         user: Uuid,
@@ -109,6 +118,65 @@ impl MusicAlbumShelf {
                       AND track.library_id=ANY($2) AND track.kind='track'
                     GROUP BY album.id
                  ) SELECT ARRAY(SELECT id FROM albums ORDER BY played DESC,id
+                      LIMIT $3 OFFSET $4), (SELECT count(*) FROM albums)",
+                )
+                .bind(user)
+                .bind(libs)
+                .bind(limit)
+                .bind(offset)
+                .fetch_one(pool)
+                .await
+            }
+            // Albums played on today's date in an earlier year. While there are
+            // too few, the same day of earlier months joins them. Dates are UTC.
+            // Play events keep every date; progress keeps each track's last one.
+            Self::OnThisDay => {
+                sqlx::query_as(
+                    "WITH plays AS (
+                    SELECT entity_id,started_at AT TIME ZONE 'UTC' AS at FROM play_events
+                    WHERE account_id=$1
+                    UNION ALL
+                    SELECT entity_id,last_played_at AT TIME ZONE 'UTC' FROM entity_progress
+                    WHERE account_id=$1 AND position_unit='ms' AND last_played_at IS NOT NULL
+                 ), matches AS (
+                    SELECT album.id,count(*) AS n,max(p.at) AS last,
+                        bool_or(extract(month FROM p.at)=extract(month FROM now() AT TIME ZONE 'UTC')) AS yearly
+                    FROM plays p
+                    JOIN entities track ON track.id=p.entity_id AND track.available AND track.kind='track'
+                    JOIN entities album ON album.id=track.parent_id AND album.available
+                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
+                    WHERE track.library_id=ANY($2)
+                      AND p.at<date_trunc('day',now() AT TIME ZONE 'UTC')
+                      AND extract(day FROM p.at)=extract(day FROM now() AT TIME ZONE 'UTC')
+                    GROUP BY album.id
+                 ), albums AS (
+                    SELECT * FROM matches
+                    WHERE yearly OR (SELECT count(*) FROM matches WHERE yearly)<$5
+                 ) SELECT ARRAY(SELECT id FROM albums ORDER BY yearly DESC,n DESC,last DESC,id
+                      LIMIT $3 OFFSET $4), (SELECT count(*) FROM albums)",
+                )
+                .bind(user)
+                .bind(libs)
+                .bind(limit)
+                .bind(offset)
+                .bind(HISTORY_MIN)
+                .fetch_one(pool)
+                .await
+            }
+            // Three or more track plays, none of them in the last 30 days.
+            Self::NotLately => {
+                sqlx::query_as(
+                    "WITH albums AS (
+                    SELECT album.id,sum(p.play_count) AS n,max(p.last_played_at) AS last
+                    FROM entity_progress p
+                    JOIN entities track ON track.id=p.entity_id AND track.available
+                    JOIN entities album ON album.id=track.parent_id AND album.available
+                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
+                    WHERE p.account_id=$1 AND p.position_unit='ms' AND track.library_id=ANY($2)
+                      AND track.kind='track'
+                    GROUP BY album.id
+                    HAVING sum(p.play_count)>=3 AND max(p.last_played_at)<now()-interval '30 days'
+                 ) SELECT ARRAY(SELECT id FROM albums ORDER BY n DESC,last DESC,id
                       LIMIT $3 OFFSET $4), (SELECT count(*) FROM albums)",
                 )
                 .bind(user)
@@ -177,7 +245,11 @@ impl Page {
         shelf: MusicAlbumShelf,
     ) -> Result<Option<MediaShelf>, ApiError> {
         let (ids, total) = shelf.read(pool, user, libs, 0, MUSIC_PREVIEW).await?;
-        if ids.is_empty() {
+        let history = matches!(
+            shelf,
+            MusicAlbumShelf::OnThisDay | MusicAlbumShelf::NotLately
+        );
+        if ids.is_empty() || (history && total < HISTORY_MIN) {
             return Ok(None);
         }
         let (key, title) = shelf.label();
@@ -309,6 +381,8 @@ impl Page {
                 MusicAlbumShelf::LatestReleases,
                 MusicAlbumShelf::RecentlyAdded,
                 MusicAlbumShelf::RecentlyPlayed,
+                MusicAlbumShelf::OnThisDay,
+                MusicAlbumShelf::NotLately,
             ] {
                 sections.extend(
                     self.music_album_preview(pool, user, libs, f.library_id, shelf)

@@ -20,6 +20,7 @@ mod detail;
 mod filters;
 mod home;
 mod media;
+mod playlist_files;
 mod recommend;
 mod saved;
 mod search;
@@ -40,6 +41,7 @@ const SECTION_PAGE: u32 = 24;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
+        .merge(playlist_files::routes())
         .api_route(
             "/v1/items/{id}/continue",
             put_with(set_continue, |op| {
@@ -382,6 +384,14 @@ impl Page {
         let (rated, top) = home::top_rated(pool, libs, 0, 16).await?;
         self.totals.insert("top".into(), rated);
         self.put("top", top);
+        for (_, shelf) in home::HISTORY {
+            let (ids, total) = shelf.read(pool, user, libs, 0, 16).await?;
+            if total >= media::HISTORY_MIN {
+                let (key, _) = shelf.label();
+                self.totals.insert(key.into(), total);
+                self.put(key, ids);
+            }
+        }
         let continuing =
             progress::continuing(pool, user, libs, &mut self.totals, &home::CONTINUE, 0, 24)
                 .await?;

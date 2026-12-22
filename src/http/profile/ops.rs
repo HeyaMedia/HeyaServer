@@ -322,6 +322,26 @@ pub(super) async fn apply(
     }
 }
 
+/// A new playlist of these tracks, made by the same operation as the app's own.
+pub(in crate::http) async fn create_playlist(
+    pool: &PgPool,
+    user: Uuid,
+    op_id: Uuid,
+    name: String,
+    tracks: &[Uuid],
+) -> Result<Response, ApiError> {
+    let input = Input {
+        op_id,
+        expected_revision: None,
+        action: Action::Create {
+            name: Some(name),
+            items: tracks.iter().map(Uuid::to_string).collect(),
+            rules: None,
+        },
+    };
+    apply_operation(pool, user, Section::Playlists, Ok(Json(input))).await
+}
+
 async fn apply_operation(
     pool: &PgPool,
     user: Uuid,
