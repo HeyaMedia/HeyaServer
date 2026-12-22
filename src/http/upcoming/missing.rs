@@ -1,7 +1,8 @@
-//! Aired episodes of a series that the server does not have. Metadata keeps no
-//! episode lists, so this reads the episodes on the server, the episode count of
-//! each season and the last broadcast of the series. A series or season that
-//! numbers its episodes in another way is left out instead of guessed at.
+//! Aired episodes of a series that the server does not have, from the saved
+//! episode list of each season. A season without a saved list falls back to
+//! the episodes on the server, the season's episode count and the last
+//! broadcast. A series or season that numbers its episodes in another way is
+//! left out instead of guessed at.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::{
@@ -20,7 +21,7 @@ use super::{
         ApiError,
         client::{Session, hidden},
     },
-    Broadcast, Schedule, schedules,
+    Broadcast, Lists, Schedule, schedules,
 };
 
 /// One page of a library reads at most this many series.
@@ -119,9 +120,68 @@ pub(super) fn aligned(series: &Series, schedule: &Schedule, owned: &[&Owned]) ->
     !series.anime
         && series.episode_order.is_none()
         && !series.ordered
-        && schedule
-            .seasons
-            .is_some_and(|seasons| owned.iter().all(|e| !e.ordered && e.season <= seasons))
+        && schedule.seasons.is_some_and(|seasons| {
+            owned.iter().all(|e| {
+                !e.ordered && (e.season <= seasons || schedule.lists.contains_key(&e.season))
+            })
+        })
+}
+
+/// A title in a comparable form. Placeholder titles compare to nothing.
+fn title(value: &str) -> Option<String> {
+    let title: String = value
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    let number = title.strip_prefix("episode").unwrap_or(&title);
+    (!number.chars().all(|c| c.is_ascii_digit()) && title != "tba").then_some(title)
+}
+
+/// The episode on the server that a list entry names: by number, or by a title
+/// that another order files elsewhere, such as a special.
+pub(super) fn listed<'a>(
+    season: i32,
+    number: i32,
+    name: Option<&str>,
+    owned: &[&'a Owned],
+) -> Option<&'a Owned> {
+    let numbered = owned
+        .iter()
+        .find(|e| e.season == season && e.number == number);
+    numbered.copied().or_else(|| {
+        let name = title(name?)?;
+        owned
+            .iter()
+            .find(|e| title(&e.title).as_ref() == Some(&name))
+            .copied()
+    })
+}
+
+/// The seasons whose files follow another order than the saved lists: a number
+/// that the list does not have, or the title of another entry.
+pub(super) fn misfits(lists: &Lists, owned: &[&Owned]) -> BTreeSet<i32> {
+    let titles: BTreeSet<_> = lists
+        .values()
+        .flat_map(BTreeMap::values)
+        .filter_map(|e| title(e.title.as_deref()?))
+        .collect();
+    owned
+        .iter()
+        .filter(|e| e.season > 0)
+        .filter(|e| {
+            let Some(season) = lists.get(&e.season) else {
+                return false;
+            };
+            let Some(entry) = season.get(&e.number) else {
+                return true;
+            };
+            let own = entry.title.as_deref().and_then(title);
+            title(&e.title)
+                .is_some_and(|name| own.as_ref() != Some(&name) && titles.contains(&name))
+        })
+        .map(|e| e.season)
+        .collect()
 }
 
 /// The episode on the server that is this broadcast. Sources number some
@@ -163,8 +223,10 @@ pub(super) struct Report {
     parts: Vec<Part>,
     /// Aired episodes by number, for which the server keeps no air date.
     gaps: Vec<Gap>,
-    /// Aired seasons without an episode on the server.
+    /// Aired seasons without an episode on the server and without a saved list.
     absent_seasons: Vec<i32>,
+    /// Seasons whose files follow another order than the saved list.
+    unavailable_seasons: Vec<i32>,
 }
 
 impl Report {
@@ -216,6 +278,7 @@ fn report(
         parts: Vec::new(),
         gaps: Vec::new(),
         absent_seasons: Vec::new(),
+        unavailable_seasons: Vec::new(),
     };
     let Some(schedule) = series
         .document_key
@@ -242,9 +305,15 @@ fn report(
     for &episode in owned.iter().filter(|e| e.season > 0) {
         seasons.entry(episode.season).or_default().push(episode);
     }
+    let lists = &schedule.lists;
+    let misfits = misfits(lists, owned);
+    report.unavailable_seasons = misfits.iter().copied().collect();
     let mut counts = HashMap::new();
-    let mut checked = true;
+    let mut checked = misfits.is_empty();
     for (&season, episodes) in &seasons {
+        if lists.contains_key(&season) {
+            continue;
+        }
         let count = episodes
             .iter()
             .filter_map(|e| documents.get(e.season_key.as_ref()?)?.episode_count)
@@ -283,8 +352,39 @@ fn report(
         }
     }
 
+    for (&season, entries) in lists.iter().filter(|&(&season, _)| season > 0) {
+        let held = seasons.get(&season).map_or(&[][..], Vec::as_slice);
+        // Files of a misfit season may hold the episodes of another season.
+        if misfits.contains(&season) || held.is_empty() && !misfits.is_empty() {
+            continue;
+        }
+        let doubled: BTreeSet<_> = held
+            .iter()
+            .filter(|e| double(e, held))
+            .map(|e| e.number + 1)
+            .collect();
+        for entry in entries.values() {
+            let Some(date) = entry.date.filter(|&date| date < yesterday) else {
+                continue;
+            };
+            if doubled.contains(&entry.number)
+                || listed(season, entry.number, entry.title.as_deref(), owned).is_some()
+            {
+                continue;
+            }
+            report.parts.push(Part {
+                season,
+                number: entry.number,
+                name: entry.title.clone(),
+                date,
+                airs_at: None,
+            });
+        }
+    }
+
     for (season, number, episode) in broadcasts {
-        if matching(episode, owned).is_some()
+        if lists.contains_key(&season)
+            || matching(episode, owned).is_some()
             || counts.get(&season).is_some_and(|&count| number > count)
             || report
                 .parts
@@ -310,7 +410,9 @@ fn report(
     report.gaps.retain(|gap| !gap.numbers.is_empty());
     // A season that does not count like the broadcast may hold the others.
     if checked && let Some((last, _)) = frontier {
-        report.absent_seasons = (1..=last).filter(|s| !seasons.contains_key(s)).collect();
+        report.absent_seasons = (1..=last)
+            .filter(|s| !seasons.contains_key(s) && !lists.contains_key(s))
+            .collect();
     }
     report
 }

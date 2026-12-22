@@ -1,13 +1,13 @@
 //! Fetch and publish immutable editions. HTTP never spans a database transaction.
 use super::{
-    Tx, collections, credits, display_links, documents, evidence, hierarchy,
+    Tx, collections, credits, display_links, documents, episodes, evidence, hierarchy,
     work::{self, ACTIVE, Job},
     writer,
 };
 use anyhow::{Context, Result, ensure};
 use heya_metadata_client::{
     Client, Error, Read,
-    api::{Change, Discovery, Edition},
+    api::{Change, Detail, Discovery, Edition},
 };
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -910,6 +910,11 @@ async fn publish(
     let mut doc = serde_json::to_value(&edition)?;
     doc["etag"] = Value::String(etag.to_owned());
     doc["display_links"] = display.clone();
+    if matches!(record.detail, Detail::Tv(_) | Detail::Anime(_))
+        && let Some(previous) = job.document_key.as_deref()
+    {
+        episodes::keep(&mut doc, previous).await;
+    }
     let mut tx = pool.begin().await?;
     if !job.lock(&mut tx).await? {
         return Ok(());

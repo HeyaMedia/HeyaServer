@@ -4,6 +4,7 @@ mod collections;
 mod credits;
 mod display_links;
 mod documents;
+mod episodes;
 mod evidence;
 mod hierarchy;
 mod items;
@@ -22,6 +23,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 pub use display_links::display_links;
 pub(crate) use documents::{document, gc_documents};
+pub(crate) use episodes::{ListedEpisode, SeasonList};
 pub(crate) use evidence::{performer, scope_series_ids, tag_mbid};
 use heya_metadata_client::{
     Client, Read, Uuid,

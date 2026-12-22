@@ -1,7 +1,7 @@
 //! The episodes of a date window: those on the server with their release date,
-//! and the previous and next broadcast of each series. Metadata keeps no other
-//! air dates, so an episode that is neither is not listed.
-use std::collections::{BTreeSet, HashMap};
+//! those of the saved season lists, and the previous and next broadcast of
+//! each series.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::{
     Json,
@@ -70,6 +70,11 @@ struct Entry {
     episode_id: Option<Uuid>,
     on_server: bool,
     milestone: Option<Milestone>,
+}
+
+/// The number of the last episode of a season.
+fn last(schedule: Option<&Schedule>, season: i32) -> Option<i32> {
+    schedule?.lists.get(&season)?.keys().next_back().copied()
 }
 
 fn milestone(
@@ -150,11 +155,16 @@ pub(super) async fn calendar(
             .collect();
     wanted.extend(series.iter().filter_map(|s| {
         let schedule = schedule(s)?;
-        [&schedule.previous, &schedule.next]
+        let broadcast = [&schedule.previous, &schedule.next]
             .into_iter()
             .flatten()
-            .any(|e| within(e.date))
-            .then_some(s.id)
+            .any(|e| within(e.date));
+        let listed = schedule
+            .lists
+            .values()
+            .flat_map(BTreeMap::values)
+            .any(|e| e.date.is_some_and(within));
+        (broadcast || listed).then_some(s.id)
     }));
     let works: BTreeSet<_> = series
         .iter()
@@ -216,7 +226,8 @@ pub(super) async fn calendar(
                     schedule(series),
                     episode.season,
                     episode.number,
-                    count(&held[&series.work], episode.season),
+                    last(schedule(series), episode.season)
+                        .or_else(|| count(&held[&series.work], episode.season)),
                 ),
             });
     }
@@ -226,6 +237,54 @@ pub(super) async fn calendar(
         };
         let held = held.get(&series.work).map_or(&[][..], Vec::as_slice);
         let numbered = missing::aligned(series, schedule, held);
+        let entry = |season: i32, number: i32| Entry {
+            series_id: series.id,
+            library_id: series.library_id,
+            title: series.title.clone(),
+            started: series.started,
+            season,
+            number,
+            name: None,
+            date: window.from,
+            airs_at: None,
+            channel: None,
+            episode_id: None,
+            on_server: false,
+            milestone: milestone(
+                series,
+                Some(schedule),
+                season,
+                number,
+                last(Some(schedule), season)
+                    .or_else(|| numbered.then(|| count(held, season)).flatten()),
+            ),
+        };
+        if numbered {
+            let misfits = missing::misfits(&schedule.lists, held);
+            for (&season, episodes) in schedule.lists.iter().filter(|&(&s, _)| shown(s)) {
+                for listed in episodes.values() {
+                    let Some(date) = listed.date.filter(|&date| within(date)) else {
+                        continue;
+                    };
+                    let found =
+                        missing::listed(season, listed.number, listed.title.as_deref(), held);
+                    // Another order may hold this episode under another number.
+                    if found.is_none() && misfits.contains(&season) {
+                        continue;
+                    }
+                    let slot = found.map_or((season, listed.number), |e| (e.season, e.number));
+                    entries
+                        .entry((series.work, slot.0, slot.1))
+                        .or_insert_with(|| Entry {
+                            name: found.map(|e| e.title.clone()).or(listed.title.clone()),
+                            date,
+                            episode_id: found.map(|e| e.id),
+                            on_server: found.is_some(),
+                            ..entry(slot.0, slot.1)
+                        });
+                }
+            }
+        }
         for broadcast in [&schedule.previous, &schedule.next].into_iter().flatten() {
             let (Some(season), Some(number)) = (broadcast.season, broadcast.number) else {
                 continue;
@@ -234,34 +293,42 @@ pub(super) async fn calendar(
                 continue;
             }
             let found = missing::matching(broadcast, held);
-            let slot = found.map_or((season, number), |e| (e.season, e.number));
-            let entry = entries
+            let mut slot = found.map_or((season, number), |e| (e.season, e.number));
+            if numbered && !entries.contains_key(&(series.work, slot.0, slot.1)) {
+                // The list is the authority on an episode that it dates otherwise.
+                let known = schedule.lists.get(&season);
+                if found.is_none() && known.is_some_and(|list| list.contains_key(&number)) {
+                    continue;
+                }
+                // The same broadcast may have another number in the list.
+                if found.is_none() && !schedule.lists.is_empty() {
+                    let near: Vec<_> = entries
+                        .iter()
+                        .filter(|((work, ..), e)| {
+                            *work == series.work && (e.date - broadcast.date).num_days().abs() <= 1
+                        })
+                        .map(|(&(_, season, number), _)| (season, number))
+                        .collect();
+                    match near[..] {
+                        [] => {}
+                        [only] => slot = only,
+                        _ => continue,
+                    }
+                }
+            }
+            let kept = entries
                 .entry((series.work, slot.0, slot.1))
                 .or_insert_with(|| Entry {
-                    series_id: series.id,
-                    library_id: series.library_id,
-                    title: series.title.clone(),
-                    started: series.started,
-                    season: slot.0,
-                    number: slot.1,
                     name: found.map(|e| e.title.clone()).or(broadcast.name.clone()),
                     date: broadcast.date,
-                    airs_at: None,
-                    channel: None,
                     episode_id: found.map(|e| e.id),
                     on_server: found.is_some(),
-                    milestone: milestone(
-                        series,
-                        Some(schedule),
-                        slot.0,
-                        slot.1,
-                        numbered.then(|| count(held, slot.0)).flatten(),
-                    ),
+                    ..entry(slot.0, slot.1)
                 });
-            if entry.date == broadcast.date {
-                entry.airs_at = broadcast.airs_at;
+            if kept.date == broadcast.date {
+                kept.airs_at = broadcast.airs_at;
             }
-            entry.channel.clone_from(&broadcast.channel);
+            kept.channel.clone_from(&broadcast.channel);
         }
     }
     let mut episodes: Vec<_> = entries.into_values().collect();

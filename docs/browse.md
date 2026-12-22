@@ -194,7 +194,7 @@ Each list holds up to 100 entries. `date` is the day where the episode is first 
 
 `GET /v1/upcoming/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` lists the episodes of a date window. The window includes both days and holds at most 93 days. Add `library_id` for one library and `specials=true` for season 0.
 
-The server lists each episode on the server that has a release date in the window. It adds the previous and next broadcast of each series. Metadata keeps no other air dates, so the calendar omits other episodes that are not on the server.
+The server lists each episode on the server that has a release date in the window. It adds the episodes of the saved [season lists](enrichment.md#season-lists), and the previous and next broadcast of each series. Until a list is saved, the calendar omits the other episodes of that series.
 
 `episodes` is in date order. Each entry has `series_id`, `library_id`, `title`, `started`, `season`, `number`, `name`, `date`, `airs_at`, `channel`, `episode_id`, `on_server` and `milestone`. `milestone` is `series_premiere`, `season_premiere`, `season_finale`, `series_finale` or `null`. An answer holds at most 2,000 entries, and `truncated` is true when the window has more.
 
@@ -206,12 +206,15 @@ The server lists each episode on the server that has a release date in the windo
 | --- | --- |
 | `state` | `ready` or `unavailable` |
 | `parts` | Episodes with a known air date: `season`, `number`, `name`, `date` and `airs_at` |
-| `gaps` | Aired episodes without a saved air date, as `numbers` for each `season` |
-| `absent_seasons` | Aired seasons without an episode on the server |
+| `gaps` | For a season without a saved list: aired episodes by number |
+| `absent_seasons` | Aired seasons without a local episode and without a saved list |
+| `unavailable_seasons` | Seasons whose files follow another order than the saved list |
 
-The server omits specials. An episode in a file with several episodes counts as present. So does an episode in another copy of the series that the account can see.
+The server omits specials. An episode in a file with several episodes counts as present. So does an episode in another copy of the series that the account can see, or a special with the same title.
 
-The state is `unavailable` for anime, for another episode order, without series metadata, and when local season numbers exceed the provider's seasons. The server skips a season without an episode count, or with local numbers above that count.
+The state is `unavailable` for anime, for another episode order, without series metadata, and when local season numbers fit neither the lists nor the provider's season count. A season follows another order when a local number is not in its list, or a local title belongs to another entry. The server then also omits seasons without a local episode.
+
+Without a list, the server skips a season without an episode count, or with local numbers above that count.
 
 ### Missing collection films
 

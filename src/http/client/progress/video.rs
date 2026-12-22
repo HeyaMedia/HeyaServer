@@ -179,7 +179,7 @@ pub(super) async fn session_save(
         .part_start_ms
         .and_then(|start| start.checked_add(local));
     let finished = ticket.last_part && ended(&mut tx, file, duration, local).await?;
-    store::persist(
+    let applied = store::persist(
         &mut tx,
         session.user,
         item,
@@ -192,7 +192,8 @@ pub(super) async fn session_save(
         },
     )
     .await?;
-    if finished {
+    // A refused observation says nothing about the other episodes either.
+    if applied && finished {
         finish_file(&mut tx, session.user, item, file, observed_at).await?;
     }
     if let Some(position) = position {
@@ -284,7 +285,7 @@ pub(super) async fn legacy_save(
                 .await?
         }
     };
-    store::persist(
+    let applied = store::persist(
         &mut tx,
         session.user,
         item,
@@ -301,7 +302,7 @@ pub(super) async fn legacy_save(
         [only] => Some(only.file_id),
         _ => playing.map(|(_, source, _)| source.file_id),
     });
-    if let Some(file) = played.filter(|_| finished) {
+    if let Some(file) = played.filter(|_| applied && finished) {
         finish_file(&mut tx, session.user, item, file, observed_at).await?;
     }
     if let Some(position) = position {

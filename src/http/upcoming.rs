@@ -1,11 +1,12 @@
 //! Coming and recent episodes of the library's running series, from the
-//! broadcast details in each series' metadata document.
+//! broadcast details in each series' metadata document. The calendar and the
+//! missing episodes also read the season lists in that document.
 mod calendar;
 mod missing;
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{LazyLock, Mutex},
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use aide::axum::{ApiRouter, routing::get_with};
@@ -13,7 +14,7 @@ use axum::{Json, extract::State};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use futures_util::{StreamExt, stream};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -22,6 +23,10 @@ use super::{
     ApiError, Problem,
     client::{Session, protected},
 };
+use crate::metadata::{ListedEpisode, SeasonList};
+
+/// The saved episodes by season and number.
+type Lists = BTreeMap<i32, BTreeMap<i32, ListedEpisode>>;
 
 /// Resolving the titles takes at most this many IDs in one request.
 const LIMIT: usize = 100;
@@ -114,6 +119,8 @@ struct Schedule {
     seasons: Option<i32>,
     /// The number of episodes, from a season document.
     episode_count: Option<i32>,
+    /// The episode lists, from a series document.
+    lists: Arc<Lists>,
 }
 
 fn schedule(document: &Value) -> Schedule {
@@ -153,7 +160,16 @@ fn schedule(document: &Value) -> Schedule {
             channel: channel.clone(),
         })
     };
+    let lists = Vec::<SeasonList>::deserialize(&document["season_lists"])
+        .unwrap_or_default()
+        .into_iter()
+        .map(|season| {
+            let episodes = season.episodes.into_iter().map(|e| (e.number, e));
+            (season.number, episodes.collect())
+        })
+        .collect();
     Schedule {
+        lists: Arc::new(lists),
         previous: episode(&broadcast["previous"]),
         next: episode(&broadcast["next"]).or_else(|| dated(&data["next_air_date"])),
         seasons: number(&data["seasons"]),

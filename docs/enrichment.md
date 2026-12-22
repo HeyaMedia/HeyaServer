@@ -57,6 +57,16 @@ The worker reserves space for up to 64 outstanding catalog receipts before start
 
 After a bulk submission the worker waits at least 20 seconds, then checks up to 32 due receipts together with `POST /v1/requests/batch`. Queued and running receipts wait at least another 30 seconds. Only ready records enter the next bulk read. Older services can still answer individual status requests.
 
+### Season lists
+
+The calendar and the missing episodes need every episode of a series. The metadata consumer saves the list of each season in the series document, including seasons without a local file. Each entry has a number, air date, title and catalog ID.
+
+The consumer reads at most four series with one bulk request each, at least 10 seconds apart. A long series needs more requests. It reads saved editions. For at most two of the newest seasons that the service has not saved, it asks the service to fetch them.
+
+It reads a running series again after a day and an ended series after 30 days. It also reads a series again after a refresh replaces its document, and after a restart. It skips anime and series with another episode order.
+
+A first pass over 900 series takes about 40 minutes while the metadata service answers.
+
 ### Child bindings
 
 The metadata worker processes parent scopes in libraries with enrichment enabled. A scope contains the children of one local item.

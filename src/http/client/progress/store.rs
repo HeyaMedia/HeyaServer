@@ -113,7 +113,7 @@ pub(super) async fn persist(
     account: Uuid,
     item: Uuid,
     observation: Observation,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<bool> {
     let preferred = match observation.preferred_file {
         Some(file) => edition(tx, account, item, file).await?,
         None => None,
@@ -153,6 +153,8 @@ pub(super) async fn persist(
     .bind(observation.record_played_at)
     .fetch_optional(&mut *tx)
     .await?;
+    // No row returns when a newer state is already saved.
+    let applied = invalidate_undo.is_some();
     if invalidate_undo == Some(true) {
         sqlx::query(
             "UPDATE entity_progress SET undo_token=NULL,undo_expires_at=NULL,
@@ -167,5 +169,5 @@ pub(super) async fn persist(
         .execute(tx)
         .await?;
     }
-    Ok(())
+    Ok(applied)
 }
