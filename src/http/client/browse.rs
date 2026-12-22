@@ -17,6 +17,7 @@ macro_rules! effective_year {
 mod copies;
 mod dashboard;
 mod detail;
+mod filters;
 mod home;
 mod media;
 mod saved;
@@ -190,6 +191,9 @@ struct Browse {
     studio: Option<String>,
     role: Option<CreditRole>,
     filter: Option<String>,
+    /// Library and saved views: combined filters as a JSON object, in the shape
+    /// the first page returns in `filters`.
+    filters: Option<String>,
     field: Option<FacetField>,
     #[serde(rename = "type")]
     row_type: Option<String>,
@@ -265,6 +269,9 @@ struct Page {
     /// The rules a smart view used.
     #[serde(skip_serializing_if = "Option::is_none")]
     smart: Option<smart::SmartRules>,
+    /// The combined filters of a first page, with language codes normalized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filters: Option<filters::LibraryFilters>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -845,6 +852,7 @@ async fn browse(
         || f.genre.as_ref().is_some_and(|v| v.len() > 256)
         || (f.after.is_some()
             && (f.offset != 0 || !matches!(f.view, View::Library | View::Saved | View::Search)))
+        || (f.filters.is_some() && !matches!(f.view, View::Library | View::Saved))
     {
         return Err(invalid());
     }
@@ -908,6 +916,7 @@ async fn browse(
         View::Music => page.music(&pool, user, &libs, &f).await?,
         View::Library | View::Saved => {
             if matches!(f.view, View::Library)
+                && f.filters.is_none()
                 && f.group.as_deref() == Some("albums")
                 && let Some(shelf) = f.sort.as_deref().and_then(media::MusicAlbumShelf::from_key)
             {
@@ -1053,6 +1062,15 @@ enum FacetField {
     Producer,
     Country,
     Studio,
+    Network,
+    /// Series status, such as Ended.
+    Status,
+    Resolution,
+    Hdr,
+    VideoCodec,
+    AudioCodec,
+    AudioLanguage,
+    SubtitleLanguage,
 }
 
 const CREDIT_ROLE: &str = "CASE
@@ -1082,6 +1100,14 @@ const FIELD_AVAILABILITY: &[(&str, &str)] = &[
         "EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='studio')",
     ),
     ("content_rating", "certification.value IS NOT NULL"),
+    (
+        "network",
+        "EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='network')",
+    ),
+    (
+        "status",
+        "EXISTS(SELECT FROM tv_series t WHERE t.id=b.id AND t.status<>'')",
+    ),
     (
         "collection",
         "EXISTS(SELECT FROM list_items m JOIN lists l ON l.id=m.list_id
@@ -1148,6 +1174,9 @@ async fn facet_page(pool: &PgPool, libs: &[Uuid], f: &Browse) -> Result<FacetPag
     let field = f.field.ok_or_else(invalid)?;
     let kinds = kinds(f.group.as_deref())?;
     let limit = f.limit.unwrap_or(60).clamp(1, 100);
+    if filters::stream_field(field) {
+        return filters::stream_facets(pool, libs, &kinds, field, f).await;
+    }
     let (id, label, join, role) = match field {
         FacetField::Genre => (
             "v.value",
@@ -1189,6 +1218,18 @@ async fn facet_page(pool: &PgPool, libs: &[Uuid], f: &Browse) -> Result<FacetPag
             "v.value",
             "v.value",
             " JOIN entities_details v ON v.entity_id=b.id AND v.key='studio'",
+            None,
+        ),
+        FacetField::Network => (
+            "v.value",
+            "v.value",
+            " JOIN entities_details v ON v.entity_id=b.id AND v.key='network'",
+            None,
+        ),
+        FacetField::Status => (
+            "nullif(t.status,'')",
+            "t.status",
+            " JOIN tv_series t ON t.id=b.id",
             None,
         ),
         person => {
@@ -1615,6 +1656,25 @@ async fn library_options(
         genres,
     } = sql.build_query_as().fetch_one(&mut *tx).await?;
     tx.commit().await?;
+    let mut fields = fields;
+    // A library with video heights has probed streams to filter on.
+    if kinds
+        .iter()
+        .all(|kind| matches!(*kind, "movie" | "tv" | "anime"))
+        && sorts.iter().any(|sort| sort == "resolution")
+    {
+        fields.extend(
+            [
+                "resolution",
+                "hdr",
+                "video_codec",
+                "audio_codec",
+                "audio_language",
+                "subtitle_language",
+            ]
+            .map(String::from),
+        );
+    }
     if present
         .iter()
         .any(|k| matches!(k.as_str(), "track" | "artist" | "album"))
@@ -1855,12 +1915,29 @@ impl Page {
                     .ok_or_else(invalid)
             })
             .transpose()?;
+        // Music and books keep their single filters.
+        if f.filters.is_some()
+            && !saved
+            && matches!(
+                f.group.as_deref(),
+                Some("music" | "albums" | "songs" | "books" | "audiobooks")
+            )
+        {
+            return Err(invalid());
+        }
+        let combined = f
+            .filters
+            .as_deref()
+            .map(filters::LibraryFilters::parse)
+            .transpose()?
+            .unwrap_or_default();
         let words = search_words(pool, &f.q).await?.1;
         let limit = f.limit.unwrap_or(60).clamp(1, 100);
         let first = f.offset == 0 && f.after.is_none();
         let letters = first && sort == "title";
         let history = sort_key.starts_with("h.")
-            || quick.is_some_and(|condition| condition.starts_with("h."));
+            || quick.is_some_and(|condition| condition.starts_with("h."))
+            || combined.needs_history();
         let sequence = sort == "sequence";
         if sequence && f.after.is_some() {
             return Err(invalid());
@@ -1881,9 +1958,13 @@ impl Page {
         if matches!(
             f.filter.as_deref(),
             Some("dolby_vision" | "hdr10_plus" | "atmos")
-        ) {
+        ) || combined.needs_flags()
+        {
             media_flags(&mut sql, libs);
             sql.push(", ");
+        }
+        if combined.needs_streams() {
+            combined.stream_matches(&mut sql, libs, roots);
         }
         if sort == "plays" {
             sql.push("listens AS (")
@@ -1904,7 +1985,8 @@ impl Page {
                 || f.studio.is_some()
                 || f.collection.is_some()
                 || f.person.is_some()
-                || f.content_rating.is_some());
+                || f.content_rating.is_some()
+                || f.filters.is_some());
         sql.push(if saved {
             "visible AS ("
         } else if merge_hits {
@@ -1930,7 +2012,8 @@ impl Page {
             sql.push(",b.parent_id,tr.disc_number AS disc,tr.track_number AS number");
         }
         sql.push(" FROM entities b");
-        if sort == "content_rating" || f.content_rating.is_some() {
+        if sort == "content_rating" || f.content_rating.is_some() || combined.needs_certification()
+        {
             sql.push(CONTENT_RATING);
         }
         if sort == "resolution" {
@@ -1953,6 +2036,7 @@ impl Page {
         }
         scope(&mut sql, libs, roots);
         library_filters(&mut sql, f, quick)?;
+        combined.apply(&mut sql);
         if !merge_hits && !f.copies.hidden().is_empty() {
             sql.push(" AND b.id<>ALL(")
                 .push_bind(f.copies.hidden())
@@ -2052,8 +2136,15 @@ impl Page {
         } else {
             ",true"
         });
-        let (mut ids, total, letters, counts, anchor_found): LibraryRows =
-            sql.build_query_as().fetch_one(pool).await?;
+        let rows: LibraryRows = if f.filters.is_some() {
+            let mut tx = filters::transaction(pool).await?;
+            let rows = sql.build_query_as().fetch_one(&mut *tx).await?;
+            tx.commit().await?;
+            rows
+        } else {
+            sql.build_query_as().fetch_one(pool).await?
+        };
+        let (mut ids, total, letters, counts, anchor_found) = rows;
         if !anchor_found {
             return Err(invalid());
         }
@@ -2072,6 +2163,7 @@ impl Page {
             let (options, genres) = library_options(pool, user, libs, &group).await?;
             self.options = Some(options);
             self.genres = genres;
+            self.filters = f.filters.is_some().then_some(combined);
         }
         Ok(())
     }

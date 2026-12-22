@@ -281,7 +281,9 @@ def video(server, sql, folder, count):
         assert counts == {"unwatched": count, "uhd": 1, "hdr": 1, "dolby_vision": 1,
                           "hdr10_plus": 1, "atmos": 1, "duplicates": 1, "unmatched": 1}
         assert set(options["fields"]) == {"genre", "year", "decade", "content_rating", "collection",
-                                          "director", "actor", "writer", "producer", "country", "studio"}
+                                          "director", "actor", "writer", "producer", "country", "studio",
+                                          "resolution", "hdr", "video_codec", "audio_codec",
+                                          "audio_language", "subtitle_language"}
         assert {"title", "year", "release", "rating", "critic_rating", "audience_rating", "content_rating",
                 "duration", "added", "resolution", "bitrate", "random"} == set(options["sorts"])
         film = next(row for row in first["items"] if row["id"] == matrix)
