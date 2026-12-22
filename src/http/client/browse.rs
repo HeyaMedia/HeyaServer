@@ -376,6 +376,7 @@ impl Page {
         ];
         let newest = home::newest(pool, libs, kinds, copies.hidden(), 0, 16).await?;
         self.shelves.extend(newest);
+        self.home_picks(pool, user, libs, copies).await?;
         let shows = sqlx::query_scalar(concat!(
             "SELECT b.id FROM entities b WHERE b.available AND b.kind='series' AND b.library_id=ANY($1)
              ORDER BY b.added_at DESC,", effective_year!("b"), " DESC NULLS LAST,b.id LIMIT 16"
@@ -956,6 +957,7 @@ async fn browse(
         View::Shuffle | View::Playlist => page.queue_results(&pool, user, &libs, &f).await?,
     }
     page.hydrate(&pool, user, false, &f.copies).await?;
+    page.mark_arrivals(&pool, &libs, &f).await?;
     if page.next_cursor.is_some() {
         page.next_cursor = page
             .shelves

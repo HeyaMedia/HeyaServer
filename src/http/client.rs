@@ -429,6 +429,28 @@ struct Filter {
     offset: Option<i64>,
 }
 
+/// The newest addition to a show: the files that arrived together.
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+pub(in crate::http) struct RecentlyAdded {
+    /// series: the whole show is new. season: a season is new. episodes or
+    /// episode: an existing season has more.
+    #[schemars(extend("enum" = ["series", "season", "episodes", "episode"]))]
+    pub(in crate::http) kind: String,
+    pub(in crate::http) added_at: chrono::DateTime<chrono::Utc>,
+    /// How many episodes arrived: of the whole show for series, else of the season.
+    pub(in crate::http) episodes: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) season_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) season_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) episode_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) episode_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) episode_title: Option<String>,
+}
+
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 pub(in crate::http) struct Item {
     #[serde(flatten)]
@@ -438,6 +460,10 @@ pub(in crate::http) struct Item {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     album_playback: bool,
+    /// What is new in a show on a recently added shelf.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) recently_added: Option<RecentlyAdded>,
     progress_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     play_count: Option<i64>,

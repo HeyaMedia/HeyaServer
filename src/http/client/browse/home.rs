@@ -1,15 +1,137 @@
 //! Home uses the account's row preferences and the grant-filtered, hydrated shelves.
 use super::*;
 
-const DEFAULT_ROWS: [&str; 7] = [
+const DEFAULT_ROWS: [&str; 9] = [
     "watching",
+    "for-you",
     "movies",
     "top-rated",
     "series",
     "albums",
+    "artists",
     "anime",
     "books",
 ];
+/// Rows that saved preferences can lack and that belong next to another row:
+/// the row, the row it follows, and whether it leads Home without that row.
+const PLACED: [(&str, &str, bool); 2] =
+    [("for-you", "watching", true), ("artists", "albums", false)];
+/// Files of one show that arrive with a shorter gap than this arrived together.
+const ARRIVAL_GAP_HOURS: i32 = 12;
+
+/// Every show of the libraries in `$1`, without the copies in `$2`, with the
+/// time its newest episode got a file. `added_at` is set when the catalog first
+/// sees an episode, so scans, metadata and replaced files keep it. IDs are
+/// UUIDv7, so the highest available ID of a season is its newest arrival and
+/// each season costs one index probe.
+macro_rules! ranked_shows {
+    () => {
+        concat!(
+            "WITH arrived AS MATERIALIZED (
+                SELECT s.parent_id AS id,max(n.added_at) AS at FROM entities s
+                CROSS JOIN LATERAL (SELECT e.added_at FROM entities e
+                    WHERE e.parent_id=s.id AND e.kind='episode' AND e.available
+                    ORDER BY e.id DESC LIMIT 1) n
+                WHERE s.kind='season' AND s.available AND s.library_id=ANY($1)
+                GROUP BY s.parent_id
+             ), ranked AS MATERIALIZED (
+                SELECT b.id,b.library_id,coalesce(a.at,b.added_at) AS at,",
+            effective_year!("b"),
+            " AS year,
+                    EXISTS(SELECT FROM tv_series t WHERE t.id=b.id AND t.anime) AS anime
+                FROM entities b LEFT JOIN arrived a ON a.id=b.id
+                WHERE b.available AND b.kind='series' AND b.library_id=ANY($1) AND b.id<>ALL($2)
+             ) "
+        )
+    };
+}
+
+/// Shows, the newest arrival first.
+pub(super) async fn recent_shows(
+    pool: &PgPool,
+    libs: &[Uuid],
+    hidden: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(concat!(
+        ranked_shows!(),
+        "SELECT id FROM ranked ORDER BY at DESC,year DESC NULLS LAST,id LIMIT $3 OFFSET $4"
+    ))
+    .bind(libs)
+    .bind(hidden)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// One list of shows per library in the given order, the newest arrival first.
+pub(super) async fn recent_shows_by_library(
+    pool: &PgPool,
+    ids: &[Uuid],
+    hidden: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<Vec<Uuid>>> {
+    sqlx::query_scalar(concat!(
+        ranked_shows!(),
+        "SELECT ARRAY(SELECT id FROM ranked r WHERE r.library_id=l.id
+            ORDER BY at DESC,year DESC NULLS LAST,id LIMIT $3 OFFSET $4)
+         FROM unnest($1::uuid[]) WITH ORDINALITY l(id,n) ORDER BY n"
+    ))
+    .bind(ids)
+    .bind(hidden)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// Artists by their newest album, the order of the albums row, after their count.
+async fn recent_artists(
+    pool: &PgPool,
+    libs: &[Uuid],
+    hidden: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<(i64, Vec<Uuid>)> {
+    sqlx::query_as(
+        "WITH arrived AS MATERIALIZED (
+            SELECT parent_id AS id,max(added_at) AS at FROM entities
+            WHERE kind='album' AND available AND library_id=ANY($1) AND id<>ALL($2)
+            GROUP BY parent_id
+         ), shown AS MATERIALIZED (
+            SELECT a.id,a.at FROM arrived a JOIN entities b ON b.id=a.id
+            WHERE b.available AND b.id<>ALL($2)
+         )
+         SELECT (SELECT count(*) FROM shown),
+            ARRAY(SELECT id FROM shown ORDER BY at DESC,id LIMIT $3 OFFSET $4)",
+    )
+    .bind(libs)
+    .bind(hidden)
+    .bind(limit)
+    .bind(offset)
+    .fetch_one(pool)
+    .await
+}
+
+/// Unstarted movies and shows that match the account's recent genres, after
+/// their count. Without a match the list is empty: Home has its own rated row.
+async fn for_you(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<(i64, Vec<Uuid>)> {
+    let picks = dashboard::picks(pool, user, libs, &["movie", "series"], offset, limit).await?;
+    Ok(if picks.personalized {
+        (picks.total, picks.items)
+    } else {
+        (0, Vec::new())
+    })
+}
 
 /// Kinds on Home's Continue row.
 pub(super) const CONTINUE: [&str; 4] = ["movie", "episode", "book", "audiobook"];
@@ -41,21 +163,45 @@ pub(super) async fn newest(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<Vec<(String, Vec<Uuid>)>> {
-    sqlx::query_as(concat!(
-        "SELECT k,ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
-         AND b.kind=CASE WHEN k IN ('tv','anime') THEN 'series' ELSE k END
-         AND (b.kind<>'series' OR (k='anime')=EXISTS(SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))
-         AND b.id<>ALL($5)
-         ORDER BY b.added_at DESC,", effective_year!("b"), " DESC NULLS LAST,b.id LIMIT $3 OFFSET $4)
-         FROM unnest($2::text[]) k"
-    ))
-    .bind(libs)
-    .bind(kinds)
-    .bind(limit)
-    .bind(offset)
-    .bind(hidden)
-    .fetch_all(pool)
-    .await
+    let (shows, others): (Vec<&str>, Vec<&str>) = kinds
+        .iter()
+        .copied()
+        .partition(|kind| matches!(*kind, "tv" | "anime"));
+    let mut rows: Vec<(String, Vec<Uuid>)> = Vec::new();
+    if !others.is_empty() {
+        rows = sqlx::query_as(concat!(
+            "SELECT k,ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
+             AND b.kind=k AND b.id<>ALL($5)
+             ORDER BY b.added_at DESC,",
+            effective_year!("b"),
+            " DESC NULLS LAST,b.id LIMIT $3 OFFSET $4)
+             FROM unnest($2::text[]) k"
+        ))
+        .bind(libs)
+        .bind(others)
+        .bind(limit)
+        .bind(offset)
+        .bind(hidden)
+        .fetch_all(pool)
+        .await?;
+    }
+    if !shows.is_empty() {
+        let found: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
+            ranked_shows!(),
+            "SELECT k,ARRAY(SELECT id FROM ranked WHERE anime=(k='anime')
+                ORDER BY at DESC,year DESC NULLS LAST,id LIMIT $3 OFFSET $4)
+             FROM unnest($5::text[]) k"
+        ))
+        .bind(libs)
+        .bind(hidden)
+        .bind(limit)
+        .bind(offset)
+        .bind(shows)
+        .fetch_all(pool)
+        .await?;
+        rows.extend(found);
+    }
+    Ok(rows)
 }
 
 /// Rated films and series, best first, after their count.
@@ -139,11 +285,145 @@ fn visible(rows: Vec<Preference>) -> Vec<&'static str> {
         }
     }
     // A preference from an older app lacks rows added after it was saved.
-    ordered.extend(DEFAULT_ROWS.into_iter().filter(|id| !seen.contains(id)));
+    ordered.extend(
+        DEFAULT_ROWS
+            .into_iter()
+            .filter(|id| !seen.contains(id) && PLACED.iter().all(|row| row.0 != *id)),
+    );
+    for (id, after, leads) in PLACED {
+        if !seen.contains(id) {
+            let at = ordered
+                .iter()
+                .position(|row| *row == after)
+                .map_or(if leads { 0 } else { ordered.len() }, |n| n + 1);
+            ordered.insert(at, id);
+        }
+    }
     ordered
 }
 
 impl Page {
+    /// The first page of the For you and Recently added artists rows.
+    pub(super) async fn home_picks(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+    ) -> sqlx::Result<()> {
+        for (key, (total, ids)) in [
+            ("for_you", for_you(pool, user, libs, 0, 16).await?),
+            (
+                "recent_artists",
+                recent_artists(pool, libs, copies.hidden(), 0, 16).await?,
+            ),
+        ] {
+            self.totals.insert(key.into(), total);
+            self.put(key, ids);
+        }
+        Ok(())
+    }
+
+    /// Say what is new in each show on a recently added shelf.
+    pub(super) async fn mark_arrivals(
+        &mut self,
+        pool: &PgPool,
+        libs: &[Uuid],
+        f: &Browse,
+    ) -> sqlx::Result<()> {
+        let section = f.section.as_deref();
+        let recent = |key: &str| key == "recent" || Uuid::parse_str(key).is_ok();
+        let library = |id: &str| id == "recent" || id.starts_with("library-");
+        let tv = f.group.as_deref() == Some("tv");
+        let shelves: Vec<&Vec<Uuid>> = match f.view {
+            View::Home if section.is_none() => ["tv", "anime"]
+                .iter()
+                .filter_map(|key| self.shelves.get(*key))
+                .collect(),
+            View::Home if matches!(section, Some("series" | "anime")) => {
+                self.shelves.get("results").into_iter().collect()
+            }
+            View::Dashboard if tv && section.is_none() => self
+                .shelves
+                .iter()
+                .filter(|(key, _)| recent(key))
+                .map(|(_, ids)| ids)
+                .collect(),
+            View::Dashboard if tv && section.is_some_and(library) => {
+                self.shelves.get("results").into_iter().collect()
+            }
+            _ => return Ok(()),
+        };
+        let shows: Vec<Uuid> = shelves.into_iter().flatten().copied().collect();
+        if shows.is_empty() {
+            return Ok(());
+        }
+        #[derive(sqlx::FromRow)]
+        struct Marked {
+            series: Uuid,
+            #[sqlx(flatten)]
+            addition: RecentlyAdded,
+        }
+        // The newest burst of a show decides. It is the whole show when nothing
+        // came before it, and a new season when the season has nothing older.
+        // Episodes whose files are gone still count as history.
+        let marked: Vec<Marked> = sqlx::query_as(
+            "WITH eps AS MATERIALIZED (
+                SELECT s.parent_id AS series,s.id AS season,n.season_number,e.id,t.episode_number,
+                       e.display_title AS title,e.added_at,e.available
+                FROM entities s JOIN tv_seasons n ON n.id=s.id
+                JOIN entities e ON e.parent_id=s.id AND e.kind='episode'
+                JOIN tv_episodes t ON t.id=e.id
+                WHERE s.parent_id=ANY($1) AND s.kind='season' AND s.library_id=ANY($2)
+             ), newest AS (
+                SELECT DISTINCT ON (series) * FROM eps WHERE available
+                ORDER BY series,added_at DESC,season_number DESC,episode_number DESC
+             ), gaps AS (
+                SELECT series,added_at,
+                       added_at-lag(added_at) OVER (PARTITION BY series ORDER BY added_at) AS gap
+                FROM eps
+             ), burst AS (
+                SELECT g.series,min(g.added_at) AS first,
+                       max(g.added_at) FILTER(WHERE (g.gap IS NULL OR g.gap>make_interval(hours=>$3))
+                           AND g.added_at<=n.added_at) AS since
+                FROM gaps g JOIN newest n USING(series) GROUP BY g.series
+             ), counted AS (
+                SELECT n.series,b.since=b.first AS whole,
+                       min(e.added_at) FILTER(WHERE e.season=n.season)>=b.since AS new_season,
+                       count(*) FILTER(WHERE e.available AND e.added_at>=b.since
+                           AND (b.since=b.first OR e.season=n.season)) AS episodes,
+                       n.added_at,n.season,n.season_number,n.id,n.episode_number,n.title
+                FROM newest n JOIN burst b USING(series) JOIN eps e USING(series)
+                GROUP BY n.series,b.since,b.first,n.added_at,n.season,n.season_number,n.id,
+                         n.episode_number,n.title
+             ), named AS (
+                SELECT *,CASE WHEN whole THEN 'series' WHEN new_season THEN 'season'
+                              WHEN episodes>1 THEN 'episodes' ELSE 'episode' END AS kind
+                FROM counted
+             )
+             SELECT series,kind,added_at,episodes,
+                    CASE WHEN kind<>'series' THEN season END AS season_id,
+                    CASE WHEN kind<>'series' THEN season_number END AS season_number,
+                    CASE WHEN kind='episode' THEN id END AS episode_id,
+                    CASE WHEN kind='episode' THEN episode_number END AS episode_number,
+                    CASE WHEN kind='episode' THEN title END AS episode_title
+             FROM named",
+        )
+        .bind(shows)
+        .bind(libs)
+        .bind(ARRIVAL_GAP_HOURS)
+        .fetch_all(pool)
+        .await?;
+        let mut marked: std::collections::HashMap<_, _> = marked
+            .into_iter()
+            .map(|row| (row.series, row.addition))
+            .collect();
+        for item in &mut self.items {
+            item.recently_added = marked.remove(&item.id);
+        }
+        Ok(())
+    }
+
     /// One page of a Home section, in the order of the row on Home.
     pub(super) async fn home_section(
         &mut self,
@@ -162,6 +442,8 @@ impl Page {
                 (totals.values().sum(), ids)
             }
             Some("top-rated") => top_rated(pool, libs, f.copies.hidden(), offset, take).await?,
+            Some("for-you") => for_you(pool, user, libs, offset, take).await?,
+            Some("artists") => recent_artists(pool, libs, f.copies.hidden(), offset, take).await?,
             Some(id) if HISTORY.iter().any(|row| row.0 == id) => {
                 let (_, shelf) = HISTORY
                     .into_iter()
@@ -259,6 +541,22 @@ impl Page {
                         None,
                     );
                 }
+                "for-you" => push(
+                    "for-you",
+                    "For you".into(),
+                    Posters,
+                    Some("for_you"),
+                    count("for_you"),
+                    None,
+                ),
+                "artists" => push(
+                    "artists",
+                    "Recently added artists".into(),
+                    Squares,
+                    Some("recent_artists"),
+                    count("recent_artists"),
+                    Some(("music", "added")),
+                ),
                 "movies" => push(
                     "movies",
                     "Recently added movies".into(),
@@ -382,7 +680,9 @@ mod tests {
             [
                 "books",
                 "albums",
+                "artists",
                 "watching",
+                "for-you",
                 "movies",
                 "top-rated",
                 "series",

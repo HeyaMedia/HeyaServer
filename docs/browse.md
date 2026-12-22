@@ -467,6 +467,18 @@ The Collections row uses `dashboard.collections`. Each entry includes the collec
 Look up `cover_item_id` in `items` for artwork.
 Each row holds its first page. Read later items with [section pages](#section-pages).
 
+### What is new in a show
+
+Shows on Home and on the `tv` dashboard's Recently added rows are ordered by their newest episode.
+There, an item can carry `recently_added`. Episodes added less than 12 hours apart count as one addition.
+
+| `kind` | Meaning | Open |
+| --- | --- | --- |
+| `series` | The whole show is new | The show |
+| `season` | A season is new | `season_id` |
+| `episodes` | An existing season has several more | `season_id` |
+| `episode` | An existing season has one more | `episode_id` |
+
 ### Recommendation rows
 
 The `movies` and `tv` dashboards add these `posters` rows after Recently added. The TV rows include anime.

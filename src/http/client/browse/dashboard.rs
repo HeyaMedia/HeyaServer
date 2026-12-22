@@ -186,14 +186,19 @@ async fn saved_shelf(
     .await
 }
 
-/// The newest roots, for Recently added and Audiobooks.
+/// The newest roots, for Recently added and Audiobooks. A show is as new as
+/// its newest episode.
 async fn recent_shelf(
     pool: &PgPool,
     libs: &[Uuid],
     roots: &[&str],
+    hidden: &[Uuid],
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<Vec<Uuid>> {
+    if roots == ["series"] {
+        return home::recent_shows(pool, libs, hidden, offset, limit).await;
+    }
     sqlx::query_scalar(
         "SELECT id FROM entities WHERE available AND library_id=ANY($1) AND kind=ANY($2)
          ORDER BY added_at DESC,id DESC LIMIT $3 OFFSET $4",
@@ -325,17 +330,17 @@ pub(super) async fn roulette(
 // Rank unseen titles by overlap with genres in recent activity. With no
 // overlap, use rated titles and label the shelf accordingly.
 #[derive(sqlx::FromRow)]
-struct Picks {
-    personalized: bool,
+pub(super) struct Picks {
+    pub(super) personalized: bool,
     eligible: i64,
-    total: i64,
-    items: Vec<Uuid>,
+    pub(super) total: i64,
+    pub(super) items: Vec<Uuid>,
 }
-async fn picks(
+pub(super) async fn picks(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
-    group: DashboardGroup,
+    roots: &[&str],
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<Picks> {
@@ -347,10 +352,16 @@ async fn picks(
          ), interests AS (
             SELECT d.value FROM recent r JOIN entities_details d ON d.entity_id=r.id AND d.key='genre'
             GROUP BY d.value ORDER BY count(*) DESC,d.value LIMIT 5
+         ), matched AS MATERIALIZED (
+            -- One probe of the lookup index per interest. A test per candidate
+            -- is estimated so high that PostgreSQL compiles it, which costs more
+            -- than the query.
+            SELECT DISTINCT entity_id FROM entities_details
+            WHERE key='genre' AND octet_length(value)<=2500
+              AND value=ANY(ARRAY(SELECT value FROM interests))
          ), ranked AS (
-            SELECT id,rating,added_at,EXISTS (SELECT FROM entities_details d
-                WHERE d.entity_id=candidates.id AND d.key='genre' AND d.value IN (SELECT value FROM interests)
-            ) AS genre_match FROM candidates
+            SELECT id,rating,added_at,id IN (SELECT entity_id FROM matched) AS genre_match
+            FROM candidates
          ), stats AS (
             SELECT count(*) AS eligible, count(*) FILTER(WHERE genre_match) matches,count(rating) rated, coalesce(bool_or(genre_match),false) AS personalized FROM ranked
          )
@@ -358,7 +369,7 @@ async fn picks(
             SELECT id FROM ranked WHERE CASE WHEN personalized THEN genre_match ELSE rating IS NOT NULL END
             ORDER BY rating DESC NULLS LAST,added_at DESC,id LIMIT $4 OFFSET $5
          ) AS items FROM stats"))
-        .bind(user).bind(libs).bind(group.roots()).bind(limit).bind(offset).fetch_one(pool).await
+        .bind(user).bind(libs).bind(roots).bind(limit).bind(offset).fetch_one(pool).await
 }
 
 impl Dashboard {
@@ -519,7 +530,7 @@ impl Page {
             return Ok(());
         }
         dashboard.progress(self, pool, user, libs).await?;
-        let recommendations = picks(pool, user, libs, group, 0, 12).await?;
+        let recommendations = picks(pool, user, libs, group.roots(), 0, 12).await?;
         if recommendations.eligible > 0 {
             dashboard.roulette = Some(Roulette {
                 view: "shuffle",
@@ -577,7 +588,7 @@ impl Page {
                 .more("saved", name, f.library_id),
                 kept,
             );
-            let items = recent_shelf(pool, libs, roots, 0, 16).await?;
+            let items = recent_shelf(pool, libs, roots, f.copies.hidden(), 0, 16).await?;
             dashboard.add(
                 self,
                 DashboardSection::new(id, title, layout, total).more("library", name, f.library_id),
@@ -624,7 +635,11 @@ impl Page {
         }
         if !rows.is_empty() {
             let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
-            let shelves = library_shelves(pool, &ids, 0, 12).await?;
+            let shelves = if group == DashboardGroup::Tv {
+                home::recent_shows_by_library(pool, &ids, f.copies.hidden(), 0, 12).await?
+            } else {
+                library_shelves(pool, &ids, 0, 12).await?
+            };
             for ((_, row), items) in rows.into_iter().zip(shelves) {
                 dashboard.add(self, row, items);
             }
@@ -659,7 +674,7 @@ impl Page {
         } else {
             match id {
                 "suggested" | "top-rated" => {
-                    let picks = picks(pool, user, libs, group, offset, take).await?;
+                    let picks = picks(pool, user, libs, group.roots(), offset, take).await?;
                     (picks.total, picks.items)
                 }
                 "saved" | "saved-audiobooks" => {
@@ -667,13 +682,15 @@ impl Page {
                 }
                 "recent" | "audiobooks" => (
                     sqlx::query_scalar(
-                        "SELECT count(*) FROM entities WHERE available AND library_id=ANY($1) AND kind=ANY($2)",
+                        "SELECT count(*) FROM entities WHERE available AND library_id=ANY($1) AND kind=ANY($2)
+                         AND id<>ALL($3)",
                     )
                     .bind(libs)
                     .bind(roots)
+                    .bind(f.copies.hidden())
                     .fetch_one(pool)
                     .await?,
-                    recent_shelf(pool, libs, roots, offset, take).await?,
+                    recent_shelf(pool, libs, roots, f.copies.hidden(), offset, take).await?,
                 ),
                 "collections" => {
                     let (total, rows) = collection_shelf(pool, libs, roots, offset, take).await?;
@@ -707,7 +724,12 @@ impl Page {
                         .filter(|l| libs.contains(&l.id))
                         .ok_or_else(invalid)?;
                     let (total, key) = (library.roots, library.id);
-                    let mut rows = library_shelves(pool, &[key], offset, take).await?;
+                    let mut rows = if group == DashboardGroup::Tv {
+                        home::recent_shows_by_library(pool, &[key], f.copies.hidden(), offset, take)
+                            .await?
+                    } else {
+                        library_shelves(pool, &[key], offset, take).await?
+                    };
                     (total, rows.pop().unwrap_or_default())
                 }
             }
