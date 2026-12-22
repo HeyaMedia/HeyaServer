@@ -101,7 +101,7 @@ async fn bounded_hierarchy_backfill_without_a_metadata_connection() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL; creates 400,000 synthetic tracks"]
 async fn unmatched_music_hierarchy_scale() {
-    let pg = Postgres::with_storage("1g").await;
+    let pg = Postgres::with_storage("2g").await;
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;
