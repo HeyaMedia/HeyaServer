@@ -566,6 +566,55 @@ pub(super) async fn acoustic_input(
     }))
 }
 
+/// Track lists of matched albums, read once in a pass.
+#[derive(Default)]
+struct TrackLists(
+    std::sync::Mutex<
+        std::collections::HashMap<Uuid, std::sync::Arc<Vec<heya_metadata_client::api::Link>>>,
+    >,
+);
+
+impl TrackLists {
+    /// The recording on the song's album that its tags name. A list that
+    /// cannot be read leaves the song to its own lookup.
+    async fn recording(
+        &self,
+        pool: &PgPool,
+        client: &Client,
+        song: Uuid,
+        ids: &heya_metadata_client::api::Claims,
+    ) -> Result<Option<Uuid>> {
+        let album: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+            "SELECT t.parent_id,m.document_key,(SELECT d.value FROM entities_details d
+                 WHERE d.entity_id=t.parent_id AND d.key='musicbrainz_release' AND d.ordinal<$2
+                 ORDER BY d.ordinal LIMIT 1)
+             FROM entities t JOIN entity_metadata m ON m.entity_id=t.parent_id
+             WHERE t.id=$1 AND t.kind='track' AND m.match_state='ready'
+               AND m.document_key IS NOT NULL",
+        )
+        .bind(song)
+        .bind(super::writer::PROVIDER_ORDINAL)
+        .fetch_optional(pool)
+        .await?;
+        let Some((album, document, release)) = album else {
+            return Ok(None);
+        };
+        let known = self.0.lock().ok().and_then(|map| map.get(&album).cloned());
+        let links = match known {
+            Some(links) => links,
+            None => {
+                let read = hierarchy::track_list(client, &document, release.as_deref()).await;
+                let links = std::sync::Arc::new(read.unwrap_or_default());
+                if let Ok(mut map) = self.0.lock() {
+                    map.insert(album, links.clone());
+                }
+                links
+            }
+        };
+        Ok(hierarchy::listed_recording(ids, &links))
+    }
+}
+
 /// Songs read in one pass.
 const SONG_BATCH: i64 = 64;
 
@@ -596,6 +645,7 @@ pub(super) async fn submit(
     let stop = AtomicBool::new(false);
     // There is no place left, so queued items wait for the next pass.
     let full = AtomicBool::new(false);
+    let lists = TrackLists::default();
     let submitted = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
     let runs = work::families(pool, due, |job| job.id)
@@ -604,6 +654,7 @@ pub(super) async fn submit(
         .map(|group| {
             let mut cache = cache.fork();
             let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
+            let lists = &lists;
             async move {
                 for job in group {
                     if stop.load(Ordering::Relaxed) {
@@ -612,7 +663,7 @@ pub(super) async fn submit(
                     if full.load(Ordering::Relaxed) && job.match_state == "queued" {
                         continue;
                     }
-                    let step = submit_one(pool, client, &mut cache, job).await?;
+                    let step = submit_one(pool, client, &mut cache, lists, job).await?;
                     full.fetch_or(step.full, Ordering::Relaxed);
                     submitted.fetch_add(step.submitted, Ordering::Relaxed);
                     finished.fetch_add(step.finished, Ordering::Relaxed);
@@ -638,6 +689,7 @@ async fn submit_one(
     pool: &PgPool,
     client: &Client,
     cache: &mut hierarchy::EditionCache,
+    lists: &TrackLists,
     mut job: Job,
 ) -> Result<Step> {
     let mut step = Step::default();
@@ -666,6 +718,18 @@ async fn submit_one(
         terminal(pool, &job, "no_match", Some("missing_lookup_evidence")).await?;
         return Ok(step);
     };
+    // A song on the track list of its matched album needs no lookup of its
+    // own. It is read and checked like the answer to one.
+    if job.match_state == "queued"
+        && choice(&job).is_none()
+        && evidence.kind == "recording"
+        && evidence.ids.contains_key("musicbrainz")
+        && let Some(id) = lists.recording(pool, client, job.id, &evidence.ids).await?
+    {
+        snapshots::initial(pool, client, &job, id, &evidence, cache).await?;
+        step.finished += 1;
+        return Ok(step);
+    }
     let selection = match choice(&job) {
         Some(("entity", id)) => {
             // A record that is only named by another one, such as a

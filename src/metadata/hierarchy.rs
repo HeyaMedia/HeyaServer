@@ -13,7 +13,7 @@ use super::{
 use anyhow::{Result, bail};
 use heya_metadata_client::{
     Client,
-    api::{Claims, Detail, Edition, Link, Record, SeasonRange},
+    api::{Claims, Detail, Edition, Link, LinkQuery, Record, SeasonRange},
 };
 use serde::Serialize;
 use sqlx::{PgConnection, PgPool};
@@ -589,6 +589,89 @@ pub(super) async fn prepare(
         saved_artist_credit,
         guard,
     })
+}
+
+/// Editions of a release group whose track lists are read for one album.
+const LISTED_EDITIONS: usize = 8;
+
+/// The tracks of the record an album is matched to. For a release group they
+/// are those of the tagged edition, or of the first few editions.
+pub(super) async fn track_list(
+    client: &Client,
+    document: &str,
+    tagged_release: Option<&str>,
+) -> Result<Vec<Link>> {
+    let album: Edition = serde_json::from_value(documents::document(document).await?)?;
+    let language = album.record.language.clone();
+    let read = async |id: Uuid, relation: &str| -> Result<Vec<Link>> {
+        let mut links = Vec::new();
+        for offset in (0..1000).step_by(100) {
+            let query = LinkQuery {
+                language: Some(language.clone()),
+                relation: Some(relation.into()),
+                offset: Some(offset),
+                limit: Some(100),
+                ..Default::default()
+            };
+            let page = client.links(id, &query).await?;
+            links.extend(page.links);
+            if page.next.is_none() {
+                break;
+            }
+        }
+        Ok(links)
+    };
+    match album.record.detail {
+        Detail::Release(_) => read(album.record.id, "track").await,
+        Detail::ReleaseGroup(_) => {
+            let editions: BTreeSet<Uuid> = read(album.record.id, "release")
+                .await?
+                .into_iter()
+                .filter(|link| {
+                    link.target.as_ref().is_some_and(|t| {
+                        t.kind == "release"
+                            && tagged_release
+                                .is_none_or(|id| t.scheme == "musicbrainz" && t.value == id)
+                    })
+                })
+                .filter_map(|link| link.entity_id)
+                .collect();
+            let mut tracks = Vec::new();
+            for id in editions.into_iter().take(LISTED_EDITIONS) {
+                tracks.extend(read(id, "track").await?);
+            }
+            Ok(tracks)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The recording a song's tagged MusicBrainz ID names on a track list: the
+/// one a lookup of that ID answers with. Any other tagged ID has to agree.
+/// An ISRC is not enough by itself, as lookups answered differently for some.
+pub(super) fn listed_recording(ids: &Claims, links: &[Link]) -> Option<Uuid> {
+    let tagged = ids.get("musicbrainz")?;
+    let mut found = None;
+    for link in links.iter().filter(|link| link.relation == "track") {
+        let Some(target) = link.target.as_ref() else {
+            continue;
+        };
+        if target.kind != "recording" || target.scheme != "musicbrainz" || &target.value != tagged {
+            continue;
+        }
+        let agrees = ids.iter().all(|(scheme, value)| {
+            matches!(
+                scheme.as_str(),
+                "musicbrainz" | "musicbrainz_release" | "isrc"
+            ) || link.external_ids.get(scheme) == Some(value)
+        });
+        let id = link.entity_id.filter(|id| !id.is_nil())?;
+        if !agrees || found.is_some_and(|other| other != id) {
+            return None;
+        }
+        found = Some(id);
+    }
+    found
 }
 
 async fn single_season(series_key: Option<&str>) -> Result<bool> {

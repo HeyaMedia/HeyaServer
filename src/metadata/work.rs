@@ -84,6 +84,16 @@ impl Job {
             Lane::Other => "m.refresh_request_key IS NULL AND m.document_key IS NULL
                 AND EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind NOT IN ('season','episode'))",
         };
+        // A song waits behind those whose album is settled, so that its album
+        // can settle it too.
+        let order = match lane {
+            Lane::Track => {
+                "EXISTS (SELECT FROM entities item JOIN entity_metadata album
+                ON album.entity_id=item.parent_id WHERE item.id=m.entity_id
+                  AND album.match_state IN ('queued','pending')), "
+            }
+            _ => "",
+        };
         // Start with due metadata rows before checking which libraries allow lookups.
         let sql = format!("SELECT {} FROM entity_metadata m
             WHERE m.match_state=ANY($1) AND m.next_retry_at<=now()
@@ -95,7 +105,7 @@ impl Job {
                 SELECT l.id FROM libraries l JOIN libraries_config cfg ON cfg.library_id=l.id
                   AND cfg.library_path_id IS NULL AND cfg.key='metadata_lookups' AND cfg.value='true'
                 WHERE l.removed_at IS NULL))
-            ORDER BY m.next_retry_at,m.entity_id LIMIT $2",Self::FIELDS);
+            ORDER BY {order}m.next_retry_at,m.entity_id LIMIT $2",Self::FIELDS);
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(states)
             .bind(limit)
