@@ -1,5 +1,6 @@
 //! Match typed local children against the verified links of their parent edition.
 mod aired;
+mod guard;
 pub(crate) mod parts;
 mod read;
 mod resolve;
@@ -19,6 +20,7 @@ use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+pub(super) use guard::names as sidecar_names;
 pub(crate) use read::EditionCache;
 
 pub(super) async fn same_series_episode(
@@ -199,6 +201,7 @@ pub(super) struct Prepared {
     bindings: Vec<Binding>,
     order: Option<SeriesOrder>,
     saved_artist_credit: bool,
+    guard: Option<guard::Guard>,
 }
 
 impl Prepared {
@@ -281,9 +284,27 @@ pub(super) async fn prepare(
             children.retain(|child| !bare.contains(&child.id));
         }
     }
+    // A season can hold matches that its sidecars contradict.
+    let mut guard = None;
+    if local.kind == "season"
+        && let Some(key) = local.parent_key.as_deref()
+    {
+        let parent: Edition = serde_json::from_value(documents::document(key).await?)?;
+        if matches!(parent.record.detail, Detail::Anime(_))
+            && let Some(series) = sqlx::query_scalar("SELECT parent_id FROM entities WHERE id=$1")
+                .bind(scope)
+                .fetch_optional(pool)
+                .await?
+        {
+            guard = guard::Guard::read(client, series, &parent.record).await?;
+        }
+    }
     // A matched season can still contain files in another provider's order.
     if children.is_empty() && saved.is_empty() && local.kind != "series" {
-        return Ok(Prepared::default());
+        return Ok(Prepared {
+            guard,
+            ..Prepared::default()
+        });
     }
     let parent_edition = match local.parent_key.as_deref() {
         Some(key) if absolute || local.kind == "album" => Some(serde_json::from_value::<Edition>(
@@ -363,6 +384,7 @@ pub(super) async fn prepare(
                 links,
                 ranges: Vec::new(),
             }),
+            guard,
             ..Prepared::default()
         });
     }
@@ -537,6 +559,9 @@ pub(super) async fn prepare(
         }
         bindings.retain(|b| !claimed.contains(&b.entity_id) && !duplicates.contains(&b.entity_id));
     }
+    if parent.kind == "anime" && matches!(parent.record.detail, Detail::Anime(_)) {
+        guard = guard::Guard::new(scope, &links);
+    }
     let order = match parent.record.detail {
         Detail::Tv(series) | Detail::Anime(series)
             if matches!(parent.kind.as_str(), "tv" | "anime")
@@ -559,6 +584,7 @@ pub(super) async fn prepare(
         bindings,
         order,
         saved_artist_credit,
+        guard,
     })
 }
 
@@ -679,8 +705,19 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
     let Prepared {
         mut bindings,
         order,
+        guard,
         ..
     } = prepared;
+    // Free contradicted records before anything else claims an episode.
+    let sidecars = match &guard {
+        Some(guard) => Some(guard.release(tx).await?),
+        None => None,
+    };
+    let allowed = |local: Uuid, provider: Uuid| {
+        sidecars
+            .as_ref()
+            .is_none_or(|s| !s.contradicts(local, provider))
+    };
     if let Some(SeriesOrder {
         series,
         language,
@@ -705,7 +742,7 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         let confirmed: BTreeSet<_> = verified.iter().map(|b| b.local_id).collect();
         let mapped: Vec<_> = mapped
             .into_iter()
-            .filter(|row| !confirmed.contains(&row.0))
+            .filter(|row| !confirmed.contains(&row.0) && allowed(row.0, row.2))
             .collect();
         let (local_ids, provider_ids): (Vec<_>, Vec<_>) = mapped
             .iter()
@@ -744,6 +781,9 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut preview_ids, mut keys, mut values) = (Vec::new(), Vec::new(), Vec::new());
     for binding in bindings {
+        if !allowed(binding.local_id, binding.entity_id) {
+            continue;
+        }
         for (key, value) in binding.preview {
             preview_ids.push(binding.local_id);
             keys.push(key);

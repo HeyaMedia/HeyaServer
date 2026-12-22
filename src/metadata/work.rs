@@ -171,7 +171,8 @@ impl Job {
         let sql = format!("SELECT {} FROM entity_metadata m {ACTIVE}
             JOIN entities p ON p.id=e.parent_id
             JOIN tv_series s ON s.id=CASE e.kind WHEN 'episode' THEN p.parent_id ELSE p.id END
-            WHERE s.id=$1 AND s.episode_order='thexem' AND e.available
+            WHERE s.id=$1 AND (s.episode_order='thexem' OR (s.anime AND m.last_error='binding_conflict'))
+              AND e.available
               AND e.kind IN ('season','episode') AND m.match_state='ready'
               AND m.provider_entity_key IS NOT NULL AND m.document_key IS NULL
               AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL

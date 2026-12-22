@@ -112,7 +112,9 @@ The metadata service also publishes TVDB absolute positions for some anime serie
 
 Heya uses these positions only for files whose names give an absolute number and no season.
 
-After applying season boundaries, Heya can match a translated episode by TVDB ID. The episode ID, season and number in the adjacent NFO must agree with one TVDB placement on the matched series. The same check applies when refreshing a season built from TVDB placements. An anime sidecar can omit the episode number. The number in the filename must then point to the same TVDB ID. Heya skips shared files, conflicting sidecars and IDs already in use in that library. An explicit title override wins. A generic provider label such as `Episode 4` leaves a descriptive local title visible.
+After applying season boundaries, Heya can match a translated episode by TVDB ID. The episode ID, season and number in the adjacent NFO must agree with one TVDB placement on the matched series. The same check applies when refreshing a season built from TVDB placements. An anime sidecar can omit the episode number. The number in the filename must then point to the same TVDB ID. It can also give a shorter or different show title. The TVDB ID decides when it belongs to this series and the filename slot.
+
+For anime, a season number never outranks the sidecar's TVDB episode ID. Heya does not bind an episode whose sidecar names another TVDB episode. A series or season refresh releases an automatic match that the ID contradicts, then matches it again. A person's choice stays. A file with several episodes can cover the slots that follow the named one. Heya skips shared files, conflicting sidecars and IDs already in use in that library. An explicit title override wins. A generic provider label such as `Episode 4` leaves a descriptive local title visible.
 
 For example, the continuous episode 12 of *86 EIGHTY-SIX* becomes Season 2, Episode 1. Its scanner key still refers to the original file numbering. A rescan reuses that key.
 

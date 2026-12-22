@@ -857,6 +857,13 @@ async fn publish(
             {
                 continue;
             }
+            if key == "tmdb_order"
+                && kind == "anime_episode"
+                && let Some(tvdb) = record.ids.get("tvdb")
+                && hierarchy::sidecar_names(pool, job.id, tvdb).await?
+            {
+                continue;
+            }
             conflict = true;
             break;
         }
