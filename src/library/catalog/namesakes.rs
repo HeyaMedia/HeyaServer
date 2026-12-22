@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     albums::{self, Joined},
-    plan::{artist_key, mbid_key},
+    plan::{Layout, Plan, artist_key, mbid_key},
 };
 
 /// MusicBrainz's placeholder artist for compilations.
@@ -186,4 +186,122 @@ pub(super) async fn load(
         }
     }
     Ok(found)
+}
+
+/// The album detail that names, by MusicBrainz ID, the artist of a shared
+/// name that the album belongs to. `metadata::wrong_artists` records it.
+pub(super) const MOVED: &str = "namesake_artist";
+
+/// Songs that were planned under the artist of their name and now have
+/// another: the planned keys and the key of the artist they leave.
+pub(super) type Left = Vec<(Vec<String>, String)>;
+
+/// Plan each album that was moved to another artist of its name under that
+/// artist. The files can still name the first one. A choice that an
+/// administrator made for a file wins.
+pub(super) async fn apart(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    plan: &mut Plan,
+    assigned: &BTreeSet<Uuid>,
+) -> Result<Left> {
+    let albums: Vec<(String, String, BTreeSet<Uuid>)> = plan
+        .0
+        .iter()
+        .filter(|(_, item)| item.layout == Layout::Album && item.sources.is_disjoint(assigned))
+        .filter_map(|(key, item)| {
+            let artist = plan.0.get(item.parent.as_ref()?)?;
+            Some((key.clone(), artist.title.clone(), item.sources.clone()))
+        })
+        .collect();
+    let mut left = Left::new();
+    if albums.is_empty() {
+        return Ok(left);
+    }
+    let keys: Vec<&str> = albums.iter().map(|album| album.0.as_str()).collect();
+    let files: Vec<Uuid> = albums.iter().flat_map(|album| album.2.clone()).collect();
+    // By its key, or by the album that already holds one of its files.
+    let moved: Vec<(Option<String>, Option<Uuid>, String)> = sqlx::query_as(
+        "SELECT e.entity_key,NULL::uuid,d.value FROM entities e
+         JOIN entities_details d ON d.entity_id=e.id AND d.key=$4
+         WHERE e.library_id=$1 AND e.kind='album' AND e.entity_key=ANY($2)
+         UNION ALL
+         SELECT NULL,x.file_id,d.value FROM entity_files x
+         JOIN entities t ON t.id=x.entity_id AND t.kind='track' AND t.library_id=$1
+         JOIN entities_details d ON d.entity_id=t.parent_id AND d.key=$4
+         WHERE x.file_id=ANY($3)",
+    )
+    .bind(library_id)
+    .bind(&keys)
+    .bind(&files)
+    .bind(MOVED)
+    .fetch_all(&mut *conn)
+    .await?;
+    if moved.is_empty() {
+        return Ok(left);
+    }
+    for (album, name, sources) in albums {
+        let Some(mbid) = moved
+            .iter()
+            .find(|(key, file, _)| {
+                key.as_ref() == Some(&album) || file.is_some_and(|file| sources.contains(&file))
+            })
+            .and_then(|row| crate::metadata::tag_mbid(&row.2))
+        else {
+            continue;
+        };
+        // The artist that already has the ID, whatever its name.
+        let known: Option<(String, String)> = sqlx::query_as(
+            "SELECT e.entity_key,e.title FROM entities e
+             JOIN entities_details d ON d.entity_id=e.id AND d.key='musicbrainz'
+               AND lower(d.value)=$2
+             WHERE e.library_id=$1 AND e.kind='artist'
+             ORDER BY e.available DESC,e.id LIMIT 1",
+        )
+        .bind(library_id)
+        .bind(mbid.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let (key, title) = known.unwrap_or_else(|| (mbid_key(&name, mbid), name));
+        left.extend(plan.move_album(&album, &key, &title, mbid));
+    }
+    Ok(left)
+}
+
+/// Point the credits of the moved songs at their new artist. The tags that
+/// gave the first one are wrong for these songs.
+pub(super) async fn follow(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    ids: &HashMap<String, Uuid>,
+    left: &Left,
+) -> Result<()> {
+    for (songs, old) in left {
+        let tracks: Vec<Uuid> = songs
+            .iter()
+            .filter_map(|key| ids.get(key))
+            .copied()
+            .collect();
+        sqlx::query(
+            "WITH old AS (
+                 SELECT id,lower(btrim(title)) AS name FROM entities
+                 WHERE library_id=$1 AND entity_key=$2 AND kind='artist'
+             ), dropped AS (
+                 DELETE FROM music_credits c USING old
+                 WHERE c.entity_id=ANY($3) AND c.artist_id=old.id
+             )
+             UPDATE music_contributors c SET artist_id=a.primary_artist_id,musicbrainz_key=NULL
+             FROM old,entities t JOIN music_albums a ON a.id=t.parent_id
+             WHERE t.id=ANY($3) AND c.entity_id=t.id AND a.primary_artist_id<>old.id
+               AND (c.artist_id=old.id
+                    OR c.source='local' AND c.role='performer' AND lower(btrim(c.name))=old.name)
+               AND (c.artist_id,c.musicbrainz_key) IS DISTINCT FROM (a.primary_artist_id,NULL)",
+        )
+        .bind(library_id)
+        .bind(old)
+        .bind(&tracks)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }

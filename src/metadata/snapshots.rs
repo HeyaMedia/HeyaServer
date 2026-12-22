@@ -835,6 +835,77 @@ pub(super) async fn confirm_artist(
     Ok(Proof::Bound)
 }
 
+/// Bind an artist without a match to the one record that its matched albums
+/// credit. The record must be an artist of exactly this name, and every ID that
+/// the tags give must be its own.
+pub(super) async fn bind_credited(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    target: Uuid,
+    name: &str,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<Proof> {
+    let language = heya_metadata_client::api::locale(job.language.as_deref());
+    let (value, etag) = match open(client, target, language).await {
+        Ok(found) => found,
+        Err(proof) => return Ok(proof),
+    };
+    let record = &value.record;
+    let canonical = |s: &str| s.trim().replace(['‐', '‑'], "-").to_lowercase();
+    if record.id != target
+        || value.revision <= 0
+        || record.language.is_empty()
+        || evidence::detail_kind(&record.detail) != "artist"
+        || !std::iter::once(&record.title)
+            .chain(record.original_title.iter())
+            .chain(&record.aliases)
+            .any(|candidate| canonical(candidate) == canonical(name))
+    {
+        return Ok(Proof::No);
+    }
+    // IDs on the artist, and album artist IDs in the files of its albums.
+    let tagged: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key,lower(value) FROM entities_details
+         WHERE entity_id=$1 AND key IN ('musicbrainz','apple','deezer','musicbrainz_rejected')
+         UNION
+         SELECT 'musicbrainz',lower(btrim(d.value)) FROM entities a
+         JOIN entities t ON t.parent_id=a.id
+         JOIN entity_files x ON x.entity_id=t.id
+         JOIN library_files_details d ON d.file_id=x.file_id
+           AND d.key='probe_music_tag_musicbrainz_albumartistid'
+         WHERE a.parent_id=$1",
+    )
+    .bind(job.id)
+    .fetch_all(pool)
+    .await?;
+    let refused = tagged.iter().any(|(key, id)| {
+        let own = record.ids.get(key.trim_end_matches("_rejected"));
+        if key == "musicbrainz_rejected" {
+            own == Some(id)
+        } else {
+            own != Some(id)
+        }
+    });
+    // The one performer that the tags of its songs name, if they name one.
+    let performer = evidence::performer(pool, job.id).await?;
+    if refused
+        || performer.is_some_and(|tag| record.ids.get("musicbrainz") != Some(&tag.to_string()))
+    {
+        return Ok(Proof::No);
+    }
+    publish(pool, client, job, (value, &etag), None, cache, None).await?;
+    let bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entity_metadata
+             WHERE entity_id=$1 AND provider_entity_key=$2 AND match_state='ready')",
+    )
+    .bind(job.id)
+    .bind(target)
+    .fetch_one(pool)
+    .await?;
+    Ok(if bound { Proof::Bound } else { Proof::No })
+}
+
 /// Move an artist from the record that a wrong tag chose to `target`. The
 /// wrong ID is remembered, so that the next scan does not restore it.
 pub(super) async fn rebind_artist(
@@ -936,9 +1007,17 @@ pub(super) async fn confirm_title(
         || evidence::detail_kind(&record.detail) != wanted.kind
         || evidence::year(record.date.as_deref()) != wanted.year
         || !wanted.query.as_deref().is_some_and(|title| {
-            names
-                .into_iter()
-                .any(|name| evidence::same_name(&wanted.kind, name, title))
+            let album = matches!(wanted.kind.as_str(), "release_group" | "release");
+            let readings = if album {
+                evidence::untagged(title)
+            } else {
+                Vec::new()
+            };
+            names.into_iter().any(|name| {
+                std::iter::once(title)
+                    .chain(readings.iter().copied())
+                    .any(|title| evidence::same_name(&wanted.kind, name, title))
+            })
         })
     {
         return Ok(Proof::No);

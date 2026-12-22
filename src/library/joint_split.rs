@@ -1,8 +1,9 @@
-//! Publish the files of a combined artist again from their saved facts.
+//! Publish the files of a combined artist, or of albums that change artist,
+//! again from their saved facts.
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{Credited, Kind, catalog, deferred, inventory::facts, parse};
@@ -29,8 +30,35 @@ pub(crate) async fn split_joint_artist(
     .bind(artist)
     .fetch_all(&mut *conn)
     .await?;
+    let entries = read(&mut conn, files).await?;
+    catalog::split_artist(&mut conn, library, artist, parts, &entries).await
+}
+
+/// Publish the songs of these albums again, after their artist changed.
+pub(crate) async fn republish_albums(pool: &PgPool, library: Uuid, albums: &[Uuid]) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT f.id,f.library_path_id,f.path FROM entities t
+         JOIN entity_files x ON x.entity_id=t.id
+         JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
+           AND NOT f.inspection_pending AND NOT f.rescan_needed
+         WHERE t.parent_id=ANY($1) AND t.kind='track'
+         ORDER BY f.library_path_id,f.path",
+    )
+    .bind(albums)
+    .fetch_all(&mut *conn)
+    .await?;
+    let entries = read(&mut conn, files).await?;
+    catalog::republish(&mut conn, library, &entries).await
+}
+
+/// Parse `(file, root, path)` rows again.
+async fn read(
+    conn: &mut PgConnection,
+    files: Vec<(Uuid, Uuid, String)>,
+) -> Result<Vec<(Uuid, Option<parse::Entry>)>> {
     let ids: Vec<Uuid> = files.iter().map(|file| file.0).collect();
-    let mut saved = facts::load(&mut conn, &ids).await?;
+    let mut saved = facts::load(conn, &ids).await?;
     let mut roots: BTreeMap<Uuid, Vec<(Uuid, String)>> = BTreeMap::new();
     for (id, root, path) in files {
         roots.entry(root).or_default().push((id, path));
@@ -38,7 +66,7 @@ pub(crate) async fn split_joint_artist(
     let mut entries = Vec::new();
     for files in roots.values() {
         let ids: Vec<Uuid> = files.iter().map(|file| file.0).collect();
-        let hints = deferred::sidecars(&mut conn, &ids).await?;
+        let hints = deferred::sidecars(conn, &ids).await?;
         for (id, path) in files {
             let probe = saved.remove(id).map(|facts| facts.probe);
             // A file that no longer parses keeps its links.
@@ -47,5 +75,5 @@ pub(crate) async fn split_joint_artist(
             }
         }
     }
-    catalog::split_artist(&mut conn, library, artist, parts, &entries).await
+    Ok(entries)
 }

@@ -1,7 +1,16 @@
 //! Move an artist that a wrong tag bound to another artist of the same name.
 //! The credits of the matched albums decide. A wrong match is worse than none,
 //! so mixed or thin evidence changes nothing, and an administrator's choice
-//! stays.
+//! stays. `split` handles an entry that holds the work of two such artists, and
+//! `unmatched` an artist that only its albums can identify.
+//!
+//! The pass runs beside the metadata consumer, so matching does not wait for
+//! it. It reads the credits of an album record once, keeps them on the album as
+//! `artist_credits`, and looks at an artist again only when its albums or their
+//! matches changed.
+
+mod split;
+mod unmatched;
 
 use super::{
     PROVIDER_ORDINAL, hierarchy,
@@ -10,9 +19,11 @@ use super::{
 };
 use anyhow::Result;
 use heya_metadata_client::{Client, Error, Uuid, api::LinkQuery};
-use sqlx::PgPool;
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
 
@@ -20,25 +31,146 @@ const PAUSE: Duration = Duration::from_secs(60);
 /// A credit can be corrected at the source.
 const AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60 * 60);
-/// Matching waits for this pass, so it stops early and goes on a minute later.
+/// What one run may spend on reads, so that the service has room for matching.
 const BUDGET: Duration = Duration::from_secs(5);
 const PATIENCE: Duration = Duration::from_secs(15);
 
-/// One MusicBrainz artist that an album record credits.
+/// One artist that an album record credits.
+#[derive(Serialize, Deserialize)]
 struct Credit {
     name: String,
-    mbid: Uuid,
+    mbid: Option<Uuid>,
     record: Option<Uuid>,
+    featured: bool,
+}
+
+/// The `artist_credits` detail of an album.
+#[derive(Serialize, Deserialize)]
+struct Stored<T> {
+    record: Uuid,
+    credits: T,
 }
 
 #[derive(Default)]
 pub(super) struct Fill {
     next: Option<Instant>,
     /// The credits of each album record, read once.
-    credits: HashMap<Uuid, (Instant, Vec<Credit>)>,
+    credits: HashMap<Uuid, Vec<Credit>>,
+    /// The kept credits are read.
+    loaded: bool,
+    /// A read failed in this run.
+    down: bool,
+    /// What an artist looked like when a check last found nothing to do, by
+    /// check and artist.
+    settled: HashMap<(Check, Uuid), u64>,
     tried: HashMap<Uuid, Instant>,
     /// Artists with an album whose tags name another ID. They go first.
     doubted: Option<(Instant, HashSet<Uuid>)>,
+    seen: split::Seen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Check {
+    Whole,
+    Albums,
+    Guest,
+    Unmatched,
+}
+
+/// Changes when the facts that a check reads change.
+fn stamp(facts: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    facts.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Fill {
+    fn is_settled(&self, check: Check, artist: Uuid, stamp: u64) -> bool {
+        self.settled.get(&(check, artist)) == Some(&stamp)
+    }
+
+    /// Read the credits of these album records that are not known. False when
+    /// some are still missing, at the deadline or after a failed read.
+    async fn read_credits(
+        &mut self,
+        pool: &PgPool,
+        client: &Client,
+        records: &[Uuid],
+        until: Instant,
+    ) -> Result<bool> {
+        if !self.loaded {
+            let kept: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT value FROM entities_details WHERE key='artist_credits'",
+            )
+            .fetch_all(pool)
+            .await?;
+            self.credits.extend(
+                kept.iter()
+                    .filter_map(|value| serde_json::from_str::<Stored<Vec<Credit>>>(value).ok())
+                    .map(|kept| (kept.record, kept.credits)),
+            );
+            self.loaded = true;
+        }
+        let mut missing: Vec<Uuid> = records
+            .iter()
+            .filter(|record| !self.credits.contains_key(record))
+            .copied()
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        let fetch = async |record: Option<&Uuid>| match record {
+            Some(&record) => Some((
+                record,
+                tokio::time::timeout(PATIENCE, read(client, record)).await,
+            )),
+            None => None,
+        };
+        // A few at a time: a whole library has many albums.
+        for chunk in missing.chunks(4) {
+            if self.down || Instant::now() > until {
+                return Ok(false);
+            }
+            let found = tokio::join!(
+                fetch(chunk.first()),
+                fetch(chunk.get(1)),
+                fetch(chunk.get(2)),
+                fetch(chunk.get(3)),
+            );
+            for (record, credits) in [found.0, found.1, found.2, found.3].into_iter().flatten() {
+                match credits {
+                    Ok(Ok(credits)) => {
+                        let kept = serde_json::to_string(&Stored {
+                            record,
+                            credits: &credits,
+                        })?;
+                        sqlx::query(
+                            "INSERT INTO entities_details AS d(entity_id,key,ordinal,value)
+                             SELECT m.entity_id,'artist_credits',0,$2 FROM entity_metadata m
+                             JOIN entities e ON e.id=m.entity_id AND e.kind='album'
+                             WHERE m.provider_entity_key=$1
+                             ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value
+                             WHERE d.value<>excluded.value",
+                        )
+                        .bind(record)
+                        .bind(kept)
+                        .execute(pool)
+                        .await?;
+                        self.credits.insert(record, credits);
+                    }
+                    // The service can be restarting or busy.
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "could not check album artist credits");
+                        self.down = true;
+                    }
+                    Err(_) => {
+                        tracing::warn!("timed out checking album artist credits");
+                        self.down = true;
+                    }
+                }
+            }
+        }
+        Ok(!self.down)
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -73,13 +205,15 @@ fn instead<'a>(
     let mut others: BTreeMap<Uuid, Uuid> = BTreeMap::new();
     let (mut count, mut tagged) = (0, false);
     for (credits, own) in albums {
-        if credits.iter().any(|credit| credit.mbid == bound) {
+        if credits.iter().any(|credit| credit.mbid == Some(bound)) {
             return None;
         }
         let mut named = false;
         for credit in credits.iter().filter(|credit| credit.name == name) {
-            others.insert(credit.mbid, credit.record?);
-            named = true;
+            if let Some(mbid) = credit.mbid {
+                others.insert(mbid, credit.record?);
+                named = true;
+            }
         }
         if named {
             count += 1;
@@ -122,15 +256,31 @@ async fn read(client: &Client, record: Uuid) -> Result<Vec<Credit>, Error> {
     Ok(page
         .links
         .into_iter()
-        .filter_map(|link| {
-            let target = link.target.filter(|t| t.scheme == "musicbrainz")?;
-            Some(Credit {
-                name: fold(&link.title),
-                mbid: super::tag_mbid(&target.value)?,
-                record: link.entity_id.filter(|id| !id.is_nil()),
-            })
+        .map(|link| Credit {
+            name: fold(&link.title),
+            mbid: link
+                .target
+                .filter(|t| t.scheme == "musicbrainz")
+                .and_then(|t| super::tag_mbid(&t.value)),
+            record: link.entity_id.filter(|id| !id.is_nil()),
+            featured: link
+                .role
+                .is_some_and(|role| role.eq_ignore_ascii_case("featured")),
         })
         .collect())
+}
+
+/// Run the checks for as long as the metadata consumer runs.
+pub(super) async fn run(pool: &PgPool, client: &Client) {
+    let mut state = Fill::default();
+    let mut cache = hierarchy::EditionCache::default();
+    loop {
+        if let Err(error) = pass(pool, client, &mut state, &mut cache).await {
+            tracing::warn!(%error, "could not check artists against their albums");
+        }
+        let next = state.next.unwrap_or_else(|| Instant::now() + PAUSE);
+        tokio::time::sleep_until(next.max(Instant::now() + Duration::from_secs(1)).into()).await;
+    }
 }
 
 /// Check the matched artists against the credits of their matched albums.
@@ -144,7 +294,42 @@ pub(super) async fn pass(
     if state.next.is_some_and(|next| next > now) {
         return Ok(());
     }
+    // Only one server process checks a database at a time.
+    let lock = PgAdvisoryLock::new("heya:metadata:wrong-artists");
+    let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
+        state.next = Some(now + PAUSE);
+        return Ok(());
+    };
     state.next = Some(now + PAUSE);
+    state.down = false;
+    let until = now + BUDGET;
+    whole(pool, client, state, cache, until).await?;
+    // It has few albums to read, so it goes before the longer checks.
+    unmatched::pass(pool, client, state, cache, until).await?;
+    split::pass(pool, client, state, cache, until).await?;
+    // A service that fails reads gets the full pause.
+    if state.down {
+        state.next = Some(Instant::now() + PAUSE);
+    }
+    let spent = now.elapsed();
+    if spent > Duration::from_millis(500) {
+        tracing::info!(
+            ms = spent.as_millis(),
+            "checked artists against their albums"
+        );
+    }
+    Ok(())
+}
+
+/// Move an entry whose albums all name another artist.
+async fn whole(
+    pool: &PgPool,
+    client: &Client,
+    state: &mut Fill,
+    cache: &mut hierarchy::EditionCache,
+    until: Instant,
+) -> Result<()> {
+    let now = Instant::now();
     let sql = format!(
         "SELECT e.id AS artist,e.title,b.value AS bound,
                 CASE WHEN am.match_state='ready' THEN am.provider_entity_key END AS record,
@@ -181,50 +366,44 @@ pub(super) async fn pass(
     if let Some((_, doubted)) = &state.doubted {
         artists.sort_by_key(|albums| !doubted.contains(&albums[0].artist));
     }
+    // Fetch what is missing several at a time, before the checks ask one by one.
+    let records: Vec<Uuid> = albums.iter().filter_map(|album| album.record).collect();
+    state.read_credits(pool, client, &records, until).await?;
     'artists: for albums in artists {
         let artist = &albums[0];
         let Some(bound) = super::tag_mbid(&artist.bound) else {
             continue;
         };
+        let seen = stamp((
+            &artist.title,
+            &artist.bound,
+            albums
+                .iter()
+                .map(|album| (album.record, album.tagged))
+                .collect::<Vec<_>>(),
+        ));
         if albums.iter().any(|album| album.record.is_none())
+            || state.is_settled(Check::Whole, artist.artist, seen)
             || state.tried.get(&artist.artist).is_some_and(|at| *at > now)
         {
             continue;
         }
         for record in albums.iter().filter_map(|album| album.record) {
-            if state
-                .credits
-                .get(&record)
-                .is_none_or(|(until, _)| *until <= now)
-            {
-                if now.elapsed() > BUDGET {
-                    return Ok(());
-                }
-                match tokio::time::timeout(PATIENCE, read(client, record)).await {
-                    Ok(Ok(credits)) => {
-                        state.credits.insert(record, (now + AGE, credits));
-                    }
-                    // The service can be restarting or busy.
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "could not check album artist credits");
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        tracing::warn!("timed out checking album artist credits");
-                        return Ok(());
-                    }
-                }
+            if !state.read_credits(pool, client, &[record], until).await? {
+                return Ok(());
             }
             // Most artists are settled by their first album.
-            if state.credits[&record].1.iter().any(|c| c.mbid == bound) {
+            if state.credits[&record].iter().any(|c| c.mbid == Some(bound)) {
+                state.settled.insert((Check::Whole, artist.artist), seen);
                 continue 'artists;
             }
         }
         let credits = albums.iter().filter_map(|album| {
-            let (_, credits) = state.credits.get(&album.record?)?;
+            let credits = state.credits.get(&album.record?)?;
             Some((credits.as_slice(), album.tagged))
         });
         let Some(Move { mbid, record }) = instead(&fold(&artist.title), bound, credits) else {
+            state.settled.insert((Check::Whole, artist.artist), seen);
             continue;
         };
         // The item can change or lose its lookups while the credits are read.

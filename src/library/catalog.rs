@@ -138,6 +138,29 @@ pub(super) async fn split_artist(
     Ok(())
 }
 
+/// Publish the files of albums that move to another artist, from their saved
+/// facts.
+pub(super) async fn republish(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    entries: &[(Uuid, Option<Entry>)],
+) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    let kind = lock_library(&mut tx, library_id).await?;
+    let enrich = if metadata_enabled(&mut tx, library_id).await? {
+        Enrich::New
+    } else {
+        Enrich::Off
+    };
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(id, entry)| (*id, entry.as_ref()))
+        .collect();
+    publish(&mut tx, library_id, kind, &entries, enrich).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Publish in batches. The files of a joined folder album stay in one batch,
 /// so that its songs keep their IDs when they move.
 async fn publish(
@@ -257,6 +280,13 @@ async fn apply_batch(
         }
     }
 
+    let left = if matches!(kind, Kind::Music) {
+        let chosen = assigned.keys().copied().collect();
+        namesakes::apart(conn, library_id, &mut plan, &chosen).await?
+    } else {
+        Vec::new()
+    };
+
     let previous: Vec<Previous> = sqlx::query_as(
         "WITH RECURSIVE lineage(file_id,id,parent_id,kind) AS (
              SELECT ef.file_id,e.id,e.parent_id,e.kind FROM entity_files ef
@@ -330,6 +360,7 @@ async fn apply_batch(
             .execute(&mut *conn)
             .await?;
         joint::finish(conn, &plan, &ids, &combined).await?;
+        namesakes::follow(conn, library_id, &ids, &left).await?;
     }
     project::refresh(conn, library_id, Some(&affected)).await?;
     let mut after = visible(conn, library_id, &affected).await?;

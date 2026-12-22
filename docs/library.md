@@ -230,6 +230,30 @@ The artist moves to the credited artist only if all of these are true:
 
 Heya keeps the wrong ID as `musicbrainz_rejected`, so a later scan does not restore it. An artist that an administrator chose never changes.
 
+#### Two artists in one entry
+
+One entry can hold the albums of two artists with the same name. The bound artist and the other artist must both be on MusicBrainz, under different IDs.
+An album moves to the other artist only if all of these are true:
+
+- Its matched record credits one main artist, with the same name or a known alias. Featured artists do not count.
+- The record credits the other artist's MusicBrainz ID, or at least two albums of the credited record are in the discography of one MusicBrainz artist of that name.
+- No album of the credited record is in the discography of the bound artist.
+
+The other artist gets its own entry. The albums and songs keep their IDs, so plays, ratings and playlists stay.
+Albums with several main artists, unmatched albums and albums that an administrator placed stay. So do entries that an administrator chose.
+Heya keeps the choice as `namesake_artist` on the album, so a later scan does not move it back.
+If every album of an entry belongs to the other artist, the whole entry moves to that artist instead.
+
+A guest has no albums of its own. It moves to another artist if the album artist's discography credits that artist, under the guest's name, on every album the guest plays on.
+The bound artist must have none of those albums.
+
+#### Artists that only their albums identify
+
+An artist without a match is bound to the record that its matched albums credit. Every matched album must credit that one main artist, and its title or an alias must be the artist's name.
+An artist with two such records, a joint credit or another name stays in review. A tagged ID that the record does not have also keeps it there.
+
+These checks run beside the metadata consumer. Heya keeps the credits of an album record as `artist_credits` and reads them once.
+
 #### Names and release folders
 
 A track artist such as `Name Sound System (N.S. System)`, on an album by `Name Sound System`, is the album artist. The initials must spell the name.

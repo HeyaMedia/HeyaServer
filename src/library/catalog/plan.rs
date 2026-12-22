@@ -553,6 +553,51 @@ impl Plan {
         item.links.extend(candidate.links);
     }
 
+    /// Put a planned album and its songs under another artist of the same
+    /// name, told apart by its MusicBrainz ID. Returns the songs and the key
+    /// of the artist they were planned under.
+    pub(super) fn move_album(
+        &mut self,
+        album: &str,
+        key: &str,
+        title: &str,
+        mbid: Uuid,
+    ) -> Option<(Vec<String>, String)> {
+        let item = self.0.get_mut(album)?;
+        let old = item.parent.clone().filter(|old| old != key)?;
+        item.parent = Some(key.to_owned());
+        let sources = item.sources.clone();
+        let artist = self.0.entry(key.to_owned()).or_insert_with(|| {
+            let mut artist = Item::new(Layout::Artist, None, title);
+            artist.derived = true;
+            artist.chosen = true;
+            artist
+        });
+        artist.sources.extend(sources);
+        artist
+            .details
+            .insert("musicbrainz".into(), mbid.to_string());
+        let mut songs = Vec::new();
+        for (song, item) in &mut self.0 {
+            if item.parent.as_deref() != Some(album) {
+                continue;
+            }
+            for performer in &mut item.performers {
+                if *performer == old {
+                    key.clone_into(performer);
+                }
+            }
+            songs.push(song.clone());
+        }
+        // Its own albums and songs keep the artist that the name leads to.
+        if !self.0.values().any(|item| {
+            item.parent.as_deref() == Some(old.as_str()) || item.performers.contains(&old)
+        }) {
+            self.0.remove(&old);
+        }
+        Some((songs, old))
+    }
+
     pub(super) fn observe(
         &mut self,
         kind: Kind,

@@ -289,7 +289,10 @@ pub(super) async fn tick(
     }
     // Before the passes that stop the tick when the service fails them.
     joint_artists::pass(pool, client, &mut state.joint_artists).await?;
-    wrong_artists::pass(pool, client, &mut state.wrong_artists, &mut state.editions).await?;
+    // The consumer runs this beside its loop; a forced sync runs it here.
+    if force {
+        wrong_artists::pass(pool, client, &mut state.wrong_artists, &mut state.editions).await?;
+    }
     // Matching waits for these. A pass that is cut off goes on in a later tick.
     const TURN: Duration = Duration::from_secs(20);
     let lists = episodes::pass(pool, client, &mut state.episode_lists);
@@ -316,23 +319,27 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
     let root =
         std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
     let client = Client::new(&root, &token)?;
-    let mut state = Consumer::default();
-    let mut delay = 2;
-    loop {
-        match tick(pool, &client, false, &mut state).await {
-            Ok(report) => {
-                delay = 2;
-                // More work is usually due right away.
-                if report.submitted > 0 || report.completed > 0 || report.reads >= 16 {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
+    let consumer = async {
+        let mut state = Consumer::default();
+        let mut delay = 2;
+        loop {
+            match tick(pool, &client, false, &mut state).await {
+                Ok(report) => {
+                    delay = 2;
+                    // More work is usually due right away.
+                    if report.submitted > 0 || report.completed > 0 || report.reads >= 16 {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error=%err,"metadata sync deferred");
+                    delay = (delay * 2).min(300);
                 }
             }
-            Err(err) => {
-                tracing::warn!(error=%err,"metadata sync deferred");
-                delay = (delay * 2).min(300);
-            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-    }
+    };
+    let songs = items::seed_unlisted_songs(pool);
+    tokio::join!(consumer, wrong_artists::run(pool, &client), songs).0
 }

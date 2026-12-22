@@ -54,7 +54,11 @@ WITH scope AS MATERIALIZED (
     SELECT id,'local',ordinal,role,tag,name,
            CASE WHEN NOT EXISTS (SELECT FROM entities_details d
                 WHERE d.entity_id=credits.artist_id AND d.key='musicbrainz'
-                  AND lower(d.value)<>credits.mbid::text) THEN artist_id END, mbid
+                  AND lower(d.value)<>credits.mbid::text
+                  -- A tag that the albums proved wrong says nothing.
+                  AND NOT EXISTS (SELECT FROM entities_details r WHERE r.entity_id=d.entity_id
+                      AND r.key='musicbrainz_rejected' AND r.value=credits.mbid::text))
+               THEN artist_id END, mbid
     FROM credits
     ON CONFLICT (entity_id,source,ordinal) DO UPDATE SET
         (role,label,name,artist_id,musicbrainz_key) =

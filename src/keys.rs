@@ -148,7 +148,10 @@ impl<'name> Key<'name> {
             (Entity, "anidb") => Anidb,
             (Entity, "apple") => Apple,
             (Entity, "anilist" | "mal" | "deezer") => NumericProviderId,
-            (Entity, "musicbrainz" | "musicbrainz_release" | "musicbrainz_rejected") => MusicBrainz,
+            (
+                Entity,
+                "musicbrainz" | "musicbrainz_release" | "musicbrainz_rejected" | "namesake_artist",
+            ) => MusicBrainz,
             (Entity, "record_length_ms") => NonnegativeInteger,
             (Entity, "record_version") => Text,
             (Entity, "book_conflict") => Bool,
