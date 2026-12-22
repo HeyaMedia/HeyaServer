@@ -52,7 +52,7 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 
 | Preference names | Accepted values |
 | --- | --- |
-| `ambient`, `compactGrid`, `autoplay`, `radioStreams`, `normalize` | Boolean |
+| `ambient`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros` | Boolean |
 | `accent` | `violet`, `blue`, `teal`, `green`, `amber`, `rose`, `red` |
 | `surface` | `dark`, `midnight`, `dim` |
 | `corners` | `rounded`, `square` |

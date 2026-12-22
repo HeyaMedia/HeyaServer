@@ -181,6 +181,7 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "autoplay"
         | "radio_streams"
         | "normalize"
+        | "skip_intros"
         | "reduce_transparency"
         | "eq_on" => Bool,
         "language" | "audio_language" | "subtitles" | "eq_preset" => PreferenceText(40),

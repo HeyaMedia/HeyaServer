@@ -26,6 +26,7 @@ const SCALARS: &[(&str, &str)] = &[
     ("preferredEdition", "preferred_edition"),
     ("radioStreams", "radio_streams"),
     ("reduceTransparency", "reduce_transparency"),
+    ("skipIntros", "skip_intros"),
     ("spread", "spread"),
     ("subtitleSize", "subtitle_size"),
     ("subtitleStyle", "subtitle_style"),

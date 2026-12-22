@@ -577,7 +577,7 @@ fn preference(key: &str) -> Option<Preference> {
     use Preference::*;
     Some(match key {
         "compactGrid" | "ambient" | "autoplay" | "radioStreams" | "normalize"
-        | "reduceTransparency" => Boolean,
+        | "reduceTransparency" | "skipIntros" => Boolean,
         "accent" => Choice(&["violet", "blue", "teal", "green", "amber", "rose", "red"]),
         "surface" => Choice(&["dark", "midnight", "dim"]),
         "corners" => Choice(&["rounded", "square"]),
