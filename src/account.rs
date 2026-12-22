@@ -65,7 +65,7 @@ fn read_hash(stdin: bool) -> Result<String> {
             .next()
             .context("missing password")??
     } else {
-        rpassword::prompt_password("New password (12–1024 UTF-8 bytes): ")?
+        rpassword::prompt_password("New password: ")?
     };
     validate_new_password(&password)?;
     hash(&password)

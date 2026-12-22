@@ -309,6 +309,12 @@ See [listening progress](client.md#listening-progress) for timing and retry beha
 
 Send `next` as `before` to read older progress. Positions use milliseconds. Write progress through `PUT /v1/items/{id}/progress`. Each item has one progress record. The TypeScript adapter can poll the first page while the history view is open.
 
+### Play statistics
+
+`GET /v1/profile/stats` summarizes what the account played.
+Set `days` to a number from 1 to 3650, or omit it for everything. Set `group` to count one kind of title.
+Send `utc_offset` in minutes, so days and hours follow the reader's clock.
+
 ## Defaults
 
 - Each section starts empty at revision `"0"`. The client applies its defaults for missing preferences.
