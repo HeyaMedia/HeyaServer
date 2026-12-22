@@ -16,6 +16,7 @@ use super::{
     client::{Identity, Session, hidden, protected, unauthorized},
     files,
     openapi::{TICKET_SECURITY, media_types, text_media_type},
+    players,
 };
 use crate::account;
 use aide::axum::{
@@ -26,7 +27,7 @@ use aide::transform::TransformOperation;
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -198,6 +199,15 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminStopPlayback")
                     .summary("Revoke a playback session and stop in-flight segment work")
                     .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/playback/{id}/commands",
+            post_with(command_player, |op| {
+                admin(op, "adminCommandPlayback")
+                    .summary("Pause, resume or message the player of a playback session")
+                    .input::<Json<PlaybackCommand>>()
+                    .response::<202, ()>()
             }),
         )
 }
@@ -898,8 +908,11 @@ async fn end(
     admin: Option<&Admin>,
 ) -> Result<StatusCode> {
     let mut tx = pool.begin().await?;
+    let mut player = None;
     if let Some(actor) = admin {
         super::admin::audit(&mut tx, actor, "playback.stopped", id).await?;
+        // Look before the row goes.
+        player = player_on_title(&mut tx, id).await?;
     }
     sqlx::query(
         "DELETE FROM playback_sessions p WHERE p.id=$1 AND p.container IS NOT NULL
@@ -913,7 +926,43 @@ async fn end(
     .await?;
     tx.commit().await?;
     clear(id);
+    if let Some((account, session)) = player {
+        let stop = players::Instruction::Control(players::Command::Stop {});
+        players::send_to(account, session, stop);
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The account and sign-in of the player, if it has this session's title open.
+/// Ending a leftover or preloaded session must not stop anything else.
+async fn player_on_title(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> sqlx::Result<Option<(Uuid, Uuid)>> {
+    let Some((account, session)) = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT account_id,account_session_id FROM playback_sessions WHERE id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some(item) = players::open_item(account, session) else {
+        return Ok(None);
+    };
+    // A session of a plain file names no title. Any title of the file matches.
+    let same: bool = sqlx::query_scalar(
+        "SELECT CASE WHEN p.entity_id IS NULL
+             THEN EXISTS (SELECT FROM entity_files l WHERE l.file_id=p.file_id AND l.entity_id=$2)
+             ELSE p.entity_id=$2 END
+         FROM playback_sessions p WHERE p.id=$1",
+    )
+    .bind(id)
+    .bind(item)
+    .fetch_one(conn)
+    .await?;
+    Ok(same.then_some((account, session)))
 }
 
 // A direct player may have the whole file buffered by the time an administrator
@@ -951,6 +1000,86 @@ async fn stop(
     end(&pool, id, None, Some(&actor)).await
 }
 
+fn invalid_input() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum PlaybackCommand {
+    Pause {},
+    Play {},
+    Message {
+        /// From 1 to 300 characters after trimming. Newlines are the only
+        /// control characters allowed.
+        text: String,
+    },
+}
+
+async fn command_player(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    input: std::result::Result<Json<PlaybackCommand>, JsonRejection>,
+) -> Result<StatusCode> {
+    let Ok(Json(input)) = input else {
+        return Err(invalid_input());
+    };
+    let message = match &input {
+        PlaybackCommand::Message { text } => {
+            let text = text.trim();
+            if !(1..=300).contains(&text.chars().count())
+                || text.chars().any(|c| c.is_control() && c != '\n')
+            {
+                return Err(invalid_input());
+            }
+            Some(text.to_owned())
+        }
+        _ => None,
+    };
+    let mut tx = pool.begin().await?;
+    let (account, session, username, title, from): (Uuid, Uuid, String, Option<String>, String) =
+        sqlx::query_as(files::active_ticket!(
+            "SELECT p.account_id,p.account_session_id,a.username,
+                (SELECT e.display_title FROM entity_files link JOIN entities e ON e.id=link.entity_id
+                 WHERE link.file_id=f.id AND (p.entity_id IS NULL OR e.id=p.entity_id)
+                 ORDER BY link.part_number,e.id LIMIT 1),
+                (SELECT username FROM accounts WHERE id=$2)",
+            "AND p.id=$1 AND p.container IS NOT NULL"
+        ))
+        .bind(id)
+        .bind(actor.0.user)
+        .fetch_optional(&mut *tx)
+        .await?
+        .filter(|_| live::get(id).is_some())
+        .ok_or_else(hidden)?;
+    let (action, command) = match input {
+        PlaybackCommand::Pause {} => (
+            "playback.paused",
+            players::Instruction::Control(players::Command::Pause {}),
+        ),
+        PlaybackCommand::Play {} => (
+            "playback.resumed",
+            players::Instruction::Control(players::Command::Play {}),
+        ),
+        PlaybackCommand::Message { .. } => (
+            "playback.messaged",
+            players::Instruction::Message(players::Message {
+                text: message.unwrap_or_default(),
+                from,
+            }),
+        ),
+    };
+    // The record names the listener and the title, never the text.
+    let title = title.unwrap_or_else(|| id.to_string());
+    super::admin::audit(&mut tx, &actor, action, format!("{username}: {title}")).await?;
+    if !players::send_to(account, session, command) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "player_unreachable"));
+    }
+    tx.commit().await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 #[derive(Serialize, JsonSchema)]
 struct Playback {
     id: Uuid,
@@ -979,11 +1108,21 @@ struct Playback {
     decoder: Option<String>,
     encoder: Option<String>,
     error_code: Option<String>,
+    /// Null when the player is not connected or has nothing open.
+    player: Option<PlaybackPlayer>,
 }
+
+#[derive(Serialize, JsonSchema)]
+struct PlaybackPlayer {
+    paused: bool,
+}
+
 async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>>> {
     #[derive(sqlx::FromRow)]
     struct Row {
         id: Uuid,
+        account_id: Uuid,
+        account_session_id: Uuid,
         file_id: Uuid,
         title: Option<String>,
         entity_id: Option<Uuid>,
@@ -998,7 +1137,7 @@ async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>
         expires_at: crate::Timestamp,
     }
     let rows: Vec<Row> = sqlx::query_as(files::active_ticket!(
-        "SELECT p.id,p.file_id,a.username,s.device_name AS client_name,p.created_at,p.last_read_at,p.expires_at,
+        "SELECT p.id,p.account_id,p.account_session_id,p.file_id,a.username,s.device_name AS client_name,p.created_at,p.last_read_at,p.expires_at,
             item.title,item.entity_id,item.entity_kind,item.parent_title,item.art_id,
             (SELECT h.position FROM entity_progress h WHERE h.account_id=p.account_id
                AND h.entity_id=item.entity_id AND h.position_unit='ms') AS position_ms",
@@ -1045,6 +1184,8 @@ async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>
                 decoder: stats.decoder,
                 encoder: stats.encoder,
                 error_code: stats.error_code,
+                player: players::paused(row.account_id, row.account_session_id)
+                    .map(|paused| PlaybackPlayer { paused }),
             })
         })
         .collect();

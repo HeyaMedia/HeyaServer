@@ -35,7 +35,8 @@ Clients should also handle unrecognized codes.
 | `GET /diagnostics` | A support report with aggregate health and local media tool checks |
 | `GET /hardware` | FFmpeg devices, measured times per workload, active operations, and cooldowns |
 | `GET /playback` | Sessions, chosen streams, conversion decisions, devices, bytes, seeks, and errors |
-| `DELETE /playback/{id}` | Stop a [playback session](playback.md) and revoke its ticket |
+| `POST /playback/{id}/commands` | [Pause, resume, or message](subtitles-and-events.md#administrator-commands) the player of a session |
+| `DELETE /playback/{id}` | Stop a [playback session](playback.md), revoke its ticket, and stop a player that has its title open |
 | `GET /sonic` | Music library coverage, processing time, and the last worker's measured inference providers |
 | `GET /activity?before=ID&limit=50` | Earlier actions, scans, and scheduled work. Show `subject_name` when present. Keep `subject` as the identifier. |
 | `GET /scans?active=true` | Current stage, file count, and processed count per running scan |

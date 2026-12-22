@@ -37,6 +37,8 @@ mod play_intent;
 mod play_tracks;
 #[path = "service/playback.rs"]
 mod playback;
+#[path = "service/playback_control.rs"]
+mod playback_control;
 #[path = "service/profile.rs"]
 mod profile;
 #[path = "service/progress.rs"]

@@ -75,6 +75,23 @@ A player that starts to play pauses the others. Send a command to another player
 
 The server delivers commands to open WebSockets only and does not store them.
 
+#### Administrator commands
+
+An administrator can control the player of a playback session with `POST /v1/admin/playback/{id}/commands`.
+The route accepts `{"command":"pause"}`, `{"command":"play"}`, or `{"command":"message","text":"…"}`, and answers HTTP 202.
+The server trims `text`. It then requires 1 to 300 characters, with no control characters except newline.
+
+The player receives a message as `{"type":"command","command":"message","text":"…","from":"NAME"}`.
+`from` is the administrator's username. `POST /v1/players/{id}/commands` does not accept `message`.
+
+Invalid input returns HTTP 400 with `invalid_input`. An unknown or ended session returns HTTP 404.
+A player that is not connected returns HTTP 409 with `player_unreachable`.
+`GET /v1/admin/playback` gives each session a `player` object with `paused`.
+`player` is `null` when the player is not connected or has nothing open.
+
+`DELETE /v1/admin/playback/{id}` also sends `stop` when the player has the title of that session open.
+The audit log records the account and title of each command. It never records the message text.
+
 ### Server-sent events
 
 `GET /v1/events` returns `text/event-stream`. Each `revision` event contains one JSON snapshot.

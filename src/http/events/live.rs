@@ -148,10 +148,10 @@ enum Event<'a> {
     },
     /// The account's queue has a new revision.
     Queue {},
-    /// Another client controls this session's player.
+    /// Another client or an administrator controls this session's player.
     Command {
         #[serde(flatten)]
-        command: players::Command,
+        command: players::Instruction,
     },
 }
 

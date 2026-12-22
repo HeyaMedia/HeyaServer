@@ -80,12 +80,29 @@ pub(super) enum Signal {
     },
     Command {
         player: Uuid,
-        command: Command,
+        command: Instruction,
     },
     /// The account's queue has a new revision.
     Queue {
         account: Uuid,
     },
+}
+
+/// What a player receives: a command of its account, or an administrator's message.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(super) enum Instruction {
+    Control(Command),
+    Message(Message),
+}
+
+/// Only an administrator sends this, so `Command` leaves it out.
+#[derive(Clone, Serialize)]
+#[serde(tag = "command", rename = "message")]
+pub(super) struct Message {
+    pub text: String,
+    /// The administrator's username.
+    pub from: String,
 }
 
 /// One account's players by session.
@@ -129,6 +146,38 @@ pub(super) fn expire(account: Uuid) {
     if entry.len() != before {
         changed(account);
     }
+}
+
+/// What a session's player last reported. None when it is not connected.
+fn connected(account: Uuid, session: Uuid) -> Option<Playing> {
+    accounts()
+        .get(&account)?
+        .get(&session)
+        .filter(|player| player.at.elapsed() < STALE)
+        .map(|player| player.playing.clone())
+}
+
+/// The title that a session's player has open, playing or paused.
+pub(super) fn open_item(account: Uuid, session: Uuid) -> Option<Uuid> {
+    connected(account, session)?.item
+}
+
+/// Whether that title is paused. None when the player has nothing open.
+pub(super) fn paused(account: Uuid, session: Uuid) -> Option<bool> {
+    let playing = connected(account, session)?;
+    playing.item.map(|_| playing.paused)
+}
+
+/// Hand a command to a session's player. False when it is not connected.
+pub(super) fn send_to(account: Uuid, session: Uuid, command: Instruction) -> bool {
+    if connected(account, session).is_none() {
+        return false;
+    }
+    let _ = HUB.send.send(Signal::Command {
+        player: session,
+        command,
+    });
+    true
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -295,7 +344,7 @@ async fn report(
     for player in others {
         let _ = HUB.send.send(Signal::Command {
             player,
-            command: Command::Pause {},
+            command: Instruction::Control(Command::Pause {}),
         });
     }
     if !quiet {
@@ -322,18 +371,9 @@ async fn command(
     if !command.valid() {
         return Err(invalid());
     }
-    let live = accounts().get(&session.user).is_some_and(|players| {
-        players
-            .get(&id)
-            .is_some_and(|player| player.at.elapsed() < STALE)
-    });
-    if !live {
+    if !send_to(session.user, id, Instruction::Control(command)) {
         return Err(hidden());
     }
-    let _ = HUB.send.send(Signal::Command {
-        player: id,
-        command,
-    });
     Ok(StatusCode::ACCEPTED)
 }
 

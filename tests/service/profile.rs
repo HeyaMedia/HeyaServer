@@ -11,7 +11,7 @@ use super::support::{Api, Postgres, Service};
 #[path = "profile_edges.rs"]
 mod edges;
 #[path = "profile_ops.rs"]
-mod ops;
+pub(super) mod ops;
 #[path = "profile_shuffle.rs"]
 mod shuffle;
 #[path = "profile_visibility.rs"]

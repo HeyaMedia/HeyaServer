@@ -1121,7 +1121,7 @@ async fn playlist_pages_give_their_length_and_search() {
 }
 
 /// The next event of `kind` on an open event stream.
-async fn event(socket: &mut reqwest::Upgraded, kind: &str) -> Value {
+pub(crate) async fn event(socket: &mut reqwest::Upgraded, kind: &str) -> Value {
     use tokio::io::AsyncReadExt;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -1143,6 +1143,22 @@ async fn event(socket: &mut reqwest::Upgraded, kind: &str) -> Value {
     })
     .await
     .unwrap_or_else(|_| panic!("no {kind} event"))
+}
+
+/// The event stream of a signed-in client.
+pub(crate) async fn socket(api: &Api<'_>) -> reqwest::Upgraded {
+    let response = reqwest::Client::new()
+        .get(api.url("/v1/events/ws"))
+        .bearer_auth(api.session_token())
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", STANDARD.encode(b"the sample nonce"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 101);
+    response.upgrade().await.unwrap()
 }
 
 /// One device follows and controls another of the same account.
@@ -1174,18 +1190,7 @@ async fn players(alice: &Profile<'_>, device: &Profile<'_>, bob: &Profile<'_>, s
     };
     send(&bob.api, json!({"command":"pause"}), 404).await;
     send(&device.api, json!({"command":"volume","level":2.0}), 400).await;
-    let response = reqwest::Client::new()
-        .get(alice.api.url("/v1/events/ws"))
-        .bearer_auth(alice.api.session_token())
-        .header("connection", "Upgrade")
-        .header("upgrade", "websocket")
-        .header("sec-websocket-version", "13")
-        .header("sec-websocket-key", STANDARD.encode(b"the sample nonce"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 101);
-    let mut socket = response.upgrade().await.unwrap();
+    let mut socket = socket(&alice.api).await;
     assert_eq!(
         event(&mut socket, "players").await["players"]
             .as_array()

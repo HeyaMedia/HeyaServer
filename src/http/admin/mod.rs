@@ -164,6 +164,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminSelectLookup"
             | "adminQueueSonic"
             | "adminStopPlayback"
+            | "adminCommandPlayback"
             | "adminLibraryIssues"
             | "adminMissingFiles"
             | "adminRemoveMissingFiles"
@@ -192,6 +193,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
         "adminRetryLookup" => &["not_retryable", "enrichment_disabled"],
         "adminSelectLookup" => &["invalid_candidate", "enrichment_disabled"],
         "adminRunTask" => &["task_active"],
+        "adminCommandPlayback" => &["player_unreachable"],
         "adminRemoveMissingFiles" => &[
             "scan_active",
             "library_folder_unavailable",
