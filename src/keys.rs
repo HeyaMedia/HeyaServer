@@ -70,6 +70,8 @@ pub(crate) enum ValueKind {
     VideoJobs,
     VideoEngine,
     SonicTracks,
+    MinuteOfDay,
+    WorkQueues,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +101,10 @@ impl<'name> Key<'name> {
             (Server, "video_prepare") => Choice(&["on_demand", "all"]),
             (Server, "online_markers") => Bool,
             (Server, "sonic_tracks") => SonicTracks,
+            (Server, "work_hours_enabled") => Bool,
+            (Server, "work_hours_start" | "work_hours_end") => MinuteOfDay,
+            (Server, "work_hours_queues" | "work_hours_held") => WorkQueues,
+            (Server, "work_hours_applied") => Text,
             (Account, name) => account_kind(name).ok_or(unknown)?,
             (
                 Library,
@@ -614,6 +620,13 @@ impl ValueKind {
                 .then_some(raw)?,
             ),
             Self::SonicTracks => Unsigned(positive_integer(raw, 8)?),
+            Self::MinuteOfDay => Unsigned(raw.parse().ok().filter(|minute| *minute < 1440)?),
+            // A comma-separated list of the queues that work hours can cover.
+            Self::WorkQueues => Text(
+                raw.split(',')
+                    .all(|name| crate::scheduler::window::QUEUES.contains(&name))
+                    .then_some(raw)?,
+            ),
         })
     }
 }

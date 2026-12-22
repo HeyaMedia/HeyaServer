@@ -8,7 +8,7 @@ Send the session token in the `Authorization: Bearer` header. The server selects
 
 ### Sessions
 
-`GET /v1/sessions` returns the account's active sessions, newest first. Each row has the following fields.
+`GET /v1/sessions` returns the account's active sign-ins, newest first. It omits [API tokens](#api-tokens). Each row has the following fields.
 
 | Field | Value |
 | --- | --- |
@@ -19,6 +19,49 @@ Send the session token in the `Authorization: Bearer` header. The server selects
 | `valid_tickets` | Count of unexpired file tickets attached to the session |
 
 `DELETE /v1/sessions/{id}` revokes an owned session and its file tickets. It returns HTTP 204. Revoking the current session signs out the calling device.
+
+`DELETE /v1/sessions/others` revokes every other sign-in. API tokens stay valid.
+
+`PUT /v1/account/password` accepts `current_password`, `password`, and optional `revoke_api_tokens`.
+It ends your other sign-ins. Set `revoke_api_tokens` to `true` to revoke your API tokens too. The default is `false`.
+
+### API tokens
+
+A personal API token lets a script or tool use your account without your password.
+Send it as a bearer token, like a session token. The server stores only its digest.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/account/tokens` | Lists your live tokens, newest first |
+| `POST /v1/account/tokens` | Creates a token from `name` and optional `days`. Returns HTTP 201. |
+| `DELETE /v1/account/tokens/{id}` | Revokes a token and its file tickets. Returns HTTP 204. |
+
+The server removes surrounding spaces from `name`. The name must have 1 to 80 characters.
+Set `days` from 1 to 3650. If you omit `days` or send `null`, the token does not expire.
+An account can have 50 live tokens.
+
+Each token object has the following fields.
+
+| Field | Value |
+| --- | --- |
+| `id` | Token identifier |
+| `name` | Token name |
+| `created_at` | UTC timestamp |
+| `last_used_at` | UTC timestamp, or `null` before the first use. Updates occur at most once a minute. |
+| `expires_at` | UTC timestamp, or `null` for a token without expiry |
+
+The `POST` response also has `token`. No later request returns this secret.
+
+A token has the library grants and administrator role of its account.
+The following requests require a password sign-in and refuse a token with `403 sign_in_required`:
+
+- All `/v1/account/tokens` requests and `PUT /v1/account/password`
+- `GET /v1/sessions` and every `DELETE` under `/v1/sessions`
+- All `/v1/admin/users` and `/v1/admin/sessions` requests
+
+A token ends when it expires or when someone revokes it.
+An administrator password reset, role change, account disablement, or account deletion also ends it.
+The `heya user password`, `promote`, and `disable` commands have the same effect.
 
 ### Sections
 
@@ -328,6 +371,8 @@ Send `utc_offset` in minutes, so days and hours follow the reader's clock.
 | `400 invalid_input` | Invalid key, value, limit, cursor, or operation list |
 | `400 invalid_name` | A collection name is empty, reserved, contains a control character, or exceeds its limit |
 | `401 invalid_session` | Missing, expired, or revoked session |
+| `403 sign_in_required` | An API token made a request that requires a password sign-in |
+| `409 token_limit` | The account already has 50 live API tokens |
 | `404 not_found` | A supplied media reference is unavailable, outside the user's grants, or unrelated to its parent |
 | `404 not_found` | A session selected for revocation is absent or belongs to another account |
 | `409 conflict` | The revision or an operation target changed. Review the current state before retrying. |

@@ -1,5 +1,5 @@
 use super::*;
-use crate::scheduler;
+use crate::scheduler::{self, window};
 use riverqueue::{Client, database::begin_postgres};
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
@@ -18,6 +18,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminPauseQueue")
                     .summary("Pause or resume fetching jobs from one queue")
                     .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/work-hours",
+            get_with(work_hours, |op| {
+                admin(op, "adminWorkHours")
+                    .summary("Read the work hours and the queues that they hold")
+                    .response::<200, Json<WorkHours>>()
+            })
+            .put_with(set_work_hours, |op| {
+                admin(op, "adminSetWorkHours")
+                    .summary("Choose when heavy background work runs")
+                    .response::<200, Json<WorkHours>>()
             }),
         )
         .api_route(
@@ -287,6 +300,10 @@ async fn pause(
     }
     let jobs = client(&pool)?;
     let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
+    // Work hours must not resume or forget what an administrator chose.
+    window::release(&mut tx, &name)
+        .await
+        .map_err(ApiError::unavailable)?;
     sqlx::query("SELECT name FROM river_queue WHERE name=$1 FOR UPDATE")
         .bind(&name)
         .fetch_one(&mut *tx)
@@ -309,6 +326,107 @@ async fn pause(
     audit(&mut tx, &actor, action, name).await?;
     tx.commit().await.map_err(ApiError::unavailable)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, JsonSchema)]
+struct WorkHours {
+    enabled: bool,
+    /// Minutes after midnight UTC, from 0 to 1439. Work starts at this time.
+    start: u16,
+    /// Minutes after midnight UTC, from 0 to 1439. Work stops at this time.
+    end: u16,
+    /// The queues that the server holds outside the work hours.
+    #[schemars(extend("items" = {"type":"string","enum":["sonic","markers","audio_preparation","video_preparation"]}))]
+    queues: Vec<String>,
+    /// True inside the work hours, and always while they are off.
+    open: bool,
+    /// The queues that work hours paused and will resume.
+    held: Vec<String>,
+    /// The next time the window opens or closes. Null while off.
+    next_change: Option<crate::Timestamp>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetWorkHours {
+    enabled: bool,
+    /// Minutes after midnight UTC, from 0 to 1439.
+    start: i64,
+    /// Minutes after midnight UTC, from 0 to 1439. Not equal to `start`. An
+    /// earlier time than `start` crosses midnight.
+    end: i64,
+    /// At least one of `sonic`, `markers`, `audio_preparation` and
+    /// `video_preparation`.
+    queues: Vec<String>,
+}
+
+async fn work_hours_report(conn: &mut PgConnection) -> Result<WorkHours> {
+    let now = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let state = window::state(conn, now).await?;
+    let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect();
+    Ok(WorkHours {
+        enabled: state.settings.enabled,
+        start: state.settings.start,
+        end: state.settings.end,
+        queues: owned(state.settings.queues),
+        open: state.open,
+        held: owned(state.held),
+        next_change: state.next_change,
+    })
+}
+
+async fn work_hours(_: Admin, State(pool): State<PgPool>) -> Result<Json<WorkHours>> {
+    let mut conn = pool.acquire().await?;
+    Ok(Json(work_hours_report(&mut conn).await?))
+}
+
+async fn set_work_hours(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<SetWorkHours>,
+) -> Result<Json<WorkHours>> {
+    let minute = |value: i64| {
+        u16::try_from(value)
+            .ok()
+            .filter(|minute| *minute < 1440)
+            .ok_or_else(invalid)
+    };
+    let (start, end) = (minute(data.start)?, minute(data.end)?);
+    let known = |name: &String| window::QUEUES.contains(&name.as_str());
+    if start == end || data.queues.is_empty() || !data.queues.iter().all(known) {
+        return Err(invalid());
+    }
+    let settings = window::Settings {
+        enabled: data.enabled,
+        start,
+        end,
+        queues: window::QUEUES
+            .into_iter()
+            .filter(|queue| data.queues.iter().any(|name| name == queue))
+            .collect(),
+    };
+    let jobs = client(&pool)?;
+    let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
+    window::save(&mut tx, &settings)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let now = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    window::apply(&mut tx, &jobs, now)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let subject = format!(
+        "enabled={} start={start} end={end} queues={}",
+        settings.enabled,
+        settings.queues.join(",")
+    );
+    audit(&mut tx, &actor, "work_hours.configured", subject).await?;
+    let report = work_hours_report(&mut tx).await?;
+    tx.commit().await.map_err(ApiError::unavailable)?;
+    Ok(Json(report))
 }
 
 #[derive(Default, Deserialize, JsonSchema)]

@@ -216,6 +216,13 @@ impl<'a> Api<'a> {
         }
     }
 
+    /// A client that sends a bearer token it already holds.
+    pub fn bearer(service: &'a Service, running: &'a RunningService, token: &str) -> Self {
+        let mut api = Self::public(service, running);
+        api.token = token.into();
+        api
+    }
+
     pub async fn login(
         service: &'a Service,
         running: &'a RunningService,

@@ -1,5 +1,6 @@
 //! The scheduler publishes jobs to River. Workers can run in another process.
 mod tasks;
+pub(crate) mod window;
 
 use std::time::Duration;
 
@@ -24,7 +25,11 @@ pub(crate) struct Task {
 #[derive(Subcommand)]
 pub enum Command {
     /// Dispatch due schedules once, then exit.
-    Once,
+    Once {
+        /// Evaluate work hours at this time. Used by tests.
+        #[arg(long, hide = true)]
+        at: Option<crate::Timestamp>,
+    },
     /// Print schedules, their next run and latest result.
     List,
     /// Show the last 50 dispatches.
@@ -174,8 +179,8 @@ pub async fn command(pool: &PgPool, command: Command) -> Result<()> {
             .await?;
             crate::cli::json(&rows)
         }
-        Command::Once => dispatch(pool, None).await,
-        Command::Run { name } => dispatch(pool, Some(&name)).await,
+        Command::Once { at } => dispatch(pool, None, at).await,
+        Command::Run { name } => dispatch(pool, Some(&name), None).await,
         Command::Set { name, expression } => enable(pool, &name, Some(expression)).await,
         Command::Resume { name } => enable(pool, &name, None).await,
         Command::Pause { name } => {
@@ -194,9 +199,12 @@ async fn enable(pool: &PgPool, name: &str, expression: Option<String>) -> Result
     Ok(())
 }
 
-async fn dispatch(pool: &PgPool, manual: Option<&str>) -> Result<()> {
+async fn dispatch(pool: &PgPool, manual: Option<&str>, at: Option<crate::Timestamp>) -> Result<()> {
     let jobs = Client::builder(pool.clone()).build()?;
     let count = tick(pool, &jobs, manual).await?.len();
+    if manual.is_none() {
+        window::tick(pool, &jobs, at).await?;
+    }
     ensure!(
         manual.is_none() || count == 1,
         "unknown task or already queued"
@@ -221,6 +229,9 @@ pub async fn run(pool: PgPool, stop: CancellationToken) -> Result<()> {
         if let Err(error) = tick(&pool, &jobs, None).await {
             tracing::error!(%error, "could not enqueue scheduled tasks");
         }
+        if let Err(error) = window::tick(&pool, &jobs, None).await {
+            tracing::error!(%error, "could not apply work hours");
+        }
     }
 }
 
@@ -236,14 +247,8 @@ pub(crate) async fn tick_in(
     jobs: &Client,
     manual: Option<&str>,
 ) -> Result<Vec<i64>> {
-    // Serialize the short dispatch transaction across cron replicas. Read the
-    // previous run in a new statement after acquiring the lock.
-    let locked: bool = sqlx::query_scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtextextended('heya.scheduler.dispatch',0))",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-    if !locked {
+    // Read the previous run in a new statement after acquiring the lock.
+    if !lock_dispatch(tx).await? {
         return Ok(Vec::new());
     }
     let keys: Vec<_> = TASKS.iter().flat_map(|t| [t.1, t.2]).collect();
@@ -306,6 +311,16 @@ pub(crate) async fn tick_in(
         }
     }
     Ok(ids)
+}
+
+/// Serialize the short scheduler transactions across cron replicas. False when
+/// another one holds the lock.
+async fn lock_dispatch(conn: &mut sqlx::PgConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('heya.scheduler.dispatch',0))",
+    )
+    .fetch_one(conn)
+    .await
 }
 
 /// Queue one database vacuum. `None` while another one waits or runs.

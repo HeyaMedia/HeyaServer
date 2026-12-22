@@ -190,6 +190,36 @@ Use `reading.restart` for restart availability. `reading.sections` excludes the 
 Each list holds up to 100 entries. `date` is the day where the episode is first shown. `airs_at` is set when the exact time is known.
 `started` is true when the account has progress in the series. Resolve `series_id` with `POST /v1/browse/resolve` for artwork.
 
+### Music by contributor and work
+
+These routes read the credits of available albums and tracks in granted libraries. A contributor does not need a local artist.
+
+| Request | Answer |
+| --- | --- |
+| `GET /v1/music/credits` | `roles` with a `role` and `people` count, and the number of titled `works` |
+| `GET /v1/music/people?role=composer` | `people` with a role, plus `total` and `next` |
+| `GET /v1/music/person?key=KEY` | Name, `roles`, `album_ids`, one page of `track_ids` and `next` |
+| `GET /v1/music/works` | `works`, plus `total` and `next` |
+| `GET /v1/music/work?key=KEY` | Title, `composers` and the tracks of each album in `recordings` |
+
+A person `key` is `mbid:ID` with a MusicBrainz ID, or else `name:` with the lowercase name.
+A name without an ID counts under an ID when the visible credits give that name exactly one.
+A key with such a name returns the `mbid:` key. Two different IDs never merge.
+A work without an ID is identified by its title and its composers. Treat a work key as opaque.
+Send each key as a percent-encoded query value.
+
+`people` accepts `q` for part of a name, `sort=name` or `sort=tracks`, `limit` and `offset`.
+`works` accepts `q` for part of a title, a person key in `composer`, `limit` and `offset`.
+`person` accepts `role`, which limits `album_ids` and `track_ids`. Its `roles` list stays complete.
+Pages default to 60 entries and accept up to 200.
+
+`album_ids` starts with the newest release and holds at most 500 albums.
+`track_ids` follows that album order, then disc and track.
+Work tracks follow the movement number, then disc and track.
+`works` omits works that have no title. `artist_id` is set only for a local artist that the account can see.
+A malformed key returns `400`. An unknown or inaccessible key returns `404`.
+Resolve album and track IDs with `POST /v1/browse/resolve`.
+
 ### Podcasts and radio
 
 Add `browse=true` to the first page of `GET /v1/podcasts` or `GET /v1/radio`.

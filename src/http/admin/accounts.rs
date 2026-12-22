@@ -32,7 +32,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/sessions",
             get_with(sessions, |op| {
                 admin(op, "adminSessions")
-                    .summary("Inspect unexpired sign-ins across accounts")
+                    .summary("Inspect unexpired sign-ins and API tokens across accounts")
                     .response::<200, Json<Vec<SignIn>>>()
             }),
         )
@@ -40,7 +40,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/sessions/{id}",
             delete_with(revoke, |op| {
                 admin(op, "adminRevokeSession")
-                    .summary("Revoke one session and its file tickets")
+                    .summary("Revoke one sign-in or API token and its file tickets")
                     .response::<204, ()>()
             }),
         )
@@ -56,10 +56,10 @@ struct User {
     sessions: i64,
 }
 
-async fn users(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
+async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
     Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
-        (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND revoked_at IS NULL AND expires_at>now()) sessions
+        (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions
         FROM accounts a ORDER BY username").fetch_all(&pool).await?))
 }
 
@@ -90,7 +90,7 @@ async fn password_hash(password: String) -> Result<String> {
 }
 
 async fn create(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Json(input): Json<NewUser>,
 ) -> Result<(StatusCode, Json<Created>)> {
@@ -128,7 +128,7 @@ struct Change {
 }
 
 async fn change(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Json(input): Json<Change>,
@@ -223,7 +223,7 @@ async fn check_actor(tx: &mut PgConnection, actor: &Admin) -> Result<()> {
 }
 
 async fn remove(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<StatusCode> {
@@ -249,12 +249,17 @@ struct SignIn {
     username: String,
     current: bool,
     created_at: crate::Timestamp,
+    /// The year 9999 when an API token does not expire.
     expires_at: crate::Timestamp,
     valid_tickets: i64,
+    api_token: bool,
 }
 
-async fn sessions(actor: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<SignIn>>> {
-    Ok(Json(sqlx::query_as("SELECT s.id,s.device_name AS client_name,s.account_id user_id,a.username,s.id=$1 AS current,s.created_at,s.expires_at,
+async fn sessions(
+    AccountAdmin(actor): AccountAdmin,
+    State(pool): State<PgPool>,
+) -> Result<Json<Vec<SignIn>>> {
+    Ok(Json(sqlx::query_as("SELECT s.id,s.device_name AS client_name,s.account_id user_id,a.username,s.id=$1 AS current,s.created_at,s.expires_at,s.api_token,
         (SELECT count(*) FROM playback_sessions t WHERE t.account_session_id=s.id AND t.expires_at>now()) valid_tickets
         FROM account_sessions s JOIN accounts a ON a.id=s.account_id
         WHERE s.revoked_at IS NULL AND s.expires_at>now() ORDER BY s.created_at DESC")
@@ -262,7 +267,7 @@ async fn sessions(actor: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<S
 }
 
 async fn revoke(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<StatusCode> {

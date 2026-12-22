@@ -2,6 +2,8 @@
 
 #[path = "service/admin.rs"]
 mod admin;
+#[path = "service/api_tokens.rs"]
+mod api_tokens;
 #[path = "service/artwork.rs"]
 mod artwork;
 #[path = "service/browse.rs"]
@@ -25,6 +27,8 @@ mod library;
 mod listen;
 #[path = "service/markers.rs"]
 mod markers;
+#[path = "service/music_people.rs"]
+mod music_people;
 #[path = "service/play_audio.rs"]
 mod play_audio;
 #[path = "service/play_intent.rs"]
@@ -64,3 +68,5 @@ mod support;
 mod upcoming;
 #[path = "service/video_progress.rs"]
 mod video_progress;
+#[path = "service/work_hours.rs"]
+mod work_hours;

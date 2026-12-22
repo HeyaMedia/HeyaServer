@@ -160,6 +160,33 @@ The [scanner reference](library.md) covers file inspection and the effects of ea
 | `POST /metadata/{id}/retry` | Resubmits the original evidence for a failed or unresolved item in an enabled library |
 | `POST /metadata/{id}/select` | Accepts `{"choice":"UUID"}` from the current candidate list for that item |
 
+### Work hours
+
+Work hours limit heavy background work to a daily window. Outside the window, the server holds the covered queues.
+Work hours are off by default.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /work-hours` | Returns `enabled`, `start`, `end`, `queues`, `open`, `held`, and `next_change` |
+| `PUT /work-hours` | Accepts `enabled`, `start`, `end`, and `queues`. Applies them, then returns the same object. |
+
+`start` and `end` are minutes after midnight UTC, from 0 to 1439. They must differ.
+The window includes `start` and excludes `end`. If `end` is earlier than `start`, the window crosses midnight.
+`queues` lists at least one of `sonic`, `markers`, `audio_preparation`, and `video_preparation`.
+The defaults are `start` 60, `end` 420, and all four queues.
+Invalid values return HTTP 400 with `invalid_input`.
+`open` is true inside the window and while work hours are off. `next_change` is null while they are off.
+
+The scheduler checks the window every 10 seconds, so run it with `--cron` or the `cron` role.
+At closing, it pauses each covered queue that is not paused, and lists it in `held`.
+It resumes only the held queues: at opening, when work hours are turned off, or when a queue is no longer covered.
+A queue that you paused stays paused. A queue that you resume outside the window runs until the next closing.
+A pause or resume through `PUT /queues/{name}` removes the queue from `held`.
+Running jobs finish. A job that a person requests waits in its queue until the window opens.
+
+The server keeps these values in `config` rows without an account:
+`work_hours_enabled`, `work_hours_start`, `work_hours_end`, `work_hours_queues`, `work_hours_held`, and `work_hours_applied`.
+
 For a metadata choice, use `candidate` if present.
 This private provider token expires after 15 minutes.
 When `candidate` is null, use the catalog `id`.
@@ -184,14 +211,15 @@ An empty queue alone cannot establish successful synchronization.
 
 | Request | Behavior |
 | --- | --- |
-| `GET /users` | Lists users, roles, enabled flags, library grants, and active session counts |
+| `GET /users` | Lists users, roles, enabled flags, library grants, and active sign-in counts |
 | `POST /users` | Creates a standard account with `username` and `password`. It starts with no grants. |
 | `PATCH /users/{id}` | Accepts `admin`, `enabled`, `password`, and `library_ids`. An explicit list replaces all grants. |
 | `DELETE /users/{id}` | Deletes another account, grants, sessions, tickets and saved progress |
-| `GET /sessions` | Lists unexpired sign-ins, optional client names, public IDs, timestamps, and ticket counts |
-| `DELETE /sessions/{id}` | Revokes one session and its file tickets |
+| `GET /sessions` | Lists unexpired sign-ins and API tokens. `api_token` marks a token. |
+| `DELETE /sessions/{id}` | Revokes one sign-in or API token and its file tickets |
 
-A role change, password reset, or account disablement revokes existing sessions.
+A role change, password reset, or account disablement revokes existing sessions and [API tokens](profile.md#api-tokens).
+These routes require a password sign-in.
 An administrator cannot delete, disable, or demote their own account through HTTP.
 
 ## Defaults

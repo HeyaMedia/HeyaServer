@@ -123,7 +123,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
     .await?;
     let counts = sqlx::query_as(
         "SELECT (SELECT count(*) FROM accounts) users,
-                (SELECT count(*) FROM account_sessions WHERE revoked_at IS NULL AND expires_at>now()) sessions,
+                (SELECT count(*) FROM account_sessions WHERE NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
                 (SELECT count(*) FROM river_job WHERE kind='library_scan' AND state='running') running_scans,
                 (SELECT count(*) FROM task_runs WHERE task='library_scan' AND outcome='failed'
                    AND finished_at>now()-interval '1 day') failed_scans_24h",

@@ -20,6 +20,7 @@ mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;
 mod music_detail;
+mod music_people;
 mod recording;
 use aide::{
     OperationInput,
@@ -64,6 +65,22 @@ pub(super) struct Session {
     pub admin: bool,
     pub username: String,
     pub digest: Vec<u8>,
+    /// The bearer token is a personal API token, not a sign-in.
+    pub api_token: bool,
+}
+/// A session that came from a password sign-in. Take this, not [`Session`],
+/// for anything that manages credentials, so that an API token cannot.
+pub(super) struct SignedIn(pub Session);
+impl OperationInput for SignedIn {}
+impl FromRequestParts<PgPool> for SignedIn {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self, ApiError> {
+        let session = Session::from_request_parts(parts, pool).await?;
+        if session.api_token {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "sign_in_required"));
+        }
+        Ok(Self(session))
+    }
 }
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct Identity {
@@ -83,15 +100,16 @@ impl FromRequestParts<PgPool> for Session {
             return Err(unauthorized());
         }
         let digest = account::digest(token);
-        let (id, user, admin, username) = sqlx::query_as(
+        let (id, user, admin, username, api_token) = sqlx::query_as(
             "WITH active AS (
-                SELECT s.id,s.account_id,a.is_admin,a.username FROM account_sessions s
+                SELECT s.id,s.account_id,a.is_admin,a.username,s.api_token FROM account_sessions s
                 JOIN accounts a ON a.id=s.account_id
                 WHERE s.token_hash=$1 AND NOT a.disabled AND s.revoked_at IS NULL AND s.expires_at>now()
              ), seen AS (
                 UPDATE account_sessions s SET last_seen_at=now() FROM active
                 WHERE s.id=active.id AND s.revoked_at IS NULL
-                  AND (s.last_seen_at IS NULL OR s.last_seen_at < now() - interval '1 minute')
+                  AND (s.last_seen_at IS NULL OR s.last_seen_at < now() - interval '1 minute'
+                       OR (s.api_token AND s.last_seen_at = s.created_at))
              ) SELECT * FROM active",
         )
         .bind(&digest)
@@ -105,6 +123,7 @@ impl FromRequestParts<PgPool> for Session {
             admin,
             username,
             digest,
+            api_token,
         })
     }
 }
@@ -113,6 +132,11 @@ pub(super) fn protected(op: TransformOperation<'_>) -> TransformOperation<'_> {
     op.security_requirement("session")
         .response::<401, Json<Problem>>()
         .response::<404, Json<Problem>>()
+}
+
+/// [`protected`] for a route that takes [`SignedIn`].
+pub(super) fn signed_in(op: TransformOperation<'_>) -> TransformOperation<'_> {
+    super::admin::errors::<403>(protected(op), &["sign_in_required"])
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -131,7 +155,7 @@ async fn profile(session: Session) -> Json<Profile> {
 }
 
 pub fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().merge(browse::routes()).merge(artwork::routes())
+    ApiRouter::new().merge(browse::routes()).merge(artwork::routes()).merge(music_people::routes())
         .api_route("/v1/sessions",post_with(login,|op|{
             use super::admin::errors;
             let op=errors::<400>(op,&["invalid_input"]);
@@ -141,17 +165,17 @@ pub fn routes() -> ApiRouter<PgPool> {
         }))
         .api_route("/v1/sessions/current",get_with(profile,|op|protected(op).id("currentSession").tag("Sessions")
             .summary("Identify the signed-in user and server role").response::<200,Json<Profile>>()))
-        .api_route("/v1/sessions/current",delete_with(logout,|op|protected(op).id("logout").tag("Sessions")
+        .api_route("/v1/sessions/current",delete_with(logout,|op|signed_in(op).id("logout").tag("Sessions")
             .summary("Revoke this session and its file tickets").response::<204,()>()))
-        .api_route("/v1/sessions/others",delete_with(sign_out_others,|op|protected(op).id("signOutOtherSessions").tag("Sessions")
+        .api_route("/v1/sessions/others",delete_with(sign_out_others,|op|signed_in(op).id("signOutOtherSessions").tag("Sessions")
             .summary("Revoke every other session of this account and their file tickets").response::<200,Json<SignedOut>>()))
         .api_route("/v1/account/password",put_with(change_password,|op|{
             use super::admin::errors;
             let op=errors::<400>(protected(op),&["invalid_input"]);
-            let op=errors::<403>(op,&["wrong_password"]);
+            let op=errors::<403>(op,&["sign_in_required","wrong_password"]);
             let op=errors::<429>(op,&["busy"]);
             errors::<503>(op,&["service_unavailable"]).id("changeOwnPassword").tag("Sessions")
-                .summary("Change your own password and end your other sessions").response::<204,()>()
+                .summary("Change your own password and end your other sign-ins").response::<204,()>()
         }))
         .api_route("/v1/libraries",get_with(libraries,|op|protected(op).id("libraries").tag("Library")
             .summary("List libraries this user can read").response::<200,Json<Vec<Library>>>()))
@@ -283,10 +307,13 @@ fn password_slot() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
 struct PasswordChange {
     current_password: String,
     password: String,
+    /// Also revoke the personal API tokens of this account.
+    #[serde(default)]
+    revoke_api_tokens: bool,
 }
 
 async fn change_password(
-    session: Session,
+    SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
     Json(input): Json<PasswordChange>,
 ) -> Result<StatusCode, ApiError> {
@@ -298,6 +325,7 @@ async fn change_password(
         session.id,
         input.current_password,
         input.password,
+        input.revoke_api_tokens,
     )
     .await
     .map_err(ApiError::unavailable)?;
@@ -314,7 +342,7 @@ struct SignedOut {
 }
 
 async fn sign_out_others(
-    session: Session,
+    SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
 ) -> Result<Json<SignedOut>, ApiError> {
     let mut tx = pool.begin().await?;
@@ -323,6 +351,7 @@ async fn sign_out_others(
         account::Revoke::Others {
             user: session.user,
             keep: session.id,
+            tokens: false,
         },
     )
     .await?;
@@ -337,7 +366,10 @@ async fn sign_out_others(
     Ok(Json(SignedOut { revoked }))
 }
 
-async fn logout(session: Session, State(pool): State<PgPool>) -> Result<StatusCode, ApiError> {
+async fn logout(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+) -> Result<StatusCode, ApiError> {
     account::revoke(
         &pool,
         account::Revoke::One {

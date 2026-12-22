@@ -9,6 +9,7 @@ mod podcasts;
 mod preferences;
 mod queue;
 mod sessions;
+mod tokens;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -30,7 +31,7 @@ use uuid::Uuid;
 
 use super::{
     ApiError, Problem,
-    client::{Identity, Session, hidden, protected},
+    client::{Identity, Session, hidden, protected, signed_in},
     openapi::text_media_type,
 };
 use entry::Section;
@@ -43,20 +44,50 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/sessions",
             get_with(sessions::list, |op| {
-                protected(op)
+                signed_in(op)
                     .id("listOwnSessions")
                     .tag("Sessions")
-                    .summary("List the current account's active sessions")
+                    .summary("List the current account's active sign-ins")
                     .response::<200, Json<Vec<sessions::DeviceSession>>>()
             }),
         )
         .api_route(
             "/v1/sessions/{id}",
             delete_with(sessions::revoke, |op| {
-                protected(op)
+                signed_in(op)
                     .id("revokeOwnSession")
                     .tag("Sessions")
                     .summary("Revoke one session of the current account and its file tickets")
+                    .response::<204, ()>()
+                    .response::<400, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/account/tokens",
+            get_with(tokens::list, |op| {
+                signed_in(op)
+                    .id("listApiTokens")
+                    .tag("Sessions")
+                    .summary("List the current account's personal API tokens")
+                    .response::<200, Json<Vec<tokens::ApiToken>>>()
+            })
+            .post_with(tokens::create, |op| {
+                use super::admin::errors;
+                let op = errors::<400>(signed_in(op), &["invalid_input"]);
+                errors::<409>(op, &["token_limit"])
+                    .id("createApiToken")
+                    .tag("Sessions")
+                    .summary("Create a personal API token and return its secret once")
+                    .response::<201, Json<tokens::CreatedApiToken>>()
+            }),
+        )
+        .api_route(
+            "/v1/account/tokens/{id}",
+            delete_with(tokens::revoke, |op| {
+                signed_in(op)
+                    .id("revokeApiToken")
+                    .tag("Sessions")
+                    .summary("Revoke one API token of the current account and its file tickets")
                     .response::<204, ()>()
                     .response::<400, Json<Problem>>()
             }),

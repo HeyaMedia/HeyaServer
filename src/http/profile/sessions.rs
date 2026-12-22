@@ -8,7 +8,8 @@ use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{ApiError, Identity, Session};
+use super::{ApiError, Identity};
+use crate::http::client::SignedIn;
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 pub(super) struct DeviceSession {
@@ -21,7 +22,7 @@ pub(super) struct DeviceSession {
 }
 
 pub(super) async fn list(
-    session: Session,
+    SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<DeviceSession>>, ApiError> {
     Ok(Json(
@@ -30,7 +31,8 @@ pub(super) async fn list(
                 (SELECT count(*) FROM playback_sessions t
                  WHERE t.account_session_id = s.id AND t.expires_at > now()) AS valid_tickets
              FROM account_sessions s
-             WHERE s.account_id = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
+             WHERE s.account_id = $1 AND NOT s.api_token AND s.revoked_at IS NULL
+               AND s.expires_at > now()
              ORDER BY s.created_at DESC, s.id",
         )
         .bind(session.user)
@@ -41,13 +43,13 @@ pub(super) async fn list(
 }
 
 pub(super) async fn revoke(
-    session: Session,
+    SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<StatusCode, ApiError> {
-    let target = crate::account::Revoke::One {
+    let target = crate::account::Revoke::SignIn {
         id,
-        owner: Some(session.user),
+        user: session.user,
     };
     if crate::account::revoke(&pool, target).await? == 0 {
         return Err(sqlx::Error::RowNotFound.into());

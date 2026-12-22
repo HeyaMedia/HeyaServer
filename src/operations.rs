@@ -14,11 +14,11 @@ use crate::{account, cli, db, diagnostics, storage};
 
 #[derive(Subcommand)]
 pub enum Session {
-    /// Show active sign-ins for one account without bearer tokens.
+    /// Show active sign-ins and API tokens for one account without bearer tokens.
     List { name: String },
-    /// End one sign-in and its playback tickets by session ID.
+    /// End one sign-in or API token and its playback tickets by session ID.
     Revoke { id: Uuid },
-    /// End every sign-in for an account without changing its password.
+    /// End every sign-in and API token for an account without changing its password.
     RevokeAll { name: String },
 }
 
@@ -33,9 +33,10 @@ pub async fn sessions(pool: &PgPool, action: Session) -> Result<()> {
                 created_at: crate::Timestamp,
                 last_seen_at: crate::Timestamp,
                 expires_at: crate::Timestamp,
+                api_token: bool,
             }
             let rows = sqlx::query_as::<_, SignIn>(
-                "SELECT s.id,s.device_name AS client,s.created_at,s.last_seen_at,s.expires_at
+                "SELECT s.id,s.device_name AS client,s.created_at,s.last_seen_at,s.expires_at,s.api_token
                  FROM account_sessions s JOIN accounts a ON a.id=s.account_id
                  WHERE a.username=$1 AND s.revoked_at IS NULL AND s.expires_at>now()
                  ORDER BY s.created_at DESC",

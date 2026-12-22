@@ -37,7 +37,7 @@ Use one scheduler. Give every worker the same read-only media paths and access t
 | `heya user list` | Show local accounts and grants. Keep the output private. |
 | `heya user grant NAME LIBRARY` | Allow one account to read a library. |
 | `heya user revoke NAME LIBRARY` | Remove access and outstanding tickets for that library. |
-| `heya session list NAME` | Show active session IDs, client labels and dates. Treat this as private account data. |
+| `heya session list NAME` | Show active session and API token IDs, names and dates. Treat this as private account data. |
 | `heya session revoke ID` | End one sign-in and its linked tickets. |
 | `heya session revoke-all NAME` | End existing sign-ins. Use `heya user disable NAME` to prevent new ones. |
 | `heya user password NAME` | Change the password privately and revoke existing sessions. |

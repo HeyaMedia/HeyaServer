@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::{
     ApiError, Problem,
-    client::{Identity, Session, hidden},
+    client::{Identity, Session, SignedIn, hidden},
 };
 
 pub(super) use system::record_load;
@@ -47,6 +47,22 @@ impl FromRequestParts<PgPool> for Admin {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "admin_required"));
         }
         Ok(Self(session))
+    }
+}
+
+/// An administrator with a password sign-in. Every account and session route
+/// takes this, so that an API token cannot manage accounts.
+struct AccountAdmin(Admin);
+
+impl OperationInput for AccountAdmin {}
+impl FromRequestParts<PgPool> for AccountAdmin {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self> {
+        let SignedIn(session) = SignedIn::from_request_parts(parts, pool).await?;
+        if !session.admin {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "admin_required"));
+        }
+        Ok(Self(Admin(session)))
     }
 }
 
@@ -79,6 +95,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
         op,
         match id {
             "adminAddLibrary" | "adminConfigureLibrary" => &["admin_required", "root_not_allowed"],
+            "adminUsers" | "adminCreateUser" | "adminChangeUser" | "adminDeleteUser"
+            | "adminSessions" | "adminRevokeSession" => &["admin_required", "sign_in_required"],
             _ => &["admin_required"],
         },
     );
@@ -110,6 +128,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminMusicAnalysis"
             | "adminMarkers"
             | "adminDownloadModels"
+            | "adminWorkHours"
     ) {
         op = errors::<400>(
             op,

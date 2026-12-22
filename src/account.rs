@@ -19,9 +19,9 @@ pub enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Make an existing user an administrator and revoke old sessions.
+    /// Make an existing user an administrator and revoke old sessions and API tokens.
     Promote { name: String },
-    /// Change the password and revoke every session for this account.
+    /// Change the password and revoke every session and API token for this account.
     Password {
         name: String,
         #[arg(long)]
@@ -31,7 +31,7 @@ pub enum Command {
     Grant { name: String, library: String },
     /// Remove access immediately, including outstanding file tickets.
     Revoke { name: String, library: String },
-    /// Disable sign-in and revoke all sessions.
+    /// Disable sign-in and revoke all sessions and API tokens.
     Disable { name: String },
     /// Allow sign-in again.
     Enable { name: String },
@@ -74,29 +74,41 @@ fn read_hash(stdin: bool) -> Result<String> {
 /// A single session may be scoped to its owner. Only administrators and the
 /// local CLI may revoke another account's session.
 pub(crate) enum Revoke {
+    /// Every sign-in and API token of the account.
     All(Uuid),
-    One {
-        id: Uuid,
-        owner: Option<Uuid>,
-    },
-    /// Every session of the account except the one in use.
+    /// One sign-in or API token.
+    One { id: Uuid, owner: Option<Uuid> },
+    /// One sign-in of this account. An API token does not match.
+    SignIn { id: Uuid, user: Uuid },
+    /// One live API token of this account. A sign-in does not match.
+    Token { id: Uuid, user: Uuid },
+    /// Every sign-in of the account except the one in use, and the API tokens
+    /// only when `tokens` is set.
     Others {
         user: Uuid,
         keep: Uuid,
+        tokens: bool,
     },
 }
 
 pub(crate) async fn revoke<'e>(db: impl sqlx::PgExecutor<'e>, target: Revoke) -> sqlx::Result<i64> {
-    let (owner, session, keep) = match target {
-        Revoke::All(user) => (Some(user), None, None),
-        Revoke::One { id, owner } => (owner, Some(id), None),
-        Revoke::Others { user, keep } => (Some(user), None, Some(keep)),
+    // `token` limits the match to API tokens (true) or sign-ins (false).
+    let (owner, session, keep, token) = match target {
+        Revoke::All(user) => (Some(user), None, None, None),
+        Revoke::One { id, owner } => (owner, Some(id), None, None),
+        Revoke::SignIn { id, user } => (Some(user), Some(id), None, Some(false)),
+        Revoke::Token { id, user } => (Some(user), Some(id), None, Some(true)),
+        Revoke::Others { user, keep, tokens } => {
+            (Some(user), None, Some(keep), (!tokens).then_some(false))
+        }
     };
     sqlx::query_scalar(
         "WITH revoked AS (
              UPDATE account_sessions SET revoked_at=clock_timestamp()
              WHERE ($1::uuid IS NULL OR account_id=$1) AND ($2::uuid IS NULL OR id=$2)
-               AND ($3::uuid IS NULL OR id<>$3) AND revoked_at IS NULL RETURNING id
+               AND ($3::uuid IS NULL OR id<>$3) AND revoked_at IS NULL
+               AND ($4::boolean IS NULL OR api_token=$4)
+               AND ($4::boolean IS NOT TRUE OR expires_at>clock_timestamp()) RETURNING id
          ), discarded AS (
              DELETE FROM playback_sessions p USING revoked r WHERE p.account_session_id=r.id
          ) SELECT count(*) FROM revoked",
@@ -104,6 +116,7 @@ pub(crate) async fn revoke<'e>(db: impl sqlx::PgExecutor<'e>, target: Revoke) ->
     .bind(owner)
     .bind(session)
     .bind(keep)
+    .bind(token)
     .fetch_one(db)
     .await
 }
@@ -240,14 +253,16 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
     Ok(())
 }
 
-/// Change an account's own password and end its other sessions. `false` when
-/// the current password is wrong or the account changed during the request.
+/// Change an account's own password and end its other sign-ins, and its API
+/// tokens if asked. `false` when the current password is wrong or the account
+/// changed during the request.
 pub(crate) async fn change_password(
     pool: &PgPool,
     user: Uuid,
     session: Uuid,
     current: String,
     new: String,
+    revoke_api_tokens: bool,
 ) -> Result<bool> {
     if current.len() > MAX_PASSWORD_BYTES {
         return Ok(false);
@@ -287,6 +302,7 @@ pub(crate) async fn change_password(
         Revoke::Others {
             user,
             keep: session,
+            tokens: revoke_api_tokens,
         },
     )
     .await?;
