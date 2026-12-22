@@ -844,7 +844,10 @@ async fn bind(
     }
     // Put the earlier state back. The ordinary refresh does not retry an
     // unbound record, so this lane does.
-    let refused = now == "failed" || problem.as_deref() == Some("binding_conflict");
+    let refused = now == "failed"
+        || problem
+            .as_deref()
+            .is_some_and(|code| code == "binding_conflict" || code.starts_with("store_"));
     if created {
         sqlx::query(
             "DELETE FROM entity_metadata WHERE entity_id=$1 AND provider_entity_key IS NULL

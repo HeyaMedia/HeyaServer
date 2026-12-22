@@ -1,5 +1,6 @@
 //! Local directories, including shares that the operator mounts.
 use std::{
+    collections::{HashMap, hash_map::Entry as Slot},
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -241,12 +242,18 @@ impl Local {
             root.is_dir() && root.canonicalize()? == *root,
             "library root is offline or changed"
         );
+        // A mount that ignores case, such as a macOS SMB mount of a server
+        // that does not, lists both "Album" and "ALBUM" and opens one folder
+        // for both. Take the first spelling; the other would change under us.
+        let mut spellings = HashMap::new();
         for item in WalkDir::new(root)
             .follow_links(false)
             .follow_root_links(false)
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|e| e.depth() == 0 || visible(e.file_name()))
+            .filter_entry(|e| {
+                e.depth() == 0 || visible(e.file_name()) && !alias(&mut spellings, e.path())
+            })
         {
             ensure!(!cancelled.is_cancelled(), "library scan cancelled");
             let item = item.context("incomplete directory walk")?;
@@ -288,6 +295,28 @@ impl Local {
             )?;
         }
         Ok(())
+    }
+}
+
+// True when this path only differs in case from an earlier one and names the
+// same file. Storage that keeps both spellings apart gives them their own inode.
+fn alias(spellings: &mut HashMap<String, PathBuf>, path: &Path) -> bool {
+    match spellings.entry(path.to_string_lossy().to_lowercase()) {
+        Slot::Vacant(slot) => {
+            slot.insert(path.to_owned());
+            false
+        }
+        Slot::Occupied(slot) => {
+            let id = |path: &Path| {
+                let stat = stat(&fs::symlink_metadata(path).ok()?).ok()?;
+                Local::object_key(&stat)
+            };
+            let same = id(path).is_some_and(|this| id(slot.get()) == Some(this));
+            if same {
+                tracing::debug!(path = %path.display(), "skipped a second spelling of a name");
+            }
+            same
+        }
     }
 }
 

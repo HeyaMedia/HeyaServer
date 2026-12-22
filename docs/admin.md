@@ -371,19 +371,27 @@ Each row also has these fields:
 | `parsed` | `title`, `year`, `season`, `episodes`, `absolute`, `disc`, `track` |
 | `reason_text` | The reason in words |
 | `candidates` | The choices of an item that waits for a selection |
+| `candidates_pending` | The candidates are still being read. Ask again. |
 
 ```json
-{"choice":"…","provider_id":"…","kind":"movie","title":"Primer","year":2004,"artist":null,
- "poster":"https://image.tmdb.org/t/p/w342/abc.jpg","runtime_minutes":77,"sure":false,
+{"choice":"…","provider_id":"…","kind":"movie","title":"Primer","year":2004,"artist":null,"note":null,
+ "poster":"https://image.tmdb.org/t/p/w342/abc.jpg","runtime_minutes":77,"sure":false,"details_pending":false,
  "why":["The title is the same.","There is no year to compare.",
         "The runtime agrees: 77 minutes.","3 candidates have this title."]}
 ```
 
 Send `choice` to `POST /v1/admin/metadata/{id}/select`.
-Poster, year and runtime come from the saved record. A record that the metadata service still fetches has none. Read the list again later.
+Poster, year, runtime and `note` come from the record. `note` tells candidates of one name apart, such as the type, country and disambiguation. Artists have no year.
+The list answers within a second. A candidate with `details_pending` still misses details, and a row with `candidates_pending` misses its candidates. Ask again after a few seconds.
 Many music candidates have no picture.
 
 #### Approve in bulk
+
+An item is accepted when it has one candidate and that candidate agrees:
+
+- The titles agree. Case, punctuation, width and accents are ignored. Bracketed remix and edition words must agree.
+- For albums and songs, the artist agrees when both sides name one. Other scripts that the service lists as aliases count.
+- For movies and series, the years differ by one at most.
 
 All fields are optional. Use `dry_run` to see the count before you accept.
 
@@ -396,13 +404,13 @@ Dismissed items are not examined.
 
 ```json
 {"dry_run":true,
- "accepted":[{"id":"…","title":"Synecdoche, New York","candidate":"Synecdoche, New York",
-              "candidate_year":2008,"candidate_artist":null}],
+ "accepted":[{"id":"…","title":"Synecdoche, New York","artist":null,"year":2008,
+              "candidate":"Synecdoche, New York","candidate_year":2008,"candidate_artist":null}],
  "skipped":[{"id":"…","title":"Heat","reason":"several_candidates"}],
  "remaining":0,"next":null}
 ```
 
-The reasons are `no_candidates`, `several_candidates`, `kind_mismatch`, `candidates_unavailable` and `review_changed`.
+The reasons are `no_candidates`, `several_candidates`, `kind_mismatch`, `title_differs`, `artist_differs`, `year_differs`, `candidates_unavailable` and `review_changed`.
 
 #### Assign files
 
@@ -426,6 +434,8 @@ A file row and a search result look like these examples:
 [{"provider_id":"…","kind":"tv","title":"Fringe","year":2008,"artist":null,
   "poster":"https://image.tmdb.org/t/p/w342/abc.jpg","runtime_minutes":null,"item_id":null}]
 ```
+
+A search answers within five seconds with what it has by then. The list can be empty or short.
 
 The parts of a series are its seasons, and the parts of a season are its episodes. An album has editions, and an edition has songs.
 

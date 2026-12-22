@@ -1,23 +1,27 @@
 //! What a match review needs for each row, and accepting the items that have
 //! one candidate.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
-use heya_metadata_client::{
-    Client, Read,
-    api::{CatalogBulk, Detail, Hit, Record},
-};
+use heya_metadata_client::api::Hit;
+use tokio::time::Instant;
 
-use super::*;
+use super::{
+    agree::{named, same_artist, same_title},
+    cache::{self, Details, Key},
+    *,
+};
 use crate::library::{
     Kind,
     assigned::{Parsed, reason_text},
 };
-use crate::metadata::{review_client, same_runtime};
+use crate::metadata::{local_evidence, same_runtime};
+
+// The list answers with what it has after this long.
+const LIST_WAIT: Duration = Duration::from_millis(600);
+// Approval needs the facts, and must end before the request times out.
+const APPROVE_WAIT: Duration = Duration::from_secs(7);
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
@@ -25,7 +29,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         post_with(approve, |op| {
             errors::<409>(
                 admin(op, "adminApproveMatches")
-                    .summary("Accept the items that have exactly one candidate, or count them")
+                    .summary("Accept the items whose only candidate agrees, or count them")
                     .response::<200, Json<Approval>>()
                     .response::<404, Json<Problem>>(),
                 &["enrichment_disabled"],
@@ -42,118 +46,190 @@ pub(super) struct Candidate {
     pub provider_id: Option<Uuid>,
     pub kind: String,
     pub title: String,
+    /// Release year. Artists have none.
     pub year: Option<i32>,
     pub artist: Option<String>,
+    /// What tells records of one name apart, such as type, country or comment.
+    pub note: Option<String>,
     pub poster: Option<String>,
     pub runtime_minutes: Option<i32>,
-    /// Title, year or runtime agree and no other candidate has this title.
+    /// Title, and year, runtime or artist agree and no other candidate has
+    /// this title.
     pub sure: bool,
     /// Why it is or is not a sure match, one fact per entry.
     pub why: Vec<String>,
+    /// The record is still being read. Ask again for the rest.
+    pub details_pending: bool,
 }
 
-#[derive(Default)]
-pub(super) struct Wanted {
-    pub title: String,
-    pub year: Option<i32>,
-    pub duration_ms: Option<i64>,
+/// What the local item says about itself.
+struct Wanted {
+    kind: String,
+    title: String,
+    artist: Option<String>,
+    year: Option<i32>,
+    duration_ms: Option<i64>,
 }
 
-fn name_key(title: &str) -> String {
-    title
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
+impl Wanted {
+    fn music(&self) -> bool {
+        matches!(self.kind.as_str(), "album" | "track")
+    }
+
+    fn video(&self) -> bool {
+        matches!(self.kind.as_str(), "movie" | "series")
+    }
+}
+
+async fn wanted(pool: &PgPool, id: Uuid, kind: String, title: String) -> Result<Wanted> {
+    let evidence = local_evidence(&mut *pool.acquire().await?, id).await?;
+    let (query, artist, year, duration) = match evidence {
+        Some(found) => {
+            let (artist, duration) = found
+                .hints
+                .map_or((None, None), |h| (h.artist, h.duration_ms));
+            (found.query, artist, found.year, duration)
+        }
+        None => (None, None, None, None),
+    };
+    Ok(Wanted {
+        duration_ms: duration.filter(|_| kind == "movie"),
+        title: query.unwrap_or(title),
+        artist: artist.filter(|_| matches!(kind.as_str(), "album" | "track")),
+        year,
+        kind,
+    })
+}
+
+async fn paired(pool: PgPool, (id, kind, title): (Uuid, String, String)) -> Result<(Uuid, Wanted)> {
+    Ok((id, wanted(&pool, id, kind, title).await?))
+}
+
+async fn wanted_all(
+    pool: &PgPool,
+    items: Vec<(Uuid, String, String)>,
+) -> Result<Vec<(Uuid, Wanted)>> {
+    let reads: Vec<_> = items
+        .into_iter()
+        .map(|item| paired(pool.clone(), item))
+        .collect();
+    stream::iter(reads)
+        .buffered(8)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
         .collect()
+}
+
+struct Judged {
+    title: bool,
+    artist: Option<bool>,
+    year: Option<i32>,
+    /// A read that could change the answer is not over.
+    unknown: bool,
+}
+
+/// Compare one candidate with the item, and name the reads that are missing.
+fn judge(
+    wanted: &Wanted,
+    hit: &Hit,
+    missing: &mut Vec<Key>,
+) -> (Judged, String, Vec<String>, Option<Arc<Details>>) {
+    let (title, mut artists) = named(hit);
+    let read = hit.id.map(cache::record);
+    let unread = matches!(read, Some(None));
+    if let (true, Some(id)) = (unread, hit.id) {
+        missing.push(Key::Record(id));
+    }
+    let details = read.flatten().flatten();
+    if artists.is_empty() {
+        artists = details
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.artists.clone());
+    }
+    let released = year(hit.date.as_deref()).or_else(|| details.as_ref().and_then(|d| d.year));
+    let mut title_agrees = same_title(&wanted.title, &title);
+    // An artist can be filed under any of its names.
+    if !title_agrees && wanted.kind == "artist" {
+        title_agrees = details.as_ref().is_some_and(|d| {
+            d.names
+                .iter()
+                .chain([&d.title])
+                .any(|name| same_title(&wanted.title, name))
+        });
+    }
+    let mut unknown = unread
+        && ((wanted.artist.is_some() && artists.is_empty())
+            || (wanted.video() && wanted.year.is_some() && released.is_none())
+            || (wanted.kind == "artist" && !title_agrees));
+    let mut artist_agrees = None;
+    if let Some(ours) = wanted.artist.as_deref().filter(|_| wanted.music()) {
+        let mut known = details
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.artist_names.clone());
+        artist_agrees = same_artist(ours, &artists, &known);
+        // Another script can hide the same artist. Ask for their other names.
+        if artist_agrees == Some(false) {
+            for name in [Some(ours), artists.first().map(String::as_str)]
+                .into_iter()
+                .flatten()
+            {
+                match cache::artist(name) {
+                    Some(found) => {
+                        known.extend(found.iter().flat_map(|names| names.iter().cloned()));
+                    }
+                    None => {
+                        missing.push(Key::Artist(name.to_owned()));
+                        unknown = true;
+                    }
+                }
+            }
+            artist_agrees = same_artist(ours, &artists, &known);
+        }
+    }
+    (
+        Judged {
+            title: title_agrees,
+            artist: artist_agrees,
+            year: released.filter(|_| wanted.kind != "artist"),
+            unknown,
+        },
+        title,
+        artists,
+        details,
+    )
 }
 
 pub(super) fn year(date: Option<&str>) -> Option<i32> {
     date?.get(..4)?.parse().ok()
 }
 
-pub(super) fn poster(record: &Record) -> Option<String> {
-    crate::http::choose_artwork(&serde_json::to_value(&record.artwork).ok()?, "poster")
-}
-
-pub(super) fn runtime(record: &Record) -> Option<i32> {
-    match &record.detail {
-        Detail::Movie(film) => film.runtime.filter(|minutes| *minutes > 0),
-        _ => None,
-    }
-}
-
-/// The saved records of these candidates. A record that nobody opened before
-/// can still be on its way. Reading it starts the fetch, so a later request
-/// has it.
-pub(super) async fn records(client: &Client, mut ids: Vec<Uuid>) -> HashMap<Uuid, Record> {
-    ids.sort_unstable();
-    ids.dedup();
-    let mut found = HashMap::new();
-    for chunk in ids.chunks(32) {
-        let request = CatalogBulk {
-            ids: chunk.to_vec(),
-            language: None,
-            depth: 0,
-            queue_missing: false,
-        };
-        if let Ok(Ok(page)) =
-            tokio::time::timeout(Duration::from_secs(10), client.bulk(&request)).await
-        {
-            for item in page.items {
-                found.insert(item.edition.record.id, item.edition.record);
-            }
-        }
-    }
-    let missing: Vec<_> = ids
-        .into_iter()
-        .filter(|id| !found.contains_key(id))
-        .take(100)
-        .collect();
-    let mut reads = stream::iter(missing.into_iter().map(|id| async move {
-        match client.record(id, None, None).await {
-            Ok(Read::Found { value, .. }) => Some((id, value.record)),
-            _ => None,
-        }
-    }))
-    .buffer_unordered(8);
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(read) = reads.next().await {
-            found.extend(read);
-        }
-    })
-    .await;
-    found
-}
-
-pub(super) fn assess(
-    hits: &[Hit],
-    wanted: &Wanted,
-    records: &HashMap<Uuid, Record>,
-) -> Vec<Candidate> {
-    let ours = name_key(&wanted.title);
-    let same = hits
+fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
+    let mut missing = Vec::new();
+    let judged: Vec<_> = hits
         .iter()
-        .filter(|hit| name_key(&hit.title) == ours)
-        .count();
-    hits.iter()
-        .filter_map(|hit| {
-            let record = hit.id.and_then(|id| records.get(&id));
-            let released = year(
-                hit.date
-                    .as_deref()
-                    .or_else(|| record.and_then(|r| r.date.as_deref())),
-            );
-            let minutes = record.and_then(runtime);
-            let title_agrees = name_key(&hit.title) == ours;
+        .map(|hit| (hit, judge(wanted, hit, &mut missing)))
+        .collect();
+    let same = judged.iter().filter(|(_, (j, ..))| j.title).count();
+    judged
+        .into_iter()
+        .filter_map(|(hit, (judged, title, artists, details))| {
+            let minutes = details.as_ref().and_then(|d| d.runtime);
             let mut why = vec![
-                if title_agrees {
+                if judged.title {
                     "The title is the same."
                 } else {
                     "The title differs."
                 }
                 .to_owned(),
             ];
-            let year_agrees = match (wanted.year, released) {
+            match judged.artist {
+                Some(true) => why.push("The artist is the same.".into()),
+                Some(false) => why.push("The artist differs.".into()),
+                None => {}
+            }
+            let year_agrees = match (wanted.year, judged.year) {
+                _ if wanted.kind == "artist" => None,
                 (Some(ours), Some(theirs)) if ours == theirs => {
                     why.push("The year is the same.".into());
                     Some(true)
@@ -184,38 +260,87 @@ pub(super) fn assess(
                 }
                 _ => None,
             };
-            if title_agrees && same > 1 {
+            if judged.title && same > 1 {
                 why.push(format!("{same} candidates have this title."));
             }
             Some(Candidate {
                 choice: hit.candidate.or(hit.id)?,
                 provider_id: hit.id,
                 kind: hit.kind.clone(),
-                title: hit.title.clone(),
-                year: released,
-                artist: hit.artist.clone(),
-                poster: record.and_then(poster),
+                title,
+                year: judged.year,
+                artist: (!artists.is_empty()).then(|| artists.join(", ")),
+                note: details.as_ref().and_then(|d| d.note.clone()),
+                poster: details.as_ref().and_then(|d| d.poster.clone()),
                 runtime_minutes: minutes,
-                sure: title_agrees
+                sure: judged.title
                     && same == 1
+                    && judged.artist != Some(false)
                     && year_agrees != Some(false)
                     && length_agrees != Some(false)
-                    && (year_agrees == Some(true) || length_agrees == Some(true)),
+                    && [year_agrees, length_agrees, judged.artist].contains(&Some(true)),
                 why,
+                details_pending: judged.unknown
+                    || hit.id.is_some_and(|id| cache::record(id).is_none()),
             })
         })
         .collect()
 }
 
+/// The candidates of an item, or `None` while they are being read. A failed
+/// read is an error.
+type Found = Option<std::result::Result<Arc<Vec<Hit>>, ()>>;
+
+/// Read the candidates of these items and what is needed to judge them, until
+/// `until`.
+async fn gather(pool: &PgPool, wanted: &[(Uuid, Wanted)], until: Instant) -> Result<Vec<Found>> {
+    let ids: Vec<_> = wanted.iter().map(|item| item.0).collect();
+    let receipts: HashMap<Uuid, Uuid> = sqlx::query_as(
+        "SELECT entity_id,lookup_request_key FROM entity_metadata
+         WHERE entity_id=ANY($1) AND match_state='needs_review' AND lookup_request_key IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let keys: Vec<_> = receipts
+        .iter()
+        .map(|(item, receipt)| Key::Hits(*item, *receipt))
+        .collect();
+    for key in &keys {
+        cache::want(pool, key.clone());
+    }
+    cache::wait(&keys, until).await;
+    let found = |item: &Uuid| match receipts.get(item) {
+        None => Some(Ok(Arc::new(Vec::new()))),
+        Some(receipt) => cache::hits(*item, *receipt).map(|hits| hits.ok_or(())),
+    };
+    // Records first, then what they leave open.
+    for _ in 0..2 {
+        let mut missing = Vec::new();
+        for (item, wanted) in wanted {
+            if let Some(Ok(hits)) = found(item) {
+                for hit in hits.iter() {
+                    judge(wanted, hit, &mut missing);
+                }
+            }
+        }
+        for key in &missing {
+            cache::want(pool, key.clone());
+        }
+        cache::wait(&missing, until).await;
+    }
+    Ok(wanted.iter().map(|(item, _)| found(item)).collect())
+}
+
 #[derive(sqlx::FromRow)]
 struct Local {
     id: Uuid,
-    kind: String,
     library_kind: Kind,
     first: Option<String>,
     last: Option<String>,
     files: i64,
-    duration_ms: Option<i64>,
     title: String,
     year: Option<i32>,
     season: Option<i32>,
@@ -245,6 +370,7 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
     if rows.is_empty() {
         return Ok(());
     }
+    let until = Instant::now() + LIST_WAIT;
     let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
     let locals: Vec<Local> = sqlx::query_as(
         "WITH RECURSIVE tree(root,id) AS (
@@ -257,8 +383,7 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
              JOIN library_files f ON f.id=ef.file_id AND f.status<>'missing'
              GROUP BY t.root
          )
-         SELECT e.id,e.kind,l.kind AS library_kind,h.first,h.last,coalesce(h.files,0) AS files,
-                e.duration_ms,
+         SELECT e.id,l.kind AS library_kind,h.first,h.last,coalesce(h.files,0) AS files,
                 CASE e.kind WHEN 'episode' THEN g.title ELSE e.title END AS title,
                 CASE e.kind WHEN 'episode' THEN g.year ELSE e.year END AS year,
                 coalesce(s.season_number,ps.season_number) AS season,
@@ -274,32 +399,37 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
     .await?;
     let locals: HashMap<_, _> = locals.into_iter().map(|local| (local.id, local)).collect();
 
-    let waiting: Vec<_> = rows
+    let items: Vec<(Uuid, String, String)> = rows
         .iter()
         .filter(|row| row.enabled && row.state.as_deref() == Some("needs_selection"))
-        .map(|row| row.id)
+        .map(|row| (row.id, row.kind.clone(), row.title.clone()))
         .collect();
-    let hits: BTreeMap<Uuid, Vec<Hit>> = stream::iter(
-        waiting
-            .into_iter()
-            .map(|id| async move { (id, candidates(pool, id).await) }),
-    )
-    .buffer_unordered(8)
-    .collect()
-    .await;
-    let found = match review_client() {
-        Ok(client) => {
-            records(
-                &client,
-                hits.values().flatten().filter_map(|hit| hit.id).collect(),
-            )
-            .await
-        }
-        Err(_) => HashMap::new(),
-    };
+    let waiting = wanted_all(pool, items).await?;
+    let found = gather(pool, &waiting, until).await?;
+    let mut candidates: HashMap<Uuid, Option<Vec<Candidate>>> = waiting
+        .iter()
+        .zip(found)
+        .map(|((id, wanted), found)| {
+            let list = match found {
+                None => None,
+                Some(hits) => Some(hits.map_or_else(|()| Vec::new(), |h| assess(&h, wanted))),
+            };
+            (*id, list)
+        })
+        .collect();
 
     for row in rows {
         row.reason_text = reason_text(&row.reason).to_owned();
+        match candidates.remove(&row.id) {
+            Some(Some(list)) => {
+                if let Some(first) = list.first() {
+                    row.proposed = Some(first.title.clone());
+                }
+                row.candidates = list;
+            }
+            Some(None) => row.candidates_pending = true,
+            None => {}
+        }
         let Some(local) = locals.get(&row.id) else {
             continue;
         };
@@ -323,17 +453,6 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
             disc: local.disc,
             track: local.track,
         };
-        if let Some(hits) = hits.get(&row.id) {
-            let wanted = Wanted {
-                title: local.title.clone(),
-                year: local.year,
-                duration_ms: local.duration_ms.filter(|_| local.kind == "movie"),
-            };
-            row.candidates = assess(hits, &wanted, &found);
-            if let Some(first) = row.candidates.first() {
-                row.proposed = Some(first.title.clone());
-            }
-        }
     }
     Ok(())
 }
@@ -357,6 +476,8 @@ struct Approve {
 struct Accepted {
     id: Uuid,
     title: String,
+    artist: Option<String>,
+    year: Option<i32>,
     candidate: String,
     candidate_year: Option<i32>,
     candidate_artist: Option<String>,
@@ -366,7 +487,8 @@ struct Accepted {
 struct Skipped {
     id: Uuid,
     title: String,
-    /// no_candidates, several_candidates, kind_mismatch, candidates_unavailable or review_changed.
+    /// no_candidates, several_candidates, kind_mismatch, title_differs,
+    /// artist_differs, year_differs, candidates_unavailable or review_changed.
     reason: String,
 }
 
@@ -390,6 +512,42 @@ fn kind_fits(item: &str, hit: &str) -> bool {
     }
 }
 
+/// Why the candidates of an item cannot be accepted without a person, or the
+/// one that can.
+fn only<'a>(
+    wanted: &Wanted,
+    found: &'a Found,
+) -> std::result::Result<(&'a Hit, Judged), &'static str> {
+    let Some(Ok(hits)) = found else {
+        return Err("candidates_unavailable");
+    };
+    let hit = match hits.as_slice() {
+        [] => return Err("no_candidates"),
+        [hit] => hit,
+        _ => return Err("several_candidates"),
+    };
+    if !kind_fits(&wanted.kind, &hit.kind) {
+        return Err("kind_mismatch");
+    }
+    let (judged, ..) = judge(wanted, hit, &mut Vec::new());
+    if judged.unknown {
+        return Err("candidates_unavailable");
+    }
+    if !judged.title {
+        return Err("title_differs");
+    }
+    if judged.artist == Some(false) {
+        return Err("artist_differs");
+    }
+    if wanted.video()
+        && let (Some(ours), Some(theirs)) = (wanted.year, judged.year)
+        && ours.abs_diff(theirs) > 1
+    {
+        return Err("year_differs");
+    }
+    Ok((hit, judged))
+}
+
 async fn approve(
     actor: Admin,
     State(pool): State<PgPool>,
@@ -399,6 +557,7 @@ async fn approve(
     if input.ids.as_ref().is_some_and(|ids| ids.len() > 1000) {
         return Err(invalid());
     }
+    let until = Instant::now() + APPROVE_WAIT;
     let mut tx = pool.begin().await?;
     if !library_enabled(&mut tx, id).await? {
         return Err(conflict("enrichment_disabled"));
@@ -435,15 +594,9 @@ async fn approve(
         None => 0,
     };
 
-    let shared = &pool;
-    let mut read: Vec<_> = stream::iter(items.into_iter().map(|item| async move {
-        let hits = crate::metadata::review_candidates(shared, item.0).await;
-        (item, hits)
-    }))
-    .buffer_unordered(8)
-    .collect()
-    .await;
-    read.sort_by_key(|(item, _)| item.0);
+    let titles: Vec<_> = items.iter().map(|item| item.2.clone()).collect();
+    let waiting = wanted_all(&pool, items).await?;
+    let found = gather(&pool, &waiting, until).await?;
 
     let mut report = Approval {
         dry_run: input.dry_run,
@@ -452,25 +605,14 @@ async fn approve(
         remaining,
         next: next.filter(|_| remaining > 0),
     };
-    for ((item, kind, title), hits) in read {
-        let only = match &hits {
-            Err(_) => Err("candidates_unavailable"),
-            Ok(hits) => match hits.as_slice() {
-                [] => Err("no_candidates"),
-                [hit] if !kind_fits(&kind, &hit.kind) => Err("kind_mismatch"),
-                [hit] => hit
-                    .candidate
-                    .or(hit.id)
-                    .map(|choice| (hit, choice))
-                    .ok_or("no_candidates"),
-                _ => Err("several_candidates"),
-            },
-        };
-        let outcome = match only {
+    for (((item, wanted), found), title) in waiting.iter().zip(&found).zip(titles) {
+        let item = *item;
+        let outcome = match only(wanted, found) {
             Err(reason) => Err(reason),
-            Ok((hit, choice)) => {
+            Ok((hit, judged)) => {
                 let mut changed = false;
                 if !input.dry_run {
+                    let choice = hit.candidate.or(hit.id).ok_or_else(invalid)?;
                     let mut tx = pool.begin().await?;
                     if select_in(&mut tx, &item.to_string(), choice).await? {
                         audit(&mut tx, &actor, "metadata.selected", item).await?;
@@ -482,21 +624,32 @@ async fn approve(
                 if changed {
                     Err("review_changed")
                 } else {
+                    let (candidate, artists) = named(hit);
+                    let artists = if artists.is_empty() {
+                        hit.id
+                            .and_then(cache::record)
+                            .flatten()
+                            .map_or_else(Vec::new, |d| d.artists.clone())
+                    } else {
+                        artists
+                    };
                     Ok((
-                        hit.title.clone(),
-                        year(hit.date.as_deref()),
-                        hit.artist.clone(),
+                        candidate,
+                        judged.year,
+                        (!artists.is_empty()).then(|| artists.join(", ")),
                     ))
                 }
             }
         };
         match outcome {
             Ok((candidate, candidate_year, candidate_artist)) => report.accepted.push(Accepted {
-                candidate_artist,
                 id: item,
                 title,
+                artist: wanted.artist.clone(),
+                year: wanted.year,
                 candidate,
                 candidate_year,
+                candidate_artist,
             }),
             Err(reason) => report.skipped.push(Skipped {
                 id: item,

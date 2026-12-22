@@ -902,14 +902,17 @@ async fn publish(
             conflict = true;
             break;
         }
-        let rejected_store =
-            compatible && !super::storefront::agrees(client, pool, job.id, wanted, record).await?;
-        if rejected_store
+        let refused = match compatible {
+            true => super::storefront::refusal(client, pool, job.id, wanted, record).await?,
+            false => None,
+        };
+        let rejected_store = refused.is_some();
+        if let Some(reason) = refused
             && job.provider.is_none()
             && job.document_key.is_none()
             && job.review_choice_key.is_none()
         {
-            return super::items::reject_storefront(pool, job).await;
+            return super::items::reject_storefront(pool, job, reason).await;
         }
         if !compatible || conflict || rejected_store {
             work::failure(pool, job, "binding_conflict", false).await?;

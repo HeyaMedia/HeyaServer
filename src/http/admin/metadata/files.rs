@@ -2,7 +2,6 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use futures_util::{StreamExt, stream};
 use heya_metadata_client::{
     Client, Read, Submission,
     api::{
@@ -11,12 +10,17 @@ use heya_metadata_client::{
     },
 };
 
-use super::{review::*, *};
+use super::{
+    cache::{self, Key},
+    review::year,
+    *,
+};
 use crate::library::{
     Kind,
     assigned::{self, Choice as Assignment, Parsed, reason_text},
 };
 use crate::metadata::{pin, review_client};
+use tokio::time::Instant;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -256,14 +260,15 @@ fn kinds(kind: Kind) -> (&'static str, &'static str) {
     }
 }
 
-/// Ask the providers when no saved record has the text. The answer usually
-/// arrives within a few seconds.
+/// Ask the providers when no saved record has the text. Returns what they
+/// have said by `until`. The lookup goes on in the metadata service.
 async fn providers(
     client: &Client,
     kind: &str,
     q: &str,
     year: Option<i32>,
     artist: Option<String>,
+    until: Instant,
 ) -> Result<Vec<Hit>> {
     let request = ProviderLookup {
         key: Uuid::now_v7(),
@@ -282,22 +287,30 @@ async fn providers(
         candidate: None,
         entity_id: None,
     };
-    let mut result = match client.lookup(&request).await.map_err(upstream)? {
-        Submission::Complete(result) => result,
-        Submission::Pending(receipt) => client.lookup_status(receipt.id).await.map_err(upstream)?,
-    };
-    for _ in 0..10 {
-        if !matches!(result.state, LookupState::Pending) {
-            break;
+    let mut hits = Vec::new();
+    let answer = tokio::time::timeout_at(until, async {
+        let mut result = match client.lookup(&request).await? {
+            Submission::Complete(result) => result,
+            Submission::Pending(receipt) => client.lookup_status(receipt.id).await?,
+        };
+        loop {
+            hits.clone_from(&result.candidates);
+            if !matches!(result.state, LookupState::Pending) {
+                return Ok::<_, heya_metadata_client::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            result = client.lookup_status(result.request_id).await?;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        result = client
-            .lookup_status(result.request_id)
-            .await
-            .map_err(upstream)?;
+    })
+    .await;
+    if let Ok(Err(error)) = answer {
+        return Err(upstream(error));
     }
-    Ok(result.candidates)
+    Ok(hits)
 }
+
+// A search answers within this time with what it has.
+const SEARCH_WAIT: Duration = Duration::from_millis(4500);
 
 async fn search(
     _: Admin,
@@ -309,46 +322,43 @@ async fn search(
     if q.is_empty() || q.len() > 256 || q.chars().any(char::is_control) {
         return Err(invalid());
     }
+    let until = Instant::now() + SEARCH_WAIT;
     let (record_kind, item_kind) = kinds(library_kind(&pool, id).await?);
     let client = client()?;
-    let mut hits = client
-        .search(&Search {
-            q: q.to_owned(),
-            kind: Some(record_kind.into()),
-            year: filter.year,
-            limit: Some(20),
-            ..Default::default()
-        })
-        .await
-        .map_err(upstream)?;
+    let request = Search {
+        q: q.to_owned(),
+        kind: Some(record_kind.into()),
+        year: filter.year,
+        limit: Some(20),
+        ..Default::default()
+    };
+    let mut hits = match tokio::time::timeout_at(until, client.search(&request)).await {
+        Ok(found) => found.map_err(upstream)?,
+        Err(_) => Vec::new(),
+    };
     let artist = text(filter.artist.as_deref())?;
     if hits.is_empty() || artist.is_some() {
         // Saved records are searched by title alone. Put the answers for this
-        // artist first.
-        let mut found = providers(&client, record_kind, q, filter.year, artist).await?;
-        found.append(&mut hits);
-        hits = found;
+        // artist first. Leave time to read the records.
+        let by = until - Duration::from_millis(700);
+        match providers(&client, record_kind, q, filter.year, artist, by).await {
+            Ok(mut found) => {
+                found.append(&mut hits);
+                hits = found;
+            }
+            Err(error) if hits.is_empty() => return Err(error),
+            Err(_) => {}
+        }
     }
     let mut seen = std::collections::BTreeSet::new();
     hits.retain(|hit| hit.id.is_some_and(|id| !id.is_nil() && seen.insert(id)));
     hits.truncate(20);
     let ids: Vec<_> = hits.iter().filter_map(|hit| hit.id).collect();
-    let known = records(&client, ids.clone()).await;
-    // Albums of one name are told apart by their artist.
-    let unnamed: Vec<Uuid> = hits
-        .iter()
-        .filter(|hit| hit.kind == "release_group" && hit.artist.is_none())
-        .filter_map(|hit| hit.id)
-        .collect();
-    let credits: Vec<(Uuid, Option<String>)> =
-        stream::iter(unnamed.into_iter().map(|id| credited(client.clone(), id)))
-            .buffer_unordered(8)
-            .collect()
-            .await;
-    let artists: HashMap<Uuid, String> = credits
-        .into_iter()
-        .filter_map(|(id, artist)| Some((id, artist?)))
-        .collect();
+    let keys: Vec<_> = ids.iter().copied().map(Key::Record).collect();
+    for key in &keys {
+        cache::want(&pool, key.clone());
+    }
+    cache::wait(&keys, until).await;
     let local: HashMap<Uuid, Uuid> = sqlx::query_as(
         "SELECT m.provider_entity_key,e.id FROM entity_metadata m
          JOIN entities e ON e.id=m.entity_id AND e.available AND e.library_id=$1 AND e.kind=$3
@@ -365,19 +375,18 @@ async fn search(
         hits.into_iter()
             .filter_map(|hit| {
                 let provider_id = hit.id?;
-                let record = known.get(&provider_id);
+                let known = cache::record(provider_id).flatten();
+                let known = known.as_deref();
                 Some(Found {
                     provider_id,
-                    year: year(
-                        hit.date
-                            .as_deref()
-                            .or_else(|| record.and_then(|r| r.date.as_deref())),
-                    ),
+                    year: year(hit.date.as_deref()).or_else(|| known.and_then(|d| d.year)),
                     kind: hit.kind,
                     title: hit.title,
-                    artist: hit.artist.or_else(|| artists.get(&provider_id).cloned()),
-                    poster: record.and_then(poster),
-                    runtime_minutes: record.and_then(runtime),
+                    artist: hit
+                        .artist
+                        .or_else(|| known.and_then(|d| d.artists.first().cloned())),
+                    poster: known.and_then(|d| d.poster.clone()),
+                    runtime_minutes: known.and_then(|d| d.runtime),
                     item_id: local.get(&provider_id).copied(),
                 })
             })
@@ -557,10 +566,6 @@ async fn album_artist(client: &Client, id: Uuid) -> Result<Option<String>> {
     };
     let page = client.links(id, &query).await.map_err(upstream)?;
     Ok(page.links.into_iter().next().map(|link| link.title))
-}
-
-async fn credited(client: Client, id: Uuid) -> (Uuid, Option<String>) {
-    (id, album_artist(&client, id).await.ok().flatten())
 }
 
 /// The part of a choice that all files share.

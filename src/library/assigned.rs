@@ -124,6 +124,14 @@ pub(crate) fn reason_text(code: &str) -> &'static str {
         "identity_conflict" | "binding_conflict" => {
             "The record found disagrees with the IDs of the file."
         }
+        "store_length_differs" => {
+            "The store record that the tags name has another length, so it is another recording."
+        }
+        "store_code_differs" => {
+            "The store record that the tags name has another recording code (ISRC)."
+        }
+        "store_title_differs" => "The store record that the tags name has another title.",
+        "store_artist_differs" => "The store record that the tags name credits another artist.",
         "parent_required" | "parent_unmatched" => "The series or artist above it has no match yet.",
         "enrichment_disabled" => "Metadata lookups are off for this library.",
         "missing_lookup_evidence" => "There is not enough to search for.",

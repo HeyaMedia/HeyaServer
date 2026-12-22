@@ -166,6 +166,14 @@ pub(super) fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid>
     same.next().is_none().then_some(hit.id).flatten()
 }
 
+/// What the local item would be searched with.
+pub(crate) async fn load_local(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> sqlx::Result<Option<Discovery>> {
+    load(conn, id, None).await
+}
+
 pub(super) async fn load(
     conn: &mut PgConnection,
     id: Uuid,

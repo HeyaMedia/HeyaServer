@@ -950,8 +950,8 @@ async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
 // Leave the rejected claim visible for review and let the existing parent
 // reconciliation try independent disc, slot, credit, duration and ISRC evidence.
 // A terminal miss also keeps the same bad tag out of the automatic queue.
-pub(super) async fn reject_storefront(pool: &PgPool, job: &Job) -> Result<()> {
-    terminal(pool, job, "no_match", Some("binding_conflict")).await
+pub(super) async fn reject_storefront(pool: &PgPool, job: &Job, reason: &str) -> Result<()> {
+    terminal(pool, job, "no_match", Some(reason)).await
 }
 
 // A candidate that nobody opened before has no full record yet. Reading it
@@ -1008,6 +1008,15 @@ async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) ->
                     .await?;
             if let Some(parent) = parent {
                 hierarchy::queue(&mut tx, vec![parent]).await?;
+                // A new library leaves thousands of items due for a refresh.
+                // This song waits for its album, so the album goes first.
+                sqlx::query(
+                    "UPDATE entity_metadata SET next_retry_at=now()-interval '1 day'
+                     WHERE entity_id=$1 AND match_state='ready' AND next_retry_at IS NOT NULL",
+                )
+                .bind(parent)
+                .execute(&mut *tx)
+                .await?;
             }
         }
         tx.commit().await?;

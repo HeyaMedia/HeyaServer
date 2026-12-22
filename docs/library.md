@@ -123,11 +123,17 @@ A share that you mount yourself is local storage. Heya does not check the mount.
 
 A volume lists directories, reads file attributes, opens files and reports a root identity.
 Each file read checks the scanned stamp first. A changed file returns `rescan_required`.
+Background inspection tries a file that seems changed four times before it waits for a scan.
+
+A song whose tags name a store record stays unmatched when that record disagrees. The review reason is `store_length_differs`, `store_code_differs`, `store_title_differs` or `store_artist_differs`.
+The length may differ by 2.5 seconds, or by 10 seconds when the title and recording code (ISRC) agree. Guest names in a title are ignored.
 An unreachable network root returns `service_unavailable`. A scan retries it with backoff.
 A missing file is a change, not an outage.
 
 Local libraries keep the native walk, link roots and file identities described above.
 Network libraries are listed one directory at a time. Their scans skip symbolic links and names that differ only by letter case.
+A folder library on a mount that ignores case, such as a macOS SMB mount, can list two spellings of a name that open one folder. Its scans take the first spelling.
+The mount can show either folder under that name, so rename one of them on the server.
 Network storage defines its own stamps from attributes that the server keeps, such as the file ID, size and modification time.
 
 FFmpeg and FFprobe read local files by path.

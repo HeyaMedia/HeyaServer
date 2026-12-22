@@ -1,4 +1,6 @@
+mod agree;
 mod assessment;
+mod cache;
 mod editor;
 mod fields;
 mod files;
@@ -168,6 +170,9 @@ struct ReviewRow {
     /// Filled while the item waits for a selection.
     #[sqlx(skip)]
     candidates: Vec<review::Candidate>,
+    /// The candidates are still being read. Ask again.
+    #[sqlx(skip)]
+    candidates_pending: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -207,13 +212,15 @@ const CATALOG: &str = r#"
 // optimistic concurrency check on a submitted decision.
 const REVIEW_ONE: &str = ", selected AS (SELECT *,false AS part_conflict FROM catalog)";
 const REVIEW_QUEUE: &str = r#",
-    review_issues AS (
+    review_issues AS MATERIALIZED (
         SELECT DISTINCT ON (link.entity_id) link.entity_id, f.last_error AS issue, f.content_stamp
-        FROM library_files f JOIN entity_files link ON link.file_id=f.id AND link.library_id=f.library_id
-        WHERE f.library_id=coalesce($1,(SELECT library_id FROM entities WHERE id=$2))
-          AND f.status <> 'missing'
-          AND f.last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
-          AND ($2::uuid IS NULL OR link.entity_id=$2)
+        FROM (SELECT id, last_error, content_stamp FROM library_files
+              WHERE library_id=coalesce($1,(SELECT library_id FROM entities WHERE id=$2))
+                AND status <> 'missing'
+                AND last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
+              OFFSET 0) f
+        JOIN entity_files link ON link.file_id=f.id
+        WHERE ($2::uuid IS NULL OR link.entity_id=$2)
         ORDER BY link.entity_id, f.last_error, f.id
     ), review_facts AS (
         SELECT q.*, coalesce(s.season_number, ep.episode_number, t.track_number) AS number,

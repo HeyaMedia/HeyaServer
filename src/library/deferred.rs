@@ -181,6 +181,15 @@ pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
 
 async fn recover(pool: &PgPool) -> Result<()> {
     let mut tx = pool.begin().await?;
+    // Files set aside after a single failed read still have attempts left.
+    sqlx::query(
+        "UPDATE library_files SET rescan_needed=false,inspection_pending=true
+         WHERE rescan_needed AND last_error='source_changed' AND retry_count<$1
+           AND status<>'missing'",
+    )
+    .bind(ATTEMPTS)
+    .execute(&mut *tx)
+    .await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT l.id FROM libraries l WHERE l.removed_at IS NULL
          AND EXISTS (SELECT FROM library_paths p JOIN library_files f ON f.library_path_id=p.id
@@ -377,8 +386,10 @@ async fn apply(
             continue;
         }
         if let Some(error) = result.failure {
-            let rescan = error == "source_changed";
-            let retry = !rescan && work.attempts + 1 < ATTEMPTS;
+            // A read can fail on storage that only seemed to change, so both
+            // failures are retried. A real change then waits for a scan.
+            let retry = work.attempts + 1 < ATTEMPTS;
+            let rescan = !retry && error == "source_changed";
             sqlx::query("UPDATE library_files SET inspection_pending=$2,
                 verification_needed=verification_needed AND $2,rescan_needed=$3,
                 retry_count=retry_count+1,last_error=$4,
@@ -567,7 +578,12 @@ async fn step(
                             .is_some_and(|e| matches!(e, volume::Error::Outside))
                     {
                         result.failure = Some("source_changed");
-                        stats.rescan_required += 1;
+                        stats.rescan_required += usize::from(candidate.attempts + 1 >= ATTEMPTS);
+                        if !strict && candidate.attempts + 1 < ATTEMPTS {
+                            let wait =
+                                Duration::from_secs(5 * 4_u64.pow(candidate.attempts as u32));
+                            delay = Some(delay.map_or(wait, |old: Duration| old.max(wait)));
+                        }
                     } else if strict {
                         return Err(error);
                     } else {

@@ -139,23 +139,24 @@ fn deezer_id(value: &str) -> String {
     digits.trim_start_matches(pad).to_owned()
 }
 
-pub(super) async fn agrees(
+/// Why the record behind a store ID is not the file's own, as a review reason.
+/// None when it may be bound.
+pub(super) async fn refusal(
     client: &Client,
     pool: &sqlx::PgPool,
     id: Uuid,
     wanted: &Discovery,
     record: &Record,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<&'static str>> {
     if !matches!(wanted.kind.as_str(), "artist" | "recording" | "release")
         || wanted.ids.len() != 1
         || !wanted.ids.contains_key("apple") && !wanted.ids.contains_key("deezer")
     {
-        return Ok(true);
+        return Ok(None);
     }
     if !wanted.ids.iter().all(|(k, v)| record.ids.get(k) == Some(v)) {
-        return Ok(false);
+        return Ok(Some("binding_conflict"));
     }
-    let fold = |s: &str| s.trim().to_lowercase().replace(['‐', '‑'], "-");
     let title_matches = wanted.query.as_deref().is_some_and(|title| {
         let local = fold(title);
         !local.is_empty()
@@ -172,14 +173,15 @@ pub(super) async fn agrees(
                                 .any(|suffix| other.strip_suffix(suffix) == Some(local.as_str())))
                 })
     });
+    let named = (!title_matches).then_some("store_title_differs");
     let Detail::Recording(track) = &record.detail else {
         // A Deezer album ID can come from a padded tag, so the artist must
         // agree as well.
         if wanted.kind != "release" || !wanted.ids.contains_key("deezer") || !title_matches {
-            return Ok(title_matches);
+            return Ok(named);
         }
         let Some(artist) = wanted.hints.as_ref().and_then(|h| h.artist.as_deref()) else {
-            return Ok(false);
+            return Ok(Some("store_artist_differs"));
         };
         let artist = fold(artist);
         let page = client
@@ -191,38 +193,63 @@ pub(super) async fn agrees(
                 },
             )
             .await?;
-        return Ok(page.links.iter().any(|link| {
+        let credited = page.links.iter().any(|link| {
             let name = fold(&link.title);
             !name.is_empty() && artist.contains(&name)
-        }));
+        });
+        return Ok((!credited).then_some("store_artist_differs"));
+    };
+    // Some downloaders write the video address in place of a code.
+    let codes: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT upper(translate(d.value,'- ','')) FROM entity_files ef
+         JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND f.class='primary'
+         JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_music_tag_isrc'
+         WHERE ef.entity_id=$1 AND NOT f.rescan_needed AND NOT f.inspection_pending
+           AND upper(translate(d.value,'- ','')) ~ '^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$'",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    let same_code = (!codes.is_empty() && !track.isrcs.is_empty()).then(|| {
+        matches!(codes.as_slice(), [code] if code.len() == 12
+            && track.isrcs.iter().any(|s| s.replace(['-', ' '], "").eq_ignore_ascii_case(code)))
+    });
+    // The store ID, the recording code and the title together leave room for
+    // added silence at the end. Without all three the length must be close.
+    let slack = if title_matches && same_code == Some(true) {
+        10_000
+    } else {
+        2_500
     };
     if !wanted
         .hints
         .as_ref()
         .and_then(|h| h.duration_ms)
         .zip(track.duration_ms)
-        .is_some_and(|(local, remote)| remote > 0 && local.abs_diff(remote) <= 2500)
+        .is_some_and(|(local, remote)| remote > 0 && local.abs_diff(remote) <= slack)
     {
-        return Ok(false);
+        return Ok(Some("store_length_differs"));
     }
     // A translated recording title is safe with a verified store ID, the
     // same duration and a shared recording code. Reject conflicting codes.
-    if !track.isrcs.is_empty() {
-        let codes: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT upper(translate(d.value,'- ','')) FROM entity_files ef
-             JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND f.class='primary'
-             JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_music_tag_isrc'
-             WHERE ef.entity_id=$1 AND NOT f.rescan_needed AND NOT f.inspection_pending
-               -- Some downloaders write the video address in place of a code.
-               AND upper(translate(d.value,'- ','')) ~ '^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$'",
-        )
-        .bind(id)
-        .fetch_all(pool)
-        .await?;
-        if !codes.is_empty() {
-            return Ok(matches!(codes.as_slice(), [code] if code.len() == 12
-                && track.isrcs.iter().any(|s| s.replace(['-', ' '], "").eq_ignore_ascii_case(code))));
+    Ok(match same_code {
+        Some(true) => None,
+        Some(false) => Some("store_code_differs"),
+        None => named,
+    })
+}
+
+// Guest names come and go between a file tag and a store title.
+fn fold(value: &str) -> String {
+    let mut text = value.to_lowercase().replace(['‐', '‑'], "-");
+    for open in ["(feat", "[feat", "(ft.", "[ft."] {
+        while let Some(at) = text.find(open) {
+            let close = if open.starts_with('(') { ')' } else { ']' };
+            let Some(end) = text[at..].find(close) else {
+                break;
+            };
+            text.replace_range(at..=at + end, "");
         }
     }
-    Ok(title_matches)
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

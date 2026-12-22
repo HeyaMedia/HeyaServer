@@ -240,7 +240,10 @@ pub(super) async fn read(
     {
         reasons.push(MatchReason::IgnoredMusicbrainzId);
     }
-    let mut conflict = item.last_error.as_deref() == Some("binding_conflict");
+    let mut conflict = item
+        .last_error
+        .as_deref()
+        .is_some_and(|code| code == "binding_conflict" || code.starts_with("store_"));
     if conflict {
         reasons.push(MatchReason::BindingConflict);
     }
