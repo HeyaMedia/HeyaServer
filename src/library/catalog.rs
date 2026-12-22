@@ -157,6 +157,13 @@ async fn apply_batch(
     let before = visible(conn, library_id, &affected).await?;
     let entities_changed = store::publish(conn, library_id, &plan, &ids).await?;
     let links_changed = store::replace_links(conn, library_id, &files, &plan, &ids).await?;
+    if matches!(kind, Kind::Music) {
+        // Refresh alongside the artist links, even on a tag-only reprobe.
+        sqlx::query(include_str!("catalog/music_tags.sql"))
+            .bind(&affected)
+            .execute(&mut *conn)
+            .await?;
+    }
     project::refresh(conn, library_id, Some(&affected)).await?;
     let mut after = visible(conn, library_id, &affected).await?;
     let mut events = Vec::new();

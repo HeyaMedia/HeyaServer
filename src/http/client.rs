@@ -19,6 +19,7 @@ pub(crate) use artwork::{sweep as sweep_artwork, warm as warm_artwork};
 mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;
+mod music_detail;
 mod recording;
 use aide::{
     OperationInput,
@@ -652,6 +653,9 @@ struct Detail {
     /// Song credits, release tags and recording identifiers. Only present for tracks.
     #[serde(skip_serializing_if = "Option::is_none")]
     recording: Option<recording::RecordingInfo>,
+    /// Album credits and per-track credits and works. Only expanded on music detail pages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    music: Option<music_detail::MusicDetail>,
     metadata: Option<Value>,
     local_edits: Value,
 }
@@ -771,10 +775,12 @@ async fn detail(
             .unwrap_or(&Value::Null);
         recording::RecordingInfo::new(probe, record)
     });
+    let music = music_detail::load(&pool, id, item.library_id, &item.kind).await?;
     Ok(Json(Detail {
         item,
         sources,
         recording,
+        music,
         metadata,
         local_edits,
     }))
