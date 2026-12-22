@@ -22,7 +22,11 @@ pub(super) struct Item {
     pub(super) note: Option<String>,
     pub(super) bookmark_page: Option<f64>,
     pub(super) bookmark_chapter_id: Option<Uuid>,
+    /// An audiobook chapter that is a whole file.
     pub(super) bookmark_file_id: Option<Uuid>,
+    /// The file the listener chose for a queued track. It shares the
+    /// `bookmark_file_id` column, and the kind of the entity tells them apart.
+    pub(super) track_file_id: Option<Uuid>,
     pub(super) queue_removed: bool,
     pub(super) queue_shuffle_added: bool,
     pub(super) queue_dj_added: bool,
@@ -40,6 +44,7 @@ impl Item {
             bookmark_page: None,
             bookmark_chapter_id: None,
             bookmark_file_id: None,
+            track_file_id: None,
             queue_removed: false,
             queue_shuffle_added: false,
             queue_dj_added: false,
@@ -93,9 +98,16 @@ pub(super) fn named_kind(section: Section) -> &'static str {
 
 pub(super) async fn items(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Item>> {
     sqlx::query_as(
-        "SELECT id,entity_id,position,original_position,offset_ms,note,bookmark_page,bookmark_chapter_id,
-                bookmark_file_id,queue_removed,queue_shuffle_added,queue_dj_added FROM list_items WHERE list_id=$1 ORDER BY position",
-    ).bind(list).fetch_all(conn).await
+        "SELECT i.id,i.entity_id,i.position,i.original_position,i.offset_ms,i.note,i.bookmark_page,
+                i.bookmark_chapter_id,i.queue_removed,i.queue_shuffle_added,i.queue_dj_added,
+                CASE WHEN e.kind<>'track' THEN i.bookmark_file_id END AS bookmark_file_id,
+                CASE WHEN e.kind='track' THEN i.bookmark_file_id END AS track_file_id
+         FROM list_items i JOIN entities e ON e.id=i.entity_id
+         WHERE i.list_id=$1 ORDER BY i.position",
+    )
+    .bind(list)
+    .fetch_all(conn)
+    .await
 }
 
 pub(super) async fn singleton(
@@ -148,7 +160,7 @@ async fn insert(conn: &mut PgConnection, list: Uuid, rows: &[Item]) -> sqlx::Res
             .push_bind(item.note.as_deref())
             .push_bind(item.bookmark_page)
             .push_bind(item.bookmark_chapter_id)
-            .push_bind(item.bookmark_file_id)
+            .push_bind(item.bookmark_file_id.or(item.track_file_id))
             .push_bind(item.queue_removed)
             .push_bind(item.queue_shuffle_added)
             .push_bind(item.queue_dj_added);

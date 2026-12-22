@@ -170,6 +170,21 @@ Each successful request creates a four-hour ticket. Preloading leaves the queue 
 Keep the current ticket until its deck stops playing.
 Wait for its final progress write before you send `DELETE /v1/playback/{id}`.
 
+#### Album editions
+
+`music.editions` on an album lists each edition with its `tracks`, as `track_id` and `file_id` pairs.
+To play an edition, send its `file_id` values as `files` in a [queue operation](profile.md#chosen-files).
+Then play each track with `context` set to `queue`.
+
+The server plays a queued track from its chosen file.
+If that file is missing or cannot play, the server picks a file as if the listener had chosen none.
+
+Without a chosen file, a track uses the edition with `preferred` set to true.
+A file that needs no audio conversion still wins over a preferred file that needs one.
+A track that the preferred edition lacks uses the best file.
+
+Loudness and gapless data describe the file in `file_id`.
+
 #### Audio quality
 
 Declare supported containers, codecs, channels, `max_sample_rate` in hertz and `max_bit_depth` in bits.

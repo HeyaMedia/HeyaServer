@@ -54,12 +54,17 @@ struct User {
     enabled: bool,
     library_ids: Vec<Uuid>,
     sessions: i64,
+    /// Time played in the last 30 days, without pauses and seeks.
+    played_ms_30d: i64,
+    last_played_at: Option<crate::Timestamp>,
 }
 
 async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
     Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
-        (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions
+        (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
+        (SELECT coalesce(sum(played_ms),0)::bigint FROM play_events WHERE account_id=a.id AND started_at>now()-interval '30 days') played_ms_30d,
+        (SELECT last_at FROM play_events WHERE account_id=a.id ORDER BY started_at DESC LIMIT 1) last_played_at
         FROM accounts a ORDER BY username").fetch_all(&pool).await?))
 }
 

@@ -2,7 +2,7 @@
 //! not select the queue entry. Both decks can stay live during a transition.
 use super::*;
 use crate::http::{
-    client::{Item, audio_item, audio_label, reading::Chapter},
+    client::{Item, audio_item, audio_label, preferred_file, reading::Chapter},
     profile::playback_queue,
 };
 
@@ -116,6 +116,8 @@ struct Sequence {
     context: AudioContext,
     ids: Vec<Uuid>,
     index: usize,
+    /// The file the listener chose for the queued track.
+    chosen: Option<Uuid>,
 }
 
 impl Sequence {
@@ -134,6 +136,7 @@ impl Sequence {
             },
             ids,
             index,
+            chosen: None,
         })
     }
 
@@ -209,8 +212,9 @@ impl Sequence {
     }
 
     async fn queue(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Self> {
-        let (ids, album, revision) = playback_queue(pool, user).await?;
+        let (ids, album, revision, files) = playback_queue(pool, user).await?;
         let mut order = Self::new("queue", req.item, ids, Some(req.member.unwrap_or(req.item)))?;
+        order.chosen = files.get(&order.ids[order.index]).copied();
         order.context.id = None;
         order.context.purpose = album.then_some("album_playback");
         order.context.revision = Some(revision);
@@ -285,6 +289,8 @@ struct Candidate {
     source: Source,
     plan: Plan,
     pending: bool,
+    /// Part of the edition that the album lists first.
+    preferred: bool,
 }
 
 impl Candidate {
@@ -299,11 +305,12 @@ impl Candidate {
         stream
     }
 
-    fn rank(&self) -> (bool, bool, u32, u32, u32, bool) {
+    fn rank(&self) -> (bool, bool, bool, u32, u32, u32, bool) {
         let stream = self.stream();
         let codec = self.plan.audio_codec.as_str();
         (
             self.plan.copy_audio,
+            self.preferred,
             matches!(codec, "flac" | "alac" | "wavpack" | "ape") || codec.starts_with("pcm_"),
             plan::bit_depth(stream).unwrap_or_default(),
             plan::positive(&stream["sample_rate"]).unwrap_or_default(),
@@ -313,14 +320,46 @@ impl Candidate {
     }
 }
 
+/// How this device would play one file, or why it cannot.
+async fn consider(
+    pool: &PgPool,
+    session: &Session,
+    file_id: Uuid,
+    pending: bool,
+    profile: &Profile,
+) -> Result<std::result::Result<Candidate, &'static str>> {
+    let source = source(pool, session, file_id).await?;
+    if source.probe["encrypted"] == true {
+        return Ok(Err("encrypted"));
+    }
+    let extension = source.file.path.rsplit('.').next().unwrap_or_default();
+    let plan = match plan::decide(&source.probe, profile, extension) {
+        Ok(p) if p.audio.is_some() && p.video.is_none() => p,
+        Ok(_) => return Ok(Err("not_playable")),
+        Err("invalid_profile") => return Err(bad("invalid_profile")),
+        Err(error) => return Ok(Err(error)),
+    };
+    Ok(Ok(Candidate {
+        file_id,
+        source,
+        plan,
+        pending,
+        preferred: false,
+    }))
+}
+
+/// The file to play. A track takes the file the listener chose while that file
+/// plays, and otherwise the best one, with the preferred edition first among
+/// the files that need the same conversion.
 async fn choose(
     pool: &PgPool,
     session: &Session,
-    item: Uuid,
-    file: Option<Uuid>,
+    selection: &Selection,
     profile: &Profile,
 ) -> Result<Candidate> {
-    let ids = sqlx::query_as::<_, (Uuid, bool)>(
+    let item = selection.id;
+    let file = selection.chapter.as_ref().map(|c| c.file_id);
+    let mut ids = sqlx::query_as::<_, (Uuid, bool)>(
         "SELECT f.id,f.probed_at IS NULL FROM entity_files link JOIN entities i ON i.id=link.entity_id
          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=i.library_id
@@ -334,36 +373,36 @@ async fn choose(
     .bind(file)
     .fetch_all(pool)
     .await?;
+    let mut preferred = None;
+    if ids.len() > 1 {
+        if let Some(at) = ids
+            .iter()
+            .position(|row| Some(row.0) == selection.order.chosen)
+        {
+            // A chosen file that fails is left out, so that it cannot fail the
+            // request while another file can play.
+            let (file_id, pending) = ids.remove(at);
+            if let Ok(Ok(found)) = consider(pool, session, file_id, pending, profile).await
+                && files::open(pool, &found.source.file).await.is_ok()
+            {
+                return Ok(found);
+            }
+        }
+        let context = &selection.order.context;
+        let album = context.id.filter(|_| context.kind == "album");
+        preferred = preferred_file(pool, session.user, &selection.item, album).await?;
+    }
     let mut best: Option<Candidate> = None;
     let mut reason = "missing_source";
     for (file_id, pending) in ids {
-        let src = source(pool, session, file_id).await?;
-        if src.probe["encrypted"] == true {
-            reason = "encrypted";
-            continue;
-        }
-        let plan = match plan::decide(
-            &src.probe,
-            profile,
-            src.file.path.rsplit('.').next().unwrap_or_default(),
-        ) {
-            Ok(p) if p.audio.is_some() && p.video.is_none() => p,
-            Ok(_) => {
-                reason = "not_playable";
-                continue;
-            }
-            Err("invalid_profile") => return Err(bad("invalid_profile")),
+        let mut candidate = match consider(pool, session, file_id, pending, profile).await? {
+            Ok(candidate) => candidate,
             Err(error) => {
                 reason = error;
                 continue;
             }
         };
-        let candidate = Candidate {
-            file_id,
-            source: src,
-            plan,
-            pending,
-        };
+        candidate.preferred = preferred == Some(file_id);
         if best
             .as_ref()
             .is_none_or(|old| candidate.rank() > old.rank())
@@ -477,14 +516,7 @@ async fn start_audio(
     Json(mut req): Json<AudioRequest>,
 ) -> Result<(StatusCode, Json<AudioPlay>)> {
     let mut selection = select(&pool, session.user, &req.order).await?;
-    let candidate = choose(
-        &pool,
-        &session,
-        selection.id,
-        selection.chapter.as_ref().map(|c| c.file_id),
-        &req.profile,
-    )
-    .await?;
+    let candidate = choose(&pool, &session, &selection, &req.profile).await?;
     if candidate.pending {
         // A first probe may split a whole-file placeholder into embedded chapters.
         // Never return the placeholder ID after it has ceased to be a valid target.

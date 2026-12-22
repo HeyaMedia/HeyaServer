@@ -182,6 +182,12 @@ fn account_kind(name: &str) -> Option<ValueKind> {
     use ValueKind::*;
 
     Some(match name {
+        "listenbrainz_token" => Secret,
+        "listenbrainz_token_scheme" => CredentialScheme,
+        "listenbrainz_user"
+        | "listenbrainz_since"
+        | "listenbrainz_last_sent"
+        | "listenbrainz_error" => Text,
         "compact_grid"
         | "ambient"
         | "autoplay"

@@ -7,7 +7,7 @@ mod server;
 mod url;
 
 pub(crate) use client::{Client, File, Purpose, client, forget};
-pub(crate) use secret::{Password, SCHEME, seal_path};
+pub(crate) use secret::{Password, SCHEME, open, seal, seal_path};
 pub(crate) use server::{Server, load_path};
 pub(crate) use url::{Location, is_url};
 

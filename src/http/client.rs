@@ -20,6 +20,7 @@ mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;
 mod music_detail;
+pub(in crate::http) use music_detail::preferred_file;
 mod music_people;
 mod recording;
 use aide::{

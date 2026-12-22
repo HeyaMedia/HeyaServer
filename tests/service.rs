@@ -53,6 +53,8 @@ mod reading_fixtures;
 mod scanner;
 #[path = "service/scheduler.rs"]
 mod scheduler;
+#[path = "service/scrobbling.rs"]
+mod scrobbling;
 #[path = "service/search.rs"]
 mod search;
 #[cfg(target_os = "macos")]

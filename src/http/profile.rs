@@ -8,6 +8,7 @@ mod ops;
 mod podcasts;
 mod preferences;
 mod queue;
+mod scrobbling;
 mod sessions;
 mod tokens;
 
@@ -15,7 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use aide::axum::{
     ApiRouter,
-    routing::{delete_with, get_with, post_with},
+    routing::{delete_with, get_with, post_with, put_with},
 };
 use axum::{
     Json,
@@ -90,6 +91,35 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Revoke one API token of the current account and its file tickets")
                     .response::<204, ()>()
                     .response::<400, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/account/scrobbling",
+            get_with(scrobbling::read, |op| {
+                signed_in(op)
+                    .id("readScrobbling")
+                    .tag("Profile")
+                    .summary("Read where the current account's completed songs are sent")
+                    .response::<200, Json<scrobbling::Scrobbling>>()
+            }),
+        )
+        .api_route(
+            "/v1/account/scrobbling/listenbrainz",
+            put_with(scrobbling::connect, |op| {
+                use super::admin::errors;
+                let op = errors::<400>(signed_in(op), &["invalid_input", "token_refused"]);
+                errors::<503>(op, &["service_unavailable"])
+                    .id("connectListenBrainz")
+                    .tag("Profile")
+                    .summary("Store a ListenBrainz token and send songs completed from now on")
+                    .response::<200, Json<scrobbling::Scrobbling>>()
+            })
+            .delete_with(scrobbling::disconnect, |op| {
+                signed_in(op)
+                    .id("disconnectListenBrainz")
+                    .tag("Profile")
+                    .summary("Forget the ListenBrainz token and stop sending songs")
+                    .response::<204, ()>()
             }),
         )
         .api_route(
@@ -303,14 +333,15 @@ async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> 
 pub(super) async fn playback_queue(
     pool: &PgPool,
     user: Uuid,
-) -> Result<(Vec<Uuid>, bool, String), ApiError> {
+) -> Result<(Vec<Uuid>, bool, String, BTreeMap<Uuid, Uuid>), ApiError> {
     let mut tx = snapshot(pool).await?;
     let revision = current_revision(&mut tx, user, Section::Queue).await?;
     let (_, queue) = queue::load(&mut tx, user).await?.ok_or_else(hidden)?;
     let media = Media::load(&mut tx, user, queue.items.iter(), false, false).await?;
     tx.commit().await?;
     let (members, _) = queue.visible_members(&media);
-    Ok((members, queue.purpose.is_some(), revision.to_string()))
+    let album = queue.purpose.is_some();
+    Ok((members, album, revision.to_string(), queue.files))
 }
 
 async fn read_committed(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> {

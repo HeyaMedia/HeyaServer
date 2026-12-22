@@ -794,6 +794,15 @@ async fn remove_missing(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    // A song's chosen file must not keep it: playback takes another file.
+    sqlx::query(
+        "UPDATE list_items i SET bookmark_file_id=NULL FROM entities e, library_files f
+         WHERE e.id=i.entity_id AND e.kind='track' AND f.id=i.bookmark_file_id
+           AND f.library_id=$1 AND f.status='missing'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     // Deleting a bookmarked file or chapter would cascade into the account's list.
     let removed_files = sqlx::query(
         "DELETE FROM library_files f WHERE f.library_id=$1 AND f.status='missing'

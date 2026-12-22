@@ -92,6 +92,9 @@ pub(super) async fn load(
                 queue.index = queue.items.len();
             }
             queue.items.push(Reference::canonical(asset));
+            if let Some(file) = item.track_file_id {
+                queue.files.insert(asset, file);
+            }
             if item.queue_dj_added {
                 queue.dj_songs.push(asset);
             }
@@ -173,7 +176,7 @@ pub(super) async fn save(
     let old = load(conn, user).await?;
     if old
         .as_ref()
-        .is_some_and(|(_, old)| json!(old) == json!(&queue))
+        .is_some_and(|(_, old)| json!(old) == json!(&queue) && old.files == queue.files)
     {
         return Ok(false);
     }
@@ -202,6 +205,9 @@ pub(super) async fn save(
         // Queue playback and audio bookmarks both retain an optional chapter alias.
         item.set_chapter(super::media::chapter_for(conn, resolved.0, resolved.1).await?);
         item.queue_removed = position >= queue.items.len();
+        if !item.queue_removed {
+            item.track_file_id = asset.and_then(|id| queue.files.get(&id).copied());
+        }
         item.queue_dj_added =
             !item.queue_removed && asset.is_some_and(|id| queue.dj_songs.contains(&id));
         if let (false, Some(shuffle), Some(asset)) = (item.queue_removed, &queue.shuffle, asset) {

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -280,6 +280,10 @@ pub(super) struct Queue {
     /// The members the guest DJs added, in queue order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) dj_songs: Vec<Uuid>,
+    /// The file the listener chose, by track. Clients name it in an operation
+    /// and never read it back.
+    #[serde(skip)]
+    pub(super) files: BTreeMap<Uuid, Uuid>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]

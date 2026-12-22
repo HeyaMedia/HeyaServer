@@ -74,6 +74,11 @@ pub(super) async fn save(
     .await?;
     if let Some((playback, listened)) = reported {
         plays::song(&mut tx, session, item, playback, listened, position, count).await?;
+        if count {
+            crate::scrobble::enqueue(pool, &mut tx, session.user)
+                .await
+                .map_err(ApiError::unavailable)?;
+        }
     }
     if count {
         // A separate listen can qualify after another device saved a newer cursor.

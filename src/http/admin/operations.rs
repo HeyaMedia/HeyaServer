@@ -449,7 +449,7 @@ struct Job {
     marker_failed: Option<i32>,
     marker_detected: Option<i32>,
     queue: String,
-    #[schemars(extend("enum" = ["probe","library_scan","library_identify","library_process","library_probe","maintenance","sonic_analysis","detect_markers","track_loudness","track_fingerprint","video_keyframes","video_trickplay","artwork_warm"]))]
+    #[schemars(extend("enum" = ["probe","library_scan","library_identify","library_process","library_probe","maintenance","sonic_analysis","detect_markers","track_loudness","track_fingerprint","video_keyframes","video_trickplay","artwork_warm","listenbrainz_scrobble"]))]
     kind: String,
     #[schemars(extend("enum" = ["available","scheduled","running","completed","cancelled","discarded","pending","retryable"]))]
     state: String,

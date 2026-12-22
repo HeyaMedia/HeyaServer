@@ -40,6 +40,7 @@ The `keys` directory gets mode 0700 and the key file gets mode 0600.
 Heya refuses a key file that other users can read.
 
 Back up the key with the data directory.
+The same key seals [ListenBrainz tokens](profile.md#listenbrainz). The server and the worker need the same data directory.
 Without the key, Heya cannot decrypt any stored password.
 To recover from a lost key, save each password again in the administration API or with `heya smb change`.
 

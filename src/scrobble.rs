@@ -1,0 +1,665 @@
+//! Completed songs are sent to the account's ListenBrainz profile by a River
+//! job. `play_events.scrobbled_at` is null while a listen waits. ListenBrainz
+//! deduplicates listens, so resending after a lost answer is safe.
+use std::{sync::LazyLock, time::Duration};
+
+use anyhow::{Result, bail};
+use chrono::{DateTime, SecondsFormat, Utc};
+use riverqueue::{
+    Client, InsertOpts, Job, JobArgs, UniqueOpts, WorkContext, WorkOutcome, Worker, WorkerTimeout,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{metadata::tag_mbid, smb};
+
+const TOKEN: &str = "listenbrainz_token";
+const SCHEME: &str = "listenbrainz_token_scheme";
+const USER: &str = "listenbrainz_user";
+const SINCE: &str = "listenbrainz_since";
+const LAST_SENT: &str = "listenbrainz_last_sent";
+const ERROR: &str = "listenbrainz_error";
+const STATE: &[&str] = &[SCHEME, USER, SINCE, LAST_SENT, ERROR];
+const REFUSED: &str = "token_refused";
+
+const BATCH: i64 = 100;
+const ATTEMPTS: i32 = 10;
+/// Retries the sends that a job could not finish or did not see.
+const SWEEP: Duration = Duration::from_secs(60);
+const MAX_RESPONSE: usize = 64 << 10;
+
+static BASE: LazyLock<String> = LazyLock::new(|| {
+    std::env::var("HEYA_LISTENBRAINZ_URL")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://api.listenbrainz.org".into())
+        .trim_end_matches('/')
+        .to_owned()
+});
+
+static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("heya")
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()
+});
+
+/// Write-only. Never serialized, logged or shown by `Debug`, and wiped on drop.
+pub(crate) struct Token(Zeroizing<String>);
+
+impl Token {
+    /// A token that can travel in an HTTP header.
+    fn usable(&self) -> bool {
+        (1..=128).contains(&self.0.len()) && self.0.bytes().all(|b| b.is_ascii_graphic())
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(redacted)")
+    }
+}
+
+impl<'de> Deserialize<'de> for Token {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+    }
+}
+
+/// Binds a sealed token to its account. It differs from every SMB scope.
+pub(crate) fn scope(account: Uuid) -> [u8; 29] {
+    let mut scope = [0; 29];
+    scope[..13].copy_from_slice(b"listenbrainz:");
+    scope[13..].copy_from_slice(account.as_bytes());
+    scope
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Failure {
+    /// The service does not accept the token.
+    Refused,
+    /// The service says the request is invalid.
+    Rejected,
+    /// Try again, after the given time when the service states one.
+    Later(Option<Duration>),
+}
+
+fn request(
+    method: reqwest::Method,
+    path: &str,
+    token: &Token,
+) -> Result<reqwest::RequestBuilder, Failure> {
+    let client = CLIENT.as_ref().ok_or(Failure::Later(None))?;
+    let mut header = reqwest::header::HeaderValue::from_bytes(
+        Zeroizing::new(format!("Token {}", *token.0)).as_bytes(),
+    )
+    .map_err(|_| Failure::Refused)?;
+    header.set_sensitive(true);
+    Ok(client
+        .request(method, format!("{}{path}", *BASE))
+        .header(reqwest::header::AUTHORIZATION, header))
+}
+
+fn reset_in(response: &reqwest::Response) -> Option<Duration> {
+    let seconds: u64 = response
+        .headers()
+        .get("x-ratelimit-reset-in")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds.clamp(1, 3600)))
+}
+
+/// The user name that the token belongs to.
+pub(crate) async fn validate(token: &Token) -> Result<String, Failure> {
+    if !token.usable() {
+        return Err(Failure::Refused);
+    }
+    let mut response = request(reqwest::Method::GET, "/1/validate-token", token)?
+        .send()
+        .await
+        .map_err(|_| Failure::Later(None))?;
+    match response.status().as_u16() {
+        200 => {}
+        400 | 401 => return Err(Failure::Refused),
+        _ => return Err(Failure::Later(None)),
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Later(None))? {
+        if body.len() + chunk.len() > MAX_RESPONSE {
+            return Err(Failure::Later(None));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&body).map_err(|_| Failure::Later(None))?;
+    match (body["valid"].as_bool(), body["user_name"].as_str()) {
+        (Some(true), Some(name)) if !name.is_empty() && name.len() <= 256 => Ok(name.to_owned()),
+        (Some(false), _) => Err(Failure::Refused),
+        _ => Err(Failure::Later(None)),
+    }
+}
+
+/// Success carries the pause the service asks for before the next request.
+async fn submit(token: &Token, listens: &[Listen]) -> Result<Option<Duration>, Failure> {
+    let response = request(reqwest::Method::POST, "/1/submit-listens", token)?
+        .json(&payload(listens))
+        .send()
+        .await
+        .map_err(|_| Failure::Later(None))?;
+    match response.status().as_u16() {
+        200 => Ok(response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|left| left.as_bytes() == b"0")
+            .then(|| reset_in(&response))
+            .flatten()),
+        400 => Err(Failure::Rejected),
+        401 => Err(Failure::Refused),
+        429 => Err(Failure::Later(reset_in(&response))),
+        _ => Err(Failure::Later(None)),
+    }
+}
+
+#[derive(Clone, sqlx::FromRow)]
+struct Listen {
+    id: Uuid,
+    started_at: DateTime<Utc>,
+    track: String,
+    release: Option<String>,
+    artist: Option<String>,
+    recording: Option<String>,
+    release_id: Option<String>,
+    artist_ids: Vec<String>,
+    duration_ms: Option<i64>,
+}
+
+/// Everything that leaves the server for a listen. Add nothing that names the
+/// device, the library, a file, this server or the account.
+fn payload(listens: &[Listen]) -> Value {
+    let entries: Vec<Value> = listens
+        .iter()
+        .map(|listen| {
+            let mut info = json!({ "media_player": "Heya" });
+            if let Some(duration) = listen.duration_ms.filter(|ms| *ms > 0) {
+                info["duration_ms"] = duration.into();
+            }
+            if let Some(id) = listen.recording.as_deref().and_then(tag_mbid) {
+                info["recording_mbid"] = id.to_string().into();
+            }
+            if let Some(id) = listen.release_id.as_deref().and_then(tag_mbid) {
+                info["release_mbid"] = id.to_string().into();
+            }
+            let artists: Vec<String> = listen
+                .artist_ids
+                .iter()
+                .filter_map(|id| tag_mbid(id))
+                .map(|id| id.to_string())
+                .collect();
+            if !artists.is_empty() {
+                info["artist_mbids"] = artists.into();
+            }
+            let mut track = json!({
+                "artist_name": listen.artist,
+                "track_name": listen.track,
+                "additional_info": info,
+            });
+            if let Some(release) = &listen.release {
+                track["release_name"] = release.as_str().into();
+            }
+            json!({ "listened_at": listen.started_at.timestamp(), "track_metadata": track })
+        })
+        .collect();
+    let kind = if entries.len() == 1 {
+        "single"
+    } else {
+        "import"
+    };
+    json!({ "listen_type": kind, "payload": entries })
+}
+
+async fn waiting(pool: &PgPool, account: Uuid) -> sqlx::Result<Vec<Listen>> {
+    sqlx::query_as(
+        "SELECT p.id,p.started_at,t.display_title AS track,al.display_title AS release,
+                coalesce(credit.names,ar.display_title) AS artist,
+                (SELECT value FROM entities_details WHERE entity_id=t.id AND key='musicbrainz'
+                 ORDER BY ordinal LIMIT 1) AS recording,
+                (SELECT value FROM entities_details WHERE entity_id=al.id
+                 AND key='musicbrainz_release' ORDER BY ordinal LIMIT 1) AS release_id,
+                CASE WHEN credit.names IS NULL THEN ARRAY(SELECT value FROM entities_details
+                         WHERE entity_id=ar.id AND key='musicbrainz' ORDER BY ordinal LIMIT 1)
+                     ELSE coalesce(credit.ids,'{}') END AS artist_ids,
+                (SELECT max(f.duration_ms) FROM entity_files m
+                 JOIN library_files f ON f.id=m.file_id AND f.status='ok' AND f.class='primary'
+                 WHERE m.entity_id=t.id) AS duration_ms
+         FROM play_events p
+         JOIN entities t ON t.id=p.entity_id AND t.kind='track'
+         LEFT JOIN entities al ON al.id=t.parent_id AND al.kind='album'
+         LEFT JOIN entities ar ON ar.id=al.parent_id AND ar.kind='artist'
+         LEFT JOIN LATERAL (
+             SELECT string_agg(a.display_title,', ' ORDER BY a.sort_title,a.id) AS names,
+                    array_agg(d.value ORDER BY a.sort_title,a.id)
+                        FILTER (WHERE d.value IS NOT NULL) AS ids
+             FROM music_credits c JOIN entities a ON a.id=c.artist_id
+             LEFT JOIN entities_details d ON d.entity_id=a.id AND d.key='musicbrainz' AND d.ordinal=0
+             WHERE c.entity_id=t.id AND c.role='performer'
+         ) credit ON true
+         WHERE p.account_id=$1 AND p.completed AND p.scrobbled_at IS NULL
+         ORDER BY p.started_at,p.id LIMIT $2",
+    )
+    .bind(account)
+    .bind(BATCH)
+    .fetch_all(pool)
+    .await
+}
+
+async fn put(conn: &mut PgConnection, account: Uuid, key: &str, value: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO config(account_id,key,value) VALUES($1,$2,$3)
+         ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=clock_timestamp()",
+    )
+    .bind(account)
+    .bind(key)
+    .bind(value)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn forget(conn: &mut PgConnection, account: Uuid, keys: &[&str]) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM config WHERE account_id=$1 AND key=ANY($2)")
+        .bind(account)
+        .bind(keys)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+/// State changes of a send apply only while the account still holds the token
+/// that was used. The row lock orders them with connect and disconnect.
+async fn current(conn: &mut PgConnection, account: Uuid, sealed: &str) -> sqlx::Result<bool> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key=$2 FOR UPDATE")
+            .bind(account)
+            .bind(TOKEN)
+            .fetch_optional(conn)
+            .await?;
+    Ok(stored.as_deref() == Some(sealed))
+}
+
+async fn note(pool: &PgPool, account: Uuid, sealed: &str, error: &str) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    if current(&mut tx, account, sealed).await? {
+        put(&mut tx, account, ERROR, error).await?;
+    }
+    tx.commit().await
+}
+
+/// These listens need no further work, because they were sent or rejected.
+async fn settle(
+    pool: &PgPool,
+    account: Uuid,
+    sealed: &str,
+    listens: &[Listen],
+    sent: bool,
+) -> sqlx::Result<()> {
+    let ids: Vec<Uuid> = listens.iter().map(|listen| listen.id).collect();
+    let mut tx = pool.begin().await?;
+    let current = current(&mut tx, account, sealed).await?;
+    sqlx::query("UPDATE play_events SET scrobbled_at=clock_timestamp() WHERE id=ANY($1)")
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
+    if current && sent {
+        put(&mut tx, account, LAST_SENT, &now()).await?;
+        forget(&mut tx, account, &[ERROR]).await?;
+    } else if current {
+        put(&mut tx, account, ERROR, "listen_rejected").await?;
+    }
+    tx.commit().await
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
+#[river(kind = "listenbrainz_scrobble")]
+pub(crate) struct Scrobble {
+    account: Uuid,
+}
+
+pub(crate) struct Sender(pub PgPool);
+
+impl Worker<Scrobble> for Sender {
+    type Error = anyhow::Error;
+
+    fn timeout(&self, _: &Job<Scrobble>) -> WorkerTimeout {
+        WorkerTimeout::After(Duration::from_secs(90))
+    }
+
+    async fn work(&self, _: WorkContext, job: Job<Scrobble>) -> Result<WorkOutcome> {
+        send(&self.0, job.args.account).await
+    }
+}
+
+/// Send one batch. A batch that the service rejects is halved until the invalid
+/// listens stand alone, so the others still arrive.
+async fn send(pool: &PgPool, account: Uuid) -> Result<WorkOutcome> {
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT key,value FROM config WHERE account_id=$1 AND key=ANY($2)")
+            .bind(account)
+            .bind([TOKEN, ERROR])
+            .fetch_all(pool)
+            .await?;
+    let value = |name| {
+        stored
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let Some(sealed) = value(TOKEN) else {
+        return Ok(WorkOutcome::Complete);
+    };
+    if value(ERROR) == Some(REFUSED) {
+        return Ok(WorkOutcome::Complete);
+    }
+    let plain = smb::open(&scope(account), sealed, "ListenBrainz token")?;
+    let token = Token(Zeroizing::new(String::from_utf8(plain.to_vec())?));
+    let (listens, unnamed): (Vec<_>, Vec<_>) = waiting(pool, account)
+        .await?
+        .into_iter()
+        .partition(|listen| listen.artist.is_some());
+    if !unnamed.is_empty() {
+        settle(pool, account, sealed, &unnamed, false).await?;
+    }
+    let mut batches: Vec<&[Listen]> = Vec::new();
+    if !listens.is_empty() {
+        batches.push(&listens);
+    }
+    let mut pause = None;
+    while let Some(batch) = batches.pop() {
+        if let Some(pause) = pause {
+            return Ok(WorkOutcome::Snooze(pause));
+        }
+        match submit(&token, batch).await {
+            Ok(wait) => {
+                settle(pool, account, sealed, batch, true).await?;
+                pause = wait;
+            }
+            Err(Failure::Rejected) if batch.len() > 1 => {
+                let (first, rest) = batch.split_at(batch.len() / 2);
+                batches.extend([rest, first]);
+            }
+            Err(Failure::Rejected) => settle(pool, account, sealed, batch, false).await?,
+            Err(Failure::Refused) => {
+                note(pool, account, sealed, REFUSED).await?;
+                return Ok(WorkOutcome::Complete);
+            }
+            Err(Failure::Later(wait)) => {
+                note(pool, account, sealed, "service_unavailable").await?;
+                match wait {
+                    Some(wait) => return Ok(WorkOutcome::Snooze(wait)),
+                    None => bail!("ListenBrainz is unavailable"),
+                }
+            }
+        }
+    }
+    let more: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM play_events p JOIN entities t ON t.id=p.entity_id
+         WHERE p.account_id=$1 AND p.completed AND p.scrobbled_at IS NULL AND t.kind='track')",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    Ok(if more {
+        WorkOutcome::Snooze(pause.unwrap_or(Duration::from_secs(1)))
+    } else {
+        WorkOutcome::Complete
+    })
+}
+
+/// One unfinished job per account, including one that waits for a retry.
+fn options() -> InsertOpts {
+    InsertOpts::default()
+        .with_max_attempts(ATTEMPTS)
+        .with_unique(UniqueOpts::new().with_by_args(true).with_by_state([
+            riverqueue::JobState::Available,
+            riverqueue::JobState::Pending,
+            riverqueue::JobState::Scheduled,
+            riverqueue::JobState::Retryable,
+            riverqueue::JobState::Running,
+        ]))
+}
+
+/// Queue a send with the change that made a listen wait.
+pub(crate) async fn enqueue(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+) -> Result<()> {
+    let connected: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$2)")
+            .bind(account)
+            .bind(TOKEN)
+            .fetch_one(&mut **tx)
+            .await?;
+    if connected {
+        Client::builder(pool.clone())
+            .build()?
+            .insert(Scrobble { account })
+            .opts(options())
+            .tx(tx)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn sweep(pool: &PgPool) -> Result<()> {
+    let accounts: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.account_id FROM config c
+         WHERE c.key=$1 AND c.account_id IS NOT NULL
+           AND NOT EXISTS (SELECT FROM config e WHERE e.account_id=c.account_id AND e.key=$2 AND e.value=$3)
+           AND EXISTS (SELECT FROM play_events p JOIN entities t ON t.id=p.entity_id
+               WHERE p.account_id=c.account_id AND p.completed AND p.scrobbled_at IS NULL
+                 AND t.kind='track')",
+    )
+    .bind(TOKEN)
+    .bind(ERROR)
+    .bind(REFUSED)
+    .fetch_all(pool)
+    .await?;
+    let client = Client::builder(pool.clone()).build()?;
+    for account in accounts {
+        client.insert(Scrobble { account }).opts(options()).await?;
+    }
+    Ok(())
+}
+
+/// Recover listens whose job gave up, or finished as they completed.
+pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
+    let mut timer = tokio::time::interval(SWEEP);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        if let Err(error) = sweep(pool).await {
+            tracing::warn!(%error, "could not queue waiting ListenBrainz listens");
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ListenBrainzScrobbling")]
+pub(crate) struct Connection {
+    user_name: String,
+    /// Songs completed after this time are sent.
+    since: DateTime<Utc>,
+    last_sent_at: Option<DateTime<Utc>>,
+    /// Completed songs that are not sent yet.
+    waiting: i64,
+    /// ListenBrainz refused the token. Listens wait until a new one is stored.
+    refused: bool,
+}
+
+pub(crate) async fn status(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<Connection>> {
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT key,value FROM config WHERE account_id=$1 AND key=ANY($2)")
+            .bind(account)
+            .bind(STATE)
+            .fetch_all(pool)
+            .await?;
+    let value = |name| {
+        stored
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let time = |name| value(name).and_then(|v| v.parse::<DateTime<Utc>>().ok());
+    let (Some(user_name), Some(since)) = (value(USER), time(SINCE)) else {
+        return Ok(None);
+    };
+    let waiting = sqlx::query_scalar(
+        "SELECT count(*) FROM play_events p JOIN entities t ON t.id=p.entity_id
+         WHERE p.account_id=$1 AND p.completed AND p.scrobbled_at IS NULL AND t.kind='track'",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    Ok(Some(Connection {
+        user_name: user_name.to_owned(),
+        since,
+        last_sent_at: time(LAST_SENT),
+        waiting,
+        refused: value(ERROR) == Some(REFUSED),
+    }))
+}
+
+/// Store a token that [`validate`] accepted. A new connection starts now. A
+/// replaced token of the same ListenBrainz user keeps the listens that wait.
+pub(crate) async fn connect(
+    pool: &PgPool,
+    account: Uuid,
+    token: &Token,
+    user_name: &str,
+) -> Result<()> {
+    let sealed = smb::seal(&scope(account), token.0.as_bytes(), "ListenBrainz token")?;
+    let mut tx = pool.begin().await?;
+    // Connecting twice at once must not leave two different starting points.
+    sqlx::query("SELECT FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
+    let connected: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$2)
+           AND EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$3 AND value=$4)",
+    )
+    .bind(account)
+    .bind(TOKEN)
+    .bind(USER)
+    .bind(user_name)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !connected {
+        forget(&mut tx, account, &[LAST_SENT]).await?;
+        sqlx::query(
+            "UPDATE play_events SET scrobbled_at=clock_timestamp()
+             WHERE account_id=$1 AND completed AND scrobbled_at IS NULL",
+        )
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
+        put(&mut tx, account, SINCE, &now()).await?;
+    }
+    put(&mut tx, account, TOKEN, &sealed).await?;
+    put(&mut tx, account, SCHEME, smb::SCHEME).await?;
+    put(&mut tx, account, USER, user_name).await?;
+    forget(&mut tx, account, &[ERROR]).await?;
+    enqueue(pool, &mut tx, account).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Forget the token first, so that a running send cannot write state again.
+pub(crate) async fn disconnect(pool: &PgPool, account: Uuid) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    forget(&mut tx, account, &[TOKEN]).await?;
+    forget(&mut tx, account, STATE).await?;
+    tx.commit().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listen() -> Listen {
+        Listen {
+            id: Uuid::new_v4(),
+            started_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            track: "Song".into(),
+            release: Some("Record".into()),
+            artist: Some("Artist".into()),
+            recording: Some("11111111-1111-4111-8111-111111111111".into()),
+            release_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            artist_ids: vec![
+                "33333333-3333-4333-8333-333333333333".into(),
+                "not an identifier".into(),
+            ],
+            duration_ms: Some(12_000),
+        }
+    }
+
+    #[test]
+    fn sends_the_listed_fields_and_no_others() {
+        assert_eq!(
+            payload(&[listen()]),
+            json!({"listen_type": "single", "payload": [{
+                "listened_at": 1_800_000_000,
+                "track_metadata": {
+                    "artist_name": "Artist",
+                    "track_name": "Song",
+                    "release_name": "Record",
+                    "additional_info": {
+                        "media_player": "Heya",
+                        "duration_ms": 12_000,
+                        "recording_mbid": "11111111-1111-4111-8111-111111111111",
+                        "release_mbid": "22222222-2222-4222-8222-222222222222",
+                        "artist_mbids": ["33333333-3333-4333-8333-333333333333"],
+                    },
+                },
+            }]})
+        );
+        let bare = Listen {
+            release: None,
+            recording: None,
+            release_id: None,
+            artist_ids: Vec::new(),
+            duration_ms: None,
+            ..listen()
+        };
+        let body = payload(&[listen(), bare]);
+        assert_eq!(body["listen_type"], "import");
+        assert_eq!(
+            body["payload"][1]["track_metadata"],
+            json!({"artist_name": "Artist", "track_name": "Song",
+                   "additional_info": {"media_player": "Heya"}})
+        );
+    }
+
+    #[test]
+    fn redacts_and_checks_tokens() {
+        let token: Token = serde_json::from_str("\"hunter2\"").unwrap();
+        assert_eq!(format!("{token:?}"), "Token(redacted)");
+        assert!(token.usable());
+        for bad in ["", "two words", "line\nbreak", &"x".repeat(129)] {
+            assert!(!Token(Zeroizing::new(bad.to_owned())).usable());
+        }
+    }
+}

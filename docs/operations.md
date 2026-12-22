@@ -44,6 +44,7 @@ Use one scheduler. Give every worker the same read-only media paths and access t
 | `heya cron list` and `heya cron history` | Inspect recurring work and recent results. |
 | `heya doctor` | Export allowlisted service counts, tool availability and resource details. Review the report before sharing. |
 | `HEYA_MIN_FREE_MIB` | Require free space on the data volume. Disabled when unset or zero. The server image reserves 1024 MiB. |
+| `HEYA_LISTENBRAINZ_URL` | Base address of the [ListenBrainz API](profile.md#listenbrainz). Set it for the server and the worker. The default is `https://api.listenbrainz.org`. |
 
 Create the data directory before enabling the reserve. Unix uses `df -Pk`. Windows uses PowerShell and the drive containing the directory.
 Every configured process checks at startup and every 30 seconds. A failed check rejects startup or signals running roles to drain and exit.

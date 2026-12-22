@@ -1,5 +1,6 @@
-//! SMB credentials are sealed with AES-256-GCM under `keys/smb.key` in the
-//! data directory. Each ciphertext is bound to its library and path IDs.
+//! Stored secrets are sealed with AES-256-GCM under `keys/smb.key` in the
+//! data directory. Each ciphertext is bound to a scope: an SMB credential to its
+//! library and path IDs, another secret to what its owner passes.
 use std::{
     fs,
     io::{self, Read, Write},
@@ -62,6 +63,57 @@ fn path_scope(library_id: Uuid, path_id: Uuid) -> [u8; 32] {
     scope
 }
 
+/// Encode the nonce and the encrypted value together as hex text. `what` names
+/// the secret in errors.
+pub(crate) fn seal(scope: &[u8], plain: &[u8], what: &str) -> Result<String> {
+    seal_bytes(cipher()?, scope, plain, what)
+}
+
+pub(crate) fn open(scope: &[u8], text: &str, what: &str) -> Result<Zeroizing<Vec<u8>>> {
+    open_bytes(cipher()?, scope, text, what)
+}
+
+fn seal_bytes(cipher: &Aes256Gcm, scope: &[u8], plain: &[u8], what: &str) -> Result<String> {
+    let mut nonce = [0; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let sealed = cipher
+        .encrypt(
+            &Nonce::<Aes256Gcm>::from(nonce),
+            Payload {
+                msg: plain,
+                aad: scope,
+            },
+        )
+        .map_err(|_| anyhow!("encrypt {what}"))?;
+    let mut encoded = hex::encode(nonce);
+    encoded.push_str(&hex::encode(sealed));
+    Ok(encoded)
+}
+
+fn open_bytes(
+    cipher: &Aes256Gcm,
+    scope: &[u8],
+    text: &str,
+    what: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let invalid = || anyhow!("invalid {what}");
+    let bytes = hex::decode(text).map_err(|_| invalid())?;
+    let (nonce, sealed) = bytes.split_at_checked(12).ok_or_else(invalid)?;
+    let nonce: [u8; 12] = nonce.try_into().map_err(|_| invalid())?;
+    let plain = cipher
+        .decrypt(
+            &Nonce::<Aes256Gcm>::from(nonce),
+            Payload {
+                msg: sealed,
+                aad: scope,
+            },
+        )
+        .map_err(|_| {
+            anyhow!("decrypt {what}. Restore keys/{KEY} from the data directory backup")
+        })?;
+    Ok(Zeroizing::new(plain))
+}
+
 /// Encode the nonce and the encrypted username/password together as hex text.
 pub(crate) fn seal_path(
     library_id: Uuid,
@@ -83,20 +135,12 @@ fn seal_with(
     plain.extend_from_slice(username.expose().as_bytes());
     plain.push(0);
     plain.extend_from_slice(password.expose().as_bytes());
-    let mut nonce = [0; 12];
-    OsRng.fill_bytes(&mut nonce);
-    let sealed = cipher
-        .encrypt(
-            &Nonce::<Aes256Gcm>::from(nonce),
-            Payload {
-                msg: &plain,
-                aad: &path_scope(library_id, path_id),
-            },
-        )
-        .map_err(|_| anyhow!("encrypt SMB credential"))?;
-    let mut encoded = hex::encode(nonce);
-    encoded.push_str(&hex::encode(sealed));
-    Ok(encoded)
+    seal_bytes(
+        cipher,
+        &path_scope(library_id, path_id),
+        &plain,
+        "SMB credential",
+    )
 }
 
 pub(super) fn open_path(
@@ -114,22 +158,12 @@ fn open_with(
     text: &str,
 ) -> Result<(Password, Password)> {
     let invalid = || anyhow!("invalid SMB credential");
-    let bytes = hex::decode(text).map_err(|_| invalid())?;
-    let (nonce, sealed) = bytes.split_at_checked(12).ok_or_else(invalid)?;
-    let nonce: [u8; 12] = nonce.try_into().map_err(|_| invalid())?;
-    let plain = Zeroizing::new(
-        cipher
-            .decrypt(
-                &Nonce::<Aes256Gcm>::from(nonce),
-                Payload {
-                    msg: sealed,
-                    aad: &path_scope(library_id, path_id),
-                },
-            )
-            .map_err(|_| {
-                anyhow!("decrypt SMB credential. Restore keys/{KEY} from the data directory backup")
-            })?,
-    );
+    let plain = open_bytes(
+        cipher,
+        &path_scope(library_id, path_id),
+        text,
+        "SMB credential",
+    )?;
     let plain = std::str::from_utf8(&plain).map_err(|_| invalid())?;
     let (username, password) = plain.split_once('\0').ok_or_else(invalid)?;
     ensure!(
@@ -253,6 +287,32 @@ mod tests {
             seal_with(&cipher, library, path, &username, &password).unwrap(),
             sealed
         );
+    }
+
+    #[test]
+    fn binds_other_secrets_to_their_scope() {
+        let cipher = cipher(&[7; 32]);
+        let account = Uuid::new_v4();
+        let scope = crate::scrobble::scope(account);
+        let sealed = seal_bytes(&cipher, &scope, b"token", "test").unwrap();
+        assert_eq!(
+            *open_bytes(&cipher, &scope, &sealed, "test").unwrap(),
+            b"token"
+        );
+        let other = crate::scrobble::scope(Uuid::new_v4());
+        assert!(open_bytes(&cipher, &other, &sealed, "test").is_err());
+        assert!(open_bytes(&cipher, account.as_bytes(), &sealed, "test").is_err());
+    }
+
+    /// Sealed by the release before `seal_bytes` existed.
+    #[test]
+    fn opens_earlier_smb_ciphertext() {
+        let cipher = cipher(&[7; 32]);
+        let id = Uuid::from_bytes([1; 16]);
+        let sealed =
+            "000102030405060708090a0b6ae48814787bd93a12d197f996d6355ca7d70d348a3f2e77c7521ea165";
+        let (user, pass) = open_with(&cipher, id, id, sealed).unwrap();
+        assert_eq!((user.expose(), pass.expose()), ("reader", "secret"));
     }
 
     #[test]

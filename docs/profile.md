@@ -55,13 +55,66 @@ The `POST` response also has `token`. No later request returns this secret.
 A token has the library grants and administrator role of its account.
 The following requests require a password sign-in and refuse a token with `403 sign_in_required`:
 
-- All `/v1/account/tokens` requests and `PUT /v1/account/password`
+- All `/v1/account/tokens` and `/v1/account/scrobbling` requests, and `PUT /v1/account/password`
 - `GET /v1/sessions` and every `DELETE` under `/v1/sessions`
 - All `/v1/admin/users` and `/v1/admin/sessions` requests
 
 A token ends when it expires or when someone revokes it.
 An administrator password reset, role change, account disablement, or account deletion also ends it.
 The `heya user password`, `promote`, and `disable` commands have the same effect.
+
+### ListenBrainz
+
+The server can send your completed songs to your ListenBrainz profile. It sends nothing until you store your user token.
+These requests require a password sign-in.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/account/scrobbling` | Returns the connection, or `"listenbrainz": null` |
+| `PUT /v1/account/scrobbling/listenbrainz` | Checks `token` with ListenBrainz, stores it and returns the connection |
+| `DELETE /v1/account/scrobbling/listenbrainz` | Forgets the token and state. Returns HTTP 204. |
+
+The connection has the following fields.
+
+| Field | Value |
+| --- | --- |
+| `user_name` | ListenBrainz user that owns the token |
+| `since` | UTC timestamp of the connection |
+| `last_sent_at` | UTC timestamp of the last accepted listen, or `null` |
+| `waiting` | Completed songs that are not sent yet |
+| `refused` | `true` when ListenBrainz refuses the token |
+
+The server seals the token and never returns it.
+
+#### What the server sends
+
+The server sends one listen for each completed song. The [listening progress](client.md#listening-progress) rule decides when a song is complete.
+It sends songs that complete after you connect. It never sends earlier history, films, episodes or audiobooks.
+
+| Field | Value |
+| --- | --- |
+| `listened_at` | Time when the song started |
+| `track_name` | Track title |
+| `artist_name` | Track artists, or the album artist when the track has none |
+| `release_name` | Album title |
+| `additional_info.media_player` | `Heya` |
+| `additional_info.duration_ms` | File duration, when known |
+| `additional_info.recording_mbid` | MusicBrainz recording ID, when known |
+| `additional_info.release_mbid` | MusicBrainz release ID, when known |
+| `additional_info.artist_mbids` | MusicBrainz artist IDs, when known |
+
+The server sends nothing else about the song, you or your devices. It does not send device names, library names, file paths, the server address or your user name.
+The request carries your token and the user agent `heya`. ListenBrainz also sees the public network address of the server.
+
+#### Delivery
+
+A worker sends the listens, at most 100 in each request. Playback never waits for ListenBrainz.
+
+- The worker retries after a network error, HTTP 429 or a server error. It follows the `X-RateLimit-Reset-In` header after HTTP 429.
+- ListenBrainz can receive a listen twice. It removes copies with the same time and track.
+- The server drops a listen that ListenBrainz rejects as invalid. It still sends the others.
+- After HTTP 401, the server stops and sets `refused`. Listens wait until you store a new token.
+- A new token of the same ListenBrainz user keeps the waiting listens. A token of another user starts a new connection and drops them, as `DELETE` does.
 
 ### Sections
 
@@ -189,12 +242,12 @@ An already loved item keeps its place. Use album and artist UUIDs in their respe
 
 | Op for `queue` | Fields | Effect | Required guard |
 | --- | --- | --- | --- |
-| `insert_next` | `items` | Put items after the current item | `expected_current` |
-| `append` | `items` | Add new items at the end | |
+| `insert_next` | `items`, optional `files` | Put items after the current item | `expected_current` |
+| `append` | `items`, optional `files` | Add new items at the end | |
 | `move` | `item`, optional `before` | Move an upcoming item within the upcoming items | `item` and any `before` must remain visible upcoming items |
 | `remove` | `item` | Remove a queued item other than the current item | |
 | `clear_upcoming` | | Remove visible items after the current item | `expected_current` |
-| `replace` | `items`, `index`, optional `purpose` | Replace the queue and select the item at the supplied index | `expected_revision` |
+| `replace` | `items`, `index`, optional `purpose` and `files` | Replace the queue and select the item at the supplied index | `expected_revision` |
 | `select` | `item` | Make the visible queued item current | |
 | `shuffle_upcoming` | Optional integer `seed` from 0 to 4,294,967,295 | Shuffle the upcoming items | `expected_current` |
 | `unshuffle_upcoming` | | Restore the saved order of upcoming items | `expected_current` |
@@ -222,6 +275,21 @@ For audiobook queues and bookmarks, use the chapter's `id`. A standalone chapter
 Embedded chapters share a file and each has a separate ID. Use the book UUID as the bookmark's `parent`
 and measure `at` in whole seconds from the chapter start.
 Each operation accepts up to 500 input items. The server checks availability and grants before applying an edit.
+
+#### Chosen files
+
+Use `files` to play a chosen [album edition](client.md#album-editions). It is an array of up to 500 file UUIDs.
+Each file must be a playable primary file of a track in the same operation's `items`.
+The account must have access to its library. A track accepts one file.
+The server returns `400` with `invalid_input` when a file breaks a rule.
+
+The server keeps the choice with the queued track. Queue responses omit it.
+
+- `replace` discards earlier choices.
+- `insert_next` clears the choice of each item it names, unless `files` gives a new one.
+- `append` keeps the choice of a track that is already queued, unless `files` gives a new one.
+- Other operations keep the choice. Removing a track also removes its choice.
+- The deprecated `PATCH` form sends no files, so a `PATCH` that writes the queue clears every choice.
 
 The response contains the `section`, the first page in `state`, the `applied_revision` as a decimal string, and the boolean `unchanged`.
 For a named list or playlist, `id` is the affected collection ID. Its current value is in `entry`, or `null` after deletion.
@@ -370,6 +438,7 @@ Send `utc_offset` in minutes, so days and hours follow the reader's clock.
 | --- | --- |
 | `400 invalid_input` | Invalid key, value, limit, cursor, or operation list |
 | `400 invalid_name` | A collection name is empty, reserved, contains a control character, or exceeds its limit |
+| `400 token_refused` | ListenBrainz does not accept the token |
 | `401 invalid_session` | Missing, expired, or revoked session |
 | `403 sign_in_required` | An API token made a request that requires a password sign-in |
 | `409 token_limit` | The account already has 50 live API tokens |
@@ -381,6 +450,7 @@ Send `utc_offset` in minutes, so days and hours follow the reader's clock.
 | `410 operation_expired` | The operation has no receipt and its ID is outside the accepted time window or uses a legacy UUID version |
 | `410 stale_cursor` | The feed requires a fresh read |
 | `413` | The request body exceeds 512 KiB |
+| `503 service_unavailable` | ListenBrainz did not answer the token check |
 | `500 receipt_cutoff_missing` | The database lacks the retention cutoff. Restore it before applying new operations. |
 
 ## Source

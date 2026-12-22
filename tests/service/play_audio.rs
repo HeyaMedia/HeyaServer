@@ -688,3 +688,328 @@ async fn play_counts(clients: &Clients<'_>, db: &PgPool, [one, two, _]: [&str; 3
     assert_eq!(late["play_count"], 2);
     assert_eq!(late["position"], 1400);
 }
+
+const FIRST_PRESSING: &str = "11111111-1111-4111-8111-111111111111";
+const REMASTER: &str = "22222222-2222-4222-8222-222222222222";
+
+async fn tone(path: &Path, number: usize, release: &str, depth: &str, rate: u32, gain: i32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=frequency={}:duration=3:sample_rate={rate}",
+            250 * number
+        ))
+        .args(["-c:a", "flac", "-sample_fmt", depth]);
+    for tag in [
+        format!("track={number}"),
+        format!("title=Tone {number}"),
+        "artist=Sine".into(),
+        "album=Waves".into(),
+        format!("MUSICBRAINZ_ALBUMID={release}"),
+        format!("REPLAYGAIN_ALBUM_GAIN={gain} dB"),
+    ] {
+        command.arg("-metadata").arg(tag);
+    }
+    command.arg(path);
+    stdout(
+        command_output(command, Duration::from_secs(30)).await,
+        "generate an edition track",
+        true,
+    );
+}
+
+async fn queue_op(api: &Api<'_>, op: &str, mut fields: Value, code: u16) -> Value {
+    if op == "replace" {
+        fields["expected_revision"] =
+            api.get("/v1/profile/queue?format=operations").await["revision"].take();
+    }
+    fields["op"] = json!(op);
+    fields["op_id"] = json!(Uuid::now_v7());
+    api.request(Method::POST, "/v1/profile/queue/ops", Some(&fields), code)
+        .await
+}
+
+/// The chosen file of each queued track, as stored.
+async fn chosen(db: &PgPool) -> BTreeMap<Uuid, Uuid> {
+    sqlx::query_as(
+        "SELECT i.entity_id,i.bookmark_file_id FROM list_items i JOIN lists l ON l.id=i.list_id
+         JOIN entities e ON e.id=i.entity_id AND e.kind='track'
+         WHERE l.type='queue' AND i.bookmark_file_id IS NOT NULL AND NOT i.queue_removed",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn editions_play_their_own_files() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    let music = root.path().join("music");
+    // The first pressing sounds better. The remaster has every track, so the
+    // album page lists it first.
+    let folder = music.join("Sine/Waves");
+    let pressing = |number: usize| folder.join(format!("{number:02} - Tone {number}.flac"));
+    let remaster = |number: usize| folder.join(format!("{number:02} - Tone {number} (2).flac"));
+    for number in 1..=3 {
+        tone(&remaster(number), number, REMASTER, "s16", 44_100, -7).await;
+        if number < 3 {
+            tone(&pressing(number), number, FIRST_PRESSING, "s32", 96_000, -2).await;
+        }
+    }
+    make_audio(&root.path().join("spoken")).await;
+    tone(
+        &root.path().join("private/Other/Else/01 - Tone 1.flac"),
+        1,
+        REMASTER,
+        "s16",
+        44_100,
+        0,
+    )
+    .await;
+    for (name, kind) in [
+        ("music", "music"),
+        ("spoken", "audiobooks"),
+        ("private", "music"),
+    ] {
+        let path = root.path().join(name);
+        service
+            .cli(&["library", "add", name, kind, path.to_str().unwrap()])
+            .await;
+        service.cli(&["library", "scan", name]).await;
+    }
+    let owner = service.account("listener", "music").await;
+    service.cli(&["user", "grant", "listener", "spoken"]).await;
+    let manager = service.create_account("manager", true).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let second = Api::login(&service, &server, &owner).await;
+    let admin = Api::login(&service, &server, &manager).await;
+
+    let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT x.entity_id,f.id,f.path FROM entity_files x JOIN library_files f ON f.id=x.file_id
+         JOIN libraries l ON l.id=f.library_id WHERE l.name='music' AND f.class='primary'
+         ORDER BY f.path",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(files.len(), 5, "{files:?}");
+    let find = |number: usize, second_pressing: bool| {
+        let prefix = format!("{number:02} - ");
+        files
+            .iter()
+            .find(|row| row.2.contains(&prefix) && row.2.ends_with("(2).flac") == second_pressing)
+            .map(|row| (row.0, row.1))
+            .unwrap()
+    };
+    let [one, two, three] = [1, 2, 3].map(|number| find(number, true).0);
+    assert_eq!(find(1, false).0, one, "editions share their tracks");
+    assert_eq!(find(2, false).0, two, "editions share their tracks");
+    let new = [1, 2, 3].map(|number| find(number, true).1);
+    let old = [1, 2].map(|number| find(number, false).1);
+
+    let parent: Uuid = sqlx::query_scalar("SELECT parent_id FROM entities WHERE id=$1")
+        .bind(one)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let detail = api.get(&format!("/v1/items/{parent}")).await;
+    let editions = detail["music"]["editions"].as_array().unwrap();
+    assert_eq!(editions.len(), 2);
+    assert_eq!(editions[0]["preferred"], true);
+    assert_eq!(editions[0]["release_id"], REMASTER);
+
+    let plays = async |api: &Api<'_>, track: Uuid, file: Uuid, gain: f64| {
+        let extra = json!({"context":"queue"});
+        let played = start(api, &track.to_string(), extra).await;
+        assert_eq!(id(&played["file_id"]), file, "{played}");
+        assert_eq!(played["loudness"]["mode"], "album");
+        assert_eq!(played["loudness"]["gain_db"], gain);
+        finish(api, &played["playback"]).await;
+    };
+
+    // Without a choice the preferred edition plays throughout, in the queue
+    // and in the album.
+    queue_op(
+        &api,
+        "replace",
+        json!({"items":[one,two,three],"index":0,"purpose":"album_playback"}),
+        200,
+    )
+    .await;
+    for (track, file) in [one, two, three].into_iter().zip(new) {
+        plays(&api, track, file, -7.0).await;
+        let played = start(&api, &parent.to_string(), json!({"member":track})).await;
+        assert_eq!(id(&played["file_id"]), file);
+        finish(&api, &played["playback"]).await;
+    }
+
+    // Only a playable file of a track in the same operation can be chosen.
+    let foreign: Uuid = sqlx::query_scalar(
+        "SELECT f.id FROM library_files f JOIN libraries l ON l.id=f.library_id
+         WHERE l.name='private' AND f.class='primary'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let spoken: Uuid = sqlx::query_scalar(
+        "SELECT f.id FROM library_files f JOIN libraries l ON l.id=f.library_id
+         WHERE l.name='spoken' AND f.path LIKE '%Chapter 02%'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    for files in [
+        json!([Uuid::new_v4()]),
+        json!([foreign]),
+        json!([spoken]),
+        json!([new[2]]),
+        json!([old[0], new[0]]),
+        json!(vec![old[0]; 501]),
+    ] {
+        let refused = queue_op(&api, "append", json!({"items":[one],"files":files}), 400).await;
+        assert_eq!(refused["code"], "invalid_input");
+    }
+
+    // A chosen edition plays its own files on both devices.
+    queue_op(
+        &api,
+        "replace",
+        json!({"items":[one,two,three],"index":0,"purpose":"album_playback","files":old}),
+        200,
+    )
+    .await;
+    let both = BTreeMap::from([(one, old[0]), (two, old[1])]);
+    assert_eq!(chosen(&db).await, both);
+    for device in [&api, &second] {
+        plays(device, one, old[0], -2.0).await;
+        plays(device, two, old[1], -2.0).await;
+        // The chosen edition lacks the third track.
+        plays(device, three, new[2], -7.0).await;
+    }
+    let shown = api.get("/v1/profile/queue?format=operations").await;
+    assert!(!shown.to_string().contains(&old[0].to_string()), "{shown}");
+
+    // The choice follows its track through queue edits.
+    queue_op(&api, "move", json!({"item":three,"before":two}), 200).await;
+    assert_eq!(chosen(&db).await, both);
+    queue_op(&api, "remove", json!({"item":three}), 200).await;
+    queue_op(&api, "append", json!({"items":[three,two]}), 200).await;
+    queue_op(
+        &api,
+        "shuffle_upcoming",
+        json!({"seed":7,"expected_current":one}),
+        200,
+    )
+    .await;
+    queue_op(
+        &api,
+        "unshuffle_upcoming",
+        json!({"expected_current":one}),
+        200,
+    )
+    .await;
+    assert_eq!(chosen(&db).await, both);
+    queue_op(
+        &api,
+        "insert_next",
+        json!({"items":[two],"expected_current":one}),
+        200,
+    )
+    .await;
+    assert_eq!(chosen(&db).await, BTreeMap::from([(one, old[0])]));
+    plays(&api, two, new[1], -7.0).await;
+    let changed = queue_op(&api, "append", json!({"items":[two],"files":[old[1]]}), 200).await;
+    assert_eq!(changed["unchanged"], false);
+    assert_eq!(chosen(&db).await, both);
+    queue_op(&api, "replace", json!({"items":[one,two],"index":0}), 200).await;
+    assert!(chosen(&db).await.is_empty());
+
+    // Audiobook chapters keep their own use of the column.
+    let chapters: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT f.id FROM library_files f JOIN libraries l ON l.id=f.library_id
+         WHERE l.name='spoken' AND f.path LIKE '%Chapter%' ORDER BY f.path",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    queue_op(
+        &api,
+        "replace",
+        json!({"items":[one,two,chapters[1]],"index":0,"purpose":"album_playback",
+               "files":[old[0],old[1]]}),
+        200,
+    )
+    .await;
+    let book: Uuid =
+        sqlx::query_scalar("SELECT x.entity_id FROM entity_files x WHERE x.file_id=$1")
+            .bind(chapters[1])
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let chapter = async || {
+        let extra = json!({"context":"queue","member":chapters[1]});
+        let played = start(&second, &book.to_string(), extra).await;
+        assert_eq!(id(&played["chapter"]["id"]), chapters[1]);
+        assert_eq!(id(&played["file_id"]), chapters[1]);
+        finish(&second, &played["playback"]).await;
+    };
+    chapter().await;
+
+    // A file that is gone falls back, before and after the scan notices.
+    fs::remove_file(pressing(1)).unwrap();
+    plays(&api, one, new[0], -7.0).await;
+    service.cli(&["library", "scan", "music"]).await;
+    plays(&api, one, new[0], -7.0).await;
+    plays(&api, two, old[1], -2.0).await;
+
+    // Missing-file cleanup removes the song file and keeps the track queued.
+    let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='music'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let removed = admin
+        .request(
+            Method::DELETE,
+            &format!("/v1/admin/libraries/{library}/missing"),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(removed["removed_files"], 1, "{removed}");
+    assert_eq!(removed["kept_files"], 0);
+    assert_eq!(chosen(&db).await, BTreeMap::from([(two, old[1])]));
+    assert_eq!(
+        api.get("/v1/profile/queue?format=operations").await["entries"]["active"]["items"],
+        json!([one, two, chapters[1]])
+    );
+    plays(&api, one, new[0], -7.0).await;
+    chapter().await;
+
+    // A queued chapter still keeps its missing file.
+    fs::remove_file(root.path().join("spoken/Separately Spoken/Chapter 02.m4a")).unwrap();
+    service.cli(&["library", "scan", "spoken"]).await;
+    let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='spoken'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let kept = admin
+        .request(
+            Method::DELETE,
+            &format!("/v1/admin/libraries/{library}/missing"),
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(kept["kept_files"], 1, "{kept}");
+    server.stop().await;
+}

@@ -12,6 +12,7 @@ mod metadata;
 mod operations;
 mod runtime;
 mod scheduler;
+mod scrobble;
 mod smb;
 mod sonic;
 mod stats;

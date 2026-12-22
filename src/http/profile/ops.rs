@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     hash::{Hash, Hasher},
 };
 
@@ -80,9 +80,16 @@ enum Action {
     InsertNext {
         items: Vec<String>,
         expected_current: Current,
+        /// The files to play, each a file of one of the tracks in items. A
+        /// track that gets none here plays the preferred edition again.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Uuid>,
     },
     Append {
         items: Vec<String>,
+        /// The files to play, each a file of one of the tracks in items.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Uuid>,
     },
     ClearUpcoming {
         expected_current: Current,
@@ -101,6 +108,9 @@ enum Action {
         index: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         purpose: Option<QueuePurpose>,
+        /// The files to play, each a file of one of the tracks in items.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Uuid>,
     },
     Select {
         item: String,
@@ -174,16 +184,25 @@ impl Action {
         }
     }
 
+    fn files(&self) -> &[Uuid] {
+        match self {
+            Self::InsertNext { files, .. }
+            | Self::Append { files, .. }
+            | Self::Replace { files, .. } => files,
+            _ => &[],
+        }
+    }
+
     fn references(&self) -> Result<Vec<Reference>, ApiError> {
         let items = match self {
             Self::Create { items, .. }
             | Self::Add { items, .. }
             | Self::InsertNext { items, .. }
-            | Self::Append { items }
+            | Self::Append { items, .. }
             | Self::Replace { items, .. } => items.as_slice(),
             _ => &[],
         };
-        if items.len() > MAX_ITEMS {
+        if items.len() > MAX_ITEMS || self.files().len() > MAX_ITEMS {
             return Err(invalid());
         }
         let item = match self {
@@ -733,6 +752,42 @@ impl Store<'_> {
         Ok(self.save("active", Entry::Queue(queue)).await?)
     }
 
+    /// The chosen file of each track that `files` names. Every file must be a
+    /// playable primary file of one of `tracks`, and a track takes one file.
+    async fn chosen_files(
+        &mut self,
+        tracks: &[Uuid],
+        files: &[Uuid],
+    ) -> Result<BTreeMap<Uuid, Uuid>, ApiError> {
+        if files.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT DISTINCT e.id,f.id FROM library_files f JOIN entity_files x ON x.file_id=f.id
+             JOIN entities e ON e.id=x.entity_id AND e.kind='track' AND e.available
+             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+             JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1
+             JOIN library_paths p ON p.id=f.library_path_id AND p.library_id=e.library_id
+             WHERE f.id=ANY($2) AND e.id=ANY($3) AND f.class='primary' AND f.status='ok'",
+        )
+        .bind(self.user)
+        .bind(files)
+        .bind(tracks)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        let found: HashSet<_> = rows.iter().map(|row| row.1).collect();
+        let mut chosen = BTreeMap::new();
+        for (track, file) in rows {
+            if chosen.insert(track, file).is_some() {
+                return Err(invalid());
+            }
+        }
+        if files.iter().any(|file| !found.contains(file)) {
+            return Err(invalid());
+        }
+        Ok(chosen)
+    }
+
     async fn queue(&mut self, action: &Action) -> Result<bool, Fault> {
         let mut old = match self.entry("active").await? {
             Some(Entry::Queue(queue)) => queue,
@@ -970,9 +1025,20 @@ impl Store<'_> {
         let replace = matches!(action, Action::Replace { .. });
         // A song the listener queues is no longer the DJ's.
         let mut dj_songs = old.dj_songs.clone();
+        let mut files = if replace {
+            BTreeMap::new()
+        } else {
+            old.files.clone()
+        };
         if replace || matches!(action, Action::InsertNext { .. } | Action::Append { .. }) {
             let asked = resolved(&refs, &media, Role::Playable)?;
             dj_songs.retain(|id| !replace && !asked.contains(id));
+            // Play next forgets an earlier choice. Append leaves a queued
+            // track where it is, so it keeps the choice.
+            if matches!(action, Action::InsertNext { .. }) {
+                files.retain(|id, _| !asked.contains(id));
+            }
+            files.extend(self.chosen_files(&asked, action.files()).await?);
         }
         let dj = old.dj;
         let select = matches!(action, Action::Select { .. });
@@ -982,7 +1048,8 @@ impl Store<'_> {
             || purpose != old.purpose
             || shuffle_changed
             || (replace && (old.music.is_some() || !old.removed.is_empty()))
-            || dj_songs != old.dj_songs;
+            || dj_songs != old.dj_songs
+            || files != old.files;
         if !replace && !select && !changed && !shuffle_changed {
             return Ok(false);
         }
@@ -1039,6 +1106,7 @@ impl Store<'_> {
                 removed: previous.removed,
                 dj,
                 dj_songs,
+                files,
             }),
         )
         .await?;
