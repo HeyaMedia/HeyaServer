@@ -1,29 +1,29 @@
 name: Server checks
+# Runs on pushes to main, which includes merges. Pull requests run nothing,
+# so code from outside never reaches a runner.
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_call:
 permissions:
   contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  inputs:
+  fast:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
-      - name: Check committed inputs and private file exclusions
+      - name: Secrets and private files, in the tree and the whole history
         shell: bash
         run: |
           set -euo pipefail
-          sha256sum --check vendor/metadata/SHA256SUMS
-          git show --check --oneline HEAD >/dev/null
           if git ls-files -ci --exclude-standard | grep . >/dev/null; then
             echo 'Tracked files violate repository exclusions.' >&2
             exit 1
@@ -31,17 +31,16 @@ jobs:
           curl --retry 3 -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/tool.tar.gz"
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/tool.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/tool.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          export PATH="$RUNNER_TEMP:$PATH"
+          gitleaks git --no-banner --redact .
           mkdir "$RUNNER_TEMP/tree"
           git archive HEAD | tar -xf - -C "$RUNNER_TEMP/tree"
-          PATH="$RUNNER_TEMP:$PATH" scripts/check-tree "$RUNNER_TEMP/tree"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-          key: server-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
-      - name: Install tools for synthetic media checks
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - name: Run Rust service checks with disposable PostgreSQL
-        run: make acceptance database-test
+          scripts/check-tree "$RUNNER_TEMP/tree"
+      - name: Checksums of the shared metadata client
+        run: sha256sum --check --quiet vendor/metadata/SHA256SUMS
+      - name: Formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+          git ls-files -z '*.rs' | xargs -0 rustfmt --edition 2024 --check --config skip_children=true

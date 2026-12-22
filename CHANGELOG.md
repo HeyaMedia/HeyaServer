@@ -1,0 +1,37 @@
+# Changelog
+
+What changed in Heya Server, newest first. Put new entries under **Unreleased**.
+A release moves them under its version, and its GitHub release shows that section.
+
+## Unreleased
+
+The first public version of the new Heya Server.
+
+### Libraries
+
+- Movies, series, anime, music, books and comics, from local folders and SMB shares. Files are only read.
+- Scans that resume after a stop, optional folder watching, and NAS files that stay the same when names or times shift.
+- Local trailers, extras, NFO files and artwork beside movies and episodes.
+- Editing of details and artwork, files assigned by hand, and mixed-up seasons found and moved.
+
+### Matching
+
+- Titles, seasons and episodes matched through Heya Metadata, including absolute anime numbering and double episodes.
+- Songs matched by tags, album track lists, store IDs and AcoustID fingerprints. Unsure matches wait for review.
+- Separate artists for shared names, joint credits split, and wrong tags corrected.
+
+### Playback
+
+- Direct play, copying and conversion with hardware acceleration, HDR tone mapping and quality choices.
+- Styled and picture subtitles, subtitle search and download, and intro, recap and credits markers.
+- Loudness, waveforms, crossfade points and lyrics for songs.
+
+### Listening and browsing
+
+- Shared queues, playlists, smart lists, mixes, radio, moods and tempo, and search that forgives typos.
+- Sonic analysis for similar songs, journeys and search by description.
+- Play history, statistics, and ListenBrainz and Last.fm connections.
+
+### Administration
+
+- Accounts with access per library, API tokens, work windows, job names, logs, storage and a support file.
