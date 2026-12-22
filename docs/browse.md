@@ -193,9 +193,35 @@ Use the song IDs in their order with these [profile operations](profile.md). Bot
 ### Search
 
 Send `view=search` and the search text in `q`. An empty query or punctuation alone returns no matches.
-Each word must match part of the indexed text. Case, punctuation and accents do not affect a match.
-For example, `dr peacock` finds `Dr. Peacock`. The server ranks exact title matches first.
+Each word must match part of the indexed text: titles, other titles, and the names of the artist or series.
+Case and accents do not affect a match. The characters `- . ' ’ / ‐ : , ! ? *` are ignored,
+so `bjork` finds `Björk`, `spiderman` finds `Spider-Man` and `acdc` finds `AC/DC`.
+A word of one or two Latin letters must start a word. When the whole query is that short,
+it matches titles only. In people, such a word must be a whole word of the name.
 An album match also returns the artist in the Artists group.
+
+The default sort, `newest`, ranks each group by how well a result fits, then newest first:
+
+1. The title is the query. A leading "the" and spaces do not count.
+2. The title starts with the query.
+3. The title holds every word.
+4. The other indexed text holds the words.
+5. The result is a close spelling.
+
+With another sort, exact titles come first, close spellings come last, and the chosen sort orders the rest.
+
+The server looks for close spellings when fewer than three titles and people have words that start
+as the query's words do. The count covers the whole search, so every group and page agrees.
+A word of four or five letters can have one letter wrong, and a longer word two.
+Swapped neighbouring letters count as one. Shorter words must match as typed.
+Results that hold every word always rank before close spellings in their group.
+Playlists and collections match words as typed.
+
+When nothing holds the words and every result is a close spelling, `search.close_only` is true.
+The field is absent otherwise.
+
+Songs filtered by text in a playlist or smart playlist also ignore punctuation.
+They do not look for close spellings.
 
 Omit `group` or send `all` for the overview. Use `music_all` for songs, albums, artists, and playlists.
 Render `search.filters` and `search.sections` in the order supplied.
@@ -423,6 +449,17 @@ The metadata service sends up to 12 releases of each type, newest first. `total`
 `owned` counts only the listed items. One title and date appear once.
 An artist without a metadata match has an empty chart and discography.
 An unknown or inaccessible artist returns `404`.
+
+### Band members and music videos
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/music/artists/{id}/members` | `kind`, then `members` of a band and `groups` of a person, with `instruments`, `began`, `ended`, `current` and `owned`, the library artist |
+| `GET /v1/music/artists/{id}/videos` | Official YouTube videos as `{id,title,kind,thumb,featured}`, up to 48 |
+
+Both ask the metadata service on first use and keep the answer in memory for 12 hours. While `state` is `pending`, send the request again after a few seconds. A library with metadata lookups off and an artist without a match return empty lists. HTTP 503 `metadata_unavailable` means the service failed.
+
+Videos come from MusicBrainz video recordings, so coverage differs between artists.
 
 ### Podcasts and radio
 

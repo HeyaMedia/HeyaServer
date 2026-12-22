@@ -1,6 +1,10 @@
 //! Search returns a bounded overview or one independently paged group.
 //! Match against the local browse index before hydrating any display records.
 use super::*;
+use futures_util::{StreamExt, TryStreamExt};
+
+mod matching;
+use matching::{Close, Terms};
 
 const PREVIEW: u32 = 12;
 const PAGE_SIZE: u32 = 60;
@@ -150,6 +154,9 @@ pub(super) struct Search {
     total: i64,
     sections: Vec<SearchSection>,
     filters: Vec<SearchFilter>,
+    /// Nothing holds the words as typed: every result is a close spelling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    close_only: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     collections: Vec<CollectionHit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,22 +239,96 @@ struct SearchDestination {
 struct Query<'a> {
     request: &'a Browse,
     libraries: &'a [Uuid],
-    term: String,
-    words: Vec<String>,
+    terms: Terms,
+    close: Close,
+    /// The default sort ranks by how well a result fits. A chosen sort only
+    /// keeps exact titles first and close spellings last.
+    ranked: bool,
     sort_key: &'static str,
     order: Direction,
     year_tie: bool,
     limit: u32,
 }
 
+enum Found {
+    Media(i64, Vec<Uuid>),
+    People(i64, Vec<PersonHit>),
+    Collections(i64, Vec<CollectionHit>),
+}
+
 impl Query<'_> {
     fn match_terms(&self, sql: &mut QueryBuilder<Postgres>) {
-        // Keep the most selective pattern visible to the trigram index.
-        sql.push(" AND b.search_terms LIKE ")
-            .push_bind(&self.words[0])
-            .push(" AND b.search_terms LIKE ALL(")
-            .push_bind(&self.words)
-            .push(")");
+        if self.close.ids.is_empty() {
+            sql.push(" AND ");
+            self.terms.matches(sql);
+        } else {
+            sql.push(" AND (");
+            self.terms.matches(sql);
+            sql.push(" OR b.id=ANY(")
+                .push_bind(self.close.ids.clone())
+                .push("))");
+        }
+    }
+
+    /// The rank of the row in `id`: what `exact` pushes when the row holds the
+    /// words, as `holds` tells, and else its close spelling rank.
+    fn rank(
+        sql: &mut QueryBuilder<Postgres>,
+        id: &str,
+        ids: &[Uuid],
+        ranks: &[i32],
+        holds: impl FnOnce(&mut QueryBuilder<Postgres>),
+        exact: impl Fn(&mut QueryBuilder<Postgres>),
+    ) {
+        if ids.is_empty() {
+            exact(sql);
+            return;
+        }
+        sql.push("CASE WHEN ");
+        holds(sql);
+        sql.push(" THEN ");
+        exact(sql);
+        sql.push(" ELSE coalesce((")
+            .push_bind(ranks.to_vec())
+            .push("::int[])[array_position(")
+            .push_bind(ids.to_vec())
+            .push("::uuid[],")
+            .push(id)
+            .push(")],");
+        // An artist found by an album need not hold the words itself.
+        exact(sql);
+        sql.push(") END");
+    }
+
+    /// The rank of a name in `expression` among people or collections.
+    fn name_rank(&self, sql: &mut QueryBuilder<Postgres>, expression: &str) {
+        if self.ranked {
+            self.terms.title_rank(sql, expression, |sql| {
+                sql.push("5");
+            });
+        } else {
+            sql.push("CASE WHEN ");
+            self.terms.exact(sql, expression);
+            sql.push(" THEN 0 ELSE 1 END");
+        }
+    }
+
+    async fn find(&self, pool: &PgPool, group: &Group) -> Result<Option<Found>, ApiError> {
+        Ok(Some(match group.layout {
+            SearchLayout::Collections if self.request.id.is_some() => return Ok(None),
+            SearchLayout::Collections => {
+                let (total, hits) = self.collections(pool, group).await?;
+                Found::Collections(total, hits)
+            }
+            SearchLayout::People => {
+                let (total, people) = self.people(pool).await?;
+                Found::People(total, people)
+            }
+            _ => {
+                let (total, ids) = self.media(pool, group).await?;
+                Found::Media(total, ids)
+            }
+        }))
     }
 
     async fn media(&self, pool: &PgPool, group: &Group) -> Result<(i64, Vec<Uuid>), ApiError> {
@@ -275,11 +356,24 @@ impl Query<'_> {
         if self.year_tie {
             sql.push(YEAR).push(" AS year,");
         }
-        sql.push(self.sort_key).push(" AS sort_key,(");
-        fold_sql(&mut sql, "b.display_title");
-        sql.push("=")
-            .push_bind(&self.term)
-            .push(") AS exact FROM entities b");
+        sql.push(self.sort_key).push(" AS sort_key,");
+        Self::rank(
+            &mut sql,
+            "b.id",
+            &self.close.ids,
+            &self.close.ranks,
+            |sql| self.terms.matches(sql),
+            |sql| {
+                if self.ranked {
+                    self.terms.media_rank(sql);
+                } else {
+                    sql.push("CASE WHEN ");
+                    self.terms.exact(sql, "b.display_title");
+                    sql.push(" THEN 0 ELSE 1 END");
+                }
+            },
+        );
+        sql.push(" AS rank FROM entities b");
         scope(&mut sql, self.libraries, group.kinds);
         restrict(&mut sql, self.request);
         if artists {
@@ -288,15 +382,17 @@ impl Query<'_> {
             self.match_terms(&mut sql);
         }
         // Hits must be navigable. Avoid matching children of an unavailable parent.
+        // A plain EXISTS lets the planner start from the parents and compare the
+        // words of every child, so ask for a value instead.
         match group.layout {
             SearchLayout::Albums => {
                 sql.push(
-                    " AND EXISTS (SELECT FROM entities a WHERE a.id=b.parent_id AND a.available AND a.kind='artist')",
+                    " AND (SELECT true FROM entities a WHERE a.id=b.parent_id AND a.available AND a.kind='artist')",
                 );
             }
             SearchLayout::Tracks | SearchLayout::Episodes => {
                 sql.push(
-                    " AND EXISTS (SELECT FROM entities p JOIN entities g ON g.id=p.parent_id
+                    " AND (SELECT true FROM entities p JOIN entities g ON g.id=p.parent_id
                     WHERE p.id=b.parent_id AND p.available AND g.available AND ",
                 )
                 .push(if group.layout == SearchLayout::Tracks {
@@ -322,7 +418,7 @@ impl Query<'_> {
         }
         sql.push(" SELECT count(*), ARRAY(SELECT page.id FROM hits page");
         if after.is_some() {
-            sql.push(" CROSS JOIN anchor a WHERE page.exact<a.exact OR (page.exact=a.exact AND ");
+            sql.push(" CROSS JOIN anchor a WHERE page.rank>a.rank OR (page.rank=a.rank AND ");
             seek_after(&mut sql, self.order, |sql| {
                 if self.year_tie {
                     sql.push(
@@ -335,7 +431,7 @@ impl Query<'_> {
             });
             sql.push(")");
         }
-        sql.push(" ORDER BY page.exact DESC,page.sort_key")
+        sql.push(" ORDER BY page.rank,page.sort_key")
             .push(self.order.sql())
             .push(" NULLS LAST,");
         if self.year_tie {
@@ -352,8 +448,10 @@ impl Query<'_> {
             ",true"
         });
         sql.push(" FROM hits");
+        let mut tx = matching::planned(pool).await?;
         let (total, ids, anchor_found): (i64, Vec<Uuid>, bool) =
-            sql.build_query_as().fetch_one(pool).await?;
+            sql.build_query_as().fetch_one(&mut *tx).await?;
+        tx.commit().await?;
         if !anchor_found {
             return Err(invalid());
         }
@@ -366,25 +464,27 @@ impl Query<'_> {
         group: &Group,
     ) -> sqlx::Result<(i64, Vec<CollectionHit>)> {
         // A matching member makes the collection discoverable. Its destination still contains all visible members.
+        // Find the lists by name first, so only their members are read.
         let mut sql = QueryBuilder::new(
-            "WITH members AS (SELECT DISTINCT b.id,l.id AS collection_id,l.name,",
+            "WITH named AS MATERIALIZED (SELECT l.id,l.name,l.collection_key FROM lists l
+                WHERE l.type='collection' AND l.name IS NOT NULL AND ",
         );
+        self.terms.name_matches(&mut sql, "l.name");
+        sql.push("), members AS (SELECT DISTINCT b.id,l.id AS collection_id,l.name,");
         sql.push(COLLECTION_KEY)
             .push(" AS collection_key,")
             .push(YEAR)
             .push(
                 " AS year,b.rating,b.added_at,
                     CASE b.kind WHEN 'movie' THEN 'movies' WHEN 'book' THEN 'books'
-                    ELSE 'tv' END AS family, (",
+                    ELSE 'tv' END AS family, (true",
             );
-        fold_sql(&mut sql, "l.name");
-        sql.push(" LIKE ALL(").push_bind(&self.words).push(")");
         if let Some(genre) = &self.request.genre {
             detail_filter(&mut sql, "genre", genre);
         }
         sql.push(
             ") AS matched FROM entities b JOIN list_items m ON m.entity_id=b.id
-                  JOIN lists l ON l.id=m.list_id AND l.type='collection' AND l.name IS NOT NULL",
+                  JOIN named l ON l.id=m.list_id",
         );
         scope(&mut sql, self.libraries, group.kinds);
         sql.push("), hits AS (
@@ -393,17 +493,19 @@ impl Query<'_> {
                      max(added_at) AS recent,min(year) AS first_year,max(year) AS last_year,max(rating) AS best
               FROM members GROUP BY collection_id,collection_key,family,name HAVING bool_or(matched)
             ) SELECT count(*),coalesce((SELECT jsonb_agg(row) FROM (
-              SELECT collection_key AS id,family,name,n AS count,cover FROM hits ORDER BY (");
-        fold_sql(&mut sql, "name");
-        sql.push("=").push_bind(&self.term).push(") DESC,");
+              SELECT collection_key AS id,family,name,n AS count,cover FROM hits ORDER BY ");
+        self.name_rank(&mut sql, "name");
+        sql.push(",");
         self.card_order(&mut sql);
         sql.push("name,collection_id,family LIMIT ")
             .push_bind(i64::from(self.limit))
             .push(" OFFSET ")
             .push_bind(i64::from(self.request.offset))
             .push(") row),'[]'::jsonb) FROM hits");
+        let mut tx = matching::planned(pool).await?;
         let (total, SqlJson(rows)): (i64, SqlJson<Vec<CollectionRow>>) =
-            sql.build_query_as().fetch_one(pool).await?;
+            sql.build_query_as().fetch_one(&mut *tx).await?;
+        tx.commit().await?;
         let hits = rows
             .into_iter()
             .map(|row| CollectionHit {
@@ -424,34 +526,49 @@ impl Query<'_> {
     }
 
     async fn people(&self, pool: &PgPool) -> sqlx::Result<(i64, Vec<PersonHit>)> {
-        let mut sql = QueryBuilder::new(concat!(
-            "WITH matches AS (
-                SELECT p.id::text AS id,p.name,p.photo,
+        // Find the people by name first, then read the credits of those.
+        let mut sql = QueryBuilder::new("WITH named AS MATERIALIZED (SELECT p.id,p.name,p.photo,");
+        Self::rank(
+            &mut sql,
+            "p.id",
+            &self.close.people,
+            &self.close.people_ranks,
+            |sql| self.terms.person_matches(sql),
+            |sql| self.name_rank(sql, "p.name"),
+        );
+        sql.push(" AS rank FROM people p WHERE ");
+        self.terms.person_matches(&mut sql);
+        if !self.close.people.is_empty() {
+            sql.push(" OR p.id=ANY(")
+                .push_bind(self.close.people.clone())
+                .push(")");
+        }
+        sql.push(concat!(
+            "), matches AS (
+                SELECT p.id::text AS id,p.name,p.photo,p.rank,
                        count(DISTINCT b.id) AS titles,max(b.added_at) AS recent,
                        min(", effective_year!("b"), ") AS first_year,
                        max(", effective_year!("b"), ") AS last_year,max(b.rating) AS best
-                FROM people p JOIN credits c ON c.person_id=p.id JOIN entities b ON b.id=c.entity_id"
+                FROM named p JOIN credits c ON c.person_id=p.id JOIN entities b ON b.id=c.entity_id"
         ));
         scope(&mut sql, self.libraries, &["movie", "tv", "anime"]);
-        sql.push(" AND c.role IN ('cast','crew') AND ");
-        fold_sql(&mut sql, "p.name");
-        sql.push(" LIKE ALL(").push_bind(&self.words).push(")");
+        sql.push(" AND c.role IN ('cast','crew')");
         restrict(&mut sql, self.request);
         sql.push(
-            " GROUP BY p.id)
+            " GROUP BY p.id,p.name,p.photo,p.rank)
              SELECT count(*),coalesce((SELECT jsonb_agg(row) FROM (
-                SELECT id,name,photo,titles FROM matches ORDER BY (",
+                SELECT id,name,photo,titles FROM matches ORDER BY rank,",
         );
-        fold_sql(&mut sql, "name");
-        sql.push("=").push_bind(&self.term).push(") DESC,");
         self.card_order(&mut sql);
         sql.push("titles DESC,name,id LIMIT ")
             .push_bind(i64::from(self.limit))
             .push(" OFFSET ")
             .push_bind(i64::from(self.request.offset))
             .push(") row),'[]'::jsonb) FROM matches");
+        let mut tx = matching::planned(pool).await?;
         let (count, SqlJson(people)): (i64, SqlJson<Vec<PersonHit>>) =
-            sql.build_query_as().fetch_one(pool).await?;
+            sql.build_query_as().fetch_one(&mut *tx).await?;
+        tx.commit().await?;
         Ok((count, people))
     }
 
@@ -461,12 +578,10 @@ impl Query<'_> {
                 WHERE l.type='playlist' AND l.account_id=",
         );
         sql.push_bind(user).push(" AND (");
-        fold_sql(&mut sql, "l.name");
-        sql.push(" LIKE ALL(")
-            .push_bind(&self.words)
-            .push(") OR EXISTS(SELECT FROM unnest(l.tags) AS t(tag) WHERE ");
-        fold_sql(&mut sql, "t.tag");
-        sql.push(" LIKE ALL(").push_bind(&self.words).push(")))");
+        self.terms.name_matches(&mut sql, "l.name");
+        sql.push(" OR EXISTS(SELECT FROM unnest(l.tags) AS t(tag) WHERE ");
+        self.terms.name_matches(&mut sql, "t.tag");
+        sql.push("))");
         if self.request.library_id.is_some() {
             sql.push(
                 " AND (l.rules IS NOT NULL OR EXISTS(SELECT FROM list_items m JOIN entities b ON b.id=m.entity_id
@@ -475,9 +590,9 @@ impl Query<'_> {
             .push_bind(self.libraries)
             .push(")))");
         }
-        sql.push("), cards AS (SELECT id,name,smart,(");
-        fold_sql(&mut sql, "name");
-        sql.push("=").push_bind(&self.term).push(") AS exact,")
+        sql.push("), cards AS (SELECT id,name,smart,");
+        self.terms.exact(&mut sql, "name");
+        sql.push(" AS exact,")
             .push(if self.request.sort.as_deref() == Some("added") {
                 "updated_at"
             } else {
@@ -564,7 +679,12 @@ impl Page {
         .bind(libs)
         .fetch_all(pool)
         .await?;
-        let (term, words) = search_words(pool, &f.q).await?;
+        let terms = Terms::new(pool, &f.q).await?;
+        let close = if terms.is_empty() || selected == PLAYLISTS.id {
+            Close::default()
+        } else {
+            matching::close(pool, libs, f, &terms).await?
+        };
         let limit = f
             .limit
             .unwrap_or(PAGE_SIZE)
@@ -572,8 +692,9 @@ impl Page {
         let query = Query {
             request: f,
             libraries: libs,
-            term,
-            words,
+            terms,
+            close,
+            ranked: sort == "newest",
             sort_key,
             order,
             year_tie: sort == "added",
@@ -585,6 +706,7 @@ impl Page {
             sections: Vec::new(),
             collections: Vec::new(),
             playlists: None,
+            close_only: false,
             filters: std::iter::once(if music { MUSIC_ALL } else { ALL })
                 .chain(
                     (if music { MUSIC_GROUPS } else { GROUPS })
@@ -600,7 +722,7 @@ impl Page {
                 .collect(),
         };
         let mut results = Vec::new();
-        if music && !query.words.is_empty() && f.id.is_none() && f.genre.is_none() {
+        if music && !query.terms.is_empty() && f.id.is_none() && f.genre.is_none() {
             let (total, items) = query.playlists(pool, user).await?;
             let next = f.offset + items.len() as u32;
             let has_more = !items.is_empty() && i64::from(next) < total;
@@ -623,46 +745,56 @@ impl Page {
                 }),
             });
         }
-        if !query.words.is_empty() && !libs.is_empty() {
-            for group in groups {
-                let (total, size, shelf) = if group.layout == SearchLayout::Collections {
-                    if f.id.is_some() {
-                        continue;
+        if !query.terms.is_empty() && !libs.is_empty() {
+            // The groups are independent. Read a few at a time and keep their order.
+            let reads: Vec<_> = groups.iter().map(|g| query.find(pool, g)).collect();
+            let found: Vec<Option<Found>> = futures_util::stream::iter(reads)
+                .buffered(4)
+                .try_collect()
+                .await?;
+            let mut matched_collections = 0;
+            for (group, found) in groups.iter().zip(found) {
+                let Some(found) = found else {
+                    continue;
+                };
+                let (total, size, shelf) = match found {
+                    Found::Collections(total, hits) => {
+                        matched_collections = total;
+                        self.put(
+                            "collections",
+                            hits.iter().map(|h| h.cover_item_id).collect(),
+                        );
+                        search.collections = hits;
+                        (total, search.collections.len(), Some("collections"))
                     }
-                    let (total, hits) = query.collections(pool, group).await?;
-                    self.put(
-                        "collections",
-                        hits.iter().map(|h| h.cover_item_id).collect(),
-                    );
-                    search.collections = hits;
-                    (total, search.collections.len(), Some("collections"))
-                } else if group.layout == SearchLayout::People {
-                    let (total, people) = query.people(pool).await?;
-                    self.people = people;
-                    (total, self.people.len(), None)
-                } else {
-                    let (total, mut ids) = query.media(pool, group).await?;
-                    if ids.len() > limit as usize {
-                        ids.truncate(limit as usize);
-                        if !all {
-                            self.next_cursor = ids.last().copied();
+                    Found::People(total, people) => {
+                        self.people = people;
+                        (total, self.people.len(), None)
+                    }
+                    Found::Media(total, mut ids) => {
+                        if ids.len() > limit as usize {
+                            ids.truncate(limit as usize);
+                            if !all {
+                                self.next_cursor = ids.last().copied();
+                            }
                         }
+                        let size = ids.len();
+                        // Keep the original root shelf for existing clients. A
+                        // single-group page always exposes its IDs as results.
+                        if !all
+                            || matches!(group.layout, SearchLayout::Posters | SearchLayout::Artists)
+                        {
+                            results.extend_from_slice(&ids);
+                        }
+                        if all {
+                            self.put(group.kinds[0], ids);
+                        }
+                        (
+                            total,
+                            size,
+                            Some(if all { group.kinds[0] } else { "results" }),
+                        )
                     }
-                    let size = ids.len();
-                    // Keep the original root shelf for existing clients. A
-                    // single-group page always exposes its IDs as results.
-                    if !all || matches!(group.layout, SearchLayout::Posters | SearchLayout::Artists)
-                    {
-                        results.extend_from_slice(&ids);
-                    }
-                    if all {
-                        self.put(group.kinds[0], ids);
-                    }
-                    (
-                        total,
-                        size,
-                        Some(if all { group.kinds[0] } else { "results" }),
-                    )
                 };
                 search.total += total;
                 if size == 0 {
@@ -693,6 +825,10 @@ impl Page {
                     more,
                 });
             }
+            search.close_only = query.close.only
+                && search.total > 0
+                && matched_collections == 0
+                && search.playlists.as_ref().is_none_or(|p| p.total == 0);
         }
         self.put("results", results);
         self.total = Some(search.total);

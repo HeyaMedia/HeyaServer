@@ -2344,15 +2344,25 @@ fn fold_sql(sql: &mut QueryBuilder<Postgres>, expression: &str) {
 
 /// A song matches by its own words and those of its album and artist.
 fn song_words(sql: &mut QueryBuilder<Postgres>, song: &str, words: Vec<String>) {
-    sql.push("(SELECT concat_ws(' ',")
+    sql.push("(SELECT heya_search_loose(concat_ws(' ',")
         .push(song)
         .push(
-            ".search_terms,a.search_terms,r.search_terms)
+            ".search_terms,a.search_terms,r.search_terms))
              FROM entities a LEFT JOIN entities r ON r.id=a.parent_id WHERE a.id=",
         )
         .push(song)
         .push(".parent_id) LIKE ALL(")
-        .push_bind(words)
+        // Punctuation does not count, as in the main search: \"acdc\" finds AC/DC.
+        .push_bind(
+            words
+                .into_iter()
+                .map(|word| {
+                    let loose =
+                        word.replace(['-', '.', '\'', '’', '/', '‐', ':', ',', '!', '?', '*'], "");
+                    if loose == "%%" { word } else { loose }
+                })
+                .collect::<Vec<_>>(),
+        )
         .push(")");
 }
 

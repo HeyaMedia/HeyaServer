@@ -210,7 +210,7 @@ impl Copies {
             .push(if search { "hits" } else { "matches" })
             .push(" AS (SELECT DISTINCT ON (coalesce(a.winner,r.id)) coalesce(a.winner,r.id) AS id,r.sort_key");
         if search {
-            sql.push(",r.exact");
+            sql.push(",r.rank");
         }
         if year {
             sql.push(",r.year");
@@ -220,7 +220,7 @@ impl Copies {
         }
         sql.push(" FROM raw_matches r LEFT JOIN aliases a ON a.id=r.id ORDER BY coalesce(a.winner,r.id),");
         if search {
-            sql.push("r.exact DESC,");
+            sql.push("r.rank,");
         }
         sql.push("a.winner IS NULL DESC,r.id)");
     }
