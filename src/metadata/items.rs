@@ -1,6 +1,7 @@
 //! Durable matching intents reconstructed from local catalog evidence.
 use super::{
-    Tx, documents, evidence, hierarchy, snapshots,
+    Tx, documents, evidence, hierarchy,
+    snapshots::{self, Proof},
     work::{self, Job},
 };
 use anyhow::{Context, Result, ensure};
@@ -93,7 +94,7 @@ pub async fn enqueue(
         .await?
         .context("entity has no matching evidence")?;
     ensure!(
-        !requested.upstream && sections.is_empty(),
+        sections.is_empty(),
         "queued lookups use the local catalog evidence"
     );
     ensure!(
@@ -735,12 +736,29 @@ async fn outcome(
                     });
                     if let Some(hit) = exact.next()
                         && exact.next().is_none()
-                        && hit.candidate.is_none()
                         && let (Some(id), Some(mbid)) = (hit.id, hit.musicbrainz)
-                        && snapshots::confirm_artist(pool, client, job, id, mbid, cache).await?
                     {
-                        return Ok(());
+                        match snapshots::confirm_artist(pool, client, job, id, mbid, cache).await? {
+                            Proof::Bound => return Ok(()),
+                            Proof::Waiting if job.attempts < WAITS => return wait(pool, job).await,
+                            _ => {}
+                        }
                     }
+                }
+            }
+            if result.error_code.is_none()
+                && job.provider.is_none()
+                && job.document_key.is_none()
+                && job.review_choice_key.is_none()
+                && let Some(wanted) =
+                    evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref())
+                        .await?
+                && let Some(id) = evidence::same_title(&wanted, &result.candidates)
+            {
+                match snapshots::confirm_title(pool, client, job, id, &wanted, cache).await? {
+                    Proof::Bound => return Ok(()),
+                    Proof::Waiting if job.attempts < WAITS => return wait(pool, job).await,
+                    _ => {}
                 }
             }
             terminal(pool, job, "needs_review", result.error_code.as_deref()).await?;
@@ -808,6 +826,25 @@ async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
 // A terminal miss also keeps the same bad tag out of the automatic queue.
 pub(super) async fn reject_storefront(pool: &PgPool, job: &Job) -> Result<()> {
     terminal(pool, job, "no_match", Some("binding_conflict")).await
+}
+
+// A candidate that nobody opened before has no full record yet. Reading it
+// started the fetch. Keep the receipt, and with it the candidates for a review.
+const WAITS: i32 = 12;
+async fn wait(pool: &PgPool, job: &Job) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if job.lock(&mut tx).await? {
+        sqlx::query(
+            "UPDATE entity_metadata SET attempts=attempts+1,
+             next_retry_at=now()+make_interval(secs=>least(120,5*(1<<least(attempts,5))))
+             WHERE entity_id=$1",
+        )
+        .bind(job.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) -> Result<()> {

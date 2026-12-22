@@ -170,10 +170,7 @@ fn book_details(item: &mut Item, entry: &Entry, probe: Option<&Value>) -> BTreeM
         &entry.ids,
         data,
     );
-    item.book_evidence = evidence.discovery().map(|mut evidence| {
-        evidence.upstream = false;
-        Box::new(evidence)
-    });
+    item.book_evidence = evidence.discovery().map(Box::new);
     let mut result = item
         .book_evidence
         .as_ref()
@@ -340,8 +337,8 @@ impl Item {
             query,
             year: self.year,
             language: Some("en-US".to_owned()),
-            upstream: false,
             hints,
+            ..Default::default()
         })
     }
 }

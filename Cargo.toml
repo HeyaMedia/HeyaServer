@@ -48,6 +48,7 @@ tokio-util = { version = "0.7", features = ["rt", "io"] }
 tower-http = { version = "0.6", features = ["timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 walkdir = "2"
 webp = { version = "0.3.1", default-features = false }

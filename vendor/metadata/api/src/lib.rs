@@ -81,9 +81,10 @@ pub struct Discovery {
     pub query: Option<String>,
     /// Release or first-air year for title search.
     pub year: Option<i32>,
-    /// Enable provider title search for movies, people, series and music kinds.
-    /// External IDs can trigger a fetch regardless of this flag.
+    /// Retired and ignored. Older callers can still send it.
+    #[doc(hidden)]
     #[serde(default)]
+    #[schemars(skip)]
     pub upstream: bool,
     /// Optional local ranking evidence. These values never become identity claims.
     pub hints: Option<Hints>,
@@ -144,7 +145,7 @@ impl Decision {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(sqlx::FromRow))]
 pub struct Hit {
     /// Catalog address. An imported artist can use its MusicBrainz ID until first read.
@@ -163,6 +164,40 @@ pub struct Hit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "server", sqlx(skip))]
     pub recording: Option<FingerprintRecording>,
+    /// What a store reported. Present only on candidates that exist in a store
+    /// search. Such a candidate has no MusicBrainz ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(skip))]
+    pub store: Option<StoreRecording>,
+    /// Artist credit of a music result, when the search reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(default))]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(default))]
+    pub duration_ms: Option<i64>,
+    /// The title or an alias equals the query.
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[cfg_attr(feature = "server", sqlx(default))]
+    pub exact: bool,
+}
+
+/// Evidence for one store candidate. Selecting it uses the store's identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreRecording {
+    /// deezer or apple.
+    pub provider: String,
+    /// The store's own track ID.
+    pub id: String,
+    pub title: String,
+    /// Artist credits as the store lists them. A search may omit featured artists.
+    #[serde(default)]
+    pub artists: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
 }
 
 /// Evidence for one fingerprint candidate. It never confirms an identity.

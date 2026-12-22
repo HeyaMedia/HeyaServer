@@ -59,8 +59,8 @@ enum Action {
         /// Explicit optional resources, for example --section musicbrainz,apple.
         #[arg(long = "section", value_delimiter = ',')]
         sections: Vec<String>,
-        /// Permit a provider search when the text has no local matches.
-        #[arg(long)]
+        /// Retired and ignored. A miss always continues at the providers.
+        #[arg(long, hide = true)]
         upstream: bool,
         /// Start a fresh request even if the same evidence has already been processed.
         #[arg(long)]
@@ -140,7 +140,7 @@ impl Metadata {
                 item,
                 evidence,
                 sections,
-                upstream,
+                upstream: _,
                 retry,
             } => {
                 let mut d: heya_metadata_client::api::Discovery = if evidence == "-" {
@@ -149,7 +149,6 @@ impl Metadata {
                     serde_json::from_str(&evidence)?
                 };
                 d.language.get_or_insert(self.language);
-                d.upstream |= upstream;
                 let pool = local().await?;
                 items::enqueue(&pool, &item, d, sections, retry).await?;
                 return json(&items::cached(&pool, &item).await?);

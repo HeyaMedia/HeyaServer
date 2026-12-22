@@ -697,20 +697,18 @@ pub(super) async fn confirm_artist(
     target: Uuid,
     mbid: Uuid,
     cache: &mut hierarchy::EditionCache,
-) -> Result<bool> {
+) -> Result<Proof> {
     let Some(wanted) =
         evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
     else {
-        return Ok(false);
+        return Ok(Proof::No);
     };
     if wanted.kind != "artist" || !wanted.ids.is_empty() || mbid.is_nil() {
-        return Ok(false);
+        return Ok(Proof::No);
     }
-    let Ok(Read::Found { value, etag, .. }) = client
-        .record(target, wanted.language.as_deref(), None)
-        .await
-    else {
-        return Ok(false);
+    let (value, etag) = match open(client, target, wanted.language.as_deref()).await {
+        Ok(found) => found,
+        Err(proof) => return Ok(proof),
     };
     let record = &value.record;
     if record.id != target
@@ -719,11 +717,11 @@ pub(super) async fn confirm_artist(
         || evidence::detail_kind(&record.detail) != "artist"
         || record.ids.get("musicbrainz") != Some(&mbid.to_string())
     {
-        return Ok(false);
+        return Ok(Proof::No);
     }
     let tagged = evidence::performer(pool, job.id).await?;
     let Some(name) = wanted.query.as_deref() else {
-        return Ok(false);
+        return Ok(Proof::No);
     };
     let canonical = |s: &str| s.trim().replace(['‐', '‑'], "-").to_lowercase();
     if let Some(tag) = tagged {
@@ -733,14 +731,14 @@ pub(super) async fn confirm_artist(
                 .chain(&record.aliases)
                 .any(|candidate| canonical(candidate) == canonical(name))
         {
-            return Ok(false);
+            return Ok(Proof::No);
         }
     } else if canonical(name) != canonical(&record.title) {
-        return Ok(false);
+        return Ok(Proof::No);
     }
     let children = hierarchy::prepare(pool, client, job.id, &value, cache).await?;
     if tagged.is_none() && !children.confirms_artist() {
-        return Ok(false);
+        return Ok(Proof::No);
     }
     publish(
         pool,
@@ -752,7 +750,62 @@ pub(super) async fn confirm_artist(
         Some(children),
     )
     .await?;
-    Ok(true)
+    Ok(Proof::Bound)
+}
+
+/// Bind the one candidate whose title, year and artist equal ours.
+pub(super) async fn confirm_title(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    target: Uuid,
+    wanted: &Discovery,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<Proof> {
+    let (value, etag) = match open(client, target, wanted.language.as_deref()).await {
+        Ok(found) => found,
+        Err(proof) => return Ok(proof),
+    };
+    let record = &value.record;
+    let names = std::iter::once(&record.title)
+        .chain(record.original_title.iter())
+        .chain(&record.aliases);
+    if record.id != target
+        || value.revision <= 0
+        || record.language.is_empty()
+        || evidence::detail_kind(&record.detail) != wanted.kind
+        || evidence::year(record.date.as_deref()) != wanted.year
+        || !wanted.query.as_deref().is_some_and(|title| {
+            names
+                .into_iter()
+                .any(|name| evidence::name_key(name) == evidence::name_key(title))
+        })
+    {
+        return Ok(Proof::No);
+    }
+    publish(pool, client, job, (value, &etag), Some(wanted), cache, None).await?;
+    Ok(Proof::Bound)
+}
+
+/// What a check of one candidate's full record showed.
+pub(super) enum Proof {
+    Bound,
+    /// The record is being fetched. Check again soon.
+    Waiting,
+    No,
+}
+
+async fn open(
+    client: &Client,
+    target: Uuid,
+    language: Option<&str>,
+) -> std::result::Result<(Edition, String), Proof> {
+    match client.record(target, language, None).await {
+        Ok(Read::Found { value, etag, .. }) => Ok((value, etag)),
+        Ok(Read::Pending(_)) => Err(Proof::Waiting),
+        Err(error) if work::transient(&error) => Err(Proof::Waiting),
+        _ => Err(Proof::No),
+    }
 }
 
 async fn publish(

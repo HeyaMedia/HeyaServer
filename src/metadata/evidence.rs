@@ -3,9 +3,10 @@ mod attached;
 use super::writer::{PROVIDER_ORDINAL, clean};
 pub(crate) use attached::performer;
 use heya_metadata_client::api::{
-    BookDetails, BookFormat, BookIdentifiers, Claims, Detail, Discovery, Hints,
+    BookDetails, BookFormat, BookIdentifiers, Claims, Detail, Discovery, Hints, Hit,
 };
 use sqlx::PgConnection;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -86,6 +87,42 @@ pub(super) async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Re
         .into_iter()
         .filter(|(key, value)| usable_claim(key, value))
         .collect())
+}
+
+pub(super) fn name_key(title: &str) -> String {
+    title
+        .nfkc()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+pub(super) fn year(date: Option<&str>) -> Option<i32> {
+    date?.get(..4)?.parse().ok()
+}
+
+/// The only candidate with our title and year, and for an album our artist.
+/// Two of them, or a missing year, need a person. Songs have their own rules.
+pub(super) fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid> {
+    let album = matches!(wanted.kind.as_str(), "release_group" | "release");
+    if !album && !matches!(wanted.kind.as_str(), "movie" | "tv" | "anime") {
+        return None;
+    }
+    // Local IDs already had their chance. A different record would contradict them.
+    let title = name_key(wanted.query.as_deref().filter(|_| wanted.ids.is_empty())?);
+    let released = wanted.year?;
+    let artist = wanted.hints.as_ref().and_then(|h| h.artist.as_deref());
+    if title.is_empty() || (album && artist.is_none()) {
+        return None;
+    }
+    let mut same = candidates.iter().filter(|hit| {
+        hit.kind == wanted.kind
+            && name_key(&hit.title) == title
+            && year(hit.date.as_deref()) == Some(released)
+            && (!album || hit.artist.as_deref().map(name_key) == artist.map(name_key))
+    });
+    let hit = same.next()?;
+    same.next().is_none().then_some(hit.id).flatten()
 }
 
 pub(super) async fn load(

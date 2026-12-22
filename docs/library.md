@@ -352,8 +352,8 @@ make cli ARGS='cron resume library_scan'
 Enable `--enrich true` only for libraries whose title and provider evidence you want to send to Heya Metadata.
 Set `HEYA_METADATA_TOKEN` on the worker to process queued requests.
 The worker uses the existing completion and catalog feeds.
-Known IDs can cause provider lookups.
-Set `--upstream true` to permit provider searches by title as well.
+Known IDs and titles without a saved match cause provider lookups.
+A film, series or album binds by name only when exactly one result has the same title and year, and for an album the same artist. Other results go to review.
 Books and audiobooks use the shared service's reviewed edition catalog. They never start a provider search.
 The scanner sends only bibliographic fields and supported edition identifiers. It keeps reading positions, chapter IDs, paths and artwork local.
 The scanner compares all files for one book before it queues a lookup. Conflicting tags require review even when an identifier matches.
@@ -361,7 +361,7 @@ An ISBN, Open Library edition key or ASIN can identify an edition. A work key al
 An audiobook cannot bind to a printed or electronic book. Confirm ambiguous results with the existing selection action.
 The item keeps local properties when no match exists. `details.document_format` identifies the file format.
 The native reader supports EPUB, PDF and CBZ. Check `details.reader_unavailable` for unsupported, encrypted, oversized or invalid documents.
-For a series with only an AniDB ID, title search can resolve a missing series match when upstream searches are enabled.
+For a series with only an AniDB ID, title search can resolve a missing series match.
 Album lookups use a MusicBrainz release group when one is known. An Apple Music album ID alone identifies a release.
 The scanner skips episode and season lookups without a supported order identifier.
 
