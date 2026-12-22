@@ -186,6 +186,8 @@ async fn mixes(api: &Api<'_>) -> BTreeMap<String, bool> {
         .as_array()
         .unwrap()
         .iter()
+        // The made-for-you mixes change with the date and have their own ids.
+        .filter(|row| row["mix"] != "made")
         .map(|row| {
             (
                 row["id"].as_str().unwrap().into(),

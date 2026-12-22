@@ -92,7 +92,7 @@ Use the overview for live activity.
 | `GET /roots` | Returns the directories approved for remote registration |
 | `GET /libraries` | Lists registered paths, `storage`, `smb_server_id`, settings, last successful reports, latest attempts, item counts, missing files, and indexed bytes |
 | `POST /libraries` | Registers a directory using `name`, `kind`, and `root_path`. The root is an absolute directory or an SMB URL. |
-| `PATCH /libraries/{id}` | Changes the supplied `name`, `scheduled`, `enrich`, and `metadata_refresh_days` fields |
+| `PATCH /libraries/{id}` | Changes the supplied `name`, `scheduled`, `enrich`, `metadata_refresh_days`, and `detect_markers` fields |
 | `DELETE /libraries/{id}` | Removes the local library index, grants, item edits, playback links, and progress. Files stay on disk. |
 | `POST /libraries/{id}/markers` | Queues [intro and credit detection](playback.md#skip-markers) for TV or anime |
 | `POST /libraries/{id}/metadata/refresh` | Queues conditional checks of matched records in this library |
@@ -142,6 +142,18 @@ Inspection and publication count individual files.
 A failed or cancelled scan preserves the last good library report.
 The [scanner reference](library.md) covers file inspection and the effects of each setting.
 
+### Automatic skip markers
+
+Set `detect_markers` with `PATCH /libraries/{id}` for a TV or anime library. It is off by default.
+Another kind of library returns HTTP 400 with `episode_library_required`. `GET /libraries` returns the value.
+
+The worker checks every 30 seconds for seasons with a new or changed episode.
+It queues one job per season, and at most 16 such jobs at a time.
+A season needs two episodes. The server records each file that detection has read, so it is not read again.
+A failed season is queued again after River removes the failed job, or when its files change.
+Turning the setting off removes the jobs that wait.
+The `skip_markers` [work window](#work-windows) applies to these jobs.
+
 ### Metadata language
 
 Each library has a language for titles, descriptions and artwork. The default is `en-US`, the server's language.
@@ -177,32 +189,56 @@ Hand edits still win over the new values. Provider values still win over NFO val
 | `POST /metadata/{id}/retry` | Resubmits the original evidence for a failed or unresolved item in an enabled library |
 | `POST /metadata/{id}/select` | Accepts `{"choice":"UUID"}` from the current candidate list for that item |
 
-### Work hours
+### Work windows
 
-Work hours limit heavy background work to a daily window. Outside the window, the server holds the covered queues.
-Work hours are off by default.
+A work window limits one kind of background work to a daily time span. No kind has a window by default.
 
 | Request | Behavior |
 | --- | --- |
-| `GET /work-hours` | Returns `enabled`, `start`, `end`, `queues`, `open`, `held`, and `next_change` |
-| `PUT /work-hours` | Accepts `enabled`, `start`, `end`, and `queues`. Applies them, then returns the same object. |
+| `GET /work-windows` | Returns `now`, `utc_offset_minutes` and one entry in `kinds` per kind of work |
+| `PUT /work-windows/{kind}` | Accepts `{"start":"01:00","end":"02:00"}`. Returns the same object as the read. |
+| `DELETE /work-windows/{kind}` | Removes the window. Returns the same object as the read. |
 
-`start` and `end` are minutes after midnight UTC, from 0 to 1439. They must differ.
-The window includes `start` and excludes `end`. If `end` is earlier than `start`, the window crosses midnight.
-`queues` lists at least one of `sonic`, `markers`, `audio_preparation`, and `video_preparation`.
-The defaults are `start` 60, `end` 420, and all four queues.
-Invalid values return HTTP 400 with `invalid_input`.
-`open` is true inside the window and while work hours are off. `next_change` is null while they are off.
+| Kind | Queue | Work that waits outside the window |
+| --- | --- | --- |
+| `library_scans` | `library` | Scheduled scans and scans after a folder change |
+| `maintenance` | `maintenance` | Scheduled tasks |
+| `music_analysis` | `sonic` | Scheduled audio analysis |
+| `skip_markers` | `markers` | Automatic intro and credit detection |
+| `audio_preparation` | `audio_preparation` | Loudness and fingerprints |
+| `video_preparation` | `video_preparation` | Seek indexes and previews |
+| `artwork` | `artwork` | Artwork warming |
 
-The scheduler checks the window every 10 seconds, so run it with `--cron` or the `cron` role.
-At closing, it pauses each covered queue that is not paused, and lists it in `held`.
-It resumes only the held queues: at opening, when work hours are turned off, or when a queue is no longer covered.
-A queue that you paused stays paused. A queue that you resume outside the window runs until the next closing.
-A pause or resume through `PUT /queues/{name}` removes the queue from `held`.
-Running jobs finish. A job that a person requests waits in its queue until the window opens.
+Times are the server's local time as `HH:MM`. The window includes `start` and excludes `end`.
+If `end` is earlier than `start`, the window crosses midnight.
+If the clock shows a time twice, the server uses the first one.
+If the clock skips a time, the server moves it forward by the skipped span.
+Equal or malformed times return HTTP 400 with `invalid_input`. An unknown kind returns HTTP 404.
 
-The server keeps these values in `config` rows without an account:
-`work_hours_enabled`, `work_hours_start`, `work_hours_end`, `work_hours_queues`, `work_hours_held`, and `work_hours_applied`.
+Each entry has these fields:
+
+- `kind` and `queue`.
+- `window`, which is null without a window.
+- `open`, `opens_at` and `closes_at`. Both times are the next ones after `now`, in UTC.
+- `paused`, `waiting` and `running`. These count the whole queue.
+
+Outside its window, a job stays queued. A running job finishes, and no new one starts.
+A scan that started inside its window also inspects its files after the window closes.
+
+Work that a person asks for never waits. This includes these cases:
+
+- A file that someone plays.
+- A scan, analysis, detection or preview request from the administration API or command line.
+- A scheduled task that you run by hand, and the work that it queues.
+- A retry of a job.
+
+Metadata lookups take no window.
+
+A worker checks the window when it takes a job. Held jobs start within about 10 seconds of an opening.
+Run the scheduler with `--cron` or the `cron` role for this.
+A queue that you paused stays paused inside its window.
+
+The server keeps each window in a `config` row without an account, such as `window_artwork` with `01:00-02:00`.
 
 For a metadata choice, use `candidate` if present.
 This private provider token expires after 15 minutes.
@@ -238,6 +274,19 @@ An empty queue alone cannot establish successful synchronization.
 A role change, password reset, or account disablement revokes existing sessions and [API tokens](profile.md#api-tokens).
 These routes require a password sign-in.
 An administrator cannot delete, disable, or demote their own account through HTTP.
+
+### Last.fm API key
+
+Last.fm needs an API key and secret for each server. Create an API account at Last.fm and enter both values.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/admin/lastfm` | Returns `{"configured": true}` or `false` |
+| `PUT /v1/admin/lastfm` | Stores `api_key` and `secret` |
+| `DELETE /v1/admin/lastfm` | Forgets both. Returns HTTP 204. |
+
+The server seals both values and never returns them. The audit log records the change without them.
+Accounts then [connect their own profiles](profile.md#lastfm). Without the key, their listens wait.
 
 ### Item editing
 
@@ -296,6 +345,111 @@ The server decodes the picture, writes it again as WebP without metadata and kee
 It never writes beside the media files.
 
 The server keeps edits in `entity_overrides`. It moves the replaced detail rows to `<key>_source` in `entities_details`, so a reset restores them.
+
+### Matching by hand
+
+| Route | Purpose |
+| --- | --- |
+| `GET /v1/admin/libraries/{id}/review` | List the review items with their files and candidates |
+| `POST /v1/admin/libraries/{id}/review/approve` | Accept the items that have one candidate |
+| `GET /v1/admin/libraries/{id}/files` | List unrecognized or assigned files |
+| `GET /v1/admin/libraries/{id}/files/matches?q=` | Search movies, series or albums |
+| `GET /v1/admin/libraries/{id}/files/matches/{record}/parts` | List seasons, episodes, editions or songs |
+| `POST /v1/admin/libraries/{id}/files/assign` | Assign files |
+| `POST /v1/admin/libraries/{id}/files/unassign` | Undo assignments |
+
+Assigning works in movie, TV, anime and music libraries.
+
+#### Review rows
+
+Each row also has these fields:
+
+| Field | Content |
+| --- | --- |
+| `path` | The file, for an item with one file |
+| `folder`, `files` | The folder that holds the files of the item, and their number |
+| `parsed` | `title`, `year`, `season`, `episodes`, `absolute`, `disc`, `track` |
+| `reason_text` | The reason in words |
+| `candidates` | The choices of an item that waits for a selection |
+
+```json
+{"choice":"…","provider_id":"…","kind":"movie","title":"Primer","year":2004,"artist":null,
+ "poster":"https://image.tmdb.org/t/p/w342/abc.jpg","runtime_minutes":77,"sure":false,
+ "why":["The title is the same.","There is no year to compare.",
+        "The runtime agrees: 77 minutes.","3 candidates have this title."]}
+```
+
+Send `choice` to `POST /v1/admin/metadata/{id}/select`.
+Poster, year and runtime come from the saved record. A record that the metadata service still fetches has none. Read the list again later.
+Many music candidates have no picture.
+
+#### Approve in bulk
+
+All fields are optional. Use `dry_run` to see the count before you accept.
+
+```json
+{"kind":"movie","ids":["…"],"dry_run":true,"limit":100,"after":"…"}
+```
+
+One request examines at most 200 items. Send `next` as `after` while `remaining` is more than zero.
+Dismissed items are not examined.
+
+```json
+{"dry_run":true,
+ "accepted":[{"id":"…","title":"Synecdoche, New York","candidate":"Synecdoche, New York",
+              "candidate_year":2008,"candidate_artist":null}],
+ "skipped":[{"id":"…","title":"Heat","reason":"several_candidates"}],
+ "remaining":0,"next":null}
+```
+
+The reasons are `no_candidates`, `several_candidates`, `kind_mismatch`, `candidates_unavailable` and `review_changed`.
+
+#### Assign files
+
+1. List the files with `?state=unrecognized`, which is the default. `assigned` and `all` also work, with `q` for a part of the path.
+   To correct a recognized file, use `?state=all&item_id=ITEM`.
+2. Choose the target. Use `item_id` for a movie, series or album that the library has.
+   For any other, search with `?q=`, with `year` or `artist` to narrow it, and use `provider_id`.
+3. Send the assignment. Episodes need `season` and `episodes`. Songs need `track`, and `disc` when it is not 1.
+
+A file row and a search result look like these examples:
+
+```json
+{"total":1,"files":[{"file_id":"…","path":"stuff/pilot.mkv","folder":"stuff","size_bytes":19413,
+  "duration_ms":630000,"reason":"unrecognized_name",
+  "reason_text":"Heya could not tell what this file is from its name or tags.","assigned":false,
+  "parsed":{"title":null,"year":null,"season":null,"episodes":[],"absolute":null,"disc":null,"track":null},
+  "items":[{"id":"…","kind":"episode","label":"Fringe · S1 E1 · Pilot"}]}]}
+```
+
+```json
+[{"provider_id":"…","kind":"tv","title":"Fringe","year":2008,"artist":null,
+  "poster":"https://image.tmdb.org/t/p/w342/abc.jpg","runtime_minutes":null,"item_id":null}]
+```
+
+The parts of a series are its seasons, and the parts of a season are its episodes. An album has editions, and an edition has songs.
+
+```json
+[{"kind":"episode","provider_id":"…","title":"Pilot","season":1,"disc":null,"number":1,
+  "date":"2008-09-09","duration_ms":4920000}]
+```
+
+Send at most 200 files. `target.artist` replaces the album artist of a new album.
+`title`, `track_artist` and `part` are optional for each file.
+
+```json
+{"target":{"provider_id":"…"},"files":[{"file_id":"…","season":1,"episodes":[1]}]}
+```
+
+```json
+{"files":[{"file_id":"…","item_id":"…"}],"match_queued":true}
+```
+
+`match_queued` shows that the server queued the picked record for an item that did not have it.
+The request returns `409` with `file_unavailable`, `wrong_record_kind` or `record_pending`. Retry `record_pending` after a moment.
+
+Unassign takes `{"file_ids":["…"]}` and returns the files that had an assignment in the same form.
+Watch state follows the catalog rules for files that move between items.
 
 ## Defaults
 

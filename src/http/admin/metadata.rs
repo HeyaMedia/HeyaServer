@@ -1,6 +1,8 @@
 mod assessment;
 mod editor;
 mod fields;
+mod files;
+mod review;
 
 use super::*;
 use crate::metadata::{
@@ -13,6 +15,8 @@ use heya_metadata_client::api::Hit;
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(editor::routes())
+        .merge(files::routes())
+        .merge(review::routes())
         .api_route(
             "/v1/admin/libraries/{id}/review",
             get_with(review_page, |op| {
@@ -148,6 +152,22 @@ struct ReviewRow {
     number: Option<i32>,
     latest: Option<String>,
     occurred_at: Option<crate::Timestamp>,
+    /// The file of an item that has one, relative to its library folder.
+    #[sqlx(skip)]
+    path: Option<String>,
+    /// The folder that holds the files of the item.
+    #[sqlx(skip)]
+    folder: Option<String>,
+    #[sqlx(skip)]
+    files: i64,
+    /// The title, year and numbers that the names and tags gave.
+    #[sqlx(skip)]
+    parsed: crate::library::assigned::Parsed,
+    #[sqlx(skip)]
+    reason_text: String,
+    /// Filled while the item waits for a selection.
+    #[sqlx(skip)]
+    candidates: Vec<review::Candidate>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -378,17 +398,7 @@ async fn review_page(
         .await?;
     tx.commit().await?;
 
-    let pool = &pool;
-    stream::iter(
-        rows.iter_mut()
-            .filter(|row| row.enabled && row.state.as_deref() == Some("needs_selection")),
-    )
-    .for_each_concurrent(8, |row| async move {
-        if let Some(first) = candidates(pool, row.id).await.into_iter().next() {
-            row.proposed = Some(first.title);
-        }
-    })
-    .await;
+    review::describe(&pool, &mut rows).await?;
     Ok(Json(ReviewPage { counts, rows }))
 }
 

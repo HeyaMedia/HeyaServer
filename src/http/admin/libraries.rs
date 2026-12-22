@@ -194,6 +194,8 @@ struct Library {
     metadata_language: String,
     /// Scan soon after files change in a local folder.
     watch: bool,
+    /// New and changed episodes are queued for intro and credit detection.
+    detect_markers: bool,
     watch_status: WatchStatus,
     scanned_at: Option<crate::Timestamp>,
     last_scan: Option<Attempt>,
@@ -231,6 +233,7 @@ struct LibraryRow {
     metadata_refresh_days: i32,
     metadata_language: Option<String>,
     watch: bool,
+    detect_markers: bool,
     local: bool,
     scanned_at: Option<crate::Timestamp>,
 }
@@ -249,6 +252,8 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
                 AND c.library_path_id IS NULL AND c.key='metadata_language') AS metadata_language,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
                 AND c.key='watch' AND c.value='true') watch,
+            EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
+                AND c.key='marker_detection' AND c.value='true') detect_markers,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NOT NULL
                 AND c.key='share_type' AND c.value='file') AS local,
             (SELECT r.finished_at FROM task_runs r WHERE r.library_id=l.id
@@ -266,6 +271,7 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
         let watch_status = library::watch::status(&pool, row.id, row.watch, row.local).await?;
         libraries.push(Library {
             watch: row.watch,
+            detect_markers: row.detect_markers,
             watch_status: watch_status.into(),
             id: row.id,
             name: row.name,
@@ -385,6 +391,9 @@ struct Settings {
     metadata_refresh_days: Option<i32>,
     /// Watch local folders for changes. A library with only SMB paths refuses `true`.
     watch: Option<bool>,
+    /// Queue new and changed episodes for intro and credit detection. TV and
+    /// anime libraries only.
+    detect_markers: Option<bool>,
     /// A language such as `de-DE`. `default` returns to the server's language.
     /// Omit to keep the current one.
     metadata_language: Option<String>,
@@ -446,6 +455,22 @@ async fn configure(
         }
         let value = if watch { "true" } else { "false" };
         paths::set(&mut tx, id, None, "watch", value)
+            .await
+            .map_err(mutation_error)?;
+    }
+    if let Some(enabled) = data.detect_markers {
+        let eligible: bool =
+            sqlx::query_scalar("SELECT kind IN ('tv','anime') FROM libraries WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !eligible {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "episode_library_required",
+            ));
+        }
+        library::markers::set_automatic(&mut tx, id, enabled)
             .await
             .map_err(mutation_error)?;
     }

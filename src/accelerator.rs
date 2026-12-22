@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -208,6 +209,66 @@ async fn listing(binary: &str, args: &[&str]) -> String {
     {
         Ok(Ok(Some(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
         _ => String::new(),
+    }
+}
+
+/// An FFmpeg that can apply Dolby Vision reshaping, which profile 5 needs for
+/// correct colors. It has jellyfin-ffmpeg's `tonemapx` filter.
+#[derive(Clone, Debug)]
+pub struct Reshaper {
+    pub program: PathBuf,
+    /// It also reshapes VideoToolbox frames with Metal.
+    pub metal: bool,
+}
+
+static RESHAPER: LazyLock<Mutex<(Option<Instant>, Option<Reshaper>)>> =
+    LazyLock::new(Default::default);
+
+/// The one found by [`find_reshaper`].
+pub fn reshaper() -> Option<Reshaper> {
+    RESHAPER.lock().unwrap().1.clone()
+}
+
+/// Look for an FFmpeg that can reshape. `HEYA_DOVI_FFMPEG` names one, which
+/// then is the only candidate. A search that finds nothing runs again after a
+/// minute, so an added binary needs no restart.
+pub async fn find_reshaper() {
+    {
+        let mut state = RESHAPER.lock().unwrap();
+        let fresh = state
+            .0
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+        if state.1.is_some() || fresh {
+            return;
+        }
+        state.0 = Some(Instant::now());
+    }
+    let candidates = match std::env::var_os("HEYA_DOVI_FFMPEG").filter(|path| !path.is_empty()) {
+        Some(path) => vec![PathBuf::from(path)],
+        None => vec![
+            "ffmpeg".into(),
+            crate::storage::dir("tools").join("jellyfin-ffmpeg/ffmpeg"),
+            "/usr/lib/jellyfin-ffmpeg/ffmpeg".into(),
+        ],
+    };
+    for program in candidates {
+        let Some(name) = program.to_str() else {
+            continue;
+        };
+        let help = listing(name, &["-hide_banner", "-h", "filter=tonemapx"]).await;
+        if !help.contains("apply_dovi") {
+            continue;
+        }
+        let filters = listing(name, &["-hide_banner", "-filters"]).await;
+        let has = |name| {
+            filters
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(name))
+        };
+        let metal = cfg!(target_os = "macos") && has("tonemap_videotoolbox") && has("scale_vt");
+        tracing::info!(program = name, metal, "found Dolby Vision conversion");
+        RESHAPER.lock().unwrap().1 = Some(Reshaper { program, metal });
+        return;
     }
 }
 

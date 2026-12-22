@@ -114,12 +114,12 @@ impl Identifier {
             let mut reasons = Vec::new();
             for file in files {
                 let (entry, issue) = parse::identify(kind, &file.path, &sidecars, None);
-                if entry.is_some() {
-                    entries.push((file.id, entry));
-                } else {
+                if entry.is_none() {
                     unknown.push(file.id);
                     reasons.push(issue.unwrap_or("unrecognized_name"));
                 }
+                // An unrecognized file can still have an assignment by hand.
+                entries.push((file.id, entry));
             }
             if !unknown.is_empty() {
                 // Leave technical inspection pending even for unrecognized files.

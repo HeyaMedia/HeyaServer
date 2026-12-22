@@ -1,15 +1,18 @@
-//! Work hours. Outside the configured UTC window the server holds the heavy job
-//! queues. It acts when the window closes or opens, or when the settings
-//! change, and resumes only the queues that it paused.
+//! Work windows. Each kind of background work can have a daily window in the
+//! server's local time. Outside it, a worker puts the job back to wait instead
+//! of running it. Running jobs finish. A job that a person asked for never
+//! waits.
 //!
-//! Server-wide `config` rows keep the state across restarts. `work_hours_held`
-//! names the queues that the window paused. `work_hours_applied` records the
-//! closed period that the server last acted on: the time it ends and the queues
-//! it covered.
+//! A window is a `config` row without an account: `window_<kind>`, with the
+//! value `HH:MM-HH:MM`. Two keys in the metadata of a River job carry the rest.
+//! `requested` marks work that a person waits for. `window` marks a job that
+//! its window holds.
 
-use anyhow::Result;
-use riverqueue::Client;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use std::time::Duration;
+
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use sqlx::{PgConnection, PgExecutor, PgPool};
+use uuid::Uuid;
 
 use crate::{
     Timestamp,
@@ -17,294 +20,316 @@ use crate::{
     keys::{Key, Scope},
 };
 
-/// The queues that work hours can cover, in the order that answers list them.
-pub(crate) const QUEUES: [&str; 4] = ["sonic", "markers", "audio_preparation", "video_preparation"];
+/// The kinds of work that take a window, and the queue that holds each.
+pub(crate) const KINDS: [(&str, &str); 7] = [
+    ("library_scans", "library"),
+    ("maintenance", "maintenance"),
+    ("music_analysis", "sonic"),
+    ("skip_markers", "markers"),
+    ("audio_preparation", "audio_preparation"),
+    ("video_preparation", "video_preparation"),
+    ("artwork", "artwork"),
+];
 
-const ENABLED: &str = "work_hours_enabled";
-const START: &str = "work_hours_start";
-const END: &str = "work_hours_end";
-const COVERED: &str = "work_hours_queues";
-const HELD: &str = "work_hours_held";
-const APPLIED: &str = "work_hours_applied";
+const PREFIX: &str = "window_";
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Settings {
-    pub enabled: bool,
-    /// Minutes after midnight UTC. The window includes this minute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Window {
+    /// Minutes after local midnight. The window includes this time.
     pub start: u16,
-    /// Minutes after midnight UTC. The window excludes this minute.
+    /// Minutes after local midnight. The window excludes this time. An earlier
+    /// time than `start` crosses midnight.
     pub end: u16,
-    pub queues: Vec<&'static str>,
 }
 
-/// The settings and what follows from them at one time.
-pub(crate) struct State {
-    pub settings: Settings,
-    /// Always true while work hours are off.
-    pub open: bool,
-    pub held: Vec<&'static str>,
-    /// Null while work hours are off.
-    pub next_change: Option<Timestamp>,
-}
-
-/// Whether the window from `start` to `end` is open at `now`, and when that
-/// next changes. A window with `start` after `end` crosses midnight.
-fn evaluate(start: u16, end: u16, now: Timestamp) -> (bool, Timestamp) {
-    const DAY: i64 = 86_400;
-    let seconds = now.timestamp().rem_euclid(DAY);
-    let minute = (seconds / 60) as u16;
-    let open = if start < end {
-        (start..end).contains(&minute)
-    } else {
-        minute >= start || minute < end
+/// Minutes after midnight from `HH:MM`.
+pub(crate) fn minutes(clock: &str) -> Option<u16> {
+    let (hour, minute) = clock.split_once(':')?;
+    let part = |text: &str, limit: u16| {
+        (text.len() == 2 && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse::<u16>().ok())
+            .flatten()
+            .filter(|value| *value < limit)
     };
-    let boundary = i64::from(if open { end } else { start }) * 60;
-    // Zero means a full day: the change at this very second already happened.
-    let wait = match (boundary - seconds).rem_euclid(DAY) {
-        0 => DAY,
-        wait => wait,
-    };
-    let next = Timestamp::from_timestamp(now.timestamp() + wait, 0).unwrap_or(now);
-    (open, next)
+    Some(part(hour, 24)? * 60 + part(minute, 60)?)
 }
 
-/// The known names in a comma-separated list, in their usual order.
-fn names(list: &str) -> Vec<&'static str> {
-    QUEUES
-        .into_iter()
-        .filter(|queue| list.split(',').any(|name| name == *queue))
-        .collect()
+pub(crate) fn clock(minutes: u16) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
-struct Stored(Vec<(String, String)>);
-
-impl Stored {
-    async fn read(conn: &mut PgConnection) -> sqlx::Result<Self> {
-        sqlx::query_as("SELECT key,value FROM config WHERE account_id IS NULL AND key=ANY($1)")
-            .bind([ENABLED, START, END, COVERED, HELD, APPLIED].as_slice())
-            .fetch_all(conn)
-            .await
-            .map(Self)
+impl Window {
+    pub(crate) fn new(start: u16, end: u16) -> Option<Self> {
+        (start < 1440 && end < 1440 && start != end).then_some(Self { start, end })
     }
 
-    /// Ignore a stored value that no longer parses.
-    fn get(&self, name: &str) -> Option<&str> {
-        self.0
-            .iter()
-            .find(|(key, raw)| {
-                key == name
-                    && Key::lookup(Scope::Server, key).is_ok_and(|key| key.parse(raw).is_ok())
-            })
-            .map(|(_, raw)| raw.as_str())
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let (start, end) = value.split_once('-')?;
+        Self::new(minutes(start)?, minutes(end)?)
     }
 
-    fn settings(&self) -> Settings {
-        let minute = |name, default| {
-            self.get(name)
-                .and_then(|raw| raw.parse().ok())
-                .unwrap_or(default)
+    fn value(self) -> String {
+        format!("{}-{}", clock(self.start), clock(self.end))
+    }
+
+    /// The window at `now`, in the time zone of `now`.
+    pub(crate) fn at<Zone: TimeZone>(self, now: DateTime<Zone>) -> Times {
+        let zone = now.timezone();
+        let today = now.date_naive();
+        let now = now.with_timezone(&Utc);
+        // The openings of yesterday to the day after tomorrow, in order.
+        let spans = [-1i64, 0, 1, 2].into_iter().filter_map(|offset| {
+            let date = shift(today, offset)?;
+            let open = instant(&zone, date, self.start)?;
+            let last = shift(date, i64::from(self.end < self.start))?;
+            let mut close = instant(&zone, last, self.end)?;
+            // The clock skipped the whole window. Keep its length.
+            if close <= open {
+                let length = (i64::from(self.end) - i64::from(self.start)).rem_euclid(1440);
+                close = open + chrono::Duration::minutes(length);
+            }
+            Some((open, close))
+        });
+        let mut times = Times {
+            open: false,
+            opens_at: now,
+            closes_at: now,
         };
-        let (start, end) = (minute(START, 60), minute(END, 420));
-        Settings {
-            enabled: self.get(ENABLED) == Some("true") && start != end,
-            start,
-            end,
-            queues: self.get(COVERED).map_or_else(|| QUEUES.to_vec(), names),
-        }
-    }
-
-    fn held(&self) -> Vec<&'static str> {
-        self.get(HELD).map_or_else(Vec::new, names)
-    }
-}
-
-pub(crate) async fn state(conn: &mut PgConnection, now: Timestamp) -> sqlx::Result<State> {
-    let stored = Stored::read(conn).await?;
-    let settings = stored.settings();
-    let (open, next_change) = if settings.enabled {
-        let (open, next) = evaluate(settings.start, settings.end, now);
-        (open, Some(next))
-    } else {
-        (true, None)
-    };
-    Ok(State {
-        held: stored.held(),
-        settings,
-        open,
-        next_change,
-    })
-}
-
-/// Store new settings. Call `apply` in the same transaction.
-pub(crate) async fn save(tx: &mut Transaction<'_, Postgres>, settings: &Settings) -> Result<()> {
-    lock(tx).await?;
-    for (name, value) in [
-        (ENABLED, settings.enabled.to_string()),
-        (START, settings.start.to_string()),
-        (END, settings.end.to_string()),
-        (COVERED, settings.queues.join(",")),
-    ] {
-        store(tx, name, Some(&value)).await?;
-    }
-    Ok(())
-}
-
-/// Pause or resume what changed since the last call. Does nothing otherwise.
-pub(crate) async fn apply(
-    tx: &mut Transaction<'_, Postgres>,
-    jobs: &Client,
-    now: Timestamp,
-) -> Result<()> {
-    lock(tx).await?;
-    let stored = Stored::read(tx).await?;
-    let settings = stored.settings();
-    // The end of the closed period, if the window is closed now.
-    let until = settings
-        .enabled
-        .then(|| evaluate(settings.start, settings.end, now))
-        .and_then(|(open, next)| (!open).then_some(next));
-    let applied = stored.get(APPLIED);
-    let mut held = stored.held();
-    if until.is_none() && applied.is_none() && held.is_empty() {
-        return Ok(());
-    }
-    let queues: Vec<(String, bool)> = sqlx::query_as(
-        "SELECT name,paused_at IS NOT NULL FROM river_queue WHERE name=ANY($1) ORDER BY name",
-    )
-    .bind(QUEUES.as_slice())
-    .fetch_all(&mut **tx)
-    .await?;
-    let paused = |name: &str| {
-        queues
-            .iter()
-            .find(|(queue, _)| queue == name)
-            .map(|(_, paused)| *paused)
-    };
-    // A queue that no worker has registered yet is covered once it appears.
-    let covered: Vec<&str> = match until {
-        Some(_) => settings
-            .queues
-            .iter()
-            .copied()
-            .filter(|name| paused(name).is_some())
-            .collect(),
-        None => Vec::new(),
-    };
-    let next = until.map(|until| format!("{};{}", until.timestamp(), covered.join(",")));
-    if applied == next.as_deref() {
-        return Ok(());
-    }
-    // Queues this closed period already covers. A recorded end in the past means
-    // that the window opened since, so this is a new closing.
-    let before = applied
-        .and_then(|value| value.split_once(';'))
-        .filter(|(end, _)| end.parse().is_ok_and(|end: i64| end > now.timestamp()))
-        .map_or_else(Vec::new, |(_, list)| names(list));
-
-    let keep = |name: &&str| until.is_some() && settings.queues.contains(name);
-    for name in held.iter().copied().filter(|name| !keep(name)) {
-        if paused(name) == Some(true) {
-            jobs.queues().resume(name).tx(&mut *tx).await?;
-            tracing::info!(queue = name, "work hours resumed a queue");
-        }
-    }
-    held.retain(keep);
-    for name in covered {
-        if !before.contains(&name) && paused(name) == Some(false) {
-            jobs.queues().pause(name).tx(&mut *tx).await?;
-            tracing::info!(queue = name, "work hours paused a queue");
-            if !held.contains(&name) {
-                held.push(name);
+        let (mut opens, mut closes) = (None, None);
+        for (open, close) in spans {
+            times.open |= open <= now && now < close;
+            if open > now {
+                opens.get_or_insert(open);
+            }
+            if close > now {
+                closes.get_or_insert(close);
             }
         }
+        times.opens_at = opens.unwrap_or(now);
+        times.closes_at = closes.unwrap_or(now);
+        times
     }
-    let held: Vec<_> = QUEUES.into_iter().filter(|q| held.contains(q)).collect();
-    let held = (!held.is_empty()).then(|| held.join(","));
-    store(tx, HELD, held.as_deref()).await?;
-    store(tx, APPLIED, next.as_deref()).await
 }
 
-/// An administrator paused or resumed this queue. It is theirs from now on, so
-/// opening the window leaves it as it is.
-pub(crate) async fn release(tx: &mut Transaction<'_, Postgres>, queue: &str) -> Result<()> {
-    lock(tx).await?;
-    let mut held = Stored::read(tx).await?.held();
-    if !held.contains(&queue) {
-        return Ok(());
+fn shift(date: NaiveDate, days: i64) -> Option<NaiveDate> {
+    match u64::try_from(days) {
+        Ok(days) => date.checked_add_days(Days::new(days)),
+        Err(_) => date.checked_sub_days(Days::new(days.unsigned_abs())),
     }
-    held.retain(|name| *name != queue);
-    let held = (!held.is_empty()).then(|| held.join(","));
-    store(tx, HELD, held.as_deref()).await
 }
 
-/// Serialize every change of the held queues until the transaction ends.
-async fn lock(conn: &mut PgConnection) -> sqlx::Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('heya.work_hours',0))")
-        .execute(conn)
+/// A local wall clock time as an instant. A time that the clock shows twice
+/// means the first one. A time that the clock skips moves forward by the gap.
+fn instant<Zone: TimeZone>(zone: &Zone, date: NaiveDate, minute: u16) -> Option<Timestamp> {
+    let local: NaiveDateTime =
+        date.and_hms_opt(u32::from(minute / 60), u32::from(minute % 60), 0)?;
+    if let Some(time) = zone.from_local_datetime(&local).earliest() {
+        return Some(time.with_timezone(&Utc));
+    }
+    let before = chrono::Duration::hours(3);
+    let time = zone.from_local_datetime(&(local - before)).earliest()?;
+    Some(time.with_timezone(&Utc) + before)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Times {
+    pub open: bool,
+    /// The next opening after now.
+    pub opens_at: Timestamp,
+    /// The next closing after now.
+    pub closes_at: Timestamp,
+}
+
+/// The stored windows by kind. A value that no longer parses is ignored.
+pub(crate) async fn load(db: impl PgExecutor<'_>) -> sqlx::Result<Vec<(&'static str, Window)>> {
+    let keys: Vec<String> = KINDS
+        .iter()
+        .map(|(kind, _)| format!("{PREFIX}{kind}"))
+        .collect();
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key,value FROM config WHERE account_id IS NULL AND key=ANY($1)")
+            .bind(keys)
+            .fetch_all(db)
+            .await?;
+    Ok(KINDS
+        .iter()
+        .filter_map(|(kind, _)| {
+            let (_, value) = rows
+                .iter()
+                .find(|(key, _)| key.strip_prefix(PREFIX) == Some(kind))?;
+            Some((*kind, Window::parse(value)?))
+        })
+        .collect())
+}
+
+/// Whether `name` is the key of a window.
+pub(crate) fn is_key(name: &str) -> bool {
+    name.strip_prefix(PREFIX)
+        .is_some_and(|name| KINDS.iter().any(|(kind, _)| *kind == name))
+}
+
+/// Set or clear the window of one kind.
+pub(crate) async fn save(
+    conn: &mut PgConnection,
+    kind: &str,
+    window: Option<Window>,
+) -> anyhow::Result<()> {
+    let name = format!("{PREFIX}{kind}");
+    Key::lookup(Scope::Server, &name)?;
+    store(conn, &name, window.map(Window::value).as_deref()).await
+}
+
+/// Ask before a worker starts a job. `Some` is how long the job must wait.
+pub(crate) async fn hold(
+    pool: &PgPool,
+    queue: Option<&str>,
+    job: i64,
+) -> sqlx::Result<Option<Duration>> {
+    let Some((kind, _)) = KINDS.iter().find(|(_, name)| Some(*name) == queue) else {
+        return Ok(None);
+    };
+    let Some((_, window)) = load(pool).await?.into_iter().find(|(name, _)| name == kind) else {
+        return Ok(None);
+    };
+    let now = Utc::now();
+    let times = window.at(now.with_timezone(&Local));
+    if times.open {
+        return Ok(None);
+    }
+    // One statement, so a request that arrives now is not lost.
+    let held = sqlx::query(
+        "UPDATE river_job SET metadata=metadata || '{\"window\":true}'::jsonb
+         WHERE id=$1 AND NOT metadata ? 'requested'",
+    )
+    .bind(job)
+    .execute(pool)
+    .await?;
+    Ok((held.rows_affected() == 1).then(|| (times.opens_at - now).to_std().unwrap_or_default()))
+}
+
+/// Whether a person waits for this job.
+pub(crate) async fn requested(db: impl PgExecutor<'_>, job: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM river_job WHERE id=$1 AND metadata ? 'requested')",
+    )
+    .bind(job)
+    .fetch_one(db)
+    .await
+}
+
+// A person waits for these jobs: they run next and no window holds them.
+const REQUEST: &str = "UPDATE river_job SET metadata=(metadata - 'window') || '{\"requested\":true}'::jsonb,
+    priority=least(priority,$1::smallint),
+    scheduled_at=CASE WHEN state='scheduled' AND metadata ? 'window' THEN now() ELSE scheduled_at END,
+    state=CASE WHEN state='scheduled' AND metadata ? 'window' THEN 'available'::river_job_state ELSE state END
+    WHERE state IN ('available','scheduled','pending','retryable','running')";
+
+/// Mark one job as requested by a person. Does nothing for a finished job.
+pub(crate) async fn request(db: impl PgExecutor<'_>, job: i64) -> sqlx::Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!("{REQUEST} AND id=$2")))
+        .bind(1_i16)
+        .bind(job)
+        .execute(db)
         .await?;
     Ok(())
 }
 
-/// Evaluate the window for a scheduler tick. `at` replaces the current time.
-pub(super) async fn tick(pool: &PgPool, jobs: &Client, at: Option<Timestamp>) -> Result<()> {
-    let mut tx = riverqueue::database::begin_postgres(pool).await?;
-    // Another cron process that holds the scheduler lock does this tick.
-    if !super::lock_dispatch(&mut tx).await? {
-        return Ok(());
-    }
-    let now = match at {
-        Some(at) => at,
-        None => {
-            sqlx::query_scalar("SELECT now()")
-                .fetch_one(&mut *tx)
-                .await?
-        }
-    };
-    apply(&mut tx, jobs, now).await?;
-    tx.commit().await?;
+/// Mark the music analysis jobs of one library as requested by a person.
+pub(crate) async fn request_analysis(db: impl PgExecutor<'_>, library: Uuid) -> sqlx::Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{REQUEST} AND queue='sonic' AND kind='sonic_analysis' AND args->>'id'=$2"
+    )))
+    .bind(1_i16)
+    .bind(library.to_string())
+    .execute(db)
+    .await?;
     Ok(())
+}
+
+/// Mark the waiting previews of one library as requested by a person. They
+/// keep their low priority, so that a played file stays first.
+pub(crate) async fn request_previews(db: impl PgExecutor<'_>, library: Uuid) -> sqlx::Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{REQUEST} AND kind='video_trickplay' AND args->>'library_id'=$2"
+    )))
+    .bind(4_i16)
+    .bind(library.to_string())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Release the held jobs whose window is open or gone. River also releases
+/// each one at the opening time that was known when it was held.
+pub(crate) async fn wake(conn: &mut PgConnection, now: Timestamp) -> sqlx::Result<()> {
+    let local = now.with_timezone(&Local);
+    let windows = load(&mut *conn).await?;
+    let open: Vec<&str> = KINDS
+        .iter()
+        .filter(|(kind, _)| {
+            windows
+                .iter()
+                .find(|(name, _)| name == kind)
+                .is_none_or(|(_, window)| window.at(local).open)
+        })
+        .map(|(_, queue)| *queue)
+        .collect();
+    sqlx::query(
+        "UPDATE river_job SET state='available',scheduled_at=now(),metadata=metadata - 'window'
+         WHERE state='scheduled' AND metadata ? 'window'
+           AND (queue=ANY($1) OR metadata ? 'requested')",
+    )
+    .bind(open)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Evaluate the windows for a scheduler tick. `at` replaces the current time.
+pub(super) async fn tick(pool: &PgPool, at: Option<Timestamp>) -> sqlx::Result<()> {
+    let mut conn = pool.acquire().await?;
+    wake(&mut conn, at.unwrap_or_else(Utc::now)).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{QUEUES, evaluate, names};
+    use super::{Times, Window};
     use crate::Timestamp;
 
     fn at(time: &str) -> Timestamp {
         format!("2026-03-{time}:00Z").parse().unwrap()
     }
 
+    fn times(window: &str, now: &str) -> Times {
+        Window::parse(window).unwrap().at(at(now))
+    }
+
     #[test]
     fn a_window_includes_its_start_and_excludes_its_end() {
-        for (now, open, next) in [
-            ("10T00:59", false, "10T01:00"),
-            ("10T01:00", true, "10T07:00"),
-            ("10T06:59", true, "10T07:00"),
-            ("10T07:00", false, "11T01:00"),
+        for (now, open, opens, closes) in [
+            ("10T00:59", false, "10T01:00", "10T07:00"),
+            ("10T01:00", true, "11T01:00", "10T07:00"),
+            ("10T07:00", false, "11T01:00", "11T07:00"),
         ] {
-            assert_eq!(evaluate(60, 420, at(now)), (open, at(next)), "{now}");
+            let expected = Times {
+                open,
+                opens_at: at(opens),
+                closes_at: at(closes),
+            };
+            assert_eq!(times("01:00-07:00", now), expected, "{now}");
         }
     }
 
     #[test]
     fn a_window_can_cross_midnight() {
-        for (now, open, next) in [
-            ("10T21:59", false, "10T22:00"),
-            ("10T22:00", true, "11T06:00"),
-            ("10T23:59", true, "11T06:00"),
-            ("11T00:00", true, "11T06:00"),
-            ("11T05:59", true, "11T06:00"),
-            ("11T06:00", false, "11T22:00"),
+        for (now, open) in [
+            ("10T21:59", false),
+            ("10T22:00", true),
+            ("11T00:00", true),
+            ("11T05:59", true),
+            ("11T06:00", false),
         ] {
-            assert_eq!(evaluate(1320, 360, at(now)), (open, at(next)), "{now}");
+            assert_eq!(times("22:00-06:00", now).open, open, "{now}");
         }
-        assert_eq!(evaluate(1439, 0, at("10T23:59")), (true, at("11T00:00")));
-        assert_eq!(evaluate(1439, 0, at("11T00:00")), (false, at("11T23:59")));
-    }
-
-    #[test]
-    fn lists_keep_known_queues_in_their_usual_order() {
-        assert_eq!(names("markers,artwork,sonic"), ["sonic", "markers"]);
-        assert_eq!(names(&QUEUES.join(",")), QUEUES);
     }
 }

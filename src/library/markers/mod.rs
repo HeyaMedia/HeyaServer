@@ -2,6 +2,7 @@
 //! still point at current files in the same season when a player reads it.
 //! Stored times from public services fill what is left.
 mod audio;
+pub(crate) mod auto;
 mod cache;
 pub(crate) mod online;
 mod segments;
@@ -142,6 +143,12 @@ pub async fn for_file(pool: &PgPool, file: Uuid, probe: &Value) -> sqlx::Result<
 #[river(kind = "detect_markers")]
 pub struct Detect {
     id: Uuid,
+    /// Set on the jobs that a library queues by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    season: Option<Uuid>,
+    /// A digest of that season's files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files: Option<String>,
 }
 pub struct Detector(pub PgPool);
 
@@ -154,9 +161,32 @@ pub async fn queue(pool: &PgPool, tx: &mut Transaction<'_, Postgres>, id: Uuid) 
     .await?;
     ensure!(active.is_some(), "marker_library_unavailable");
     let jobs = Client::builder(pool.clone()).build()?;
+    let job = Detect {
+        id,
+        season: None,
+        files: None,
+    };
+    let job = insert(&jobs, tx, job, 1).await?;
+    // Only a person asks for a whole library.
+    crate::scheduler::window::request(&mut **tx, job).await?;
+    Ok(job)
+}
+
+async fn insert(
+    jobs: &Client,
+    tx: &mut Transaction<'_, Postgres>,
+    job: Detect,
+    priority: i16,
+) -> Result<i64> {
+    let library = job.id;
     let result = jobs
-        .insert(Detect { id })
-        .opts(super::options().with_queue("markers").with_max_attempts(3))
+        .insert(job)
+        .opts(
+            super::options()
+                .with_queue("markers")
+                .with_priority(priority)
+                .with_max_attempts(3),
+        )
         .tx(&mut *tx)
         .await?;
     sqlx::query(
@@ -164,10 +194,20 @@ pub async fn queue(pool: &PgPool, tx: &mut Transaction<'_, Postgres>, id: Uuid) 
          VALUES ($1, $2, 'detect_markers', NULL) ON CONFLICT (job_key) DO NOTHING",
     )
     .bind(result.id())
-    .bind(id)
+    .bind(library)
     .execute(&mut **tx)
     .await?;
     Ok(result.id())
+}
+
+/// Store whether a TV or anime library queues detection by itself.
+pub(crate) async fn set_automatic(
+    conn: &mut sqlx::PgConnection,
+    library: Uuid,
+    enabled: bool,
+) -> Result<()> {
+    let value = if enabled { "true" } else { "false" };
+    super::volume::paths::set(conn, library, None, "marker_detection", value).await
 }
 
 struct Run {
@@ -260,12 +300,21 @@ async fn season(pool: &PgPool, season: Uuid, run: &Run) -> Result<i32> {
     let mut evidence = Evidence::new();
     let mut failed = 0;
     for episode in &rows {
+        let clock = std::time::Instant::now(); // TEMPDIAG
         let result = audio::signature(pool, episode).await;
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/private/tmp/claude-501/-Users-karbowiak-Projects-Heya/8d06ce12-e166-4b5b-9db8-b331fa8af859/scratchpad/markers.diag") { let _ = writeln!(f, "{season} e{} {}ms dur={} {:?}", episode.number, clock.elapsed().as_millis(), episode.duration_ms, result.as_ref().map(|r| r.1).map_err(|e| format!("{e:#}"))); }
+        } // TEMPDIAG
         run.processed(pool, matches!(result, Ok((_, true))), result.is_err())
             .await?;
-        let Ok((signature, _)) = result else {
-            failed += 1;
-            continue;
+        let signature = match result {
+            Ok((signature, _)) => signature,
+            Err(error) => {
+                tracing::warn!(file_id=%episode.id, error=%format!("{error:#}"), "could not read episode audio");
+                failed += 1;
+                continue;
+            }
         };
         let current = Arc::new(signature);
         for (reference, other) in &previous {
@@ -309,16 +358,18 @@ async fn season(pool: &PgPool, season: Uuid, run: &Run) -> Result<i32> {
     Ok(0)
 }
 
-async fn detect(pool: &PgPool, library_id: Uuid, run: &Run) -> Result<()> {
+async fn detect(pool: &PgPool, library_id: Uuid, only: Option<Uuid>, run: &Run) -> Result<()> {
     let seasons: Vec<(Uuid, String, Option<i32>)> = sqlx::query_as(
         "SELECT season.id, coalesce(series.title, season.title), number.season_number
          FROM entities season JOIN libraries library ON library.id = season.library_id
          LEFT JOIN entities series ON series.id = season.parent_id
          LEFT JOIN tv_seasons number ON number.id = season.id
          WHERE season.library_id = $1 AND season.kind = 'season' AND season.available
-           AND library.removed_at IS NULL ORDER BY season.id",
+           AND library.removed_at IS NULL AND ($2::uuid IS NULL OR season.id = $2)
+         ORDER BY season.id",
     )
     .bind(library_id)
+    .bind(only)
     .fetch_all(pool)
     .await?;
     let total = seasons.len();
@@ -341,12 +392,28 @@ impl Worker<Detect> for Detector {
         WorkerTimeout::After(Duration::from_secs(6 * 3600))
     }
     async fn work(&self, ctx: WorkContext, job: Job<Detect>) -> Result<WorkOutcome> {
+        if let Some(wait) =
+            crate::scheduler::window::hold(&self.0, Some(&job.row.queue), job.id()).await?
+        {
+            return Ok(WorkOutcome::Snooze(wait));
+        }
         let Some(run) = Run::start(&self.0, &job).await? else {
             return Ok(WorkOutcome::Cancel);
         };
         let (outcome, result) = tokio::select! {
-            _ = ctx.cancellation_token().cancelled() => ("cancelled", Ok(WorkOutcome::Cancel)),
-            result = detect(&self.0, job.args.id, &run) => match result {
+            _ = ctx.cancellation_token().cancelled() => {
+                // A restart must run the job again. River still cancels it
+                // when an administrator asked for that.
+                let asked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM river_job WHERE id=$1 AND metadata ? 'cancel_attempted_at')",
+                )
+                .bind(job.id())
+                .fetch_one(&self.0)
+                .await?;
+                let outcome = if asked { "cancelled" } else { "interrupted" };
+                (outcome, Err(super::interrupted()))
+            }
+            result = detect(&self.0, job.args.id, job.args.season, &run) => match result {
                 Ok(()) => ("completed", Ok(WorkOutcome::Complete)),
                 Err(error) => ("failed", Err(error)),
             }

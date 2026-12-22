@@ -19,6 +19,10 @@ impl Worker<Task> for Maintenance {
     async fn work(&self, ctx: WorkContext, job: Job<Task>) -> Result<WorkOutcome> {
         let pool = &self.0;
         let name = job.args.name.as_str();
+        if let Some(wait) = super::window::hold(pool, Some(&job.row.queue), job.id()).await? {
+            return Ok(WorkOutcome::Snooze(wait));
+        }
+        let requested = super::window::requested(pool, job.id()).await?;
         let claimed = sqlx::query(
             "UPDATE task_runs SET started_at = now()
              WHERE job_key = $1 AND task = $2 AND started_at IS NULL AND finished_at IS NULL",
@@ -33,7 +37,7 @@ impl Worker<Task> for Maintenance {
 
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => None,
-            result = tokio::time::timeout(limit(name), execute(pool, name)) => Some(result),
+            result = tokio::time::timeout(limit(name), execute(pool, name, requested)) => Some(result),
         };
         let (outcome, affected, delivery) = match result {
             Some(Ok(Ok(n))) => ("completed", Some(n), WorkOutcome::Complete),
@@ -105,7 +109,9 @@ async fn vacuum(pool: &PgPool) -> Result<i64> {
     Ok(0)
 }
 
-async fn execute(pool: &PgPool, name: &str) -> Result<i64> {
+/// `requested` says that a person started the task, and so waits for the work
+/// that it queues.
+async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
     match name {
         VACUUM => vacuum(pool).await,
         "metadata_refresh" => {
@@ -114,8 +120,8 @@ async fn execute(pool: &PgPool, name: &str) -> Result<i64> {
                 .await
                 .context("schedule metadata refresh")
         }
-        "sonic_analysis" => crate::sonic::queue::scheduled(pool).await,
-        "library_scan" => crate::library::scheduled(pool).await,
+        "sonic_analysis" => crate::sonic::queue::scheduled(pool, requested).await,
+        "library_scan" => crate::library::scheduled(pool, requested).await,
         "cleanup" => {
             // Lost workers and jobs pruned by River cannot finalize their run rows.
             sqlx::query(

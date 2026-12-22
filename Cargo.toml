@@ -14,7 +14,7 @@ argon2 = "0.5"
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 ebur128 = "0.1.11"
 flate2 = "1"
 hex = "0.4"
@@ -23,11 +23,13 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 imagesize = "0.15"
 lofty = { version = "0.26", default-features = false }
 lopdf = { version = "0.48", default-features = false }
+# Last.fm signs its calls with MD5.
+md-5 = "0.11"
 notify = "8.2"
 percent-encoding = "2"
 rand_core = { version = "0.6", features = ["getrandom"] }
 regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
 rustfft = "6.4"
 rusty-chromaprint = "0.3"
 riverqueue = { version = "=0.6.0", default-features = false, features = ["postgres"] }

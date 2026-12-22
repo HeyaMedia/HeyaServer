@@ -543,13 +543,17 @@ impl Plan {
                     item.context = creator.unwrap_or_default().to_owned();
                     book_details(&mut item, entry, probe)
                 };
-                let item_key = identity(
-                    layout,
-                    None,
-                    &item.details,
-                    &["tmdb", "imdb"],
-                    &[&title_key, &year, &namespace],
-                );
+                let item_key = entry.anchor.top.clone().unwrap_or_else(|| {
+                    identity(
+                        layout,
+                        None,
+                        &item.details,
+                        &["tmdb", "imdb"],
+                        &[&title_key, &year, &namespace],
+                    )
+                });
+                // An existing item keeps its lookup.
+                item.derived = entry.anchor.top.is_some();
                 if layout == Layout::Movie {
                     item.local.clone_from(&entry.local);
                 }
@@ -560,11 +564,20 @@ impl Plan {
                 let Some(creator) = creator else { return };
                 // The album and song keys keep the printed credit, so a split
                 // never changes or merges them.
-                let artist_key = artist_key(creator);
+                let artist_key = entry
+                    .anchor
+                    .artist
+                    .clone()
+                    .unwrap_or_else(|| artist_key(creator));
                 let album_credit = creator.to_lowercase();
-                let album_artists = self.add_parts(&album_credit, file);
+                let album_artists = if entry.anchor.artist.is_some() {
+                    Vec::new()
+                } else {
+                    self.add_parts(&album_credit, file)
+                };
                 if album_artists.is_empty() {
                     let mut artist = Item::new(Layout::Artist, None, creator);
+                    artist.derived = entry.anchor.artist.is_some();
                     artist.details = details(
                         &entry.ids,
                         &[
@@ -599,16 +612,19 @@ impl Plan {
                         ("itunes_album", "apple"),
                     ],
                 );
-                let album_key = identity(
-                    Layout::Album,
-                    Some(&artist_key),
-                    &album.details,
-                    &["musicbrainz", "apple"],
-                    &[
-                        &album_title.to_lowercase(),
-                        &album_year.map(|year| year.to_string()).unwrap_or_default(),
-                    ],
-                );
+                let album_key = entry.anchor.top.clone().unwrap_or_else(|| {
+                    identity(
+                        Layout::Album,
+                        Some(&artist_key),
+                        &album.details,
+                        &["musicbrainz", "apple"],
+                        &[
+                            &album_title.to_lowercase(),
+                            &album_year.map(|year| year.to_string()).unwrap_or_default(),
+                        ],
+                    )
+                });
+                album.derived = entry.anchor.top.is_some();
                 self.add(album_key.clone(), album, file);
 
                 let track_artist = entry
@@ -620,17 +636,20 @@ impl Plan {
                 let disc = entry.disc.filter(|n| *n > 0).unwrap_or(1);
                 let number = entry.track.filter(|n| *n > 0);
                 let layout = Layout::Track { disc, number };
-                let track_key = key(
-                    layout,
-                    Some(&album_key),
-                    &[
-                        &disc.to_string(),
-                        &number.map(|n| n.to_string()).unwrap_or_default(),
-                        &title_key,
-                        &track_artist.to_lowercase(),
-                    ],
-                );
+                let track_key = entry.anchor.leaf.clone().unwrap_or_else(|| {
+                    key(
+                        layout,
+                        Some(&album_key),
+                        &[
+                            &disc.to_string(),
+                            &number.map(|n| n.to_string()).unwrap_or_default(),
+                            &title_key,
+                            &track_artist.to_lowercase(),
+                        ],
+                    )
+                });
                 let mut track = Item::new(layout, Some(album_key), title);
+                track.derived = entry.anchor.leaf.is_some();
                 track.year = entry.year;
                 track.context = format!("{track_artist} {album_title} {creator}");
                 track.artist_hint = Some(track_artist.to_owned());
@@ -672,7 +691,12 @@ impl Plan {
                 series.year = entry.year;
                 series.details = video_details(entry);
                 series.local.clone_from(&entry.local);
-                let series_key = series_key(kind == Kind::Anime, entry);
+                series.derived = entry.anchor.top.is_some();
+                let series_key = entry
+                    .anchor
+                    .top
+                    .clone()
+                    .unwrap_or_else(|| series_key(kind == Kind::Anime, entry));
                 self.add(series_key.clone(), series, file);
 
                 // A file with only an absolute number goes to season 1 under
@@ -684,15 +708,22 @@ impl Plan {
                     0 => "Specials".to_owned(),
                     n => format!("Season {n}"),
                 };
-                let season_key = season_key(&series_key, Some(number));
+                let season_key = entry
+                    .anchor
+                    .season
+                    .clone()
+                    .unwrap_or_else(|| season_key(&series_key, Some(number)));
                 let mut season = Item::new(layout, Some(series_key), &label);
+                season.derived = entry.anchor.season.is_some();
                 season.context = title.to_owned();
                 season.local.clone_from(&entry.season_local);
                 self.add(season_key.clone(), season, file);
 
                 for &number in numbers.iter().filter(|n| **n >= 0) {
                     let layout = Layout::Episode { number };
-                    let episode_key = episode_key(&season_key, number);
+                    let anchored = entry.anchor.leaf.clone().filter(|_| numbers.len() == 1);
+                    let existing = anchored.is_some();
+                    let episode_key = anchored.unwrap_or_else(|| episode_key(&season_key, number));
                     let fallback = format!("Episode {number}");
                     let label = entry
                         .episode_title
@@ -701,6 +732,7 @@ impl Plan {
                         .filter(|s| numbers.len() == 1 && !s.is_empty())
                         .unwrap_or(&fallback);
                     let mut episode = Item::new(layout, Some(season_key.clone()), label);
+                    episode.derived = existing;
                     episode.context = format!("{title} {} {number}", entry.season.unwrap_or(1));
                     episode.absolute = entry.absolute.filter(|n| numbers.len() == 1 && *n > 0);
                     episode.local.clone_from(&entry.episode_local);

@@ -1,5 +1,6 @@
 mod discovery;
 mod dj;
+mod made;
 mod mixes;
 mod search;
 mod stations;
@@ -96,7 +97,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 protected(op)
                     .id("musicMixes")
                     .tag("Music")
-                    .summary("List the server's personal music mixes and their availability")
+                    .summary("List the personal music mixes, the fixed ones and those made for this account")
                     .response::<200, Json<Vec<mixes::MixOption>>>()
             }),
         )
@@ -109,6 +110,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Generate an ordered queue from a mix or a radio seed")
                     .response::<200, Json<Vec<Uuid>>>()
                     .response::<400, Json<super::Problem>>()
+                    .response::<404, Json<super::Problem>>()
                     .response::<429, Json<super::Problem>>()
             }),
         )
@@ -301,8 +303,11 @@ async fn mix_options(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<mixes::MixOption>>, ApiError> {
+    // Before the snapshot: making them takes its own.
+    let made = made::current(&pool, session.user).await?;
     let mut tx = snapshot(&pool).await?;
-    let options = mixes::options(&mut tx, session.user).await?;
+    let mut options = mixes::options(&mut tx, session.user).await?;
+    options.extend(mixes::made_options(&mut tx, session.user, made).await?);
     tx.commit().await?;
     Ok(Json(options))
 }
@@ -311,6 +316,8 @@ async fn mix_options(
 #[serde(deny_unknown_fields)]
 struct QueueQuery {
     mix: Mix,
+    /// The `id` of a listed mix. Required with `mix=made`.
+    mix_id: Option<String>,
     seed_id: Option<Uuid>,
     /// Up to eight songs, albums or artists that share one radio, separated by commas.
     seed_ids: Option<String>,
@@ -327,6 +334,7 @@ async fn mix_queue(
     let seeded = input.seed_id.is_some() || input.seed_ids.is_some();
     if !(1..=100).contains(&limit)
         || (input.mix == Mix::Radio) != seeded
+        || (input.mix == Mix::Made) != input.mix_id.is_some()
         || (input.seed_id.is_some() && input.seed_ids.is_some())
     {
         return Err(invalid());
@@ -345,6 +353,14 @@ async fn mix_queue(
         .is_some_and(|ids| !(1..=8).contains(&ids.len()))
     {
         return Err(invalid());
+    }
+    if let Some(id) = input.mix_id {
+        let made = made::current(&pool, session.user).await?;
+        let mix = made.iter().find(|mix| mix.id == id).ok_or_else(hidden)?;
+        let mut tx = snapshot(&pool).await?;
+        let queue = mixes::made_queue(&mut tx, session.user, mix, limit).await?;
+        tx.commit().await?;
+        return Ok(Json(queue));
     }
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;

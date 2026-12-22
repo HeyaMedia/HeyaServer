@@ -71,8 +71,7 @@ pub(crate) enum ValueKind {
     VideoJobs,
     VideoEngine,
     SonicTracks,
-    MinuteOfDay,
-    WorkQueues,
+    WorkWindow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,15 +101,13 @@ impl<'name> Key<'name> {
             (Server, "video_prepare") => Choice(&["on_demand", "all"]),
             (Server, "online_markers") => Bool,
             (Server, "sonic_tracks") => SonicTracks,
-            (Server, "work_hours_enabled") => Bool,
-            (Server, "work_hours_start" | "work_hours_end") => MinuteOfDay,
-            (Server, "work_hours_queues" | "work_hours_held") => WorkQueues,
-            (Server, "work_hours_applied") => Text,
+            (Server, name) if crate::scheduler::window::is_key(name) => WorkWindow,
             (Account, name) => account_kind(name).ok_or(unknown)?,
             (
                 Library,
                 "scheduled_scans" | "metadata_lookups" | "sonic_scheduled" | "watch" | "upstream"
-                | "refresh_metadata" | "artwork" | "cast_members" | "ratings" | "missing_episodes",
+                | "marker_detection" | "refresh_metadata" | "artwork" | "cast_members" | "ratings"
+                | "missing_episodes",
             ) => Bool,
             (Library, "metadata_refresh_days") => MetadataRefreshDays,
             (Library, "metadata_language") => Text,
@@ -197,9 +194,13 @@ fn account_kind(name: &str) -> Option<ValueKind> {
     use ValueKind::*;
 
     Some(match name {
-        "listenbrainz_token" => Secret,
-        "listenbrainz_token_scheme" => CredentialScheme,
-        "listenbrainz_user"
+        "listenbrainz_token" | "lastfm_session" => Secret,
+        "listenbrainz_token_scheme" | "lastfm_session_scheme" => CredentialScheme,
+        "lastfm_user"
+        | "lastfm_since"
+        | "lastfm_last_sent"
+        | "lastfm_error"
+        | "listenbrainz_user"
         | "listenbrainz_since"
         | "listenbrainz_last_sent"
         | "listenbrainz_error" => Text,
@@ -256,7 +257,7 @@ fn file_kind(name: &str) -> Option<ValueKind> {
     use ValueKind::*;
 
     Some(match name {
-        "object_key" | "companion_path" | "companion_stamp" => Text,
+        "object_key" | "companion_path" | "companion_stamp" | "assigned" => Text,
         "nfo_kind" | "nfo_title" | "nfo_original_title" | "nfo_show_title" | "nfo_artist"
         | "nfo_album_artist" | "nfo_plot" | "nfo_genre" => Text,
         "nfo_rating_imdb" => ImdbRating,
@@ -648,13 +649,10 @@ impl ValueKind {
                 .then_some(raw)?,
             ),
             Self::SonicTracks => Unsigned(positive_integer(raw, 8)?),
-            Self::MinuteOfDay => Unsigned(raw.parse().ok().filter(|minute| *minute < 1440)?),
-            // A comma-separated list of the queues that work hours can cover.
-            Self::WorkQueues => Text(
-                raw.split(',')
-                    .all(|name| crate::scheduler::window::QUEUES.contains(&name))
-                    .then_some(raw)?,
-            ),
+            Self::WorkWindow => {
+                crate::scheduler::window::Window::parse(raw)?;
+                Text(raw)
+            }
         })
     }
 }

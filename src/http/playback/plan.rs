@@ -365,6 +365,11 @@ impl Plan {
         }
     }
 
+    /// Conversion has to apply the Dolby Vision data.
+    pub(super) fn reshapes_dolby_vision(&self) -> bool {
+        self.workload.ends_with(RESHAPED)
+    }
+
     pub fn fragmented(&self) -> bool {
         self.output.as_ref().is_some_and(|o| o.container == "fmp4")
     }
@@ -614,6 +619,9 @@ fn default_rate(height: u32) -> u32 {
         _ => 12000,
     }
 }
+
+/// Ends the workload of a plan that reshapes. The workload stays with the plan.
+const RESHAPED: &str = "/dovi-reshape";
 
 pub(super) fn text_subtitle(codec: &str) -> bool {
     matches!(
@@ -1069,12 +1077,14 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
             return Err("no_compatible_output");
         }
     }
-    // The portable filter uses the PQ or HLG base layer. Profile 5 has no such layer:
-    // converting it needs a filter that applies the Dolby Vision data (libplacebo).
-    if transcode && dolby == Some(5) {
+    // The other profiles convert from their PQ or HLG base layer. Profile 5 has
+    // no such layer: it needs an FFmpeg that applies the Dolby Vision data.
+    let reshape = transcode && dolby == Some(5);
+    if reshape && crate::accelerator::reshaper().is_none() {
         return Err("dolby_vision_profile_5");
     }
     if transcode
+        && !reshape
         && dolby.is_some_and(|profile| match profile {
             7 => transfer != "smpte2084",
             8 => !pq_or_hlg,
@@ -1237,11 +1247,12 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         deinterlace,
         burn_subtitle,
         workload: format!(
-            "video/{vc}/{pixel}/{width}x{height}/{transfer}/{}/deinterlace={deinterlace}/tone={}/sub={}/{ac}/{channels}ch",
+            "video/{vc}/{pixel}/{width}x{height}/{transfer}/{}/deinterlace={deinterlace}/tone={}/sub={}/{ac}/{channels}ch{}",
             text(&v["avg_frame_rate"]),
             hdr && transcode,
             sub.filter(|_| burn_subtitle)
-                .map_or("off", |s| text(&s["codec_name"]))
+                .map_or("off", |s| text(&s["codec_name"])),
+            if reshape { RESHAPED } else { "" }
         ),
         adaptive: p.adaptive && !fragmented && p.quality == Quality::Auto,
         renditions: Vec::new(),

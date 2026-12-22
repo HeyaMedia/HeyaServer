@@ -32,7 +32,7 @@ Install FFmpeg on the worker.
 | `GET /v1/admin/jobs?queue=sonic` | View individual attempts and error codes |
 | `GET /v1/items/{id}/sonic` | Return the current track's waveform, estimated features, and tags |
 | `GET /v1/items/{id}/similar` | Return up to 20 similar tracks, albums, or artists of the same kind |
-| `GET /v1/music/mixes` | Return the personal mixes, their availability, and album cover references |
+| `GET /v1/music/mixes` | Return the fixed and made-for-you mixes, their availability, and album cover references |
 | `GET /v1/music/queue` | Return an ordered array of track identifiers |
 | `GET /v1/music/stations/queue` | Start a station from granted music libraries |
 | `POST /v1/music/mix` | Build a queue from a catalog item, a label, or two tracks for a Sonic journey |
@@ -55,7 +55,8 @@ Sonic matches require a cosine score of at least 0.25.
 
 ### Mixes and radio
 
-The mixes route returns objects with `id`, `title`, `description`, `available`, and `covers`.
+The mixes route returns objects with `id`, `mix`, `kind`, `title`, `description`, `available`, `songs`, `expires_at`, and `covers`.
+The four fixed mixes come first, followed by the [mixes made for the account](#mixes-made-for-you).
 Availability indicates that the account has eligible input for a mix.
 `covers` contains up to four distinct album references in seed rank order.
 Each reference has an `id` and `role` set to `cover` for `GET /v1/items/{id}/artwork/{role}`.
@@ -69,6 +70,7 @@ Use a placeholder when no cover is listed or the artwork request fails.
 | `rediscover` | Tracks whose latest listening progress dates back at least 30 days |
 | `discovery` | Sonic neighbors with no listening progress or positive feedback from this account |
 | `radio` | Sonic neighbors of a granted track, album, or artist |
+| `made` | The songs of one listed mix, named by `mix_id` |
 
 Set `mix=radio&seed_id=<uuid>` to start radio.
 For one radio from up to eight seeds, set `seed_ids` to a comma-separated list instead.
@@ -83,6 +85,32 @@ A thumbs-down reaction excludes a track from generated queues.
 Queues alternate artists where possible, spread tracks across albums, and use one track per file stamp.
 Queue IDs refer to currently playable tracks in granted libraries.
 Send the array as `ids` to `POST /v1/browse/resolve` to get display and playback details.
+
+### Mixes made for you
+
+Play one with `GET /v1/music/queue?mix=made&mix_id=<id>`. An ended or unknown `id` returns HTTP 404.
+
+| `kind` | `id` | Lasts | Content |
+| --- | --- | --- | --- |
+| `sound` | `sound-1` to `sound-3` | week | Groups of similar sound in what the account plays, or in a sample of the library |
+| `genre` | `genre-<name>` | day | Up to four genres, the two most played first |
+| `artist` | `artist-<uuid>` | week | Two artists, each with songs that sound close or share a genre |
+| `mood` | `mood-<name>` | day | Two moods from the sound classifier |
+| `decade` | `decade-<year>` | week | Two decades |
+| `unplayed` | `unplayed` | day | Unheard songs by played artists |
+| `fresh` | `fresh` | week | Additions of the last 30 days, while they are under half the library |
+| `surprise` | `surprise` | day | A draw from the whole library, when fewer than three other mixes fit |
+
+A day ends at 00:00 UTC and a week ends on Monday at 00:00 UTC.
+A mix has 15 to 50 songs from at least three artists, one song per recording and title, and no artist twice in a row.
+Loved, liked and often played songs come up more often. A song played within a day comes up less often.
+Genre comes from the song's tags, or else the first three of its album or artist.
+Sound and mood mixes need [analyzed tracks](#contract).
+
+The server keeps each account's selection in `mixes/<account>.json` under `HEYA_DATA_DIR`.
+A reload or restart shows the same songs. Every read checks grants, files and thumbs down again.
+A mix with fewer than ten songs left is hidden. A change to the granted libraries makes new mixes.
+The first request of a day builds the set. With 50,000 tracks a debug build took about 2.5 seconds, and later requests 0.2 seconds.
 
 ### Library stations
 
@@ -242,9 +270,10 @@ Do not apply mono loudness values as playback gain for the original mix.
 Low-confidence tempo and key results can be null.
 Chromaprint uses up to the first two minutes.
 
-The worker also measures the full original mix with the FFmpeg `loudnorm` filter.
+The worker also measures the full original mix with the FFmpeg `ebur128` filter, unless the song already has a measurement.
 The `mix` object records integrated loudness in loudness units relative to full scale (LUFS) and true peak in decibels.
 For untagged tracks with one audio stream, playback targets −18 LUFS and limits gain to the available peak headroom.
+See [song and album loudness](playback.md#song-and-album-loudness).
 The player applies gain once when normalization is enabled.
 The server leaves the original audio file unchanged.
 
@@ -341,6 +370,8 @@ A library scan excludes media with failed probes from the eligible count.
 - [CLAP storage](../migrations/0008_sonic_clap.sql)
 - [Queue and recovery](../src/sonic/queue.rs)
 - [Authenticated music routes](../src/http/sonic.rs)
+- [Made-for-you mixes](../src/http/sonic/made.rs)
+- [Album loudness](../src/sonic/album.rs)
 - [Search index schema](../migrations/0001_heya.sql)
 - [Acceptance tests](../tests/service/sonic.rs)
 - [Recommendation tests](../tests/service/sonic_recommendations.rs)

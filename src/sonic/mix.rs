@@ -3,7 +3,7 @@
 use crate::library::{probe, volume::MediaInput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug)]
@@ -20,41 +20,52 @@ impl Mix {
             true_peak_dbtp: f64::from(peak.filter(|level| level.is_finite())?),
         })
     }
-
-    pub fn gain_db(self) -> f64 {
-        // Match the native -18 LUFS reference. Avoid positive true peaks.
-        (-18.0 - self.integrated_lufs)
-            .min(-self.true_peak_dbtp)
-            .clamp(-96.0, 60.0)
-    }
 }
 
-fn summary(log: &[u8]) -> Option<Mix> {
+/// One decode of the whole song: its level and the 400 ms blocks that the
+/// album level is made from.
+#[derive(Clone, Debug)]
+pub(crate) struct Meter {
+    pub mix: Mix,
+    /// See [`super::album`].
+    pub blocks: Vec<i32>,
+}
+
+fn peak(log: &[u8]) -> Option<f64> {
     let log = String::from_utf8_lossy(log);
-    let (_, summary) = log.rsplit_once("[Parsed_loudnorm_")?;
-    let (_, summary) = summary.split_once(']')?;
-    let value = serde_json::Deserializer::from_str(summary.trim_start())
-        .into_iter::<serde_json::Value>()
+    let (_, summary) = log.rsplit_once("True peak:")?;
+    summary
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Peak:"))?
+        .split_whitespace()
         .next()?
-        .ok()?;
-    let input = |key: &str| {
-        value[key]
-            .as_str()?
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite())
-    };
-    let integrated_lufs = input("input_i")?;
-    let true_peak_dbtp = input("input_tp")?;
-    Some(Mix {
-        integrated_lufs,
-        true_peak_dbtp,
+        .parse::<f64>()
+        .ok()
+        .filter(|peak| peak.is_finite())
+}
+
+/// The momentary loudness every 100 ms, which is each gating block of EBU R128.
+fn momentary(printed: &[u8]) -> Vec<f64> {
+    String::from_utf8_lossy(printed)
+        .lines()
+        .filter_map(|line| line.strip_prefix("lavfi.r128.M=")?.trim().parse().ok())
+        .collect()
+}
+
+fn read(log: &[u8], printed: &[u8]) -> Option<Meter> {
+    let blocks = super::album::histogram(&momentary(printed));
+    Some(Meter {
+        mix: Mix {
+            integrated_lufs: super::album::integrated([blocks.as_slice()])?,
+            true_peak_dbtp: peak(log)?,
+        },
+        blocks,
     })
 }
 
 fn complete(log: &[u8], duration: f64) -> bool {
     let text = String::from_utf8_lossy(log);
-    if !text.trim_end().ends_with("progress=end") {
+    if !text.contains("progress=end") {
         return false;
     }
     let microseconds = text.lines().rev().find_map(|line| {
@@ -70,7 +81,15 @@ fn complete(log: &[u8], duration: f64) -> bool {
 
 /// Only publish a complete measurement from a successful decoder. A missing
 /// filter or a damaged file must not discard a usable model inference.
-pub(super) async fn measure(input: &MediaInput, recovered_duration: Option<f64>) -> Option<Mix> {
+///
+/// `print` also writes the first two minutes as 16 kHz mono PCM from the same
+/// decode, for the fingerprint.
+pub(super) async fn measure(
+    input: &MediaInput,
+    recovered_duration: Option<f64>,
+    duration_ms: Option<i64>,
+    print: Option<&Path>,
+) -> Option<Meter> {
     let mut meter = Command::new("ffmpeg");
     if recovered_duration.is_some() {
         // The analysis decoder already recovered this file. Require the
@@ -86,11 +105,12 @@ pub(super) async fn measure(input: &MediaInput, recovered_duration: Option<f64>)
     } else {
         meter.arg("-xerror");
     }
-    let mut child = meter
+    meter
         .args([
             "-hide_banner",
             "-nostdin",
             "-nostats",
+            "-y",
             "-protocol_whitelist",
             input.protocols(),
             "-format_whitelist",
@@ -106,28 +126,46 @@ pub(super) async fn measure(input: &MediaInput, recovered_duration: Option<f64>)
             "-map_metadata",
             "-1",
             "-af",
-            "loudnorm=I=-18:TP=-1:print_format=json",
+            "ebur128=metadata=1:peak=true:framelog=verbose,\
+             ametadata=mode=print:key=lavfi.r128.M:file=-",
             "-f",
             "null",
             "-",
-        ])
+        ]);
+    if let Some(path) = print {
+        meter
+            .args([
+                "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-t", "120", "-f", "s16le",
+            ])
+            .arg(path);
+    }
+    let mut child = meter
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .ok()?;
+    // Ten lines a second: 32 MiB holds more than ten hours.
+    let mut stdout = child.stdout.take()?.take(32 << 20);
     let mut stderr = child.stderr.take()?.take(1 << 20);
-    timeout(Duration::from_secs(90), async {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).await.ok()?;
-        if stderr.limit() == 0 || !child.wait().await.ok()?.success() {
+    // Long works get longer than the ninety seconds of a song.
+    let seconds = (duration_ms.unwrap_or_default().max(0) as u64 / 20_000).clamp(90, 600);
+    timeout(Duration::from_secs(seconds), async {
+        let (mut printed, mut log) = (Vec::new(), Vec::new());
+        let (out, err) = tokio::join!(
+            stdout.read_to_end(&mut printed),
+            stderr.read_to_end(&mut log)
+        );
+        out.ok()?;
+        err.ok()?;
+        if stdout.limit() == 0 || stderr.limit() == 0 || !child.wait().await.ok()?.success() {
             return None;
         }
-        if recovered_duration.is_some_and(|seconds| !complete(&bytes, seconds)) {
+        if recovered_duration.is_some_and(|seconds| !complete(&log, seconds)) {
             return None;
         }
-        summary(&bytes)
+        read(&log, &printed)
     })
     .await
     .ok()
@@ -145,14 +183,12 @@ mod tests {
         assert!(!complete(b"out_time_us=1000000\nprogress=continue\n", 1.0));
     }
     #[test]
-    fn use_only_input_levels_from_the_meter() {
-        let raw = br#"[Parsed_loudnorm_0 @ 0x100]
-            {"input_i":"-23.38","input_tp":"-1.11","output_i":"-18.0"}
-            finished"#;
-        assert_eq!(summary(raw).unwrap().gain_db(), 1.11);
-        assert!(summary(br#"{"input_i":"-10","input_tp":"-5"}"#).is_none());
-        assert!(
-            summary(br#"[Parsed_loudnorm_0 @ 0] {"input_i":"-inf","input_tp":"-inf"}"#).is_none()
-        );
+    fn read_the_blocks_and_the_true_peak() {
+        let log = b"Summary:\n  True peak:\n    Peak:       -1.1 dBFS\n";
+        let printed = b"frame:0 pts:0\nlavfi.r128.M=-23.000\nframe:1\nlavfi.r128.M=-23.000\n";
+        let meter = read(log, printed).unwrap();
+        assert!((meter.mix.integrated_lufs + 23.0).abs() < 0.06);
+        assert_eq!(meter.mix.true_peak_dbtp, -1.1);
+        assert!(read(log, b"lavfi.r128.M=-120.7\n").is_none());
     }
 }

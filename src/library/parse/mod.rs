@@ -31,6 +31,9 @@ pub struct Entry {
     /// The air date of an episode that the name gives no number for.
     pub(in crate::library) aired: Option<chrono::NaiveDate>,
     pub(in crate::library) ids: Ids,
+    /// Existing catalog items that an administrator put this file in.
+    #[serde(skip)]
+    pub(in crate::library) anchor: super::assigned::Anchor,
     /// NFO text of the movie or series, of its season and of the episode.
     pub(in crate::library) local: Option<Local>,
     pub(in crate::library) season_local: Option<Local>,
@@ -126,12 +129,61 @@ fn book(path: &Path, audio: bool) -> Option<Entry> {
     })
 }
 
-fn title_key(title: &str) -> String {
-    static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+// Release tags and everything after them.
+static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?i)(?:^|[ ._\[(-])(?:[0-9]{3,4}p|[248]k|blu[ ._-]?ray|web[ ._-]?(?:dl|rip)|hdtv|remux|x26[45]|hevc)\b.*$",
+    )
+});
+
+/// Whether a movie file without a year can still name a film. An ID in the
+/// name identifies it. A title only goes to a lookup, which asks a person
+/// unless the runtime agrees. Cleans the title of release tags on success.
+fn yearless_movie(path: &Path, entry: &mut Entry) -> bool {
+    static JUNK: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
-            r"(?i)(?:^|[ ._\[(-])(?:[0-9]{3,4}p|[248]k|blu[ ._-]?ray|web[ ._-]?(?:dl|rip)|hdtv|remux|x26[45]|hevc)\b.*$",
+            r"(?ix)
+              (?:^|[\ ._\-\[(])sample(?:[\ ._\-\])]|$)
+            | [\ ._-](?:trailer|teaser|featurette|proof)$
+            | ^(?:trailer|teaser|featurette|proof|intro|outro|menu|interviews?|extras?(?:[\ ._-]*[0-9]+)?
+                |bonus(?:[\ ._-]*(?:[0-9]+|disc|feature|material))?
+                |behind[\ ._-]*the[\ ._-]*scenes.*|making[\ ._-]*of.*|deleted[\ ._-]*scenes?.*
+                |rarbg.*|etrg|vts[\ ._-]*[0-9].*|video[\ ._-]*ts.*|title[\ ._-]*t?[0-9]+)$",
         )
     });
+    let file = stem(path);
+    let plain = video::clean(file);
+    if JUNK.is_match(&plain) || JUNK.is_match(file) {
+        return false;
+    }
+    if !video::path_ids(Path::new(name(path))).is_empty() {
+        return true;
+    }
+    let folder = path.parent().map(name).unwrap_or_default();
+    let (folder_title, folder_year) = dated(folder);
+    let folder_title = video::clean(folder_title);
+    // A file in the folder of one film must be that film, not a second video.
+    let folder_identifies = folder_year.is_some() || !video::path_ids(Path::new(folder)).is_empty();
+    if folder_identifies && !generic(&plain) && !equal_title(&folder_title, &entry.title) {
+        return false;
+    }
+    if !entry.ids.is_empty() {
+        return true;
+    }
+    let mut title = video::clean(&NOISE.replace(&entry.title, ""));
+    if entry.part.is_some() {
+        static PART: LazyLock<Regex> =
+            LazyLock::new(|| pattern(r"(?i)[ ._-]+(?:cd|disc|disk|part)[ ._-]*[0-9]{1,2}$"));
+        title = PART.replace(&title, "").into_owned();
+    }
+    if generic(&title) {
+        return false;
+    }
+    entry.title = title;
+    true
+}
+
+fn title_key(title: &str) -> String {
     let text = NOISE.replace(title, "");
     let text = video::clean(&text)
         .replace('&', " and ")
@@ -542,7 +594,8 @@ pub fn identify(
                 let (name, year) = dated(folder);
                 year.is_some() && (generic(stem(path)) || equal_title(name, &entry.title))
             });
-            if file_year.is_none() && !reliable_folder && !verified {
+            if file_year.is_none() && !reliable_folder && !verified && !yearless_movie(path, entry)
+            {
                 return (None, issue.or(Some("unrecognized_name")));
             }
         }

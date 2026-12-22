@@ -78,7 +78,9 @@ pub async fn request(
         .execute(&mut **tx)
         .await?;
     }
-    enroll(pool, tx, id, retry).await
+    let queued = enroll(pool, tx, id, retry).await?;
+    crate::scheduler::window::request_analysis(&mut **tx, id).await?;
+    Ok(queued)
 }
 
 async fn enroll(
@@ -115,6 +117,7 @@ async fn enroll(
             .opts(
                 InsertOpts::default()
                     .with_queue("sonic")
+                    .with_priority(2)
                     .with_max_attempts(3),
             )
             .tx(&mut *tx)
@@ -199,6 +202,7 @@ async fn fill(
                 .opts(
                     InsertOpts::default()
                         .with_queue("sonic")
+                        .with_priority(2)
                         .with_max_attempts(3),
                 )
                 .tx(&mut *tx)
@@ -208,7 +212,7 @@ async fn fill(
     Ok((count.min(room), count > room))
 }
 
-pub async fn scheduled(pool: &PgPool) -> Result<i64> {
+pub async fn scheduled(pool: &PgPool, requested: bool) -> Result<i64> {
     let key = Key::lookup(Scope::Library, SCHEDULED_KEY)?;
     let libraries: Vec<Uuid> = sqlx::query_scalar(
         "SELECT l.id FROM libraries l JOIN libraries_config c ON c.library_id = l.id
@@ -223,6 +227,9 @@ pub async fn scheduled(pool: &PgPool) -> Result<i64> {
         let mut tx = pool.begin().await?;
         if lock_library(&mut tx, id).await? {
             enroll(pool, &mut tx, id, false).await?;
+            if requested {
+                crate::scheduler::window::request_analysis(&mut *tx, id).await?;
+            }
             enrolled += 1;
         }
         tx.commit().await?;
@@ -237,6 +244,10 @@ async fn dispatch(pool: &PgPool, job: &Job<Analyze>, retry: bool) -> Result<Work
     }
     lock_dispatch(&mut tx).await?;
     let (_, more) = fill(pool, &mut tx, job.args.id, retry.then_some(job.id())).await?;
+    // The tracks of a requested analysis do not wait for a window either.
+    if crate::scheduler::window::requested(&mut *tx, job.id()).await? {
+        crate::scheduler::window::request_analysis(&mut *tx, job.args.id).await?;
+    }
     tx.commit().await?;
     Ok(if more {
         WorkOutcome::Snooze(Duration::from_secs(10))
@@ -420,7 +431,7 @@ async fn process(
     stamp: &str,
 ) -> Result<WorkOutcome> {
     let started = Instant::now();
-    let (source, existing) = {
+    let (source, existing, metered) = {
         let mut conn = pool.acquire().await?;
         if !eligible(&mut conn, library_id, file_id, stamp).await? {
             return Ok(WorkOutcome::Complete);
@@ -434,7 +445,14 @@ async fn process(
         .bind(VERSION)
         .fetch_optional(&mut *conn)
         .await?;
-        (Source::load(&mut conn, file_id).await?, existing)
+        let metered: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM sonic_analysis WHERE file_id=$1
+                AND loudness_blocks IS NOT NULL AND loudness_lufs IS NOT NULL)",
+        )
+        .bind(file_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        (Source::load(&mut conn, file_id).await?, existing, metered)
     };
     let Some(source) = source.filter(|source| source.stamp == stamp) else {
         return Ok(WorkOutcome::Complete);
@@ -458,10 +476,10 @@ async fn process(
             clap = Some(super::semantic::audio(&file, duration as u64, dir).await?);
         }
         if missing_mix {
-            mix = super::mix::measure(&file.input().await?, None).await;
+            mix = super::mix::measure(&file.input().await?, None, None, None).await;
         }
     } else {
-        profile = Some(analyze(&file).await?);
+        profile = Some(analyze(&file, metered).await?);
     }
     let current = source
         .checked(pool, Purpose::Playback)
@@ -483,7 +501,8 @@ async fn process(
     }
     // The scanner invalidates analysis under the same row lock when it changes the stamp.
     if eligible(&mut tx, library_id, file_id, stamp).await? {
-        if let Some(profile) = profile {
+        if let Some(mut profile) = profile {
+            mix = profile.meter.take();
             store(
                 &mut tx,
                 file_id,
@@ -504,9 +523,12 @@ async fn process(
             .await?;
         }
         if let Some(mix) = mix {
-            super::basics::Measurement::Loudness(mix)
-                .save(&mut tx, file_id)
-                .await?;
+            super::basics::Measurement {
+                meter: Some(mix),
+                fingerprint: None,
+            }
+            .save(&mut tx, file_id)
+            .await?;
         }
     }
     tx.commit().await?;

@@ -37,7 +37,10 @@ use heya_metadata_client::{
 pub(crate) use hierarchy::parts;
 pub(crate) use hierarchy::queue as queue_hierarchy;
 pub(crate) use items::enqueue_library;
-pub(crate) use items::{retry_in, review_candidates, review_search, select_in, start_root};
+pub(crate) use items::{
+    pin, retry_in, review_candidates, review_client, review_search, same_runtime, select_in,
+    start_root,
+};
 pub(crate) use keywords::fill_keywords;
 pub(crate) use snapshots::{Recheck, recheck, relanguage};
 pub(crate) use storefront::queue as queue_store_tags;

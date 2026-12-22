@@ -1,5 +1,5 @@
-//! Completed songs are sent to the account's ListenBrainz profile by a River
-//! job. `play_events.scrobbled_at` is null while a listen waits. ListenBrainz
+//! Completed songs are sent to the account's ListenBrainz and Last.fm profiles
+//! by River jobs. `play_events.scrobbled_at` is null while a listen waits. ListenBrainz
 //! deduplicates listens, so resending after a lost answer is safe.
 use std::{sync::LazyLock, time::Duration};
 
@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 use crate::{metadata::tag_mbid, smb};
 
 pub(crate) mod history;
+pub(crate) mod lastfm;
+pub(crate) mod playlists;
 
 const TOKEN: &str = "listenbrainz_token";
 const SCHEME: &str = "listenbrainz_token_scheme";
@@ -232,8 +234,32 @@ fn payload(listens: &[Listen]) -> Value {
     json!({ "listen_type": kind, "payload": entries })
 }
 
-async fn waiting(pool: &PgPool, account: Uuid) -> sqlx::Result<Vec<Listen>> {
-    sqlx::query_as(
+/// The listens of one service that wait. `sent` is its column in `play_events`.
+async fn waiting(
+    pool: &PgPool,
+    account: Uuid,
+    sent: &'static str,
+    limit: i64,
+) -> sqlx::Result<Vec<Listen>> {
+    let filter = format!("p.account_id=$1 AND p.completed AND p.{sent} IS NULL");
+    listens(pool, "play_events p", &filter, account, limit).await
+}
+
+/// The names of one song, as a listen that starts now.
+async fn song(pool: &PgPool, track: Uuid) -> sqlx::Result<Option<Listen>> {
+    // A song that plays now has no row yet, so this stands in for its play.
+    let plays = "(SELECT uuidv7() AS id,$1::uuid AS entity_id,now() AS started_at) p";
+    Ok(listens(pool, plays, "true", track, 1).await?.pop())
+}
+
+async fn listens(
+    pool: &PgPool,
+    plays: &str,
+    filter: &str,
+    id: Uuid,
+    limit: i64,
+) -> sqlx::Result<Vec<Listen>> {
+    let sql = format!(
         "SELECT p.id,p.started_at,t.display_title AS track,al.display_title AS release,
                 coalesce(credit.names,ar.display_title) AS artist,
                 (SELECT value FROM entities_details WHERE entity_id=t.id AND key='musicbrainz'
@@ -242,11 +268,11 @@ async fn waiting(pool: &PgPool, account: Uuid) -> sqlx::Result<Vec<Listen>> {
                  AND key='musicbrainz_release' ORDER BY ordinal LIMIT 1) AS release_id,
                 CASE WHEN credit.names IS NULL THEN ARRAY(SELECT value FROM entities_details
                          WHERE entity_id=ar.id AND key='musicbrainz' ORDER BY ordinal LIMIT 1)
-                     ELSE coalesce(credit.ids,'{}') END AS artist_ids,
+                     ELSE coalesce(credit.ids,'{{}}') END AS artist_ids,
                 (SELECT max(f.duration_ms) FROM entity_files m
                  JOIN library_files f ON f.id=m.file_id AND f.status='ok' AND f.class='primary'
                  WHERE m.entity_id=t.id) AS duration_ms
-         FROM play_events p
+         FROM {plays}
          JOIN entities t ON t.id=p.entity_id AND t.kind='track'
          LEFT JOIN entities al ON al.id=t.parent_id AND al.kind='album'
          LEFT JOIN entities ar ON ar.id=al.parent_id AND ar.kind='artist'
@@ -258,13 +284,14 @@ async fn waiting(pool: &PgPool, account: Uuid) -> sqlx::Result<Vec<Listen>> {
              LEFT JOIN entities_details d ON d.entity_id=a.id AND d.key='musicbrainz' AND d.ordinal=0
              WHERE c.entity_id=t.id AND c.role='performer'
          ) credit ON true
-         WHERE p.account_id=$1 AND p.completed AND p.scrobbled_at IS NULL
-         ORDER BY p.started_at,p.id LIMIT $2",
-    )
-    .bind(account)
-    .bind(BATCH)
-    .fetch_all(pool)
-    .await
+         WHERE {filter}
+         ORDER BY p.started_at,p.id LIMIT $2"
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
 }
 
 async fn put(conn: &mut PgConnection, account: Uuid, key: &str, value: &str) -> sqlx::Result<()> {
@@ -380,7 +407,7 @@ async fn send(pool: &PgPool, account: Uuid) -> Result<WorkOutcome> {
     }
     let plain = smb::open(&scope(account), sealed, "ListenBrainz token")?;
     let token = Token(Zeroizing::new(String::from_utf8(plain.to_vec())?));
-    let (listens, unnamed): (Vec<_>, Vec<_>) = waiting(pool, account)
+    let (listens, unnamed): (Vec<_>, Vec<_>) = waiting(pool, account, "scrobbled_at", BATCH)
         .await?
         .into_iter()
         .partition(|listen| listen.artist.is_some());
@@ -436,10 +463,10 @@ async fn send(pool: &PgPool, account: Uuid) -> Result<WorkOutcome> {
     })
 }
 
-async fn forget_loves(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
+async fn forget_loves(conn: &mut PgConnection, account: Uuid, prefix: &str) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM config WHERE account_id=$1 AND starts_with(key,$2)")
         .bind(account)
-        .bind(LOVE)
+        .bind(prefix)
         .execute(conn)
         .await?;
     Ok(())
@@ -453,21 +480,26 @@ pub(crate) async fn love(
     songs: &[Uuid],
     loved: bool,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO config(account_id,key,value)
-         SELECT $1,$3||e.id,$4 FROM entities e WHERE e.id=ANY($2) AND e.kind='track'
-           AND EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$5 AND value='true')
-           AND EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$6)
-         ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=clock_timestamp()",
-    )
-    .bind(account)
-    .bind(songs)
-    .bind(LOVE)
-    .bind(if loved { "1" } else { "0" })
-    .bind(LOVES)
-    .bind(TOKEN)
-    .execute(conn)
-    .await?;
+    for (prefix, loves, token) in [
+        (LOVE, LOVES, TOKEN),
+        (lastfm::LOVE, lastfm::LOVES, lastfm::SESSION),
+    ] {
+        sqlx::query(
+            "INSERT INTO config(account_id,key,value)
+             SELECT $1,$3||e.id,$4 FROM entities e WHERE e.id=ANY($2) AND e.kind='track'
+               AND EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$5 AND value='true')
+               AND EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$6)
+             ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=clock_timestamp()",
+        )
+        .bind(account)
+        .bind(songs)
+        .bind(prefix)
+        .bind(if loved { "1" } else { "0" })
+        .bind(loves)
+        .bind(token)
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(())
 }
 
@@ -493,7 +525,7 @@ pub(crate) async fn set_loves(pool: &PgPool, account: Uuid, on: bool) -> sqlx::R
     }
     put(&mut tx, account, LOVES, if on { "true" } else { "false" }).await?;
     if !on {
-        forget_loves(&mut tx, account).await?;
+        forget_loves(&mut tx, account, LOVE).await?;
     }
     tx.commit().await?;
     Ok(true)
@@ -601,6 +633,7 @@ pub(crate) async fn enqueue(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
 ) -> Result<()> {
+    lastfm::enqueue(pool, tx, account).await?;
     let connected: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$2)")
             .bind(account)
@@ -649,6 +682,12 @@ pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
         timer.tick().await;
         if let Err(error) = sweep(pool).await {
             tracing::warn!(%error, "could not queue waiting ListenBrainz listens");
+        }
+        if let Err(error) = lastfm::sweep(pool).await {
+            tracing::warn!(%error, "could not queue waiting Last.fm listens");
+        }
+        if let Err(error) = playlists::sync_due(pool).await {
+            tracing::warn!(%error, "could not sync playlists");
         }
     }
 }
@@ -737,7 +776,8 @@ pub(crate) async fn connect(
         .execute(&mut *tx)
         .await?;
         put(&mut tx, account, SINCE, &now()).await?;
-        forget_loves(&mut tx, account).await?;
+        forget_loves(&mut tx, account, LOVE).await?;
+        playlists::unlink_all(&mut tx, account).await?;
         put(&mut tx, account, LOVES, "true").await?;
     }
     put(&mut tx, account, TOKEN, &sealed).await?;
@@ -754,7 +794,8 @@ pub(crate) async fn disconnect(pool: &PgPool, account: Uuid) -> sqlx::Result<()>
     let mut tx = pool.begin().await?;
     forget(&mut tx, account, &[TOKEN]).await?;
     forget(&mut tx, account, STATE).await?;
-    forget_loves(&mut tx, account).await?;
+    forget_loves(&mut tx, account, LOVE).await?;
+    playlists::unlink_all(&mut tx, account).await?;
     tx.commit().await
 }
 

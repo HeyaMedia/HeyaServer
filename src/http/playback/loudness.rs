@@ -11,8 +11,14 @@ pub(super) struct Loudness {
     gain_source: Option<&'static str>,
     track: Level,
     album: Level,
+    /// The measured level of this song.
     #[serde(skip_serializing_if = "Option::is_none")]
     measured: Option<crate::sonic::Mix>,
+    /// The measured level of all songs of its album together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measured_album: Option<crate::sonic::Mix>,
+    #[serde(skip)]
+    album_playback: bool,
 }
 
 impl Loudness {
@@ -22,6 +28,9 @@ impl Loudness {
         self.gain_source = None;
     }
 
+    /// Fill the levels that the tags lack, or state implausibly, from the
+    /// stored measurements. An untagged album keeps the proportion of its
+    /// songs, because every one of them takes the same album gain.
     pub(super) async fn fallback(
         &mut self,
         pool: &sqlx::PgPool,
@@ -30,19 +39,17 @@ impl Loudness {
         probe: &Value,
     ) -> sqlx::Result<()> {
         // The meter measures the first audio stream. Never transfer its
-        // gain to another mix or replace an explicit tag.
-        if self.gain_db.is_some()
-            || !probe["streams"].as_array().is_some_and(|s| {
-                s.iter()
-                    .filter(|stream| stream["codec_type"] == "audio")
-                    .count()
-                    == 1
-            })
-        {
+        // gain to another mix.
+        if !probe["streams"].as_array().is_some_and(|s| {
+            s.iter()
+                .filter(|stream| stream["codec_type"] == "audio")
+                .count()
+                == 1
+        }) {
             return Ok(());
         }
         let mut measured = crate::sonic::mix_for_file(pool, file_id, stamp).await?;
-        if measured.is_none() {
+        if measured.is_none() && self.track.gain().is_none() {
             use crate::sonic::basics::{Task, prepare};
             // Playback remains usable when the storage or meter is slow. Let
             // the bounded task finish and retain the result for the next play.
@@ -60,13 +67,38 @@ impl Loudness {
                 }
             }
         }
-        if let Some(mix) = measured {
-            self.gain_db = Some(mix.gain_db());
-            self.peak_limited = -18.0 - mix.integrated_lufs > -mix.true_peak_dbtp;
-            self.gain_source = Some("original_mix");
-            self.measured = Some(mix);
-        }
+        let album = crate::sonic::album::level_for_file(pool, file_id).await?;
+        self.apply(measured, album);
         Ok(())
+    }
+
+    fn apply(&mut self, track: Option<crate::sonic::Mix>, album: Option<crate::sonic::Mix>) {
+        self.track.complete(track);
+        self.album.complete(album);
+        self.measured = track;
+        self.measured_album = album;
+        self.choose();
+    }
+
+    /// Album playback takes the album level when one is known.
+    fn choose(&mut self) {
+        let (mode, level) = match self.album.gain() {
+            Some(_) if self.album_playback => (Mode::Album, &self.album),
+            _ => (Mode::Track, &self.track),
+        };
+        let gain = level.gain();
+        let peak = level.peak.or(match mode {
+            Mode::Album => self.track.peak,
+            Mode::Track => None,
+        });
+        self.gain_db = gain.map(|db| peak.map_or(db, |p| db.min(-20.0 * p.log10())));
+        self.peak_limited = self.gain_db < gain;
+        self.gain_source = gain.map(|_| match level.source {
+            Some(Source::Measured) => "original_mix",
+            _ if level.replay_gain_db.is_some() => "replay_gain",
+            _ => "r128",
+        });
+        self.mode = mode;
     }
 }
 
@@ -83,7 +115,21 @@ struct Level {
     /// Tag gain in dB relative to -23 LUFS.
     r128_gain_db: Option<f64>,
     peak: Option<f64>,
+    /// Where the gain came from.
+    source: Option<Source>,
 }
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Source {
+    Tag,
+    /// The server's own measurement, written as a ReplayGain value.
+    Measured,
+}
+
+/// A tag this far from the measurement is wrong: ReplayGain 1 and EBU R128
+/// disagree by a few dB, not by this much.
+const TAG_TOLERANCE_DB: f64 = 10.0;
 
 impl Level {
     fn gain(&self) -> Option<f64> {
@@ -92,12 +138,39 @@ impl Level {
             .or_else(|| self.r128_gain_db.map(|gain| gain + 5.0))
     }
 
+    fn tagged(mut self) -> Self {
+        self.source = self.gain().map(|_| Source::Tag);
+        self
+    }
+
+    /// Keep a plausible tag. Otherwise write the measurement in its place.
+    fn complete(&mut self, measured: Option<crate::sonic::Mix>) {
+        let Some(mix) = measured else { return };
+        let gain = -18.0 - mix.integrated_lufs;
+        let peak = 10f64.powf(mix.true_peak_dbtp / 20.0);
+        if self
+            .gain()
+            .is_some_and(|tag| (tag - gain).abs() <= TAG_TOLERANCE_DB)
+        {
+            self.peak = self.peak.or(Some(peak));
+            return;
+        }
+        *self = Self {
+            replay_gain_db: Some(gain.clamp(-96.0, 60.0)),
+            r128_gain_db: None,
+            peak: Some(peak),
+            source: Some(Source::Measured),
+        };
+    }
+
     fn track(tags: &[&Value]) -> Self {
         Self {
             replay_gain_db: tag(tags, "replaygain_track_gain", replay_gain),
             r128_gain_db: tag(tags, "r128_track_gain", r128_gain),
             peak: tag(tags, "replaygain_track_peak", peak),
+            source: None,
         }
+        .tagged()
     }
 
     fn album(tags: &[&Value]) -> Self {
@@ -105,7 +178,9 @@ impl Level {
             replay_gain_db: tag(tags, "replaygain_album_gain", replay_gain),
             r128_gain_db: tag(tags, "r128_album_gain", r128_gain),
             peak: tag(tags, "replaygain_album_peak", peak),
+            source: None,
         }
+        .tagged()
     }
 }
 
@@ -144,35 +219,21 @@ pub(super) fn describe(probe: &Value, stream: &Value, album_playback: bool) -> (
     } else {
         &tags[..]
     };
-    let track = Level::track(tags);
-    let album = Level::album(tags);
-    let (mode, gain, peak) = match album.gain().filter(|_| album_playback) {
-        Some(gain) => (Mode::Album, Some(gain), album.peak.or(track.peak)),
-        None => (Mode::Track, track.gain(), track.peak),
-    };
-    let gain_db = gain.map(|db| peak.map_or(db, |p| db.min(-20.0 * p.log10())));
-    let level = match mode {
-        Mode::Album => &album,
-        Mode::Track => &track,
-    };
-    let gain_source = gain.map(|_| {
-        if level.replay_gain_db.is_some() {
-            "replay_gain"
-        } else {
-            "r128"
-        }
-    });
     let gapless = &stream["gapless"];
+    let mut loudness = Loudness {
+        mode: Mode::Track,
+        gain_db: None,
+        peak_limited: false,
+        gain_source: None,
+        track: Level::track(tags),
+        album: Level::album(tags),
+        measured: None,
+        measured_album: None,
+        album_playback,
+    };
+    loudness.choose();
     (
-        Loudness {
-            mode,
-            gain_db,
-            peak_limited: gain_db < gain,
-            gain_source,
-            track,
-            album,
-            measured: None,
-        },
+        loudness,
         Gapless {
             delay_samples: samples(&gapless["delay_samples"]),
             padding_samples: samples(&gapless["padding_samples"]),
@@ -240,8 +301,8 @@ mod tests {
             json!({
                 "mode": "album", "gain_db": -20.0 * 2.0_f64.log10(),
                 "gain_source": "replay_gain", "peak_limited": true,
-                "track": {"replay_gain_db": 4.5, "r128_gain_db": -6.0, "peak": 1.25},
-                "album": {"replay_gain_db": 8.0, "r128_gain_db": -8.0, "peak": 2.0}
+                "track": {"replay_gain_db": 4.5, "r128_gain_db": -6.0, "peak": 1.25, "source": "tag"},
+                "album": {"replay_gain_db": 8.0, "r128_gain_db": -8.0, "peak": 2.0, "source": "tag"}
             })
         );
         let (track, _) = describe(&probe, &Value::Null, false);
@@ -280,6 +341,21 @@ mod tests {
         let (album, _) = describe(&Value::Null, &stream, true);
         assert!(matches!(album.mode, Mode::Album));
         assert_eq!(album.gain_db, Some(-20.0 * 2.0_f64.log10()));
+    }
+
+    #[test]
+    fn measurements_fill_missing_and_implausible_tags() {
+        let level = |lufs| crate::sonic::Mix {
+            integrated_lufs: lufs,
+            true_peak_dbtp: -6.0,
+        };
+        let stream = json!({"tags":{"replaygain_track_gain":"40 dB"}});
+        let (mut loudness, _) = describe(&Value::Null, &stream, true);
+        loudness.apply(Some(level(-20.0)), Some(level(-16.0)));
+        assert!(matches!(loudness.mode, Mode::Album));
+        assert_eq!(loudness.gain_db, Some(-2.0));
+        assert_eq!(loudness.track.replay_gain_db, Some(2.0));
+        assert_eq!(loudness.gain_source, Some("original_mix"));
     }
 
     #[test]

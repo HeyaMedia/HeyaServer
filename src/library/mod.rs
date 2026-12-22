@@ -1,3 +1,4 @@
+pub(crate) mod assigned;
 mod books;
 mod bootstrap;
 mod catalog;
@@ -559,6 +560,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             };
             if queue {
                 let id = enqueue(&Client::builder(pool.clone()).build()?, job).await?;
+                crate::scheduler::window::request(pool, id).await?;
                 crate::cli::json(&serde_json::json!({"job_id":id}))
             } else {
                 let bootstrap = batch_size.map(|size| bootstrap::Options {
@@ -782,7 +784,9 @@ pub async fn request(
         probe_limit: None,
     };
     let client = Client::builder(pool.clone()).build()?;
-    Ok(client.insert(job).opts(options()).tx(tx).await?.id())
+    let id = client.insert(job).opts(options()).tx(&mut *tx).await?.id();
+    crate::scheduler::window::request(&mut **tx, id).await?;
+    Ok(id)
 }
 
 async fn enqueue(jobs: &Client, job: Scan) -> Result<i64> {
@@ -792,6 +796,8 @@ async fn enqueue(jobs: &Client, job: Scan) -> Result<i64> {
 fn options() -> InsertOpts {
     InsertOpts::default()
         .with_queue("library")
+        // A scan that a person asks for takes priority 1.
+        .with_priority(2)
         .with_unique(UniqueOpts::new().with_by_args(true).with_by_state([
             JobState::Available,
             JobState::Pending,
@@ -803,7 +809,7 @@ fn options() -> InsertOpts {
         .with_max_attempts(3)
 }
 
-pub async fn scheduled(pool: &PgPool) -> Result<i64> {
+pub async fn scheduled(pool: &PgPool, requested: bool) -> Result<i64> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT l.id FROM libraries l JOIN libraries_config c ON c.library_id=l.id
          WHERE l.removed_at IS NULL AND c.library_path_id IS NULL
@@ -813,7 +819,7 @@ pub async fn scheduled(pool: &PgPool) -> Result<i64> {
     .await?;
     let jobs = Client::builder(pool.clone()).build()?;
     for &id in &ids {
-        enqueue(
+        let job = enqueue(
             &jobs,
             Scan {
                 id,
@@ -824,6 +830,9 @@ pub async fn scheduled(pool: &PgPool) -> Result<i64> {
             },
         )
         .await?;
+        if requested {
+            crate::scheduler::window::request(pool, job).await?;
+        }
     }
     Ok(ids.len() as i64)
 }
@@ -842,6 +851,11 @@ impl Worker<Scan> for Scanner {
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<Scan>) -> Result<WorkOutcome> {
+        if let Some(wait) =
+            crate::scheduler::window::hold(&self.0, Some(&job.row.queue), job.id()).await?
+        {
+            return Ok(WorkOutcome::Snooze(wait));
+        }
         let args = &job.args;
         let run = match scan::run(
             &self.0,

@@ -963,7 +963,8 @@ async fn write_changes(
             .bind(&reset)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1)")
+        // A choice made by hand stays with the file.
+        sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key<>'assigned'")
             .bind(&reset)
             .execute(&mut *conn)
             .await?;

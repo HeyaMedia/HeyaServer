@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use std::{
     collections::VecDeque,
+    path::Path,
     process::Stdio,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -20,6 +21,11 @@ use uuid::Uuid;
 
 pub const SEGMENT: u64 = 4000;
 const MAX_CHUNK: u64 = 32 << 20;
+/// Tone mapped frames must not claim the source's HDR levels.
+const DROP_HDR_METADATA: [&str; 2] = [
+    "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA",
+    "sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL",
+];
 const MAX_CACHE: usize = 128 << 20;
 /// Copied video keeps the source rate, so its segments need more room.
 const MAX_COPY_CHUNK: u64 = 128 << 20;
@@ -93,6 +99,7 @@ async fn can_strip_dolby_vision() -> bool {
 }
 
 fn input(
+    program: &Path,
     path: &MediaInput,
     start: u64,
     route: Option<&Route>,
@@ -106,7 +113,7 @@ fn input(
         2
     }
     .to_string();
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(program);
     cmd.args([
         "-nostdin",
         "-v",
@@ -192,10 +199,19 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     } else {
         rendition.kbps.min(160)
     };
+    // Profile 5 runs on another FFmpeg, which the plan found present.
+    let reshaper = plan
+        .reshapes_dolby_vision()
+        .then(accelerator::reshaper)
+        .flatten();
     let native = route
         .filter(|_| !plan.deinterlace && !plan.burn_subtitle && rendition.width > 0)
         .and_then(|route| {
-            if !plan.tone_map {
+            if let Some(reshaper) = &reshaper {
+                route
+                    .native_scale()
+                    .filter(|(format, _)| reshaper.metal && *format == "videotoolbox_vld")
+            } else if !plan.tone_map {
                 route.native_scale()
             } else if available.vaapi
                 && plan.workload.contains("/smpte2084/")
@@ -216,7 +232,10 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     } else {
         start
     };
-    let mut cmd = input(path, seek, route, native, plan.tone_map);
+    let program = reshaper
+        .as_ref()
+        .map_or(Path::new("ffmpeg"), |r| r.program.as_path());
+    let mut cmd = input(program, path, seek, route, native, plan.tone_map);
     if cut || resumed {
         // Keep source times, so separate processes share one timeline.
         cmd.args(["-copyts", "-start_at_zero"]);
@@ -245,16 +264,24 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 ));
             }
             if plan.tone_map {
-                let tone_map = if native.is_some() {
+                let tone_map = if reshaper.is_some() {
+                    if native.is_some() {
+                        // Scale first: the Metal tone map follows below.
+                        ""
+                    } else {
+                        "tonemapx=tonemap=bt2390:t=bt709:m=bt709:p=bt709:r=tv:format=yuv420p"
+                    }
+                } else if native.is_some() {
                     "tonemap_vaapi=format=nv12:p=bt709:t=bt709:m=bt709"
                 } else if available.zscale {
                     "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=2,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
                 } else {
                     "scale=out_transfer=linear,format=gbrpf32le,tonemap=mobius:desat=2,scale=out_primaries=bt709:out_transfer=bt709:out_color_matrix=bt709:out_range=tv,format=yuv420p"
                 };
-                filters.push(tone_map.into());
-                filters.push("sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA".into());
-                filters.push("sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL".into());
+                if !tone_map.is_empty() {
+                    filters.push(tone_map.into());
+                    filters.extend(DROP_HDR_METADATA.map(String::from));
+                }
                 cmd.args([
                     "-color_primaries",
                     "bt709",
@@ -295,6 +322,13 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     rendition.width, rendition.height
                 ));
                 filters.push("setsar=1".into());
+                if reshaper.is_some() {
+                    filters.push(
+                        "tonemap_videotoolbox=tonemap=bt2390:t=bt709:m=bt709:p=bt709:r=tv:format=nv12"
+                            .into(),
+                    );
+                    filters.extend(DROP_HDR_METADATA.map(String::from));
+                }
             } else if rendition.width > 0 && !early_scale {
                 filters.push(format!(
                     "scale={}:{},setsar=1",
@@ -1100,7 +1134,7 @@ pub(super) const MAX_SIDECAR: u64 = 4 << 20;
 
 pub async fn subtitle(path: &MediaInput, stream: u32) -> Result<Vec<u8>> {
     let _slot = COPIES.acquire().await?;
-    let mut cmd = input(path, 0, None, None, false);
+    let mut cmd = input(Path::new("ffmpeg"), path, 0, None, None, false);
     cmd.args(["-map", &format!("0:{stream}"), "-f", "webvtt", "pipe:1"]);
     probe::output(cmd, MAX_VTT)
         .await?
@@ -1184,7 +1218,7 @@ pub async fn preview(path: &MediaInput, at: u64, video: u32, key: &str) -> Resul
         true,
         2 << 20,
         |route, sample| {
-            let mut cmd = input(path, at, Some(route), None, false);
+            let mut cmd = input(Path::new("ffmpeg"), path, at, Some(route), None, false);
             cmd.args([
                 "-map",
                 &format!("0:{video}"),

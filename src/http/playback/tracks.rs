@@ -1,5 +1,6 @@
 pub(super) mod discovery;
 pub(super) mod downloads;
+mod signs;
 pub(super) mod styled;
 
 use std::{collections::BTreeSet, path::Path, time::Duration};
@@ -46,6 +47,8 @@ pub(super) struct Track {
     label: String,
     codec: String,
     default: bool,
+    /// Flagged as forced, or its title says that it holds only signs, songs
+    /// or foreign parts.
     forced: bool,
     /// Its title or flags say that it is a commentary.
     commentary: bool,
@@ -246,8 +249,14 @@ impl Track {
             .as_str()
             .map_or_else(String::new, clean_tag);
         let language = normalize(tag(stream, "language").unwrap_or(""));
-        let forced = stream["disposition"]["forced"] == 1;
         let title = tag(stream, "title").map(clean_tag).unwrap_or_default();
+        let flagged = stream["disposition"]["forced"] == 1;
+        // A title is better evidence than the flag, which releases often leave
+        // off a signs track and sometimes set on a full one.
+        let forced = match signs::coverage(&title) {
+            Some(coverage) if kind == "subtitle" => coverage == signs::Coverage::Partial,
+            _ => flagged,
+        };
         let commentary =
             stream["disposition"]["comment"] == 1 || title.to_lowercase().contains("commentary");
         let name = if language == "und" {

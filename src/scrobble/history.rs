@@ -8,7 +8,8 @@ use std::{
 };
 
 /// How an imported play names its source in `play_events`.
-const DEVICE: &str = "ListenBrainz";
+pub(super) const LISTENBRAINZ: &str = "ListenBrainz";
+pub(super) const LASTFM: &str = "Last.fm";
 const PAGE: usize = 500;
 const MAX_PAGE: usize = 8 << 20;
 /// A listen without a length is taken to be this long.
@@ -43,24 +44,35 @@ pub(crate) struct Import {
     error: Option<&'static str>,
 }
 
-static IMPORTS: LazyLock<Mutex<HashMap<Uuid, Import>>> = LazyLock::new(Default::default);
+/// One import per account and source.
+type Key = (Uuid, &'static str);
 
-fn update(account: Uuid, change: impl FnOnce(&mut Import)) {
+static IMPORTS: LazyLock<Mutex<HashMap<Key, Import>>> = LazyLock::new(Default::default);
+
+fn update(key: Key, change: impl FnOnce(&mut Import)) {
     change(
         IMPORTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(account)
+            .entry(key)
             .or_default(),
     );
 }
 
-pub(crate) fn progress(account: Uuid) -> Option<Import> {
+fn read_progress(key: Key) -> Option<Import> {
     IMPORTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&account)
+        .get(&key)
         .cloned()
+}
+
+pub(crate) fn progress(account: Uuid) -> Option<Import> {
+    read_progress((account, LISTENBRAINZ))
+}
+
+pub(crate) fn lastfm_progress(account: Uuid) -> Option<Import> {
+    read_progress((account, LASTFM))
 }
 
 /// Start an import, or report the one that runs. `None` without a connection.
@@ -68,23 +80,40 @@ pub(crate) async fn start(pool: &PgPool, account: Uuid) -> Result<Option<Import>
     let Some((token, user)) = connection(pool, account).await? else {
         return Ok(None);
     };
+    let pool = pool.clone();
+    Ok(Some(spawn((account, LISTENBRAINZ), async move {
+        run(&pool, account, &token, &user).await
+    })))
+}
+
+/// Start the Last.fm import, or report the one that runs.
+pub(crate) async fn start_lastfm(pool: &PgPool, account: Uuid) -> Result<Option<Import>> {
+    let Some(user) = lastfm::user(pool, account).await? else {
+        return Ok(None);
+    };
+    let pool = pool.clone();
+    Ok(Some(spawn((account, LASTFM), async move {
+        run_lastfm(&pool, account, &user).await
+    })))
+}
+
+fn spawn(key: Key, work: impl Future<Output = Result<()>> + Send + 'static) -> Import {
     {
         let mut imports = IMPORTS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(import) = imports.get(&account)
+        if let Some(import) = imports.get(&key)
             && matches!(import.state, State::Running)
         {
-            return Ok(Some(import.clone()));
+            return import.clone();
         }
-        imports.insert(account, Import::default());
+        imports.insert(key, Import::default());
     }
-    let pool = pool.clone();
     tokio::spawn(async move {
         // A task of its own, so that a panic still ends the import.
-        let run = tokio::spawn(async move { run(&pool, account, &token, &user).await });
+        let run = tokio::spawn(work);
         let error = match run.await {
             Ok(Ok(())) => None,
             Ok(Err(error)) => {
-                tracing::warn!(%error, "ListenBrainz import stopped");
+                tracing::warn!(%error, source = key.1, "history import stopped");
                 Some(match error.downcast_ref::<Stop>() {
                     Some(stop) => stop.0,
                     None => "service_unavailable",
@@ -92,7 +121,7 @@ pub(crate) async fn start(pool: &PgPool, account: Uuid) -> Result<Option<Import>
             }
             Err(_) => Some("service_unavailable"),
         };
-        update(account, |import| {
+        update(key, |import| {
             import.state = if error.is_some() {
                 State::Failed
             } else {
@@ -101,12 +130,37 @@ pub(crate) async fn start(pool: &PgPool, account: Uuid) -> Result<Option<Import>
             import.error = error;
         });
     });
-    Ok(progress(account))
+    read_progress(key).unwrap_or_default()
+}
+
+async fn run_lastfm(pool: &PgPool, account: Uuid, user: &str) -> Result<()> {
+    let catalog = Catalog::read(pool, account).await?;
+    let mut before = Utc::now().timestamp() + 1;
+    loop {
+        if lastfm::user(pool, account).await?.is_none() {
+            return Err(Stop("not_connected").into());
+        }
+        let page = lastfm::recent(pool, user, before).await?;
+        update((account, LASTFM), |import| {
+            if import.total.is_none() {
+                import.total = page.total;
+            }
+        });
+        let Some(oldest) = page.listens.iter().map(|l| l.at.timestamp()).min() else {
+            return Ok(());
+        };
+        if oldest >= before {
+            return Ok(());
+        }
+        before = oldest;
+        let read = page.listens.len();
+        store(pool, (account, LASTFM), &catalog, read, page.listens).await?;
+    }
 }
 
 /// Why an import ended early, as the client reads it.
 #[derive(Debug)]
-struct Stop(&'static str);
+pub(super) struct Stop(pub(super) &'static str);
 
 impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -116,7 +170,7 @@ impl std::fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
-async fn connection(pool: &PgPool, account: Uuid) -> Result<Option<(Token, String)>> {
+pub(super) async fn connection(pool: &PgPool, account: Uuid) -> Result<Option<(Token, String)>> {
     let stored: Vec<(String, String)> =
         sqlx::query_as("SELECT key,value FROM config WHERE account_id=$1 AND key=ANY($2)")
             .bind(account)
@@ -210,13 +264,13 @@ struct Song {
 
 /// The songs of the account's libraries, ready to look up.
 #[derive(Default)]
-struct Catalog {
+pub(super) struct Catalog {
     recordings: HashMap<Uuid, Vec<(Uuid, Option<i64>)>>,
     names: HashMap<(String, String), Vec<(Uuid, Option<i64>)>>,
 }
 
 impl Catalog {
-    async fn read(pool: &PgPool, account: Uuid) -> sqlx::Result<Self> {
+    pub(super) async fn read(pool: &PgPool, account: Uuid) -> sqlx::Result<Self> {
         let mut catalog = Self::default();
         let mut after = Uuid::nil();
         loop {
@@ -265,7 +319,7 @@ impl Catalog {
     }
 
     /// Every copy of the listened song, the closest in length first.
-    fn find(&self, listen: &Heard) -> Vec<(Uuid, Option<i64>)> {
+    pub(super) fn find(&self, listen: &Heard) -> Vec<(Uuid, Option<i64>)> {
         let mut found = listen
             .recording
             .and_then(|id| self.recordings.get(&id))
@@ -296,12 +350,12 @@ impl Catalog {
     }
 }
 
-struct Heard {
-    at: DateTime<Utc>,
-    artist: String,
-    title: String,
-    recording: Option<Uuid>,
-    duration_ms: Option<i64>,
+pub(super) struct Heard {
+    pub(super) at: DateTime<Utc>,
+    pub(super) artist: String,
+    pub(super) title: String,
+    pub(super) recording: Option<Uuid>,
+    pub(super) duration_ms: Option<i64>,
 }
 
 fn heard(listen: &Value) -> Option<Heard> {
@@ -338,7 +392,7 @@ async fn run(pool: &PgPool, account: Uuid, token: &Token, user: &str) -> Result<
         .len()..]
         .to_owned();
     let count = get(token, &format!("{base}/listen-count")).await?;
-    update(account, |import| {
+    update((account, LISTENBRAINZ), |import| {
         import.total = count["payload"]["count"].as_u64();
     });
     let catalog = Catalog::read(pool, account).await?;
@@ -367,17 +421,26 @@ async fn run(pool: &PgPool, account: Uuid, token: &Token, user: &str) -> Result<
             return Ok(());
         }
         before = oldest;
-        store(pool, account, &catalog, listens).await?;
+        let read = listens.len();
+        let heard = listens.iter().filter_map(heard).collect();
+        store(pool, (account, LISTENBRAINZ), &catalog, read, heard).await?;
     }
 }
 
 /// Add the plays of one page and count what happened to each listen.
-async fn store(pool: &PgPool, account: Uuid, catalog: &Catalog, listens: &[Value]) -> Result<()> {
+async fn store(
+    pool: &PgPool,
+    key: Key,
+    catalog: &Catalog,
+    read: usize,
+    listens: Vec<Heard>,
+) -> Result<()> {
+    let (account, device) = key;
     let (mut number, mut song, mut at, mut length, mut chosen) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut times = HashSet::new();
     let (mut unmatched, mut matched) = (0u64, 0u64);
-    for (index, listen) in listens.iter().filter_map(heard).enumerate() {
+    for (index, listen) in listens.into_iter().enumerate() {
         let found = catalog.find(&listen);
         if found.is_empty() {
             unmatched += 1;
@@ -411,9 +474,9 @@ async fn store(pool: &PgPool, account: Uuid, catalog: &Catalog, listens: &[Value
                     AND p.started_at=i.at AND p.playback_id IS NULL AND p.device_name=$7)
          ), inserted AS (
             INSERT INTO play_events(account_id,entity_id,started_at,last_at,played_ms,
-                last_position_ms,completed,device_name,scrobbled_at)
+                last_position_ms,completed,device_name,scrobbled_at,lastfm_sent_at)
             SELECT $1,song,at,at+length*interval '1 millisecond',length,length,true,$7,
-                clock_timestamp() FROM fresh
+                clock_timestamp(),clock_timestamp() FROM fresh
             RETURNING entity_id,started_at
          ), counted AS (
             INSERT INTO entity_progress AS p(account_id,entity_id,position_unit,play_count,
@@ -430,11 +493,11 @@ async fn store(pool: &PgPool, account: Uuid, catalog: &Catalog, listens: &[Value
     .bind(at)
     .bind(length)
     .bind(chosen)
-    .bind(DEVICE)
+    .bind(device)
     .fetch_one(pool)
     .await?;
-    update(account, |import| {
-        import.read += listens.len() as u64;
+    update(key, |import| {
+        import.read += read as u64;
         import.added += added as u64;
         import.already_here += matched.saturating_sub(added as u64);
         import.unmatched += unmatched;

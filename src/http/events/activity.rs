@@ -166,14 +166,15 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
              SELECT j.* FROM unnest(ARRAY['running','available','retryable','pending','scheduled']::river_job_state[]) s(state)
              CROSS JOIN LATERAL (
                  SELECT id,kind,state,args,attempted_at,finalized_at FROM river_job
-                 WHERE state=s.state AND kind<>'listenbrainz_scrobble'
+                 WHERE state=s.state AND kind NOT IN ('listenbrainz_scrobble','lastfm_scrobble')
                  ORDER BY queue,priority,scheduled_at,id LIMIT 32
              ) j
              UNION ALL
              SELECT j.* FROM unnest(ARRAY['completed','cancelled','discarded']::river_job_state[]) s(state)
              CROSS JOIN LATERAL (
                  SELECT id,kind,state,args,attempted_at,finalized_at FROM river_job
-                 WHERE state=s.state AND finalized_at IS NOT NULL AND kind<>'listenbrainz_scrobble'
+                 WHERE state=s.state AND finalized_at IS NOT NULL
+                   AND kind NOT IN ('listenbrainz_scrobble','lastfm_scrobble')
                  ORDER BY finalized_at DESC LIMIT 24
              ) j
          ), recent_runs AS MATERIALIZED (

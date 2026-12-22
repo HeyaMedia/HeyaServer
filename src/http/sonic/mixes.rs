@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{ApiError, VERSION, search};
+use super::{
+    ApiError, VERSION,
+    made::{self, Made, MixKind},
+    search,
+};
 
 const RECENT_SAMPLES: i64 = 256;
 const TASTE_SAMPLES: usize = 32;
@@ -21,6 +25,8 @@ pub(super) enum Mix {
     Rediscover,
     Discovery,
     Radio,
+    /// A mix from the list, named by `mix_id`.
+    Made,
 }
 
 impl Mix {
@@ -31,16 +37,26 @@ impl Mix {
             Self::Rediscover => "rediscover",
             Self::Discovery => "discovery",
             Self::Radio => "radio",
+            Self::Made => "made",
         }
     }
 }
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct MixOption {
-    id: Mix,
-    title: &'static str,
-    description: &'static str,
+    /// Stable while the mix lasts.
+    id: String,
+    /// The `mix` value of its queue. `made` also takes `mix_id`.
+    mix: Mix,
+    kind: MixKind,
+    title: String,
+    /// Why the mix is there.
+    description: String,
     available: bool,
+    /// Songs in a made mix.
+    songs: Option<usize>,
+    /// When a new selection replaces it.
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Up to four distinct album covers, ordered by strength of the mix's seed evidence.
     covers: Vec<MixCover>,
 }
@@ -60,7 +76,7 @@ enum CoverRole {
 #[derive(Clone, sqlx::FromRow)]
 pub(super) struct Track {
     pub(super) id: Uuid,
-    album: Uuid,
+    pub(super) album: Uuid,
     pub(super) artist: Uuid,
     pub(super) file_id: Uuid,
     stamp: String,
@@ -310,10 +326,19 @@ pub(super) async fn options(
     ]
     .into_iter()
     .map(|(id, title, description, available)| MixOption {
-        id,
-        title,
-        description,
+        id: id.id().to_owned(),
+        mix: id,
+        kind: match id {
+            Mix::Favorites => MixKind::Favorites,
+            Mix::Rediscover => MixKind::Rediscover,
+            Mix::Discovery => MixKind::Discovery,
+            _ => MixKind::Daily,
+        },
+        title: title.to_owned(),
+        description: description.to_owned(),
         available,
+        songs: None,
+        expires_at: None,
         covers: if available {
             let source = match id {
                 Mix::Favorites => signals.iter().filter(|track| track.positive()).collect(),
@@ -350,6 +375,64 @@ async fn albums_with_covers<'a>(
             ))",
     ).bind(albums).bind(files).fetch_all(conn).await?;
     Ok(ids.into_iter().collect())
+}
+
+/// The made mixes as entries of the list, without songs that have since
+/// left the account's reach or got a thumbs down.
+pub(super) async fn made_options(
+    conn: &mut PgConnection,
+    user: Uuid,
+    made: Vec<Made>,
+) -> Result<Vec<MixOption>, ApiError> {
+    let playable = made::playable(conn, user, &made).await?;
+    let artwork = albums_with_covers(conn, playable.values()).await?;
+    Ok(made
+        .into_iter()
+        .filter_map(|mix| {
+            let songs: Vec<_> = mix.songs.iter().filter_map(|id| playable.get(id)).collect();
+            if songs.len() < made::MIN_SHOWN {
+                return None;
+            }
+            let mut seen = HashSet::new();
+            let covers = songs
+                .iter()
+                .filter(|track| artwork.contains(&track.album) && seen.insert(track.album))
+                .take(4)
+                .map(|track| MixCover {
+                    id: track.album,
+                    role: CoverRole::Cover,
+                })
+                .collect();
+            Some(MixOption {
+                id: mix.id,
+                mix: Mix::Made,
+                kind: mix.kind,
+                title: mix.title,
+                description: mix.description,
+                available: true,
+                songs: Some(songs.len()),
+                expires_at: Some(mix.expires_at),
+                covers,
+            })
+        })
+        .collect())
+}
+
+/// The songs of one made mix, in its order.
+pub(super) async fn made_queue(
+    conn: &mut PgConnection,
+    user: Uuid,
+    mix: &Made,
+    limit: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let playable = made::playable(conn, user, std::slice::from_ref(mix)).await?;
+    Ok(mix
+        .songs
+        .iter()
+        .filter(|id| playable.contains_key(id))
+        .take(limit)
+        .copied()
+        .collect())
 }
 
 pub(super) async fn queue(

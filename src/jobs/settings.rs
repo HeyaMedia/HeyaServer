@@ -118,6 +118,7 @@ pub(crate) async fn apply(pool: &PgPool) -> Result<Settings> {
     let settings = load(pool).await?;
     prepared::set_cache_limit(settings.video_cache_bytes);
     accelerator::configure(settings.video_jobs, &settings.video_engine);
+    accelerator::find_reshaper().await;
     PREPARE_ALL.store(settings.prepare_all, Ordering::Relaxed);
     Ok(settings)
 }

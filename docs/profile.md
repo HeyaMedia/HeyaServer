@@ -70,7 +70,7 @@ These requests require a password sign-in.
 
 | Request | Behavior |
 | --- | --- |
-| `GET /v1/account/scrobbling` | Returns the connection, or `"listenbrainz": null` |
+| `GET /v1/account/scrobbling` | Returns `listenbrainz` and `lastfm`, each a connection or `null`, and `lastfm_available` |
 | `PUT /v1/account/scrobbling/listenbrainz` | Checks `token` with ListenBrainz, stores it and returns the connection |
 | `DELETE /v1/account/scrobbling/listenbrainz` | Forgets the token and state. Returns HTTP 204. |
 
@@ -185,6 +185,112 @@ A listen near a play of this server is that play. Near means within the song len
 An imported play has the device name `ListenBrainz`. The server never sends it back.
 It raises the play count and the time of the last play.
 To continue after a failure or a restart, start the import again. It adds only what is missing.
+
+### Playlist description and tags
+
+A playlist, smart or not, can have a description and tags. Send them to `POST /v1/profile/playlists/ops`:
+
+```json
+{"op_id":"<UUIDv7>","op":"describe","id":"playlist-…","description":"For long drives","tags":["road","summer"]}
+```
+
+`create` also accepts `description` and `tags`. A field that you leave out stays as it is. `""` or `[]` clears it.
+A description holds at most 2,000 characters. A playlist holds at most 20 tags of at most 40 characters each.
+A tag cannot contain a comma or a control character. The server trims tags and removes repeats without regard to case.
+
+A playlist entry has `description` and `tags` when they are set. `PATCH` changes to the section do not change them.
+[Search](browse.md) finds a playlist by a tag as well as by its name.
+
+### ListenBrainz playlist sync
+
+A connected account can sync a playlist with ListenBrainz. Sync is off until you link the playlist.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/playlists/{id}/sync` | Returns `{"sync": …}`, or `null` when the playlist is not linked |
+| `PUT /v1/playlists/{id}/sync` | With `{}`, creates a private ListenBrainz playlist. With `{"remote_id":"…"}`, links one that you can edit. Then syncs. |
+| `POST /v1/playlists/{id}/sync` | Syncs now |
+| `DELETE /v1/playlists/{id}/sync` | Stops the sync. Both playlists stay. Returns HTTP 204. |
+| `GET /v1/account/scrobbling/listenbrainz/playlists` | Returns `own` and `generated`, such as Weekly Jams |
+| `POST /v1/account/scrobbling/listenbrainz/playlists` | With `remote_id` and `op_id`, creates a playlist here and returns `playlist_id` |
+
+`{id}` is the playlist UUID without the `playlist-` prefix.
+A listed remote playlist has `remote_id`, `name`, `series`, `date` and `playlist_id`, the playlist here that uses it.
+
+The sync state has the following fields.
+
+| Field | Value |
+| --- | --- |
+| `service` | `listenbrainz` |
+| `mode` | `sync` changes both sides. `follow` only reads ListenBrainz. |
+| `remote_id`, `url` | The ListenBrainz playlist |
+| `synced_at` | UTC timestamp of the last successful sync, or `null` |
+| `error` | Why the last attempt stopped, or `null` |
+| `songs` | Songs of the last sync that are in your libraries |
+| `missing` | Remote songs that are not in your libraries: `recording_mbid`, `title` and `artist` |
+| `not_sent` | Songs without a recording ID. They stay here. |
+
+An import of your own playlist syncs. An import of a generated playlist, or of another listener's, follows it.
+A followed generated playlist moves to each new edition of its `series`. Songs that you add to it stay at the end.
+Other changes to a followed playlist are replaced by the next edition or change.
+
+The server syncs a linked playlist within a minute after a change here, and reads ListenBrainz every 15 minutes.
+It matches a song by recording ID. Otherwise it matches artist and title, as the [history import](#listenbrainz-history-import) does.
+
+#### Changes on both sides
+
+The server keeps the songs of the last sync and compares each side with them.
+
+- Only one side changed: the other side takes the change, including removals and the order.
+- Both sides changed: the result has the songs of both, in the local order. Nothing is removed, so a removed song can come back.
+- A song that your libraries do not have stays in the ListenBrainz playlist.
+- A song without a recording ID stays in the local playlist.
+
+The name and description follow the same rule. When both sides changed, the local value wins.
+A new name from ListenBrainz is not used if another playlist here has it. Tags are not synced.
+
+To change the remote songs, the server adds the new list and then removes the old one. A failure between the two
+leaves repeated songs, never missing ones. The server changes nothing when ListenBrainz returns an empty playlist
+that had songs. It reports `remote_emptied`. Unlink the playlist to keep your copy.
+
+| `error` | Condition |
+| --- | --- |
+| `token_refused` | ListenBrainz does not accept the token |
+| `remote_missing` | The ListenBrainz playlist is gone or hidden |
+| `remote_forbidden` | You cannot edit the ListenBrainz playlist |
+| `remote_emptied` | The ListenBrainz playlist has no songs but had some |
+| `remote_rejected` | ListenBrainz rejects a change |
+| `remote_too_long`, `remote_unreadable` | The playlist has more than 10,000 songs, or a song without a recording ID |
+| `local_changed` | The playlist changed during the sync. The next sync includes the change. |
+| `smart_playlist` | Rules pick the songs, so the playlist cannot sync |
+| `service_unavailable`, `sync_failed` | ListenBrainz or the server did not finish the sync |
+
+Deleting the playlist here does not delete the ListenBrainz playlist. Disconnecting ListenBrainz removes all links.
+
+### Last.fm
+
+An administrator first enters the server's [Last.fm API key](admin.md#lastfm-api-key). `lastfm_available` then is `true`.
+
+| Request | Behavior |
+| --- | --- |
+| `POST /v1/account/scrobbling/lastfm/authorize` | Returns `url` and `token`. Open `url` and allow the server. |
+| `PUT /v1/account/scrobbling/lastfm` | With `{"token":"…"}`, stores the session and returns the connections |
+| `PATCH /v1/account/scrobbling/lastfm` | With `{"loves":false}`, stops sending loves |
+| `DELETE /v1/account/scrobbling/lastfm` | Forgets the session and state. Returns HTTP 204. |
+| `POST /v1/account/scrobbling/lastfm/import` | Starts the history import. Returns HTTP 202. |
+| `GET /v1/account/scrobbling/lastfm/import` | Returns the import progress |
+
+The `lastfm` connection has the same fields as the ListenBrainz connection.
+Delivery, loved songs and the history import work as they do for ListenBrainz, with these differences.
+
+- A request holds at most 50 listens.
+- A listen carries `artist`, `track`, `timestamp`, `album`, `duration` and the recording `mbid`, and nothing else about you or the song.
+- Last.fm identifies a loved song by artist and title, so a recording ID is not needed.
+- When a song starts, the server also sends it as the current song. A failed call is not repeated.
+- Last.fm removes old listens. A listen that it ignores still counts as sent.
+- There is no playlist sync. The Last.fm API has no playlist methods.
+
+The server seals the session key and never returns it.
 
 ### Sections
 
@@ -511,7 +617,9 @@ Send `utc_offset` in minutes, so days and hours follow the reader's clock.
 | --- | --- |
 | `400 invalid_input` | Invalid key, value, limit, cursor, or operation list |
 | `400 invalid_name` | A collection name is empty, reserved, contains a control character, or exceeds its limit |
-| `400 token_refused` | ListenBrainz does not accept the token |
+| `400 token_refused` | ListenBrainz or Last.fm does not accept the token |
+| `409 not_configured` | The server has no Last.fm API key |
+| `409 not_connected` | The account is not connected to the service |
 | `401 invalid_session` | Missing, expired, or revoked session |
 | `403 sign_in_required` | An API token made a request that requires a password sign-in |
 | `409 token_limit` | The account already has 50 live API tokens |
@@ -523,7 +631,7 @@ Send `utc_offset` in minutes, so days and hours follow the reader's clock.
 | `410 operation_expired` | The operation has no receipt and its ID is outside the accepted time window or uses a legacy UUID version |
 | `410 stale_cursor` | The feed requires a fresh read |
 | `413` | The request body exceeds 512 KiB |
-| `503 service_unavailable` | ListenBrainz did not answer the token check |
+| `503 service_unavailable` | ListenBrainz or Last.fm did not answer |
 | `500 receipt_cutoff_missing` | The database lacks the retention cutoff. Restore it before applying new operations. |
 
 ## Source

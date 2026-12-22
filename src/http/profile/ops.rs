@@ -50,6 +50,21 @@ enum Action {
         /// Playlists only: pick the songs by rules, in place of items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rules: Option<SmartRules>,
+        /// Playlists only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Playlists only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<Vec<String>>,
+    },
+    /// Change the description or tags of a playlist. A field that is left out
+    /// stays; an empty one is cleared.
+    Describe {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<Vec<String>>,
     },
     /// Change the rules of a smart playlist.
     SetRules {
@@ -134,6 +149,31 @@ enum Action {
     },
 }
 
+/// Trimmed tags, each once without regard to case.
+fn tidy_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tags.iter()
+        .map(|tag| tag.trim().to_owned())
+        .filter(|tag| !tag.is_empty() && seen.insert(tag.to_lowercase()))
+        .collect()
+}
+
+/// A description of at most 2,000 characters and at most 20 tags of 40.
+fn describable(description: Option<&str>, tags: Option<&[String]>) -> bool {
+    description.is_none_or(|text| {
+        text.chars().count() <= 2000
+            && !text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t')
+    }) && tags.is_none_or(|tags| {
+        tags.len() <= 100
+            && tidy_tags(tags).len() <= 20
+            && tags.iter().all(|tag| {
+                tag.trim().chars().count() <= 40 && !tag.chars().any(|c| c.is_control() || c == ',')
+            })
+    })
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum MusicSource {
@@ -154,7 +194,7 @@ impl Action {
     fn id(&self) -> Option<&str> {
         match self {
             Self::Rename { id, .. } | Self::SetRules { id, .. } | Self::Delete { id } => Some(id),
-            Self::Pin { id, .. } | Self::Unpin { id } => Some(id),
+            Self::Pin { id, .. } | Self::Unpin { id } | Self::Describe { id, .. } => Some(id),
             Self::Add { id, .. } | Self::Remove { id, .. } | Self::Move { id, .. } => id.as_deref(),
             _ => None,
         }
@@ -163,9 +203,25 @@ impl Action {
     fn accepts(&self, section: Section) -> bool {
         match section {
             Section::Lists | Section::Playlists => match self {
-                Self::Create { items, rules, .. } => rules.as_ref().is_none_or(|rules| {
-                    section == Section::Playlists && items.is_empty() && rules.valid()
-                }),
+                Self::Create {
+                    items,
+                    rules,
+                    description,
+                    tags,
+                    ..
+                } => {
+                    rules.as_ref().is_none_or(|rules| {
+                        section == Section::Playlists && items.is_empty() && rules.valid()
+                    }) && ((description.is_none() && tags.is_none())
+                        || section == Section::Playlists
+                            && describable(description.as_deref(), tags.as_deref()))
+                }
+                Self::Describe {
+                    description, tags, ..
+                } => {
+                    section == Section::Playlists
+                        && describable(description.as_deref(), tags.as_deref())
+                }
                 Self::SetRules { rules, .. } => section == Section::Playlists && rules.valid(),
                 Self::Pin { .. } | Self::Unpin { .. } => section == Section::Playlists,
                 _ => self.id().is_some(),
@@ -349,6 +405,8 @@ pub(in crate::http) async fn create_playlist(
             name: Some(name),
             items: tracks.iter().map(Uuid::to_string).collect(),
             rules: None,
+            description: None,
+            tags: None,
         },
     };
     apply_operation(pool, user, Section::Playlists, Ok(Json(input))).await
@@ -654,6 +712,14 @@ impl Store<'_> {
                 let changed = self.pin(&id, false, None).await?;
                 return Ok((id, changed));
             }
+            Action::Describe {
+                description, tags, ..
+            } => {
+                let changed = self
+                    .describe(&id, description.as_deref(), tags.as_deref())
+                    .await?;
+                return Ok((id, changed));
+            }
             _ => {}
         }
         let (name, old, rules) = if let Action::Create { name, rules, .. } = action {
@@ -718,7 +784,53 @@ impl Store<'_> {
         let changed = self
             .save(&id, collection_entry(self.section, name, members, rules))
             .await?;
+        if let Action::Create {
+            description, tags, ..
+        } = action
+            && (description.is_some() || tags.is_some())
+        {
+            self.describe(&id, description.as_deref(), tags.as_deref())
+                .await?;
+        }
         Ok((id, changed))
+    }
+
+    async fn describe(
+        &mut self,
+        id: &str,
+        description: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> Result<bool, Fault> {
+        let kind = lists::named_kind(self.section);
+        let list = lists::named_id(id, kind).ok_or_else(invalid)?;
+        let old: Option<(Option<String>, Vec<String>)> = sqlx::query_as(
+            "SELECT description,tags FROM lists WHERE account_id=$1 AND type=$2 AND id=$3",
+        )
+        .bind(self.user)
+        .bind(kind)
+        .bind(list)
+        .fetch_optional(&mut *self.conn)
+        .await
+        .map_err(ApiError::from)?;
+        let (old_description, old_tags) = old.ok_or_else(hidden)?;
+        let description = match description {
+            Some(text) => Some(text.trim()).filter(|text| !text.is_empty()),
+            None => old_description.as_deref(),
+        };
+        let tags = tags.map_or_else(|| old_tags.clone(), tidy_tags);
+        if description == old_description.as_deref() && tags == old_tags {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE lists SET description=$2,tags=$3,updated_at=clock_timestamp() WHERE id=$1",
+        )
+        .bind(list)
+        .bind(description)
+        .bind(&tags)
+        .execute(&mut *self.conn)
+        .await
+        .map_err(ApiError::from)?;
+        Ok(true)
     }
 
     /// Put a playlist in the pinned order, or take it out, and number the rest.
@@ -1330,6 +1442,8 @@ fn collection_entry(
             rules,
             pinned: None,
             cover: None,
+            description: None,
+            tags: Vec::new(),
         })
     }
 }

@@ -239,6 +239,11 @@ pub(super) struct Playlist {
     /// The address of the uploaded cover. Only the cover routes change it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cover: Option<String>,
+    /// Only `describe` changes the description and the tags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) tags: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -443,6 +448,12 @@ impl Entry {
                 }
                 if let Some(pinned) = list.pinned {
                     value["pinned"] = json!(pinned);
+                }
+                if let Some(description) = list.description {
+                    value["description"] = json!(description);
+                }
+                if !list.tags.is_empty() {
+                    value["tags"] = json!(list.tags);
                 }
                 if let Some(cover) = list.cover {
                     value["cover"] = json!(cover);

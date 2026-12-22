@@ -1,5 +1,5 @@
 //! Per-track measurements that need neither a model nor an embedding.
-use super::{Mix, dsp, mix};
+use super::{Mix, album, dsp, mix};
 use crate::library::{
     inventory::Source,
     probe,
@@ -19,6 +19,7 @@ pub(crate) enum Task {
 }
 
 /// The session guard spans decoding, but no transaction or file row lock does.
+/// Whichever task runs first reads the song once for both measurements.
 pub(crate) async fn prepare(
     pool: &PgPool,
     id: Uuid,
@@ -26,18 +27,19 @@ pub(crate) async fn prepare(
     task: Task,
 ) -> Result<Option<Mix>> {
     let levels = matches!(task, Task::Loudness);
-    let lock = PgAdvisoryLock::new(format!("heya:measure:{id}:{levels}"));
+    let lock = PgAdvisoryLock::new(format!("heya:measure:{id}"));
     let mut conn = lock.acquire(pool.acquire().await?).await?;
     #[derive(sqlx::FromRow)]
     struct Saved {
         loudness_lufs: Option<f32>,
         true_peak_dbtp: Option<f32>,
+        metered: bool,
         printed: bool,
         duration_ms: Option<i64>,
     }
     let row: Option<Saved> = sqlx::query_as(
-        "SELECT s.loudness_lufs,s.true_peak_dbtp,coalesce(octet_length(s.fingerprint)>0,false) printed,
-                f.duration_ms
+        "SELECT s.loudness_lufs,s.true_peak_dbtp,s.loudness_blocks IS NOT NULL metered,
+                coalesce(octet_length(s.fingerprint)>0,false) printed,f.duration_ms
          FROM library_files f JOIN libraries l ON l.id=f.library_id
          LEFT JOIN sonic_analysis s ON s.file_id=f.id
          WHERE f.id=$1 AND f.content_stamp=$2 AND l.kind='music' AND l.removed_at IS NULL
@@ -51,7 +53,8 @@ pub(crate) async fn prepare(
     .await?;
     let Some(row) = row else { return Ok(None) };
     let saved = Mix::from_levels(row.loudness_lufs, row.true_peak_dbtp);
-    if (levels && saved.is_some()) || (!levels && row.printed) {
+    let metered = row.metered && saved.is_some();
+    if (levels && metered) || (!levels && row.printed) {
         return Ok(saved);
     }
     let Some(source) = Source::load(&mut conn, id)
@@ -62,10 +65,23 @@ pub(crate) async fn prepare(
     };
     let file = source.checked(&mut *conn, Purpose::Playback).await?;
     let input = file.input().await?;
-    let result = match task {
-        Task::Loudness => loudness(&input, row.duration_ms).await?,
-        Task::Fingerprint => fingerprint(&input).await?,
-    };
+    let mut result = Measurement::default();
+    if !metered {
+        let pcm = (!row.printed)
+            .then(tempfile::NamedTempFile::new)
+            .transpose()?;
+        let path = pcm.as_ref().map(|file| file.path());
+        result.meter = mix::measure(&input, None, row.duration_ms, path).await;
+        if let (Some(_), Some(path)) = (&result.meter, path) {
+            result.fingerprint = print(tokio::fs::read(path).await?).await.ok();
+        }
+        if result.meter.is_none() && levels {
+            result.meter = Some(recover(&input, row.duration_ms).await?);
+        }
+    }
+    if !levels && result.fingerprint.is_none() {
+        result.fingerprint = Some(fingerprint(&input).await?);
+    }
     let current = source.checked(&mut *conn, Purpose::Playback).await?;
     ensure!(current.target() == file.target(), "source changed");
     let mut tx = conn.begin().await?;
@@ -81,36 +97,36 @@ pub(crate) async fn prepare(
     if valid.is_none() {
         return Ok(None);
     }
-    let mix = match &result {
-        Measurement::Loudness(value) => Some(*value),
-        Measurement::Fingerprint(_) => None,
-    };
+    let mix = result.meter.as_ref().map(|meter| meter.mix).or(saved);
+    let measured = result.meter.is_some();
     result.save(&mut tx, id).await?;
     tx.commit().await?;
+    // The sweep repeats this if it fails here.
+    if measured && album::refresh(pool, id).await.is_err() {
+        tracing::warn!(file_id=%id, "could not update album loudness");
+    }
     Ok(mix)
 }
 
-pub(crate) enum Measurement {
-    Loudness(Mix),
-    Fingerprint(Vec<u8>),
+/// What one decode of a song found. Missing parts leave stored values alone.
+#[derive(Default)]
+pub(crate) struct Measurement {
+    pub(super) meter: Option<mix::Meter>,
+    pub(super) fingerprint: Option<Vec<u8>>,
 }
 
-async fn loudness(input: &MediaInput, duration_ms: Option<i64>) -> Result<Measurement> {
-    if let Some(levels) = mix::measure(input, None).await {
-        return Ok(Measurement::Loudness(levels));
-    }
-    // As in the full Sonic pass, tolerate a damaged trailing packet only if
-    // FFmpeg reaches the expected duration with a low decode error rate.
+/// As in the full Sonic pass, tolerate a damaged trailing packet only if
+/// FFmpeg reaches the expected duration with a low decode error rate.
+async fn recover(input: &MediaInput, duration_ms: Option<i64>) -> Result<mix::Meter> {
     let ms = duration_ms
         .filter(|ms| *ms > 0)
         .context("unknown duration")?;
-    let levels = mix::measure(input, Some(ms as f64 / 1000.0))
+    mix::measure(input, Some(ms as f64 / 1000.0), duration_ms, None)
         .await
-        .context("loudness measurement failed")?;
-    Ok(Measurement::Loudness(levels))
+        .context("loudness measurement failed")
 }
 
-pub(crate) async fn fingerprint(input: &MediaInput) -> Result<Measurement> {
+async fn fingerprint(input: &MediaInput) -> Result<Vec<u8>> {
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg
         .args([
@@ -134,6 +150,10 @@ pub(crate) async fn fingerprint(input: &MediaInput) -> Result<Measurement> {
     let bytes = probe::output(ffmpeg, 4 << 20)
         .await?
         .context("audio decode failed")?;
+    print(bytes).await
+}
+
+async fn print(bytes: Vec<u8>) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let pcm: Vec<_> = bytes
             .as_chunks::<2>()
@@ -144,7 +164,7 @@ pub(crate) async fn fingerprint(input: &MediaInput) -> Result<Measurement> {
             .collect();
         let words = dsp::fingerprint(&pcm)?;
         ensure!(!words.is_empty(), "audio too short for Chromaprint");
-        Ok(Measurement::Fingerprint(words))
+        Ok(words)
     })
     .await?
 }
@@ -152,22 +172,22 @@ pub(crate) async fn fingerprint(input: &MediaInput) -> Result<Measurement> {
 impl Measurement {
     /// A concurrent inference or sibling measurement owns the other columns.
     pub(crate) async fn save(self, conn: &mut PgConnection, id: Uuid) -> Result<()> {
-        let (mix, fingerprint) = match self {
-            Self::Loudness(mix) => (Some(mix), None),
-            Self::Fingerprint(words) => (None, Some(words)),
-        };
+        let (mix, blocks) = self.meter.map(|meter| (meter.mix, meter.blocks)).unzip();
         sqlx::query(
-            "INSERT INTO sonic_analysis AS s (file_id, model_version, loudness_lufs, true_peak_dbtp, fingerprint)
-             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (file_id) DO UPDATE SET
+            "INSERT INTO sonic_analysis AS s (file_id, model_version, loudness_lufs, true_peak_dbtp,
+                                             fingerprint, loudness_blocks)
+             VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (file_id) DO UPDATE SET
              loudness_lufs=coalesce(excluded.loudness_lufs,s.loudness_lufs),
              true_peak_dbtp=coalesce(excluded.true_peak_dbtp,s.true_peak_dbtp),
-             fingerprint=coalesce(excluded.fingerprint,s.fingerprint)",
+             fingerprint=coalesce(excluded.fingerprint,s.fingerprint),
+             loudness_blocks=coalesce(excluded.loudness_blocks,s.loudness_blocks)",
         )
         .bind(id)
         .bind(VERSION)
         .bind(mix.map(|value| value.integrated_lufs as f32))
         .bind(mix.map(|value| value.true_peak_dbtp as f32))
-        .bind(fingerprint)
+        .bind(self.fingerprint)
+        .bind(blocks)
         .execute(conn)
         .await?;
         Ok(())

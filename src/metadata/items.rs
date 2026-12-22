@@ -222,7 +222,102 @@ pub(crate) async fn select_in(tx: &mut Tx<'_>, item: &str, selected: Uuid) -> sq
     Ok(result.rows_affected() != 0)
 }
 
-fn review_client() -> Result<Client> {
+/// Queue the record that an administrator picked for an item, unless the item
+/// already has it.
+pub(crate) async fn pin(conn: &mut PgConnection, id: Uuid, provider: Uuid) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO entity_metadata AS m(entity_id,match_state,review_choice_key,lookup_retry_key,next_retry_at)
+         VALUES ($1,'queued',$2,$3,now()) ON CONFLICT(entity_id) DO UPDATE SET
+            match_state='queued',review_choice_key=$2,lookup_retry_key=$3,next_retry_at=now(),
+            attempts=0,last_error=NULL,lookup_request_key=NULL,refresh_request_key=NULL,
+            dismissed_fingerprint=NULL
+         WHERE m.provider_entity_key IS DISTINCT FROM $4",
+    )
+    .bind(id)
+    .bind(format!("entity:{provider}"))
+    .bind(Uuid::now_v7())
+    .bind(provider)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() != 0)
+}
+
+// Two minutes. Credits and release cuts differ by less.
+const RUNTIME_TOLERANCE_MS: i64 = 120_000;
+
+/// Whether a local length agrees with the runtime of a film.
+pub(crate) fn same_runtime(duration_ms: i64, minutes: i32) -> bool {
+    minutes > 0 && (i64::from(minutes) * 60_000 - duration_ms).abs() <= RUNTIME_TOLERANCE_MS
+}
+
+/// A movie without a year in its name matches by itself only when one film
+/// has exactly that title and its runtime agrees with the file.
+async fn lone_film(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    wanted: &Discovery,
+    candidates: &[Hit],
+    cache: &mut hierarchy::EditionCache,
+) -> Result<Proof> {
+    use heya_metadata_client::{
+        Read,
+        api::{Detail, Search},
+    };
+    let Some(title) = wanted.query.as_deref() else {
+        return Ok(Proof::No);
+    };
+    // Publication can run before the file has been inspected.
+    let Some(duration) = wanted.hints.as_ref().and_then(|h| h.duration_ms) else {
+        return Ok(Proof::Waiting);
+    };
+    let name = evidence::name_key(title);
+    let mut hits = match client
+        .search(&Search {
+            q: title.to_owned(),
+            kind: Some("movie".into()),
+            limit: Some(50),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(hits) => hits,
+        Err(error) if work::transient(&error) => return Ok(Proof::Waiting),
+        Err(_) => return Ok(Proof::No),
+    };
+    hits.extend_from_slice(candidates);
+    let same: std::collections::BTreeSet<Option<Uuid>> = hits
+        .iter()
+        .filter(|hit| hit.kind == "movie" && evidence::name_key(&hit.title) == name)
+        .map(|hit| hit.id)
+        .collect();
+    let (1, Some(Some(id))) = (same.len(), same.first().copied()) else {
+        return Ok(Proof::No);
+    };
+    let edition = match client.record(id, wanted.language.as_deref(), None).await {
+        Ok(Read::Found { value, .. }) => value,
+        Ok(Read::Pending(_)) => return Ok(Proof::Waiting),
+        Err(error) if work::transient(&error) => return Ok(Proof::Waiting),
+        _ => return Ok(Proof::No),
+    };
+    let Detail::Movie(film) = &edition.record.detail else {
+        return Ok(Proof::No);
+    };
+    if !film
+        .runtime
+        .is_some_and(|minutes| same_runtime(duration, minutes))
+    {
+        return Ok(Proof::No);
+    }
+    let mut wanted = wanted.clone();
+    wanted.year = evidence::year(edition.record.date.as_deref());
+    if wanted.year.is_none() {
+        return Ok(Proof::No);
+    }
+    snapshots::confirm_title(pool, client, job, id, &wanted, cache).await
+}
+
+pub(crate) fn review_client() -> Result<Client> {
     let token = std::env::var("HEYA_METADATA_TOKEN").context("metadata token is not configured")?;
     let root =
         std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
@@ -770,6 +865,23 @@ async fn outcome(
                 && let Some(id) = evidence::same_title(&wanted, &result.candidates)
             {
                 match snapshots::confirm_title(pool, client, job, id, &wanted, cache).await? {
+                    Proof::Bound => return Ok(()),
+                    Proof::Waiting if job.attempts < WAITS => return wait(pool, job).await,
+                    _ => {}
+                }
+            }
+            if result.error_code.is_none()
+                && job.provider.is_none()
+                && job.document_key.is_none()
+                && job.review_choice_key.is_none()
+                && let Some(wanted) =
+                    evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref())
+                        .await?
+                && wanted.kind == "movie"
+                && wanted.year.is_none()
+                && wanted.ids.is_empty()
+            {
+                match lone_film(pool, client, job, &wanted, &result.candidates, cache).await? {
                     Proof::Bound => return Ok(()),
                     Proof::Waiting if job.attempts < WAITS => return wait(pool, job).await,
                     _ => {}

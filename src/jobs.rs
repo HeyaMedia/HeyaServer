@@ -43,6 +43,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     workers.add(crate::library::deferred::identify::Identifier(pool.clone()))?;
     workers.add(crate::scheduler::Maintenance(pool.clone()))?;
     workers.add(crate::scrobble::Sender(pool.clone()))?;
+    workers.add(crate::scrobble::lastfm::Sender(pool.clone()))?;
     let tracks = match settings::apply(&pool).await {
         Ok(stored) => stored.sonic_tracks,
         Err(error) => {
@@ -80,6 +81,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         result = crate::metadata::consume(&pool) => result,
         result = crate::metadata::fill_keywords(&pool) => result,
         result = crate::library::watch::run(&pool) => result,
+        result = crate::library::markers::auto::maintain(&pool) => result,
         result = crate::library::deferred::maintain(&pool) => result,
         result = crate::scrobble::maintain(&pool) => result,
         _ = stop.cancelled() => Ok(()),

@@ -460,9 +460,13 @@ impl Query<'_> {
             "WITH matches AS (SELECT l.id,coalesce(l.name,'Playlist') AS name,l.updated_at,l.rules IS NOT NULL AS smart FROM lists l
                 WHERE l.type='playlist' AND l.account_id=",
         );
-        sql.push_bind(user).push(" AND ");
+        sql.push_bind(user).push(" AND (");
         fold_sql(&mut sql, "l.name");
-        sql.push(" LIKE ALL(").push_bind(&self.words).push(")");
+        sql.push(" LIKE ALL(")
+            .push_bind(&self.words)
+            .push(") OR EXISTS(SELECT FROM unnest(l.tags) AS t(tag) WHERE ");
+        fold_sql(&mut sql, "t.tag");
+        sql.push(" LIKE ALL(").push_bind(&self.words).push(")))");
         if self.request.library_id.is_some() {
             sql.push(
                 " AND (l.rules IS NOT NULL OR EXISTS(SELECT FROM list_items m JOIN entities b ON b.id=m.entity_id

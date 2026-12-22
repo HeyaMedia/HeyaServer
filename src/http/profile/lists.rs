@@ -200,17 +200,27 @@ async fn named_entry(
         .map(|row| Reference::canonical(row.entity_id))
         .collect();
     Ok(if kind == "playlist" {
-        let (rules, pinned, cover): (Option<Json<SmartRules>>, Option<i32>, Option<String>) =
-            sqlx::query_as("SELECT rules,pin_position,cover FROM lists WHERE id=$1")
-                .bind(list)
-                .fetch_one(conn)
-                .await?;
+        type Fields = (
+            Option<Json<SmartRules>>,
+            Option<i32>,
+            Option<String>,
+            Option<String>,
+            Vec<String>,
+        );
+        let (rules, pinned, cover, description, tags): Fields = sqlx::query_as(
+            "SELECT rules,pin_position,cover,description,tags FROM lists WHERE id=$1",
+        )
+        .bind(list)
+        .fetch_one(conn)
+        .await?;
         Entry::Playlist(Playlist {
             name,
             tracks: members,
             rules: rules.map(|rules| rules.0),
             pinned,
             cover: cover.map(|value| crate::http::client::cover_url(list, &value)),
+            description,
+            tags,
         })
     } else {
         Entry::List(NamedList {

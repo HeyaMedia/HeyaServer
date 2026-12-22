@@ -221,6 +221,27 @@ Numbered parts and existing source groups keep their associations.
 The server preserves the original lookup, previous edits and prior entity with each decision.
 A stale decision returns a conflict. Close the dialog and compare the refreshed evidence before trying again.
 
+To accept many items at once, approve every item that has exactly one candidate. See [matching by hand](admin.md#matching-by-hand).
+
+#### Movies without a year
+
+A movie file needs no year in its name. An ID such as `{tmdb-603}` matches directly.
+Without an ID, Heya looks up the title. It accepts a match by itself only when both statements are true:
+
+- One film alone has exactly that title among the records that the metadata service returns.
+- The runtime of that film is within two minutes of the file.
+
+Otherwise the item waits in the review list with its candidates.
+Heya still rejects samples, trailers, extras, disc structure files and a generic name such as `Movie` in an unnamed folder.
+A generic name in a named folder takes the folder name.
+
+#### Files assigned by hand
+
+An administrator can assign a file to a movie, to episodes or to a song. Use this for a file that Heya cannot recognize, or that it put in the wrong place.
+The choice stays with the file through rescans, moves and renames, and wins over the name, tags and sidecars.
+A file that is replaced by a new file loses the choice. Undo the assignment to read the file by its name again.
+See [matching by hand](admin.md#matching-by-hand).
+
 For a numbered season, choose season order or absolute order. Each episode needs a distinct positive absolute position for absolute order.
 The worker uses published placements for unmatched episodes. Existing matches, file numbers and progress stay in place.
 The metadata service does not provide an arbitrary alternate order or a complete missing-file inventory.
@@ -430,6 +451,7 @@ Set `HEYA_METADATA_TOKEN` on the worker to process queued requests.
 The worker uses the existing completion and catalog feeds.
 Known IDs and titles without a saved match cause provider lookups.
 A film, series or album binds by name only when exactly one result has the same title and year, and for an album the same artist. Other results go to review.
+A [movie without a year](#movies-without-a-year) binds by title only when its runtime also agrees.
 Books and audiobooks use the shared service's reviewed edition catalog. They never start a provider search.
 The scanner sends only bibliographic fields and supported edition identifiers. It keeps reading positions, chapter IDs, paths and artwork local.
 The scanner compares all files for one book before it queues a lookup. Conflicting tags require review even when an identifier matches.

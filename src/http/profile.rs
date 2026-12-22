@@ -219,6 +219,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         )
         .layer(DefaultBodyLimit::max(512 * 1024))
         .merge(covers::routes())
+        .merge(scrobbling::routes())
 }
 
 #[derive(Deserialize, JsonSchema)]

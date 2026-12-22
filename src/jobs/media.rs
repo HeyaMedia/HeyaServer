@@ -63,6 +63,11 @@ macro_rules! worker {
             }
 
             async fn work(&self, ctx: WorkContext, job: Job<$args>) -> Result<WorkOutcome> {
+                if let Some(wait) =
+                    crate::scheduler::window::hold(&self.0, Some(&job.row.queue), job.id()).await?
+                {
+                    return Ok(WorkOutcome::Snooze(wait));
+                }
                 let target = &job.args.target;
                 let outcome = tokio::select! {
                     _ = ctx.cancellation_token().cancelled() => return Err(crate::library::interrupted()),
@@ -142,7 +147,7 @@ impl Task {
     }
 
     async fn enqueue(self, client: &Client, target: Target) -> Result<i64> {
-        self.enqueue_at(client, target, 1).await
+        self.enqueue_at(client, target, 2).await
     }
 
     async fn enqueue_at(self, client: &Client, target: Target, priority: i16) -> Result<i64> {
@@ -209,6 +214,7 @@ impl Task {
                  AND CASE WHEN $6 THEN f.duration_ms>0
                      ELSE $2::uuid IS NOT NULL OR CASE WHEN $7 THEN
                        a.loudness_lufs IS NULL OR a.true_peak_dbtp IS NULL
+                         OR a.loudness_blocks IS NULL
                        ELSE coalesce(octet_length(a.fingerprint),0)=0 END END
                  AND EXISTS (SELECT FROM file_streams s WHERE s.file_id=f.id AND s.source='embedded'
                        AND s.kind=CASE WHEN $6 THEN 'video' ELSE 'audio' END)
@@ -277,9 +283,12 @@ pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
                     item_id: id,
                     stamp,
                 };
-                let client = Client::builder(pool).build()?;
-                Task::Trickplay.enqueue(&client, target.clone()).await?;
-                Task::Keyframes.enqueue(&client, target).await?;
+                let client = Client::builder(pool.clone()).build()?;
+                let first = Task::Trickplay.enqueue(&client, target.clone()).await?;
+                let second = Task::Keyframes.enqueue(&client, target).await?;
+                for job in [first, second] {
+                    crate::scheduler::window::request(&pool, job).await?;
+                }
             }
             Ok(())
         }
@@ -373,6 +382,8 @@ pub(crate) async fn queue_previews(pool: &PgPool, library: Uuid) -> Result<Queue
         });
         client.insert_many(jobs).await?;
     }
+    // An administrator asked for these, waiting ones included.
+    crate::scheduler::window::request_previews(pool, library).await?;
     Ok(QueuedPreviews {
         queued,
         already_queued: total - queued,
@@ -420,7 +431,9 @@ pub(crate) async fn command(pool: &PgPool, library: Uuid, options: Options) -> R
         if options.now {
             count += options.task.perform(pool, target).await?;
         } else {
-            ids.push(options.task.enqueue(&client, target.clone()).await?);
+            let id = options.task.enqueue(&client, target.clone()).await?;
+            crate::scheduler::window::request(pool, id).await?;
+            ids.push(id);
         }
     }
     let after = page.last().map(|t| t.item_id);
@@ -491,7 +504,7 @@ impl Cursor {
                     return Ok(());
                 }
                 // Unmatched tracks take priority over this walk in ID order.
-                let priority = if self.task == Task::Fingerprint { 2 } else { 1 };
+                let priority = if self.task == Task::Fingerprint { 3 } else { 2 };
                 self.task.enqueue_at(client, target, priority).await?;
                 added += 1;
             }
@@ -516,6 +529,7 @@ pub(super) async fn maintain(pool: &PgPool) -> Result<()> {
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prepare_all = super::settings::prepare_all();
+    let mut albums = Instant::now();
     loop {
         timer.tick().await;
         if prepare_all != super::settings::prepare_all() {
@@ -532,5 +546,12 @@ pub(super) async fn maintain(pool: &PgPool) -> Result<()> {
             }
         }
         cursors.rotate_left(1);
+        // Albums whose files changed. Reads stored measurements, no media.
+        if albums <= Instant::now() {
+            albums = Instant::now() + Duration::from_secs(600);
+            if let Err(error) = crate::sonic::album::sweep(pool).await {
+                tracing::warn!(%error, "could not update album loudness");
+            }
+        }
     }
 }

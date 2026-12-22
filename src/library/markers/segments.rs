@@ -50,6 +50,49 @@ pub(super) async fn episodes(
     query.build_query_as().fetch_all(db).await
 }
 
+/// Seasons that have two episodes or more, and one that detection has not read
+/// in its present state. Each row holds the library, the season and a digest of
+/// its files. A season with a job for the same files is not named again.
+pub(super) async fn pending(
+    db: &mut sqlx::PgConnection,
+    libraries: &[Uuid],
+    limit: i64,
+) -> sqlx::Result<Vec<(Uuid, Uuid, String)>> {
+    sqlx::query_as(concat!(
+        "WITH changed AS (
+             SELECT DISTINCT item.parent_id AS id
+             FROM library_files file
+             JOIN entity_files link ON link.file_id = file.id
+             JOIN entities item ON item.id = link.entity_id AND item.kind = 'episode'
+             WHERE file.library_id = ANY($1) AND file.class = 'primary' AND file.status = 'ok'
+               AND file.markers_detected_stamp IS DISTINCT FROM file.content_stamp
+         ), seasons AS (
+             SELECT library.id AS library_id, season.id AS season_id,
+                    md5(string_agg(file.id::text || file.content_stamp, ',' ORDER BY file.id)) AS files\n",
+        eligible_episodes!(),
+        "season.id IN (SELECT id FROM changed)
+             GROUP BY library.id, season.id
+             HAVING count(DISTINCT numbered.episode_number) >= 2
+                AND bool_or(file.markers_detected_stamp IS DISTINCT FROM file.content_stamp)
+         )
+         SELECT library_id, season_id, files FROM seasons s
+         WHERE NOT EXISTS (
+             SELECT FROM river_job j WHERE j.kind = 'detect_markers'
+               AND j.args @> jsonb_build_object('season', s.season_id, 'files', s.files)
+         ) AND NOT EXISTS (
+             -- A run over the whole library reads this season too.
+             SELECT FROM river_job j WHERE j.kind = 'detect_markers'
+               AND j.args->>'id' = s.library_id::text AND NOT j.args ? 'season'
+               AND j.state IN ('available','scheduled','running','retryable','pending')
+         )
+         ORDER BY season_id LIMIT $2",
+    ))
+    .bind(libraries)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
 pub(super) async fn read(pool: &PgPool, file: Uuid) -> sqlx::Result<Vec<Marker>> {
     // One query validates all candidate peers in the season in the same snapshot.
     sqlx::query_as(concat!(
@@ -153,6 +196,13 @@ pub(super) async fn replace(
     .bind(&starts)
     .bind(&ends)
     .bind(&signatures)
+    .execute(&mut *tx)
+    .await?;
+    // The rows are locked and unchanged, so these are the stamps that were read.
+    sqlx::query(
+        "UPDATE library_files SET markers_detected_stamp = content_stamp WHERE id = ANY($1)",
+    )
+    .bind(&ids)
     .execute(&mut *tx)
     .await?;
     Ok(())

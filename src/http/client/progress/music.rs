@@ -20,6 +20,7 @@ pub(super) async fn save(
     store::target(&mut tx, session, item, &["track"]).await?;
     let mut count = false;
     let mut reported = None;
+    let mut started = false;
     let mut at = input.observed_at;
     let mut position = input.position;
     if let Some(playback) = input.playback_id {
@@ -34,6 +35,7 @@ pub(super) async fn save(
         if deck.last_observed_at.is_some_and(|last| observed <= last) || heard < deck.listened_ms {
             return Ok(());
         }
+        started = deck.last_observed_at.is_none();
         // Keep the cursor ordered across devices without letting client clocks
         // place it in the future. Ticket retries use the original timestamp.
         at = Some(observed.min(deck.now));
@@ -94,6 +96,9 @@ pub(super) async fn save(
         .await?;
     }
     tx.commit().await?;
+    if started {
+        crate::scrobble::lastfm::now_playing(pool.clone(), session.user, item);
+    }
     Ok(())
 }
 

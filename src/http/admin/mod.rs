@@ -128,13 +128,13 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminMusicAnalysis"
             | "adminMarkers"
             | "adminDownloadModels"
-            | "adminWorkHours"
+            | "adminWorkWindows"
     ) {
         op = errors::<400>(
             op,
             if id == "adminQueueSonic" {
                 &["invalid_input", "music_library_required"]
-            } else if id == "adminDetectMarkers" {
+            } else if id == "adminDetectMarkers" || id == "adminConfigureLibrary" {
                 &["invalid_input", "episode_library_required"]
             } else {
                 &["invalid_input"]
@@ -168,6 +168,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminLibraryIssues"
             | "adminMissingFiles"
             | "adminRemoveMissingFiles"
+            | "adminSetWorkWindow"
+            | "adminClearWorkWindow"
     ) {
         op = errors::<404>(op, &["not_found"]);
     }

@@ -104,6 +104,8 @@ pub(super) async fn apply_entries(
             .execute(&mut *tx)
             .await?;
     }
+    let files: Vec<_> = entries.iter().map(|(id, _)| *id).collect();
+    super::assigned::clear_name_errors(&mut tx, &files).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -212,6 +214,8 @@ async fn apply_batch(
     } else {
         HashMap::new()
     };
+    // A choice made by hand wins over what the name and tags say.
+    let assigned = super::assigned::load(conn, &files).await?;
     let mut plan = Plan::default();
     if matches!(kind, Kind::Music) {
         let credits = batch
@@ -223,12 +227,13 @@ async fn apply_batch(
             .collect();
         plan.1 = joint::load(conn, library_id, &credits).await?;
         plan.2.clone_from(shared);
+        plan.2.retain(|id, _| !assigned.contains_key(id));
     }
     for &(id, entry) in batch {
         let (path, primary, current) = &paths[&id];
         if *primary
             && *current
-            && let Some(entry) = entry
+            && let Some(entry) = assigned.get(&id).or(entry)
         {
             let probe = book_facts.get(&id).map(|facts| &facts.probe);
             plan.observe(kind, id, path, entry, probe);

@@ -76,6 +76,12 @@ With `subtitlesForeignOnly`, audio in the subtitle language shows only forced su
 `subtitleFormat` decides between several subtitles in the same language.
 The server picks a commentary audio track only for a `commentary` rule, or when the file has no other audio.
 It picks commentary subtitles only with commentary audio. A track is a commentary when its title says so.
+
+A subtitle counts as forced when it has the forced flag, or its title says that it holds only signs, songs,
+karaoke or foreign parts, such as `Signs & Songs`. A title that names the whole track wins over both, such as
+`Full Subtitles + Signs & Songs`, `Dialogue & Signs` or `SDH`. So a language preference picks the full dialogue,
+and `subtitlesForeignOnly` picks the signs track for audio in that language.
+An explicit `subtitle_stream` or track choice always applies.
 Resolve returned URLs against the server origin.
 Keep tickets out of logs, diagnostics, and persistent state.
 
@@ -122,7 +128,7 @@ HEVC, AV1 and VP9 copies always use fragmented MP4.
 | The same stream without `keyframe_start`, or without a keyframe in 12 seconds | Convert |
 | Dolby Vision profile 7 or 8.1, `portable` preset with `hdr` | Copy the HDR10 base layer |
 | Dolby Vision profile 7 or 8.1, `native` preset with `hdr` or `client_tone_mapping` | Play the original file |
-| Other Dolby Vision, without `dolby_vision` | Convert, or reject profile 5 |
+| Other Dolby Vision, without `dolby_vision` | Convert. Profile 5 needs [a second FFmpeg](#dolby-vision-profile-5) |
 
 A copy in fragmented MP4 also requires an MP4, Matroska, WebM or MPEG transport stream source.
 H.264 transport stream segments from these sources come from the same MP4 cut, so no frame repeats.
@@ -225,11 +231,31 @@ A cache miss starts an immediate keyframe scan with a 15-second budget.
 The preview endpoint reads the saved frame for the requested interval or renders a frame on demand.
 
 Music playback prefers the track or album gain supplied by tags. Bit-perfect playback bypasses normalization.
-For an untagged single-stream track, Heya uses the measured loudness and true peak when available.
-If needed, playback can start a measurement and wait up to five seconds.
+For a single-stream track, Heya fills each missing level from its own measurement. See [loudness](#song-and-album-loudness).
+If a song has no tag and no measurement, playback can start one and wait up to five seconds.
 A slower measurement can finish in the background without changing gain during playback.
 See [background preparation](library.md#prepare-playback-and-artwork) for the corresponding queues and CLI commands.
 Save progress through the [client API](client.md).
+
+### Song and album loudness
+
+The `audio_preparation` queue measures every music file in one FFmpeg `ebur128` pass.
+The same pass writes the fingerprint input, so whichever of the two jobs runs first decodes the file once.
+Each song keeps its integrated loudness, true peak and a histogram of its 400 ms gating blocks.
+
+Album loudness is EBU R128 over the histograms of all songs of the album together.
+Gating ignores order, so this equals one pass over the album in playing order.
+The album true peak is the highest song peak.
+The server stores a key over the album's files and computes the value again when they change.
+It updates an album when a song is measured, and checks all albums every ten minutes without reading media.
+A song that failed to measure does not hold back the rest of its album.
+
+The `loudness` object of `POST /v1/play/audio` carries `track` and `album` levels.
+Each has `replay_gain_db`, `r128_gain_db`, `peak` and `source`, which is `tag` or `measured`.
+A measured level is written as a ReplayGain value against -18 LUFS.
+The server keeps a tag unless it differs from the measurement by more than 10 dB.
+`measured` and `measured_album` give the raw loudness in LUFS and true peak in dBTP.
+Album playback takes the album level. `gain_source` is `replay_gain`, `r128` or `original_mix` for a measurement.
 
 ### Text subtitles
 
@@ -390,8 +416,31 @@ Chapters and local detection take precedence. The server ignores times for a cut
 
 Read `marker_processed`, `marker_reused`, `marker_failed`, and `marker_detected` on the job.
 The worker caches fingerprints and checks the file stamp before reuse.
-Run detection again after adding episodes.
+Run detection again after adding episodes, or set [automatic detection](admin.md#automatic-skip-markers) for the library.
 Removing or replacing a reference file invalidates its matches on rescan.
+
+## Dolby Vision profile 5
+
+Profile 5 has no HDR10 or SDR base layer. A plain tone map gives green and purple pictures, so conversion
+has to apply the Dolby Vision data of each frame. Common FFmpeg builds cannot do this.
+Heya uses the `tonemapx` filter of [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg/releases)
+(GPL version 3), and `tonemap_videotoolbox` on macOS. Heya runs it as a separate program and only for these files.
+The result is SDR in BT.709, at most 1920 by 1080. HDR players get the same SDR conversion.
+The `native` preset converts profile 5 too, because libmpv draws it with wrong colors in the app.
+
+The server looks for the program in this order:
+
+1. The path in `HEYA_DOVI_FFMPEG`. If set, the server checks no other location.
+2. `ffmpeg` on `PATH`.
+3. `tools/jellyfin-ffmpeg/ffmpeg` under `HEYA_DATA_DIR`.
+4. `/usr/lib/jellyfin-ffmpeg/ffmpeg`, where the Linux packages install it.
+
+To add it on macOS, unpack the `portable_macarm64-gpl` or `portable_mac64-gpl` release into
+`tools/jellyfin-ffmpeg` under `HEYA_DATA_DIR`. The server finds it within a minute.
+
+Preview frames and seek thumbnails still use the common FFmpeg, so profile 5 has wrong colors there.
+Burning a bitmap subtitle into profile 5 reshapes the full source frame on the processor and can fall
+behind playback.
 
 ## Defaults
 
@@ -451,10 +500,8 @@ Clients can still play data they already buffered.
 A missing grant or expired ticket prevents new reads.
 If the file changed, rescan the library and request a new plan.
 HTTP 422 indicates an invalid profile, invalid stream, unknown duration, unsupported subtitle, or incompatible output.
-Dolby Vision profile 5 requires a compatible direct player.
-A request that needs conversion returns HTTP 422 with `dolby_vision_profile_5`.
-Conversion needs a filter that applies the Dolby Vision data, such as FFmpeg `libplacebo`, which the server does not use yet.
-The `native` preset does not qualify, because libmpv draws profile 5 with wrong colors in the app.
+Without [an FFmpeg that converts it](#dolby-vision-profile-5), a profile 5 request that needs conversion
+returns HTTP 422 with `dolby_vision_profile_5`.
 Video conversion uses FFmpeg with `libx264` or a working hardware encoder.
 Tone mapping requires FFmpeg with `tonemap` and either `zscale` or color transfer conversion in `scale`.
 DVD and DVB overlays use reference scaling where FFmpeg supports it.

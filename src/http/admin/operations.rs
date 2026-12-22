@@ -21,16 +21,24 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
-            "/v1/admin/work-hours",
-            get_with(work_hours, |op| {
-                admin(op, "adminWorkHours")
-                    .summary("Read the work hours and the queues that they hold")
-                    .response::<200, Json<WorkHours>>()
+            "/v1/admin/work-windows",
+            get_with(work_windows, |op| {
+                admin(op, "adminWorkWindows")
+                    .summary("Read the daily window and the state of each kind of work")
+                    .response::<200, Json<WorkWindows>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/work-windows/{kind}",
+            put_with(set_work_window, |op| {
+                admin(op, "adminSetWorkWindow")
+                    .summary("Limit one kind of background work to a daily window")
+                    .response::<200, Json<WorkWindows>>()
             })
-            .put_with(set_work_hours, |op| {
-                admin(op, "adminSetWorkHours")
-                    .summary("Choose when heavy background work runs")
-                    .response::<200, Json<WorkHours>>()
+            .delete_with(clear_work_window, |op| {
+                admin(op, "adminClearWorkWindow")
+                    .summary("Let one kind of background work run at any time")
+                    .response::<200, Json<WorkWindows>>()
             }),
         )
         .api_route(
@@ -213,7 +221,8 @@ async fn retry_failed(
             continue;
         }
         match jobs.jobs().retry(id).tx(&mut tx).await {
-            Ok(_) => {}
+            // A person asked, so the retry does not wait for a window.
+            Ok(_) => window::request(&mut *tx, id).await?,
             Err(riverqueue::Error::Database(sqlx::Error::Database(error)))
                 if error.is_unique_violation() =>
             {
@@ -300,10 +309,6 @@ async fn pause(
     }
     let jobs = client(&pool)?;
     let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
-    // Work hours must not resume or forget what an administrator chose.
-    window::release(&mut tx, &name)
-        .await
-        .map_err(ApiError::unavailable)?;
     sqlx::query("SELECT name FROM river_queue WHERE name=$1 FOR UPDATE")
         .bind(&name)
         .fetch_one(&mut *tx)
@@ -329,104 +334,151 @@ async fn pause(
 }
 
 #[derive(Serialize, JsonSchema)]
-struct WorkHours {
-    enabled: bool,
-    /// Minutes after midnight UTC, from 0 to 1439. Work starts at this time.
-    start: u16,
-    /// Minutes after midnight UTC, from 0 to 1439. Work stops at this time.
-    end: u16,
-    /// The queues that the server holds outside the work hours.
-    #[schemars(extend("items" = {"type":"string","enum":["sonic","markers","audio_preparation","video_preparation"]}))]
-    queues: Vec<String>,
-    /// True inside the work hours, and always while they are off.
+struct WorkWindows {
+    /// The time of the answer.
+    now: crate::Timestamp,
+    /// The server's local time minus UTC, in minutes, at `now`.
+    utc_offset_minutes: i32,
+    kinds: Vec<WorkKind>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct WorkKind {
+    #[schemars(extend("enum" = ["library_scans","maintenance","music_analysis","skip_markers","audio_preparation","video_preparation","artwork"]))]
+    kind: &'static str,
+    /// The River queue of this kind.
+    queue: &'static str,
+    /// Null when the work runs at any time.
+    window: Option<DailyWindow>,
+    /// True inside the window, and always without one.
     open: bool,
-    /// The queues that work hours paused and will resume.
-    held: Vec<String>,
-    /// The next time the window opens or closes. Null while off.
-    next_change: Option<crate::Timestamp>,
+    /// The next opening. Null without a window.
+    opens_at: Option<crate::Timestamp>,
+    /// The next closing. Null without a window.
+    closes_at: Option<crate::Timestamp>,
+    /// True when an administrator paused the queue.
+    paused: bool,
+    waiting: i64,
+    running: i64,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DailyWindow {
+    /// Server local time as `HH:MM`. Work can start from this time.
+    start: String,
+    /// Server local time as `HH:MM`. No work starts from this time. An earlier
+    /// time than `start` crosses midnight.
+    end: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SetWorkHours {
-    enabled: bool,
-    /// Minutes after midnight UTC, from 0 to 1439.
-    start: i64,
-    /// Minutes after midnight UTC, from 0 to 1439. Not equal to `start`. An
-    /// earlier time than `start` crosses midnight.
-    end: i64,
-    /// At least one of `sonic`, `markers`, `audio_preparation` and
-    /// `video_preparation`.
-    queues: Vec<String>,
+struct Kind {
+    kind: String,
 }
 
-async fn work_hours_report(conn: &mut PgConnection) -> Result<WorkHours> {
-    let now = sqlx::query_scalar("SELECT clock_timestamp()")
+async fn work_window_report(conn: &mut PgConnection) -> Result<WorkWindows> {
+    let now: crate::Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
-    let state = window::state(conn, now).await?;
-    let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect();
-    Ok(WorkHours {
-        enabled: state.settings.enabled,
-        start: state.settings.start,
-        end: state.settings.end,
-        queues: owned(state.settings.queues),
-        open: state.open,
-        held: owned(state.held),
-        next_change: state.next_change,
+    let local = now.with_timezone(&chrono::Local);
+    let windows = window::load(&mut *conn).await?;
+    let queues: Vec<(String, bool, i64, i64)> = sqlx::query_as(
+        "SELECT n.name,
+            EXISTS(SELECT FROM river_queue q WHERE q.name=n.name AND q.paused_at IS NOT NULL),
+            (SELECT count(*) FROM river_job j WHERE j.queue=n.name
+                AND j.state IN ('available','scheduled','pending','retryable')),
+            (SELECT count(*) FROM river_job j WHERE j.queue=n.name AND j.state='running')
+         FROM unnest($1::text[]) n(name)",
+    )
+    .bind(window::KINDS.map(|(_, queue)| queue).as_slice())
+    .fetch_all(&mut *conn)
+    .await?;
+    let kinds = window::KINDS
+        .into_iter()
+        .map(|(kind, queue)| {
+            let window = windows.iter().find(|(name, _)| *name == kind);
+            let times = window.map(|(_, window)| window.at(local));
+            let counts = queues.iter().find(|row| row.0 == queue);
+            WorkKind {
+                kind,
+                queue,
+                window: window.map(|(_, window)| DailyWindow {
+                    start: window::clock(window.start),
+                    end: window::clock(window.end),
+                }),
+                open: times.as_ref().is_none_or(|times| times.open),
+                opens_at: times.as_ref().map(|times| times.opens_at),
+                closes_at: times.as_ref().map(|times| times.closes_at),
+                paused: counts.is_some_and(|row| row.1),
+                waiting: counts.map_or(0, |row| row.2),
+                running: counts.map_or(0, |row| row.3),
+            }
+        })
+        .collect();
+    Ok(WorkWindows {
+        now,
+        utc_offset_minutes: local.offset().local_minus_utc() / 60,
+        kinds,
     })
 }
 
-async fn work_hours(_: Admin, State(pool): State<PgPool>) -> Result<Json<WorkHours>> {
+async fn work_windows(_: Admin, State(pool): State<PgPool>) -> Result<Json<WorkWindows>> {
     let mut conn = pool.acquire().await?;
-    Ok(Json(work_hours_report(&mut conn).await?))
+    Ok(Json(work_window_report(&mut conn).await?))
 }
 
-async fn set_work_hours(
+async fn change_work_window(
     actor: Admin,
-    State(pool): State<PgPool>,
-    Json(data): Json<SetWorkHours>,
-) -> Result<Json<WorkHours>> {
-    let minute = |value: i64| {
-        u16::try_from(value)
-            .ok()
-            .filter(|minute| *minute < 1440)
-            .ok_or_else(invalid)
-    };
-    let (start, end) = (minute(data.start)?, minute(data.end)?);
-    let known = |name: &String| window::QUEUES.contains(&name.as_str());
-    if start == end || data.queues.is_empty() || !data.queues.iter().all(known) {
-        return Err(invalid());
+    pool: PgPool,
+    kind: String,
+    value: Option<window::Window>,
+) -> Result<Json<WorkWindows>> {
+    if !window::KINDS.iter().any(|(name, _)| *name == kind) {
+        return Err(hidden());
     }
-    let settings = window::Settings {
-        enabled: data.enabled,
-        start,
-        end,
-        queues: window::QUEUES
-            .into_iter()
-            .filter(|queue| data.queues.iter().any(|name| name == queue))
-            .collect(),
-    };
-    let jobs = client(&pool)?;
-    let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
-    window::save(&mut tx, &settings)
+    let mut tx = pool.begin().await?;
+    window::save(&mut tx, &kind, value)
         .await
         .map_err(ApiError::unavailable)?;
     let now = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;
-    window::apply(&mut tx, &jobs, now)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let subject = format!(
-        "enabled={} start={start} end={end} queues={}",
-        settings.enabled,
-        settings.queues.join(",")
-    );
-    audit(&mut tx, &actor, "work_hours.configured", subject).await?;
-    let report = work_hours_report(&mut tx).await?;
-    tx.commit().await.map_err(ApiError::unavailable)?;
+    // A wider window releases its waiting jobs at once.
+    window::wake(&mut tx, now).await?;
+    let subject = match value {
+        Some(value) => format!(
+            "{kind} {}-{}",
+            window::clock(value.start),
+            window::clock(value.end)
+        ),
+        None => format!("{kind} any time"),
+    };
+    audit(&mut tx, &actor, "work_window.configured", subject).await?;
+    let report = work_window_report(&mut tx).await?;
+    tx.commit().await?;
     Ok(Json(report))
+}
+
+async fn set_work_window(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Kind { kind }): Path<Kind>,
+    Json(data): Json<DailyWindow>,
+) -> Result<Json<WorkWindows>> {
+    let value = window::minutes(&data.start)
+        .zip(window::minutes(&data.end))
+        .and_then(|(start, end)| window::Window::new(start, end))
+        .ok_or_else(invalid)?;
+    change_work_window(actor, pool, kind, Some(value)).await
+}
+
+async fn clear_work_window(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Kind { kind }): Path<Kind>,
+) -> Result<Json<WorkWindows>> {
+    change_work_window(actor, pool, kind, None).await
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -449,7 +501,7 @@ struct Job {
     marker_failed: Option<i32>,
     marker_detected: Option<i32>,
     queue: String,
-    #[schemars(extend("enum" = ["probe","library_scan","library_identify","library_process","library_probe","maintenance","sonic_analysis","detect_markers","track_loudness","track_fingerprint","video_keyframes","video_trickplay","artwork_warm","listenbrainz_scrobble"]))]
+    #[schemars(extend("enum" = ["probe","library_scan","library_identify","library_process","library_probe","maintenance","sonic_analysis","detect_markers","track_loudness","track_fingerprint","video_keyframes","video_trickplay","artwork_warm","listenbrainz_scrobble","lastfm_scrobble"]))]
     kind: String,
     #[schemars(extend("enum" = ["available","scheduled","running","completed","cancelled","discarded","pending","retryable"]))]
     state: String,
@@ -570,6 +622,7 @@ async fn job(
             if kind == "library_scan" {
                 release_scan_run(&mut tx, id).await?;
             }
+            window::request(&mut *tx, id).await?;
             (job, "job.retried")
         }
         Action::Cancel => {

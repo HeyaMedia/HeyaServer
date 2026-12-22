@@ -26,7 +26,7 @@ pub(crate) struct Task {
 pub enum Command {
     /// Dispatch due schedules once, then exit.
     Once {
-        /// Evaluate work hours at this time. Used by tests.
+        /// Evaluate work windows at this time. Used by tests.
         #[arg(long, hide = true)]
         at: Option<crate::Timestamp>,
     },
@@ -203,7 +203,7 @@ async fn dispatch(pool: &PgPool, manual: Option<&str>, at: Option<crate::Timesta
     let jobs = Client::builder(pool.clone()).build()?;
     let count = tick(pool, &jobs, manual).await?.len();
     if manual.is_none() {
-        window::tick(pool, &jobs, at).await?;
+        window::tick(pool, at).await?;
     }
     ensure!(
         manual.is_none() || count == 1,
@@ -229,8 +229,8 @@ pub async fn run(pool: PgPool, stop: CancellationToken) -> Result<()> {
         if let Err(error) = tick(&pool, &jobs, None).await {
             tracing::error!(%error, "could not enqueue scheduled tasks");
         }
-        if let Err(error) = window::tick(&pool, &jobs, None).await {
-            tracing::error!(%error, "could not apply work hours");
+        if let Err(error) = window::tick(&pool, None).await {
+            tracing::error!(%error, "could not apply work windows");
         }
     }
 }
@@ -289,6 +289,21 @@ pub(crate) async fn tick_in(
         .bind(&name)
         .fetch_one(&mut **tx)
         .await?;
+        // A person does not wait behind a run that its window holds.
+        if busy && manual.is_some() {
+            let held: Option<i64> = sqlx::query_scalar(
+                "SELECT j.id FROM task_runs r JOIN river_job j ON j.id=r.job_key
+                 WHERE r.task=$1 AND r.library_id IS NULL AND r.finished_at IS NULL
+                   AND r.started_at IS NULL AND j.metadata ? 'window' LIMIT 1",
+            )
+            .bind(&name)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if let Some(id) = held {
+                window::request(&mut **tx, id).await?;
+                ids.push(id);
+            }
+        }
         if !busy {
             let inserted = jobs
                 .insert(Task { name: name.clone() })
@@ -307,6 +322,9 @@ pub(crate) async fn tick_in(
             .bind(manual.is_some())
             .execute(&mut **tx)
             .await?;
+            if manual.is_some() {
+                window::request(&mut **tx, inserted.id()).await?;
+            }
             ids.push(inserted.id());
         }
     }

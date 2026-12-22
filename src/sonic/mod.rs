@@ -1,3 +1,4 @@
+pub(crate) mod album;
 pub(crate) mod basics;
 mod dsp;
 mod inference;
@@ -94,7 +95,7 @@ pub async fn command(action: Command) -> Result<()> {
             crate::cli::json(&status(&pool).await?)
         }
         Command::Analyze { path } => {
-            let mut profile = analyze(&Volume::open_path(&path).await?).await?;
+            let mut profile = analyze(&Volume::open_path(&path).await?, false).await?;
             profile.details["dimensions"] = json!(profile.vector.len());
             profile.details["clap_embedding"] = json!(profile.clap);
             profile.details["fingerprint_words"] = json!(profile.fingerprint.len() / 4);
@@ -108,6 +109,7 @@ struct Profile {
     vector: Vec<f32>,
     clap: Vec<f32>,
     fingerprint: Vec<u8>,
+    meter: Option<mix::Meter>,
 }
 
 async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
@@ -146,7 +148,8 @@ fn complete_audio(duration: f64, bytes: usize) -> bool {
         && (bytes as f64 / 32_000.0 - duration.min(600.0)).abs() <= 0.1
 }
 
-async fn analyze(file: &File) -> Result<Profile> {
+/// `metered` skips the full-mix loudness pass when the song already has one.
+async fn analyze(file: &File, metered: bool) -> Result<Profile> {
     let input = file.input().await?;
     let (bytes, recovered) = match decode(&input, false).await? {
         Some(bytes) => (bytes, None),
@@ -198,12 +201,19 @@ async fn analyze(file: &File) -> Result<Profile> {
         dir,
     )
     .await?;
-    details["mix"] = json!(mix::measure(&input, recovered).await);
+    let meter = if metered {
+        None
+    } else {
+        let ms = recovered.map(|seconds| (seconds * 1000.0) as i64);
+        mix::measure(&input, recovered, ms, None).await
+    };
+    details["mix"] = json!(meter.as_ref().map(|meter| meter.mix));
     Ok(Profile {
         details,
         vector,
         clap,
         fingerprint,
+        meter,
     })
 }
 
