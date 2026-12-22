@@ -248,6 +248,12 @@ The server keeps a `ready` answer from the metadata service in memory for 1 hour
 
 These routes read the credits of available albums and tracks in granted libraries. A contributor does not need a local artist.
 
+Credits come from file tags, and from Heya Metadata for the recording and release IDs.
+The metadata worker reads one album at a time, in libraries with metadata lookups on.
+It saves these rows with the source `provider`, and reads each album again after one day.
+A tag or user credit for the same person and role takes its place.
+Works from tags replace the provider's works for a track.
+
 | Request | Answer |
 | --- | --- |
 | `GET /v1/music/credits` | `roles` with a `role` and `people` count, and the number of titled `works` |

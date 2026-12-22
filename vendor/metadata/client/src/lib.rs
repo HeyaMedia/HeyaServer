@@ -280,6 +280,10 @@ impl Client {
     pub async fn bulk(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
         get(self.http.post(self.url("catalog/bulk")).json(request)).await
     }
+    /// Credits of recordings and releases, by MusicBrainz ID.
+    pub async fn credits(&self, request: &CreditRequest) -> Result<CreditPage> {
+        get(self.http.post(self.url("catalog/credits")).json(request)).await
+    }
     pub async fn batch(&self, batch: &Batch) -> Result<Vec<BatchStatus>> {
         get(self.http.post(self.url("batch")).json(batch)).await
     }

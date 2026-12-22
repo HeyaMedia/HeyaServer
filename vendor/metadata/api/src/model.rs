@@ -422,3 +422,48 @@ pub struct Lyrics {
     pub plain_sha256: Option<String>,
     pub synced_sha256: Option<String>,
 }
+
+/// MusicBrainz IDs of the recordings and releases to read credits for.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CreditRequest {
+    pub recordings: Vec<Uuid>,
+    pub releases: Vec<Uuid>,
+}
+
+/// Credits by MusicBrainz ID. An ID with no credits is absent.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CreditPage {
+    pub recordings: BTreeMap<Uuid, RecordingCredits>,
+    /// Credits that apply to a whole release.
+    pub releases: BTreeMap<Uuid, Vec<ArtistRole>>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct RecordingCredits {
+    pub credits: Vec<ArtistRole>,
+    /// The works that the recording performs, with their writers.
+    pub works: Vec<PerformedWork>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PerformedWork {
+    pub id: Uuid,
+    pub title: String,
+    pub credits: Vec<ArtistRole>,
+}
+
+/// One MusicBrainz artist relationship.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ArtistRole {
+    /// The relationship type, such as `producer`, `instrument` or `composer`.
+    pub role: String,
+    /// Instruments, voices and qualifiers such as `guest`, as credited.
+    pub attributes: Vec<String>,
+    /// The name as credited on this relationship.
+    pub name: String,
+    /// The MusicBrainz artist ID.
+    pub artist: Uuid,
+}

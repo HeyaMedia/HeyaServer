@@ -1,5 +1,5 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
-use super::{Tx, acoustic, episodes, hierarchy, items, snapshots};
+use super::{Tx, acoustic, episodes, hierarchy, items, music_credits, snapshots};
 use anyhow::{Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
 use serde::Serialize;
@@ -26,6 +26,7 @@ pub(super) struct Consumer {
     /// Fingerprint work scans the unmatched tracks, so it runs less often.
     next_fingerprints: Option<std::time::Instant>,
     episode_lists: episodes::Fill,
+    music_credits: music_credits::Fill,
 }
 
 impl Consumer {
@@ -283,6 +284,7 @@ pub(super) async fn tick(
         state.next_fingerprints = Some(now + Duration::from_secs(pause));
     }
     episodes::pass(pool, client, &mut state.episode_lists).await?;
+    music_credits::pass(pool, client, &mut state.music_credits).await?;
     Ok(Report {
         busy: false,
         submitted,

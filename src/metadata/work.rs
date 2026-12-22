@@ -4,6 +4,11 @@ use heya_metadata_client::Error;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// Libraries that have metadata lookups on, as `l`.
+pub(super) const ACTIVE_LIBRARIES: &str = "libraries l
+    JOIN libraries_config cfg ON cfg.library_id=l.id AND cfg.library_path_id IS NULL
+      AND cfg.key='metadata_lookups' AND cfg.value='true' AND l.removed_at IS NULL";
+
 pub(super) const ACTIVE: &str = "JOIN entities e ON e.id=m.entity_id
     JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
     JOIN libraries_config cfg ON cfg.library_id=l.id AND cfg.library_path_id IS NULL

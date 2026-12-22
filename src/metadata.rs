@@ -8,6 +8,7 @@ mod episodes;
 mod evidence;
 mod hierarchy;
 mod items;
+mod music_credits;
 mod snapshots;
 mod storefront;
 mod sync;
