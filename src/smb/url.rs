@@ -188,8 +188,8 @@ mod tests {
     fn parses_hosts_ports_and_paths() {
         let cases = [
             (
-                "smb://192.168.10.10/storage",
-                location("192.168.10.10", 445, "storage", ""),
+                "smb://192.0.2.10/storage",
+                location("192.0.2.10", 445, "storage", ""),
             ),
             (
                 "SMB://NAS.Local:4450/Media/",
