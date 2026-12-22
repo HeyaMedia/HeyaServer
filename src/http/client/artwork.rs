@@ -1,4 +1,5 @@
 //! Serve authenticated artwork from the file inventory and catalog details.
+mod backdrops;
 mod cache;
 mod embedded;
 mod extras;
@@ -167,6 +168,8 @@ struct ItemQuery {
     v: Option<String>,
     /// A local extra of this movie or series, for the `still` role.
     extra: Option<Uuid>,
+    /// One picture of the backdrop list, for the `backdrop` role.
+    pick: Option<String>,
 }
 
 fn snap(width: u32) -> u32 {
@@ -232,27 +235,30 @@ pub(in crate::http) async fn remote_poster(
 }
 
 pub fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().merge(palette::routes()).api_route(
-        "/v1/items/{id}/artwork/{role}",
-        get_with(preview, |op| {
-            request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
-                .with(protected)
-                .id("itemArtwork")
-                .tag("Library")
-                .summary("Read a sized artwork preview from a granted library")
-                .response_with::<200, Bytes, _>(|r| {
-                    response_header(r, "ETag", "Entity tag for the returned preview.")
-                        .with(|r| media_types(r, &["image/webp"]))
-                        .description("Sized WebP image")
-                })
-                .response_with::<304, (), _>(|r| {
-                    response_header(r, "ETag", "Entity tag for the matching preview.")
-                        .description("The preview matches If-None-Match")
-                })
-                .response::<400, Json<Problem>>()
-                .response::<503, Json<Problem>>()
-        }),
-    )
+    ApiRouter::new()
+        .merge(palette::routes())
+        .merge(backdrops::routes())
+        .api_route(
+            "/v1/items/{id}/artwork/{role}",
+            get_with(preview, |op| {
+                request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
+                    .with(protected)
+                    .id("itemArtwork")
+                    .tag("Library")
+                    .summary("Read a sized artwork preview from a granted library")
+                    .response_with::<200, Bytes, _>(|r| {
+                        response_header(r, "ETag", "Entity tag for the returned preview.")
+                            .with(|r| media_types(r, &["image/webp"]))
+                            .description("Sized WebP image")
+                    })
+                    .response_with::<304, (), _>(|r| {
+                        response_header(r, "ETag", "Entity tag for the matching preview.")
+                            .description("The preview matches If-None-Match")
+                    })
+                    .response::<400, Json<Problem>>()
+                    .response::<503, Json<Problem>>()
+            }),
+        )
 }
 
 async fn preview(
@@ -267,6 +273,10 @@ async fn preview(
         .await?
         .ok_or_else(hidden)?;
     let found = match query.extra {
+        None if let Some(pick) = &query.pick => match role {
+            Role::Backdrop => backdrops::read(&pool, &item, id, pick, width).await?,
+            _ => None,
+        },
         None => image_for(&pool, &item, id, role, width).await?,
         Some(extra) if matches!(role, Role::Still) => {
             let series = match item.kind.as_str() {
