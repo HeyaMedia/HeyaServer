@@ -204,6 +204,85 @@ pub(crate) fn classify(kind: Kind, path: &Path) -> Option<(&'static str, Option<
     }
 }
 
+/// What the last scan saved. A network mount can report an unchanged file in
+/// another form, which must not read as a change.
+#[derive(Default)]
+pub(crate) struct Recorded {
+    paths: HashMap<String, Saved>,
+    stamps: HashMap<String, String>,
+    keys: HashMap<String, String>,
+    /// Current paths by folder and folded name.
+    spellings: HashMap<(String, String), String>,
+}
+
+pub(crate) struct Saved {
+    pub(crate) stamp: String,
+    pub(crate) object_key: Option<String>,
+    pub(crate) size_bytes: i64,
+    pub(crate) modified_ns: i64,
+    pub(crate) current: bool,
+}
+
+impl Recorded {
+    pub(crate) fn insert(&mut self, path: &str, saved: Saved) {
+        if let Some(portable) = volume::portable_stamp(&saved.stamp) {
+            self.stamps.insert(portable, saved.stamp.clone());
+        }
+        if let Some(key) = &saved.object_key
+            && let Some(portable) = volume::portable_key(key)
+        {
+            self.keys.insert(portable, key.clone());
+        }
+        if saved.current {
+            self.spellings.insert(spelling(path), path.to_owned());
+        }
+        self.paths.insert(path.to_owned(), saved);
+    }
+
+    // Keep the saved form of an unchanged observation. A moved file is found
+    // by its identity. A twinned name keeps its whole record, since the mount
+    // reports either twin. Under twinned folders it can also list another case.
+    fn apply(&self, file: &mut File, twinned: bool) {
+        if twinned
+            && !self
+                .paths
+                .get(&file.path)
+                .is_some_and(|saved| saved.current)
+            && let Some(path) = self.spellings.get(&spelling(&file.path))
+        {
+            file.path.clone_from(path);
+        }
+        let saved = self.paths.get(&file.path);
+        if twinned && let Some(saved) = saved.filter(|saved| saved.current) {
+            file.stamp.clone_from(&saved.stamp);
+            file.object_key.clone_from(&saved.object_key);
+            file.size_bytes = saved.size_bytes;
+            file.modified_ns = saved.modified_ns;
+            return;
+        }
+        if let Some(old) = saved
+            .map(|saved| &saved.stamp)
+            .filter(|old| volume::portable_stamp(old).as_ref() == Some(&file.stamp))
+            .or_else(|| self.stamps.get(&file.stamp))
+        {
+            file.stamp.clone_from(old);
+        }
+        if let Some(key) = &file.object_key
+            && let Some(old) = saved
+                .and_then(|saved| saved.object_key.as_ref())
+                .filter(|old| volume::portable_key(old).as_ref() == Some(key))
+                .or_else(|| self.keys.get(key))
+        {
+            file.object_key = Some(old.clone());
+        }
+    }
+}
+
+fn spelling(path: &str) -> (String, String) {
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    (folder.to_owned(), name.to_lowercase())
+}
+
 // The stamp identifies the observed version of the target. The object key
 // identifies the directory entry, since several files can link to one clip.
 fn observe_file(
@@ -241,10 +320,10 @@ fn walk_local(
     kind: Kind,
     cancelled: &CancellationToken,
     visited: &AtomicUsize,
-    mut observe: impl FnMut(File) -> Result<()>,
-) -> Result<()> {
+    mut observe: impl FnMut(File, bool) -> Result<()>,
+) -> Result<HashMap<String, SkipReason>> {
     let local = volume.native().context("expected local storage")?;
-    local.walk(
+    let twins = local.walk(
         cancelled,
         visited,
         visible,
@@ -254,16 +333,24 @@ fn walk_local(
                 .transpose()
         },
         |(path, class), linked| {
-            observe(observe_file(
+            let mut file = observe_file(
                 volume,
                 path,
                 &linked.target,
                 class,
                 &linked.entry,
                 &linked.stat,
-            )?)
+            )?;
+            if let Some(recorded) = local.recorded() {
+                recorded.apply(&mut file, linked.twinned);
+            }
+            observe(file, linked.twinned)
         },
-    )
+    )?;
+    twins
+        .iter()
+        .map(|path| Ok((relative_path(path)?, SkipReason::CaseCollision)))
+        .collect()
 }
 
 enum Observation {
@@ -520,6 +607,9 @@ async fn walk(
 pub(super) struct Snapshot {
     pub(super) files: Vec<File>,
     pub(super) skipped: HashMap<String, SkipReason>,
+    /// Twinned names on a mount that cannot tell them apart. Nothing under them
+    /// is compared between walks or marked missing.
+    pub(super) unstable: HashMap<String, SkipReason>,
     directories: Vec<DirectoryProof>,
 }
 
@@ -720,24 +810,54 @@ pub(super) fn bootstrap_churn(error: &anyhow::Error) -> bool {
 
 const ROOT_IDENTITY_KEY: &str = "scan_root_identity";
 
+// A network mount's identity is "local-net:device:proof". The device moves
+// between mounts, so the saved form leaves it out.
+fn root_proof(stable: &str) -> (String, Option<(&str, &str)>) {
+    match stable
+        .strip_prefix("local-net:")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        Some((device, proof)) => (format!("local-net:{proof}"), Some((device, proof))),
+        None => (stable.to_owned(), None),
+    }
+}
+
 pub(crate) async fn check_root_identity(
     conn: &mut sqlx::PgConnection,
     path_id: uuid::Uuid,
     stable: &str,
 ) -> Result<()> {
-    let identity = hex::encode(Sha256::digest(stable.as_bytes()));
+    let digest = |value: &str| hex::encode(Sha256::digest(value.as_bytes()));
     let saved: Option<String> = sqlx::query_scalar(
         "SELECT value FROM libraries_config WHERE library_path_id=$1 AND key=$2",
     )
     .bind(path_id)
     .bind(ROOT_IDENTITY_KEY)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    ensure!(
-        saved.is_none_or(|saved| saved == identity),
-        "library changed during scan. Root identity differs from the published inventory"
-    );
-    Ok(())
+    let Some(saved) = saved else { return Ok(()) };
+    let (canonical, network) = root_proof(stable);
+    if saved == digest(&canonical) {
+        return Ok(());
+    }
+    // An identity saved with its device. Stamps of that time still name it.
+    if let Some((device, proof)) = network {
+        let mut devices: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT split_part(content_stamp,':',1) FROM library_files
+             WHERE library_path_id=$1 AND content_stamp ~ '^[0-9]+:'",
+        )
+        .bind(path_id)
+        .fetch_all(conn)
+        .await?;
+        devices.push(device.to_owned());
+        if devices
+            .iter()
+            .any(|device| saved == digest(&format!("local:{device}:{proof}")))
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("library changed during scan. Root identity differs from the published inventory")
 }
 
 /// Publish the proof in the same transaction as the first observations.
@@ -749,7 +869,7 @@ pub(super) async fn save_root_identity(
 ) -> Result<()> {
     use crate::keys::{Key, Scope};
 
-    let identity = hex::encode(Sha256::digest(stable.as_bytes()));
+    let identity = hex::encode(Sha256::digest(root_proof(stable).0.as_bytes()));
     Key::lookup(Scope::Path, ROOT_IDENTITY_KEY)?.parse(&identity)?;
     sqlx::query(
         "INSERT INTO libraries_config (library_id,library_path_id,key,value)
@@ -887,9 +1007,10 @@ pub(super) async fn read(
         let (volume, cancelled) = (volume.clone(), cancelled.clone());
         return tokio::task::spawn_blocking(move || {
             let mut snapshot = Snapshot::default();
-            walk_local(&volume, kind, &cancelled, &visited, |file| {
+            let unstable = walk_local(&volume, kind, &cancelled, &visited, |file, _| {
                 snapshot.observe(Observation::File(file))
             })?;
+            snapshot.unstable = unstable;
             Ok(snapshot)
         })
         .await?;
@@ -913,11 +1034,20 @@ pub(super) async fn verify(
         let (volume, cancelled) = (volume.clone(), cancelled.clone());
         return tokio::task::spawn_blocking(move || {
             let mut check = Verifier::new(&snapshot);
-            walk_local(&volume, kind, &cancelled, &AtomicUsize::new(0), |file| {
-                check.check(Observation::File(file))?;
-                processed.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            })?;
+            walk_local(
+                &volume,
+                kind,
+                &cancelled,
+                &AtomicUsize::new(0),
+                |file, twinned| {
+                    if !twinned {
+                        check.check(Observation::File(file))?;
+                        let done = snapshot.files.len() - check.previous.len();
+                        processed.store(done, Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+            )?;
             check.finish()
         })
         .await?;
@@ -957,9 +1087,10 @@ impl<'a> Verifier<'a> {
         const CHANGED: &str = WALK_CHANGED;
         match item {
             Observation::File(file) => {
+                let unstable = &self.snapshot.unstable;
                 let before = self
                     .previous
-                    .next()
+                    .find(|before| !under_skipped(&before.path, unstable))
                     .with_context(|| format!("{CHANGED} (added {})", file.path))?;
                 if before != &file {
                     if before.path != file.path {
@@ -1006,7 +1137,9 @@ impl<'a> Verifier<'a> {
 
     fn finish(mut self) -> Result<()> {
         ensure!(
-            self.previous.next().is_none()
+            !self
+                .previous
+                .any(|before| !under_skipped(&before.path, &self.snapshot.unstable))
                 && self.directories.next().is_none()
                 && self.skipped == self.snapshot.skipped.len(),
             "{WALK_CHANGED}"

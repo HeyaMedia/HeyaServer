@@ -1,11 +1,12 @@
 //! Local directories, including shares that the operator mounts.
 use std::{
-    collections::{HashMap, hash_map::Entry as Slot},
+    cell::RefCell,
+    collections::{HashMap, HashSet, hash_map::Entry as Slot},
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::UNIX_EPOCH,
@@ -17,7 +18,11 @@ use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-use super::{Entry, Error, Handle, Identity, Kind, Opened, Remote, Stat};
+use super::{
+    Entry, Error, Handle, Identity, Kind, Opened, Remote, Stat,
+    mount::{self, Mount},
+};
+use crate::library::inventory::Recorded;
 
 #[cfg(unix)]
 const NS: i64 = 1_000_000_000;
@@ -27,6 +32,8 @@ pub(crate) struct Local {
     link_root: Option<PathBuf>,
     // Use the listing walk and a stable root identity, as network storage does.
     fixture: bool,
+    mount: OnceLock<Mount>,
+    recorded: Option<Arc<Recorded>>,
 }
 
 /// A file from the native walk. `entry` describes the name and `stat` its target.
@@ -34,6 +41,9 @@ pub(crate) struct Linked {
     pub(crate) target: PathBuf,
     pub(crate) entry: Stat,
     pub(crate) stat: Stat,
+    /// The name, or a folder above it, has a twin that differs only in case.
+    /// The mount reports either of them, so its attributes can move.
+    pub(crate) twinned: bool,
 }
 
 fn retry<T>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -110,6 +120,8 @@ impl Local {
             root,
             link_root,
             fixture: false,
+            mount: OnceLock::new(),
+            recorded: None,
         }
     }
 
@@ -119,7 +131,32 @@ impl Local {
             root: root.to_owned(),
             link_root: None,
             fixture: true,
+            mount: OnceLock::new(),
+            recorded: None,
         }
+    }
+
+    fn mount(&self) -> Mount {
+        *self.mount.get_or_init(|| mount::detect(&self.root))
+    }
+
+    pub(super) fn network(&self) -> bool {
+        self.mount().network
+    }
+
+    /// The same root, reading observations against what the last scan saved.
+    pub(super) fn recording(&self, recorded: Recorded) -> Self {
+        Self {
+            root: self.root.clone(),
+            link_root: self.link_root.clone(),
+            fixture: self.fixture,
+            mount: self.mount.clone(),
+            recorded: Some(Arc::new(recorded)),
+        }
+    }
+
+    pub(crate) fn recorded(&self) -> Option<&Recorded> {
+        self.recorded.as_deref()
     }
 
     fn resolve(&self, path: &Path) -> PathBuf {
@@ -154,39 +191,52 @@ impl Local {
         Ok(blocking(move || retry(|| stat(&fs::symlink_metadata(&path)?))).await?)
     }
 
-    // Keep ctime and the device. A changed inode or rewritten file is a new version.
+    // A network mount's stamp leaves out change time and the device.
     pub(super) fn stamp(&self, path: &Path, stat: &Stat) -> String {
         #[cfg(unix)]
-        {
-            let _ = path;
-            let changed = stat.changed_ns.unwrap_or_default();
-            format!(
-                "{}:{}:{}:{}:{}:{}",
-                stat.device.unwrap_or_default(),
+        if self.network() {
+            return mount::network_stamp(
                 stat.file_id.unwrap_or_default(),
-                changed.div_euclid(NS),
-                changed.rem_euclid(NS),
                 stat.size,
-                stat.modified_ns
-            )
+                stat.modified_ns,
+            );
         }
-        #[cfg(not(unix))]
-        format!("{}:{}:{}", path.display(), stat.size, stat.modified_ns)
+        full_stamp(path, stat)
     }
 
-    #[cfg(unix)]
-    pub(super) fn object_key(stat: &Stat) -> Option<String> {
-        Some(format!(
-            "{}:{}:{}",
-            stat.device?,
-            stat.file_id?,
-            stat.created_ns.unwrap_or_default()
-        ))
+    /// Whether the file still is the version a saved stamp describes. A network
+    /// stamp saved with change time and the device stays valid.
+    pub(super) fn matches(&self, target: &Path, stat: &Stat, saved: &str) -> bool {
+        let live = self.stamp(target, stat);
+        live == saved
+            || self.network() && mount::portable_stamp(saved).is_some_and(|saved| saved == live)
     }
 
-    #[cfg(not(unix))]
-    pub(super) fn object_key(_: &Stat) -> Option<String> {
-        None
+    /// Whether this name, or a folder above it, has a twin that differs only in
+    /// case. Opening either one serves whichever the mount picked.
+    pub(super) async fn twinned(&self, path: &Path) -> Result<bool, Error> {
+        if !self.mount().folds {
+            return Ok(false);
+        }
+        let (mut dir, path) = (self.root.clone(), path.to_owned());
+        Ok(blocking(move || {
+            for name in path.components() {
+                if twins(&dir)?.contains(&folded(name.as_os_str())) {
+                    return Ok(true);
+                }
+                dir.push(name);
+            }
+            Ok(false)
+        })
+        .await?)
+    }
+
+    pub(super) fn object_key(&self, stat: &Stat) -> Option<String> {
+        let key = entry_key(stat)?;
+        if self.network() {
+            return mount::portable_key(&key).or(Some(key));
+        }
+        Some(key)
     }
 
     pub(super) async fn identity(&self) -> Result<Identity, Error> {
@@ -196,10 +246,14 @@ impl Local {
                 "library root is offline or changed",
             )));
         }
-        let generation = self.stamp(&self.root, &stat);
+        let generation = full_stamp(&self.root, &stat);
         let device = stat.device.unwrap_or_default();
         let stable = match (stat.file_id.filter(|&id| id != 0), stat.created_ns) {
             (Some(id), _) if self.fixture => format!("local:{device}:{id}"),
+            // `check_root_identity` saves this without the device.
+            (Some(id), Some(birth)) if birth > 0 && self.network() => {
+                format!("local-net:{device}:{id}:{birth}")
+            }
             (Some(id), Some(birth)) if birth > 0 => format!("local:{device}:{id}:{birth}"),
             // Without a birth time a replaced directory looks like a changed one.
             _ => format!("local:{device}:strict:{generation}"),
@@ -229,6 +283,8 @@ impl Local {
 
     /// Walk the tree in name order without following directory links. Only
     /// names `wanted` selects are resolved. Links may point into the link root.
+    /// Returns every spelling of the names that have a twin differing only in
+    /// case, on a mount that cannot tell them apart.
     pub(crate) fn walk<T>(
         &self,
         cancelled: &CancellationToken,
@@ -236,7 +292,7 @@ impl Local {
         visible: impl Fn(&OsStr) -> bool,
         mut wanted: impl FnMut(&Path) -> Result<Option<T>>,
         mut observe: impl FnMut(T, Linked) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         let root = &self.root;
         ensure!(
             root.is_dir() && root.canonicalize()? == *root,
@@ -245,18 +301,43 @@ impl Local {
         // A mount that ignores case, such as a macOS SMB mount of a server
         // that does not, lists both "Album" and "ALBUM" and opens one folder
         // for both. Take the first spelling; the other would change under us.
+        let folds = self.mount().folds;
         let mut spellings = HashMap::new();
+        let mut listings = HashMap::<PathBuf, HashSet<String>>::new();
+        let found = RefCell::new(HashSet::<PathBuf>::new());
+        let under_twin = |path: &Path| {
+            let found = found.borrow();
+            !found.is_empty() && path.ancestors().any(|path| found.contains(path))
+        };
         for item in WalkDir::new(root)
             .follow_links(false)
             .follow_root_links(false)
             .sort_by_file_name()
             .into_iter()
             .filter_entry(|e| {
-                e.depth() == 0 || visible(e.file_name()) && !alias(&mut spellings, e.path())
+                if e.depth() == 0 {
+                    return true;
+                }
+                if !visible(e.file_name()) {
+                    return false;
+                }
+                if folds && let Some(parent) = e.path().parent() {
+                    // A listing that fails here fails again in the walk.
+                    let twice = listings
+                        .entry(parent.to_owned())
+                        .or_insert_with(|| twins(parent).unwrap_or_default());
+                    if twice.contains(&folded(e.file_name())) {
+                        found.borrow_mut().insert(e.path().to_owned());
+                    }
+                }
+                !alias(&mut spellings, e.path(), folds)
             })
         {
             ensure!(!cancelled.is_cancelled(), "library scan cancelled");
-            let item = item.context("incomplete directory walk")?;
+            let item = match item {
+                Err(error) if error.path().is_some_and(under_twin) => continue,
+                item => item.context("incomplete directory walk")?,
+            };
             visited.fetch_add(1, Ordering::Relaxed);
             if item.file_type().is_dir() {
                 continue;
@@ -265,11 +346,16 @@ impl Local {
             let Some(value) = wanted(relative)? else {
                 continue;
             };
-            let entry_meta = item.metadata()?;
-            let target = item
-                .path()
-                .canonicalize()
-                .with_context(|| format!("resolve {}", relative.display()))?;
+            let twinned = under_twin(item.path());
+            let resolved = item.metadata().map_err(io::Error::from).and_then(|entry| {
+                let target = item.path().canonicalize()?;
+                let followed = entry.is_symlink().then(|| target.metadata()).transpose()?;
+                Ok((entry, target, followed))
+            });
+            let (entry_meta, target, followed) = match resolved {
+                Err(error) if twinned && error.kind() == io::ErrorKind::NotFound => continue,
+                resolved => resolved.with_context(|| format!("resolve {}", relative.display()))?,
+            };
             ensure!(
                 target.starts_with(root)
                     || self
@@ -280,10 +366,9 @@ impl Local {
                 relative.display()
             );
             let entry = stat(&entry_meta)?;
-            let stat = if entry_meta.is_symlink() {
-                stat(&target.metadata()?)?
-            } else {
-                entry
+            let stat = match followed {
+                Some(meta) => stat(&meta)?,
+                None => entry,
             };
             observe(
                 value,
@@ -291,16 +376,73 @@ impl Local {
                     target,
                     entry,
                     stat,
+                    twinned,
                 },
             )?;
         }
-        Ok(())
+        found
+            .into_inner()
+            .into_iter()
+            .map(|path| Ok(path.strip_prefix(root)?.to_owned()))
+            .collect()
     }
+}
+
+// Keep ctime and the device. A changed inode or rewritten file is a new version.
+fn full_stamp(path: &Path, stat: &Stat) -> String {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        let changed = stat.changed_ns.unwrap_or_default();
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            stat.device.unwrap_or_default(),
+            stat.file_id.unwrap_or_default(),
+            changed.div_euclid(NS),
+            changed.rem_euclid(NS),
+            stat.size,
+            stat.modified_ns
+        )
+    }
+    #[cfg(not(unix))]
+    format!("{}:{}:{}", path.display(), stat.size, stat.modified_ns)
+}
+
+#[cfg(unix)]
+fn entry_key(stat: &Stat) -> Option<String> {
+    Some(format!(
+        "{}:{}:{}",
+        stat.device?,
+        stat.file_id?,
+        stat.created_ns.unwrap_or_default()
+    ))
+}
+
+#[cfg(not(unix))]
+fn entry_key(_: &Stat) -> Option<String> {
+    None
+}
+
+fn folded(name: &OsStr) -> String {
+    name.to_string_lossy().to_lowercase()
+}
+
+// The folded names that a directory lists more than once.
+fn twins(dir: &Path) -> io::Result<HashSet<String>> {
+    let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
+    for entry in retry(|| fs::read_dir(dir))? {
+        let name = folded(&entry?.file_name());
+        if !seen.insert(name.clone()) {
+            twice.insert(name);
+        }
+    }
+    Ok(twice)
 }
 
 // True when this path only differs in case from an earlier one and names the
 // same file. Storage that keeps both spellings apart gives them their own inode.
-fn alias(spellings: &mut HashMap<String, PathBuf>, path: &Path) -> bool {
+// A mount that folds case opens one file for both, whatever it reports.
+fn alias(spellings: &mut HashMap<String, PathBuf>, path: &Path, folds: bool) -> bool {
     match spellings.entry(path.to_string_lossy().to_lowercase()) {
         Slot::Vacant(slot) => {
             slot.insert(path.to_owned());
@@ -309,9 +451,9 @@ fn alias(spellings: &mut HashMap<String, PathBuf>, path: &Path) -> bool {
         Slot::Occupied(slot) => {
             let id = |path: &Path| {
                 let stat = stat(&fs::symlink_metadata(path).ok()?).ok()?;
-                Local::object_key(&stat)
+                entry_key(&stat)
             };
-            let same = id(path).is_some_and(|this| id(slot.get()) == Some(this));
+            let same = folds || id(path).is_some_and(|this| id(slot.get()) == Some(this));
             if same {
                 tracing::debug!(path = %path.display(), "skipped a second spelling of a name");
             }
@@ -342,7 +484,7 @@ impl Remote for Local {
     }
 
     fn object_key(&self, stat: &Stat) -> Option<String> {
-        Local::object_key(stat)
+        Local::object_key(self, stat)
     }
 
     fn identity(&self) -> BoxFuture<'_, Result<Identity, Error>> {

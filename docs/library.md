@@ -42,7 +42,7 @@ It recognizes an unambiguous move with matching size and modification time.
 Ambiguous hard links retain their path identities.
 An atomic replacement at an occupied path receives a new file ID.
 On other platforms, file identity follows the path.
-The scanner checks size, modification time and, on Unix, the target device, inode and change time.
+The scanner checks size, modification time and, on Unix, the target device, inode and change time. On a mounted network share (SMB, NFS, AFP or WebDAV), it checks only the inode, size and modification time, because the server can change the other two without changing the file. If such a mount ignores case but lists two names that differ only in case, the scanner keeps the saved record for them, and opening either name serves the file that the mount returns.
 It reuses probe results for unchanged targets, including failed media probes.
 Use `--reprobe` to refresh these results.
 Inventory collects filenames, relative paths, types, file identities, sizes, and timestamps.

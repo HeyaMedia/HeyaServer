@@ -3,6 +3,7 @@
 mod cache;
 mod local;
 mod loopback;
+mod mount;
 pub(crate) mod paths;
 mod share;
 
@@ -28,6 +29,7 @@ use uuid::Uuid;
 
 pub(crate) use crate::smb::Purpose;
 pub(crate) use local::Local;
+pub(crate) use mount::{portable_key, portable_stamp};
 
 /// Where a library keeps its files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
@@ -370,8 +372,22 @@ impl Volume {
     /// The identity of a directory entry. Several entries can link to one target.
     pub(crate) fn object_key(&self, stat: &Stat) -> Option<String> {
         match self {
-            Self::Local(_) => Local::object_key(stat),
+            Self::Local(local) => local.object_key(stat),
             Self::Remote(remote) => remote.object_key(stat),
+        }
+    }
+
+    /// Read a network mount against what the last scan saved, so that a new
+    /// change time or device does not read as a change.
+    pub(crate) fn recording(
+        &self,
+        recorded: impl FnOnce() -> crate::library::inventory::Recorded,
+    ) -> Self {
+        match self {
+            Self::Local(local) if local.network() => {
+                Self::Local(Arc::new(local.recording(recorded())))
+            }
+            other => other.clone(),
         }
     }
 
@@ -395,7 +411,17 @@ impl Volume {
                 (reader, path.to_owned(), stat)
             }
         };
-        if stat.kind != Kind::File || self.stamp(&target, &stat) != stamp {
+        if stat.kind != Kind::File {
+            return Err(Error::Changed);
+        }
+        let unchanged = match self {
+            // Twins that differ only in case share one name here. Serve either.
+            Self::Local(local) => {
+                local.matches(&target, &stat, stamp) || local.twinned(path).await?
+            }
+            Self::Remote(remote) => remote.stamp(&target, &stat) == stamp,
+        };
+        if !unchanged {
             return Err(Error::Changed);
         }
         Ok(File {

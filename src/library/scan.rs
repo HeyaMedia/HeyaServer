@@ -372,6 +372,26 @@ async fn previous(conn: &mut PgConnection, path_id: Uuid) -> Result<HashMap<Stri
     Ok(previous)
 }
 
+fn recorded(prior: &HashMap<String, Previous>) -> inventory::Recorded {
+    let mut recorded = inventory::Recorded::default();
+    // Current rows last, so that they win over a missing row of the same file.
+    let mut rows: Vec<_> = prior.values().collect();
+    rows.sort_unstable_by_key(|row| (row.current(), &row.path));
+    for row in rows {
+        recorded.insert(
+            &row.path,
+            inventory::Saved {
+                stamp: row.stamp.clone(),
+                object_key: row.object_key.clone(),
+                size_bytes: row.size_bytes,
+                modified_ns: row.modified_at.timestamp_nanos_opt().unwrap_or_default(),
+                current: row.current(),
+            },
+        );
+    }
+    recorded
+}
+
 /// Publish fully observed new paths while the rest of the walk is outstanding.
 /// Moves, replacements and absences are resolved only from a complete snapshot.
 pub(super) struct Progressive<'a> {
@@ -502,6 +522,7 @@ async fn scan_path(
         None
     };
     let prior = previous(conn, root.id).await?;
+    let volume = &volume.recording(|| recorded(&prior));
     let existing = prior
         .values()
         .any(|f| f.current() && matches!(f.class.as_str(), "primary" | "extra"));
@@ -559,13 +580,18 @@ async fn scan_path(
     for file in &snapshot.files {
         index.insert(&file.path, &file.stamp, file.class, file.asset);
     }
+    let seen: HashSet<_> = snapshot.files.iter().map(|file| &file.path).collect();
     let mut old_assets = companions::Index::default();
     let mut old: Vec<_> = prior.values().filter(|row| row.current()).collect();
     old.sort_unstable_by_key(|row| &row.path);
     for row in old {
         if let Some((class, asset)) = inventory::classify(library.kind, Path::new(&row.path)) {
             old_assets.insert(&row.path, &row.stamp, class, asset);
-            if inventory::under_skipped(&row.path, &snapshot.skipped) {
+            // A second spelling is not observed. Its saved row stays in use.
+            if inventory::under_skipped(&row.path, &snapshot.skipped)
+                || inventory::under_skipped(&row.path, &snapshot.unstable)
+                    && !seen.contains(&row.path)
+            {
                 index.insert(&row.path, &row.stamp, class, asset);
             }
         }
@@ -634,6 +660,7 @@ async fn scan_path(
     let changed_before = report.changed();
     report.files += snapshot.files.len();
     report.skipped_names += snapshot.skipped.len();
+    report.ambiguous_names += snapshot.unstable.len();
     report.ambiguous_names += snapshot
         .skipped
         .values()
@@ -728,6 +755,7 @@ async fn scan_path(
                 && !observed.contains(row.path.as_str())
                 && !moved_ids.contains(&row.id)
                 && !inventory::under_skipped(&row.path, &snapshot.skipped)
+                && !inventory::under_skipped(&row.path, &snapshot.unstable)
         })
         .map(|row| row.id)
         .collect();
@@ -878,6 +906,7 @@ fn find_moves(
                 || before.size_bytes != file.size_bytes
                 || before.modified_at != inventory::modified_at(file.modified_ns)
                 || inventory::under_skipped(&before.path, &snapshot.skipped)
+                || inventory::under_skipped(&before.path, &snapshot.unstable)
             {
                 return None;
             }
