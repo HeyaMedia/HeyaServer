@@ -211,6 +211,17 @@ impl Job {
     }
 
     pub async fn lock(&self, tx: &mut Tx<'_>) -> sqlx::Result<bool> {
+        // A scan locks the library before its entities. Keep that order.
+        let library = sqlx::query(
+            "SELECT l.id FROM libraries l JOIN entities e ON e.library_id=l.id
+             WHERE e.id=$1 AND l.removed_at IS NULL FOR SHARE OF l",
+        )
+        .bind(self.id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if library.is_none() {
+            return Ok(false);
+        }
         // Catalog publication also locks the entity before changing its evidence.
         let entity = sqlx::query_scalar::<_, Uuid>(
             "SELECT e.id FROM entities e JOIN libraries l ON l.id=e.library_id

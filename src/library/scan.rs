@@ -467,24 +467,19 @@ impl Progressive<'_> {
             if changes.is_empty() {
                 continue;
             }
-            let mut tx = conn.begin().await?;
-            lock_library(&mut tx, library.id).await?;
-            write_changes(&mut tx, library.id, self.path_id, &changes).await?;
-            write_companions(&mut tx, library, self.path_id, &changes, companions).await?;
-            add_counts(&mut tx, self.run_id, changes.len(), 0, 0).await?;
-            deferred::schedule(self.pool, &mut tx, library.id).await?;
-            if let Some(root) = root {
-                tokio::time::timeout(Duration::from_secs(3), root.clone().confirm())
-                    .await
-                    .context("library root unavailable")??;
-                inventory::save_root_identity(&mut tx, library.id, self.path_id, &root.identity)
-                    .await?;
-            } else if let Some((volume, identity)) = &self.local_root {
-                confirm_local(volume, identity).await?;
-                inventory::save_root_identity(&mut tx, library.id, self.path_id, identity).await?;
+            // The matcher can meet this write. A collision undoes all of it.
+            let mut tries = 1;
+            while let Err(error) = self
+                .write_chunk(conn, library, &changes, companions, root)
+                .await
+            {
+                if tries == WRITE_TRIES || !collided(&error) {
+                    return Err(error);
+                }
+                tracing::info!(%error, tries, "scan write will be repeated");
+                tokio::time::sleep(Duration::from_millis(200 * tries)).await;
+                tries += 1;
             }
-            ensure!(!self.cancelled.is_cancelled(), "library scan cancelled");
-            tx.commit().await?;
             for change in changes {
                 self.ready
                     .insert(change.file.path.clone(), change.file.stamp.clone());
@@ -494,6 +489,35 @@ impl Progressive<'_> {
                 self.published.insert(change.id);
             }
         }
+        Ok(())
+    }
+
+    async fn write_chunk(
+        &self,
+        conn: &mut PgConnection,
+        library: &Library,
+        changes: &[Change<'_>],
+        companions: &companions::Index<'_>,
+        root: Option<&Arc<inventory::BootstrapRoot>>,
+    ) -> Result<()> {
+        let mut tx = conn.begin().await?;
+        lock_library(&mut tx, library.id).await?;
+        write_changes(&mut tx, library.id, self.path_id, changes).await?;
+        write_companions(&mut tx, library, self.path_id, changes, companions).await?;
+        add_counts(&mut tx, self.run_id, changes.len(), 0, 0).await?;
+        deferred::schedule(self.pool, &mut tx, library.id).await?;
+        if let Some(root) = root {
+            tokio::time::timeout(Duration::from_secs(3), root.clone().confirm())
+                .await
+                .context("library root unavailable")??;
+            inventory::save_root_identity(&mut tx, library.id, self.path_id, &root.identity)
+                .await?;
+        } else if let Some((volume, identity)) = &self.local_root {
+            confirm_local(volume, identity).await?;
+            inventory::save_root_identity(&mut tx, library.id, self.path_id, identity).await?;
+        }
+        ensure!(!self.cancelled.is_cancelled(), "library scan cancelled");
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -855,6 +879,17 @@ async fn confirm_local(volume: &Volume, expected: &str) -> Result<()> {
         "library changed during scan. Root identity changed"
     );
     Ok(())
+}
+
+const WRITE_TRIES: u64 = 10;
+
+/// Whether the database stopped a transaction because it met another one.
+fn collided(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|error| error.as_database_error())
+        .and_then(|error| error.code())
+        .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01"))
 }
 
 pub(super) async fn lock_library(conn: &mut PgConnection, id: Uuid) -> Result<()> {
