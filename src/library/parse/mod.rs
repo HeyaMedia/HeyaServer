@@ -17,18 +17,18 @@ pub type Sidecars = HashMap<String, Hints>;
 #[derive(Debug, Default, Serialize)]
 pub struct Entry {
     pub title: String,
-    year: Option<i32>,
-    creator: Option<String>,
-    album: Option<String>,
-    artist: Option<String>,
-    disc: Option<i32>,
-    track: Option<i32>,
-    part: Option<i32>,
-    season: Option<i32>,
-    episodes: Vec<i32>,
-    absolute: Option<i32>,
-    episode_title: Option<String>,
-    ids: Ids,
+    pub(in crate::library) year: Option<i32>,
+    pub(in crate::library) creator: Option<String>,
+    pub(in crate::library) album: Option<String>,
+    pub(in crate::library) artist: Option<String>,
+    pub(in crate::library) disc: Option<i32>,
+    pub(in crate::library) track: Option<i32>,
+    pub(in crate::library) part: Option<i32>,
+    pub(in crate::library) season: Option<i32>,
+    pub(in crate::library) episodes: Vec<i32>,
+    pub(in crate::library) absolute: Option<i32>,
+    pub(in crate::library) episode_title: Option<String>,
+    pub(in crate::library) ids: Ids,
 }
 
 fn pattern(value: &str) -> Regex {
@@ -166,21 +166,71 @@ fn generic(title: &str) -> bool {
 }
 
 fn series_folder(path: &Path) -> Option<&str> {
-    path.ancestors()
-        .skip(1)
-        .map(name)
-        .find(|folder| !generic(dated(folder).0))
+    path.ancestors().skip(1).map(name).find(|folder| {
+        let (title, year) = dated(folder);
+        if !generic(title) {
+            return true;
+        }
+        // A bare number or Extras usually names a container. A dated series
+        // folder can also be the title, subject to independent file evidence.
+        let key = title_key(title);
+        year.is_some()
+            && (key == "extras" || (!key.is_empty() && key.bytes().all(|c| c.is_ascii_digit())))
+    })
+}
+
+fn confirmed_series_name(path: &Path, file: Option<&(String, Option<i32>)>, entry: &Entry) -> bool {
+    let (Some(folder), Some((file_title, file_year))) = (series_folder(path), file) else {
+        return false;
+    };
+    let (title, year) = dated(folder);
+    year.is_some()
+        && year == *file_year
+        && equal_title(title, file_title)
+        && equal_title(title, &entry.title)
 }
 
 const CONFLICT: &str = "sidecar_conflict";
 const WEAK: &str = "sidecar_unverified";
+
+// Plex and Kodi may append a premiere year to a series name. Only remove
+// an exact trailing qualifier corroborated by the independent path year.
+fn series_title(value: &str, year: Option<i32>) -> &str {
+    let Some(year) = year else { return value };
+    value
+        .trim()
+        .strip_suffix(&format!(" ({year})"))
+        .unwrap_or(value)
+}
+
+fn episode_series_matches(entry: &Entry, title: &str) -> bool {
+    let show = series_title(title, entry.year);
+    let local = series_title(&entry.title, entry.year);
+    if equal_title(show, local) {
+        return true;
+    }
+    // Episode NFOs sometimes omit a region retained on the parent. Only
+    // accept this within a dated, externally identified series.
+    entry.year.is_some()
+        && !entry.ids.is_empty()
+        && [" (US)", " (UK)", " (AU)", " (CA)"].iter().any(|suffix| {
+            local
+                .strip_suffix(suffix)
+                .is_some_and(|name| equal_title(name, show))
+        })
+}
 
 fn title_matches(hints: &Hints, name: &str) -> bool {
     !generic(name)
         && [&hints.title, &hints.original_title]
             .into_iter()
             .flatten()
-            .any(|title| equal_title(title, name))
+            .any(|title| {
+                equal_title(title, name)
+                    || (hints.kind == "tvshow"
+                        && hints.year.is_some()
+                        && equal_title(series_title(title, hints.year), name))
+            })
 }
 
 fn dates_disagree(first: Option<i32>, second: Option<i32>) -> bool {
@@ -250,10 +300,18 @@ fn video_hints(
 
 fn apply_video(entry: &mut Entry, hints: &Hints) {
     if let Some(title) = &hints.title {
-        entry.title.clone_from(title);
+        if hints.kind == "tvshow" && equal_title(series_title(title, entry.year), &entry.title) {
+            entry.title = series_title(title, entry.year).to_owned();
+        } else {
+            entry.title.clone_from(title);
+        }
     }
     entry.year = entry.year.or(hints.year);
     entry.ids.extend(hints.ids.clone());
+}
+
+fn episodes_in_file(entry: &Entry) -> usize {
+    entry.episodes.len().max(entry.absolute.as_slice().len())
 }
 
 fn episode_hints(entry: &Entry, hints: &Hints) -> Result<(), &'static str> {
@@ -262,7 +320,7 @@ fn episode_hints(entry: &Entry, hints: &Hints) -> Result<(), &'static str> {
         || hints
             .show_title
             .as_ref()
-            .is_some_and(|title| !equal_title(title, &entry.title))
+            .is_some_and(|title| !episode_series_matches(entry, title))
     {
         return Err(CONFLICT);
     }
@@ -271,7 +329,9 @@ fn episode_hints(entry: &Entry, hints: &Hints) -> Result<(), &'static str> {
     } else {
         &entry.episodes
     };
-    if hints.episodes.iter().any(|n| !episodes.contains(n)) {
+    if hints.episodes.iter().any(|n| !episodes.contains(n))
+        || (hints.episodes.len() > 1 && hints.episodes.len() != episodes.len())
+    {
         return Err(CONFLICT);
     }
     if hints.episodes.is_empty() || (entry.season.is_some() && hints.season.is_none()) {
@@ -428,7 +488,20 @@ pub fn identify(
             ];
             let checked = sources.map(|hints| {
                 hints.map(|hints| {
-                    let allowed = video_hints(entry, folder, hints, "tvshow").and_then(|()| {
+                    let mut allowed = video_hints(entry, folder, hints, "tvshow");
+                    // A dated numeric title such as 24 can agree in all three
+                    // places. Never override a year, kind or ID conflict.
+                    if allowed == Err(WEAK)
+                        && generic(&entry.title)
+                        && confirmed_series_name(path, file_series.as_ref(), entry)
+                        && [&hints.title, &hints.original_title]
+                            .into_iter()
+                            .flatten()
+                            .any(|title| equal_title(title, &entry.title))
+                    {
+                        allowed = Ok(());
+                    }
+                    let allowed = allowed.and_then(|()| {
                         let Some((title, year)) = &file_series else {
                             return Ok(());
                         };
@@ -445,6 +518,33 @@ pub fn identify(
                 })
             });
             for (hints, allowed) in checked.into_iter().flatten() {
+                // A second series file may list a different premiere year or
+                // omit the region. Ignore that file, including its extra IDs,
+                // only when the path and a verified source agree independently.
+                if allowed.is_err()
+                    && hints.kind == "tvshow"
+                    && confirmed_series_name(path, file_series.as_ref(), entry)
+                    && !ids_disagree(&entry.ids, hints)
+                    && entry
+                        .year
+                        .zip(hints.year)
+                        .is_some_and(|(a, b)| a.abs_diff(b) <= 1)
+                    && hints.title.as_deref().is_some_and(|title| {
+                        episode_series_matches(entry, title) || title_matches(hints, &entry.title)
+                    })
+                    && checked.iter().flatten().any(|(other, result)| {
+                        result.is_ok()
+                            && !ids_disagree(&other.ids, hints)
+                            && hints
+                                .ids
+                                .iter()
+                                .filter(|(k, v)| other.ids.get(*k) == Some(*v))
+                                .count()
+                                >= 2
+                    })
+                {
+                    continue;
+                }
                 if allowed.is_ok() && !ids_disagree(&entry.ids, hints) {
                     apply_video(entry, hints);
                 } else {
@@ -453,7 +553,7 @@ pub fn identify(
             }
             if let Some(hints) = own {
                 let allowed = episode_hints(entry, hints);
-                if allowed.is_ok() {
+                if allowed.is_ok() && episodes_in_file(entry) == 1 && hints.title.is_some() {
                     entry.episode_title.clone_from(&hints.title);
                 }
                 review(allowed);
@@ -465,6 +565,9 @@ pub fn identify(
             }
         }
         Kind::Music => {
+            if let (Some(parsed), Some(data)) = (&path_track, probe) {
+                music::complete_legacy(entry, parsed, data);
+            }
             for (kind, hints) in [
                 ("artist", nearby(sidecars, path, "artist.nfo")),
                 ("album", nearby(sidecars, path, "album.nfo")),
@@ -493,7 +596,9 @@ pub fn identify(
         }
     }
     if entry.title.trim().is_empty()
-        || (matches!(kind, Kind::Tv | Kind::Anime) && generic(&entry.title))
+        || (matches!(kind, Kind::Tv | Kind::Anime)
+            && generic(&entry.title)
+            && !confirmed_series_name(path, file_series.as_ref(), entry))
     {
         return (None, issue.or(Some("unrecognized_name")));
     }

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Legacy, Source, invalid};
+use super::{Source, invalid, state::Cursor};
 use crate::http::{ApiError, client::display::ReaderFormat};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, JsonSchema)]
@@ -13,7 +13,7 @@ pub(in crate::http::client) struct Locator {
     progression: f64,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize)]
 pub(super) struct Saved {
     pub file: Uuid,
     pub locator: Option<Locator>,
@@ -36,11 +36,42 @@ impl Place {
     pub fn active(&self) -> bool {
         self.position > 0 || self.locator.as_ref().is_some_and(|l| l.progression > 0.0)
     }
+
+    pub fn into_cursor(self, file: Uuid) -> Result<Cursor, ApiError> {
+        let (position, unit, page) = if self.unit == "chapter" {
+            (
+                (self.fraction.unwrap_or_default() * 100.0).ceil() as i64,
+                "percent",
+                None,
+            )
+        } else {
+            (
+                self.position,
+                "page",
+                Some(i32::try_from(self.position).map_err(|_| invalid())?),
+            )
+        };
+        let (spine_item, progression) = match self.locator {
+            Some(locator) => (Some(locator.href), Some(locator.progression as f32)),
+            None => (None, None),
+        };
+        Ok(Cursor {
+            position,
+            position_unit: unit.into(),
+            finished: self.finished,
+            reading_file_id: Some(file),
+            reading_spine_item: spine_item,
+            reading_page: page,
+            reading_progression: progression,
+            audiobook_chapter_id: None,
+        })
+    }
 }
 
 impl<'a> Book<'a> {
-    pub fn select(sources: &'a [Source]) -> Option<Self> {
-        sources.iter().find_map(|source| {
+    pub fn select(sources: &'a [Source], preferred: Option<Uuid>) -> Option<Self> {
+        let preferred = preferred.and_then(|id| sources.iter().find(|source| source.id == id));
+        preferred.into_iter().chain(sources).find_map(|source| {
             let format = ReaderFormat::select(source.size_bytes, &source.probe)?;
             Some(Self { source, format })
         })
@@ -57,14 +88,6 @@ impl<'a> Book<'a> {
             .unwrap_or_default()
     }
 
-    fn sections(&self) -> Option<i64> {
-        if self.spine().is_empty() {
-            self.source.probe["sections"].as_i64().filter(|&n| n > 0)
-        } else {
-            Some(self.spine().len() as i64)
-        }
-    }
-
     fn default_unit(&self) -> &'static str {
         match self.format {
             ReaderFormat::Epub => "chapter",
@@ -72,36 +95,27 @@ impl<'a> Book<'a> {
         }
     }
 
-    fn place(
-        &self,
-        position: i64,
-        unit: &'static str,
-        finished: bool,
-        locator: Option<Locator>,
-    ) -> Place {
+    fn place(&self, position: i64, finished: bool, locator: Option<Locator>) -> Place {
+        let unit = self.default_unit();
         let fraction = if finished {
             Some(1.0)
-        } else if unit == "chapter" && !self.spine().is_empty() {
+        } else if let Some(locator) = &locator {
             let weight = |section: &Value| section["chars"].as_u64().unwrap_or(1) as f64;
             let index = position as usize;
             let total: f64 = self.spine().iter().map(weight).sum();
             let prefix: f64 = self.spine().iter().take(index).map(weight).sum();
             let section = self.spine().get(index).map_or(0.0, weight);
-            let within = locator.as_ref().map_or(0.0, |l| l.progression);
-            Some(if total > 0.0 {
-                ((prefix + within * section) / total).clamp(0.0, 1.0)
+            let fraction = if total > 0.0 {
+                (prefix + locator.progression * section) / total
             } else {
-                (position as f64 + within) / self.spine().len() as f64
-            })
+                (position as f64 + locator.progression) / self.spine().len() as f64
+            };
+            Some(fraction.clamp(0.0, 1.0))
         } else if position == 0 {
             Some(0.0)
         } else {
-            match unit {
-                "page" => self.pages(),
-                "chapter" => self.sections(),
-                _ => None,
-            }
-            .map(|total| (position as f64 / total as f64).min(1.0))
+            self.pages()
+                .map(|total| (position as f64 / total as f64).min(1.0))
         };
         Place {
             position,
@@ -112,6 +126,25 @@ impl<'a> Book<'a> {
         }
     }
 
+    fn character_locator(&self, position: i64) -> Option<(i64, Locator)> {
+        let mut remaining = u64::try_from(position).ok()?;
+        let lengths: Vec<_> = self
+            .spine()
+            .iter()
+            .map(|section| section["chars"].as_u64())
+            .collect::<Option<_>>()?;
+        let last = lengths.iter().rposition(|&length| length > 0)?;
+        for (index, length) in lengths.into_iter().enumerate() {
+            if remaining < length || (index == last && remaining == length) {
+                let href = self.spine()[index]["href"].as_str()?.to_owned();
+                let progression = remaining as f64 / length as f64;
+                return Some((index as i64, Locator { href, progression }));
+            }
+            remaining = remaining.checked_sub(length)?;
+        }
+        None
+    }
+
     pub fn validate(
         &self,
         position: i64,
@@ -119,31 +152,29 @@ impl<'a> Book<'a> {
         finished: bool,
         locator: Option<Locator>,
     ) -> Result<Place, ApiError> {
-        if unit == "character" && locator.is_none() {
-            return Ok(self.place(position, "character", finished, None));
+        if unit == "character" && locator.is_none() && matches!(self.format, ReaderFormat::Epub) {
+            let (index, locator) = self.character_locator(position).ok_or_else(invalid)?;
+            return Ok(self.place(index, finished, Some(locator)));
         }
-        let expected = self.default_unit();
-        if unit != expected {
+        if position < 0 || unit != self.default_unit() {
             return Err(invalid());
         }
         let locator = match self.format {
             ReaderFormat::Epub => {
-                if self.sections().is_some_and(|total| position >= total) {
-                    return Err(invalid());
-                }
                 let href = self
                     .spine()
                     .get(position as usize)
-                    .and_then(|section| section["href"].as_str());
+                    .and_then(|section| section["href"].as_str())
+                    .filter(|href| !href.is_empty())
+                    .ok_or_else(invalid)?;
                 match locator {
                     Some(locator)
-                        if href == Some(locator.href.as_str())
-                            && (0.0..=1.0).contains(&locator.progression) =>
+                        if href == locator.href && (0.0..=1.0).contains(&locator.progression) =>
                     {
                         Some(locator)
                     }
                     Some(_) => return Err(invalid()),
-                    None => href.map(|href| Locator {
+                    None => Some(Locator {
                         href: href.into(),
                         progression: 0.0,
                     }),
@@ -156,35 +187,35 @@ impl<'a> Book<'a> {
                 None
             }
         };
-        Ok(self.place(position, expected, finished, locator))
+        Ok(self.place(position, finished, locator))
     }
 
-    pub fn project(&self, prior: Option<&Legacy>, saved: Option<&Saved>) -> Place {
-        if let Some(prior) =
-            prior.filter(|_| saved.is_none_or(|saved| saved.file == self.source.id))
-        {
+    pub fn project(
+        &self,
+        position: Option<i64>,
+        unit: Option<&str>,
+        finished: bool,
+        saved: Option<&Saved>,
+    ) -> Place {
+        if saved.is_none_or(|saved| saved.file == self.source.id) {
             let locator = saved.and_then(|saved| saved.locator.clone());
-            let position = locator
+            let index = locator
                 .as_ref()
                 .and_then(|locator| {
-                    let mut sections = self.spine().iter();
-                    if sections
-                        .nth(prior.position as usize)
-                        .is_some_and(|s| s["href"] == locator.href)
-                    {
-                        Some(prior.position)
-                    } else {
-                        self.spine()
-                            .iter()
-                            .position(|section| section["href"] == locator.href)
-                            .map(|p| p as i64)
-                    }
+                    self.spine()
+                        .iter()
+                        .position(|section| section["href"] == locator.href)
                 })
-                .unwrap_or(prior.position);
-            if let Ok(place) = self.validate(position, &prior.unit, prior.finished, locator) {
+                .map(|index| index as i64);
+            if let Some(position) = index.or(position.filter(|_| unit == Some("page")))
+                && let Ok(place) = self.validate(position, self.default_unit(), finished, locator)
+            {
                 return place;
             }
+            if finished && saved.is_none() {
+                return self.place(0, true, None);
+            }
         }
-        self.place(0, self.default_unit(), false, None)
+        self.place(0, false, None)
     }
 }

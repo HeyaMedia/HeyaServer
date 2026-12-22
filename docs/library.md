@@ -1,14 +1,14 @@
 # Library scanning and backend checklist
 
-The scanner records files on local disks and SMB shares before it reads media or sidecar contents.
+The scanner records files through the library's [storage](#storage) before it reads media or sidecar contents.
 River processes the saved changes and publishes the local catalog.
 Each library can opt into shared metadata lookups, filesystem notifications, and scheduled scans.
 
 ## Contract
 
-Run these commands from the Heya project root or `v3/`.
+Run these commands from the Heya project root.
 The development commands use the local `heya` database.
-Paths in `make cli` resolve from `v3/`.
+Paths in `make cli` resolve from the Heya project root.
 Use absolute paths for other libraries.
 
 | Command | Result |
@@ -16,6 +16,7 @@ Use absolute paths for other libraries.
 | `make backend-test` | Runs the server and scanner tests in isolation |
 | `make backend-fixtures` | Applies local migrations and scans all eight fixture directories |
 | `make cli ARGS='library add Foreign movies /media/Foreign'` | Registers an existing directory under a unique name |
+| `make cli ARGS='library add TV tv smb://nas/storage/TV'` | Registers a directory in a [saved SMB share](smb-servers.md) |
 | `make cli ARGS='library scan movies'` | Publishes the inventory and finishes processing this library before returning |
 | `make cli ARGS='library scan movies --queue'` | Returns the River inventory job ID |
 | `make cli ARGS='library scan movies --verify'` | Checks a short sample from each distinct audio or video source with FFmpeg |
@@ -23,6 +24,7 @@ Use absolute paths for other libraries.
 | `make cli ARGS='library list'` | Shows registered paths and the last successful report |
 | `make cli ARGS='library files movies --review'` | Lists unresolved names, unreadable media, and sidecars that need review |
 | `make cli ARGS='library files movies --missing'` | Includes missing files in the inventory |
+| `make cli ARGS='library remove Foreign'` | Asks for the name, then [removes the library](#remove-a-library). Media files stay on disk |
 
 Use the [status endpoint](http://127.0.0.1:3070/stats) to verify totals without exposing local paths.
 
@@ -43,15 +45,27 @@ The scanner checks size, modification time and, on Unix, the target device, inod
 It reuses probe results for unchanged targets, including failed media probes.
 Use `--reprobe` to refresh these results.
 Inventory collects filenames, relative paths, types, file identities, sizes, and timestamps.
-Queued scans can save verified additions and changes before the full walk ends.
-SMB scans verify a subtree at a time. Local scans verify batches against the first walk.
-The scanner queues each batch for processing. Unchanged files keep their saved observations and inspection results.
+Queued scans save verified additions before the full walk ends.
+Network storage scans verify a subtree at a time. Local scans verify batches against the first walk.
+Unchanged files keep their saved observations and inspection results.
 Moves, replacements, restorations, and missing files use the complete verified inventory.
 
-The `library_processing` queue uses one active River job per library.
-PostgreSQL stores the file work, its inventory generation, and its retry state.
-A worker reads at most 64 work records per batch and runs one inspector at a time for that library.
-The service can process two libraries in parallel.
+### From discovery to playback
+
+`library_scan` records file information without reading media contents.
+A graceful worker shutdown returns unfinished work to River. An administrator can cancel a scan to stop it.
+PostgreSQL stores pending files, their inventory generation and retry state.
+Two workers share the `library_processing` queue.
+
+| Job | Work |
+| --- | --- |
+| `library_process` | Reads sidecar hints first. Inspects up to 64 files per batch, with up to three concurrent reads when idle database connections are available. |
+| `library_identify` | Publishes up to 128 movies, TV or anime files per batch using paths and saved hints. Waits for each file’s pending sidecars. |
+| `library_probe` | Runs an explicitly requested batch of media probes with a file limit. |
+
+A video can appear in the catalog before inspection finishes. Starting playback can trigger a probe for that file.
+Music and books wait for inspection because embedded tags can change the match.
+For video and audio, one `ffprobe` call reads streams, tags and chapters together.
 The worker checks the source before and after each read.
 It applies results only to the same committed file identity and generation.
 
@@ -64,11 +78,115 @@ Entries with identity hints can wait until the worker has those hints.
 The client refreshes affected pages through [live events](subtitles-and-events.md#live-events).
 Synchronous and explicitly limited scans keep the complete inventory before processing.
 
+### Prepare playback and artwork
+
+The worker prepares media in small batches after inspection. Playback can also compute missing results when a queue is paused.
+
+| Task | River job | Queue | Result |
+| --- | --- | --- | --- |
+| `keyframes` | `video_keyframes` | `video_preparation` | Seek boundaries for video that the server can copy |
+| `trickplay` | `video_trickplay` | `video_preparation` | JPEG frames for the seek bar, normally ten seconds apart |
+| `loudness` | `track_loudness` | `audio_preparation` | Original mix loudness and true peak for a music file |
+| `fingerprint` | `track_fingerprint` | `audio_preparation` | Local Chromaprint fingerprint of up to 120 seconds of audio |
+| `artwork` | `artwork_warm` | `artwork` | The [artwork](artwork.md) sizes used by cards and detail pages |
+
+Use `heya library prepare NAME TASK --limit 16` to queue a batch from a library.
+Pass `--after UUID` with the returned `after` value to continue. A batch contains at most 128 items.
+Use `--item UUID` for one file. For artwork, use the catalog entity UUID.
+Add `--now` with `--item` to run the task immediately. The CLI and worker must share the same `HEYA_DATA_DIR`.
+
+The automatic dispatcher checks for work every 15 seconds. Each queue has one worker per process.
+The dispatcher submits up to eight items per task per pass and stops when the queue has 32 outstanding jobs.
+Music measurements run independently of Sonic model inference. Fingerprints stay on the media server.
+Artwork uses the same provider restrictions and local fallbacks as the authenticated artwork endpoint.
+
+By default, the worker prepares local video libraries and videos selected for playback, including SMB files.
+Set `HEYA_VIDEO_PREPARE=all` on the worker to include unplayed SMB videos in the automatic pass.
+Both video tasks can read the entire source. Use `--item` or `--limit` to prepare a smaller batch first.
+`HEYA_VIDEO_CACHE_BYTES` limits generated seek indexes and preview frames under `HEYA_DATA_DIR/video`. The default is 5 GiB.
+When space runs out, Heya removes the oldest generated files. It leaves library files untouched.
+
+### Storage
+
+Each library reads its files through one storage volume. The `storage` column selects it.
+
+| Storage | Root |
+| --- | --- |
+| `local` | A directory on this host |
+| `smb` | A directory in a saved SMB share, read through the Heya client |
+| `mount` | A library from the removed mount support. Heya never reads it. See [SMB libraries](smb.md). |
+
+A share that you mount yourself is local storage. Heya does not check the mount.
+
+A volume lists directories, reads file attributes, opens files and reports a root identity.
+Each file read checks the scanned stamp first. A changed file returns `rescan_required`.
+An unreachable network root returns `service_unavailable`. A scan retries it with backoff.
+A missing file is a change, not an outage.
+
+Local libraries keep the native walk, link roots and file identities described above.
+Network libraries are listed one directory at a time. Their scans skip symbolic links and names that differ only by letter case.
+Network storage defines its own stamps from attributes that the server keeps, such as the file ID, size and modification time.
+
+FFmpeg and FFprobe read local files by path.
+They read network files from a private HTTP server on `127.0.0.1` with a random port.
+Each URL names one checked file under a random token. The token stops working when the FFmpeg run that uses it ends.
+The server supports byte ranges and limits concurrent transfers. It has no sessions, credentials or public routes.
+Set `HEYA_LIBRARY_TEST_REMOTE=1` only in tests. It reads local libraries as network storage.
+
+### Add an SMB library
+
+An SMB library reads a directory in a share that an administrator saved.
+
+1. Save the share as an [SMB server](smb-servers.md).
+2. Register the directory by URL: `make cli ARGS='library add TV tv smb://nas/storage/TV'`.
+3. Enable scheduled scans: `make cli ARGS='library configure TV --scheduled true'`.
+
+The administration API accepts the same URL in `root_path`.
+Heya matches the URL to a saved server by host, port and share name. Share names compare without case.
+The path must be a directory, not a link. Heya checks it through the scan connection before it saves the library.
+The library stores the canonical URL in `root_path`. Encoded and plain spellings of one directory give the same URL.
+
+SMB libraries have no link root and no filesystem watch. Use scheduled or manual scans.
+Scans and deferred processing use the scan connection of the share.
+File delivery, playback, loopback input and Sonic analysis use the playback connection.
+Stamps use the file ID, size and modification time. Heya does not use the change time.
+The root identity is the host, share, volume serial number and file ID of the library directory.
+Deferred processing stops when that identity differs from the identity of the last published scan.
+RAR, 7z and tar comic archives need a local path. On SMB storage they get an inspection error.
+
+### Resume a network inventory
+
+Scans of network storage save checkpoints. The default window contains 64 top-level entries.
+Use `--batch-size` for a different window. Local libraries reject this option.
+Each group reads up to four branches. The scanner updates progress after each group.
+Heya verifies and saves each top-level file or directory as a named checkpoint. A directory checkpoint includes its subtree.
+The scanner publishes the complete inventory in one transaction.
+
+```sh
+heya library scan Foreign --batch-size 128 --probe-limit 0
+```
+
+Run the same command after an interruption.
+Heya observes each saved subtree again and reuses a matching checkpoint.
+It checks the root identity, the top-level listing and the directory generations in each subtree before publication.
+An added or renamed subtree enters the next pass. Changes within a subtree requeue that subtree.
+The scanner attempts at most four reconciliation passes. If the tree keeps changing, rerun the command.
+During an outage, the scanner retries with backoff and waits up to one hour per interrupted branch.
+
+Confirm the root before you restart after a root replacement. The restart option discards the saved checkpoints and keeps the published inventory.
+
+```sh
+heya library scan Foreign --batch-size 128 --restart-bootstrap
+```
+
+The worker checks the saved root identity before processing and publication.
+Run `make database-test` to check [scan resume](../src/library/bootstrap/resume_tests.rs) with a synthetic tree and disposable PostgreSQL.
+
 ### Recover a scan
 
 1. Open **Libraries** and select the library.
 2. Compare **Scan history** with the last successful inventory.
-3. If the root is unreachable, restore the registered folder or [SMB mount](smb.md#recovery).
+3. If the root is unreachable, restore the registered folder or network share.
 4. If files changed during the scan, wait for the transfer to finish.
 5. If the attempt stopped, scan again after you confirm the root.
 6. Check the pending, retrying and failed file counts separately.
@@ -81,7 +199,7 @@ A missing path with a different file identity receives a new file ID when it ret
 
 ### Review matches
 
-Migration `0006_library_review.sql` depends on `0002_metadata_recovery.sql`. Both remain pending until integration.
+Run `heya migrate` to apply metadata recovery and library review in dependency order.
 The original lookup list remains available without the review schema.
 
 1. Open **Metadata** and select one library, or select **Issues** in the library details.
@@ -126,6 +244,25 @@ Only `--write` creates an NFO file named after the item UUID.
 The exporter checks the XML with the importer, synchronizes a temporary file and publishes it without replacing an existing destination.
 It rejects SMB libraries, conflicting files and pending replacements. It never writes beside media or schedules an import.
 If the destination exists, keep the file and inspect it before choosing another private export directory.
+
+### Remove a library
+
+`heya library remove NAME` and `DELETE /v1/admin/libraries/{id}` use the same removal.
+The command asks you to type the library name. Scripts pass `--yes`.
+Both refuse while a scan or inventory holds the library. The API returns `409` with `scan_active`.
+
+One transaction deletes the library row and every local record about its media:
+
+- Files, items, the browse index, progress, markers, file tickets, review state, scan history and grants.
+- Profile entries anchored to its items, such as saved titles, reactions and bookmarks. Each changed section gets a new revision, so devices sync.
+- Metadata bindings, and snapshots that no other binding uses.
+- Sonic profiles of files that no other library contains, and their search rows.
+- Queued scan, processing, marker and Sonic jobs, and recent progress undo records.
+
+After the commit, Heya deletes the artwork folders of the library's top-level items.
+The hourly cleanup removes any folder that a request recreated.
+Item IDs inside playlists, named lists and the play queue stay. Reads hide members that no longer resolve.
+The command prints the counts as JSON. The audit log records the removal without an actor.
 
 ### Adjacent files
 
@@ -199,6 +336,7 @@ It reads at most 4 MiB per archive metadata document.
 The worker checks watch settings every five seconds.
 It waits for two quiet seconds after filesystem events before queuing a scan.
 A scheduled scan covers missed notifications on network shares.
+SMB libraries have no filesystem watch. Use scheduled or manual scans for them.
 Only libraries with `scheduled` enabled participate in the `library_scan` schedule.
 The default schedule runs at minute 37 of each hour in UTC after you resume it.
 
@@ -282,15 +420,15 @@ A source that changed after inventory needs a fresh observation.
 The scheduler and filesystem watch can supply that observation.
 A synchronous inspector failure returns an error after inventory publication and leaves the work queued.
 A worker restart resumes saved processing through River.
-If no primary media remains, check the mount before using `--allow-empty`.
+If no primary media remains, check the library root before using `--allow-empty`.
 A successful scan marks absent files as missing.
 A file that returns at the same path recovers its ID.
 A move across filesystems or an ambiguous rename can appear as a missing file and a new file.
 
 ## Measure inventory and processing
 
-Run `make backend-inventory` from `v3/` to create 8,000 empty movie files in a temporary directory.
-The [benchmark](../tests/inventory_scale.py) runs against disposable PostgreSQL.
+Run `make backend-inventory` from the Heya project root to create 8,000 empty movie files in a temporary directory.
+The [benchmark](../tests/service/inventory_scale.rs) runs against disposable PostgreSQL.
 It pauses processing and measures initial inventory, an unchanged scan, then an edit, move, removal and addition.
 All three scans share one pending processing job. The benchmark then resumes the worker and measures publication.
 It also checks an unchanged scan and one addition after the queue drains.
@@ -318,10 +456,14 @@ The [backend roadmap](roadmap.md) tracks the remaining server work.
 ## Source
 
 - [Scanner commands and worker](../src/library/mod.rs)
+- [Library storage and the loopback input](../src/library/volume.rs)
+- [SMB storage](../src/library/volume/share.rs)
+- [Storage migration](../migrations/0005_library_storage.sql)
+- [Storage tests](../tests/service/storage.rs)
 - [Inventory and catalog schema](../migrations/0001_heya.sql)
 - [River processing and retries](../src/library/deferred.rs)
 - [Fixture and recovery tests](../tests/library.py)
 - [Scanner pipeline tests](../tests/scanner.py)
-- [Client tests](../tests/client.py)
-- [Metadata integration test](../tests/enrichment.py) · `make backend-enrichment` from `v3/`
-- [Network share test](../tests/share.py) · `make backend-share` from `v3/` on macOS with OrbStack
+- [Client tests](../tests/service/client.rs)
+- Run `make backend-enrichment` from the Heya project root to test the scanner handoff between both services.
+- [Network share test](../tests/service/share.rs) · `make backend-share` from the Heya project root on macOS with OrbStack

@@ -1,0 +1,603 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use heya_metadata_client::api::{Discovery, Hints};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::keys::{Key, Scope};
+
+use super::super::{Kind, books::Evidence, parse::Entry, sidecar::Ids};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Layout {
+    Movie,
+    Series { anime: bool },
+    Season { number: i32 },
+    Episode { number: i32 },
+    Artist,
+    Album,
+    Track { disc: i32, number: Option<i32> },
+    Book,
+    Audiobook,
+}
+
+impl Layout {
+    pub(super) fn kind(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Series { .. } => "series",
+            Self::Season { .. } => "season",
+            Self::Episode { .. } => "episode",
+            Self::Artist => "artist",
+            Self::Album => "album",
+            Self::Track { .. } => "track",
+            Self::Book => "book",
+            Self::Audiobook => "audiobook",
+        }
+    }
+
+    pub(super) fn depth(self) -> usize {
+        match self {
+            Self::Season { .. } | Self::Album => 1,
+            Self::Episode { .. } | Self::Track { .. } => 2,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn hierarchy_number(self) -> Option<i32> {
+        match self {
+            Self::Season { number } | Self::Episode { number } => Some(number),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Link {
+    pub file_id: Uuid,
+    pub part: i32,
+    pub edition: Option<String>,
+}
+
+pub(super) struct Item {
+    pub layout: Layout,
+    pub parent: Option<String>,
+    pub title: String,
+    pub year: Option<i32>,
+    pub context: String,
+    pub authors: Vec<String>,
+    pub narrators: Vec<String>,
+    pub details: BTreeMap<String, String>,
+    pub absolute: Option<i32>,
+    pub sources: BTreeSet<Uuid>,
+    pub links: Vec<Link>,
+    pub performer: Option<String>,
+    artist_hint: Option<String>,
+    book_evidence: Option<Box<Discovery>>,
+}
+
+#[derive(Default)]
+pub(super) struct Plan(pub BTreeMap<String, Item>);
+
+pub(super) fn sort_title(title: &str) -> String {
+    let mut lower = title.to_lowercase();
+    lower.truncate(lower.floor_char_boundary(2_500));
+    lower
+}
+
+fn key(kind: Layout, parent: Option<&str>, fields: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for value in [kind.kind(), parent.unwrap_or_default()]
+        .into_iter()
+        .chain(fields.iter().copied())
+    {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
+pub(super) fn season_key(series: &str, season: Option<i32>) -> String {
+    key(
+        Layout::Season {
+            number: season.unwrap_or(0),
+        },
+        Some(series),
+        &[&season.map(|n| n.to_string()).unwrap_or_default()],
+    )
+}
+
+pub(super) fn episode_key(season: &str, number: i32) -> String {
+    key(
+        Layout::Episode { number },
+        Some(season),
+        &[&number.to_string()],
+    )
+}
+
+fn details(ids: &Ids, mapping: &[(&str, &str)]) -> BTreeMap<String, String> {
+    mapping
+        .iter()
+        .filter_map(|&(from, to)| {
+            let value = ids.get(from)?;
+            Key::lookup(Scope::Entity, to).ok()?.parse(value).ok()?;
+            Some((to.to_owned(), value.clone()))
+        })
+        .collect()
+}
+
+fn video_details(entry: &Entry) -> BTreeMap<String, String> {
+    details(
+        &entry.ids,
+        &[
+            ("tmdb", "tmdb"),
+            ("imdb", "imdb"),
+            ("tvdb", "tvdb"),
+            ("tvmaze", "tvmaze"),
+            ("anidb", "anidb"),
+        ],
+    )
+}
+
+fn book_details(item: &mut Item, entry: &Entry, probe: Option<&Value>) -> BTreeMap<String, String> {
+    let id_mapping = [
+        ("isbn", "isbn"),
+        ("openlibrary", "openlibrary"),
+        ("asin", "asin"),
+    ];
+    let Some(probe) = probe else {
+        return details(&entry.ids, &id_mapping);
+    };
+    let audio_data;
+    let data = if item.layout == Layout::Audiobook {
+        let mut audio_probe = probe["book"].as_object().cloned().unwrap_or_default();
+        for name in ["album", "albumartist", "date"] {
+            if let Some(value) = probe["music"]["tags"][name].get(0) {
+                audio_probe.insert(name.to_owned(), value.clone());
+            }
+        }
+        audio_data = Value::Object(audio_probe);
+        &audio_data
+    } else {
+        probe
+    };
+    let mut evidence = Evidence::new(item.layout.kind());
+    evidence.observe(
+        &item.title,
+        entry.creator.as_deref(),
+        entry.year,
+        &entry.ids,
+        data,
+    );
+    item.book_evidence = evidence.discovery().map(|mut evidence| {
+        evidence.upstream = false;
+        Box::new(evidence)
+    });
+    let mut result = item
+        .book_evidence
+        .as_ref()
+        .map(|discovery| details(&discovery.ids, &id_mapping))
+        .unwrap_or_else(|| details(&entry.ids, &id_mapping));
+    // Persist the same edition evidence the scanner used. The worker
+    // reconstructs the request after the file inspection transaction ends.
+    if let Some(hints) = item.book_evidence.as_ref().and_then(|d| d.hints.as_ref()) {
+        if hints.book_conflict {
+            result.insert("book_conflict".into(), "true".into());
+        }
+        if let Some(book) = &hints.book {
+            for (key, value) in [
+                ("book_edition", &book.edition),
+                ("book_published", &book.published),
+                ("openlibrary_work", &book.openlibrary_work),
+            ] {
+                if let Some(value) = value {
+                    result.insert(key.into(), value.clone());
+                }
+            }
+        }
+    }
+    if let Some(text) = data["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 16_384 && !s.contains('\0'))
+    {
+        result.insert("overview".into(), text.to_owned());
+    }
+    for key in ["language", "publisher", "pages"] {
+        let value = match &data[key] {
+            Value::String(value) => value.clone(),
+            Value::Number(value) if key == "pages" => value.to_string(),
+            _ => continue,
+        };
+        if Key::lookup(Scope::Entity, key)
+            .and_then(|key| key.parse(&value))
+            .is_ok()
+        {
+            result.insert(key.to_owned(), value);
+        }
+    }
+    if item.authors.is_empty() {
+        for name in data["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(16)
+        {
+            let name = name.trim();
+            if !name.is_empty()
+                && !name.contains('\0')
+                && !item.authors.iter().any(|author| author == name)
+            {
+                item.authors.push(name.to_owned());
+            }
+        }
+        if item.authors.is_empty()
+            && let Some(name) = data["author"]
+                .as_str()
+                .or_else(|| data["albumartist"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+        {
+            item.authors.push(name.to_owned());
+        }
+        item.context = item.authors.join(" ");
+    }
+    if item.layout == Layout::Audiobook
+        && let Some(name) = data["narrator"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+    {
+        item.narrators.push(name.to_owned());
+    }
+    result
+}
+
+fn identity(
+    layout: Layout,
+    parent: Option<&str>,
+    ids: &BTreeMap<String, String>,
+    names: &[&str],
+    fallback: &[&str],
+) -> String {
+    for name in names {
+        if let Some(value) = ids.get(*name) {
+            return key(layout, parent, &["provider", name, value]);
+        }
+    }
+    key(layout, parent, fallback)
+}
+
+fn edition_label(path: &str) -> Option<String> {
+    let file_name = path.rsplit('/').next()?;
+    let (_, tag) = file_name
+        .rsplit_once("{edition-")
+        .or_else(|| path.rsplit_once("{edition-"))?;
+    let (label, _) = tag.split_once('}')?;
+    let label = label.trim();
+    (!label.is_empty() && label.len() <= 512).then(|| label.to_owned())
+}
+
+impl Item {
+    fn new(layout: Layout, parent: Option<String>, title: &str) -> Self {
+        Self {
+            layout,
+            parent,
+            title: title.trim().to_owned(),
+            year: None,
+            context: String::new(),
+            authors: Vec::new(),
+            narrators: Vec::new(),
+            details: BTreeMap::new(),
+            absolute: None,
+            sources: BTreeSet::new(),
+            links: Vec::new(),
+            performer: None,
+            artist_hint: None,
+            book_evidence: None,
+        }
+    }
+
+    pub(super) fn discovery(&self) -> Option<Discovery> {
+        let kind = match self.layout {
+            Layout::Book | Layout::Audiobook => return self.book_evidence.as_deref().cloned(),
+            Layout::Season { .. } | Layout::Episode { .. } => return None,
+            Layout::Series { anime: true } => "anime",
+            Layout::Series { anime: false } => "tv",
+            Layout::Track { .. } => "recording",
+            Layout::Album if self.details.contains_key("musicbrainz") => "release_group",
+            Layout::Album => "release",
+            _ => self.layout.kind(),
+        };
+        let mut ids = self.details.clone();
+        if let Some(release) = ids.remove("musicbrainz_release")
+            && kind == "release"
+        {
+            ids.insert("musicbrainz".into(), release);
+        }
+        crate::metadata::scope_series_ids(kind, &mut ids);
+        ids.retain(|_, value| value.len() <= 128);
+        if ids.is_empty() && matches!(self.layout, Layout::Album | Layout::Track { .. }) {
+            return None;
+        }
+        let query = (ids.is_empty() && self.title.len() <= 256).then(|| self.title.clone());
+        if ids.is_empty() && query.is_none() {
+            return None;
+        }
+        let hints = self
+            .artist_hint
+            .as_ref()
+            .filter(|artist| artist.len() <= 256)
+            .map(|artist| Hints {
+                artist: Some(artist.clone()),
+                ..Default::default()
+            });
+        Some(Discovery {
+            kind: kind.to_owned(),
+            ids,
+            query,
+            year: self.year,
+            language: Some("en-US".to_owned()),
+            upstream: false,
+            hints,
+        })
+    }
+}
+
+impl Plan {
+    fn add(&mut self, key: String, candidate: Item, file: Uuid) {
+        let item = self.0.entry(key).or_insert_with(|| {
+            let mut item = Item::new(candidate.layout, candidate.parent.clone(), &candidate.title);
+            item.context.clone_from(&candidate.context);
+            item
+        });
+        item.sources.insert(file);
+        item.year = item
+            .year
+            .or(candidate.year.filter(|n| (1..=9999).contains(n)));
+        if item.authors.is_empty() {
+            item.authors = candidate.authors;
+        }
+        if item.narrators.is_empty() {
+            item.narrators = candidate.narrators;
+        }
+        item.performer = item.performer.take().or(candidate.performer);
+        item.artist_hint = item.artist_hint.take().or(candidate.artist_hint);
+        if let Some(evidence) = candidate.book_evidence {
+            if let Some(saved) = &mut item.book_evidence {
+                let conflict = evidence.hints.as_ref().is_some_and(|h| h.book_conflict)
+                    || evidence.ids.iter().any(|(key, value)| {
+                        saved.ids.get(key).is_some_and(|previous| previous != value)
+                    })
+                    || [
+                        "book_edition",
+                        "book_published",
+                        "openlibrary_work",
+                        "language",
+                        "publisher",
+                    ]
+                    .iter()
+                    .any(|key| {
+                        item.details
+                            .get(*key)
+                            .zip(candidate.details.get(*key))
+                            .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+                    });
+                if conflict {
+                    item.details.insert("book_conflict".into(), "true".into());
+                    if let Some(hints) = &mut saved.hints {
+                        hints.book_conflict = true;
+                    }
+                }
+                for (key, value) in evidence.ids {
+                    saved.ids.entry(key).or_insert(value);
+                }
+            } else {
+                item.book_evidence = Some(evidence);
+            }
+        }
+        if let Some(number) = candidate.absolute {
+            item.absolute = Some(
+                item.absolute
+                    .map_or(number, |old| if old == number { old } else { 0 }),
+            );
+        }
+        for (key, value) in candidate.details {
+            item.details.entry(key).or_insert(value);
+        }
+        item.links.extend(candidate.links);
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        kind: Kind,
+        file: Uuid,
+        path: &str,
+        entry: &Entry,
+        probe: Option<&Value>,
+    ) {
+        let part = entry.part.filter(|n| *n > 0);
+        let edition = (kind == Kind::Movies)
+            .then(|| edition_label(path))
+            .flatten();
+        let link = Link {
+            file_id: file,
+            part: part.unwrap_or(1),
+            edition,
+        };
+        let title = entry.title.trim();
+        if title.is_empty() {
+            return;
+        }
+        let title_key = title.to_lowercase();
+        let year = entry.year.map(|year| year.to_string()).unwrap_or_default();
+        let creator = entry
+            .creator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match kind {
+            Kind::Movies | Kind::Books | Kind::Audiobooks => {
+                let layout = match kind {
+                    Kind::Movies => Layout::Movie,
+                    Kind::Books => Layout::Book,
+                    _ => Layout::Audiobook,
+                };
+                let mut item = Item::new(layout, None, title);
+                item.year = entry.year;
+                let namespace = match layout {
+                    Layout::Movie if part.is_none() && link.edition.is_none() => file.to_string(),
+                    _ => creator.unwrap_or_default().to_lowercase(),
+                };
+                item.details = if layout == Layout::Movie {
+                    video_details(entry)
+                } else {
+                    item.authors.extend(creator.map(str::to_owned));
+                    item.context = creator.unwrap_or_default().to_owned();
+                    book_details(&mut item, entry, probe)
+                };
+                let item_key = identity(
+                    layout,
+                    None,
+                    &item.details,
+                    &["tmdb", "imdb"],
+                    &[&title_key, &year, &namespace],
+                );
+                item.links.push(link);
+                self.add(item_key, item, file);
+            }
+            Kind::Music => {
+                let Some(creator) = creator else { return };
+                let artist_key = key(Layout::Artist, None, &[&creator.to_lowercase()]);
+                let mut artist = Item::new(Layout::Artist, None, creator);
+                artist.details = details(
+                    &entry.ids,
+                    &[
+                        ("musicbrainz_artist", "musicbrainz"),
+                        ("itunes_artist", "apple"),
+                    ],
+                );
+                self.add(artist_key.clone(), artist, file);
+
+                let album_title = entry
+                    .album
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(title);
+                let mut album = Item::new(Layout::Album, Some(artist_key.clone()), album_title);
+                album.year = entry.year;
+                album.context = creator.to_owned();
+                album.artist_hint = Some(creator.to_owned());
+                album.details = details(
+                    &entry.ids,
+                    &[
+                        ("musicbrainz_release_group", "musicbrainz"),
+                        ("musicbrainz_album", "musicbrainz_release"),
+                        ("itunes_album", "apple"),
+                    ],
+                );
+                let album_key = identity(
+                    Layout::Album,
+                    Some(&artist_key),
+                    &album.details,
+                    &["musicbrainz", "apple"],
+                    &[&album_title.to_lowercase(), &year],
+                );
+                self.add(album_key.clone(), album, file);
+
+                let track_artist = entry
+                    .artist
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(creator);
+                let disc = entry.disc.filter(|n| *n > 0).unwrap_or(1);
+                let number = entry.track.filter(|n| *n > 0);
+                let layout = Layout::Track { disc, number };
+                let track_key = key(
+                    layout,
+                    Some(&album_key),
+                    &[
+                        &disc.to_string(),
+                        &number.map(|n| n.to_string()).unwrap_or_default(),
+                        &title_key,
+                        &track_artist.to_lowercase(),
+                    ],
+                );
+                let mut track = Item::new(layout, Some(album_key), title);
+                track.year = entry.year;
+                track.context = format!("{track_artist} {album_title} {creator}");
+                track.artist_hint = Some(track_artist.to_owned());
+                if track_artist.to_lowercase() != creator.to_lowercase() {
+                    let performer_key = key(Layout::Artist, None, &[&track_artist.to_lowercase()]);
+                    self.add(
+                        performer_key.clone(),
+                        Item::new(Layout::Artist, None, track_artist),
+                        file,
+                    );
+                    track.performer = Some(performer_key);
+                }
+                track.details = details(&entry.ids, &[("musicbrainz_track", "musicbrainz")]);
+                track.links.push(link);
+                self.add(track_key, track, file);
+            }
+            Kind::Tv | Kind::Anime => {
+                let numbers = if entry.episodes.is_empty() {
+                    entry.absolute.as_slice()
+                } else {
+                    &entry.episodes
+                };
+                if numbers.is_empty() {
+                    return;
+                }
+                let layout = Layout::Series {
+                    anime: kind == Kind::Anime,
+                };
+                let mut series = Item::new(layout, None, title);
+                series.year = entry.year;
+                series.details = video_details(entry);
+                let series_key = identity(
+                    layout,
+                    None,
+                    &series.details,
+                    &["tmdb", "tvdb", "imdb", "tvmaze", "anidb"],
+                    &[&title_key, &year],
+                );
+                self.add(series_key.clone(), series, file);
+
+                let layout = Layout::Season {
+                    number: entry.season.unwrap_or(0),
+                };
+                let label = match entry.season {
+                    Some(0) => "Specials".to_owned(),
+                    Some(n) => format!("Season {n}"),
+                    None => "Absolute order".to_owned(),
+                };
+                let season_key = season_key(&series_key, entry.season);
+                let mut season = Item::new(layout, Some(series_key), &label);
+                season.context = title.to_owned();
+                self.add(season_key.clone(), season, file);
+
+                for &number in numbers.iter().filter(|n| **n >= 0) {
+                    let layout = Layout::Episode { number };
+                    let episode_key = episode_key(&season_key, number);
+                    let fallback = format!("Episode {number}");
+                    let label = entry
+                        .episode_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| numbers.len() == 1 && !s.is_empty())
+                        .unwrap_or(&fallback);
+                    let mut episode = Item::new(layout, Some(season_key.clone()), label);
+                    episode.context = format!("{title} {} {number}", entry.season.unwrap_or(0));
+                    episode.absolute = entry.absolute.filter(|n| numbers.len() == 1 && *n > 0);
+                    episode.links.push(link.clone());
+                    self.add(episode_key, episode, file);
+                }
+            }
+        }
+    }
+}

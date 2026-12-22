@@ -48,28 +48,34 @@ impl Watch {
 }
 
 async fn refresh(pool: &PgPool, watches: &mut HashMap<Uuid, Watch>) -> Result<()> {
-    let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
-        "SELECT id,root_path,link_root FROM library WHERE watch AND smb_url IS NULL",
+    use crate::keys::{Key, Scope};
+
+    // Keep the watcher available through the typed settings registry. Only
+    // local paths participate, including when a library also has SMB paths.
+    let Ok(watch) = Key::lookup(Scope::Library, "watch") else {
+        watches.clear();
+        return Ok(());
+    };
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT l.id,p.path FROM libraries l
+         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+         JOIN library_paths p ON p.library_id=l.id
+         JOIN libraries_config s ON s.library_id=l.id AND s.library_path_id=p.id
+         WHERE l.removed_at IS NULL AND c.key=$1 AND c.value='true'
+           AND s.key='share_type' AND s.value='file' ORDER BY l.id,p.id",
     )
+    .bind(watch.name())
     .fetch_all(pool)
     .await?;
-    watches.retain(|id, _| rows.iter().any(|r| r.0 == *id));
-    for (id, root, links) in rows {
-        let roots: Vec<PathBuf> = std::iter::once(root)
-            .chain(links)
-            .map(PathBuf::from)
-            .collect();
-        let mut online = true;
-        for path in &roots {
-            if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()) {
-                online = false;
-                break;
-            }
+    let mut by_library: HashMap<Uuid, Vec<PathBuf>> = HashMap::new();
+    for (id, path) in rows {
+        let path = PathBuf::from(path);
+        if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
+            by_library.entry(id).or_default().push(path);
         }
-        if !online {
-            watches.remove(&id);
-            continue;
-        }
+    }
+    watches.retain(|id, _| by_library.contains_key(id));
+    for (id, roots) in by_library {
         if watches.get(&id).is_some_and(|w| w.roots == roots) {
             continue;
         }

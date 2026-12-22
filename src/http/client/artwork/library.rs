@@ -10,7 +10,7 @@ use std::{
 
 use axum::body::Bytes;
 use image::ImageFormat;
-use serde::{Deserialize, Serialize};
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tempfile::NamedTempFile;
@@ -18,25 +18,35 @@ use uuid::Uuid;
 
 use super::{Original, WIDTHS, cache};
 
-const MANIFEST: &str = "manifest.json";
+const MANIFEST: &str = "manifest.tsv";
+const MANIFEST_VERSION: &str = "heya-artwork-v1";
+const FIELD_ESCAPE: &AsciiSet = &CONTROLS.add(b'%');
 static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 static CURSOR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-// Folders follow the display title: local edits, then the matched snapshot.
-macro_rules! label {
+// Use the same typed labels for serving artwork and sweeping its folders.
+macro_rules! node_columns {
     () => {
-        "coalesce(nullif(btrim(m.local_edits->>'title'),''),
-            nullif(btrim(s.edition#>>'{record,title}'),''),c.title) AS title,
-         coalesce(c.year,substring(s.edition#>>'{record,date}' from '^[0-9]{4}')::int) AS year"
+        "c.id,c.parent_id,c.display_title AS title,c.year,
+         CASE WHEN c.kind='series' THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END
+              ELSE c.kind END AS kind,
+         coalesce(se.season_number,ep.episode_number) AS number"
     };
 }
 
-#[derive(Deserialize, sqlx::FromRow)]
+macro_rules! node_joins {
+    () => {
+        " LEFT JOIN tv_series tv ON tv.id=c.id
+          LEFT JOIN tv_seasons se ON se.id=c.id
+          LEFT JOIN tv_episodes ep ON ep.id=c.id "
+    };
+}
+
+#[derive(sqlx::FromRow)]
 pub(super) struct Node {
     id: Uuid,
-    kind: String,
-    number: Option<i32>,
-    #[serde(default)]
+    pub(super) kind: String,
+    pub(super) number: Option<i32>,
     parent_id: Option<Uuid>,
     title: String,
     year: Option<i32>,
@@ -116,27 +126,85 @@ impl Place {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default)]
 struct Manifest {
     id: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     art: BTreeMap<String, Art>,
 }
 
-#[derive(Serialize, Deserialize)]
 struct Art {
     /// The source identity used for `v`.
     source: String,
     sha256: String,
     /// The stored original. Sidecars stay next to the media.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     file: Option<String>,
     /// Another entry with the same original and sizes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     same: Option<String>,
 }
 
+fn cache_name(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\', '\0', '\t'])
+}
+
 impl Manifest {
+    // The header holds the owner UUID. Each row holds one role and its source,
+    // digest, original filename and alias. Empty filenames and aliases are absent.
+    fn decode(data: &str) -> Option<Self> {
+        let mut lines = data.lines();
+        let (version, id) = lines.next()?.split_once('\t')?;
+        if version != MANIFEST_VERSION {
+            return None;
+        }
+        let mut manifest = Self {
+            id: Some(Uuid::parse_str(id).ok()?),
+            ..Default::default()
+        };
+        for line in lines {
+            let mut fields = line.split('\t');
+            let (stem, source, sha256, file, same) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            if fields.next().is_some()
+                || !cache_name(stem)
+                || (!file.is_empty() && !cache_name(file))
+                || (!same.is_empty() && !cache_name(same))
+                || sha256.len() != 64
+                || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            manifest.art.insert(
+                stem.to_owned(),
+                Art {
+                    source: percent_decode_str(source).decode_utf8().ok()?.into_owned(),
+                    sha256: sha256.to_owned(),
+                    file: (!file.is_empty()).then(|| file.to_owned()),
+                    same: (!same.is_empty()).then(|| same.to_owned()),
+                },
+            );
+        }
+        Some(manifest)
+    }
+
+    fn write_to(&self, id: Uuid, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "{MANIFEST_VERSION}\t{id}")?;
+        for (stem, art) in &self.art {
+            writeln!(
+                out,
+                "{stem}\t{}\t{}\t{}\t{}",
+                utf8_percent_encode(&art.source, FIELD_ESCAPE),
+                art.sha256,
+                art.file.as_deref().unwrap_or_default(),
+                art.same.as_deref().unwrap_or_default(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// The entry whose original and sizes serve this place and source.
     fn backing(&self, place: &Place, identity: &str) -> Option<(&String, &Art)> {
         let Some((stem, art)) = self
@@ -260,7 +328,6 @@ pub(super) fn save(
                     }
                 }
             }
-            manifest.id = Some(place.owner());
             manifest.art.insert(
                 place.stem.clone(),
                 Art {
@@ -270,7 +337,9 @@ pub(super) fn save(
                     same,
                 },
             );
-            write(&dir.join(MANIFEST), &serde_json::to_vec_pretty(&manifest)?)?;
+            let mut temp = NamedTempFile::new_in(&dir)?;
+            manifest.write_to(place.owner(), &mut temp)?;
+            temp.persist(dir.join(MANIFEST))?;
             drop_sizes(&dir, &place.stem);
         }
     }
@@ -310,11 +379,11 @@ pub(crate) async fn sweep(pool: &PgPool) -> anyhow::Result<i64> {
     }
     let ids: Vec<_> = found.iter().map(|f| f.id).collect();
     let nodes: Vec<Node> = sqlx::query_as(concat!(
-        "SELECT c.id,c.kind,c.number,c.parent_id,",
-        label!(),
-        " FROM media_item c LEFT JOIN metadata_item m ON m.local_id=c.id::text
-         LEFT JOIN metadata_snapshot s ON s.entity_id=m.entity_id AND s.language=m.language
-         WHERE c.id=ANY($1)"
+        "SELECT ",
+        node_columns!(),
+        " FROM entities c JOIN libraries lib ON lib.id=c.library_id AND lib.removed_at IS NULL ",
+        node_joins!(),
+        "WHERE c.id=ANY($1)"
     ))
     .bind(&ids)
     .fetch_all(pool)
@@ -426,9 +495,9 @@ fn apply(found: Vec<Found>, nodes: &HashMap<Uuid, Node>) -> i64 {
 }
 
 fn read(dir: &Path) -> Manifest {
-    fs::read(dir.join(MANIFEST))
+    fs::read_to_string(dir.join(MANIFEST))
         .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
+        .and_then(|data| Manifest::decode(&data))
         .unwrap_or_default()
 }
 
@@ -446,10 +515,7 @@ fn claim(dir: &Path, id: Uuid) -> io::Result<()> {
         return Ok(());
     }
     let mut temp = NamedTempFile::new_in(dir)?;
-    temp.write_all(&serde_json::to_vec_pretty(&Manifest {
-        id: Some(id),
-        ..Default::default()
-    })?)?;
+    Manifest::default().write_to(id, &mut temp)?;
     match temp.persist_noclobber(&path) {
         Err(e) if e.error.kind() != io::ErrorKind::AlreadyExists => Err(e.error),
         _ => Ok(()),

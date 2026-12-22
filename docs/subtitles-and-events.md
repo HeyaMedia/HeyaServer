@@ -4,7 +4,7 @@ This reference describes two optional features for connected Heya clients. Fixtu
 
 ## Contract
 
-Both endpoints require the current Heya session in the `Authorization` bearer header. Keep tokens out of URLs.
+These endpoints require a current Heya session. Use the `Authorization` bearer header unless the WebSocket client requires subprotocol authentication. Keep tokens out of URLs.
 
 ### Subtitle lookup
 
@@ -29,7 +29,53 @@ Each choice includes a release label, download count, trusted flag and confidenc
 Only an explicit selection requests a download link. Use the returned track with `POST /v1/play/{id}/tracks` at the current position.
 The existing playback contract controls ticket replacement, WebVTT delivery and cue delivery. Embedded and local tracks keep their default selection rules.
 
-### Live events
+### WebSocket events
+
+`GET /v1/events/ws` opens a read-only WebSocket. A browser offers `heya.events.v1` and `heya.bearer.<session-token>` as subprotocols. The server selects only `heya.events.v1`. Native clients can also send the session in the `Authorization` bearer header.
+
+Each text frame contains one JSON object. Use its `type` field to select the message.
+
+| `type` | Fields | Client action |
+| --- | --- | --- |
+| `resync` | `reason` is `connected`, `gap`, or `scope_changed`. | Refresh authorized resources. On `scope_changed`, clear activity and refresh the current session and grants. |
+| `catalog` | `changes` is an array of catalog entries. | Refresh affected sections and both parents of a moved item. |
+| `watch` | `changes` contains the account's progress. `up_next` contains the affected series decisions. | Refresh the account's watch state and apply the series decisions. |
+| `activity` | `active` and `recent` are replacement arrays. Only administrators receive these messages. | Replace both activity lists. |
+| `queue` | — | Read the profile's queue section again. |
+| `players` | `players` lists the account's players: `id`, `name`, `this`, `item`, `position_ms`, `duration_ms`, `paused` and `volume`. | Replace the list. Advance the position of a playing entry locally. |
+| `command` | `command` names the action, with its value. | Apply it to this session's player. |
+
+A catalog entry includes `op`, `id`, `library_id`, `parent_id`, `previous_parent_id`, `kind`, and `sections`. The operation is `add`, `update`, or `remove`. The parent fields are UUIDs or `null`. Kinds are `movie`, `series`, `season`, `episode`, `artist`, `album`, `track`, `book`, and `audiobook`. Sections are `home`, `movies`, `tv`, `anime`, `music`, `books`, and `audiobooks`.
+
+A watch change includes `id`, `library_id`, `kind`, `position`, `finished`, and `continue_hidden`. Positions use the item's progress unit. An unknown position is `null`. Each `up_next` entry has `series_id` and `episode_id`. An `episode_id` of `null` removes the series from Up Next.
+
+An activity entry includes `id`, `kind`, `category`, `state`, `library_id`, `started_at`, `finished_at`, `counts`, and `error_code`. `id` is a string. `category` is `scan`, `matching`, `audio`, `intro`, or `job`. The active states are `queued` and `running`. The terminal states are `completed`, `failed`, `cancelled`, and `interrupted`.
+
+The `metadata_matching` entry includes `pending`, the number of eligible metadata lookups and refreshes due now. Display `10001` as “10,000+” because the server caps this count during large imports.
+
+Running work adds progress fields when its worker reports them. `phase` is `listing`, `verifying`, `publishing`, `inspecting`, `reading`, `matching`, `fetching`, `analyzing`, `detecting`, or `waiting`. Clients should show an unknown phase as running work. `current` and `detail` name what the job is working on, such as `Wings (1990)` and `Season 06`. The server builds them from folder names inside the library and leaves out extras folders. They never contain a path separator, host, or absolute path. `done` and `total` count `unit`, which is `folders`, `files`, `items`, `tracks`, or `seasons`. Work without a River job, such as the metadata consumer, appears as a running entry while it reports. A scan that is listing folders also reports `files_seen`. Library processing counts media files only and adds `catalog_items`. After a minute of progress, `remaining_seconds` and `rate_per_minute` describe the last ten minutes. A queued scan behind another library's scan has `phase` set to `waiting` and `waiting_for` set to that library ID.
+
+The `counts` object reports `added`, `changed`, `missing`, `failed`, `processed`, `reused`, and `detected` when the task has recorded counters. A `null` count object means no counters are available. These counters have no common total. The `error_code` is `job_failed` or `null`. The activity feed omits paths, credentials, raw errors, and job arguments. Only `current` carries folder names.
+
+Every connection starts with `resync` and reason `connected`. Administrators then receive an activity snapshot. The server sends another snapshot when either activity list changes. It checks the session, grants, and administrator role before each sample. Reconnect and refresh to recover after disconnect. The stream has no replay cursor.
+
+### Players and remote control
+
+Each client that can play sends `PUT /v1/players/current` when its playback changes and every 15 seconds. An idle player leaves `item` out.
+The server keeps players in memory and drops one after 45 seconds without a report or when its WebSocket closes. `GET /v1/players` returns the current list.
+A player that starts to play pauses the others. Send a command to another player of the same account with `POST /v1/players/{id}/commands`.
+
+| `command` | Value |
+| --- | --- |
+| `play`, `pause`, `next`, `previous`, `stop` | — |
+| `seek` | `position_ms` |
+| `volume` | `level`, from 0 to 1 |
+| `select` | `item`, a song of the account's queue |
+| `start` | Optional `position_ms`. Plays the account's queue on that player |
+
+The server delivers commands to open WebSockets only and does not store them.
+
+### Server-sent events
 
 `GET /v1/events` returns `text/event-stream`. Each `revision` event contains one JSON snapshot.
 
@@ -77,10 +123,9 @@ FFmpeg reads a pipe with the SubRip demuxer. The server stores up to 64 converte
 Each track belongs to one account and file version. Tracks expire after eight hours without delivery or on server restart.
 No process writes a sidecar, changes a watched directory or updates the library schema. Use the same server process for lookup and playback.
 
-The event endpoint allows four streams per account and 64 per process. It samples every two seconds and retains one snapshot per stream.
-Keepalive comments arrive every 15 seconds. The server closes each stream after 15 minutes. Disable response buffering on reverse proxies.
-The foreground client shares one stream, bounds incoming frames and reconnects with randomized exponential backoff.
-Existing polling continues for the catalog, profile and administrator panels. Manual forms stay under user control.
+The event endpoints share a limit of eight streams per account and 64 per process. The WebSocket samples every two seconds and sends a control ping every 15 seconds. It sends `resync` when a change batch exceeds the stream limit. Activity includes up to 32 active entries and 24 recent entries.
+
+The server-sent event feed samples every two seconds and sends keepalive comments every 15 seconds. The server closes each of these streams after 15 minutes. Disable response buffering for this endpoint on reverse proxies.
 
 ## Failure modes
 
@@ -93,7 +138,7 @@ Existing polling continues for the catalog, profile and administrator panels. Ma
 | HTTP 409 | The file changed. Reopen playback after the library reflects the current file. |
 | HTTP 429 | The server has no free slots. Retain the current tracks or continue polling. |
 | Expired profile cursor | Discard the cursor after HTTP 410 and read the complete profile in the current scope. |
-| Stream loss or invalid frame | Keep polling. Compare the next snapshot after reconnect. Clear the old stream and markers on a session change. |
+| Stream loss or invalid frame | Reconnect and refresh authorized resources. Clear the old stream and markers on a session change. |
 
 ## Source
 

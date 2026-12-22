@@ -12,12 +12,21 @@ pub async fn heartbeat(
     worker: bool,
     cron: bool,
 ) -> anyhow::Result<()> {
-    let id = Uuid::new_v4();
+    let id = Uuid::now_v7();
+    let metadata = worker && std::env::var_os("HEYA_METADATA_TOKEN").is_some();
+    let role = [
+        http.then_some("http"),
+        worker.then_some("worker"),
+        cron.then_some("cron"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("+");
     let mut system = System::new()
         .inspect_err(|error| tracing::warn!(%error,"host resource sampling unavailable"))
         .ok();
     let mut ticks = 0_u64;
-    let metadata = worker && std::env::var_os("HEYA_METADATA_TOKEN").is_some();
     let mut timer = tokio::time::interval(Duration::from_secs(5));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -26,14 +35,12 @@ pub async fn heartbeat(
             _=timer.tick()=>{}
         }
         let result = sqlx::query(
-            "INSERT INTO service_instance(id,version,http,worker,cron,metadata_configured)
-            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO UPDATE SET seen_at=now()",
+            "INSERT INTO service_status(id,role,version,metadata_configured) VALUES($1,$2,$3,$4)
+             ON CONFLICT(id) DO UPDATE SET last_heartbeat_at=now()",
         )
         .bind(id)
+        .bind(&role)
         .bind(crate::VERSION)
-        .bind(http)
-        .bind(worker)
-        .bind(cron)
         .bind(metadata)
         .execute(&pool)
         .await;
@@ -47,9 +54,18 @@ pub async fn heartbeat(
         {
             tracing::warn!(%error,"could not publish process sample");
         }
+        if ticks.is_multiple_of(120)
+            && let Err(error) = sqlx::query(
+                "DELETE FROM service_status WHERE last_heartbeat_at < now() - interval '1 hour'",
+            )
+            .execute(&pool)
+            .await
+        {
+            tracing::warn!(%error, "could not retire stale process records");
+        }
         ticks = ticks.wrapping_add(1);
     }
-    let _ = sqlx::query("DELETE FROM service_instance WHERE id=$1")
+    let _ = sqlx::query("DELETE FROM service_status WHERE id=$1")
         .bind(id)
         .execute(&pool)
         .await;
@@ -68,12 +84,17 @@ async fn sample(pool: &PgPool, id: Uuid, system: &mut System, sequence: u64) -> 
         return Ok(());
     };
     let cpu = (sequence > 0).then(|| process.cpu_usage());
-    sqlx::query("INSERT INTO process_sample(instance_id,slot,cpu_percent,resident_bytes,available_bytes,video_jobs,total_bytes)
-        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(instance_id,slot) DO UPDATE SET sampled_at=now(),
-        cpu_percent=excluded.cpu_percent,resident_bytes=excluded.resident_bytes,
-        available_bytes=excluded.available_bytes,video_jobs=excluded.video_jobs,total_bytes=excluded.total_bytes")
-        .bind(id).bind((sequence%120) as i16).bind(cpu).bind(process.memory() as i64)
-        .bind(system.available_memory() as i64).bind(crate::accelerator::active_jobs()).bind(system.total_memory() as i64)
-        .execute(pool).await?;
+    sqlx::query(
+        "UPDATE service_status SET cpu_percent=$2,resident_bytes=$3,available_bytes=$4,
+             video_jobs=$5,total_bytes=$6 WHERE id=$1",
+    )
+    .bind(id)
+    .bind(cpu)
+    .bind(process.memory() as i64)
+    .bind(system.available_memory() as i64)
+    .bind(crate::accelerator::active_jobs())
+    .bind(system.total_memory() as i64)
+    .execute(pool)
+    .await?;
     Ok(())
 }

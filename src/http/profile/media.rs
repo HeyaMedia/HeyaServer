@@ -68,6 +68,8 @@ impl Reference {
 pub(super) enum Role {
     Saved,
     Song,
+    Album,
+    Artist,
     Book,
     Subscription,
     Playable,
@@ -76,11 +78,10 @@ pub(super) enum Role {
 impl Role {
     fn accepts(self, kind: &str) -> bool {
         match self {
-            Self::Saved => matches!(
-                kind,
-                "movie" | "tv" | "anime" | "artist" | "book" | "podcast" | "audiobook"
-            ),
+            Self::Saved => matches!(kind, "movie" | "series" | "artist" | "book" | "audiobook"),
             Self::Song => kind == "track",
+            Self::Album => kind == "album",
+            Self::Artist => kind == "artist",
             Self::Book => kind == "book",
             Self::Subscription => kind == "podcast",
             Self::Playable => matches!(
@@ -108,6 +109,25 @@ pub(super) struct Media {
     feed_episodes: HashMap<Uuid, Uuid>,
 }
 
+/// Whole-file audiobook aliases are playable, but only real segment aliases have a chapter FK.
+pub(super) async fn chapter_for(
+    conn: &mut PgConnection,
+    entity: Uuid,
+    alias: Option<Uuid>,
+) -> sqlx::Result<Option<Uuid>> {
+    let Some(alias) = alias.filter(|&alias| alias != entity) else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(
+        "SELECT s.chapter_ref FROM file_segments s JOIN entity_files ef ON ef.file_id=s.file_id
+         WHERE s.chapter_ref=$1 AND ef.entity_id=$2",
+    )
+    .bind(alias)
+    .bind(entity)
+    .fetch_optional(conn)
+    .await
+}
+
 impl Media {
     pub(super) async fn load<'a>(
         conn: &mut PgConnection,
@@ -118,9 +138,13 @@ impl Media {
     ) -> Result<Self, ApiError> {
         let mut ids = HashSet::new();
         let mut singles = HashSet::new();
+        let mut episode_candidates = HashSet::new();
         for r in refs {
             ids.extend(r.ids.iter().copied());
             singles.extend(r.single());
+            if audio_bookmarks {
+                episode_candidates.extend(r.ids.last().copied());
+            }
         }
         if ids.is_empty() {
             return Ok(Self::default());
@@ -128,9 +152,10 @@ impl Media {
         let mut items = QueryBuilder::new(
             "SELECT i.id, i.library_id, i.kind, p.id AS parent_id,
                     p.kind AS parent_kind, p.parent_id AS grandparent_id
-             FROM media_item i
+             FROM entities i
+             JOIN libraries l ON l.id = i.library_id AND l.removed_at IS NULL
              JOIN library_access a ON a.library_id = i.library_id
-             LEFT JOIN media_item p ON p.id = i.parent_id
+             LEFT JOIN entities p ON p.id = i.parent_id
                  AND p.library_id = i.library_id AND p.available
              WHERE i.available AND a.account_id = ",
         );
@@ -159,23 +184,16 @@ impl Media {
         let chapters = resolve_chapters(conn, account, unresolved, lock).await?;
         let mut feed_episodes = HashMap::new();
         if audio_bookmarks {
-            let mut query = QueryBuilder::new(
-                "SELECT e.id, p.id FROM listen_episode e
-                 JOIN listen_podcast p ON p.id = e.podcast_id WHERE p.account_id = ",
-            );
-            query.push_bind(account).push(" AND e.id = ANY(");
-            query
-                .push_bind(singles.into_iter().collect::<Vec<_>>())
-                .push(") ORDER BY e.id");
-            if lock {
-                query.push(" FOR SHARE OF p, e");
+            for episode in episode_candidates
+                .into_iter()
+                .filter(|id| !items.contains_key(id) && !chapters.contains_key(id))
+            {
+                if let Some(item) =
+                    super::super::listen::episode_ref(conn, account, episode).await?
+                {
+                    feed_episodes.insert(episode, super::super::listen::podcast_id(&item.feed_key));
+                }
             }
-            feed_episodes.extend(
-                query
-                    .build_query_as::<(Uuid, Uuid)>()
-                    .fetch_all(conn)
-                    .await?,
-            );
         }
         Ok(Self {
             items,
@@ -196,7 +214,7 @@ impl Media {
             }
             [root, child] if matches!(role, Role::Playable) => {
                 let (root, child) = (self.items.get(root)?, self.items.get(child)?);
-                let episode = matches!(root.kind.as_str(), "tv" | "anime")
+                let episode = root.kind == "series"
                     && child.kind == "episode"
                     && child.parent_kind.as_deref() == Some("season")
                     && child.grandparent_id == Some(root.id);
@@ -244,6 +262,12 @@ impl Media {
             return Some(id);
         }
         role.accepts(&self.items.get(&id)?.kind).then_some(id)
+    }
+
+    pub(super) fn is_podcast_episode(&self, item: &Reference) -> bool {
+        item.ids
+            .last()
+            .is_some_and(|id| self.feed_episodes.contains_key(id))
     }
 
     pub(super) fn audio_bookmark(&self, parent: &Reference, item: &Reference) -> Option<Uuid> {

@@ -1,7 +1,10 @@
 //! Personal internet radio and podcast sources.
+mod cache;
 mod feed;
 mod net;
+mod radio;
 mod store;
+mod undo;
 
 use aide::axum::{
     ApiRouter,
@@ -22,7 +25,10 @@ use super::{
     ApiError, bulk,
     client::{Identity, Session, hidden, protected},
 };
-use store::{Episode, Podcast, Progress, Station};
+use radio::Station;
+use store::{Episode, Podcast, Progress};
+pub(super) use store::{EpisodeRef, episode_id, episode_ref, podcast_id};
+pub(super) use undo::{bulk_mark, bulk_restore};
 
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -199,7 +205,7 @@ struct Page<T> {
     items: Vec<T>,
     next_offset: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    radio: Option<store::RadioBrowse>,
+    radio: Option<radio::RadioBrowse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     podcasts: Option<store::PodcastBrowse>,
 }
@@ -208,7 +214,12 @@ impl<T> Page<T> {
     fn new(mut items: Vec<T>, offset: i64, limit: i64) -> Json<Self> {
         let next_offset = (items.len() > limit as usize).then_some(offset + limit);
         items.truncate(limit as usize);
-        Json(Self { items, next_offset, radio: None, podcasts: None })
+        Json(Self {
+            items,
+            next_offset,
+            radio: None,
+            podcasts: None,
+        })
     }
 }
 
@@ -270,11 +281,11 @@ fn source_url(raw: &str) -> Result<Url> {
     net::url(raw).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_source_url"))
 }
 
-async fn load_feed(pool: &PgPool, user: Uuid, url: Url) -> Result<feed::Feed> {
+async fn load_feed(user: Uuid, url: Url) -> Result<feed::Feed> {
     let _slot = net::IMPORTS
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "feed_import_busy"))?;
-    store::consume_import_slot(pool, user).await?;
+    store::consume_import_slot(user)?;
     tokio::time::timeout(net::TIMEOUT, feed::import(url))
         .await
         .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "feed_timeout"))?
@@ -295,12 +306,12 @@ async fn stations(
     let browse = page.browse.unwrap_or(false);
     let (offset, limit) = page.limits()?;
     let mut result = Page::new(
-        store::station_page(&pool, session.user, offset, limit + 1).await?,
+        radio::station_page(&pool, session.user, offset, limit + 1).await?,
         offset,
         limit,
     );
     if browse && offset == 0 {
-        result.radio = Some(store::radio_browse(&pool, session.user).await?);
+        result.radio = Some(radio::radio_browse(&pool, session.user).await?);
     }
     Ok(result)
 }
@@ -328,7 +339,7 @@ async fn add_station(
         .await
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_source_url"))?;
     Ok(Json(
-        store::save_station(&pool, session.user, url.as_str(), input).await?,
+        radio::save_station(&pool, session.user, url.as_str(), input).await?,
     ))
 }
 
@@ -339,7 +350,7 @@ async fn favorite(
     Json(input): Json<FavoriteInput>,
 ) -> Result<Json<Station>> {
     Ok(Json(
-        store::favorite(&pool, session.user, id, input.favorite).await?,
+        radio::favorite(&pool, session.user, id, input.favorite).await?,
     ))
 }
 
@@ -348,7 +359,7 @@ async fn remove_station(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<StatusCode> {
-    store::remove_station(&pool, session.user, id).await?;
+    radio::remove_station(&pool, session.user, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -383,7 +394,10 @@ async fn add_podcast(
         }));
     }
     store::allow_new_podcast(&pool, session.user).await?;
-    let feed = load_feed(&pool, session.user, url.clone()).await?;
+    let feed = match cache::read(&store::feed_key(url.as_str())).await {
+        Some(snapshot) if snapshot.recent => None,
+        _ => Some(load_feed(session.user, url.clone()).await?),
+    };
     Ok(Json(
         store::save_podcast(
             &pool,
@@ -423,9 +437,17 @@ async fn refresh(
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Podcast>> {
     let url = source_url(&store::refresh_url(&pool, session.user, id).await?)?;
-    let feed = load_feed(&pool, session.user, url.clone()).await?;
+    let feed = load_feed(session.user, url.clone()).await?;
     Ok(Json(
-        store::save_podcast(&pool, session.user, Some(id), url.as_str(), None, feed).await?,
+        store::save_podcast(
+            &pool,
+            session.user,
+            Some(id),
+            url.as_str(),
+            None,
+            Some(feed),
+        )
+        .await?,
     ))
 }
 

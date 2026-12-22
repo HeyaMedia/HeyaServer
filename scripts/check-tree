@@ -3,8 +3,12 @@
 set -euo pipefail
 
 root=${1:?usage: check-tree DIRECTORY [GITLEAKS_CONFIG]}
-repo_root=$(cd "$(dirname "$0")/.." && pwd -P)
-config=${2:-"$repo_root/.gitleaks.toml"}
+root=$(cd -- "$root" && pwd -P)
+config=${2:-"$root/.gitleaks.toml"}
+if [[ ! -f "$config" || -L "$config" || -L "$root/.gitleaksignore" ]]; then
+    echo 'The Gitleaks configuration and any ignore file must be regular files.' >&2
+    exit 1
+fi
 
 if ! command -v gitleaks >/dev/null 2>&1; then
     echo "Gitleaks v8 is required for repository checks." >&2
@@ -14,7 +18,7 @@ fi
 
 check_private_files() {
     local file
-    while IFS= read -r -d '' file; do
+    find "$root" -type f -print0 | while IFS= read -r -d '' file; do
         case "${file##*/}" in
             .env.example) ;;
             .env|.env.*|*.local.toml|*.local.json|*.local.yaml|*.local.yml|*.token|*.pem|*.key|*.p12|*.pfx|*.p8|*.cer|*.crt|*.jks|*.keystore|*.mobileprovision|*.provisionprofile|*.gpg|*.asc|*.dump|*.sql.gz|*.sql.zst|*.sqlite|*.sqlite3|*.db|.netrc|.pgpass|id_rsa|id_ed25519)
@@ -22,13 +26,13 @@ check_private_files() {
                 return 1
                 ;;
         esac
-    done < <(find "$root" -type f -print0)
+    done
 }
 
 check_symlinks() {
     local link target rel rel_dir depth part
     local -a dir_parts target_parts
-    while IFS= read -r -d '' link; do
+    find "$root" -type l -print0 | while IFS= read -r -d '' link; do
         rel=${link#"$root"/}
         target=$(readlink "$link")
         if [[ "$target" == /* ]]; then
@@ -61,29 +65,25 @@ check_symlinks() {
                     ;;
             esac
         done
-    done < <(find "$root" -type l -print0)
+    done
 }
 
 check_formatting() {
-    # Configured for future formatting enforcement; disabled by default until readiness.
-    if [[ "${HEYA_HOOK_FORMAT:-0}" != "1" ]]; then
-        return 0
-    fi
-    if ! command -v rustfmt >/dev/null 2>&1; then
-        echo "rustfmt is required when HEYA_HOOK_FORMAT=1. Install the rustfmt component via rustup and retry." >&2
-        return 1
-    fi
     local -a rs_files=()
     local file
     while IFS= read -r -d '' file; do
         rs_files+=("$file")
     done < <(find "$root" -type f -name '*.rs' -print0)
     if [[ ${#rs_files[@]} -gt 0 ]]; then
-        rustfmt --edition 2024 --check "${rs_files[@]}"
+        # A staged module can reference children outside the snapshot.
+        rustfmt --edition 2024 --config skip_children=true --check --files-with-diff "${rs_files[@]}" || {
+            echo 'Rust formatting failed. Run make fmt, review the changes and stage them again.' >&2
+            return 1
+        }
     fi
 }
 
 check_private_files
 check_symlinks
-gitleaks dir --config "$config" --redact --no-banner --max-archive-depth 2 "$root"
+gitleaks dir --config "$config" --gitleaks-ignore-path "$root" --redact --no-banner --max-archive-depth 2 "$root"
 check_formatting

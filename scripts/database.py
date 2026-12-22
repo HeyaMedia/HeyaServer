@@ -1,6 +1,7 @@
 """Private PostgreSQL archives for Heya. Use libpq settings and a password file."""
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -40,9 +41,12 @@ def postgres(*args, output=subprocess.PIPE, database=None):
 
 
 def identity(database):
+    baseline = Path(__file__).resolve().parents[1] / "migrations" / "0001_heya.sql"
+    expected = hashlib.sha384(baseline.read_bytes()).hexdigest().encode("ascii")
     result = postgres("psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-c",
-                      "SELECT service FROM public.service_identity", database=database)
-    require(result.strip() == b"heya", "Unexpected database identity.")
+                      "SELECT encode(checksum, 'hex') FROM public._sqlx_migrations "
+                      "WHERE version = 1 AND success", database=database)
+    require(result.strip() == expected, "Unexpected database identity.")
 
 
 def backup(root):

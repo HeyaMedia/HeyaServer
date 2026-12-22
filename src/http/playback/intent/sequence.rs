@@ -29,9 +29,11 @@ pub(super) async fn select(
     context: Option<Context>,
 ) -> Result<Selection> {
     let (kind, season, series, number) = sqlx::query_as::<_, (String,Option<Uuid>,Option<Uuid>,Option<i32>)>(
-        "SELECT i.kind,s.id,r.id,s.number FROM media_item i JOIN library_access a USING(library_id)
-         LEFT JOIN media_item s ON s.id=i.parent_id AND s.kind='season' AND s.available AND s.library_id=i.library_id
-         LEFT JOIN media_item r ON r.id=s.parent_id AND r.kind IN ('tv','anime') AND r.available AND r.library_id=i.library_id
+        "SELECT i.kind,s.id,r.id,ts.season_number FROM entities i JOIN library_access a ON a.library_id=i.library_id
+         JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+         LEFT JOIN entities s ON s.id=i.parent_id AND s.kind='season' AND s.available AND s.library_id=i.library_id
+         LEFT JOIN tv_seasons ts ON ts.id=s.id
+         LEFT JOIN entities r ON r.id=s.parent_id AND r.kind='series' AND r.available AND r.library_id=i.library_id
          WHERE i.available AND i.id=$1 AND a.account_id=$2")
         .bind(item).bind(user).fetch_one(pool).await?;
     if kind == "movie" {
@@ -45,7 +47,7 @@ pub(super) async fn select(
         });
     }
     let root = match kind.as_str() {
-        "tv" | "anime" => Context {
+        "series" => Context {
             kind: Scope::Series,
             id: item,
         },
@@ -109,15 +111,18 @@ pub(super) async fn select(
     };
     let (chosen, following) = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(concat!(
         "WITH viewer AS (SELECT $1::uuid account_id),
-         roots AS (SELECT b.id,b.library_id,b.kind FROM browse_item b
-           JOIN library_access a USING(library_id) WHERE a.account_id=$1 AND b.id=$2), ",
+         roots AS (SELECT e.id,e.library_id,e.kind FROM entities e
+           JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+           JOIN library_access a ON a.library_id=e.library_id
+           WHERE a.account_id=$1 AND e.id=$2 AND e.available), ",
         include_str!("../../client/episode_progress.sql"),
         " SELECT m.id,m.following FROM ordered_members m JOIN episode_summary s USING(root)
           WHERE ($3<>'episode' OR m.id=$4) AND ($3<>'resume' OR m.id=s.next_id)
             AND ($3<>'random' OR EXISTS (
-                SELECT FROM media_source src JOIN library_file f ON f.id=src.file_id
-                WHERE src.item_id=m.id AND f.missing_since IS NULL AND NOT f.retired
-                 AND NOT (f.probe ? 'error') AND f.probe->>'encrypted' IS DISTINCT FROM 'true'))
+                SELECT FROM entity_files link JOIN library_files f ON f.id=link.file_id
+                JOIN library_paths path ON path.id=f.library_path_id
+                JOIN roots r ON r.id=m.root AND r.library_id=path.library_id
+                WHERE link.entity_id=m.id AND f.status='ok' AND f.class='primary'))
           ORDER BY CASE WHEN $3='random' THEN random() END,m.season,m.number,m.id LIMIT 1"
     ))
     .bind(user)

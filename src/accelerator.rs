@@ -8,10 +8,7 @@ use std::{
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    process::Command,
-    sync::Semaphore,
-};
+use tokio::{process::Command, sync::Semaphore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -211,11 +208,14 @@ async fn listing(binary: &str, args: &[&str]) -> String {
     }
 }
 
-static DEVICES: tokio::sync::Mutex<Option<(Instant, Vec<Device>)>> = tokio::sync::Mutex::const_new(None);
+static DEVICES: tokio::sync::Mutex<Option<(Instant, Vec<Device>)>> =
+    tokio::sync::Mutex::const_new(None);
 
 pub async fn devices() -> Vec<Device> {
     let mut cached = DEVICES.lock().await;
-    if let Some((until, devices)) = &*cached && *until > Instant::now() {
+    if let Some((until, devices)) = &*cached
+        && *until > Instant::now()
+    {
         return devices.clone();
     }
     let (enc, dec) = tokio::join!(
@@ -224,9 +224,14 @@ pub async fn devices() -> Vec<Device> {
     );
     let incomplete = enc.is_empty() || dec.is_empty();
     let devices = discover(&enc, &dec).await;
-    let ttl = if incomplete || devices.len() == 1 { 30 } else { 300 };
+    let ttl = if incomplete || devices.len() == 1 {
+        30
+    } else {
+        300
+    };
     if cached.as_ref().is_some_and(|(_, old)| {
-        !old.iter().map(|d| (&d.id, &d.name, d.decode, d.encode))
+        !old.iter()
+            .map(|d| (&d.id, &d.name, d.decode, d.encode))
             .eq(devices.iter().map(|d| (&d.id, &d.name, d.decode, d.encode)))
     }) {
         STATE.lock().unwrap().samples.clear();
@@ -238,21 +243,20 @@ pub async fn devices() -> Vec<Device> {
 async fn discover(enc: &str, dec: &str) -> Vec<Device> {
     let mut devices = vec![Device::cpu()];
     devices[0].encode = enc.split_whitespace().any(|name| name == "libx264");
-    let mut add =
-        |id: String, engine, index, name: String, decoder: &str, encoder: &str| {
-            let decode = dec.lines().any(|l| l.trim() == decoder);
-            let encode = enc.split_whitespace().any(|s| s == encoder);
-            if decode || encode {
-                devices.push(Device {
-                    id,
-                    engine,
-                    index,
-                    name,
-                    decode,
-                    encode,
-                });
-            }
-        };
+    let mut add = |id: String, engine, index, name: String, decoder: &str, encoder: &str| {
+        let decode = dec.lines().any(|l| l.trim() == decoder);
+        let encode = enc.split_whitespace().any(|s| s == encoder);
+        if decode || encode {
+            devices.push(Device {
+                id,
+                engine,
+                index,
+                name,
+                decode,
+                encode,
+            });
+        }
+    };
     use Engine::*;
     if cfg!(target_os = "macos") {
         add(
@@ -290,14 +294,18 @@ async fn discover(enc: &str, dec: &str) -> Vec<Device> {
             names = visible
                 .split(',')
                 .map(str::trim)
-                .take_while(|v| v.parse::<u32>().is_ok() || v.starts_with("GPU-") || v.starts_with("MIG-"))
+                .take_while(|v| {
+                    v.parse::<u32>().is_ok() || v.starts_with("GPU-") || v.starts_with("MIG-")
+                })
                 .take(32)
                 .map(|v| {
                     names
                         .iter()
                         .find(|(i, _, u, _)| i == v || u.starts_with(v))
                         .cloned()
-                        .unwrap_or_else(|| (v.into(), "NVIDIA".into(), String::new(), String::new()))
+                        .unwrap_or_else(|| {
+                            (v.into(), "NVIDIA".into(), String::new(), String::new())
+                        })
                 })
                 .collect();
         } else if names.is_empty() {
@@ -314,7 +322,11 @@ async fn discover(enc: &str, dec: &str) -> Vec<Device> {
                 })
                 .count();
             names.resize(
-                if cfg!(windows) || std::path::Path::new("/dev/dxg").exists() { count.max(1) } else { count },
+                if cfg!(windows) || std::path::Path::new("/dev/dxg").exists() {
+                    count.max(1)
+                } else {
+                    count
+                },
                 (String::new(), "NVIDIA".into(), String::new(), String::new()),
             );
         }
@@ -392,8 +404,7 @@ async fn discover(enc: &str, dec: &str) -> Vec<Device> {
         )
         .await;
         for n in 0..controllers.lines().count().clamp(1, 32) as u32 {
-            for (id, engine, encoder) in
-                [("qsv", QuickSync, "h264_qsv"), ("amf", Amf, "h264_amf")]
+            for (id, engine, encoder) in [("qsv", QuickSync, "h264_qsv"), ("amf", Amf, "h264_amf")]
             {
                 add(
                     format!("{id}:{n}"),
@@ -444,10 +455,19 @@ fn render_node(bus: &str) -> Option<String> {
     let nodes = std::fs::read_dir("/sys/class/drm").ok()?;
     for node in nodes.flatten() {
         let name = node.file_name();
-        let Some(index) = name.to_str().and_then(|s| s.strip_prefix("renderD"))
-            .and_then(|n| n.parse::<u32>().ok()) else { continue };
-        let Ok(device) = node.path().join("device").canonicalize() else { continue };
-        if device.file_name().and_then(|n| n.to_str())
+        let Some(index) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("renderD"))
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(device) = node.path().join("device").canonicalize() else {
+            continue;
+        };
+        if device
+            .file_name()
+            .and_then(|n| n.to_str())
             .is_some_and(|pci| pci.trim_start_matches('0') == bus.trim_start_matches('0'))
         {
             return Some(format!("render:{index}"));
@@ -460,7 +480,12 @@ static CUDA: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::d
 
 fn physical(id: &str) -> String {
     match id.split_once(':') {
-        Some(("cuda", _)) => CUDA.lock().unwrap().get(id).cloned().unwrap_or_else(|| id.into()),
+        Some(("cuda", _)) => CUDA
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.into()),
         Some(("qsv" | "vaapi" | "amf", i)) => format!("render:{i}"),
         _ => id.into(),
     }
@@ -524,12 +549,21 @@ mod host {
     }
 
     fn now() -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
     }
 
     fn signature(key: &str, m: &Measurement) -> u64 {
         let mut h = DefaultHasher::new();
-        let device = |id: &str| if id.starts_with("cuda:") { physical(id) } else { id.to_owned() };
+        let device = |id: &str| {
+            if id.starts_with("cuda:") {
+                physical(id)
+            } else {
+                id.to_owned()
+            }
+        };
         (key, device(&m.decoder), device(&m.encoder)).hash(&mut h);
         h.finish()
     }
@@ -543,7 +577,9 @@ mod host {
             (&mut gate).take(64 * 1024).read_to_end(&mut bytes).ok()?;
             let mut table: Table = serde_json::from_slice(&bytes).unwrap_or_default();
             let at = now();
-            table.failed.retain(|&(_, until)| until > at && until <= at + 180);
+            table
+                .failed
+                .retain(|&(_, until)| until > at && until <= at + 180);
             let mut free = None;
             let mut loads = HashMap::new();
             for (index, resources) in table.jobs.iter_mut().enumerate() {
@@ -563,7 +599,12 @@ mod host {
                     Err(std::fs::TryLockError::Error(_)) => return None,
                 }
             }
-            Some(Self { gate, table, free, loads })
+            Some(Self {
+                gate,
+                table,
+                free,
+                loads,
+            })
         }
 
         fn save(&mut self) -> io::Result<()> {
@@ -599,14 +640,20 @@ mod host {
             if self.table.failed.len() >= 256 {
                 self.table.failed.remove(0);
             }
-            self.table.failed.push((sig, now() + cooldown(&m.decoder, &m.encoder).as_secs()));
+            self.table
+                .failed
+                .push((sig, now() + cooldown(&m.decoder, &m.encoder).as_secs()));
             let _ = self.save();
         }
     }
 
     pub fn calibrator() -> io::Result<Option<File>> {
-        let Some(dir) = directory() else { return Ok(None) };
-        let Ok(file) = open(&dir.join("calibrate")) else { return Ok(None) };
+        let Some(dir) = directory() else {
+            return Ok(None);
+        };
+        let Ok(file) = open(&dir.join("calibrate")) else {
+            return Ok(None);
+        };
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
             Err(std::fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
@@ -616,7 +663,11 @@ mod host {
 }
 
 fn cooldown(decoder: &str, encoder: &str) -> Duration {
-    Duration::from_secs(if decoder == "cpu" && matches!(encoder, "cpu" | "none") { 15 } else { 180 })
+    Duration::from_secs(if decoder == "cpu" && matches!(encoder, "cpu" | "none") {
+        15
+    } else {
+        180
+    })
 }
 
 struct Reservation(Vec<String>, Option<std::fs::File>);
@@ -661,7 +712,11 @@ impl State {
                         .iter()
                         .map(|k| {
                             let local = self.loads.get(k).copied().unwrap_or_default();
-                            local.max(host.and_then(|h| h.loads.get(k)).copied().unwrap_or_default())
+                            local.max(
+                                host.and_then(|h| h.loads.get(k))
+                                    .copied()
+                                    .unwrap_or_default(),
+                            )
                         })
                         .max()
                         .unwrap_or_default();
@@ -693,7 +748,10 @@ pub struct Diagnostics {
 use std::collections::BTreeMap;
 pub async fn diagnostics() -> Diagnostics {
     let devices = devices().await;
-    let shared = tokio::task::spawn_blocking(host::Snapshot::read).await.ok().flatten();
+    let shared = tokio::task::spawn_blocking(host::Snapshot::read)
+        .await
+        .ok()
+        .flatten();
     let state = STATE.lock().unwrap();
     Diagnostics {
         devices,
@@ -702,12 +760,15 @@ pub async fn diagnostics() -> Diagnostics {
             .iter()
             .map(|(k, (_, v, _))| (k.clone(), v.clone()))
             .collect(),
-        active: shared.as_ref().map_or_else(|| state.loads.clone(), |h| h.loads.clone()),
+        active: shared
+            .as_ref()
+            .map_or_else(|| state.loads.clone(), |h| h.loads.clone()),
         cooling_down: state
             .failures
             .iter()
             .filter(|((_, d, e), t)| t.elapsed() < cooldown(d, e))
-            .count().max(shared.as_ref().map_or(0, host::Snapshot::failures)),
+            .count()
+            .max(shared.as_ref().map_or(0, host::Snapshot::failures)),
     }
 }
 
@@ -767,6 +828,25 @@ fn candidates(
     routes
 }
 
+/// FFmpeg can advertise VideoToolbox even when the Mac lacks the source decoder.
+/// Keep CPU decode with a hardware encoder eligible for the first segment.
+#[cfg(target_os = "macos")]
+fn videotoolbox_can_decode(key: &str) -> bool {
+    #[link(name = "VideoToolbox", kind = "framework")]
+    unsafe extern "C" {
+        fn VTIsHardwareDecodeSupported(codec: u32) -> u8;
+    }
+    let codec = match key.strip_prefix("video/").and_then(|s| s.split('/').next()) {
+        Some("h264") => *b"avc1",
+        Some("hevc") => *b"hvc1",
+        Some("av1") => *b"av01",
+        Some("vp9") => *b"vp09",
+        _ => return true,
+    };
+    // SAFETY: these four constants are Core Media video codec types.
+    unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(codec)) != 0 }
+}
+
 fn unmeasured_cpu(encode: bool) -> Measurement {
     Measurement {
         decoder: "cpu".into(),
@@ -812,7 +892,8 @@ async fn measure(
             if let Some((_, v, _)) = cached() {
                 return v;
             }
-            let Ok(guard) = tokio::time::timeout(Duration::from_secs(2), CALIBRATE.lock()).await else {
+            let Ok(guard) = tokio::time::timeout(Duration::from_secs(2), CALIBRATE.lock()).await
+            else {
                 return vec![unmeasured_cpu(encode)];
             };
             guard
@@ -824,11 +905,24 @@ async fn measure(
         None => Vec::new(),
     };
     let Ok(Ok(_process_guard)) = tokio::task::spawn_blocking(host::calibrator).await else {
-        return if samples.is_empty() { vec![unmeasured_cpu(encode)] } else { samples };
+        return if samples.is_empty() {
+            vec![unmeasured_cpu(encode)]
+        } else {
+            samples
+        };
     };
     let budget = Instant::now();
     let mut complete = true;
     let mut routes = candidates(&devices, encode, hardware_decode);
+    #[cfg(target_os = "macos")]
+    if hardware_decode && !videotoolbox_can_decode(key) {
+        routes.retain(|route| {
+            !route
+                .decode
+                .as_ref()
+                .is_some_and(|d| d.engine == Engine::VideoToolbox)
+        });
+    }
     if routes.len() > 1 {
         routes.swap(0, 1);
     }
@@ -847,7 +941,11 @@ async fn measure(
         }
         let mut sample = Measurement {
             decoder: route.decoder().into(),
-            encoder: if encode { route.encoder().into() } else { "none".into() },
+            encoder: if encode {
+                route.encoder().into()
+            } else {
+                "none".into()
+            },
             elapsed_ms: 0,
             usable: false,
             route: Some(route.clone()),
@@ -855,7 +953,9 @@ async fn measure(
         let probe = sample.clone();
         let workload = key.to_owned();
         let Ok(Some((cooling, _slot))) = tokio::task::spawn_blocking(move || {
-            let Some(host) = host::Snapshot::read() else { return Some((false, None)) };
+            let Some(host) = host::Snapshot::read() else {
+                return Some((false, None));
+            };
             if host.cooling(&workload, &probe) {
                 return Some((true, None));
             }
@@ -863,7 +963,9 @@ async fn measure(
                 return None;
             }
             Some((false, host.claim(&workload_resources(&workload, &probe))))
-        }).await else {
+        })
+        .await
+        else {
             complete = false;
             break;
         };
@@ -892,7 +994,12 @@ async fn measure(
     if !samples.is_empty() {
         let mut state = STATE.lock().unwrap();
         if state.samples.len() >= 64 {
-            if let Some(oldest) = state.samples.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| k.clone()) {
+            if let Some(oldest) = state
+                .samples
+                .iter()
+                .min_by_key(|(_, v)| v.0)
+                .map(|(k, _)| k.clone())
+            {
                 state.samples.remove(&oldest);
             }
         }
@@ -912,7 +1019,8 @@ pub async fn run(
     build: impl Fn(&Route, bool) -> Command,
     valid: impl Fn(&[u8]) -> bool,
 ) -> Result<(Vec<u8>, Measurement)> {
-    let (bytes, selected, _) = run_report(key, encode, hardware_decode, limit, build, valid).await?;
+    let (bytes, selected, _) =
+        run_report(key, encode, hardware_decode, limit, build, valid).await?;
     Ok((bytes, selected))
 }
 
@@ -955,13 +1063,20 @@ async fn failed(key: String, selected: Measurement) {
     {
         let mut state = STATE.lock().unwrap();
         if state.failures.len() >= 256
-            && let Some(oldest) = state.failures.iter().min_by_key(|(_, when)| *when)
+            && let Some(oldest) = state
+                .failures
+                .iter()
+                .min_by_key(|(_, when)| *when)
                 .map(|(key, _)| key.clone())
         {
             state.failures.remove(&oldest);
         }
         state.failures.insert(
-            (key.clone(), selected.decoder.clone(), selected.encoder.clone()),
+            (
+                key.clone(),
+                selected.decoder.clone(),
+                selected.encoder.clone(),
+            ),
             Instant::now(),
         );
     }
@@ -969,7 +1084,8 @@ async fn failed(key: String, selected: Measurement) {
         if let Some(host) = host::Snapshot::read() {
             host.failed(&key, &selected);
         }
-    }).await;
+    })
+    .await;
 }
 
 fn reserve(key: &str, samples: &[Measurement]) -> Result<(Measurement, Reservation)> {
@@ -1017,11 +1133,15 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
         }
         let available = samples.clone();
         let workload = key.to_owned();
-        let (selected, hold) = tokio::task::spawn_blocking(move || reserve(&workload, &available)).await??;
+        let (selected, hold) =
+            tokio::task::spawn_blocking(move || reserve(&workload, &available)).await??;
         let route = selected.route.as_ref().expect("measured route");
         let attempt = start(build(route, false));
         let output = if !cpu(&selected) && samples.len() > 1 {
-            tokio::time::timeout(Duration::from_secs(8), attempt).await.ok().flatten()
+            tokio::time::timeout(Duration::from_secs(8), attempt)
+                .await
+                .ok()
+                .flatten()
         } else {
             attempt.await
         };

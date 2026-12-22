@@ -1,5 +1,6 @@
 //! Account progress and episode selection. Only return IDs in the current grants.
 mod music;
+mod store;
 mod video;
 
 use super::*;
@@ -92,21 +93,24 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
     }
     let sql = concat!(
         "WITH viewer AS (SELECT $1::uuid account_id),
-        roots AS (SELECT b.id,b.library_id,b.kind FROM browse_item b
-          JOIN library_access a USING(library_id) WHERE a.account_id=$1 AND b.id=ANY($2)),
+        roots AS (SELECT i.id,i.library_id,i.kind FROM entities i
+          JOIN library_access a USING(library_id)
+          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+          WHERE a.account_id=$1 AND i.id=ANY($2) AND i.available),
         ",
         include_str!("episode_progress.sql"),
         "
-        SELECT g.*, b.id,b.kind,b.title,s.number AS season,e.number, 'ms'::text AS unit,
-            EXISTS(SELECT FROM media_source m JOIN library_file f ON f.id=m.file_id
-                   WHERE m.item_id=b.id AND f.library_id=b.library_id AND NOT f.retired
-                     AND f.missing_since IS NULL AND NOT (f.probe ? 'error')
-                     AND f.probe->>'encrypted' IS DISTINCT FROM 'true') AS playable,
-            coalesce(b.duration_ms,b.runtime_ms) AS duration_ms,
-            CASE WHEN NOT p.finished AND p.position>=1000 THEN p.position ELSE 0 END AS position
-        FROM episode_summary g JOIN browse_item b ON b.id=g.next_id
-        JOIN media_item e ON e.id=b.id JOIN media_item s ON s.id=e.parent_id
-        LEFT JOIN media_progress p ON p.item_id=e.id AND p.account_id=$1"
+        SELECT g.*, i.id,i.kind,i.display_title AS title,m.season,m.number, 'ms'::text AS unit,
+            EXISTS(SELECT FROM entity_files link JOIN library_files f ON f.id=link.file_id
+                   JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
+                   WHERE link.entity_id=i.id AND f.class='primary'
+                     AND ",
+        available_source!("i.kind"),
+        ") AS playable,
+            m.duration AS duration_ms,
+            CASE WHEN NOT m.done AND m.ms>=1000 THEN m.ms ELSE 0 END AS position
+        FROM episode_summary g JOIN entities i ON i.id=g.next_id
+        JOIN members m ON m.root=g.root AND m.id=g.next_id"
     );
     let rows = sqlx::query_as::<_, Summary>(sql)
         .bind(user)
@@ -156,19 +160,21 @@ pub(super) async fn continuing(
 ) -> sqlx::Result<Vec<Uuid>> {
     let sql = concat!("WITH viewer AS (SELECT $1::uuid account_id),
         activity AS (
-          SELECT b.id,b.kind,b.parent_id,b.library_id,p.updated_at,p.finished,p.continue_hidden,p.position,
-            p.reading_state->'active'='true'::jsonb AS reading_active
-          FROM media_progress p JOIN browse_item b ON b.id=p.item_id JOIN library_access a USING(library_id)
-          WHERE p.account_id=$1 AND a.account_id=$1 AND b.library_id=ANY($2)
-          AND (p.finished OR p.position>0 OR p.reading_state->'active'='true'::jsonb)
-          AND b.kind=ANY($3)
+          SELECT i.id,i.kind,i.parent_id,i.library_id,p.updated_at,
+            p.finished,p.continue_hidden,p.position,p.reading_progression>0 AS reading_active
+          FROM entity_progress p JOIN entities i ON i.id=p.entity_id JOIN library_access a USING(library_id)
+          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+          WHERE p.account_id=$1 AND a.account_id=$1 AND i.library_id=ANY($2) AND i.available
+          AND (p.finished OR p.position>0 OR p.reading_progression>0)
+          AND i.kind=ANY($3)
         ), roots AS (
           SELECT DISTINCT r.id,r.library_id,r.kind FROM activity a
-          JOIN browse_item s ON s.id=a.parent_id AND s.library_id=a.library_id AND s.kind='season'
-          JOIN browse_item r ON r.id=s.parent_id AND r.library_id=a.library_id
+          JOIN entities s ON s.id=a.parent_id AND s.library_id=a.library_id AND s.kind='season' AND s.available
+          JOIN entities r ON r.id=s.parent_id AND r.library_id=a.library_id AND r.kind='series' AND r.available
           WHERE a.kind='episode'
         ), ",include_str!("episode_progress.sql"),", shelf AS (
           SELECT id,kind,updated_at FROM activity WHERE kind<>'episode' AND NOT finished AND NOT continue_hidden
+            AND updated_at IS NOT NULL
             AND (position>=CASE WHEN kind='movie' THEN 1000 ELSE 1 END OR reading_active)
           UNION ALL SELECT next_id,'tv',shelf_time FROM episode_summary
             WHERE watched<total AND shelf_time IS NOT NULL AND NOT hidden
@@ -262,8 +268,9 @@ pub(super) async fn save(
     Json(mut p): Json<Progress>,
 ) -> Result<Response, ApiError> {
     let kind: String = sqlx::query_scalar(
-        "SELECT i.kind FROM media_item i JOIN library_access a USING(library_id)
-        WHERE i.id=$1 AND a.account_id=$2 AND available",
+        "SELECT i.kind FROM entities i JOIN library_access a USING(library_id)
+        JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+        WHERE i.id=$1 AND a.account_id=$2 AND i.available",
     )
     .bind(id)
     .bind(session.user)

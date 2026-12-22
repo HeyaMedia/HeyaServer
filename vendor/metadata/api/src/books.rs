@@ -91,15 +91,25 @@ impl BookDetails {
         self.authors.len() <= 16
             && self.narrators.len() <= 16
             && (self.format == BookFormat::Audiobook || self.narrators.is_empty())
-            && self.authors.iter().chain(&self.narrators)
-                .chain(&self.publisher).chain(&self.edition).all(|s| book_text(s))
-            && self.openlibrary_work.as_deref().is_none_or(|s| library_key(s, 'W'))
+            && self
+                .authors
+                .iter()
+                .chain(&self.narrators)
+                .chain(&self.publisher)
+                .chain(&self.edition)
+                .all(|s| book_text(s))
+            && self
+                .openlibrary_work
+                .as_deref()
+                .is_none_or(|s| library_key(s, 'W'))
             && self.language.as_deref().is_none_or(|s| {
-                s.len() <= 35 && s.split('-').enumerate().all(|(i, part)| {
-                    (1..=8).contains(&part.len()) && part.bytes().all(|b| {
-                        b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                s.len() <= 35
+                    && s.split('-').enumerate().all(|(i, part)| {
+                        (1..=8).contains(&part.len())
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
                     })
-                })
             })
             && self.published.as_deref().is_none_or(publication_date)
     }
@@ -118,8 +128,12 @@ pub fn publication_date(value: &str) -> bool {
         return false;
     }
     let year = parts[0].parse::<u32>().unwrap_or_default();
-    let month = parts.get(1).map_or(1, |s| s.parse::<u32>().unwrap_or_default());
-    let day = parts.get(2).map_or(1, |s| s.parse::<u32>().unwrap_or_default());
+    let month = parts
+        .get(1)
+        .map_or(1, |s| s.parse::<u32>().unwrap_or_default());
+    let day = parts
+        .get(2)
+        .map_or(1, |s| s.parse::<u32>().unwrap_or_default());
     let days = match month {
         2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
         2 => 28,
@@ -131,9 +145,13 @@ pub fn publication_date(value: &str) -> bool {
 }
 
 fn library_key(s: &str, suffix: char) -> bool {
-    s.strip_prefix("OL").and_then(|s| s.strip_suffix(suffix)).is_some_and(|n| {
-        (1..=18).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
-    })
+    s.strip_prefix("OL")
+        .and_then(|s| s.strip_suffix(suffix))
+        .is_some_and(|n| {
+            (1..=18).contains(&n.len())
+                && !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 impl BookIdentifiers {
@@ -165,7 +183,9 @@ impl BookIdentifiers {
             openlibrary: ids.get("openlibrary").cloned(),
             asin: ids.get("asin").cloned(),
         };
-        typed.claims().filter(|normalized| normalized.len() == ids.len())
+        typed
+            .claims()
+            .filter(|normalized| normalized.len() == ids.len())
     }
 }
 
@@ -175,12 +195,26 @@ pub fn isbn13(value: &str) -> Option<String> {
         return None;
     }
     let text = value.trim().to_ascii_uppercase();
-    let number = ["URN:ISBN:", "ISBN-13:", "ISBN-10:", "ISBN:", "ISBN-13 ", "ISBN-10 ", "ISBN "]
-        .iter().find_map(|prefix| text.strip_prefix(*prefix)).unwrap_or(&text);
+    let number = [
+        "URN:ISBN:",
+        "ISBN-13:",
+        "ISBN-10:",
+        "ISBN:",
+        "ISBN-13 ",
+        "ISBN-10 ",
+        "ISBN ",
+    ]
+    .iter()
+    .find_map(|prefix| text.strip_prefix(*prefix))
+    .unwrap_or(&text);
     let mut digits = number.replace([' ', '-'], "");
     if digits.len() == 10 {
         let (body, check) = digits.split_at_checked(9)?;
-        let last = if check == "X" { 10 } else { check.parse::<u32>().ok()? };
+        let last = if check == "X" {
+            10
+        } else {
+            check.parse::<u32>().ok()?
+        };
         let sum = body.chars().enumerate().try_fold(last, |sum, (i, c)| {
             Some(sum + (10 - i as u32) * c.to_digit(10)?)
         })?;

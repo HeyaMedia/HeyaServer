@@ -1,0 +1,64 @@
+#![cfg(unix)]
+
+#[path = "service/admin.rs"]
+mod admin;
+#[path = "service/artwork.rs"]
+mod artwork;
+#[path = "service/browse.rs"]
+mod browse;
+#[path = "service/client.rs"]
+mod client;
+
+#[path = "service/dashboard.rs"]
+mod dashboard;
+
+#[cfg(target_os = "macos")]
+#[path = "service/videotoolbox.rs"]
+mod hardware;
+#[path = "service/hierarchy.rs"]
+mod hierarchy;
+#[path = "service/inventory_scale.rs"]
+mod inventory_scale;
+#[path = "service/library.rs"]
+mod library;
+#[path = "service/listen.rs"]
+mod listen;
+#[path = "service/markers.rs"]
+mod markers;
+#[path = "service/play_audio.rs"]
+mod play_audio;
+#[path = "service/play_intent.rs"]
+mod play_intent;
+#[path = "service/play_tracks.rs"]
+mod play_tracks;
+#[path = "service/playback.rs"]
+mod playback;
+#[path = "service/profile.rs"]
+mod profile;
+#[path = "service/progress.rs"]
+mod progress;
+#[path = "service/progressive.rs"]
+mod progressive;
+#[path = "service/reading.rs"]
+mod reading;
+#[path = "service/reading_fixtures.rs"]
+mod reading_fixtures;
+#[path = "service/scanner.rs"]
+mod scanner;
+#[path = "service/scheduler.rs"]
+mod scheduler;
+#[path = "service/search.rs"]
+mod search;
+#[cfg(target_os = "macos")]
+#[path = "service/share.rs"]
+mod share;
+#[path = "service/sonic.rs"]
+mod sonic;
+#[path = "service/sonic_recommendations.rs"]
+mod sonic_recommendations;
+#[path = "service/storage.rs"]
+mod storage;
+#[path = "service/support.rs"]
+mod support;
+#[path = "service/video_progress.rs"]
+mod video_progress;

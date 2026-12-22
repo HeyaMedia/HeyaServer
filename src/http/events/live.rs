@@ -1,0 +1,405 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+
+use aide::axum::{ApiRouter, routing::get_with};
+use axum::{
+    Extension, Json,
+    extract::{
+        FromRequestParts, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, HeaderValue, Request, header},
+    response::Response,
+};
+use chrono::{DateTime, Utc};
+use futures_util::SinkExt;
+use serde::Serialize;
+use sqlx::{PgConnection, PgPool};
+use tokio::{
+    sync::broadcast,
+    time::{Instant, MissedTickBehavior, interval, timeout},
+};
+use uuid::Uuid;
+
+use super::{
+    ApiError, Problem, Session, Slot, activity,
+    catalog::{self, Bus, DELTA_LIMIT, Notice},
+    unauthorized, watch,
+};
+use crate::http::players;
+
+const PROTOCOL: &str = "heya.events.v1";
+const CREDENTIAL_PREFIX: &str = "heya.bearer.";
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route("/v1/events/ws", get_with(open, |op| {
+            op.id("liveEvents").tag("Library").security_requirement("session")
+                .summary("Open the read-only authenticated WebSocket event stream")
+                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, queue, players, command or admin-only activity). Refresh authorized resources on connect and resync.")
+                .response::<101, ()>()
+                .response::<401, Json<Problem>>()
+                .response::<429, Json<Problem>>()
+                .response::<503, Json<Problem>>()
+        }))
+        .layer(Extension(Bus::default()))
+}
+
+fn browser_credential(headers: &HeaderMap) -> Result<HeaderValue, ApiError> {
+    let mut offered = headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim);
+    let mut protocol = false;
+    let mut token = None;
+    for value in &mut offered {
+        if value == PROTOCOL {
+            protocol = true;
+        } else if let Some(value) = value.strip_prefix(CREDENTIAL_PREFIX)
+            && token.replace(value).is_some()
+        {
+            return Err(unauthorized());
+        }
+    }
+    let token = token
+        .filter(|token| {
+            protocol && token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(unauthorized)?;
+    let mut value =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| unauthorized())?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+async fn open(
+    State(pool): State<PgPool>,
+    Extension(bus): Extension<Bus>,
+    mut headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    if !headers.contains_key(header::AUTHORIZATION) {
+        let credential = browser_credential(&headers)?;
+        headers.insert(header::AUTHORIZATION, credential);
+    }
+    let (mut parts, ()) = Request::new(()).into_parts();
+    parts.headers = headers;
+    let session = timeout(IO_TIMEOUT, Session::from_request_parts(&mut parts, &pool))
+        .await
+        .map_err(ApiError::unavailable)??;
+    let slot = Slot::take(session.user)?;
+    let incoming = bus.subscribe(&pool);
+    Ok(ws
+        .protocols([PROTOCOL])
+        .max_message_size(1024)
+        .max_frame_size(1024)
+        .on_upgrade(move |mut socket| async move {
+            let _slot = slot;
+            serve(&mut socket, &pool, &session, incoming).await;
+            players::leave(session.user, session.id);
+        }))
+}
+
+#[derive(sqlx::FromRow)]
+struct Scope {
+    admin: bool,
+    libraries: Vec<Uuid>,
+    observed_at: DateTime<Utc>,
+}
+
+async fn scope(conn: &mut PgConnection, session: &Session) -> sqlx::Result<Option<Scope>> {
+    sqlx::query_as(
+        "SELECT a.is_admin AS admin,statement_timestamp() AS observed_at,
+                ARRAY(SELECT l.id FROM library_access g JOIN libraries l ON l.id=g.library_id
+                      WHERE g.account_id=a.id AND l.removed_at IS NULL ORDER BY l.id) AS libraries
+         FROM accounts a JOIN account_sessions s ON s.account_id=a.id
+         WHERE a.id=$1 AND s.id=$2 AND NOT a.disabled AND s.revoked_at IS NULL AND s.expires_at>now()",
+    ).bind(session.user).bind(session.id).fetch_optional(conn).await
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Event<'a> {
+    Resync {
+        reason: &'static str,
+    },
+    Catalog {
+        changes: Vec<catalog::Change>,
+    },
+    Watch {
+        changes: Vec<watch::Change>,
+        up_next: Vec<watch::UpNext>,
+    },
+    Activity {
+        #[serde(flatten)]
+        snapshot: &'a activity::Snapshot,
+    },
+    /// The account's players changed.
+    Players {
+        #[serde(flatten)]
+        view: players::Players,
+    },
+    /// The account's queue has a new revision.
+    Queue {},
+    /// Another client controls this session's player.
+    Command {
+        #[serde(flatten)]
+        command: players::Command,
+    },
+}
+
+async fn send(socket: &mut WebSocket, event: Event<'_>) -> bool {
+    match serde_json::to_string(&event) {
+        Ok(data) => send_message(socket, Message::Text(data.into())).await,
+        Err(_) => false,
+    }
+}
+
+async fn send_message(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(timeout(IO_TIMEOUT, socket.send(message)).await, Ok(Ok(())))
+}
+
+struct StreamState {
+    scope: Option<Scope>,
+    floor: Option<DateTime<Utc>>,
+    catalog_seen: HashMap<(Uuid, Uuid), String>,
+    watch_seen: HashMap<Uuid, String>,
+    activity: Option<activity::Snapshot>,
+}
+
+impl StreamState {
+    fn new() -> Self {
+        Self {
+            scope: None,
+            floor: None,
+            catalog_seen: HashMap::new(),
+            watch_seen: HashMap::new(),
+            activity: None,
+        }
+    }
+}
+
+struct Sample {
+    scope: Scope,
+    resync: Option<&'static str>,
+    catalog: catalog::Changes,
+    watch: watch::Changes,
+    activity: Option<activity::Snapshot>,
+}
+
+async fn sample(
+    pool: &PgPool,
+    session: &Session,
+    previous: &mut StreamState,
+    incoming: &mut broadcast::Receiver<Arc<Notice>>,
+) -> sqlx::Result<Option<Sample>> {
+    // Take only the buffered notifications. Slow clients receive an explicit gap.
+    let mut notices = Vec::new();
+    let mut gap = false;
+    for _ in 0..256 {
+        match incoming.try_recv() {
+            Ok(notice) => notices.push(notice),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => gap = true,
+            Err(_) => break,
+        }
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let Some(scope) = scope(&mut tx, session).await? else {
+        return Ok(None);
+    };
+    let mut resync = match &previous.scope {
+        None => Some("connected"),
+        Some(before) if before.admin != scope.admin || before.libraries != scope.libraries => {
+            previous.activity = None;
+            Some("scope_changed")
+        }
+        Some(_) if gap => Some("gap"),
+        Some(_) => None,
+    };
+    let mut catalog = catalog::Changes::default();
+    let mut hints = BTreeSet::new();
+    for notice in &notices {
+        match notice.as_ref() {
+            Notice::Catalog {
+                library_id,
+                changes,
+            } if scope.libraries.binary_search(library_id).is_ok() => {
+                for change in changes {
+                    catalog.merge(*library_id, change.clone());
+                }
+                gap |= catalog.overflow();
+            }
+            Notice::Reset { library_id } if scope.libraries.binary_search(library_id).is_ok() => {
+                gap = true
+            }
+            Notice::Watch { account_id, id } if *account_id == session.user => {
+                hints.insert(*id);
+                gap |= hints.len() > DELTA_LIMIT;
+            }
+            Notice::Gap => gap = true,
+            _ => {}
+        }
+        if gap {
+            resync.get_or_insert("gap");
+            break;
+        }
+    }
+    let mut watch = watch::Changes::default();
+    if resync.is_none()
+        && let (Some(before), Some(floor)) = (&previous.scope, previous.floor)
+    {
+        // Overlap short transactions whose timestamps precede commit. Bound the version cache.
+        let since = floor.max(before.observed_at - chrono::TimeDelta::seconds(4));
+        if catalog
+            .fallback(&mut tx, &scope.libraries, since, &mut previous.catalog_seen)
+            .await?
+        {
+            resync = Some("gap");
+        }
+        watch = watch::changes(
+            &mut tx,
+            session.user,
+            &scope.libraries,
+            since,
+            hints,
+            &mut previous.watch_seen,
+        )
+        .await?;
+        if watch.overflow {
+            resync = Some("gap");
+        }
+    }
+    if resync.is_some() {
+        previous.floor = Some(scope.observed_at);
+        previous.catalog_seen.clear();
+        previous.watch_seen.clear();
+        catalog = catalog::Changes::default();
+    }
+    let activity = if scope.admin {
+        Some(activity::snapshot(&mut tx).await?)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok(Some(Sample {
+        scope,
+        resync,
+        catalog,
+        watch,
+        activity,
+    }))
+}
+
+async fn serve(
+    socket: &mut WebSocket,
+    pool: &PgPool,
+    session: &Session,
+    mut incoming: broadcast::Receiver<Arc<Notice>>,
+) {
+    let mut state = StreamState::new();
+    let mut signals = players::subscribe();
+    let players = || Event::Players {
+        view: players::view(session.user, session.id),
+    };
+    let mut ticks = interval(SAMPLE_INTERVAL);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ping = interval(Duration::from_secs(15));
+    ping.tick().await;
+    let mut last_pong = Instant::now();
+    loop {
+        tokio::select! {
+            // Clients expect the connected resync first.
+            signal = signals.recv(), if state.scope.is_some() => {
+                let sent = match signal {
+                    Ok(players::Signal::Command { player, command }) if player == session.id =>
+                        send(socket, Event::Command { command }).await,
+                    Ok(players::Signal::Changed { account }) if account == session.user =>
+                        send(socket, players()).await,
+                    Ok(players::Signal::Queue { account }) if account == session.user =>
+                        send(socket, Event::Queue {}).await,
+                    Err(broadcast::error::RecvError::Lagged(_)) =>
+                        send(socket, players()).await && send(socket, Event::Queue {}).await,
+                    _ => true,
+                };
+                if !sent { break; }
+            }
+            _ = ticks.tick() => {
+                players::expire(session.user);
+                let Ok(Ok(Some(sample))) = timeout(IO_TIMEOUT, sample(pool, session, &mut state, &mut incoming)).await else {
+                    break;
+                };
+                state.scope = Some(sample.scope);
+                if let Some(reason) = sample.resync && !send(socket, Event::Resync { reason }).await {
+                    break;
+                }
+                if sample.resync == Some("connected") && !send(socket, players()).await { break; }
+                let changes = sample.catalog.into_wire();
+                if !changes.is_empty() && !send(socket, Event::Catalog { changes }).await { break; }
+                if (!sample.watch.rows.is_empty() || !sample.watch.up_next.is_empty()) && !send(socket,
+                    Event::Watch { changes: sample.watch.rows, up_next: sample.watch.up_next },
+                ).await { break; }
+                if state.activity != sample.activity {
+                    if let Some(snapshot) = &sample.activity && !send(socket, Event::Activity { snapshot }).await {
+                        break;
+                    }
+                    state.activity = sample.activity;
+                }
+            }
+            _ = ping.tick() => {
+                if last_pong.elapsed() >= Duration::from_secs(45)
+                    || !send_message(socket, Message::Ping(Default::default())).await
+                { break; }
+            }
+            message = socket.recv() => match message {
+                Some(Ok(Message::Pong(_))) => last_pong = Instant::now(),
+                Some(Ok(Message::Ping(_))) => {}, // Axum automatically replies.
+                Some(Ok(Message::Close(_))) => {
+                    // Flush the peer's close acknowledgement before dropping the socket.
+                    let _ = timeout(IO_TIMEOUT, socket.flush()).await;
+                    break;
+                }
+                _ => break,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_auth_requires_a_version_and_exactly_one_session() {
+        let token = "0".repeat(64);
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            format!("{CREDENTIAL_PREFIX}{token}").parse().unwrap(),
+        );
+        assert!(browser_credential(&headers).is_err());
+        headers.append(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(PROTOCOL),
+        );
+        let Ok(value) = browser_credential(&headers) else {
+            panic!("a single session and the required protocol must be accepted");
+        };
+        assert_eq!(value.to_str().unwrap(), format!("Bearer {token}"));
+        assert!(value.is_sensitive());
+        headers.append(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            format!("{CREDENTIAL_PREFIX}{token}").parse().unwrap(),
+        );
+        assert!(browser_credential(&headers).is_err());
+    }
+}

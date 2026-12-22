@@ -220,6 +220,44 @@ pub struct Batch {
     #[schemars(length(min = 1, max = 100))]
     pub items: Vec<Known>,
 }
+/// Read saved editions and their links in one round trip.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogBulk {
+    #[schemars(length(min = 1, max = 32))]
+    pub ids: Vec<Uuid>,
+    pub language: Option<String>,
+    /// Follow season, episode, album, release and track links this many levels.
+    #[serde(default)]
+    #[schemars(range(max = 3))]
+    pub depth: u8,
+    /// Request missing roots with verified parent links. Never queues descendants.
+    #[serde(default)]
+    pub queue_missing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CatalogBundle {
+    pub edition: Edition,
+    pub etag: String,
+    pub links: Vec<Link>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CatalogBulkPage {
+    pub items: Vec<CatalogBundle>,
+    /// Requested root to installation-private receipt. Poll before reading the edition again.
+    #[serde(default)]
+    pub pending: std::collections::BTreeMap<Uuid, Uuid>,
+    /// No receipt was created. Back off before requesting these roots again.
+    #[serde(default)]
+    pub busy: Vec<Uuid>,
+    /// Use the detail endpoint for missing records, aliases and retired IDs.
+    pub unavailable: Vec<Uuid>,
+    /// Request these IDs in smaller groups. Use detail and paged links for an oversized singleton.
+    pub deferred: Vec<Uuid>,
+}
+
 impl Batch {
     pub fn valid(&self) -> bool {
         (1..=100).contains(&self.items.len())
@@ -301,6 +339,14 @@ pub struct FingerprintInput {
     /// Compressed, URL-safe Chromaprint string.
     #[schemars(length(min = 16, max = 65536), regex(pattern = "^[A-Za-z0-9_-]+$"))]
     pub fingerprint: String,
+}
+
+/// Private recording candidates with a durable, installation-scoped receipt.
+#[derive(Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FingerprintLookup {
+    pub key: Uuid,
+    pub input: FingerprintInput,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]

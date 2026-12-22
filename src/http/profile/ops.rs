@@ -17,7 +17,6 @@ use rand_core::{OsRng, RngCore};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use uuid::{Uuid, Variant};
 
@@ -27,7 +26,7 @@ use super::{
         Entry, MAX_ITEMS, NamedList, Playlist, Queue, QueuePurpose, QueueShuffle, Section,
         visible_members,
     },
-    hidden, invalid, limit, lock_revision,
+    hidden, invalid, limit, lists, lock_revision,
     media::{Media, Reference, Role},
     page, read_committed, revision, snapshot, timed_problem,
 };
@@ -137,7 +136,7 @@ impl Action {
                 Self::Create { .. } => true,
                 _ => self.id().is_some(),
             },
-            Section::Loved => matches!(
+            Section::Loved | Section::LovedAlbums | Section::LovedArtists => matches!(
                 self,
                 Self::Add {
                     id: None,
@@ -238,9 +237,7 @@ pub(super) struct Expired {
     server_time: DateTime<Utc>,
 }
 
-#[derive(sqlx::FromRow)]
-struct Receipt {
-    request_hash: Vec<u8>,
+struct Outcome {
     collection_id: Option<String>,
     applied_revision: i64,
     unchanged: bool,
@@ -318,20 +315,19 @@ async fn apply_operation(
         .as_deref()
         .map(revision)
         .transpose()?;
-    if expected.is_none() && matches!(input.action, Action::Delete { .. } | Action::Replace { .. }
-        | Action::ExtendMusic { .. } | Action::ContinueQueue { .. })
+    if expected.is_none()
+        && matches!(
+            input.action,
+            Action::Delete { .. }
+                | Action::Replace { .. }
+                | Action::ExtendMusic { .. }
+                | Action::ContinueQueue { .. }
+        )
     {
         return Err(invalid());
     }
-    let request = serde_json::to_vec(&(section, &input)).map_err(ApiError::unavailable)?;
-    let hash = Sha256::digest(request).to_vec();
-    let outcome = match record(pool, user, section, &input, expected, hash).await {
-        Ok((receipt, inserted)) => {
-            if inserted && let Err(error) = prune_receipts(pool).await {
-                tracing::warn!(%error, "could not prune expired profile operation receipts");
-            }
-            Ok(receipt)
-        }
+    let outcome = match record(pool, user, section, &input, expected).await {
+        Ok(outcome) => Ok(outcome),
         Err(Fault::Conflict(reason)) => Err(reason),
         Err(Fault::Expired(expired)) => {
             return Ok((StatusCode::GONE, Json(expired)).into_response());
@@ -339,6 +335,10 @@ async fn apply_operation(
         Err(Fault::Api(error)) => return Err(error),
     };
 
+    if section == Section::Queue && outcome.is_ok() {
+        crate::http::players::queue_changed(user);
+        super::dj::follow(pool, user);
+    }
     let id = match &outcome {
         Ok(receipt) => receipt.collection_id.clone(),
         Err(_) => input.action.id().map(str::to_owned),
@@ -402,44 +402,18 @@ async fn record(
     section: Section,
     input: &Input,
     expected: Option<i64>,
-    hash: Vec<u8>,
-) -> Result<(Receipt, bool), Fault> {
-    // Browse before taking a connection and the account lock. A replay uses
-    // its original receipt, and a concurrent edit invalidates this result.
+) -> Result<Outcome, Fault> {
+    // Resolve the browse page before taking the write lock. The guarded write
+    // verifies that the stored cursor and selected item still match.
     let page_result = if matches!(input.action, Action::ContinueQueue { .. }) {
-        Some(load_song_page(pool, user, input.op_id).await)
-    } else { None };
+        Some(load_song_page(pool, user).await)
+    } else {
+        None
+    };
     let mut tx = read_committed(pool).await?;
-    // Account scope includes operation IDs used in any section. Serialize receipt lookup and insert.
-    sqlx::query("SELECT id FROM account WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(user)
-        .fetch_one(&mut *tx)
-        .await?;
-    if let Some(receipt) = sqlx::query_as::<_, Receipt>(
-        "SELECT request_hash, collection_id, applied_revision, unchanged
-         FROM profile_operation WHERE account_id = $1 AND op_id = $2",
-    )
-    .bind(user)
-    .bind(input.op_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    {
-        if receipt.request_hash != hash {
-            return Err(ApiError::new(StatusCode::CONFLICT, "op_id_reused").into());
-        }
-        tx.commit().await?;
-        return Ok((receipt, false));
-    }
-    let (server_time, oldest): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
-        "SELECT checked_at, greatest(issued_before, checked_at - interval '7 days')
-         FROM profile_receipt_pruning, (SELECT clock_timestamp() AS checked_at) AS time",
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| {
-        tracing::error!("profile receipt pruning cutoff is missing");
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "receipt_cutoff_missing")
-    })?;
+    let current = lock_revision(&mut tx, user, section).await?;
+    let server_time = Utc::now();
+    let oldest = server_time - TimeDelta::days(7);
     let issued_at = (input.op_id.get_version_num() == 7
         && input.op_id.get_variant() == Variant::RFC4122)
         .then(|| {
@@ -462,23 +436,35 @@ async fn record(
             server_time,
         }));
     }
-    let current = lock_revision(&mut tx, user, section).await?;
+    let action = &input.action;
+    if matches!(action, Action::Create { .. }) {
+        let kind = lists::named_kind(section);
+        let id = format!("{kind}-{}", input.op_id);
+        if lists::entry(&mut tx, user, section, &id).await?.is_some() {
+            tx.commit().await?;
+            return Ok(Outcome {
+                collection_id: Some(id),
+                applied_revision: current,
+                unchanged: true,
+            });
+        }
+    }
     if expected.is_some_and(|expected| expected != current) {
         return Err(Fault::Conflict("revision_changed"));
     }
-
     let mut store = Store {
         conn: &mut tx,
         user,
         section,
     };
-    let action = &input.action;
     let (collection_id, changed) = match section {
         Section::Lists | Section::Playlists => {
-            let (id, changed) = store.collection(action).await?;
+            let (id, changed) = store.collection(action, input.op_id).await?;
             (Some(id), changed)
         }
-        Section::Loved => (None, store.loved(action).await?),
+        Section::Loved | Section::LovedAlbums | Section::LovedArtists => {
+            (None, store.loved(action).await?)
+        }
         Section::Queue => {
             let changed = match (action, page_result) {
                 (Action::ContinueQueue { expected_current }, Some(page)) => {
@@ -495,43 +481,12 @@ async fn record(
     } else {
         current
     };
-    sqlx::query(
-        "INSERT INTO profile_operation (account_id, op_id, request_hash, collection_id, applied_revision, unchanged, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    ).bind(user).bind(input.op_id).bind(&hash).bind(&collection_id).bind(applied_revision)
-        .bind(!changed).bind(server_time).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok((
-        Receipt {
-            request_hash: hash,
-            collection_id,
-            applied_revision,
-            unchanged: !changed,
-        },
-        true,
-    ))
-}
-
-async fn prune_receipts(pool: &PgPool) -> Result<(), sqlx::Error> {
-    // Advancing the cutoff and deleting receipts must commit together. The
-    // extra five minutes cover IDs accepted with future clock skew.
-    sqlx::query(
-        "WITH cutoff AS MATERIALIZED (SELECT clock_timestamp() - interval '7 days' AS issued_before),
-         expired AS MATERIALIZED (
-            SELECT account_id,op_id FROM profile_operation, cutoff
-            WHERE created_at < cutoff.issued_before - interval '5 minutes'
-            ORDER BY created_at,account_id,op_id LIMIT 64
-         ), locked AS (
-            SELECT singleton FROM profile_receipt_pruning WHERE EXISTS (SELECT FROM expired)
-            FOR UPDATE SKIP LOCKED
-         ), advanced AS (
-            UPDATE profile_receipt_pruning p
-            SET issued_before=greatest(p.issued_before, cutoff.issued_before)
-            FROM cutoff, locked WHERE p.singleton=locked.singleton RETURNING p.singleton
-         ) DELETE FROM profile_operation p USING expired e, advanced
-         WHERE (p.account_id,p.op_id)=(e.account_id,e.op_id)",
-    ).execute(pool).await?;
-    Ok(())
+    Ok(Outcome {
+        collection_id,
+        applied_revision,
+        unchanged: !changed,
+    })
 }
 
 struct Store<'a> {
@@ -542,38 +497,23 @@ struct Store<'a> {
 
 impl Store<'_> {
     async fn entry(&mut self, id: &str) -> Result<Option<Entry>, ApiError> {
-        let value = sqlx::query_scalar(
-            "SELECT value FROM profile_entry WHERE account_id = $1 AND section = $2 AND key = $3",
-        )
-        .bind(self.user)
-        .bind(self.section.name())
-        .bind(id)
-        .fetch_optional(&mut *self.conn)
-        .await?;
-        value.map(|value| self.section.entry(id, value)).transpose()
+        lists::entry(self.conn, self.user, self.section, id).await
     }
 
     async fn save(&mut self, id: &str, entry: Entry) -> Result<bool, ApiError> {
-        let count = sqlx::query(
-            "INSERT INTO profile_entry (account_id, section, key, value) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (account_id, section, key) DO UPDATE SET
-               value = excluded.value, updated_at = clock_timestamp()
-             WHERE profile_entry.value IS DISTINCT FROM excluded.value",
-        )
-        .bind(self.user)
-        .bind(self.section.name())
-        .bind(id)
-        .bind(entry.value())
-        .execute(&mut *self.conn)
-        .await?
-        .rows_affected();
-        Ok(count != 0)
+        lists::save(self.conn, self.user, self.section, id, entry).await
     }
 
     async fn name(&mut self, id: &str, name: Option<&str>) -> Result<String, ApiError> {
+        let kind = lists::named_kind(self.section);
         let names = sqlx::query_scalar::<_, String>(
-            "SELECT value->>'name' FROM profile_entry WHERE account_id = $1 AND section = $2 AND key <> $3",
-        ).bind(self.user).bind(self.section.name()).bind(id).fetch_all(&mut *self.conn).await?;
+            "SELECT name FROM lists WHERE account_id=$1 AND type=$2 AND id IS DISTINCT FROM $3",
+        )
+        .bind(self.user)
+        .bind(kind)
+        .bind(lists::named_id(id, kind))
+        .fetch_all(&mut *self.conn)
+        .await?;
         let names: HashSet<_> = names
             .into_iter()
             .map(|name| name.trim().to_lowercase())
@@ -607,7 +547,7 @@ impl Store<'_> {
         Ok(name.to_owned())
     }
 
-    async fn collection(&mut self, action: &Action) -> Result<(String, bool), Fault> {
+    async fn collection(&mut self, action: &Action, op_id: Uuid) -> Result<(String, bool), Fault> {
         let role = if self.section == Section::Lists {
             Role::Saved
         } else {
@@ -621,21 +561,11 @@ impl Store<'_> {
             } else {
                 "playlist"
             };
-            format!("{prefix}-{}", Uuid::new_v4())
+            format!("{prefix}-{op_id}")
         };
         if let Action::Delete { .. } = action {
-            let removed = sqlx::query(
-                "DELETE FROM profile_entry WHERE account_id=$1 AND section=$2 AND key=$3",
-            )
-            .bind(self.user)
-            .bind(self.section.name())
-            .bind(&id)
-            .execute(&mut *self.conn)
-            .await?;
-            if removed.rows_affected() == 0 {
-                return Err(hidden().into());
-            }
-            return Ok((id, true));
+            let removed = lists::remove(self.conn, self.user, self.section, &id).await?;
+            return Ok((id, removed));
         }
         let (name, old) = if let Action::Create { name, .. } = action {
             (self.name(&id, name.as_deref()).await?, Vec::new())
@@ -690,70 +620,90 @@ impl Store<'_> {
     }
 
     async fn loved(&mut self, action: &Action) -> Result<bool, Fault> {
+        let role = self.section.loved_role().ok_or_else(invalid)?;
         let refs = action.references()?;
         let media = Media::load(self.conn, self.user, refs.iter(), true, false).await?;
-        let count = match action {
+        let (ids, add) = match action {
             Action::Add { .. } => {
-                let tracks = resolved(&refs, &media, Role::Song)?;
-                sqlx::query(
-                    "WITH batch AS MATERIALIZED (SELECT clock_timestamp() AS applied_at)
-                     INSERT INTO profile_entry (account_id, section, key, value, item_id, updated_at, loved_ordinal)
-                     SELECT $1, 'loved', t.id::text, 'true', t.id, batch.applied_at, (t.n - 1)::smallint
-                     FROM unnest($2::uuid[]) WITH ORDINALITY AS t(id, n) CROSS JOIN batch
-                     WHERE NOT EXISTS (SELECT FROM profile_entry e
-                         WHERE e.account_id = $1 AND e.section = 'loved' AND e.item_id = t.id)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(self.user)
-                .bind(tracks)
-                .execute(&mut *self.conn)
-                .await?
-                .rows_affected()
+                let mut ids = resolved(&refs, &media, role)?;
+                // The newest-first view preserves the input order within a batch.
+                ids.reverse();
+                (ids, true)
             }
             Action::Remove { .. } => {
-                let Some(track) = media.canonical(&refs[0], Role::Song) else {
+                let Some(id) = media.canonical(&refs[0], role) else {
                     return Ok(false);
                 };
-                sqlx::query("DELETE FROM profile_entry WHERE account_id=$1 AND section='loved' AND item_id=$2")
-                    .bind(self.user).bind(track).execute(&mut *self.conn).await?.rows_affected()
+                (vec![id], false)
             }
             _ => return Err(invalid().into()),
         };
-        Ok(count != 0)
+        Ok(lists::flags(self.conn, self.user, self.section.list_type(), &ids, add).await?)
     }
 
     async fn continue_queue(&mut self, expected: &Current, page: SongBatch) -> Result<bool, Fault> {
-        let Some(Entry::Queue(mut queue)) = self.entry("active").await? else { return Err(target_changed()); };
-        if queue.song_page.as_ref() != Some(&page.cursor) || queue.items.len() >= MAX_ITEMS
-            || queue.removed.len() >= MAX_ITEMS || queue.music.is_some()
+        let Some(Entry::Queue(mut queue)) = self.entry("active").await? else {
+            return Err(target_changed());
+        };
+        if queue.song_page.as_ref() != Some(&page.cursor)
+            || queue.items.len() >= MAX_ITEMS
+            || queue.removed.len() >= MAX_ITEMS
+            || queue.music.is_some()
         {
             return Err(target_changed());
         }
         let proposed: Vec<_> = page.ids.into_iter().map(Reference::canonical).collect();
-        let media = Media::load(self.conn, self.user, queue.items.iter().chain(&proposed), true, false).await?;
+        let media = Media::load(
+            self.conn,
+            self.user,
+            queue.items.iter().chain(&proposed),
+            true,
+            false,
+        )
+        .await?;
         let (visible, index) = queue.visible_members(&media);
         let current = visible.get(index).copied().ok_or_else(target_changed)?;
         guard_current(expected, Some(current))?;
-        if media.canonical(&Reference::canonical(current), Role::Song).is_none() {
+        if media
+            .canonical(&Reference::canonical(current), Role::Song)
+            .is_none()
+        {
             return Err(target_changed());
         }
-        let mut seen: HashSet<_> = queue.items.iter().filter_map(queue_item_id)
-            .chain(queue.removed.iter().copied()).collect();
-        let candidates: Vec<_> = proposed.iter().filter_map(|item| media.canonical(item, Role::Song))
-            .filter(|&id| seen.insert(id)).collect();
+        let mut seen: HashSet<_> = queue
+            .items
+            .iter()
+            .filter_map(queue_item_id)
+            .chain(queue.removed.iter().copied())
+            .collect();
+        let candidates: Vec<_> = proposed
+            .iter()
+            .filter_map(|item| media.canonical(item, Role::Song))
+            .filter(|&id| seen.insert(id))
+            .collect();
         let mut ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT c.id FROM unnest($1::uuid[]) WITH ORDINALITY AS c(id,n)
-             WHERE EXISTS(SELECT FROM sonic_source s JOIN library_access g USING(library_id)
-               JOIN library_file f ON f.id=s.file_id
-               WHERE g.account_id=$2 AND s.track=c.id AND f.probe->>'encrypted' IS DISTINCT FROM 'true')
+             WHERE EXISTS (SELECT FROM entities e JOIN library_access g USING (library_id)
+               JOIN libraries l ON l.id=e.library_id JOIN entity_files ef ON ef.entity_id=e.id
+               JOIN library_files f ON f.id=ef.file_id
+               WHERE g.account_id=$2 AND e.id=c.id AND e.kind='track' AND e.available
+                 AND l.removed_at IS NULL AND f.status='ok')
              ORDER BY c.n LIMIT $3",
-        ).bind(&candidates).bind(self.user).bind((MAX_ITEMS - queue.items.len()) as i64)
-            .fetch_all(&mut *self.conn).await?;
+        )
+        .bind(&candidates)
+        .bind(self.user)
+        .bind((MAX_ITEMS - queue.items.len()) as i64)
+        .fetch_all(&mut *self.conn)
+        .await?;
         if let Some(shuffle) = &mut queue.shuffle {
             shuffle.added.extend(&ids);
-            if let Some(seed) = shuffle.seed { shuffle_page(&mut ids, seed); }
+            if let Some(seed) = shuffle.seed {
+                shuffle_page(&mut ids, seed);
+            }
         }
-        queue.items.extend(ids.into_iter().map(Reference::canonical));
+        queue
+            .items
+            .extend(ids.into_iter().map(Reference::canonical));
         queue.song_page = page.next;
         Ok(self.save("active", Entry::Queue(queue)).await?)
     }
@@ -769,13 +719,18 @@ impl Store<'_> {
             self.user,
             refs.iter().chain(&old.items),
             true,
-            false,
+            true,
         )
         .await?;
+        super::queue::reject_podcasts(refs.iter(), &media)?;
         let (visible, index) = old.visible_members(&media);
         let current = visible.get(index).copied();
         let upcoming = usize::from(current.is_some()) + index;
-        if let Action::ExtendMusic { expected_current, source } = action {
+        if let Action::ExtendMusic {
+            expected_current,
+            source,
+        } = action
+        {
             guard_current(expected_current, current)?;
             if matches!(source, MusicSource::Stop) {
                 if old.music.take().is_none() {
@@ -785,10 +740,16 @@ impl Store<'_> {
                 return Ok(true);
             }
             let current = current.ok_or_else(target_changed)?;
-            if old.purpose.is_some() || old.song_page.is_some() || old.removed.len() >= MAX_ITEMS
+            if old.purpose.is_some()
+                || old.song_page.is_some()
+                || old.removed.len() >= MAX_ITEMS
                 || old.items.len() >= MAX_ITEMS
                 || old.items.get(old.index).and_then(Reference::single) != Some(current)
-                || visible.iter().any(|&id| media.canonical(&Reference::canonical(id), Role::Song).is_none())
+                || visible.iter().any(|&id| {
+                    media
+                        .canonical(&Reference::canonical(id), Role::Song)
+                        .is_none()
+                })
             {
                 return Err(target_changed());
             }
@@ -796,18 +757,28 @@ impl Store<'_> {
                 MusicSource::Similar => (Some(current), 100),
                 MusicSource::History => (None, 100),
                 MusicSource::Continue => {
-                    let state = old.music.as_ref().filter(|s| s.remaining > 0
-                        && s.seed.is_none_or(|id| visible.contains(&id))).ok_or_else(target_changed)?;
+                    let state = old
+                        .music
+                        .as_ref()
+                        .filter(|s| {
+                            s.remaining > 0 && s.seed.is_none_or(|id| visible.contains(&id))
+                        })
+                        .ok_or_else(target_changed)?;
                     (state.seed, state.remaining)
                 }
                 MusicSource::Stop => unreachable!(),
             };
             let limit = remaining.min(10).min(MAX_ITEMS - old.items.len());
-            let excluded: Vec<_> = old.items.iter().filter_map(queue_item_id)
-                .chain(old.removed.iter().copied()).collect();
+            let excluded: Vec<_> = old
+                .items
+                .iter()
+                .filter_map(queue_item_id)
+                .chain(old.removed.iter().copied())
+                .collect();
             let (mut ids, approximate) = crate::http::sonic::extend_music(
                 self.conn, self.user, seed, &visible, &excluded, limit,
-            ).await?;
+            )
+            .await?;
             // Lock the new grants and members before storing any selected IDs.
             let proposed: Vec<_> = ids.iter().copied().map(Reference::canonical).collect();
             let grants = Media::load(self.conn, self.user, proposed.iter(), true, false).await?;
@@ -816,11 +787,20 @@ impl Store<'_> {
             }
             if let Some(order) = &mut old.shuffle {
                 order.added.extend(&ids);
-                if let Some(seed) = order.seed { shuffle_page(&mut ids, seed); }
+                if let Some(seed) = order.seed {
+                    shuffle_page(&mut ids, seed);
+                }
             }
-            old.items.extend(ids.iter().copied().map(Reference::canonical));
+            old.items
+                .extend(ids.iter().copied().map(Reference::canonical));
             old.music = Some(super::entry::MusicContinuation {
-                seed, approximate, remaining: if ids.len() < limit { 0 } else { remaining - ids.len() },
+                seed,
+                approximate,
+                remaining: if ids.len() < limit {
+                    0
+                } else {
+                    remaining - ids.len()
+                },
             });
             self.save("active", Entry::Queue(old)).await?;
             return Ok(true);
@@ -855,7 +835,9 @@ impl Store<'_> {
                     .get(*index)
                     .and_then(|item| media.canonical(item, Role::Playable));
                 purpose = *new_purpose;
-                if cursor.as_ref().is_some_and(|p| !p.valid()) { return Err(invalid().into()); }
+                if cursor.as_ref().is_some_and(|p| !p.valid()) {
+                    return Err(invalid().into());
+                }
                 shuffle_changed = cursor != &song_page || shuffle.is_some();
                 song_page = cursor.clone();
                 shuffle = None;
@@ -905,7 +887,11 @@ impl Store<'_> {
                     if old.removed.len() < MAX_ITEMS && !old.removed.contains(&id) {
                         old.removed.push(id);
                     }
-                    if old.music.as_ref().is_some_and(|state| state.seed == Some(id)) {
+                    if old
+                        .music
+                        .as_ref()
+                        .is_some_and(|state| state.seed == Some(id))
+                    {
                         old.music = None;
                     }
                 }
@@ -957,10 +943,21 @@ impl Store<'_> {
         }
 
         let replace = matches!(action, Action::Replace { .. });
+        // A song the listener queues is no longer the DJ's.
+        let mut dj_songs = old.dj_songs.clone();
+        if replace || matches!(action, Action::InsertNext { .. } | Action::Append { .. }) {
+            let asked = resolved(&refs, &media, Role::Playable)?;
+            dj_songs.retain(|id| !replace && !asked.contains(id));
+        }
+        let dj = old.dj;
         let select = matches!(action, Action::Select { .. });
         let selected = selected.or_else(|| members.first().copied());
-        let changed = members != visible || selected != current || purpose != old.purpose
-            || shuffle_changed || (replace && (old.music.is_some() || !old.removed.is_empty()));
+        let changed = members != visible
+            || selected != current
+            || purpose != old.purpose
+            || shuffle_changed
+            || (replace && (old.music.is_some() || !old.removed.is_empty()))
+            || dj_songs != old.dj_songs;
         if !replace && !select && !changed && !shuffle_changed {
             return Ok(false);
         }
@@ -1015,6 +1012,8 @@ impl Store<'_> {
                 song_page,
                 music: previous.music,
                 removed: previous.removed,
+                dj,
+                dj_songs,
             }),
         )
         .await?;
@@ -1039,15 +1038,19 @@ struct SongBatch {
     next: Option<crate::http::client::SongPage>,
 }
 
-async fn load_song_page(pool: &PgPool, user: Uuid, op_id: Uuid) -> Result<SongBatch, Fault> {
-    let (sqlx::types::Json(cursor), size): (sqlx::types::Json<crate::http::client::SongPage>, i32) = sqlx::query_as(
-        "SELECT value->'song_page',jsonb_array_length(value->'items') FROM profile_entry WHERE account_id=$1 AND section='queue'
-         AND key='active' AND value ? 'song_page' AND NOT EXISTS (
-             SELECT FROM profile_operation WHERE account_id=$1 AND op_id=$2)",
-    ).bind(user).bind(op_id).fetch_optional(pool).await?.ok_or_else(target_changed)?;
-    let remaining = MAX_ITEMS.saturating_sub(size as usize);
-    if remaining == 0 { return Err(target_changed()); }
-    let (ids, next) = crate::http::client::queue_page(pool, user, &cursor.bounded(remaining as u32)).await?;
+async fn load_song_page(pool: &PgPool, user: Uuid) -> Result<SongBatch, Fault> {
+    let mut tx = snapshot(pool).await?;
+    let (_, queue) = super::queue::load(&mut tx, user)
+        .await?
+        .ok_or_else(target_changed)?;
+    let cursor = queue.song_page.ok_or_else(target_changed)?;
+    tx.commit().await?;
+    let remaining = MAX_ITEMS.saturating_sub(queue.items.len());
+    if remaining == 0 {
+        return Err(target_changed());
+    }
+    let (ids, next) =
+        crate::http::client::queue_page(pool, user, &cursor.bounded(remaining as u32)).await?;
     Ok(SongBatch { cursor, ids, next })
 }
 
@@ -1211,46 +1214,4 @@ fn guard_current(expected: &Current, current: Option<Uuid>) -> Result<(), Fault>
     } else {
         Err(target_changed())
     }
-}
-
-pub(super) async fn loved_page(
-    conn: &mut PgConnection,
-    user: Uuid,
-    revision: i64,
-    after: Option<Uuid>,
-    page_size: i64,
-) -> Result<Page, ApiError> {
-    let (mut order, count, found): (Vec<Uuid>, i64, bool) = sqlx::query_as(
-        "WITH visible AS (
-            SELECT DISTINCT ON (e.item_id) e.item_id, e.updated_at, -e.loved_ordinal AS batch_order, e.row_id
-            FROM profile_entry e JOIN media_item i ON i.id=e.item_id AND i.available AND i.kind='track'
-            JOIN library_access a ON a.library_id=i.library_id AND a.account_id=e.account_id
-            WHERE e.account_id=$1 AND e.section='loved'
-            ORDER BY e.item_id, e.updated_at DESC, batch_order DESC, e.row_id DESC
-        ), anchor AS (SELECT updated_at, batch_order, row_id FROM visible WHERE item_id=$2)
-        SELECT ARRAY(SELECT item_id FROM visible
-            WHERE $2::uuid IS NULL OR (updated_at,batch_order,row_id) < (SELECT updated_at,batch_order,row_id FROM anchor)
-            ORDER BY updated_at DESC,batch_order DESC,row_id DESC LIMIT $3),
-            (SELECT count(*) FROM visible), ($2 IS NULL OR EXISTS (SELECT FROM anchor))",
-    ).bind(user).bind(after).bind(page_size + 1).fetch_one(conn).await?;
-    if !found {
-        return Err(super::conflict());
-    }
-    let next = if order.len() > page_size as usize {
-        order.pop();
-        order.last().copied()
-    } else {
-        None
-    };
-    let entries = order
-        .iter()
-        .map(|id| (id.to_string(), Value::Bool(true)))
-        .collect();
-    Ok(Page {
-        revision: revision.to_string(),
-        entries,
-        next,
-        count: Some(count),
-        order: Some(order),
-    })
 }

@@ -1,4 +1,4 @@
-use super::{Parent, resolve};
+use super::{Child, Parent, resolve};
 use heya_metadata_client::{
     Client, Error as ClientError, Read, Uuid,
     api::{Detail, Link, LinkQuery},
@@ -22,11 +22,100 @@ struct ArtistEditions {
 
 /// Reuse the shared catalog's index of published track lists across albums.
 #[derive(Default)]
-pub(crate) struct EditionCache(VecDeque<ArtistEditions>);
+pub(crate) struct EditionCache {
+    artists: VecDeque<ArtistEditions>,
+    releases: VecDeque<(Uuid, Instant)>,
+    pub(crate) batch: std::sync::Arc<BTreeMap<Uuid, heya_metadata_client::api::CatalogBundle>>,
+    pub(crate) batch_language: Option<String>,
+    pub(crate) pending: BTreeMap<Uuid, Uuid>,
+    pub(crate) busy: BTreeSet<Uuid>,
+    pub(crate) deferred: BTreeSet<Uuid>,
+}
 
 impl EditionCache {
     pub(crate) fn invalidate(&mut self) {
-        self.0.clear();
+        self.artists.clear();
+        self.releases.clear();
+        self.clear_batch();
+    }
+
+    pub(crate) fn clear_batch(&mut self) {
+        self.batch = Default::default();
+        self.batch_language = None;
+        self.pending.clear();
+        self.busy.clear();
+        self.deferred.clear();
+    }
+
+    pub(crate) async fn prefetch(
+        &mut self,
+        client: &Client,
+        ids: Vec<Uuid>,
+        lang: &str,
+        depth: u8,
+        queue_missing: bool,
+    ) {
+        self.clear_batch();
+        if ids.is_empty() {
+            return;
+        }
+        let request = heya_metadata_client::api::CatalogBulk {
+            ids,
+            language: Some(lang.to_owned()),
+            depth,
+            queue_missing,
+        };
+        // Only deferred roots are eligible for another, smaller bulk read.
+        let Ok(page) = client.bulk(&request).await else {
+            return;
+        };
+        let mut records = BTreeMap::new();
+        for item in page.items {
+            let id = item.edition.record.id;
+            if id.is_nil()
+                || item.edition.revision <= 0
+                || item.etag.is_empty()
+                || item.links.len() > 10_000
+                || records.insert(id, item).is_some()
+            {
+                return;
+            }
+        }
+        if page.pending.iter().any(|(id, receipt)| {
+            !request.ids.contains(id) || receipt.is_nil() || records.contains_key(id)
+        }) || page.busy.iter().any(|id| {
+            !request.ids.contains(id) || page.pending.contains_key(id) || records.contains_key(id)
+        }) {
+            return;
+        }
+        if request.ids.len() > 1 {
+            self.deferred.extend(page.deferred.into_iter().filter(|id| {
+                request.ids.contains(id)
+                    && !records.contains_key(id)
+                    && !page.pending.contains_key(id)
+                    && !page.busy.contains(id)
+            }));
+        }
+        self.pending = page.pending;
+        self.busy = page.busy.into_iter().collect();
+        self.batch = std::sync::Arc::new(records);
+        self.batch_language = Some(lang.to_owned());
+    }
+
+    /// One best-effort edition read exposes the embedded recording IDs to
+    /// the metadata service. It never substitutes for the track's own lookup.
+    pub(crate) async fn prime_release(&mut self, client: &Client, release: Uuid) {
+        self.releases.retain(|(_, at)| at.elapsed() < CACHE_AGE);
+        if release.is_nil() || self.releases.iter().any(|(id, _)| *id == release) {
+            return;
+        }
+        if self.releases.len() >= 256 {
+            self.releases.pop_front();
+        }
+        self.releases.push_back((release, Instant::now()));
+        if let Err(error) = client.record(release, None, None).await {
+            tracing::debug!(%release, %error, "could not load tagged edition before recording lookup");
+        }
     }
 
     async fn saved(
@@ -35,8 +124,9 @@ impl EditionCache {
         artist: Uuid,
         group: Uuid,
     ) -> Result<BTreeSet<Uuid>, Error> {
-        self.0.retain(|entry| entry.saved_at.elapsed() < CACHE_AGE);
-        if let Some(entry) = self.0.iter().find(|entry| entry.id == artist) {
+        self.artists
+            .retain(|entry| entry.saved_at.elapsed() < CACHE_AGE);
+        if let Some(entry) = self.artists.iter().find(|entry| entry.id == artist) {
             return Ok(entry.groups.get(&group).cloned().unwrap_or_default());
         }
         let mut groups = BTreeMap::<_, BTreeSet<_>>::new();
@@ -61,10 +151,10 @@ impl EditionCache {
         }
         let result = groups.get(&group).cloned().unwrap_or_default();
         if groups.len() <= 5_000 {
-            if self.0.len() == MAX_CACHED_ARTISTS {
-                self.0.pop_front();
+            if self.artists.len() == MAX_CACHED_ARTISTS {
+                self.artists.pop_front();
             }
-            self.0.push_back(ArtistEditions {
+            self.artists.push_back(ArtistEditions {
                 id: artist,
                 saved_at: Instant::now(),
                 groups,
@@ -76,7 +166,7 @@ impl EditionCache {
 
 pub(super) enum Error {
     Changed,
-    Pending(Duration),
+    Pending,
     Limit,
     Invalid,
     Remote(ClientError),
@@ -85,6 +175,7 @@ pub(super) enum Error {
 struct Reader<'a> {
     client: &'a Client,
     language: &'a str,
+    batch: std::sync::Arc<BTreeMap<Uuid, heya_metadata_client::api::CatalogBundle>>,
     pages_left: usize,
     owner: Uuid,
     revision: i64,
@@ -93,6 +184,20 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     async fn links(&mut self, id: Uuid, relations: &[&str]) -> Result<Vec<Link>, Error> {
+        if let Some(item) = self.batch.get(&id)
+            && (id != self.owner || item.edition.revision == self.revision)
+            && item.edition.record.language == self.language
+        {
+            return Ok(relations
+                .iter()
+                .flat_map(|relation| {
+                    item.links
+                        .iter()
+                        .filter(move |link| link.relation == *relation)
+                })
+                .cloned()
+                .collect());
+        }
         let mut links = vec![];
         let mut revision = (id == self.owner).then_some(self.revision);
         for &relation in relations {
@@ -141,7 +246,7 @@ impl Reader<'_> {
                 // A sole linked edition can be a stub. A detail read lets
                 // the shared catalogue materialize its verified track list.
                 match self.client.record(id, Some(self.language), None).await {
-                    Ok(Read::Pending(p)) => Err(Error::Pending(p.retry_after)),
+                    Ok(Read::Pending(_)) => Err(Error::Pending),
                     Ok(Read::Found { value, .. })
                         if value.record.id == id
                             && matches!(value.record.detail, Detail::Release(_)) =>
@@ -162,6 +267,7 @@ impl Reader<'_> {
         &mut self,
         parent: &Parent,
         cache: &mut EditionCache,
+        children: &[Child],
     ) -> Result<Vec<Link>, Error> {
         let links = self.links(parent.entity_id, &["release"]).await?;
         let claim = parent.ids.get("musicbrainz_release");
@@ -222,10 +328,19 @@ impl Reader<'_> {
             }
         }
         let only_edition = editions.len() == 1;
+        let compare = !only_edition
+            && claim.is_none()
+            && children.len() >= 3
+            && children
+                .iter()
+                .all(|child| child.duration_ms.is_some_and(|d| d > 0));
         let mut tracks: Option<Vec<Link>> = None;
         for id in editions.into_keys() {
-            let list = self.edition(id, only_edition).await?;
-            if list.is_empty() {
+            let list = self.edition(id, only_edition || compare).await?;
+            if list.is_empty() && compare {
+                return Ok(Vec::new());
+            }
+            if list.is_empty() || (compare && !resolve::same_edition(parent, children, &list)) {
                 continue;
             }
             // Never pool disjoint slots from different pressings. A common
@@ -233,10 +348,14 @@ impl Reader<'_> {
             // in every published edition under consideration.
             if let Some(common) = tracks.as_mut() {
                 common.retain(|link| {
-                    let mut slot = list.iter().filter(|other| {
-                        other.medium == link.medium && other.position == link.position
-                    }).peekable();
-                    link.entity_id.is_some() && slot.peek().is_some()
+                    let mut slot = list
+                        .iter()
+                        .filter(|other| {
+                            other.medium == link.medium && other.position == link.position
+                        })
+                        .peekable();
+                    link.entity_id.is_some()
+                        && slot.peek().is_some()
                         && slot.all(|other| other.entity_id == link.entity_id)
                 });
             } else {
@@ -256,10 +375,12 @@ pub(super) async fn scope(
     parent: &Parent,
     cache: &mut EditionCache,
     sources: &mut BTreeSet<Uuid>,
+    children: &[Child],
 ) -> Result<Vec<Link>, Error> {
     let mut reader = Reader {
         client,
         language: &parent.language,
+        batch: cache.batch.clone(),
         pages_left: MAX_PAGES,
         owner: parent.entity_id,
         revision: parent.revision,
@@ -276,13 +397,26 @@ pub(super) async fn scope(
             &["episode"]
         }
         ("artist", Detail::Artist(_)) => &["release_group", "release", "store_release"],
-        ("album", Detail::Release(_)) if parent.ids.get("musicbrainz_release")
-            .is_none_or(|id| parent.record.ids.get("musicbrainz") == Some(id)) =>
+        ("album", Detail::Release(_))
+            if parent
+                .ids
+                .get("musicbrainz_release")
+                .is_none_or(|id| parent.record.ids.get("musicbrainz") == Some(id)) =>
         {
             &["track", "store_track"]
         }
-        ("album", Detail::ReleaseGroup(_)) => return reader.group(parent, cache).await,
+        ("album", Detail::ReleaseGroup(_)) => return reader.group(parent, cache, children).await,
         _ => return Err(Error::Invalid),
     };
-    reader.links(parent.entity_id, relations).await
+    let mut links = reader.links(parent.entity_id, relations).await?;
+    if matches!(parent.kind.as_str(), "anime" | "tv")
+        && links
+            .iter()
+            .any(|link| link.relation == "season" && link.source.as_deref() == Some("thexem"))
+    {
+        // Both pages must describe the same series revision. Only the series
+        // exposes source numbering across the boundaries of individual seasons.
+        links.extend(reader.links(parent.entity_id, &["placement"]).await?);
+    }
+    Ok(links)
 }

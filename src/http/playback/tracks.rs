@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgPool, types::Json};
+use sqlx::PgPool;
 use tokio::{io::AsyncReadExt, sync::Semaphore};
 use uuid::Uuid;
 
@@ -15,7 +15,7 @@ use super::{
     plan::{self, Action, ExternalSubtitle, Plan, Profile},
     render,
 };
-use crate::http::ApiError;
+use crate::{http::ApiError, library::volume::MediaInput};
 
 #[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackChoices")]
@@ -29,7 +29,10 @@ pub(super) struct Choices {
 impl Choices {
     pub(super) fn selected(&self) -> (Option<i32>, Option<i32>) {
         let selected = |tracks: &[Track]| tracks.iter().find(|t| t.selected).map(|t| t.id);
-        (selected(&self.audio_tracks), selected(&self.subtitle_tracks))
+        (
+            selected(&self.audio_tracks),
+            selected(&self.subtitle_tracks),
+        )
     }
 }
 
@@ -296,7 +299,7 @@ impl ScannedSubtitle {
         };
         // Negative IDs below Off are reserved for external tracks. The UUID
         // keeps a track choice stable across listings and unrelated rescans.
-        let id = -2 - (self.id.as_u128() % (i32::MAX as u128)) as i32;
+        let id = external_track_id(self.id);
         Some(Track {
             id,
             language,
@@ -308,6 +311,10 @@ impl ScannedSubtitle {
             selected: false,
         })
     }
+}
+
+fn external_track_id(id: Uuid) -> i32 {
+    -2 - (id.as_u128() % i32::MAX as u128) as i32
 }
 
 fn sidecar_codec(path: &str) -> Option<&'static str> {
@@ -327,15 +334,16 @@ fn sidecar_codec(path: &str) -> Option<&'static str> {
 // Both the list and the reader require the association recorded by inventory,
 // a live subtitle row in the same library, and the account's current grant.
 const SIDECAR_FROM: &str = "
-    FROM library_file media
-    JOIN library l ON l.id=media.library_id
+    FROM library_files media
+    JOIN library_paths root ON root.id=media.library_path_id
+    JOIN libraries l ON l.id=root.library_id
     JOIN library_access a ON a.library_id=l.id
-    JOIN account u ON u.id=a.account_id
-    CROSS JOIN LATERAL jsonb_array_elements(media.companions) c
-    JOIN library_file s ON s.library_id=l.id AND s.path=c->>'path'
-    WHERE media.id=$1 AND a.account_id=$2 AND u.enabled AND NOT media.retired
-        AND media.missing_since IS NULL AND media.class IN ('primary','extra')
-        AND s.class='subtitle' AND NOT s.retired AND s.missing_since IS NULL";
+    JOIN accounts u ON u.id=a.account_id
+    JOIN file_streams c ON c.file_id=media.id AND c.source='sidecar' AND c.kind='subtitle'
+    JOIN library_files s ON s.library_path_id=media.library_path_id AND s.path=c.external_path
+    WHERE media.id=$1 AND a.account_id=$2 AND NOT u.disabled AND l.removed_at IS NULL
+        AND media.status='ok' AND media.class IN ('primary','extra')
+        AND s.class='sidecar' AND s.status='ok'";
 
 async fn scanned_subtitles(
     pool: &PgPool,
@@ -343,9 +351,8 @@ async fn scanned_subtitles(
     account: Uuid,
 ) -> Result<Vec<ScannedSubtitle>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT s.id,encode(s.revision,'hex') revision,s.path,
-                c->>'language' AS language,coalesce(c->>'forced'='true',false) forced
-         {SIDECAR_FROM} AND s.size_bytes BETWEEN 1 AND $3 ORDER BY s.path",
+        "SELECT c.id,s.content_stamp AS revision,s.path,c.language,c.is_forced AS forced
+         {SIDECAR_FROM} AND s.size_bytes BETWEEN 1 AND $3 ORDER BY s.path,c.id",
     )))
     .bind(file)
     .bind(account)
@@ -431,9 +438,14 @@ fn preferred_subtitle<'a>(
 // Prefer the same named track or an unambiguous language match on the next disc.
 pub(super) fn corresponding(old: &Value, next: &Value, kind: &str, id: Option<i32>) -> Option<i32> {
     let id = id.filter(|n| *n >= 0)?;
-    let original = old["streams"].as_array()?.iter()
-        .filter_map(|s| Track::embedded(s, kind)).find(|t| t.id == id)?;
-    let mut matches = next["streams"].as_array()?.iter()
+    let original = old["streams"]
+        .as_array()?
+        .iter()
+        .filter_map(|s| Track::embedded(s, kind))
+        .find(|t| t.id == id)?;
+    let mut matches = next["streams"]
+        .as_array()?
+        .iter()
         .filter_map(|s| Track::embedded(s, kind))
         .filter(|t| t.language == original.language && t.forced == original.forced);
     let first = matches.next()?;
@@ -443,7 +455,10 @@ pub(super) fn corresponding(old: &Value, next: &Value, kind: &str, id: Option<i3
     let Some(second) = matches.next() else {
         return (original.language != "und").then_some(first.id);
     };
-    std::iter::once(second).chain(matches).find(|t| t.label == original.label).map(|t| t.id)
+    std::iter::once(second)
+        .chain(matches)
+        .find(|t| t.label == original.label)
+        .map(|t| t.id)
 }
 
 pub(super) async fn choose(
@@ -455,9 +470,8 @@ pub(super) async fn choose(
     audio_track: Option<i32>,
     subtitle_track: Option<i32>,
 ) -> Result<Choices> {
-    let saved: Vec<(String, Json<String>)> = sqlx::query_as(
-        "SELECT key,value FROM profile_entry WHERE account_id=$1 AND section='preferences'
-         AND key IN ('audioLanguage','subtitles') AND jsonb_typeof(value)='string'",
+    let saved: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key,value FROM config WHERE account_id=$1 AND key IN ('audio_language','subtitles')",
     )
     .bind(account)
     .fetch_all(pool)
@@ -487,7 +501,7 @@ pub(super) async fn choose(
         saved
             .iter()
             .find(|(name, _)| name == key)
-            .map(|(_, Json(v))| v.as_str())
+            .and_then(|(name, value)| super::preference(name, value))
     };
 
     let audio = match audio_track {
@@ -502,7 +516,7 @@ pub(super) async fn choose(
         None => preferred_audio(
             &audio_tracks,
             streams,
-            preference("audioLanguage").unwrap_or("Original"),
+            preference("audio_language").unwrap_or("Original"),
         ),
     };
     let video = plan::select(streams, "video", None).map_err(bad)?;
@@ -544,7 +558,12 @@ pub(super) async fn choose(
                 file_id: row.id,
                 revision: row.revision.clone(),
             })
-            .or_else(|| cached.iter().find(|(t, _)| t.id == track.id).map(|(_, selection)| selection.clone()))
+            .or_else(|| {
+                cached
+                    .iter()
+                    .find(|(t, _)| t.id == track.id)
+                    .map(|(_, selection)| selection.clone())
+            })
     });
     // The chosen subtitle, including Off, is final for this working profile.
     profile.forced_subtitles = false;
@@ -648,8 +667,8 @@ async fn checked_sidecar(
     selection: &ExternalSubtitle,
 ) -> Result<DeliverySubtitle> {
     let row: DeliverySubtitle = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT l.root_path,l.link_root,s.path,s.stamp,NULL::text AS container,encode(s.revision,'hex') revision
-         {SIDECAR_FROM} AND s.id=$3",
+        "SELECT s.library_path_id,s.path,s.content_stamp AS stamp,s.container,s.content_stamp AS revision
+         {SIDECAR_FROM} AND c.id=$3",
     ))).bind(file).bind(account).bind(selection.file_id).fetch_one(pool).await?;
     if row.revision != selection.revision {
         return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
@@ -662,7 +681,7 @@ pub(super) async fn vtt(
     account: Uuid,
     file: Uuid,
     plan: &Plan,
-    checked_path: &Path,
+    input: &MediaInput,
 ) -> Result<Vec<u8>> {
     if !needs_vtt(plan) {
         return Err(hidden());
@@ -677,7 +696,8 @@ pub(super) async fn vtt(
         }
         let row = checked_sidecar(pool, account, file, selection).await?;
         let codec = sidecar_codec(&row.file.path).ok_or_else(hidden)?;
-        let (reader, _, len) = files::open(&row.file).await?;
+        let reader = files::open(pool, &row.file).await?;
+        let len = reader.size();
         if !(1..=render::MAX_SIDECAR).contains(&len) {
             return Err(bad("unsupported_subtitle"));
         }
@@ -695,11 +715,11 @@ pub(super) async fn vtt(
         let vtt = render::sidecar_subtitle(&bytes, codec)
             .await
             .map_err(ApiError::unavailable)?;
-        files::open(&row.file).await?;
+        files::open(pool, &row.file).await?;
         checked_sidecar(pool, account, file, selection).await?;
         return Ok(vtt);
     }
-    render::subtitle(checked_path, plan.subtitle.ok_or_else(hidden)?)
+    render::subtitle(input, plan.subtitle.ok_or_else(hidden)?)
         .await
         .map_err(ApiError::unavailable)
 }

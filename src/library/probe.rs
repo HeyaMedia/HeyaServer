@@ -1,4 +1,4 @@
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -7,10 +7,12 @@ use tokio::{io::AsyncReadExt, process::Command};
 pub(crate) use music::{LimitedFile, MAX_LYRICS, embedded_lyrics};
 mod music;
 
+use super::volume::{File, MediaInput};
+
 pub(crate) const FORMATS: &str =
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,mpegts,mpeg,ogg,mp3,flac,wav,aac,aiff";
 const BASE_TAGS: &str = "title,artist,album_artist,album,date,disc,track,musicbrainz_artistid,musicbrainz_albumartistid,musicbrainz_albumid,musicbrainz_releasegroupid,musicbrainz_trackid";
-const BOOK_TAGS: &str = "author,narrator,publisher,edition,isbn,asin,openlibrary,openlibrary_work,language,";
+const BOOK_TAGS: &str = "author,narrator,publisher,edition,isbn,isbn10,isbn13,asin,openlibrary,openlibrary_work,language,description,synopsis,";
 const STREAM_FIELDS: &str = "index,codec_type,codec_name,codec_tag_string,profile,level,width,height,field_order,sample_aspect_ratio,display_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries,bits_per_raw_sample,bits_per_sample,channels,channel_layout,sample_rate,sample_fmt,avg_frame_rate,r_frame_rate,bit_rate,duration";
 const FIELDS: &str = concat!(
     "format=format_name,format_long_name,duration,start_time,bit_rate:",
@@ -31,7 +33,15 @@ fn fields(audio: bool) -> String {
     )
 }
 
-pub async fn output(mut command: Command, limit: u64) -> Result<Option<Vec<u8>>> {
+pub async fn output(command: Command, limit: u64) -> Result<Option<Vec<u8>>> {
+    output_with_timeout(command, limit, Duration::from_secs(15)).await
+}
+
+pub(crate) async fn output_with_timeout(
+    mut command: Command,
+    limit: u64,
+    budget: Duration,
+) -> Result<Option<Vec<u8>>> {
     let mut child = command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -44,7 +54,7 @@ pub async fn output(mut command: Command, limit: u64) -> Result<Option<Vec<u8>>>
         .take()
         .context("missing inspector output")?
         .take(limit + 1);
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(budget, async {
         let mut bytes = Vec::new();
         stdout.read_to_end(&mut bytes).await?;
         if bytes.len() as u64 > limit {
@@ -58,7 +68,7 @@ pub async fn output(mut command: Command, limit: u64) -> Result<Option<Vec<u8>>>
 
 // Decode a short sample of the first real video and audio streams. Cover
 // images are not video. This does not certify the rest of the file.
-pub async fn verify(path: &Path) -> Result<bool> {
+pub async fn verify(input: &MediaInput) -> Result<bool> {
     let mut command = Command::new("ffmpeg");
     command
         .args([
@@ -69,14 +79,14 @@ pub async fn verify(path: &Path) -> Result<bool> {
             "-abort_on",
             "empty_output",
             "-protocol_whitelist",
-            "file",
+            input.protocols(),
             "-format_whitelist",
             FORMATS,
             "-threads",
             "2",
             "-i",
         ])
-        .arg(path)
+        .arg(input)
         .args([
             "-map", "0:V:0?", "-map", "0:a:0?", "-t", "0.25", "-f", "null", "-",
         ]);
@@ -86,22 +96,23 @@ pub async fn verify(path: &Path) -> Result<bool> {
         .is_some())
 }
 
-// The caller must pass a checked local file, including for a mounted share.
-pub(crate) async fn read_path(path: &Path, size_bytes: u64) -> Result<Value> {
-    if size_bytes < 16 {
+pub(crate) async fn read(file: &File) -> Result<Value> {
+    if file.size() < 16 {
         return Ok(json!({"error":"invalid_media"}));
     }
-    let audio = path
+    let audio = file
+        .target()
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| super::inventory::audio_extension(&ext.to_ascii_lowercase()));
+    let input = file.input().await?;
     let mut command = Command::new("ffprobe");
     command
         .args([
             "-v",
             "error",
             "-protocol_whitelist",
-            "file",
+            input.protocols(),
             "-format_whitelist",
             FORMATS,
             "-show_entries",
@@ -110,7 +121,7 @@ pub(crate) async fn read_path(path: &Path, size_bytes: u64) -> Result<Value> {
             "json",
             "-i",
         ])
-        .arg(path);
+        .arg(&input);
     let Some(output) = output(command, 4 << 20)
         .await
         .context("run ffprobe from PATH")?
@@ -137,17 +148,29 @@ pub(crate) async fn read_path(path: &Path, size_bytes: u64) -> Result<Value> {
         if let Some(tags) = value["format"]["tags"].as_object() {
             for (name, value) in tags {
                 let key = name.to_ascii_lowercase();
-                if BOOK_TAGS.split_terminator(',').any(|allowed| allowed == key)
-                    && let Some(text) = value.as_str().filter(|s| s.len() <= 256 && !s.contains('\0'))
+                if BOOK_TAGS
+                    .split_terminator(',')
+                    .any(|allowed| allowed == key)
+                    && let Some(text) = value
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
                 {
-                    book.insert(key, json!(text));
+                    if matches!(key.as_str(), "synopsis" | "description") {
+                        if text.len() <= 16_384
+                            && (key == "description" || !book.contains_key("description"))
+                        {
+                            book.insert("description".into(), json!(text));
+                        }
+                    } else if text.len() <= 256 {
+                        book.insert(key, json!(text));
+                    }
                 }
             }
         }
         if !book.is_empty() {
             value["book"] = Value::Object(book);
         }
-        music::inspect(path, &mut value).await;
+        music::inspect(file, &mut value).await;
     }
     Ok(value)
 }

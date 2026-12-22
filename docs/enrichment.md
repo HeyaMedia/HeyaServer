@@ -34,12 +34,23 @@ The private completion feed settles lookups. A ready lookup can precede publicat
 The public catalog feed schedules independent record reads as fields arrive.
 Each feed saves page effects and its cursor together.
 After a cursor reset, the worker captures the new head before reconciling local state.
-It checks up to eight due private receipts per pass.
-It also checks receipts more than 30 minutes overdue. A receipt still pending then stops with `receipt_timeout`.
+The worker checks up to 16 due lookup requests per pass. These requests have a separate retry budget from the provider receipts returned by catalog reads.
 
 The worker keeps the saved edition during refresh. A failed refresh leaves the previous edition readable.
 A replacement with a different identifier or language waits for its first usable edition before switching the visible binding.
 A newer local intent cancels that replacement.
+
+### Bulk reads
+
+`POST /v1/catalog/bulk` accepts 1–32 catalog IDs and a language. Depth zero returns the requested editions with their links. Depth one adds direct children. A depth of two reaches episodes through seasons, and three reaches tracks through release groups and releases.
+
+Each response examines up to 96 IDs and limits its editions and links to 4 MiB. Continue with `deferred` IDs in smaller groups. Use the detail endpoint for `unavailable` IDs, redirects and single editions that exceed the budget.
+
+The worker sets `queue_missing` on due reads to request verified missing roots. The service returns a private receipt in `pending` or asks the worker to back off with `busy`. Following links never queues missing descendants. Local matching still checks each available child and its library settings before saving an edition.
+
+The worker reserves space for up to 64 outstanding catalog receipts before starting more initial reads. It counts receipts even while they wait for their next check. A full queue delays admission without spending the item's failure budget. Existing receipts and updates to saved records keep moving.
+
+After a bulk submission the worker waits at least 20 seconds, then checks up to 32 due receipts together with `POST /v1/requests/batch`. Queued and running receipts wait at least another 30 seconds. Only ready records enter the next bulk read. Older services can still answer individual status requests.
 
 ### Child bindings
 
@@ -50,9 +61,9 @@ The worker uses the parent's catalog ID and its saved relationship lists. File p
 | --- | --- |
 | TV or anime season | A season link with the same season number. Season zero contains specials. |
 | Numbered episode | The same episode number in the matched season. A supplied title must agree. Compare absolute numbers when both sides supply one. |
-| Absolute-order episode | A published absolute placement in the matched series. The local absolute-order container keeps its local identity. |
+| Absolute-order episode | A published absolute placement in the matched series. An explicit local order takes precedence. |
 | Album | Exact title or catalog alias, compatible year, and a link from the matched artist. An available artist credit must agree. |
-| Recording | Exact title or catalog alias, artist credit, disc number, and track position in a linked edition. |
+| Recording | Artist credit, disc and track position in a linked edition. Titles must agree unless a shared ISRC and durations within 1.5 seconds confirm a translated title. Conflicting ISRCs block the match. |
 
 Two different catalog IDs for the same evidence leave the child unresolved. Case and whitespace differences are allowed.
 A tagged MusicBrainz release can identify the edition within a matched release group.
@@ -67,26 +78,33 @@ A conflicting artist ID prevents the match even if the spelling agrees.
 Explicit album and recording IDs can also enter the regular lookup queue during a scan.
 The worker preserves existing matches, pending lookups, selections, and local edits.
 
+### Series episode order
+
+A matched series can publish season ranges and TheXEM placements. Heya uses those boundaries to group available episodes while retaining each local episode ID, file link and playback history. Specials keep their own season. Conflicting placements and explicit local choices stay put.
+
+For example, the continuous episode 12 of *86 EIGHTY-SIX* becomes Season 2, Episode 1. Its scanner key still refers to the original file numbering. A rescan reuses that key.
+
+To update one matched series without walking the library, run `heya metadata backfill --series <local-series-uuid>`. The command revalidates the series, checks the seasons and episodes in its bulk response, then checks up to 16 outstanding TheXEM bindings. The remaining records follow the normal queue. Ordinary metadata refreshes and newly scanned episodes also check the published order.
+
 ### Series identity
 
 AniDB can identify part of a series. Heya keeps that ID in the inventory.
 When the scanner has a TMDB, TVDB or TVmaze series ID, it uses series identifiers for the parent lookup.
 
 A provider can publish a title before its other identifiers arrive.
-For a scanner request with multiple IDs and an identity conflict, Heya checks the same evidence again after two minutes.
-If the conflict persists, Heya makes one final attempt after 15 minutes.
-Each attempt has a new request ID. A routine scan with unchanged evidence keeps the retry count.
+Heya retries temporary failures with increasing delays. It stops after six retries.
+An expired provider request can receive one automatic retry after five to ten minutes if the item has no match or manual selection.
+Each retry uses a new request ID. A routine scan with unchanged evidence keeps the retry count.
 
 If a lookup returns one published series, Heya can verify it against the local TMDB and TVDB IDs.
 Both must match. Only a missing TVmaze ID may be absent from the published identifiers.
-Heya submits the confirmed identifiers for a new lookup and preserves the original evidence.
+Heya saves the verified revision and preserves the original evidence.
 A conflicting ID or multiple candidates require review.
 
 ## Defaults
 
-Pending migration `0002_metadata_recovery.sql` enables automatic recovery of failed lookups, shared receipts, staged replacements, and resumable catalog reconciliation.
-The baseline keeps failed provider requests parked.
-After integration, the worker revisits up to 16 older parent scopes per pass.
+The worker handles up to 16 due lookups per pass and keeps up to 48 requests in flight.
+Pending receipts take priority over new submissions. A rate limit pauses new submissions while the worker still processes completions.
 It follows changes to linked releases even when the release group keeps its revision.
 It processes up to 16 changed scopes per pass and reconciles up to 100 local snapshots per catalog reset pass.
 
@@ -153,6 +171,16 @@ Use `heya metadata cached ITEM_ID` to inspect a completed child binding and its 
 ## Failure modes
 
 ### Administrator recovery interface
+
+In **Match review**, search the current list by title, series, artist or local item ID. The `q` parameter on `GET /v1/admin/libraries/{id}/review` filters the list before pagination. Use **Conflicting evidence** to find disagreements, including embedded titles in files with several episodes.
+
+Open **Review** to compare titles, provider IDs and local evidence. `GET /v1/admin/metadata/{id}/match` returns confidence, reasons and the item that needs review. A conflict can mean that the sidecar is wrong. Verify the file before replacing a match.
+
+Use **Search catalog** to find saved records of the same kind. `GET /v1/admin/metadata/{id}/matches?q=...` restricts episode and season results to the same series. Check the episode number and any warning that another item already uses the record. Select a result or enter a catalog ID. Choose **Request new match** to submit the decision.
+
+`GET /v1/admin/metadata/{id}/review` reads the saved edition without contacting providers. Its version must match the review row. Save one decision at a time with `POST` to the same route. Local title, year, description and image choices survive catalog refreshes. Reset a field to follow the catalog again.
+
+For unmatched tracks, **Identify with AcoustID** uses the stored Chromaprint analysis. Only the compressed fingerprint and duration leave the server. Heya Metadata scopes cached results to the installation. The worker keeps hits for 90 days and empty results for seven days. Review the recording candidates before choosing one. Private selection tokens last 15 minutes.
 
 All routes require an administrator session. Use the local item identifier for `{id}`.
 

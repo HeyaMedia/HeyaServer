@@ -1,7 +1,7 @@
-"""Capture the two unpublished metadata libraries and the resolved server lock.
+"""Capture the metadata libraries and the standalone server lock.
 
-Run once from the combined checkout before splitting the repositories. This
-never contacts a registry, compiles code, or copies the metadata service.
+Run from the combined checkout. The exporter works offline and refuses to
+replace changed files. Use --output to prepare a candidate for review.
 """
 import argparse
 import hashlib
@@ -44,14 +44,16 @@ def capture():
     if output != SERVER and output.exists():
         raise SystemExit("Choose a new candidate directory.")
     workspace = tomllib.loads((METADATA / "Cargo.toml").read_text())["workspace"]
-    lock = (SERVER.parent / "Cargo.lock").read_bytes()
+    # The combined workspace resolves optional features of its member crates.
+    # The container builds the standalone package with its own dependency graph.
+    lock = (SERVER / "Cargo.lock").read_bytes()
     packages = tomllib.loads(lock.decode())["package"]
     local = {pkg["name"]: pkg["version"] for pkg in packages if "source" not in pkg}
     version = workspace["package"]["version"]
     if set(local) != {"heya", "heya-metadata-client", "heya-metadata-api"} or any(
         local[f"heya-metadata-{name}"] != version for name in ("client", "api")
     ):
-        raise SystemExit("Workspace lock and metadata package versions differ. Stop for integration review.")
+        raise SystemExit("The server lock and metadata package versions differ. Review backend/Cargo.lock.")
     inputs = {SERVER / "Cargo.lock": lock}
     for name in ("api", "client"):
         crate = METADATA / "crates" / name

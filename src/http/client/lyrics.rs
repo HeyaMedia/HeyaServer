@@ -1,37 +1,53 @@
 //! Prefer a scanned LRC sidecar. Read embedded lyrics only when requested.
 use super::*;
-use crate::library::probe::{MAX_LYRICS as MAX_BYTES, embedded_lyrics};
+use crate::{
+    keys::{Key, Scope},
+    library::probe::{MAX_LYRICS as MAX_BYTES, embedded_lyrics},
+};
 use tokio::io::AsyncReadExt;
 
 const MAX_LINES: usize = 4096;
 
-// Keep the stem case-sensitive, even on a case-insensitive share. The folded
-// path is indexed. Checking the original stem avoids matching a sibling track.
+// Restrict the sidecar lookup to the audio file's root and exact stem.
+// A path range bounds the candidates before checking the case-folded extension.
 macro_rules! matched {
-    ($prefix:literal, $suffix:literal) => {
-        concat!(
-            $prefix,
-            r"
-    FROM media_item i JOIN media_source s ON s.item_id=i.id
-    JOIN library_file audio ON audio.id=s.file_id AND audio.library_id=i.library_id
-    LEFT JOIN library_file f ON f.library_id=i.library_id AND f.class='lyrics'
-      AND NOT f.retired AND f.missing_since IS NULL
-      AND lower(f.path)=lower(regexp_replace(audio.path,'\.[^./]+$','.lrc'))
-      AND left(f.path,-4)=regexp_replace(audio.path,'\.[^./]+$','')
-      AND f.size_bytes BETWEEN 1 AND 262144
-    WHERE i.available AND i.kind='track' AND NOT audio.retired
-      AND audio.missing_since IS NULL AND audio.class='primary'
-      AND (f.id IS NOT NULL OR audio.probe#>>'{music,has_lyrics}'='true')",
-            $suffix
-        )
+    () => {
+        r" FROM entity_files link
+           JOIN library_files audio ON audio.id=link.file_id AND audio.library_id=i.library_id
+           CROSS JOIN LATERAL (SELECT regexp_replace(audio.path,'\.[^./]+$','') AS stem) audio_name
+           LEFT JOIN library_files f ON f.library_path_id=audio.library_path_id
+             AND f.status='ok' AND f.class='sidecar'
+             AND f.path >= audio_name.stem||'.' AND f.path < audio_name.stem||'/'
+             AND left(f.path,-4)=audio_name.stem AND lower(right(f.path,4))='.lrc'
+             AND f.size_bytes BETWEEN 1 AND $2
+           WHERE link.entity_id=i.id AND audio.class='primary' AND audio.status='ok'
+             AND (f.id IS NOT NULL OR EXISTS (
+                 SELECT FROM library_files_details detail WHERE detail.file_id=audio.id
+                   AND detail.key='probe_music_has_lyrics' AND detail.ordinal=0 AND detail.value='true'
+             )) "
+    };
+}
+
+macro_rules! stored {
+    () => {
+        " FROM entities_details detail WHERE detail.entity_id=i.id AND detail.key='lyrics'
+          AND octet_length(detail.value) BETWEEN 1 AND $2 AND btrim(detail.value)<>'' "
     };
 }
 
 pub(super) async fn available(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(matched!("SELECT DISTINCT i.id", " AND i.id=ANY($1)"))
-        .bind(ids)
-        .fetch_all(pool)
-        .await
+    sqlx::query_scalar(concat!(
+        "SELECT i.id FROM entities i JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
+         WHERE i.id=ANY($1) AND i.available AND i.kind='track' AND (EXISTS (SELECT ",
+        matched!(),
+        ") OR EXISTS (SELECT ",
+        stored!(),
+        "))",
+    ))
+    .bind(ids)
+    .bind(MAX_BYTES as i64)
+    .fetch_all(pool)
+    .await
 }
 
 #[derive(Serialize, JsonSchema, Debug, PartialEq)]
@@ -53,23 +69,52 @@ pub(super) async fn read(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Vec<LyricLine>>, ApiError> {
-    let source = sqlx::query_as::<_, Source>(matched!(
-        "SELECT l.root_path,l.link_root,f.path,f.stamp,NULL::text AS container,f.embedded
-         FROM library l JOIN library_access a ON a.library_id=l.id
-         JOIN LATERAL (SELECT i.library_id,coalesce(f.path,audio.path) AS path,coalesce(f.stamp,audio.stamp) AS stamp,
-              f.id IS NULL AS embedded",
-        "
-              AND i.id=$1 AND i.library_id=l.id ORDER BY embedded,s.position,path,audio.id LIMIT 1) f ON true
-         WHERE a.account_id=$2"
+    let source = sqlx::query_as::<_, Source>(concat!(
+        "SELECT source.* FROM entities i
+         JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
+         JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$3
+         JOIN LATERAL (
+             SELECT audio.library_path_id,coalesce(f.path,audio.path) AS path,
+                    coalesce(f.content_stamp,audio.content_stamp) AS stamp,
+                    NULL::text AS container,f.id IS NULL AS embedded",
+        matched!(),
+        " ORDER BY embedded,link.part_number,coalesce(f.path,audio.path),audio.id LIMIT 1
+         ) source ON true WHERE i.id=$1 AND i.available AND i.kind='track'",
     ))
     .bind(id)
+    .bind(MAX_BYTES as i64)
     .bind(session.user)
-    .fetch_one(&pool)
+    .fetch_optional(&pool)
     .await?;
-    let (reader, path, len) = files::open(&source.file).await?;
     let invalid = || ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_lyrics");
+    let Some(source) = source else {
+        let raw: String = sqlx::query_scalar(concat!(
+            "SELECT lyric.value FROM entities i
+             JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
+             JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$3
+             JOIN LATERAL (SELECT detail.value",
+            stored!(),
+            " ORDER BY detail.ordinal LIMIT 1) lyric ON true
+             WHERE i.id=$1 AND i.available AND i.kind='track'",
+        ))
+        .bind(id)
+        .bind(MAX_BYTES as i64)
+        .bind(session.user)
+        .fetch_one(&pool)
+        .await?;
+        let value = Key::lookup(Scope::Entity, "lyrics")
+            .and_then(|key| key.parse(&raw))
+            .map_err(|_| invalid())?;
+        return value
+            .public_text()
+            .and_then(parse)
+            .map(Json)
+            .ok_or_else(invalid);
+    };
+    let reader = files::open(&pool, &source.file).await?;
+    let (path, len) = (reader.target().to_owned(), reader.size());
     if source.embedded {
-        let file = reader.into_std().await;
+        let file = reader.into_blocking().await;
         let text = tokio::task::spawn_blocking(move || embedded_lyrics(file, &path))
             .await
             .map_err(ApiError::unavailable)?

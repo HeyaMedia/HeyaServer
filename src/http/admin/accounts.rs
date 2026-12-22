@@ -57,10 +57,10 @@ struct User {
 }
 
 async fn users(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
-    Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,enabled,
+    Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
-        (SELECT count(*) FROM login_session WHERE account_id=a.id AND expires_at>now()) sessions
-        FROM account a ORDER BY username").fetch_all(&pool).await?))
+        (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND revoked_at IS NULL AND expires_at>now()) sessions
+        FROM accounts a ORDER BY username").fetch_all(&pool).await?))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -104,7 +104,7 @@ async fn create(
     let hash = password_hash(input.password).await?;
     let mut tx = pool.begin().await?;
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO account(username,password_hash) VALUES ($1,$2) RETURNING id",
+        "INSERT INTO accounts(username,password_hash) VALUES ($1,$2) RETURNING id",
     )
     .bind(input.username)
     .bind(hash)
@@ -142,12 +142,12 @@ async fn change(
     };
     let mut tx = pool.begin().await?;
     check_actor(&mut tx, &actor).await?;
-    let current: bool = sqlx::query_scalar("SELECT is_admin FROM account WHERE id=$1 FOR UPDATE")
+    let current: bool = sqlx::query_scalar("SELECT is_admin FROM accounts WHERE id=$1 FOR UPDATE")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE account SET enabled=coalesce($2,enabled),is_admin=coalesce($3,is_admin),
+        "UPDATE accounts SET disabled=coalesce(NOT $2,disabled),is_admin=coalesce($3,is_admin),
         password_hash=coalesce($4,password_hash) WHERE id=$1",
     )
     .bind(id)
@@ -160,10 +160,7 @@ async fn change(
         || input.enabled == Some(false)
         || input.admin.is_some_and(|admin| admin != current)
     {
-        sqlx::query("DELETE FROM login_session WHERE account_id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        crate::account::revoke(&mut *tx, crate::account::Revoke::All(id)).await?;
     }
     if let Some(grants) = input.library_ids {
         sqlx::query("DELETE FROM library_access WHERE account_id=$1 AND NOT(library_id=ANY($2))")
@@ -171,11 +168,27 @@ async fn change(
             .bind(&grants)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO library_access(account_id,library_id) SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING")
-            .bind(id).bind(&grants).execute(&mut *tx).await?;
+        let available: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM libraries WHERE id=ANY($1) AND removed_at IS NULL ORDER BY id FOR SHARE",
+        )
+        .bind(&grants)
+        .fetch_all(&mut *tx)
+        .await?;
+        if grants.iter().any(|id| !available.contains(id)) {
+            return Err(invalid());
+        }
         sqlx::query(
-            "DELETE FROM file_ticket t USING login_session s,library_file f WHERE s.account_id=$1
-            AND t.session_digest=s.digest AND t.file_id=f.id AND NOT(f.library_id=ANY($2))",
+            "INSERT INTO library_access(account_id,library_id)
+             SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(&available)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM playback_sessions t USING library_files f,library_paths l
+             WHERE t.account_id=$1 AND t.file_id=f.id AND l.id=f.library_path_id
+               AND NOT(l.library_id=ANY($2))",
         )
         .bind(id)
         .bind(grants)
@@ -199,7 +212,7 @@ async fn change(
 async fn check_actor(tx: &mut PgConnection, actor: &Admin) -> Result<()> {
     // The acting administrator must still have access after concurrent edits.
     let admins: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM account WHERE is_admin AND enabled ORDER BY id FOR UPDATE",
+        "SELECT id FROM accounts WHERE is_admin AND NOT disabled ORDER BY id FOR UPDATE",
     )
     .fetch_all(tx)
     .await?;
@@ -220,7 +233,7 @@ async fn remove(
     let mut tx = pool.begin().await?;
     check_actor(&mut tx, &actor).await?;
     audit(&mut tx, &actor, "user.deleted", id).await?;
-    sqlx::query("DELETE FROM account WHERE id=$1 RETURNING id")
+    sqlx::query("DELETE FROM accounts WHERE id=$1 RETURNING id")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
@@ -241,10 +254,11 @@ struct SignIn {
 }
 
 async fn sessions(actor: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<SignIn>>> {
-    Ok(Json(sqlx::query_as("SELECT s.id,s.client_name,s.account_id user_id,a.username,s.digest=$1 AS current,s.created_at,s.expires_at,
-        (SELECT count(*) FROM file_ticket t WHERE t.session_digest=s.digest AND t.expires_at>now()) valid_tickets
-        FROM login_session s JOIN account a ON a.id=s.account_id WHERE s.expires_at>now() ORDER BY s.created_at DESC")
-        .bind(actor.0.digest).fetch_all(&pool).await?))
+    Ok(Json(sqlx::query_as("SELECT s.id,s.device_name AS client_name,s.account_id user_id,a.username,s.id=$1 AS current,s.created_at,s.expires_at,
+        (SELECT count(*) FROM playback_sessions t WHERE t.account_session_id=s.id AND t.expires_at>now()) valid_tickets
+        FROM account_sessions s JOIN accounts a ON a.id=s.account_id
+        WHERE s.revoked_at IS NULL AND s.expires_at>now() ORDER BY s.created_at DESC")
+        .bind(actor.0.id).fetch_all(&pool).await?))
 }
 
 async fn revoke(
@@ -254,10 +268,10 @@ async fn revoke(
 ) -> Result<StatusCode> {
     let mut tx = pool.begin().await?;
     audit(&mut tx, &actor, "session.revoked", id).await?;
-    sqlx::query("DELETE FROM login_session WHERE id=$1 RETURNING id")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let target = crate::account::Revoke::One { id, owner: None };
+    if crate::account::revoke(&mut *tx, target).await? == 0 {
+        return Err(sqlx::Error::RowNotFound.into());
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

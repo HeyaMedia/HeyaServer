@@ -121,9 +121,13 @@ impl Client {
         &self,
         input: &subtitles::SubtitleRequest,
     ) -> Result<subtitles::SubtitleReply> {
-        let response = self.http.post(self.url("subtitles"))
+        let response = self
+            .http
+            .post(self.url("subtitles"))
             .header(header::ACCEPT_ENCODING, "identity")
-            .json(input).send().await?;
+            .json(input)
+            .send()
+            .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(subtitles::SubtitleReply::Disabled);
         }
@@ -185,6 +189,12 @@ impl Client {
         )
         .await
     }
+    pub async fn lookup_fingerprint(
+        &self,
+        input: &FingerprintLookup,
+    ) -> Result<Submission<LookupResult>> {
+        submit(self.http.post(self.url("lookups/fingerprint")).json(input)).await
+    }
     pub async fn fingerprint(&self, input: &FingerprintInput) -> Result<Submission> {
         submit(self.http.post(self.url("fingerprints")).json(input)).await
     }
@@ -200,6 +210,17 @@ impl Client {
             .query(&[("section", section)]);
         submit(with_locale(req, language)).await
     }
+    /// Unknown or expired receipts are omitted. Each batch is private to this client.
+    pub async fn statuses(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::BTreeMap<Uuid, Progress>> {
+        if !(1..=32).contains(&ids.len()) || ids.iter().any(Uuid::is_nil) {
+            return Err(Error::Protocol);
+        }
+        get(self.http.post(self.url("requests/batch")).json(ids)).await
+    }
+
     pub async fn status(&self, id: Uuid) -> Result<Progress> {
         get(self.http.get(self.url(&format!("requests/{id}")))).await
     }
@@ -255,6 +276,9 @@ impl Client {
             .http
             .get(self.url(&format!("catalog/{artist}/discography"))))
         .await
+    }
+    pub async fn bulk(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
+        get(self.http.post(self.url("catalog/bulk")).json(request)).await
     }
     pub async fn batch(&self, batch: &Batch) -> Result<Vec<BatchStatus>> {
         get(self.http.post(self.url("batch")).json(batch)).await

@@ -2,7 +2,8 @@ use std::{env, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use riverqueue::migrate::PostgresMigrator;
-use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
+use sqlx::{PgConnection, PgPool, migrate::Migrator, postgres::PgPoolOptions};
+use uuid::Uuid;
 
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
@@ -18,17 +19,38 @@ pub async fn connect() -> Result<PgPool> {
 }
 
 pub async fn migrate(pool: &PgPool) -> Result<()> {
-    // SQLx checks migration checksums before River touches a different service's database.
+    // Only bootstrap an empty schema. SQLx checks the embedded baseline checksum
+    // before applying later migrations to an existing Heya installation.
+    let (managed, occupied): (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('_sqlx_migrations') IS NOT NULL,
+                EXISTS (SELECT FROM pg_tables WHERE schemaname = current_schema()
+                        AND tablename <> '_sqlx_migrations')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if occupied {
+        ensure!(managed, "refusing to migrate a nonempty unmanaged schema");
+        let baseline = MIGRATIONS
+            .iter()
+            .next()
+            .context("missing server baseline")?;
+        let owned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM _sqlx_migrations
+                            WHERE version = $1 AND checksum = $2 AND success)",
+        )
+        .bind(baseline.version)
+        .bind(baseline.checksum.as_ref())
+        .fetch_one(pool)
+        .await?;
+        ensure!(owned, "database does not have the Heya server baseline");
+    }
     MIGRATIONS.run(pool).await?;
     PostgresMigrator::new(pool.clone()).migrate_up().await?;
     ready(pool).await
 }
 
 pub async fn ready(pool: &PgPool) -> Result<()> {
-    let owner: String = sqlx::query_scalar("SELECT service FROM service_identity")
-        .fetch_one(pool)
-        .await?;
-    ensure!(owner == crate::NAME, "wrong service database");
+    // The full ordered checksum list also identifies the service owning this database.
     let installed: Vec<(i64, Vec<u8>, bool)> =
         sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
             .fetch_all(pool)
@@ -44,5 +66,25 @@ pub async fn ready(pool: &PgPool) -> Result<()> {
     );
     let river = PostgresMigrator::new(pool.clone()).validate(None).await?;
     ensure!(river.is_valid(), "River migrations pending");
+    Ok(())
+}
+
+/// Record an administrative action. Commands run from the CLI have no actor.
+pub(crate) async fn audit(
+    conn: &mut PgConnection,
+    actor: Option<Uuid>,
+    action: &'static str,
+    subject: impl ToString,
+) -> sqlx::Result<()> {
+    let object_type = action.split_once('.').map_or(action, |(kind, _)| kind);
+    sqlx::query(
+        "INSERT INTO audit_log(account_id,action,object_type,object_key) VALUES($1,$2,$3,$4)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(object_type)
+    .bind(subject.to_string())
+    .execute(conn)
+    .await?;
     Ok(())
 }

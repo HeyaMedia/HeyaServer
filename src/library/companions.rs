@@ -14,6 +14,22 @@ pub(super) struct Companion<'a> {
     language: Option<&'a str>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     forced: bool,
+    #[serde(skip)]
+    is_default: bool,
+}
+
+impl<'a> Companion<'a> {
+    pub(super) fn language(&self) -> Option<&'a str> {
+        self.language
+    }
+
+    pub(super) fn forced(&self) -> bool {
+        self.forced
+    }
+
+    pub(super) fn is_default(&self) -> bool {
+        self.is_default
+    }
 }
 
 const MAX_ASSETS: usize = 128;
@@ -47,6 +63,7 @@ impl<'a> Index<'a> {
             stamp,
             language: None,
             forced: false,
+            is_default: false,
         };
         let bucket = match class {
             "nfo" | "plexmatch" => {
@@ -61,10 +78,9 @@ impl<'a> Index<'a> {
                 while let Some((name, suffix)) = base.rsplit_once('.') {
                     if suffix.eq_ignore_ascii_case("forced") {
                         companion.forced = true;
-                    } else if ["sdh", "cc", "default"]
-                        .iter()
-                        .any(|s| suffix.eq_ignore_ascii_case(s))
-                    {
+                    } else if suffix.eq_ignore_ascii_case("default") {
+                        companion.is_default = true;
+                    } else if ["sdh", "cc"].iter().any(|s| suffix.eq_ignore_ascii_case(s)) {
                         // These labels are independent of the language.
                     } else if language(suffix) {
                         companion.language = Some(suffix);

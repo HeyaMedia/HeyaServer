@@ -6,7 +6,9 @@ mod events;
 mod files;
 mod health;
 mod listen;
+mod openapi;
 mod playback;
+mod players;
 mod profile;
 mod sonic;
 mod traffic;
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use aide::{
     axum::{ApiRouter, routing::get_with},
-    openapi::OpenApi,
+    openapi::{ApiKeyLocation, OpenApi, SecurityScheme},
 };
 use axum::{
     Json, Router,
@@ -30,8 +32,10 @@ use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 
 use crate::stats::{self, Stats};
-pub(crate) use client::sweep_artwork;
+pub(crate) use client::{choose_artwork, sweep_artwork, warm_artwork};
 use error::{ApiError, Problem};
+pub(crate) use events::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
+pub(crate) use playback::prepared;
 
 pub fn documented() -> (Router<PgPool>, OpenApi) {
     let mut spec = OpenApi::default();
@@ -69,6 +73,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         )
         .merge(client::routes())
         .merge(profile::routes())
+        .merge(players::routes())
         .merge(events::routes())
         .merge(listen::routes())
         .merge(admin::routes())
@@ -78,13 +83,23 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
             Duration::from_secs(10),
         ))
         .merge(playback::routes())
-        .finish_api_with(&mut spec, |api| {
+        .finish_api_with(&mut spec, |mut api| {
+            openapi::document_extractor_errors(api.inner_mut());
             api.security_scheme(
                 "session",
-                aide::openapi::SecurityScheme::Http {
+                SecurityScheme::Http {
                     scheme: "bearer".into(),
                     bearer_format: None,
                     description: Some("Sign in at POST /v1/sessions.".into()),
+                    extensions: Default::default(),
+                },
+            )
+            .security_scheme(
+                openapi::TICKET_SECURITY,
+                SecurityScheme::ApiKey {
+                    location: ApiKeyLocation::Query,
+                    name: "ticket".into(),
+                    description: Some("Use the ticket from the server-issued media URL.".into()),
                     extensions: Default::default(),
                 },
             )

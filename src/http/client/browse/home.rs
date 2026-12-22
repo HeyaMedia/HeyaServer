@@ -31,11 +31,13 @@ pub(super) async fn newest(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<Vec<(String, Vec<Uuid>)>> {
-    sqlx::query_as(
-        "SELECT k,ARRAY(SELECT b.id FROM browse_item b WHERE b.kind=k AND b.library_id=ANY($1)
-         ORDER BY b.added_at DESC,b.year DESC NULLS LAST,b.id LIMIT $3 OFFSET $4)
-         FROM unnest($2::text[]) k",
-    )
+    sqlx::query_as(concat!(
+        "SELECT k,ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
+         AND b.kind=CASE WHEN k IN ('tv','anime') THEN 'series' ELSE k END
+         AND (b.kind<>'series' OR (k='anime')=EXISTS(SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))
+         ORDER BY b.added_at DESC,", effective_year!("b"), " DESC NULLS LAST,b.id LIMIT $3 OFFSET $4)
+         FROM unnest($2::text[]) k"
+    ))
     .bind(libs)
     .bind(kinds)
     .bind(limit)
@@ -52,8 +54,8 @@ pub(super) async fn top_rated(
     limit: i64,
 ) -> sqlx::Result<(i64, Vec<Uuid>)> {
     sqlx::query_as(
-        "WITH rated AS NOT MATERIALIZED (SELECT id,rating FROM browse_item WHERE library_id=ANY($1)
-           AND kind IN ('tv','anime','movie') AND rating IS NOT NULL)
+        "WITH rated AS NOT MATERIALIZED (SELECT id,rating FROM entities WHERE available AND library_id=ANY($1)
+           AND kind IN ('series','movie') AND rating IS NOT NULL)
          SELECT (SELECT count(*) FROM rated),
            ARRAY(SELECT id FROM rated ORDER BY rating DESC NULLS LAST,id LIMIT $2 OFFSET $3)",
     )
@@ -64,7 +66,7 @@ pub(super) async fn top_rated(
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(sqlx::FromRow)]
 struct Preference {
     id: String,
     shown: bool,
@@ -152,7 +154,10 @@ impl Page {
                     .find(|(id, _)| Some(*id) == section)
                     .ok_or_else(invalid)?;
                 let total = sqlx::query_scalar(
-                    "SELECT count(*) FROM browse_item WHERE library_id=ANY($1) AND kind=$2",
+                    "SELECT count(*) FROM entities b WHERE b.available AND b.library_id=ANY($1)
+                     AND b.kind=CASE WHEN $2 IN ('tv','anime') THEN 'series' ELSE $2 END
+                     AND (b.kind<>'series' OR ($2='anime')=EXISTS(
+                         SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))",
                 )
                 .bind(libs)
                 .bind(kind)
@@ -167,10 +172,18 @@ impl Page {
     }
 
     pub(super) async fn home_layout(&self, pool: &PgPool, user: Uuid) -> sqlx::Result<Home> {
-        let saved: Option<SqlJson<Vec<Preference>>> = sqlx::query_scalar(
-            "SELECT value FROM profile_entry WHERE account_id=$1 AND section='preferences' AND key='homeRows'",
-        ).bind(user).fetch_optional(pool).await?;
-        let rows = visible(saved.map(|v| v.0).unwrap_or_default());
+        let saved: Vec<Preference> = sqlx::query_as(
+            "SELECT r.value AS id,s.value IS DISTINCT FROM 'false' AS shown FROM config c
+             CROSS JOIN LATERAL generate_series(1,CASE WHEN c.value ~ '^[0-9]{1,2}$'
+                                                       THEN c.value::integer ELSE 0 END) i(n)
+             JOIN config r ON r.account_id=c.account_id AND r.key='home_row_'||i.n
+             LEFT JOIN config s ON s.account_id=r.account_id AND s.key=r.key||'_shown'
+             WHERE c.account_id=$1 AND c.key='home_rows' ORDER BY i.n",
+        )
+        .bind(user)
+        .fetch_all(pool)
+        .await?;
+        let rows = visible(saved);
         let count = |key: &str| self.totals.get(key).copied().unwrap_or_default();
         let in_progress: i64 = self
             .totals

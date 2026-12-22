@@ -1,0 +1,359 @@
+use std::collections::HashMap;
+
+use anyhow::Result;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::plan::{Layout, Plan, sort_title};
+
+pub(super) async fn publish(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    plan: &Plan,
+    ids: &HashMap<String, Uuid>,
+) -> Result<bool> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let mut entity_ids: Vec<_> = ids.values().copied().collect();
+    entity_ids.sort_unstable();
+    sqlx::query("SELECT id FROM entities WHERE id=ANY($1) ORDER BY id FOR NO KEY UPDATE")
+        .bind(&entity_ids)
+        .fetch_all(&mut *conn)
+        .await?;
+
+    // Populate parents before children, including on an initial scan.
+    let mut changed = false;
+    for depth in 0..=2 {
+        let mut entity_ids = Vec::new();
+        let mut keys = Vec::new();
+        let mut kinds = Vec::new();
+        let mut parents = Vec::new();
+        let mut titles = Vec::new();
+        let mut sort_titles = Vec::new();
+        let mut years = Vec::new();
+        let mut contexts = Vec::new();
+        for (key, item) in plan
+            .0
+            .iter()
+            .filter(|(_, item)| item.layout.depth() == depth)
+        {
+            entity_ids.push(ids[key]);
+            keys.push(key.clone());
+            kinds.push(item.layout.kind().to_owned());
+            parents.push(item.parent.as_ref().map(|parent| ids[parent]));
+            titles.push(item.title.clone());
+            sort_titles.push(sort_title(&item.title));
+            years.push(item.year);
+            contexts.push(item.context.clone());
+        }
+        if entity_ids.is_empty() {
+            continue;
+        }
+        let result = sqlx::query(
+            "WITH incoming AS (
+                 SELECT * FROM unnest($2::uuid[],$3::text[],$4::text[],$5::uuid[],
+                                           $6::text[],$7::text[],$8::integer[],$9::text[])
+                 AS i(id,key,kind,parent_id,title,sort_title,year,context)
+             ), projected AS (
+                 SELECT i.*,e.search_terms AS saved_search,e.sort_title AS saved_sort,
+                        CASE WHEN i.kind='episode' AND e.entity_key=i.key AND EXISTS (
+                            SELECT FROM entities original JOIN entities mapped ON mapped.parent_id=original.parent_id
+                            JOIN tv_series series ON series.id=original.parent_id
+                            WHERE original.id=i.parent_id AND mapped.id=e.parent_id AND series.episode_order='thexem'
+                        ) THEN e.parent_id ELSE i.parent_id END AS display_parent,
+                        e.display_title AS saved_display,e.year AS saved_year,
+                        m.provider_entity_key IS NOT NULL AS enriched,
+                        nullif(btrim(ot.value),'') AS title_override,oy.entity_id IS NOT NULL AS year_override
+                 FROM incoming i LEFT JOIN entities e USING(id)
+                 LEFT JOIN entity_metadata m ON m.entity_id=i.id
+                 LEFT JOIN entity_overrides ot ON ot.entity_id=i.id AND ot.key='title'
+                 LEFT JOIN entity_overrides oy ON oy.entity_id=i.id AND oy.key='year'
+             )
+             INSERT INTO entities AS e
+                 (library_id,id,entity_key,kind,parent_id,title,display_title,sort_title,search_terms,year,available)
+             SELECT $1,id,key,kind,display_parent,title,coalesce(title_override,
+                       CASE WHEN enriched THEN saved_display ELSE title END),
+                    CASE WHEN title_override IS NOT NULL THEN left(lower(title_override),625)
+                         WHEN enriched THEN saved_sort ELSE sort_title END,
+                    heya_search_fold(
+                        CASE WHEN enriched AND title_override IS NOT NULL AND title_override IS DISTINCT FROM saved_display
+                                  THEN title_override||' '||saved_search
+                             WHEN enriched THEN saved_search
+                             ELSE concat_ws(' ',title_override,title,nullif(context,''),year::text) END),
+                    CASE WHEN enriched OR year_override THEN saved_year ELSE year END,false
+             FROM projected
+             ON CONFLICT(id) DO UPDATE SET entity_key=excluded.entity_key,parent_id=excluded.parent_id,
+                 title=excluded.title,display_title=excluded.display_title,sort_title=excluded.sort_title,
+                 search_terms=excluded.search_terms,year=excluded.year,changed_at=now()
+             WHERE (e.entity_key,e.parent_id,e.title,e.display_title,e.sort_title,e.search_terms,e.year)
+                 IS DISTINCT FROM (excluded.entity_key,excluded.parent_id,excluded.title,excluded.display_title,
+                                   excluded.sort_title,excluded.search_terms,excluded.year)",
+        )
+        .bind(library_id)
+        .bind(entity_ids)
+        .bind(keys)
+        .bind(kinds)
+        .bind(parents)
+        .bind(titles)
+        .bind(sort_titles)
+        .bind(years)
+        .bind(contexts)
+        .execute(&mut *conn)
+        .await?;
+        changed |= result.rows_affected() > 0;
+    }
+
+    save_extensions(conn, plan, ids).await?;
+    save_details(conn, plan, ids).await?;
+    save_credits(conn, plan, ids).await?;
+    Ok(changed)
+}
+
+async fn save_extensions(
+    conn: &mut PgConnection,
+    plan: &Plan,
+    ids: &HashMap<String, Uuid>,
+) -> Result<()> {
+    let mut series = Vec::new();
+    let mut anime = Vec::new();
+    let mut seasons = Vec::new();
+    let mut season_numbers = Vec::new();
+    let mut episodes = Vec::new();
+    let mut episode_numbers = Vec::new();
+    let mut absolute_numbers = Vec::new();
+    let mut artists = Vec::new();
+    let mut albums = Vec::new();
+    let mut album_artists = Vec::new();
+    let mut tracks = Vec::new();
+    let mut discs = Vec::new();
+    let mut track_numbers = Vec::new();
+    for (key, item) in &plan.0 {
+        let id = ids[key];
+        match item.layout {
+            Layout::Series { anime: is_anime } => {
+                series.push(id);
+                anime.push(is_anime);
+            }
+            Layout::Season { number } => {
+                seasons.push(id);
+                season_numbers.push(number);
+            }
+            Layout::Episode { number } => {
+                episodes.push(id);
+                episode_numbers.push(number);
+                absolute_numbers.push(item.absolute.filter(|n| *n > 0));
+            }
+            Layout::Artist => artists.push(id),
+            Layout::Album => {
+                albums.push(id);
+                album_artists.push(ids[item.parent.as_ref().expect("album artist")]);
+            }
+            Layout::Track { disc, number } => {
+                tracks.push(id);
+                discs.push(disc);
+                track_numbers.push(number);
+            }
+            Layout::Movie | Layout::Book | Layout::Audiobook => {}
+        }
+    }
+    if !series.is_empty() {
+        sqlx::query(
+            "INSERT INTO tv_series(id,anime) SELECT * FROM unnest($1::uuid[],$2::bool[])
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(series)
+        .bind(anime)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO tv_seasons AS s (id,season_number)
+             SELECT * FROM unnest($1::uuid[],$2::integer[])
+             ON CONFLICT(id) DO UPDATE SET season_number=excluded.season_number
+             WHERE s.season_number<>excluded.season_number",
+        )
+        .bind(seasons)
+        .bind(season_numbers)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO tv_episodes AS e (id,episode_number,absolute_number)
+             SELECT * FROM unnest($1::uuid[],$2::integer[],$3::integer[])
+             ON CONFLICT(id) DO UPDATE SET absolute_number=excluded.absolute_number
+             WHERE e.absolute_number IS NULL AND excluded.absolute_number IS NOT NULL",
+        )
+        .bind(episodes)
+        .bind(episode_numbers)
+        .bind(absolute_numbers)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if !artists.is_empty() {
+        sqlx::query(
+            "INSERT INTO music_artists(id) SELECT unnest($1::uuid[]) ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(artists)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO music_albums AS a (id,primary_artist_id)
+             SELECT * FROM unnest($1::uuid[],$2::uuid[])
+             ON CONFLICT(id) DO UPDATE SET primary_artist_id=excluded.primary_artist_id
+             WHERE a.primary_artist_id<>excluded.primary_artist_id",
+        )
+        .bind(albums)
+        .bind(album_artists)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO music_tracks AS t (id,disc_number,track_number)
+             SELECT * FROM unnest($1::uuid[],$2::integer[],$3::integer[])
+             ON CONFLICT(id) DO UPDATE SET disc_number=excluded.disc_number,track_number=excluded.track_number
+             WHERE (t.disc_number,t.track_number) IS DISTINCT FROM (excluded.disc_number,excluded.track_number)",
+        )
+        .bind(tracks)
+        .bind(discs)
+        .bind(track_numbers)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn save_details(
+    conn: &mut PgConnection,
+    plan: &Plan,
+    ids: &HashMap<String, Uuid>,
+) -> Result<()> {
+    let mut items = Vec::new();
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    for (item_key, item) in &plan.0 {
+        for (key, value) in &item.details {
+            items.push(ids[item_key]);
+            keys.push(key.clone());
+            values.push(value.clone());
+        }
+    }
+    if !items.is_empty() {
+        sqlx::query(
+            "INSERT INTO entities_details AS d (entity_id,key,ordinal,value)
+             SELECT entity_id,key,0,value FROM unnest($1::uuid[],$2::text[],$3::text[]) AS v(entity_id,key,value)
+             ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value
+             WHERE d.value<>excluded.value",
+        )
+        .bind(items)
+        .bind(keys)
+        .bind(values)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn save_credits(
+    conn: &mut PgConnection,
+    plan: &Plan,
+    ids: &HashMap<String, Uuid>,
+) -> Result<()> {
+    let mut titles = Vec::new();
+    let mut names = Vec::new();
+    let mut roles = Vec::new();
+    let mut ordinals = Vec::new();
+    let mut recordings = Vec::new();
+    let mut performers = Vec::new();
+    for (key, item) in &plan.0 {
+        for (role, names_for_role) in [("author", &item.authors), ("narrator", &item.narrators)] {
+            for (ordinal, name) in names_for_role.iter().enumerate() {
+                titles.push(ids[key]);
+                names.push(name.clone());
+                roles.push(role.to_owned());
+                ordinals.push(ordinal as i32);
+            }
+        }
+        if let Some(performer) = &item.performer {
+            recordings.push(ids[key]);
+            performers.push(ids[performer]);
+        }
+    }
+    if !titles.is_empty() {
+        sqlx::query(
+            "WITH missing AS MATERIALIZED (
+                 SELECT v.*,uuidv7() AS person_id
+                 FROM unnest($1::uuid[],$2::text[],$3::text[],$4::int[]) AS v(entity_id,name,role,ordinal)
+                 WHERE NOT EXISTS (SELECT 1 FROM credits c WHERE c.entity_id=v.entity_id AND c.role=v.role)
+             ), persons AS (
+                 INSERT INTO people(id,name) SELECT person_id,name FROM missing RETURNING id
+             )
+             INSERT INTO credits(entity_id,person_id,role,ordinal)
+             SELECT m.entity_id,p.id,m.role,m.ordinal FROM missing m JOIN persons p ON p.id=m.person_id",
+        )
+        .bind(titles)
+        .bind(names)
+        .bind(roles)
+        .bind(ordinals)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if !recordings.is_empty() {
+        sqlx::query(
+            "INSERT INTO music_credits(entity_id,artist_id,role)
+             SELECT entity_id,artist_id,'performer' FROM unnest($1::uuid[],$2::uuid[]) AS v(entity_id,artist_id)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(recordings)
+        .bind(performers)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn replace_links(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    files: &[Uuid],
+    plan: &Plan,
+    ids: &HashMap<String, Uuid>,
+) -> Result<bool> {
+    let mut items = Vec::new();
+    let mut sources = Vec::new();
+    let mut parts = Vec::new();
+    let mut editions = Vec::new();
+    for (key, item) in &plan.0 {
+        for link in &item.links {
+            items.push(ids[key]);
+            sources.push(link.file_id);
+            parts.push(link.part);
+            editions.push(link.edition.clone());
+        }
+    }
+    Ok(sqlx::query_scalar(
+        "WITH incoming AS MATERIALIZED (
+             SELECT * FROM unnest($3::uuid[],$4::uuid[],$5::integer[],$6::text[])
+             AS v(entity_id,file_id,part_number,edition_label)
+         ), removed AS (
+             DELETE FROM entity_files ef USING entities e
+             WHERE ef.entity_id=e.id AND e.library_id=$1 AND ef.file_id=ANY($2)
+             AND NOT EXISTS (SELECT 1 FROM incoming i WHERE i.entity_id=ef.entity_id AND i.file_id=ef.file_id)
+             RETURNING 1
+         ), applied AS (
+             INSERT INTO entity_files AS ef (entity_id,file_id,part_number,edition_label)
+             SELECT entity_id,file_id,part_number,edition_label FROM incoming
+             ON CONFLICT(entity_id,file_id) DO UPDATE SET part_number=excluded.part_number,
+                 edition_label=coalesce(excluded.edition_label,ef.edition_label)
+             WHERE (ef.part_number,ef.edition_label) IS DISTINCT FROM
+                   (excluded.part_number,coalesce(excluded.edition_label,ef.edition_label))
+             RETURNING 1
+         )
+         SELECT EXISTS(SELECT 1 FROM removed) OR EXISTS(SELECT 1 FROM applied)",
+    )
+    .bind(library_id)
+    .bind(files)
+    .bind(items)
+    .bind(sources)
+    .bind(parts)
+    .bind(editions)
+    .fetch_one(conn)
+    .await?)
+}

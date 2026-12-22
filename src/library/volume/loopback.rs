@@ -1,0 +1,163 @@
+//! FFmpeg and FFprobe read network files from a private HTTP server on
+//! 127.0.0.1. Each lease names one checked file under a random token that
+//! stops working when the lease drops. No session or credential is involved,
+//! and the public API router never serves these routes.
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use futures_util::StreamExt;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use tokio::sync::{OnceCell, Semaphore};
+
+use super::{Error, Volume, range};
+
+const CONNECTIONS: usize = 32;
+const NAME: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'.')
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'~');
+
+struct Server {
+    origin: String,
+    grants: Mutex<HashMap<String, Weak<Grant>>>,
+    slots: Semaphore,
+}
+
+static SERVER: OnceCell<Server> = OnceCell::const_new();
+
+struct Grant {
+    token: String,
+    volume: Volume,
+    path: PathBuf,
+    stamp: String,
+}
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        if let Some(server) = SERVER.get() {
+            server.grants.lock().unwrap().remove(&self.token);
+        }
+    }
+}
+
+/// Keeps one file's URL valid. The token is removed with the last clone.
+#[derive(Clone)]
+pub(crate) struct Lease {
+    url: Arc<str>,
+    _grant: Arc<Grant>,
+}
+
+impl Lease {
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+async fn server() -> Result<&'static Server, Error> {
+    SERVER
+        .get_or_try_init(|| async {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let origin = format!("http://{}", listener.local_addr()?);
+            let routes = Router::new().route("/{token}/{name}", get(serve));
+            tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, routes).await {
+                    tracing::error!(%error, "media loopback stopped");
+                }
+            });
+            Ok(Server {
+                origin,
+                grants: Mutex::default(),
+                slots: Semaphore::new(CONNECTIONS),
+            })
+        })
+        .await
+}
+
+pub(super) async fn lease(volume: Volume, path: PathBuf, stamp: String) -> Result<Lease, Error> {
+    let server = server().await?;
+    let token = crate::account::token();
+    // Keep the extension so FFmpeg can pick a demuxer without probing.
+    let name = path.file_name().map_or_else(String::new, |name| {
+        utf8_percent_encode(&name.to_string_lossy(), NAME).to_string()
+    });
+    let url = format!("{}/{token}/{name}", server.origin).into();
+    let grant = Arc::new(Grant {
+        token: token.clone(),
+        volume,
+        path,
+        stamp,
+    });
+    let mut grants = server.grants.lock().unwrap();
+    grants.retain(|_, grant| grant.strong_count() > 0);
+    grants.insert(token, Arc::downgrade(&grant));
+    Ok(Lease { url, _grant: grant })
+}
+
+async fn serve(
+    extract::Path((token, _)): extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(server) = SERVER.get() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let grant = server
+        .grants
+        .lock()
+        .unwrap()
+        .get(&token)
+        .and_then(Weak::upgrade);
+    let Some(grant) = grant else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(slot) = server.slots.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let file = match grant.volume.checked(&grant.path, &grant.stamp).await {
+        Ok(file) => file,
+        Err(Error::Unreachable(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let size = file.size();
+    let mut response = Response::builder().header(header::ACCEPT_RANGES, "bytes");
+    let (start, len) = match headers.get(header::RANGE) {
+        Some(value) => {
+            let Some((start, end)) = value.to_str().ok().and_then(|v| range(v, size)) else {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+                )
+                    .into_response();
+            };
+            response = response
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
+            (start, end - start + 1)
+        }
+        None => (0, size),
+    };
+    let Ok(stream) = file.stream(start, len).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // Hold the slot and the grant until the transfer ends.
+    let body = stream.map(move |chunk| {
+        let _ = (&slot, &grant);
+        chunk
+    });
+    response
+        .header(header::CONTENT_LENGTH, len)
+        .body(Body::from_stream(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}

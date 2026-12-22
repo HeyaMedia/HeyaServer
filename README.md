@@ -12,7 +12,7 @@ A standalone checkout includes its own Cargo lockfile and the metadata client so
 Use [first-run setup](docs/operations.md) for a new installation. Run `make backend` inside the server repository only after migration and setup.
 Use `make image` to prepare a local Linux AMD64 image. See [repository safeguards](docs/repository.md) for dependency updates.
 
-The following commands use the combined development workspace. Run them from the Heya project root or `v3/`.
+The following commands use the combined development workspace. Run them from the Heya project root.
 
 | Command | Result |
 | --- | --- |
@@ -51,7 +51,7 @@ The scheduler queues `cleanup` at startup if due, then at minute 17 of each hour
 Each run removes up to 5,000 history records for jobs that ended more than 30 days ago.
 After downtime, the scheduler queues at most one job per task.
 
-For separate processes, run `make backend-setup` from `v3/`.
+For separate processes, run `make backend-setup` from the Heya project root.
 Start `make dev-backend`, `make dev-backend-worker`, and `make backend-cron` in separate terminals.
 The standalone scheduler runs without a watcher.
 
@@ -71,7 +71,7 @@ If the watcher reports pending migrations, run `make cli ARGS=migrate` in anothe
 The watcher retries the database check every five seconds.
 Press Ctrl-C to stop the watcher and drain active requests and jobs.
 
-Run `make backend-acceptance` from `v3/` to check all three roles against a disposable PostgreSQL database.
+Run `make backend-acceptance` from the Heya project root to check all three roles against a disposable PostgreSQL database.
 
 ## Source
 
@@ -83,7 +83,8 @@ Run `make backend-acceptance` from `v3/` to check all three roles against a disp
 - [Artwork previews and cache limits](docs/artwork.md)
 - [User preferences and playback across devices](docs/profile.md)
 - [Internet radio and podcasts](docs/listen.md)
-- [SMB libraries and resumable initial inventory](docs/smb.md)
+- [Library storage and resumable network inventory](docs/library.md#storage)
+- [SMB libraries](docs/smb.md)
 - [Series and music metadata matching](docs/enrichment.md)
 - [Playback and hardware selection](docs/playback.md)
 - [Sonic analysis and music similarity](docs/sonic.md)

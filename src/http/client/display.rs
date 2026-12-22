@@ -1,11 +1,22 @@
-//! Build a display page from the local inventory and matched snapshots.
-//! No request to a provider, metadata service, or filesystem during a browse.
+//! Build display cards from the local catalog and typed inventory.
+//! Browsing does not read provider documents or contact metadata services.
 use super::Item;
+use crate::keys::{Key, Scope};
+use crate::library::{
+    Kind,
+    inventory::{
+        self,
+        facts::{self, FileFacts},
+    },
+};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+};
 use uuid::Uuid;
 
 #[derive(Default, Serialize, JsonSchema)]
@@ -16,7 +27,7 @@ pub(super) struct Display {
     runtime_minutes: Option<i64>,
     tagline: Option<String>,
     genres: Vec<String>,
-    ratings: Vec<Value>,
+    ratings: Vec<DisplayRating>,
     rating: Option<f64>,
     poster: Option<String>,
     pub(super) backdrop: Option<String>,
@@ -26,6 +37,9 @@ pub(super) struct Display {
     pub(super) details: Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     files: Vec<Value>,
+    /// Playable alternatives for the first part of this movie or episode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    video_versions: Vec<BrowseVideoVersion>,
     pages: Option<i64>,
     /// The installed native readers can open this source directly.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +52,83 @@ pub(super) struct Display {
     pub(super) best_audio: Option<Uuid>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     has_lyrics: bool,
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct BrowseVideoVersion {
+    item_id: Uuid,
+    file_id: Uuid,
+    series_id: Option<Uuid>,
+    label: String,
+    hdr: bool,
+}
+
+/// Keep playback on the actual owner so that ticket checks and multipart
+/// transitions cannot reach across libraries. Only the detail page needs this.
+pub(super) async fn video_versions(
+    pool: &PgPool,
+    user: Uuid,
+    item: &mut Item,
+    ids: &[Uuid],
+) -> Result<(), super::ApiError> {
+    if ids.len() == 1 && item.display.files.len() < 2 {
+        return Ok(());
+    }
+    let choices: Vec<BrowseVideoVersion> = sqlx::query_as(concat!(
+        "SELECT i.id AS item_id, f.id AS file_id, p.parent_id AS series_id,
+                coalesce(v.hdr,false) AS hdr,
+                concat_ws(' · ',nullif(ef.edition_label,''),
+                    CASE WHEN v.width>=3840 OR v.height>=2160 THEN '4K'
+                         WHEN v.height IS NOT NULL THEN v.height::text||'p' END,
+                    upper(coalesce(v.codec,f.container)),CASE WHEN v.hdr THEN 'HDR' END,
+                    CASE WHEN f.size_bytes>=1073741824 THEN round(f.size_bytes/1073741824.0,2)::text||' GiB'
+                         ELSE round(f.size_bytes/1048576.0)::text||' MiB' END,
+                    CASE WHEN cardinality($2::uuid[])>1 THEN l.name END) AS label
+         FROM entities i JOIN entity_files ef ON ef.entity_id=i.id
+         JOIN library_files f ON f.id=ef.file_id AND f.library_id=i.library_id
+         JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+         JOIN library_access g ON g.library_id=l.id AND g.account_id=$1
+         LEFT JOIN entities p ON p.id=i.parent_id AND p.library_id=i.library_id
+         LEFT JOIN LATERAL (SELECT width,height,codec,hdr FROM file_streams s
+             WHERE s.file_id=f.id AND s.kind='video' ORDER BY width DESC NULLS LAST,stream_index LIMIT 1) v ON true
+         WHERE i.available AND i.id=ANY($2) AND f.class='primary' AND ",
+        available_source!("i.kind"),
+        " AND ef.part_number=(SELECT min(part_number) FROM entity_files WHERE entity_id=i.id)
+         ORDER BY i.id=$3 DESC, v.height DESC NULLS LAST, f.size_bytes DESC, f.id",
+    ))
+    .bind(user).bind(ids).bind(item.id).fetch_all(pool).await?;
+    if choices.len() < 2 {
+        return Ok(());
+    }
+    let others: Vec<_> = ids.iter().copied().filter(|id| *id != item.id).collect();
+    if !others.is_empty() {
+        let files: Vec<_> = choices
+            .iter()
+            .filter(|c| c.item_id != item.id)
+            .map(|c| c.file_id)
+            .collect();
+        let mut facts = load_facts(pool, &files).await?;
+        for mut source in display_sources(pool, &others).await? {
+            if source.available && files.contains(&source.id) {
+                source.probe = facts
+                    .remove(&source.id)
+                    .map(|f| f.probe)
+                    .unwrap_or_default();
+                item.display.files.push(source.compact());
+            }
+        }
+    }
+    item.display.video_versions = choices;
+    Ok(())
+}
+
+#[derive(Serialize, JsonSchema)]
+struct DisplayRating {
+    source: String,
+    value: f64,
+    scale: f64,
+    /// Original provider vote count, or null when unavailable.
+    votes: Value,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -136,7 +227,8 @@ pub(super) fn image_url(image: &Value, slot: &str) -> Option<String> {
     }
     if !matches!(
         host,
-        "artworks.thetvdb.com"
+        "image.tmdb.org"
+            | "artworks.thetvdb.com"
             | "static.tvmaze.com"
             | "s4.anilist.co"
             | "media.kitsu.app"
@@ -164,7 +256,7 @@ pub(super) fn image_url(image: &Value, slot: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-pub(super) fn choose(images: &Value, slot: &str) -> Option<String> {
+pub(crate) fn choose(images: &Value, slot: &str) -> Option<String> {
     let mut best = None;
     let mut score = None;
     for image in images.as_array()? {
@@ -220,36 +312,33 @@ pub(super) fn choose(images: &Value, slot: &str) -> Option<String> {
     best
 }
 
-fn apply(item: &mut Item, record: &Value, edits: &Value) {
+// Fill display-only fields from the on-disk edition for a detail request.
+pub(super) fn apply(item: &mut Item, record: &Value, edits: &Value) {
     let d = &mut item.display;
     let info = &record["detail"]["data"];
-    if let Some(title) = text(&edits["title"]).or_else(|| text(&record["title"])) {
-        item.title = title;
-    }
     d.overview = text(&edits["overview"])
         .or_else(|| text(&edits["summary"]))
+        .or_else(|| d.overview.take())
         .or_else(|| text(&record["overview"]));
-    d.original_title = text(&record["original_title"]);
-    d.tagline = text(&info["tagline"]);
-    d.release_date = text(&record["date"]);
-    if item.year.is_none() {
-        item.year = d
-            .release_date
-            .as_deref()
-            .and_then(|date| date.get(..4)?.parse().ok());
-    }
-    d.runtime_minutes = info["runtime"]
-        .as_i64()
+    d.original_title = d
+        .original_title
+        .take()
+        .or_else(|| text(&record["original_title"]));
+    d.tagline = d.tagline.take().or_else(|| text(&info["tagline"]));
+    d.release_date = d.release_date.take().or_else(|| text(&record["date"]));
+    d.runtime_minutes = d
+        .runtime_minutes
+        .or_else(|| info["runtime"].as_i64())
         .or_else(|| info["runtimes"][0].as_i64());
-    d.genres = edits["genres"]
-        .as_array()
-        .or_else(|| record["genres"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(text)
-        .collect();
-    d.release_type =
-        text(&info["primary_type"]).filter(|s| matches!(s.as_str(), "Album" | "Single" | "EP"));
+    if d.genres.is_empty() {
+        d.genres = record["genres"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(text)
+            .collect();
+    }
+    let mut provider_rating = None;
     for r in record["ratings"].as_array().into_iter().flatten() {
         if let (Some(value), Some(scale)) = (r["value"].as_f64(), r["scale"].as_f64())
             && scale > 0.0
@@ -260,34 +349,59 @@ fn apply(item: &mut Item, record: &Value, edits: &Value) {
                 "TMDB" => "TMDb",
                 label => label,
             };
-            if d.rating.is_none() || source == "IMDb" {
-                d.rating = Some((10.0 * value / scale).clamp(0.0, 10.0));
+            if provider_rating.is_none() || source == "IMDb" {
+                provider_rating = Some((10.0 * value / scale).clamp(0.0, 10.0));
             }
-            d.ratings
-                .push(json!({"source":source,"value":value,"scale":scale,"votes":r["votes"]}));
+            if let Some(existing) = d.ratings.iter_mut().find(|r| r.source == source) {
+                existing.votes = r["votes"].clone();
+                continue;
+            }
+            d.ratings.push(DisplayRating {
+                source: source.into(),
+                value,
+                scale,
+                votes: r["votes"].clone(),
+            });
         }
     }
+    d.rating = d.rating.or(provider_rating);
     let book = matches!(item.kind.as_str(), "book" | "audiobook");
-    if !book || !d.details.is_object() {
+    if !d.details.is_object() {
         d.details = json!({});
     }
     if book && record["detail"]["kind"].as_str() == Some(item.kind.as_str()) {
-        for key in ["format", "publisher", "edition", "language", "published", "openlibrary_work"] {
-            if let Some(value) = text(&info[key]) {
+        for key in [
+            "format",
+            "publisher",
+            "edition",
+            "language",
+            "published",
+            "openlibrary_work",
+        ] {
+            if d.details[key].is_null()
+                && let Some(value) = text(&info[key])
+            {
                 d.details[key] = json!(value);
             }
         }
         for key in ["authors", "narrators"] {
-            let names: Vec<_> = info[key].as_array().into_iter().flatten().filter_map(text).collect();
-            if !names.is_empty() {
-                if key == "authors" {
+            let names: Vec<_> = info[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(text)
+                .collect();
+            if !names.is_empty() && d.details[key].is_null() {
+                if key == "authors" && item.creator.is_none() {
                     item.creator = Some(names.join(", "));
                 }
                 d.details[key] = json!(names);
             }
         }
         for key in ["isbn", "openlibrary", "asin"] {
-            if let Some(value) = text(&record["ids"][key]) {
+            if d.details[key].is_null()
+                && let Some(value) = text(&record["ids"][key])
+            {
                 d.details[key] = json!(value);
             }
         }
@@ -302,7 +416,7 @@ fn apply(item: &mut Item, record: &Value, edits: &Value) {
         ("keywords", "keywords"),
         ("countries", "countries"),
     ] {
-        if !info[from].is_null() {
+        if d.details[to].is_null() && !info[from].is_null() {
             d.details[to] = info[from].clone();
         }
     }
@@ -310,30 +424,279 @@ fn apply(item: &mut Item, record: &Value, edits: &Value) {
         d.details["total"] = json!({"seasons":info["seasons"],"episodes":info["episodes"]});
     }
     let art = &record["artwork"];
-    d.poster = choose(art, "poster");
-    d.backdrop = choose(
-        art,
-        if item.kind == "episode" {
+    if d.poster.is_none() {
+        d.poster = choose(art, "poster");
+    }
+    if d.backdrop.is_none() {
+        let slot = if item.kind == "episode" {
             "still"
         } else {
             "backdrop"
-        },
-    );
-    d.logo = choose(art, "logo");
+        };
+        d.backdrop = choose(art, slot);
+    }
+    if d.logo.is_none() {
+        d.logo = choose(art, "logo");
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct CatalogDetails {
+    id: Uuid,
+    release_date: Option<String>,
+    duration_ms: Option<i64>,
+    rating: Option<f32>,
+    release_type: Option<String>,
+    status: Option<String>,
+    overview: Option<String>,
+}
+
+async fn catalog_details(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> sqlx::Result<()> {
+    let ids: Vec<_> = items.keys().copied().collect();
+    let fields = sqlx::query_as::<_, CatalogDetails>(
+        "SELECT e.id,to_char(e.release_date,'YYYY-MM-DD') AS release_date,e.duration_ms,e.rating,
+                a.release_type,s.status,
+                coalesce(nullif(btrim(o.value),''),nullif(btrim(summary.value),'')) AS overview
+         FROM entities e LEFT JOIN music_albums a ON a.id=e.id
+         LEFT JOIN tv_series s ON s.id=e.id
+         LEFT JOIN entity_overrides o ON o.entity_id=e.id AND o.key='overview'
+         LEFT JOIN entity_overrides summary ON summary.entity_id=e.id AND summary.key='summary'
+         WHERE e.id=ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    for row in fields {
+        let Some(item) = items.get_mut(&row.id) else {
+            continue;
+        };
+        let display = &mut item.display;
+        if !display.details.is_object() {
+            display.details = json!({});
+        }
+        display.overview = row.overview;
+        display.release_date = row.release_date;
+        if matches!(item.kind.as_str(), "movie" | "tv" | "anime" | "episode") {
+            display.runtime_minutes = row
+                .duration_ms
+                .filter(|ms| *ms >= 60_000)
+                .map(|ms| ms / 60_000);
+        }
+        display.rating = row.rating.map(|value| f64::from(value) / 10.0);
+        display.release_type = row
+            .release_type
+            .as_deref()
+            .and_then(|kind| match kind.to_ascii_lowercase().as_str() {
+                "album" => Some("Album"),
+                "single" => Some("Single"),
+                "ep" => Some("EP"),
+                _ => None,
+            })
+            .map(str::to_owned);
+        if let Some(status) = row.status {
+            display.details["status"] = json!(status);
+        }
+    }
+    let details = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT entity_id,key,value FROM (
+            SELECT entity_id,key,value,ordinal FROM entities_details WHERE entity_id=ANY($1)
+            UNION ALL
+            SELECT entity_id,key,value,-1 FROM entity_overrides WHERE entity_id=ANY($1)
+                AND key IN ('artwork_poster','artwork_backdrop','artwork_logo','artwork_still')
+         ) fields WHERE key IN ('overview','original_title','country','studio',
+                     'genre','tagline','content_rating','network','publisher','label','pages','language',
+                     'rating_imdb','isbn','openlibrary','asin','artwork_poster','artwork_backdrop',
+                     'artwork_logo','artwork_still','artwork_cover','artwork_portrait')
+         ORDER BY entity_id,ordinal<0 DESC,key,ordinal",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    for (id, key, value) in details {
+        let Some(item) = items.get_mut(&id) else {
+            continue;
+        };
+        let Ok(parsed) = Key::lookup(Scope::Entity, &key).and_then(|key| key.parse(&value)) else {
+            continue;
+        };
+        let Some(value) = parsed.public_text() else {
+            continue;
+        };
+        let display = &mut item.display;
+        match key.as_str() {
+            "overview" => {
+                display.overview.get_or_insert_with(|| value.to_owned());
+            }
+            "original_title" => {
+                display
+                    .original_title
+                    .get_or_insert_with(|| value.to_owned());
+            }
+            "country" => append_detail(&mut display.details["countries"], json!(value)),
+            "studio" => append_detail(&mut display.details["studios"], json!(value)),
+            "genre" => display.genres.push(value.to_owned()),
+            "tagline" => {
+                display.tagline.get_or_insert_with(|| value.to_owned());
+            }
+            "content_rating" => {
+                item.content_rating.get_or_insert_with(|| value.to_owned());
+            }
+            "pages" => {
+                display.pages = display.pages.or_else(|| value.parse().ok());
+            }
+            "rating_imdb" if display.ratings.is_empty() => {
+                if let Ok(value) = value.parse() {
+                    display.rating = Some(value);
+                    display.ratings.push(DisplayRating {
+                        source: "IMDb".into(),
+                        value,
+                        scale: 10.0,
+                        votes: Value::Null,
+                    });
+                }
+            }
+            "network" => append_detail(&mut display.details["networks"], json!(value)),
+            "publisher" | "label" | "language" | "isbn" | "openlibrary" | "asin"
+                if display.details[key.as_str()].is_null() =>
+            {
+                display.details[key.as_str()] = json!(value);
+            }
+            "artwork_poster" | "artwork_cover" | "artwork_portrait" => {
+                if display.poster.is_none() {
+                    display.poster = stored_art(value, "poster");
+                }
+            }
+            "artwork_backdrop" if item.kind != "episode" => {
+                if display.backdrop.is_none() {
+                    display.backdrop = stored_art(value, "backdrop");
+                }
+            }
+            "artwork_still" if item.kind == "episode" => {
+                if display.backdrop.is_none() {
+                    display.backdrop = stored_art(value, "still");
+                }
+            }
+            "artwork_logo" => {
+                if display.logo.is_none() {
+                    display.logo = stored_art(value, "logo");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn stored_art(path: &str, slot: &str) -> Option<String> {
+    let source = if path.starts_with('/') { "tmdb" } else { "" };
+    image_url(&json!({"path":path,"source":source}), slot)
+}
+
+fn append_detail(value: &mut Value, entry: Value) {
+    if let Some(list) = value.as_array_mut() {
+        list.push(entry);
+    } else {
+        *value = json!([entry]);
+    }
+}
+
+async fn book_credits(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> sqlx::Result<()> {
+    let ids: Vec<_> = items
+        .values()
+        .filter(|row| matches!(row.kind.as_str(), "book" | "audiobook"))
+        .map(|row| row.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let credits = sqlx::query_as::<_, (Uuid, String, Vec<String>)>(
+        "SELECT c.entity_id,c.role,array_agg(p.name ORDER BY c.ordinal,p.name,p.id)
+         FROM credits c JOIN people p ON p.id=c.person_id
+         WHERE c.entity_id=ANY($1) AND c.role IN ('author','narrator') GROUP BY c.entity_id,c.role",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    for (id, role, names) in credits {
+        let Some(item) = items.get_mut(&id) else {
+            continue;
+        };
+        if role == "author" {
+            item.creator = Some(names.join(", "));
+            item.display.details["authors"] = json!(names);
+        } else {
+            item.display.details["narrators"] = json!(names);
+        }
+    }
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct PersonCredit {
+    role: String,
+    person_id: Uuid,
+    name: String,
+    photo: Option<String>,
+    character: Option<String>,
+    job: Option<String>,
+}
+
+pub(super) async fn detail_credits(pool: &PgPool, item: &mut Item) -> sqlx::Result<()> {
+    if !matches!(item.kind.as_str(), "movie" | "tv" | "anime" | "episode") {
+        return Ok(());
+    }
+    let credits = sqlx::query_as::<_, PersonCredit>(
+        "SELECT c.role,p.id AS person_id,p.name,p.photo,c.character,c.job
+         FROM credits c JOIN people p ON p.id=c.person_id
+         WHERE c.entity_id=$1 AND c.role IN ('cast','crew') ORDER BY c.ordinal,p.id,c.job",
+    )
+    .bind(item.id)
+    .fetch_all(pool)
+    .await?;
+    for credit in credits {
+        let list = &mut item.display.details[credit.role.as_str()];
+        let limit = if credit.role == "cast" { 60 } else { 40 };
+        if list.as_array().is_some_and(|rows| rows.len() >= limit) {
+            continue;
+        }
+        let mut row = json!({"person":credit.person_id,"name":credit.name});
+        for (key, value) in [
+            ("photo", credit.photo),
+            ("character", credit.character),
+            ("job", credit.job),
+        ] {
+            if let Some(value) = value {
+                row[key] = json!(value);
+            }
+        }
+        append_detail(list, row);
+    }
+    Ok(())
 }
 
 #[derive(sqlx::FromRow)]
 struct Source {
     item_id: Uuid,
     id: Uuid,
+    library_path_id: Uuid,
+    kind: String,
     position: i32,
     path: String,
     size_bytes: i64,
-    modified_ns: i64,
+    modified_at: chrono::DateTime<chrono::Utc>,
     available: bool,
+    #[sqlx(skip)]
     probe: Value,
 }
 impl Source {
+    fn version(&self) -> i64 {
+        self.modified_at.timestamp_nanos_opt().unwrap_or_default()
+    }
+
+    fn identity(&self) -> String {
+        format!("file:{}:{}:{}", self.id, self.size_bytes, self.version())
+    }
+
     fn compact(&self) -> Value {
         let streams:Vec<_>=self.probe["streams"].as_array().into_iter().flatten().filter_map(|s|{
             if !matches!(s["codec_type"].as_str(),Some("video"|"audio"|"subtitle")) {return None;}
@@ -356,7 +719,9 @@ fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
-fn local(item: &mut Item, path: &str, art: &Artwork) {
+// Use the same directory for the indexed lookup and for assigning artwork.
+// A source uses the database kind `series` for both TV and anime.
+fn artwork_target<'a>(kind: &str, path: &'a str) -> (&'a str, &'a str) {
     let directory = folder(path);
     let stem = path
         .rsplit('/')
@@ -364,9 +729,9 @@ fn local(item: &mut Item, path: &str, art: &Artwork) {
         .unwrap_or_default()
         .rsplit_once('.')
         .map_or("", |(s, _)| s);
-    let series = matches!(item.kind.as_str(), "tv" | "anime" | "season");
+    let series = matches!(kind, "series" | "tv" | "anime" | "season");
     let above = folder(directory);
-    let parent = if item.kind == "artist"
+    let parent = if kind == "artist"
         || (series
             && directory.rsplit('/').next().is_some_and(|s| {
                 let s = s.to_ascii_lowercase();
@@ -376,9 +741,37 @@ fn local(item: &mut Item, path: &str, art: &Artwork) {
     } else {
         directory
     };
+    (parent, stem)
+}
+
+fn artwork_range(kind: &str, path: &str) -> Option<(String, String)> {
+    if kind == "track" {
+        return None;
+    }
+    let (parent, stem) = artwork_target(kind, path);
+    // In a shared root, only artwork named for this file is eligible. An
+    // episode likewise only consumes its own thumbnail, even in a subfolder.
+    if parent.is_empty() || kind == "episode" {
+        if stem.is_empty() {
+            return None;
+        }
+        let base = if parent.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{parent}/{stem}")
+        };
+        return Some((format!("{base}-"), format!("{base}.")));
+    }
+    // library_files.path uses C collation. '0' immediately follows '/', and
+    // '.' immediately follows '-', so both upper bounds exclude sibling names.
+    Some((format!("{parent}/"), format!("{parent}0")))
+}
+
+fn local(item: &mut Item, source: &Source, art: &Artwork) {
+    let (parent, stem) = artwork_target(&source.kind, &source.path);
     let d = &mut item.display;
     for (asset, name, url) in art
-        .get(&(item.library_id, parent.to_owned()))
+        .get(&(source.library_path_id, parent.to_owned()))
         .into_iter()
         .flatten()
     {
@@ -419,45 +812,154 @@ fn local(item: &mut Item, path: &str, art: &Artwork) {
     }
 }
 
-// Keep each label tied to one real stream. Combining the highest rate
-// and depth from different files could advertise a format nobody owns.
-async fn audio_quality(pool: &PgPool, index: &mut HashMap<Uuid, &mut Item>) -> sqlx::Result<()> {
-    let ids: Vec<_> = index
-        .values()
-        .filter(|i| matches!(i.kind.as_str(), "album" | "track"))
-        .map(|i| i.id)
-        .collect();
+pub(super) async fn load_facts(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, FileFacts>> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(HashMap::new());
     }
-    let best = sqlx::query_as::<_, (Uuid, Uuid, String, Option<i32>, Option<i32>, Option<i32>)>(
-        r#"WITH facts AS (
-            SELECT s.item_id, f.id, a->>'codec_name' codec,
-              CASE WHEN a->>'bits_per_raw_sample' ~ '^[1-9][0-9]?$' THEN (a->>'bits_per_raw_sample')::int
-                   WHEN a->>'bits_per_sample' ~ '^[1-9][0-9]?$' THEN (a->>'bits_per_sample')::int END AS depth,
-              CASE WHEN a->>'sample_rate' ~ '^[1-9][0-9]{0,6}$' THEN (a->>'sample_rate')::int END AS hz,
-              CASE WHEN a->>'bit_rate' ~ '^[1-9][0-9]{0,8}$' THEN (a->>'bit_rate')::int END AS bps
-            FROM media_source s JOIN library_file f ON f.id=s.file_id
-            CROSS JOIN LATERAL jsonb_path_query_first(f.probe,'$.streams[*] ? (@.codec_type == "audio")') a
-            WHERE s.item_id=ANY($1) AND f.class='primary' AND NOT f.retired AND f.missing_since IS NULL
-              AND NOT (f.probe ? 'error') AND f.probe->>'encrypted' IS DISTINCT FROM 'true'
+    let mut conn = pool.acquire().await?;
+    facts::load(&mut conn, ids).await.map_err(|error| {
+        error
+            .downcast::<sqlx::Error>()
+            .unwrap_or_else(|error| sqlx::Error::Protocol(error.to_string()))
+    })
+}
+
+fn positive(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| *n > 0)
+}
+
+// Rank complete streams so rate and depth always describe the same file.
+struct AudioQuality<'a> {
+    file: Uuid,
+    codec: &'a str,
+    depth: Option<u32>,
+    hz: Option<u32>,
+    bps: Option<u32>,
+}
+
+impl<'a> AudioQuality<'a> {
+    fn from_probe(file: Uuid, probe: &'a Value) -> Option<Self> {
+        let stream = probe["streams"]
+            .as_array()?
+            .iter()
+            .find(|stream| stream["codec_type"] == "audio")?;
+        Some(Self {
+            file,
+            codec: stream["codec_name"].as_str()?,
+            depth: positive(&stream["bits_per_raw_sample"])
+                .or_else(|| positive(&stream["bits_per_sample"])),
+            hz: positive(&stream["sample_rate"]),
+            bps: positive(&stream["bit_rate"]),
+        })
+    }
+
+    fn rank(
+        &self,
+    ) -> (
+        bool,
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+        std::cmp::Reverse<Uuid>,
+    ) {
+        (
+            matches!(self.codec, "flac" | "alac" | "wavpack" | "ape")
+                || self.codec.starts_with("pcm_"),
+            self.depth,
+            self.hz,
+            self.bps,
+            std::cmp::Reverse(self.file),
         )
-        SELECT DISTINCT ON (item_id) item_id,id,codec,depth,hz,bps FROM facts WHERE codec IS NOT NULL
-        ORDER BY item_id,(codec IN ('flac','alac') OR left(codec,4)='pcm_') DESC,
-           depth DESC NULLS LAST, hz DESC NULLS LAST, bps DESC NULLS LAST, id"#)
-        .bind(ids).fetch_all(pool).await?;
-    for (id, file, codec, depth, hz, bps) in best {
-        if let Some(item) = index.get_mut(&id) {
-            item.display.best_audio = Some(file);
-            item.display.quality = Some(audio_label(
-                &codec,
-                depth.map(|n| n as u32),
-                hz.map(|n| n as u32),
-                bps.map(|n| n as u32),
-            ));
+    }
+}
+
+/// Rank only recordings with multiple local identities, using the same
+/// playable source rules as the track card and playback detail.
+pub(super) async fn rank_tracks(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, usize>, super::ApiError> {
+    let mut ranked = Vec::new();
+    for batch in ids.chunks(256) {
+        let sources = display_sources(pool, batch).await?;
+        let files: Vec<_> = sources
+            .iter()
+            .filter(|s| s.available)
+            .map(|s| s.id)
+            .collect();
+        let facts = load_facts(pool, &files).await?;
+        for source in sources.iter().filter(|s| s.available) {
+            if let Some(audio) = facts
+                .get(&source.id)
+                .and_then(|f| AudioQuality::from_probe(source.id, &f.probe))
+            {
+                ranked.push((audio.rank(), source.item_id));
+            }
         }
     }
-    Ok(())
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    let mut ranks = HashMap::new();
+    for (index, (_, id)) in ranked.into_iter().enumerate() {
+        ranks.entry(id).or_insert(index);
+    }
+    Ok(ranks)
+}
+
+fn video_quality(item: &mut Item, probe: &Value) {
+    for stream in probe["streams"].as_array().into_iter().flatten() {
+        match stream["codec_type"].as_str() {
+            Some("audio") => {
+                item.atmos |= [&stream["profile"], &stream["tags"]["title"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .any(|value| value.to_ascii_lowercase().contains("atmos"));
+            }
+            Some("video") if stream["disposition"]["attached_pic"].as_i64() != Some(1) => {
+                let height = positive(&stream["height"]).unwrap_or(0);
+                let width = positive(&stream["width"]).unwrap_or(0);
+                let resolution = if height >= 2160 || width >= 3840 {
+                    2160
+                } else if height >= 1080 || width >= 1920 {
+                    1080
+                } else if height >= 720 || width >= 1280 {
+                    720
+                } else {
+                    height
+                };
+                let previous = item
+                    .resolution
+                    .as_deref()
+                    .and_then(|label| label.strip_suffix('p'))
+                    .and_then(|height| height.parse().ok())
+                    .unwrap_or(0);
+                if resolution > previous {
+                    item.resolution = Some(format!("{resolution}p"));
+                }
+                item.dolby_vision |=
+                    matches!(stream["codec_tag_string"].as_str(), Some("dvh1" | "dvhe"));
+                for data in stream["side_data_list"].as_array().into_iter().flatten() {
+                    let kind = data["side_data_type"].as_str().unwrap_or_default();
+                    item.dolby_vision |= kind.contains("DOVI") || kind.contains("Dolby Vision");
+                    item.hdr10_plus |= kind.contains("HDR10+") || kind.contains("SMPTE2094-40");
+                }
+                item.hdr |= item.dolby_vision
+                    || item.hdr10_plus
+                    || stream["hdr"] == true
+                    || matches!(
+                        stream["color_transfer"].as_str(),
+                        Some("smpte2084" | "arib-std-b67")
+                    );
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(in crate::http) fn audio_label(
@@ -483,6 +985,126 @@ pub(in crate::http) fn audio_label(
     }
 }
 
+async fn display_sources(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Source>> {
+    sqlx::query_as(concat!(
+        "SELECT i.id AS item_id,f.id,f.library_path_id,i.kind,s.part_number AS position,
+                f.path,f.size_bytes,f.modified_at,",
+        available_source!("i.kind"),
+        " AS available
+         FROM entities i JOIN LATERAL (
+             SELECT ef.file_id,ef.part_number FROM entity_files ef WHERE ef.entity_id=i.id
+             UNION ALL
+             SELECT ef.file_id,ef.part_number FROM entities track
+             JOIN entity_files ef ON ef.entity_id=track.id
+             WHERE i.kind='album' AND track.parent_id=i.id AND track.library_id=i.library_id
+               AND track.kind='track' AND track.available
+             UNION ALL
+             (SELECT ef.file_id,ef.part_number FROM entities child
+              LEFT JOIN entities leaf ON i.kind IN ('series','artist') AND leaf.parent_id=child.id
+                  AND leaf.library_id=i.library_id AND leaf.available
+              JOIN entity_files ef ON ef.entity_id=coalesce(leaf.id,child.id)
+              JOIN library_files candidate ON candidate.id=ef.file_id AND candidate.status='ok'
+              JOIN library_paths root ON root.id=candidate.library_path_id AND root.library_id=i.library_id
+              WHERE i.kind IN ('series','artist','season') AND child.parent_id=i.id
+                AND child.library_id=i.library_id AND child.available
+              ORDER BY child.id,leaf.id,ef.part_number,ef.file_id LIMIT 1)
+         ) s ON true
+         JOIN library_files f ON f.id=s.file_id AND f.status<>'missing'
+         JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
+         WHERE i.id=ANY($1) AND i.available ORDER BY s.part_number,(f.probed_at IS NOT NULL) DESC,f.id",
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+async fn local_artwork(
+    pool: &PgPool,
+    sources: &[Source],
+) -> sqlx::Result<(Artwork, HashMap<String, String>)> {
+    let ranges: BTreeSet<_> = sources
+        .iter()
+        .filter_map(|src| Some((src.library_path_id, artwork_range(&src.kind, &src.path)?)))
+        .collect();
+    if ranges.is_empty() {
+        return Ok((Artwork::new(), HashMap::new()));
+    }
+    let (paths, (lower, upper)): (Vec<_>, (Vec<_>, Vec<_>)) = ranges.into_iter().unzip();
+    // OFFSET 0 keeps each lateral range scan parameterized even when SQLx
+    // switches to a generic plan. Filter descendants only inside that range.
+    let images =
+        sqlx::query_as::<_, (Uuid, Uuid, String, Kind, chrono::DateTime<chrono::Utc>, i64)>(
+            "SELECT f.library_path_id,f.id,f.path,lib.kind,f.modified_at,f.size_bytes
+         FROM unnest($1::uuid[],$2::text[],$3::text[]) dirs(root_id,lo,hi)
+         JOIN library_paths root ON root.id=dirs.root_id
+         JOIN libraries lib ON lib.id=root.library_id AND lib.removed_at IS NULL
+         CROSS JOIN LATERAL (
+             SELECT library_path_id,id,path,modified_at,size_bytes FROM library_files
+             WHERE library_path_id=dirs.root_id AND status='ok' AND class='artwork'
+               AND path >= dirs.lo AND path < dirs.hi
+               AND strpos(substr(path,length(dirs.lo)+1),'/')=0
+             OFFSET 0
+         ) f
+         ORDER BY length(f.path),f.path,f.id",
+        )
+        .bind(paths)
+        .bind(lower)
+        .bind(upper)
+        .fetch_all(pool)
+        .await?;
+    let mut art = Artwork::new();
+    let mut identities = HashMap::new();
+    for (root, id, path, kind, modified_at, size) in images {
+        let Some((_, Some(role))) = inventory::classify(kind, Path::new(&path)) else {
+            continue;
+        };
+        let version = modified_at.timestamp_nanos_opt().unwrap_or_default();
+        let url = format!("/v1/files/{id}/artwork?v={version:x}");
+        // Two stem prefixes can overlap, or an episode can share a folder
+        // with a full-directory request. Preserve the first ordered result.
+        if identities
+            .insert(url.clone(), format!("file:{id}:{size}:{version}"))
+            .is_some()
+        {
+            continue;
+        }
+        let name = Path::new(&path)
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        art.entry((root, folder(&path).to_owned()))
+            .or_default()
+            .push((role.to_owned(), name.to_owned(), url));
+    }
+    Ok((art, identities))
+}
+
+async fn music_creators(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> sqlx::Result<()> {
+    let tracks: Vec<_> = items
+        .values()
+        .filter(|row| row.kind == "track")
+        .map(|row| row.id)
+        .collect();
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    let rows = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT c.entity_id,string_agg(a.display_title,', ' ORDER BY a.sort_title,a.id)
+         FROM music_credits c JOIN entities track ON track.id=c.entity_id
+         JOIN entities a ON a.id=c.artist_id AND a.library_id=track.library_id AND a.available
+         WHERE c.entity_id=ANY($1) AND c.role='performer' GROUP BY c.entity_id",
+    )
+    .bind(tracks)
+    .fetch_all(pool)
+    .await?;
+    for (id, creator) in rows {
+        if let Some(item) = items.get_mut(&id) {
+            item.creator = Some(creator);
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn decorate(
     pool: &PgPool,
     user: Uuid,
@@ -505,7 +1127,6 @@ pub(super) async fn decorate_selection(
     super::progress::decorate(pool, user, items).await?;
     super::reading::decorate(pool, user, items, selection).await?;
     let ids: Vec<_> = items.iter().map(|i| i.id).collect();
-    let libraries: Vec<_> = items.iter().map(|i| i.library_id).collect();
     let mut index: HashMap<_, _> = items.iter_mut().map(|i| (i.id, i)).collect();
     let parents: Vec<_> = index
         .values_mut()
@@ -533,7 +1154,9 @@ pub(super) async fn decorate_selection(
             }
         }
     }
-    audio_quality(pool, &mut index).await?;
+    catalog_details(pool, &mut index).await?;
+    book_credits(pool, &mut index).await?;
+    music_creators(pool, &mut index).await?;
     let tracks: Vec<_> = index
         .values()
         .filter(|i| i.kind == "track")
@@ -546,74 +1169,56 @@ pub(super) async fn decorate_selection(
             }
         }
     }
-    let records = sqlx::query_as::<_, (Uuid, Option<Value>, Value)>(
-        "SELECT i.id,(s.edition->'record')-'evidence',m.local_edits
-         FROM media_item i JOIN metadata_item m ON m.local_id=i.id::text
-         LEFT JOIN metadata_snapshot s USING(entity_id,language)
-         WHERE i.id=ANY($1)",
-    )
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?;
-    for (id, record, edits) in records {
-        if let Some(i) = index.get_mut(&id) {
-            apply(i, &record.unwrap_or(Value::Null), &edits);
-        }
-    }
-    let sources=sqlx::query_as::<_,Source>(
-        "SELECT DISTINCT ON (s.item_id,CASE WHEN i.kind IN ('tv','anime','artist','album','season') THEN NULL ELSE f.id END)
-          s.item_id,f.id,s.position,f.path,f.size_bytes,f.modified_ns,
-          coalesce(NOT(f.probe ? 'error') AND f.probe->>'encrypted' IS DISTINCT FROM 'true',false) AS available,
-          CASE WHEN $2 AND i.kind IN ('movie','episode','audiobook') THEN coalesce(f.probe,'{}')
-               WHEN i.kind='book' THEN jsonb_build_object('format',f.probe->'format',
-                   'reason',coalesce(f.probe->>'reader_unavailable',
-                     CASE WHEN f.probe->>'encrypted'='true' THEN 'encrypted'
-                          WHEN f.probe ? 'error' THEN 'invalid_document' END))
-               ELSE '{}' END AS probe
-         FROM media_source s JOIN media_item i ON i.id=s.item_id
-         JOIN library_file f ON f.id=s.file_id AND f.library_id=i.library_id
-         WHERE s.item_id=ANY($1) AND i.kind<>'track' AND NOT f.retired AND f.missing_since IS NULL
-         ORDER BY s.item_id, CASE WHEN i.kind IN ('tv','anime','artist','album','season') THEN NULL ELSE f.id END, f.path")
-        .bind(&ids).bind(flat).fetch_all(pool).await?;
-    let directories: BTreeSet<_> = sources
+    let sources = display_sources(pool, &ids).await?;
+    let (art, identities) = local_artwork(pool, &sources).await?;
+    let file_ids: BTreeSet<_> = sources
         .iter()
-        .flat_map(|src| {
-            let dir = folder(&src.path);
-            [dir, folder(dir)]
+        .filter(|src| {
+            matches!(
+                src.kind.as_str(),
+                "movie" | "episode" | "track" | "album" | "book"
+            ) || (flat && src.kind == "audiobook")
         })
+        .map(|src| src.id)
         .collect();
-    let images=sqlx::query_as::<_,(Uuid,Uuid,String,String,i64,i64)>(
-        "SELECT library_id,id,path,asset,modified_ns,size_bytes FROM library_file WHERE library_id=ANY($1)
-        AND class='artwork' AND NOT retired AND missing_since IS NULL AND asset IN ('poster','backdrop','logo','thumb','season_poster')
-        AND regexp_replace(path,'(^|/)[^/]*$','')=ANY($2)
-        ORDER BY length(path),path")
-        .bind(&libraries).bind(directories.into_iter().collect::<Vec<_>>()).fetch_all(pool).await?;
-    let mut art = Artwork::new();
-    let mut identities = HashMap::new();
-    for (lib, id, path, asset, version, size) in images {
-        let url = format!("/v1/files/{id}/artwork?v={version:x}");
-        identities.insert(url.clone(), format!("file:{id}:{size}:{version}"));
-        let name = path
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .rsplit_once('.')
-            .map_or("", |(n, _)| n);
-        art.entry((lib, folder(&path).to_string()))
-            .or_default()
-            .push((asset, name.into(), url));
-    }
-    let mut sources = sources;
-    sources.sort_by_key(|s| (s.position, s.id));
-    for src in sources {
+    let facts = load_facts(pool, &file_ids.into_iter().collect::<Vec<_>>()).await?;
+    let mut best_audio = HashMap::<Uuid, AudioQuality<'_>>::new();
+    for mut src in sources {
         if let Some(i) = index.get_mut(&src.item_id) {
-            local(i, &src.path, &art);
-            if i.kind == "book" && i.display.reader.is_none()
-                && i.display.details["reader_unavailable"].is_null()
-                && let Some(reason) = text(&src.probe["reason"])
+            local(i, &src, &art);
+            let probe = facts
+                .get(&src.id)
+                .map(|facts| &facts.probe)
+                .unwrap_or(&Value::Null);
+            if src.available && matches!(i.kind.as_str(), "movie" | "episode") {
+                video_quality(i, probe);
+            }
+            if src.available
+                && matches!(i.kind.as_str(), "track" | "album")
+                && let Some(audio) = AudioQuality::from_probe(src.id, probe)
+                && best_audio
+                    .get(&i.id)
+                    .is_none_or(|best| audio.rank() > best.rank())
             {
-                i.display.details["reader_unavailable"] = json!(reason);
-                i.display.details["document_format"] = src.probe["format"].clone();
+                best_audio.insert(i.id, audio);
+            }
+            if i.kind == "book"
+                && !i.display.has_reader()
+                && i.display.details["reader_unavailable"].is_null()
+            {
+                let reason = probe["reader_unavailable"].as_str().or_else(|| {
+                    if probe["encrypted"] == true {
+                        Some("encrypted")
+                    } else if probe.get("error").is_some() {
+                        Some("invalid_document")
+                    } else {
+                        None
+                    }
+                });
+                if let Some(reason) = reason {
+                    i.display.details["reader_unavailable"] = json!(reason);
+                    i.display.details["document_format"] = probe["format"].clone();
+                }
             }
             let extension = src
                 .path
@@ -642,20 +1247,22 @@ pub(super) async fn decorate_selection(
                 && src.size_bytes > 4096
             {
                 i.display.artwork.entry("cover".into()).or_insert_with(|| {
-                    super::artwork::preview_url(
-                        i.id,
-                        "cover",
-                        480,
-                        &format!("file:{}:{}:{}", src.id, src.size_bytes, src.modified_ns),
-                    )
+                    super::artwork::preview_url(i.id, "cover", 480, &src.identity())
                 });
             }
             if flat
                 && matches!(i.kind.as_str(), "movie" | "episode" | "audiobook" | "book")
                 && !(i.kind == "audiobook" && !selection.parents.is_empty())
             {
+                src.probe = probe.clone();
                 i.display.files.push(src.compact());
             }
+        }
+    }
+    for (id, best) in best_audio {
+        if let Some(item) = index.get_mut(&id) {
+            item.display.best_audio = Some(best.file);
+            item.display.quality = Some(audio_label(best.codec, best.depth, best.hz, best.bps));
         }
     }
     for item in index.values_mut() {

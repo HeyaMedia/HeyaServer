@@ -26,15 +26,15 @@ pub(super) async fn list(
 ) -> Result<Json<Vec<DeviceSession>>, ApiError> {
     Ok(Json(
         sqlx::query_as(
-            "SELECT s.id, s.client_name, s.digest = $2 AS current, s.created_at, s.expires_at,
-                (SELECT count(*) FROM file_ticket t
-                 WHERE t.session_digest = s.digest AND t.expires_at > now()) AS valid_tickets
-             FROM login_session s
-             WHERE s.account_id = $1 AND s.expires_at > now()
+            "SELECT s.id, s.device_name AS client_name, s.id = $2 AS current, s.created_at, s.expires_at,
+                (SELECT count(*) FROM playback_sessions t
+                 WHERE t.account_session_id = s.id AND t.expires_at > now()) AS valid_tickets
+             FROM account_sessions s
+             WHERE s.account_id = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
              ORDER BY s.created_at DESC, s.id",
         )
         .bind(session.user)
-        .bind(session.digest)
+        .bind(session.id)
         .fetch_all(&pool)
         .await?,
     ))
@@ -45,10 +45,12 @@ pub(super) async fn revoke(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<StatusCode, ApiError> {
-    sqlx::query("DELETE FROM login_session WHERE id = $1 AND account_id = $2 RETURNING id")
-        .bind(id)
-        .bind(session.user)
-        .fetch_one(&pool)
-        .await?;
+    let target = crate::account::Revoke::One {
+        id,
+        owner: Some(session.user),
+    };
+    if crate::account::revoke(&pool, target).await? == 0 {
+        return Err(sqlx::Error::RowNotFound.into());
+    }
     Ok(StatusCode::NO_CONTENT)
 }

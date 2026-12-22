@@ -1,8 +1,9 @@
-//! Serve small authenticated previews from the local inventory and metadata snapshots.
+//! Serve authenticated artwork from the file inventory and catalog details.
 mod cache;
 mod embedded;
 #[macro_use]
 mod library;
+mod palette;
 mod provider;
 mod sources;
 
@@ -10,10 +11,7 @@ pub(crate) use library::sweep;
 
 use std::{io::Cursor, sync::LazyLock};
 
-use aide::{
-    axum::{ApiRouter, routing::get_with},
-    openapi::MediaType,
-};
+use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     Json,
     body::{Body, Bytes},
@@ -33,7 +31,10 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::{Session, hidden, protected};
-use crate::http::{ApiError, Problem};
+use crate::http::{
+    ApiError, Problem,
+    openapi::{media_types, request_header, response_header},
+};
 
 const MAX_SOURCE_BYTES: usize = 20_000_000;
 const WIDTHS: [u32; 9] = [96, 160, 240, 320, 480, 640, 960, 1280, 1920];
@@ -150,22 +151,25 @@ pub fn preview_url(item_id: Uuid, role: &str, width: u32, source: &str) -> Strin
 }
 
 pub fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().api_route(
+    ApiRouter::new().merge(palette::routes()).api_route(
         "/v1/items/{id}/artwork/{role}",
         get_with(preview, |op| {
-            protected(op)
+            request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
+                .with(protected)
                 .id("itemArtwork")
                 .tag("Library")
                 .summary("Read a sized artwork preview from a granted library")
-                .response_with::<200, Bytes, _>(|mut r| {
-                    r.inner().content.clear();
-                    r.inner()
-                        .content
-                        .insert("image/webp".into(), MediaType::default());
-                    r.description("Sized WebP image")
+                .response_with::<200, Bytes, _>(|r| {
+                    response_header(r, "ETag", "Entity tag for the returned preview.")
+                        .with(|r| media_types(r, &["image/webp"]))
+                        .description("Sized WebP image")
                 })
-                .response_with::<304, (), _>(|r| r.description("The preview matches If-None-Match"))
+                .response_with::<304, (), _>(|r| {
+                    response_header(r, "ETag", "Entity tag for the matching preview.")
+                        .description("The preview matches If-None-Match")
+                })
                 .response::<400, Json<Problem>>()
+                .response::<503, Json<Problem>>()
         }),
     )
 }
@@ -181,23 +185,85 @@ async fn preview(
     let item = sources::Item::get(&pool, id, session.user)
         .await?
         .ok_or_else(hidden)?;
-    let place = item.place(role).ok_or_else(hidden)?;
+    let (bytes, identity) = image_for(&pool, &item, id, role, width)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    respond(bytes, &identity, role, query.v.as_deref(), &headers)
+}
+
+async fn image_for(
+    pool: &PgPool,
+    item: &sources::Item,
+    id: Uuid,
+    role: Role,
+    width: u32,
+) -> sqlx::Result<Option<(Bytes, String)>> {
+    let Some(place) = item.place(role) else {
+        return Ok(None);
+    };
     if let Some(identity) = item.provider(role)
         && let Some(bytes) = cache::get_or_render(&place, &identity, role, width, || {
             provider::original(&identity, role, width)
         })
         .await
     {
-        return respond(bytes, &identity, role, query.v.as_deref(), &headers);
+        return Ok(Some((bytes, identity)));
     }
-    for source in item.local_sources(&pool, id, role).await? {
+    for source in item.local_sources(pool, id, role).await? {
         let identity = source.identity();
-        let render = || source.original(role, width);
+        let render = || source.original(pool, role, width);
         if let Some(bytes) = cache::get_or_render(&place, &identity, role, width, render).await {
-            return respond(bytes, &identity, role, query.v.as_deref(), &headers);
+            return Ok(Some((bytes, identity)));
         }
     }
-    Err(ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))
+    Ok(None)
+}
+
+/// Use the same source preference, provider allowlist, download limits and
+/// coalescing as the authenticated endpoint. Jobs contain no URLs or tokens.
+pub(crate) async fn warm(pool: &PgPool, library: Uuid, id: Uuid) -> anyhow::Result<usize> {
+    let viewer: Option<Uuid> = sqlx::query_scalar(
+        "SELECT a.account_id FROM entities e JOIN library_access a ON a.library_id=e.library_id
+         JOIN accounts u ON u.id=a.account_id AND NOT u.disabled
+         WHERE e.id=$1 AND e.library_id=$2 AND e.available LIMIT 1",
+    )
+    .bind(id)
+    .bind(library)
+    .fetch_optional(pool)
+    .await?;
+    let Some(viewer) = viewer else { return Ok(0) };
+    let Some(item) = sources::Item::get(pool, id, viewer).await? else {
+        return Ok(0);
+    };
+    let sizes: &[(Role, u32)] = match item.kind.as_str() {
+        "episode" => &[(Role::Still, 640)],
+        "artist" => &[
+            (Role::Portrait, 320),
+            (Role::Backdrop, 1280),
+            (Role::Logo, 640),
+        ],
+        "album" | "book" | "audiobook" => &[(Role::Cover, 480)],
+        "season" => &[(Role::Poster, 320)],
+        "movie" | "tv" | "anime" => &[
+            (Role::Poster, 320),
+            (Role::Backdrop, 1280),
+            (Role::Logo, 640),
+        ],
+        _ => return Ok(0),
+    };
+    let mut count = 0;
+    let mut failed = false;
+    for &(role, width) in sizes {
+        if image_for(pool, &item, id, role, width).await?.is_some() {
+            count += 1;
+        } else if item.provider(role).is_some() {
+            // A known source failed and no local fallback was available. Finish
+            // the other roles first so a failed logo never blocks the poster.
+            failed = true;
+        }
+    }
+    anyhow::ensure!(!failed, "could not prepare provider artwork");
+    Ok(count)
 }
 
 fn respond(

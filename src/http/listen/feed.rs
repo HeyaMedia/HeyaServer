@@ -3,7 +3,6 @@ use chrono::{DateTime, NaiveDate, Utc};
 use futures_util::{StreamExt, stream};
 use reqwest::Url;
 use roxmltree::{Document, Node, ParsingOptions};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
@@ -25,15 +24,13 @@ pub(super) struct Feed {
     pub episodes: Vec<Entry>,
 }
 
-#[derive(Serialize)]
 pub(super) struct Entry {
     pub source_key: String,
-    title: String,
-    summary: String,
-    published_at: Option<DateTime<Utc>>,
-    duration_seconds: Option<i32>,
-    audio_url: String,
-    ordinal: usize,
+    pub title: String,
+    pub summary: String,
+    pub published_at: Option<DateTime<Utc>>,
+    pub duration_seconds: Option<i32>,
+    pub audio_url: String,
 }
 
 pub(super) async fn import(url: Url) -> Result<Feed, Error> {
@@ -214,8 +211,7 @@ fn parse(base: &Url, bytes: &[u8]) -> Result<Feed, Error> {
     let episodes = node
         .children()
         .filter(|n| n.has_tag_name(item))
-        .enumerate()
-        .filter_map(|(ordinal, item)| {
+        .filter_map(|item| {
             let audio_url = audio(base, item)?.to_string();
             let title = display(item, &["title"], 240)?;
             let guid = field(item, "guid")
@@ -230,7 +226,6 @@ fn parse(base: &Url, bytes: &[u8]) -> Result<Feed, Error> {
                 source_key,
                 title,
                 audio_url,
-                ordinal,
                 summary: display(
                     item,
                     &["description", "summary", "encoded", "content"],
@@ -335,83 +330,32 @@ mod tests {
         assert!(parse(&base, too_many.as_bytes()).is_err());
     }
 
-    #[tokio::test]
-    #[ignore = "requires a disposable PostgreSQL database and HEYA_LISTEN_TEST_DB"]
-    async fn synthetic_feed_refresh_keeps_identity_progress_and_subscription() {
-        use super::super::store;
+    #[test]
+    fn synthetic_feed_refresh_keeps_identity_in_the_snapshot() {
+        use super::super::{cache, store};
 
-        let database = std::env::var("HEYA_LISTEN_TEST_DB").unwrap();
-        let url = Url::parse(&database).unwrap();
-        assert_eq!(url.host_str(), Some("127.0.0.1"));
-        assert_eq!(url.path(), "/listen_test");
-        let pool = sqlx::PgPool::connect(&database).await.unwrap();
-        let empty: bool = sqlx::query_scalar("SELECT to_regclass('service_identity') IS NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert!(empty, "use a fresh database");
-        crate::db::migrate(&pool).await.unwrap();
-        let owner: uuid::Uuid = sqlx::query_scalar(
-            "INSERT INTO account(username,password_hash) VALUES ('fixture','unused') RETURNING id",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("feed.xml.gz");
         let base = net::url("https://8.8.8.8/feed").unwrap();
-        let xml = r#"<rss><channel><title>Feed</title><item><guid>stable</guid>
+        let key = store::feed_key(base.as_str());
+        let xml = r#"<rss><channel><title>Feed &amp; More</title><item><guid>stable</guid>
           <title>Pilot</title><enclosure url="/pilot.mp3"/></item></channel></rss>"#;
-        let imported = store::save_podcast(
-            &pool,
-            owner,
-            None,
-            base.as_str(),
-            Some(false),
-            parse(&base, xml.as_bytes()).unwrap(),
-        )
-        .await
-        .ok()
-        .unwrap();
-        let episode: uuid::Uuid =
-            sqlx::query_scalar("SELECT id FROM listen_episode WHERE podcast_id=$1")
-                .bind(imported.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert!(
-            store::progress(&pool, owner, imported.id, episode, 32000, false)
-                .await
-                .is_ok()
-        );
+        cache::write_file(&path, parse(&base, xml.as_bytes()).unwrap()).unwrap();
+        let initial = cache::read_file(&path).unwrap().feed;
+        let episode = store::episode_id(&key, &initial.episodes[0].source_key);
+
         let next = xml.replace("pilot.mp3", "remastered.mp3");
-        assert!(
-            store::save_podcast(
-                &pool,
-                owner,
-                Some(imported.id),
-                base.as_str(),
-                None,
-                parse(&base, next.as_bytes()).unwrap(),
-            )
-            .await
-            .is_ok()
-        );
-        let (id, audio, position, subscribed): (uuid::Uuid, String, i64, bool) = sqlx::query_as(
-            "SELECT e.id,e.audio_url,e.position_ms,p.subscribed
-             FROM listen_episode e JOIN listen_podcast p ON p.id=e.podcast_id WHERE e.podcast_id=$1",
-        ).bind(imported.id).fetch_one(&pool).await.unwrap();
+        cache::write_file(&path, parse(&base, next.as_bytes()).unwrap()).unwrap();
+        let updated = cache::read_file(&path).unwrap().feed;
+        assert_eq!(updated.title, "Feed & More");
+        assert_eq!(updated.episodes.len(), 1);
         assert_eq!(
-            (id, audio.as_str(), position, subscribed),
-            (episode, "https://8.8.8.8/remastered.mp3", 32000, false)
+            store::episode_id(&key, &updated.episodes[0].source_key),
+            episode
         );
-        assert!(
-            store::remove_podcast(&pool, owner, imported.id)
-                .await
-                .is_ok()
+        assert_eq!(
+            updated.episodes[0].audio_url,
+            "https://8.8.8.8/remastered.mp3"
         );
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM listen_episode")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
     }
 }

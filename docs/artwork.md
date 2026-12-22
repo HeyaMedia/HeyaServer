@@ -79,6 +79,14 @@ The `cleanup` task deletes the folder of each item that no longer exists. It als
 
 Each `cleanup` run walks the tree for at most four seconds. The next run continues after the last folder that the previous run checked. An unavailable item keeps its folder until Heya deletes the item.
 
+### Background preparation
+
+The worker prepares common sizes for new artwork and older library items. It checks up to 32 outstanding jobs and runs four artwork jobs at a time. While the initial library walk is active, it reserves at least a third of each batch for older items. Recent changes can use the other slots even during a large import. Episode stills become eligible as soon as the season supplies an image.
+
+The worker saves its library position and change timestamp in `artwork/.warm-cursor` after River accepts the jobs. A restart resumes both walks. A paused artwork queue keeps its position. River skips versions it already knows about. The worker retries a failed provider image after 11 minutes, up to three attempts in total. A missing optional image needs no retry.
+
+Browsing can still request any size while the queue is busy or paused. When the size limit evicts a preview, the next request can regenerate it from the stored original.
+
 ### Shared access
 
 Several processes can use the same folder. Each write goes to a temporary file in the target folder and then replaces the target. A failed or interrupted write leaves the previous file in place.
@@ -125,6 +133,7 @@ If a source fails download or decode, the server tries the next source. It serve
 ## Source
 
 - [Preview route](../src/http/client/artwork.rs)
+- [Background preparation](../src/jobs/media/artwork.rs)
 - [Item folders and cleanup](../src/http/client/artwork/library.rs)
 - [Shared renders and the size limit](../src/http/client/artwork/cache.rs)
 - [Provider image rules](../src/http/client/artwork/provider.rs)
@@ -133,7 +142,7 @@ If a source fails download or decode, the server tries the next source. It serve
 - [Cover Art Archive sizes and redirects](https://musicbrainz.org/doc/Cover_Art_Archive/API)
 - [Fanart.tv image previews](https://api.fanart.tv/)
 
-Run the integration test from the `v3` directory with Docker and OpenSSL available.
+Run the integration test from the Heya project root with Docker and OpenSSL available.
 
 ```sh
 cargo build --locked -p heya

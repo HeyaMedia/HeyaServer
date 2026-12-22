@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
-use transition::{Active, active, conflict, successor};
+use transition::{Active, active, active_video, conflict, successor};
 
 const TTL: Duration = Duration::from_secs(35);
 static WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -29,10 +29,10 @@ impl Drop for Entry {
 
 pub(in super::super) struct Warm {
     position: i64,
-    parent: Value,
+    parent: Uuid,
     file: Uuid,
     stamp: String,
-    plan: Value,
+    plan: Plan,
     pub(in super::super) boundaries: Vec<i64>,
     variant: Option<usize>,
     first: Option<render::Chunk>,
@@ -40,11 +40,16 @@ pub(in super::super) struct Warm {
 
 impl Warm {
     pub(in super::super) fn matches(&self, file: Uuid, stamp: &str, plan: &Plan) -> bool {
-        self.file == file && self.stamp == stamp
-            && serde_json::to_value(plan).is_ok_and(|plan| plan == self.plan)
+        self.file == file && self.stamp == stamp && *plan == self.plan
     }
 
-    pub(in super::super) fn reuse(&self, file: Uuid, stamp: &str, plan: &mut Plan, profile: &Profile) -> bool {
+    pub(in super::super) fn reuse(
+        &self,
+        file: Uuid,
+        stamp: &str,
+        plan: &mut Plan,
+        profile: &Profile,
+    ) -> bool {
         if self.matches(file, stamp, plan) {
             return true;
         }
@@ -71,12 +76,18 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route(
         "/v1/play/{id}/prepare",
         post_with(begin, |op| {
-            protected(op).id("prepareNextVideo").tag("Playback")
+            active_video(op)
+                .id("prepareNextVideo")
+                .tag("Playback")
                 .summary("Warm the next automatic transition without issuing a ticket")
                 .response::<204, ()>()
+                .response::<422, Json<Problem>>()
+                .response::<429, Json<Problem>>()
         })
         .delete_with(release, |op| {
-            protected(op).id("releaseNextVideo").tag("Playback")
+            active_video(op)
+                .id("releaseNextVideo")
+                .tag("Playback")
                 .summary("Discard work for an upcoming transition")
                 .response::<204, ()>()
         }),
@@ -118,12 +129,8 @@ async fn release(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn parent(current: &Active) -> Value {
-    let mut snapshot = current.snapshot.clone();
-    if let Some(object) = snapshot.as_object_mut() {
-        object.remove("last_observed_at");
-    }
-    snapshot
+fn parent(current: &Active) -> Uuid {
+    current.snapshot.runtime.revision
 }
 
 fn remaining(current: &Active, position: i64) -> Result<i64> {
@@ -150,7 +157,9 @@ pub(super) fn take(
     let Some(mut entry) = entry.filter(|e| e.nonce == nonce && e.expires > Instant::now()) else {
         return Ok(None);
     };
-    let Some(warm) = entry.ready.take() else { return Ok(None) };
+    let Some(warm) = entry.ready.take() else {
+        return Ok(None);
+    };
     if position < warm.position || warm.parent != parent(current) {
         return Err(conflict("playback_changed"));
     }
@@ -167,11 +176,15 @@ async fn begin(
     let left = remaining(&current, input.part_position_ms)?;
     let credits = if left > 45_000 && current.state.transition().0 == Transition::NextEpisode {
         let file = current.state.file_id;
-        let src = source(&pool, session.user, file).await?;
-        crate::library::markers::for_file(&pool, file, &src.probe).await?.iter().any(|m| {
-            m.kind == "credits" && m.start_ms <= input.part_position_ms.saturating_add(3000)
-                && m.end_ms >= current.plan.duration_ms as i64 - 1000
-        })
+        let src = source(&pool, &session, file).await?;
+        crate::library::markers::for_file(&pool, file, &src.probe)
+            .await?
+            .iter()
+            .any(|m| {
+                m.kind == "credits"
+                    && m.start_ms <= input.part_position_ms.saturating_add(3000)
+                    && m.end_ms >= current.plan.duration_ms as i64 - 1000
+            })
     } else {
         false
     };
@@ -187,12 +200,15 @@ async fn begin(
         if entries.contains_key(&id) || entries.len() >= 4 {
             return Err(busy());
         }
-        entries.insert(id, Entry {
-            nonce,
-            cancel: cancel.clone(),
-            expires: Instant::now() + TTL,
-            ready: None,
-        });
+        entries.insert(
+            id,
+            Entry {
+                nonce,
+                cancel: cancel.clone(),
+                expires: Instant::now() + TTL,
+                ready: None,
+            },
+        );
     }
     let expiry = cancel.clone();
     let aborted = cancel.clone().drop_guard();
@@ -202,7 +218,10 @@ async fn begin(
             _ = tokio::time::sleep(TTL) => {},
         }
         let mut entries = ENTRIES.lock().unwrap();
-        if entries.get(&id).is_some_and(|e| e.cancel.is_cancelled() || e.expires <= Instant::now()) {
+        if entries
+            .get(&id)
+            .is_some_and(|e| e.cancel.is_cancelled() || e.expires <= Instant::now())
+        {
             entries.remove(&id);
         }
     });
@@ -213,7 +232,9 @@ async fn begin(
             result.unwrap_or_else(|_| Err(busy())),
     };
     let mut entries = ENTRIES.lock().unwrap();
-    let entry = entries.get_mut(&id).filter(|e| e.nonce == nonce && !cancel.is_cancelled())
+    let entry = entries
+        .get_mut(&id)
+        .filter(|e| e.nonce == nonce && !cancel.is_cancelled())
         .ok_or_else(|| conflict("playback_changed"))?;
     match result {
         Ok(data) => entry.ready = Some(data),
@@ -226,24 +247,35 @@ async fn begin(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn warm(pool: &PgPool, session: &Session, id: Uuid, current: Active, input: PrepareNext) -> Result<Warm> {
+async fn warm(
+    pool: &PgPool,
+    session: &Session,
+    id: Uuid,
+    current: Active,
+    input: PrepareNext,
+) -> Result<Warm> {
     let snapshot = parent(&current);
-    let pending = successor(pool, session, current.state.0, true, None).await?;
+    let pending = successor(pool, session, current.state, true, None).await?;
     let prepared = pending.prepared;
-    let src = source(pool, session.user, prepared.file_id).await?;
+    let src = source(pool, session, prepared.file_id).await?;
     if src.file.stamp != prepared.stamp {
         return Err(conflict("rescan_required"));
     }
-    let (mut file, path, length) = files::open(&src.file).await?;
+    let mut file = files::open(pool, &src.file).await?;
+    let length = file.size();
+    let media = file.input().await.map_err(ApiError::unavailable)?;
     let plan = &prepared.plan;
     let height = input.preferred_height.unwrap_or(u32::MAX);
-    let variant = plan.renditions.iter().position(|r| r.height <= height)
+    let variant = plan
+        .renditions
+        .iter()
+        .position(|r| r.height <= height)
         .or_else(|| plan.renditions.len().checked_sub(1));
     let first = if prepared.boundaries.len() >= 2 {
         // Keep only one initial rendition. Never leave a speculative
         // encoder running, or a cache key addressable by a live ticket.
         let key = Uuid::new_v4();
-        let chunk = render::chunk(key, 0, variant, &path, plan, &prepared.boundaries).await;
+        let chunk = render::chunk(key, 0, variant, &media, plan, &prepared.boundaries).await;
         render::clear(key);
         Some(chunk.map_err(ApiError::unavailable)?)
     } else {
@@ -251,7 +283,9 @@ async fn warm(pool: &PgPool, session: &Session, id: Uuid, current: Active, input
         let mut block = vec![0; 256 * 1024];
         file.read(&mut block).await.map_err(ApiError::unavailable)?;
         if length > block.len() as u64 {
-            file.seek(std::io::SeekFrom::End(-(block.len() as i64))).await.map_err(ApiError::unavailable)?;
+            file.seek(std::io::SeekFrom::End(-(block.len() as i64)))
+                .await
+                .map_err(ApiError::unavailable)?;
             file.read(&mut block).await.map_err(ApiError::unavailable)?;
         }
         None
@@ -264,7 +298,7 @@ async fn warm(pool: &PgPool, session: &Session, id: Uuid, current: Active, input
         parent: snapshot,
         file: prepared.file_id,
         stamp: prepared.stamp,
-        plan: serde_json::to_value(plan).map_err(ApiError::unavailable)?,
+        plan: plan.clone(),
         boundaries: prepared.boundaries,
         variant,
         first,

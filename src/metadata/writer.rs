@@ -1,0 +1,388 @@
+//! Project provider editions and local overrides onto searchable catalog rows.
+use super::{Tx, documents};
+use crate::keys::{Key, Scope};
+use anyhow::{Context, Result, ensure};
+use chrono::{Datelike, NaiveDate};
+use heya_metadata_client::api::{Detail, Link, Rating, Record};
+use serde_json::Value;
+use sqlx::PgConnection;
+use std::collections::HashSet;
+use uuid::Uuid;
+
+// Catalog publication writes scanner evidence below this range.
+pub(super) const PROVIDER_ORDINAL: i32 = 10_000;
+
+pub(super) fn clean(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && !value.contains('\0')).then_some(value)
+}
+
+fn scale(rating: &Rating) -> Option<f32> {
+    let value = 100.0 * rating.value / rating.scale;
+    (rating.scale > 0.0 && (0.0..=100.0).contains(&value)).then_some(value as f32)
+}
+
+fn imdb(rating: &Rating) -> bool {
+    matches!(
+        rating.system.to_ascii_lowercase().as_str(),
+        "imdb" | "internet movie database"
+    ) || rating.source.eq_ignore_ascii_case("imdb")
+}
+
+fn date(value: &str) -> Option<NaiveDate> {
+    let day = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    (1..=9999).contains(&day.year()).then_some(day)
+}
+
+async fn title(
+    conn: &mut PgConnection,
+    id: Uuid,
+    provider: Option<&str>,
+    aliases: &[String],
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH chosen AS (
+            SELECT e.id, e.title, coalesce(o.value, $2, e.title) AS display,
+                   coalesce(creator.display_title,parent.display_title) AS creator
+            FROM entities e LEFT JOIN entity_overrides o ON o.entity_id=e.id AND o.key='title'
+            LEFT JOIN entities parent ON parent.id=e.parent_id
+            LEFT JOIN entities creator ON creator.id=parent.parent_id WHERE e.id=$1
+         ), projection AS (
+            SELECT id,display,heya_search_fold(display) AS sort,
+                   heya_search_fold(concat_ws(' ',display,title,creator,$3::text)) AS search
+            FROM chosen
+         ) UPDATE entities e SET display_title=p.display,sort_title=p.sort,search_terms=p.search,changed_at=now()
+         FROM projection p WHERE e.id=p.id AND (e.display_title,e.sort_title,e.search_terms)
+            IS DISTINCT FROM (p.display,p.sort,p.search)",
+    )
+    .bind(id)
+    .bind(provider.and_then(clean).filter(|title| title.len() <= 500))
+    .bind(aliases.iter().filter_map(|alias| clean(alias)).take(30).collect::<Vec<_>>().join(" "))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn details(tx: &mut Tx<'_>, id: Uuid, values: Vec<(&str, String)>) -> Result<()> {
+    let mut ordinals = std::collections::BTreeMap::new();
+    let (mut keys, mut positions, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, value) in values {
+        let key = Key::lookup(Scope::Entity, name)?;
+        if key.parse(&value).is_err() {
+            continue;
+        }
+        let ordinal = ordinals.entry(name).or_insert(PROVIDER_ORDINAL);
+        keys.push(name);
+        positions.push(*ordinal);
+        rows.push(value);
+        *ordinal += 1;
+    }
+    sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND ordinal>=$2")
+        .bind(id)
+        .bind(PROVIDER_ORDINAL)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("INSERT INTO entities_details(entity_id,key,ordinal,value)
+        SELECT $1,d.key,d.ordinal,d.value FROM unnest($2::text[],$3::int[],$4::text[]) d(key,ordinal,value)
+        WHERE NOT EXISTS (SELECT FROM entities_details local WHERE local.entity_id=$1 AND local.key=d.key
+            AND ((d.key IN ('genre','country','studio') AND local.value=d.value)
+              OR d.key IN ('publisher','language','rating_imdb','overview','original_title')))")
+        .bind(id).bind(keys).bind(positions).bind(rows).execute(&mut **tx).await?;
+    Ok(())
+}
+
+fn facet_values<'a>(
+    key: &'static str,
+    values: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = (&'static str, String)> {
+    let mut seen = HashSet::new();
+    values
+        .filter_map(clean)
+        .filter(|value| !value.chars().any(char::is_control))
+        .filter(move |value| seen.insert(value.to_lowercase()))
+        .map(move |value| (key, value.to_owned()))
+}
+
+pub(super) async fn apply(
+    tx: &mut Tx<'_>,
+    id: Uuid,
+    record: &Record,
+    artwork: Vec<(&'static str, String)>,
+    links: &[Link],
+) -> Result<()> {
+    let mut aliases = record.aliases.clone();
+    aliases.extend(record.original_title.clone());
+    title(tx, id, Some(&record.title), &aliases).await?;
+    let rating = record.ratings.iter().filter(|r| imdb(r)).find_map(scale);
+    let audience = record
+        .ratings
+        .iter()
+        .find(|r| r.system.eq_ignore_ascii_case("audience"))
+        .and_then(scale)
+        .or(rating);
+    let critic = record
+        .ratings
+        .iter()
+        .find(|r| r.system.eq_ignore_ascii_case("critic"))
+        .and_then(scale);
+    let release_date = record.date.as_deref().and_then(date);
+    let year = record
+        .date
+        .as_deref()
+        .and_then(|value| value.get(..4))
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|year| (1..=9999).contains(year));
+    sqlx::query("UPDATE entities SET
+        year=coalesce(year,$2),release_date=$3,rating=$4,critic_rating=$5,audience_rating=$6,changed_at=now()
+        WHERE id=$1")
+        .bind(id).bind(year).bind(release_date)
+        .bind(rating.or_else(||record.ratings.iter().find_map(scale))).bind(critic).bind(audience)
+        .execute(&mut **tx).await?;
+
+    let mut values = artwork;
+    for (key, value) in [
+        ("overview", record.overview.as_deref()),
+        ("original_title", record.original_title.as_deref()),
+    ] {
+        if let Some(value) = value.and_then(clean) {
+            values.push((key, value.to_owned()));
+        }
+    }
+    let countries = match &record.detail {
+        Detail::Movie(film) => film.countries.as_slice(),
+        Detail::Tv(series) | Detail::Anime(series) => series.countries.as_slice(),
+        _ => &[],
+    };
+    values.extend(facet_values(
+        "country",
+        countries.iter().map(String::as_str),
+    ));
+    values.extend(facet_values(
+        "studio",
+        links
+            .iter()
+            .filter(|link| link.relation == "studio")
+            .map(|link| link.title.as_str()),
+    ));
+    let mut genres = HashSet::new();
+    values.extend(
+        record
+            .genres
+            .iter()
+            .filter(|g| genres.insert(g.to_lowercase()))
+            .take(100)
+            .cloned()
+            .map(|genre| ("genre", genre)),
+    );
+    for name in [
+        "tmdb",
+        "imdb",
+        "tvdb",
+        "tvmaze",
+        "anidb",
+        "musicbrainz",
+        "apple",
+        "isbn",
+        "openlibrary",
+        "asin",
+    ] {
+        values.extend(record.ids.get(name).cloned().map(|v| (name, v)));
+    }
+    if let Some(value) = rating {
+        values.push(("rating_imdb", (value / 10.0).to_string()));
+    }
+    match &record.detail {
+        Detail::Movie(film) => {
+            values.extend(film.tagline.clone().map(|v| ("tagline", v)));
+            values.extend(film.original_language.clone().map(|v| ("language", v)));
+            values.extend(
+                film.releases
+                    .iter()
+                    .filter(|r| r.region == "US")
+                    .find_map(|r| clean(r.certification.as_deref()?))
+                    .map(|v| ("content_rating", v.to_owned())),
+            );
+        }
+        Detail::Tv(series) | Detail::Anime(series) => {
+            sqlx::query("UPDATE tv_series SET status=$2 WHERE id=$1")
+                .bind(id)
+                .bind(&series.status)
+                .execute(&mut **tx)
+                .await?;
+            values.extend(series.original_language.clone().map(|v| ("language", v)));
+            values.extend(
+                series
+                    .broadcast
+                    .as_ref()
+                    .and_then(|b| b.network.clone().or_else(|| b.web_channel.clone()))
+                    .map(|v| ("network", v)),
+            );
+            values.extend(
+                series
+                    .certifications
+                    .get("US")
+                    .cloned()
+                    .map(|v| ("content_rating", v)),
+            );
+        }
+        Detail::ReleaseGroup(album) => {
+            sqlx::query(
+                "UPDATE music_albums SET release_type=coalesce($2,release_type) WHERE id=$1",
+            )
+            .bind(id)
+            .bind(&album.primary_type)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Detail::Book(book) | Detail::Audiobook(book) => {
+            values.extend(book.language.clone().map(|v| ("language", v)));
+            values.extend(book.publisher.clone().map(|v| ("publisher", v)));
+        }
+        _ => {}
+    }
+    details(tx, id, values).await
+}
+
+pub(super) async fn clear(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    title(tx, id, None, &[]).await?;
+    sqlx::query("UPDATE entities SET release_date=NULL,rating=NULL,critic_rating=NULL,audience_rating=NULL,changed_at=now() WHERE id=$1")
+        .bind(id).execute(&mut **tx).await?;
+    details(tx, id, Vec::new()).await
+}
+
+pub(crate) async fn set_title(
+    conn: &mut PgConnection,
+    id: Uuid,
+    value: Option<&str>,
+) -> Result<bool> {
+    let value = value
+        .map(|input| {
+            let value = clean(input).context("empty title")?;
+            ensure!(
+                value.chars().count() <= 256 && !value.chars().any(char::is_control),
+                "invalid title"
+            );
+            Ok::<_, anyhow::Error>(value)
+        })
+        .transpose()?;
+    if !lock_entity(conn, id).await? {
+        return Ok(false);
+    }
+    let changed = if let Some(value) = value {
+        sqlx::query(
+            "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title',$2)
+            ON CONFLICT (entity_id,key) DO UPDATE SET value=excluded.value
+            WHERE entity_overrides.value IS DISTINCT FROM excluded.value",
+        )
+        .bind(id)
+        .bind(value)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+            != 0
+    } else {
+        sqlx::query("DELETE FROM entity_overrides WHERE entity_id=$1 AND key='title'")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            != 0
+    };
+    if changed {
+        let key = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT document_key FROM entity_metadata WHERE entity_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+        let document = match key {
+            Some(key) => documents::document(&key).await?,
+            None => Value::Null,
+        };
+        let record = &document["record"];
+        let aliases: Vec<_> = record["aliases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(&record["original_title"]))
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        title(conn, id, record["title"].as_str(), &aliases).await?;
+    }
+    Ok(changed)
+}
+
+async fn lock_entity(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT e.id FROM entities e JOIN libraries l ON l.id=e.library_id
+         WHERE e.id=$1 AND e.available AND l.removed_at IS NULL FOR UPDATE OF e",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+    .map(|row| row.is_some())
+}
+
+pub(super) async fn replace_overrides(pool: &sqlx::PgPool, id: Uuid, fields: Value) -> Result<()> {
+    let fields = fields.as_object().context("expected a JSON object")?;
+    let mut values = Vec::new();
+    let mut title_value = None;
+    for (name, value) in fields {
+        if value.is_null() {
+            continue;
+        }
+        if name == "title" {
+            title_value = Some(value.as_str().context("title must be text")?);
+            continue;
+        }
+        let value = match name.as_str() {
+            "year" => value
+                .as_i64()
+                .filter(|year| (1..=9999).contains(year))
+                .context("year must be an integer from 1 to 9999")?
+                .to_string(),
+            "summary" | "overview" => value
+                .as_str()
+                .and_then(clean)
+                .filter(|text| text.len() <= 16_384)
+                .context("invalid description")?
+                .to_owned(),
+            _ => anyhow::bail!("unsupported metadata override field"),
+        };
+        values.push((name, value));
+    }
+    let mut tx = pool.begin().await?;
+    ensure!(lock_entity(&mut tx, id).await?, "unknown local entity");
+    set_title(&mut tx, id, title_value).await?;
+    let year = values
+        .iter()
+        .find(|(name, _)| name.as_str() == "year")
+        .map(|(_, value)| value.as_str());
+    sqlx::query(
+        "UPDATE entities SET changed_at=now() WHERE id=$1 AND $2::text IS DISTINCT FROM (
+            SELECT value FROM entity_overrides WHERE entity_id=$1 AND key='year'
+        )",
+    )
+    .bind(id)
+    .bind(year)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM entity_overrides WHERE entity_id=$1 AND key IN ('year','summary','overview')",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    for (name, value) in values {
+        sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,$2,$3)")
+            .bind(id)
+            .bind(name)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}

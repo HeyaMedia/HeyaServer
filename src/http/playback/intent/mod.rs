@@ -27,6 +27,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<503, Json<Problem>>()
                     .response::<409, Json<Problem>>()
                     .response::<422, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             }),
         )
         .api_route(
@@ -105,7 +106,7 @@ struct UpNext {
     requires_confirmation: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone)]
 pub(super) struct StateData {
     pub item_id: Uuid,
     file_id: Uuid,
@@ -115,32 +116,26 @@ pub(super) struct StateData {
     profile: Profile,
     audio_track: Option<i32>,
     subtitle_track: Option<i32>,
-    #[serde(default)]
-    selected_tracks: Option<(Option<i32>, Option<i32>)>,
+    selected_tracks: (Option<i32>, Option<i32>),
     consecutive: u32,
     following: Option<Uuid>,
 }
 
-pub(super) fn stored_plan(plan: &Plan, state: Option<&StateData>) -> Result<Value> {
-    let mut value = serde_json::to_value(plan).map_err(ApiError::unavailable)?;
-    if let Some(state) = state {
-        value["_intent"] = serde_json::to_value(state).map_err(ApiError::unavailable)?;
-    }
-    Ok(value)
-}
-
 async fn autoplay(pool: &PgPool, user: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT value='true'::jsonb FROM profile_entry
-        WHERE account_id=$1 AND section='preferences' AND key='autoplay'",
-    )
-    .bind(user)
-    .fetch_optional(pool)
-    .await?
-    .unwrap_or(true))
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key='autoplay'")
+            .bind(user)
+            .fetch_optional(pool)
+            .await?;
+    Ok(value.as_deref().and_then(|raw| preference("autoplay", raw)) != Some("false"))
 }
 
 impl StateData {
+    pub(super) fn issued(&self) -> (Option<i64>, Option<i64>, Option<Uuid>) {
+        let part = &self.parts[self.part_index];
+        (part.start_ms, part.duration_ms, self.transition().1)
+    }
+
     fn transition(&self) -> (Transition, Option<Uuid>) {
         if self.part_index + 1 < self.parts.len() {
             (Transition::NextPart, Some(self.item_id))
@@ -180,7 +175,7 @@ struct Pending {
     choices: tracks::Choices,
     prepared: Prepared,
     state: StateData,
-    staging_from: Option<(Uuid, Value)>,
+    staging_from: Option<(Uuid, Snapshot)>,
 }
 
 async fn build(
@@ -215,7 +210,7 @@ async fn build(
     };
     let (index, within) = work.locate(resume, request.file_id)?;
     let file_id = work.parts[index].file_id;
-    let src = source(pool, session.user, file_id).await?;
+    let src = source(pool, session, file_id).await?;
     if src.probe["encrypted"] == true {
         return Err(bad("encrypted"));
     }
@@ -273,7 +268,7 @@ async fn build(
         profile: request.profile,
         audio_track: request.audio_track,
         subtitle_track: request.subtitle_track,
-        selected_tracks: Some(choices.selected()),
+        selected_tracks: choices.selected(),
         consecutive,
         following: selection.following,
     };
@@ -289,7 +284,12 @@ async fn build(
 }
 
 impl Pending {
-    async fn start(self, pool: &PgPool, session: &Session, previous: Option<(Uuid, Value)>) -> Result<Play> {
+    async fn start(
+        self,
+        pool: &PgPool,
+        session: &Session,
+        previous: Option<(Uuid, Snapshot)>,
+    ) -> Result<Play> {
         let Self {
             item,
             work,

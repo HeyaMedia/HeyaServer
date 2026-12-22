@@ -14,16 +14,30 @@ pub enum SubtitleRequest {
         hearing_impaired: bool,
         forced: bool,
     },
-    Acquire { choice: Uuid },
+    Acquire {
+        choice: Uuid,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SubtitleIdentity {
-    Movie { tmdb: u64 },
-    Episode { series: u64, season: u32, episode: u32 },
-    ImdbMovie { imdb: u64 },
-    ImdbEpisode { series: u64, season: u32, episode: u32 },
+    Movie {
+        tmdb: u64,
+    },
+    Episode {
+        series: u64,
+        season: u32,
+        episode: u32,
+    },
+    ImdbMovie {
+        imdb: u64,
+    },
+    ImdbEpisode {
+        series: u64,
+        season: u32,
+        episode: u32,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]

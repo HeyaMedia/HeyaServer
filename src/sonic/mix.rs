@@ -1,9 +1,9 @@
 //! Measure the complete source mix. The mono signal used by the embedding
 //! model can have a different peak and even cancel out in antiphase.
-use crate::library::probe;
+use crate::library::{probe, volume::MediaInput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug)]
@@ -14,6 +14,13 @@ pub(crate) struct Mix {
 }
 
 impl Mix {
+    pub(crate) fn from_levels(loudness: Option<f32>, peak: Option<f32>) -> Option<Self> {
+        Some(Self {
+            integrated_lufs: f64::from(loudness.filter(|level| level.is_finite())?),
+            true_peak_dbtp: f64::from(peak.filter(|level| level.is_finite())?),
+        })
+    }
+
     pub fn gain_db(self) -> f64 {
         // Match the native -18 LUFS reference. Avoid positive true peaks.
         (-18.0 - self.integrated_lufs)
@@ -63,7 +70,7 @@ fn complete(log: &[u8], duration: f64) -> bool {
 
 /// Only publish a complete measurement from a successful decoder. A missing
 /// filter or a damaged file must not discard a usable model inference.
-pub(super) async fn measure(path: &Path, recovered_duration: Option<f64>) -> Option<Mix> {
+pub(super) async fn measure(input: &MediaInput, recovered_duration: Option<f64>) -> Option<Mix> {
     let mut meter = Command::new("ffmpeg");
     if recovered_duration.is_some() {
         // The analysis decoder already recovered this file. Require the
@@ -85,14 +92,14 @@ pub(super) async fn measure(path: &Path, recovered_duration: Option<f64>) -> Opt
             "-nostdin",
             "-nostats",
             "-protocol_whitelist",
-            "file",
+            input.protocols(),
             "-format_whitelist",
             probe::FORMATS,
             "-threads",
             "2",
             "-i",
         ])
-        .arg(path)
+        .arg(input)
         .args([
             "-map",
             "0:a:0",

@@ -1,22 +1,24 @@
 -- The caller supplies viewer(account_id) and granted roots(id, library_id, kind).
 -- Select the next episode and calculate counters over exactly the same members.
 season_scope AS (
-    SELECT r.id AS root, s.id, s.library_id, s.number, r.kind,
-           bool_or(s.number IS DISTINCT FROM 0) OVER (PARTITION BY r.id) AS regular
+    SELECT r.id AS root, s.id, s.library_id, ts.season_number AS number, r.kind,
+           bool_or(ts.season_number <> 0) OVER (PARTITION BY r.id) AS regular
     FROM roots r
-    JOIN media_item s ON s.library_id=r.library_id AND s.kind='season' AND s.available
-        AND ((r.kind='season' AND s.id=r.id) OR (r.kind IN ('tv','anime') AND s.parent_id=r.id))
-    WHERE EXISTS (SELECT FROM browse_item b WHERE b.parent_id=s.id AND b.library_id=s.library_id AND b.kind='episode')
+    JOIN entities s ON s.library_id=r.library_id AND s.kind='season' AND s.available
+        AND ((r.kind='season' AND s.id=r.id) OR (r.kind IN ('series','tv','anime') AND s.parent_id=r.id))
+    JOIN tv_seasons ts ON ts.id=s.id
+    WHERE EXISTS (SELECT FROM entities e WHERE e.parent_id=s.id AND e.library_id=s.library_id
+                    AND e.kind='episode' AND e.available)
 ), members AS (
-    SELECT s.root, e.id, s.number AS season, e.number, coalesce(b.duration_ms,b.runtime_ms) AS duration,
+    SELECT s.root, e.id, s.number AS season, te.episode_number AS number, e.duration_ms AS duration,
            coalesce(p.finished,false) AS done, coalesce(p.position,0) AS ms,
            p.updated_at, p.continue_hidden
     FROM season_scope s
-    JOIN media_item e ON e.parent_id=s.id AND e.library_id=s.library_id AND e.kind='episode' AND e.available
-    JOIN browse_item b ON b.id=e.id
+    JOIN entities e ON e.parent_id=s.id AND e.library_id=s.library_id AND e.kind='episode' AND e.available
+    JOIN tv_episodes te ON te.id=e.id
     CROSS JOIN viewer v
-    LEFT JOIN media_progress p ON p.item_id=e.id AND p.account_id=v.account_id
-    WHERE s.kind='season' OR s.number IS DISTINCT FROM 0 OR NOT s.regular
+    LEFT JOIN entity_progress p ON p.entity_id=e.id AND p.account_id=v.account_id AND p.position_unit='ms'
+    WHERE s.kind='season' OR s.number <> 0 OR NOT s.regular
 ), ordered_members AS (
     SELECT m.*, lead(id) OVER (PARTITION BY root ORDER BY season,number,id) AS following
     FROM members m

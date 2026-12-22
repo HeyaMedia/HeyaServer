@@ -173,6 +173,19 @@ fn key(pcm: &[i16]) -> Option<String> {
     prediction
 }
 
+pub(super) fn fingerprint(pcm: &[i16]) -> Result<Vec<u8>> {
+    let config = Configuration::preset_test2();
+    let mut printer = Fingerprinter::new(&config);
+    printer.start(RATE as u32, 1)?;
+    printer.consume(&pcm[..pcm.len().min(120 * RATE)]);
+    printer.finish();
+    Ok(printer
+        .fingerprint()
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect())
+}
+
 pub fn features(pcm: &[i16]) -> Result<(Value, Vec<u8>)> {
     let energy: Vec<_> = pcm
         .chunks(RATE / 100)
@@ -199,16 +212,7 @@ pub fn features(pcm: &[i16]) -> Result<(Value, Vec<u8>)> {
         .collect();
     let mut meter = EbuR128::new(1, RATE as u32, Mode::I | Mode::TRUE_PEAK)?;
     meter.add_frames_i16(pcm)?;
-    let config = Configuration::preset_test2();
-    let mut printer = Fingerprinter::new(&config);
-    printer.start(RATE as u32, 1)?;
-    printer.consume(&pcm[..pcm.len().min(120 * RATE)]);
-    printer.finish();
-    let bytes = printer
-        .fingerprint()
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
+    let bytes = fingerprint(pcm)?;
     Ok((
         json!({"analyzed_ms":duration_ms,"active_start_ms":start.map(|i|i*10),
         "active_end_ms":end,"waveform":waveform,"mono_lufs":meter.loudness_global()?,

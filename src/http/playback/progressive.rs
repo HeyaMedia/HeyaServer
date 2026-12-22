@@ -20,7 +20,7 @@ pub(super) async fn serve(
     if !live.plan.fragmented() || key.rendition.is_some() {
         return Err(hidden());
     }
-    let (_handle, path, _) = files::open(&live.file).await?;
+    let input = files::input(&pool, &live.file).await?;
     let headers = [
         (header::CONTENT_TYPE, "video/mp4"),
         (header::CACHE_CONTROL, "private, no-store"),
@@ -32,14 +32,14 @@ pub(super) async fn serve(
     }
     // A media element can request bytes=0-. This stream always starts at
     // the session offset and sends an ordinary 200 without a Content-Range.
-    let launch = timeout(Duration::from_secs(30), render::stream(&path, &live.plan));
+    let launch = timeout(Duration::from_secs(30), render::stream(&input, &live.plan));
     tokio::pin!(launch);
     let pipe = loop {
         tokio::select! {
             result=&mut launch => match result {
                 Ok(Ok(stream))=>break stream,
                 _=>{
-                    record_failure(&pool,id).await;
+                    record_failure(id);
                     return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"conversion_failed"));
                 }
             },
@@ -67,38 +67,39 @@ async fn record(
     pipe: &render::Pipe,
     bytes: i64,
 ) -> sqlx::Result<bool> {
-    let rows = sqlx::query(
-        "UPDATE playback p SET decoder=$3,encoder=$4,error_code=NULL,
-        plan=CASE WHEN $6 AND NOT(p.plan->'reasons' ? 'pipeline_failover')
-          THEN jsonb_set(p.plan,'{reasons}',(p.plan->'reasons') || '[\"pipeline_failover\"]'::jsonb) ELSE p.plan END,
-        last_read_at=CASE WHEN $5>0 THEN clock_timestamp() ELSE p.last_read_at END,
-        delivered_bytes=p.delivered_bytes+$5
-        FROM file_ticket t JOIN login_session s ON s.digest=t.session_digest
-        JOIN account u ON u.id=s.account_id JOIN library_file f ON f.id=t.file_id
-        JOIN library_access a ON a.account_id=u.id AND a.library_id=f.library_id
-        WHERE p.id=$1 AND p.ticket=t.digest AND t.digest=$2 AND u.enabled
-        AND s.expires_at>now() AND t.expires_at>now() AND t.stamp=f.stamp
-        AND NOT f.retired AND f.missing_since IS NULL",
-    )
-    .bind(id)
-    .bind(digest)
-    .bind(&pipe.decoder)
-    .bind(&pipe.encoder)
-    .bind(bytes)
-    .bind(pipe.lease.as_ref().is_some_and(|l| l.retries > 0))
-    .execute(pool)
-    .await?;
-    Ok(rows.rows_affected() == 1)
+    let Some(runtime) = live::get(id) else {
+        return Ok(false);
+    };
+    let allowed = if bytes > 0 {
+        touch(pool, id, digest).await?
+    } else {
+        sqlx::query(files::active_ticket!(
+            "SELECT p.id",
+            "AND p.id=$1 AND p.ticket_hash=$2 AND subtitle.stamp IS NOT DISTINCT FROM $3"
+        ))
+        .bind(id)
+        .bind(digest)
+        .bind(runtime.subtitle_stamp())
+        .fetch_optional(pool)
+        .await?
+        .is_some()
+    };
+    if !allowed {
+        return Ok(false);
+    }
+    runtime.record(|stats| {
+        stats.decoder = Some(pipe.decoder.to_owned());
+        stats.encoder = Some(pipe.encoder.to_owned());
+        stats.error_code = None;
+        stats.delivered_bytes = stats.delivered_bytes.saturating_add(bytes);
+        stats.pipeline_failover |= pipe.lease.as_ref().is_some_and(|lease| lease.retries > 0);
+    });
+    Ok(true)
 }
 
-async fn record_failure(pool: &PgPool, id: Uuid) {
-    if let Err(error) =
-        sqlx::query("UPDATE playback SET error_code='conversion_failed' WHERE id=$1")
-            .bind(id)
-            .execute(pool)
-            .await
-    {
-        tracing::warn!(%error,"could not record MP4 conversion failure");
+fn record_failure(id: Uuid) {
+    if let Some(runtime) = live::get(id) {
+        runtime.record(|stats| stats.error_code = Some("conversion_failed".into()));
     }
 }
 
@@ -125,7 +126,7 @@ async fn deliver(pool: PgPool, id: Uuid, digest: Vec<u8>, mut pipe: render::Pipe
                     if pending.is_empty() && let Some(lease) = &pipe.lease {
                         lease.failed().await;
                     }
-                    record_failure(&pool, id).await;
+                    record_failure(id);
                     let _ = tx.try_send(Err(io::Error::other("MP4 stream idle")));
                     return;
                 }
@@ -154,7 +155,7 @@ async fn deliver(pool: PgPool, id: Uuid, digest: Vec<u8>, mut pipe: render::Pipe
     if let Some(lease) = &pipe.lease {
         lease.failed().await;
     }
-    record_failure(&pool, id).await;
+    record_failure(id);
     let _ = tx.try_send(Err(io::Error::other("MP4 conversion stopped")));
 }
 

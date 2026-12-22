@@ -30,7 +30,11 @@ const ARTIST: &[(&str, u8)] = &[
 
 pub(super) fn relations(detail: &Detail) -> &'static [(&'static str, u8)] {
     match detail {
-        Detail::Movie(_) | Detail::Tv(_) | Detail::Anime(_) => SCREEN,
+        Detail::Movie(_)
+        | Detail::Tv(_)
+        | Detail::Anime(_)
+        | Detail::Episode(_)
+        | Detail::AnimeEpisode(_) => SCREEN,
         Detail::Artist(_) => ARTIST,
         Detail::Release(_) | Detail::ReleaseGroup(_) => &[("url", 1)],
         _ => &[],
@@ -364,15 +368,29 @@ pub(super) fn details(record: &Record, links: &[Link]) -> Value {
     let mut value = json!({});
     add(&mut value, "sites", sites(record, links));
     match record.detail {
-        Detail::Movie(_) | Detail::Tv(_) | Detail::Anime(_) => {
+        Detail::Movie(_)
+        | Detail::Tv(_)
+        | Detail::Anime(_)
+        | Detail::Episode(_)
+        | Detail::AnimeEpisode(_) => {
             add(&mut value, "cast", credits(links, false));
             add(&mut value, "crew", credits(links, true));
             add(&mut value, "studios", strings(links, "studio", 24));
             add(&mut value, "clips", clips(links));
             add(&mut value, "related", suggestions(record.id, links));
-            if let Some((id, label)) = related(links, &["collection"])
-                .find_map(|link| Some((identity(link, &["collection"])?, text(&link.title)?)))
-            {
+            if let Some((id, label)) = related(links, &["collection"]).find_map(|link| {
+                let key = link
+                    .target
+                    .as_ref()
+                    .filter(|target| {
+                        target.kind == "collection"
+                            && target.scheme == "tmdb"
+                            && urls::numeric(&target.value)
+                    })
+                    .map(|target| format!("tmdb:collection:{}", target.value))
+                    .or_else(|| identity(link, &["collection"]))?;
+                Some((key, text(&link.title)?))
+            }) {
                 value["collection"] = json!({ "id": id, "label": label });
             }
         }

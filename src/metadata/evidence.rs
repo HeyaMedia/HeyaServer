@@ -1,0 +1,251 @@
+//! Reconstruct matching input from local catalog evidence.
+mod attached;
+use super::writer::{PROVIDER_ORDINAL, clean};
+pub(crate) use attached::performer;
+use heya_metadata_client::api::{
+    BookDetails, BookFormat, BookIdentifiers, Claims, Detail, Discovery, Hints,
+};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+#[derive(sqlx::FromRow)]
+struct Local {
+    kind: String,
+    title: String,
+    year: Option<i32>,
+    duration_ms: Option<i64>,
+    artist: Option<String>,
+    anime: bool,
+    series_id: Option<Uuid>,
+    season: Option<i32>,
+    episode: Option<i32>,
+    season_order: Option<String>,
+}
+
+pub(super) fn detail_kind(detail: &Detail) -> &'static str {
+    match detail {
+        Detail::Movie(_) => "movie",
+        Detail::Tv(_) => "tv",
+        Detail::Anime(_) => "anime",
+        Detail::Season(_) => "season",
+        Detail::AnimeSeason(_) => "anime_season",
+        Detail::Episode(_) => "episode",
+        Detail::AnimeEpisode(_) => "anime_episode",
+        Detail::Artist(_) => "artist",
+        Detail::Release(_) => "release",
+        Detail::ReleaseGroup(_) => "release_group",
+        Detail::Recording(_) => "recording",
+        Detail::Book(_) => "book",
+        Detail::Audiobook(_) => "audiobook",
+        Detail::Person(_) => "person",
+        Detail::Collection => "collection",
+        Detail::Work(_) => "work",
+    }
+}
+
+/// AniDB can identify just one part of a series. Keep that evidence on disk,
+/// but use series-level IDs for both the scanner intent and the worker lookup.
+pub(crate) fn scope_series_ids(kind: &str, ids: &mut Claims) {
+    if kind == "anime"
+        && ["tmdb", "tvdb", "tvmaze"]
+            .iter()
+            .any(|key| ids.contains_key(*key))
+    {
+        ids.remove("anidb");
+    }
+}
+
+/// Some taggers pad decimal store IDs with repeated letters to look like
+/// MusicBrainz UUIDs. Keep the tags, but never use them as provider keys.
+pub(crate) fn tag_mbid(value: &str) -> Option<Uuid> {
+    let id = Uuid::parse_str(value).ok()?;
+    (id.get_variant() == uuid::Variant::RFC4122 && (1..=8).contains(&id.get_version_num()))
+        .then_some(id)
+}
+
+pub(super) fn usable_claim(key: &str, value: &str) -> bool {
+    !matches!(key, "musicbrainz" | "musicbrainz_release") || tag_mbid(value).is_some()
+}
+
+pub(super) async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Claims> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (key) key,value FROM entities_details
+         WHERE entity_id=$1 AND ordinal<$2 ORDER BY key,ordinal",
+    )
+    .bind(id)
+    .bind(PROVIDER_ORDINAL)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(key, value)| usable_claim(key, value))
+        .collect())
+}
+
+pub(super) async fn load(
+    conn: &mut PgConnection,
+    id: Uuid,
+    language: Option<&str>,
+) -> sqlx::Result<Option<Discovery>> {
+    let Some(mut local) = sqlx::query_as::<_, Local>(
+        "SELECT e.kind,e.title,e.year,e.duration_ms,
+                CASE e.kind WHEN 'album' THEN parent.title WHEN 'track' THEN coalesce(
+                    (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM music_credits c
+                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'),
+                    grandparent.title) END AS artist,
+                coalesce(series.anime,false) AS anime,
+                series.id AS series_id,
+                coalesce(own_season.season_number,parent_season.season_number) AS season,
+                episode.episode_number AS episode,
+                CASE WHEN series.episode_order='thexem' THEN 'thexem'
+                     ELSE order_choice.season_order END AS season_order
+         FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+         LEFT JOIN entities parent ON parent.id=e.parent_id
+         LEFT JOIN entities grandparent ON grandparent.id=parent.parent_id
+         LEFT JOIN tv_seasons own_season ON own_season.id=e.id
+         LEFT JOIN tv_seasons parent_season ON parent_season.id=parent.id
+         LEFT JOIN tv_episodes episode ON episode.id=e.id
+         LEFT JOIN tv_series series ON series.id=CASE e.kind WHEN 'episode' THEN grandparent.id
+               WHEN 'season' THEN parent.id ELSE e.id END
+         LEFT JOIN entity_metadata order_choice ON order_choice.entity_id=parent_season.id
+         WHERE e.id=$1 AND e.available",
+    ).bind(id).fetch_optional(&mut *conn).await? else { return Ok(None); };
+    let mut details = local_details(conn, id).await?;
+    let kind = match (local.kind.as_str(), local.anime) {
+        ("series", true) => "anime",
+        ("series", false) => "tv",
+        ("season", true) => "anime_season",
+        ("episode", true) => "anime_episode",
+        ("album", _)
+            if !details.contains_key("musicbrainz")
+                && details.contains_key("musicbrainz_release") =>
+        {
+            "release"
+        }
+        ("album", _) => "release_group",
+        ("track", _) => "recording",
+        (kind, _) => kind,
+    };
+    let mut ids = Claims::new();
+    let names: &[&str] = match kind {
+        "movie" => &["tmdb", "imdb"],
+        "tv" => &["tmdb", "imdb", "tvdb", "tvmaze"],
+        "anime" => &["tmdb", "imdb", "tvdb", "tvmaze", "anidb"],
+        "episode" | "anime_episode" => &["imdb"],
+        "artist" | "recording" | "release_group" => &["musicbrainz", "apple"],
+        "release" => &["musicbrainz_release", "apple"],
+        "book" | "audiobook" => &["isbn", "openlibrary", "asin"],
+        _ => &[],
+    };
+    for &name in names {
+        if let Some(value) = details.remove(name) {
+            let key = if name == "musicbrainz_release" {
+                "musicbrainz"
+            } else {
+                name
+            };
+            ids.insert(key.to_owned(), value);
+        }
+    }
+    if matches!(kind, "tv" | "anime")
+        && ids.is_empty()
+        && let Some(year) = local.year
+        && let Some((name, first, claims)) = attached::series(conn, id, &local.title, year).await?
+    {
+        local.title = name;
+        local.year = Some(first);
+        ids = claims;
+    }
+    scope_series_ids(kind, &mut ids);
+    if matches!(kind, "book" | "audiobook") {
+        ids = BookIdentifiers::normalize(&ids).unwrap_or_default();
+    }
+    let child = matches!(
+        kind,
+        "season" | "anime_season" | "episode" | "anime_episode"
+    );
+    // A display slot in TheXEM or absolute order is not a TMDB identifier.
+    if child && !matches!(local.season_order.as_deref(), Some("absolute" | "thexem")) {
+        // A calendar year is a local grouping, not a provider season slot.
+        if let (Some(series), Some(season)) = (local.series_id, local.season)
+            && !(1900..=2100).contains(&season)
+        {
+            let root = local_details(conn, series).await?;
+            if let Some(tmdb) = root.get("tmdb") {
+                let slot = local.episode.map_or_else(
+                    || format!("{tmdb}/{season}"),
+                    |n| format!("{tmdb}/{season}/{n}"),
+                );
+                ids.insert("tmdb_order".into(), slot);
+            }
+        }
+    }
+    let mut hints = Hints {
+        artist: local
+            .artist
+            .as_deref()
+            .and_then(clean)
+            .filter(|s| s.len() <= 256)
+            .map(str::to_owned),
+        duration_ms: local.duration_ms.filter(|ms| *ms > 0),
+        ..Default::default()
+    };
+    if matches!(kind, "book" | "audiobook") {
+        let people: Vec<(String,String)> = sqlx::query_as(
+            "SELECT c.role,p.name FROM credits c JOIN people p ON p.id=c.person_id
+             WHERE c.entity_id=$1 AND c.role IN ('author','narrator') ORDER BY c.ordinal,p.id LIMIT 32",
+        ).bind(id).fetch_all(conn).await?;
+        let names = |role: &str| {
+            people
+                .iter()
+                .filter(|(r, n)| r == role && heya_metadata_client::api::book_text(n))
+                .take(16)
+                .map(|(_, n)| n.clone())
+                .collect()
+        };
+        // A book lookup accepts edition hints only. In particular a valid
+        // audio duration would otherwise reject the entire audiobook request.
+        hints.duration_ms = None;
+        hints.book_conflict = details
+            .get("book_conflict")
+            .is_some_and(|flag| flag == "true");
+        let audio = kind == "audiobook";
+        let book = BookDetails {
+            format: if audio {
+                BookFormat::Audiobook
+            } else {
+                BookFormat::Ebook
+            },
+            openlibrary_work: details.remove("openlibrary_work"),
+            authors: names("author"),
+            narrators: if audio { names("narrator") } else { Vec::new() },
+            language: details
+                .remove("language")
+                .filter(|lang| !lang.eq_ignore_ascii_case("und")),
+            publisher: details.remove("publisher"),
+            published: details
+                .remove("book_published")
+                .or_else(|| local.year.map(|year| format!("{year:04}"))),
+            edition: details.remove("book_edition"),
+        };
+        hints.book_conflict |= !book.valid();
+        hints.book = book.valid().then_some(book);
+    }
+    let query = (!child)
+        .then(|| clean(&local.title))
+        .flatten()
+        .filter(|s| s.len() <= 256 && !s.chars().any(char::is_control))
+        .filter(|s| {
+            !matches!(kind, "book" | "audiobook") || heya_metadata_client::api::book_text(s)
+        })
+        .map(str::to_owned);
+    Ok(Some(Discovery {
+        kind: kind.to_owned(),
+        language: heya_metadata_client::api::locale(language).map(str::to_owned),
+        query,
+        ids,
+        year: (!child).then_some(local.year).flatten(),
+        hints: Some(hints),
+        ..Default::default()
+    }))
+}

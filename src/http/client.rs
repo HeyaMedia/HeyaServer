@@ -1,9 +1,25 @@
 //! Only granted libraries are visible. Never serialize a local filesystem path.
+
+// Playback can probe a newly published video on first play. Keep this rule
+// identical for cards, details and the next episode. Progress writes still
+// require a completed probe.
+macro_rules! available_source {
+    ($kind:literal) => {
+        concat!(
+            "(f.status='ok' AND NOT f.rescan_needed AND (f.probed_at IS NOT NULL OR (",
+            $kind,
+            " IN ('movie','episode') AND f.class='primary' AND f.inspection_pending
+              AND f.last_error IS NULL AND f.size_bytes>=16)))"
+        )
+    };
+}
+
 mod artwork;
-pub(crate) use artwork::sweep as sweep_artwork;
+pub(crate) use artwork::{sweep as sweep_artwork, warm as warm_artwork};
 mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;
+mod recording;
 use aide::{
     OperationInput,
     axum::{
@@ -14,6 +30,7 @@ use aide::{
 };
 use axum::{
     Json,
+    body::Bytes,
     extract::{FromRequestParts, Path, Query, State},
     http::{StatusCode, header, request::Parts},
 };
@@ -23,7 +40,10 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{ApiError, Problem, files};
+use super::{
+    ApiError, Problem, files,
+    openapi::{TICKET_SECURITY, media_types, request_header, response_header},
+};
 use crate::account;
 
 pub(super) fn unauthorized() -> ApiError {
@@ -62,8 +82,15 @@ impl FromRequestParts<PgPool> for Session {
         }
         let digest = account::digest(token);
         let (id, user, admin, username) = sqlx::query_as(
-            "SELECT s.id,s.account_id,a.is_admin,a.username FROM login_session s JOIN account a ON a.id=s.account_id
-            WHERE digest=$1 AND a.enabled AND s.expires_at>now()",
+            "WITH active AS (
+                SELECT s.id,s.account_id,a.is_admin,a.username FROM account_sessions s
+                JOIN accounts a ON a.id=s.account_id
+                WHERE s.token_hash=$1 AND NOT a.disabled AND s.revoked_at IS NULL AND s.expires_at>now()
+             ), seen AS (
+                UPDATE account_sessions s SET last_seen_at=now() FROM active
+                WHERE s.id=active.id AND s.revoked_at IS NULL
+                  AND (s.last_seen_at IS NULL OR s.last_seen_at < now() - interval '1 minute')
+             ) SELECT * FROM active",
         )
         .bind(&digest)
         .fetch_optional(pool)
@@ -128,15 +155,38 @@ pub fn routes() -> ApiRouter<PgPool> {
             .response::<200,Json<reading::ChapterPage>>().response::<404,Json<Problem>>()))
         .api_route("/v1/items/{id}/progress",put_with(progress::save,|op|protected(op).id("progress").tag("Playback")
             .summary("Save the current user's playback or reading position").response::<200,Json<Item>>().response::<204,()>().response::<400,Json<Problem>>()))
-        .api_route("/v1/files/{id}/artwork",get_with(files::artwork,|op|protected(op).id("localArtwork").tag("Library")
-            .summary("Read an image from a granted library").response::<200,axum::body::Bytes>()))
+        .api_route("/v1/files/{id}/artwork", get_with(files::artwork, |op| {
+            protected(op).id("localArtwork").tag("Library")
+                .summary("Read an image from a granted library")
+                .response_with::<200, Bytes, _>(|r| {
+                    media_types(r, &["image/jpeg", "image/png", "image/webp", "image/gif"])
+                })
+                .response::<409, Json<Problem>>()
+                .response::<503, Json<Problem>>()
+        }))
         .api_route("/v1/files/{id}/ticket",post_with(files::ticket,|op|protected(op).id("ticket").tag("Playback")
             .summary("Create a URL for a player that cannot set authorization headers").response::<200,Json<files::Ticket>>()))
-        .api_route("/v1/files/{id}/content",get_with(files::content,|op|protected(op).id("content").tag("Playback")
-            .summary("Stream a local file or a single byte range")
-            .description("Send a bearer token or a file ticket. GET and HEAD support the Range header.")
-            .response::<200,axum::body::Bytes>().response::<206,axum::body::Bytes>()
-            .response::<409,Json<Problem>>().response::<416,()>()))
+        .api_route("/v1/files/{id}/content", get_with(files::content, |op| {
+            request_header(op, "Range", "A single byte range, for example bytes=0-4095.")
+                .with(protected)
+                .security_requirement(TICKET_SECURITY)
+                .id("content").tag("Playback")
+                .summary("Stream a local file or a single byte range")
+                .description("GET and HEAD support Range. A file ticket takes precedence over a bearer token when both are supplied. The response media type depends on the file.")
+                .response_with::<200, Bytes, _>(|r| {
+                    response_header(media_types(r, &["*/*"]), "Accept-Ranges", "bytes")
+                })
+                .response_with::<206, Bytes, _>(|r| {
+                    response_header(media_types(r, &["*/*"]), "Accept-Ranges", "bytes")
+                        .with(|r| response_header(r, "Content-Range", "The served byte range and full file length."))
+                })
+                .response::<409, Json<Problem>>()
+                .response_with::<416, (), _>(|r| {
+                    response_header(r, "Content-Range", "The full file length, in the form bytes */length.")
+                        .description("Invalid or unsatisfiable byte range")
+                })
+                .response::<503, Json<Problem>>()
+        }))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -172,11 +222,15 @@ async fn login(
 }
 
 async fn logout(session: Session, State(pool): State<PgPool>) -> Result<StatusCode, ApiError> {
-    sqlx::query("DELETE FROM login_session WHERE digest=$1")
-        .bind(session.digest)
-        .execute(&pool)
-        .await
-        .map_err(ApiError::unavailable)?;
+    account::revoke(
+        &pool,
+        account::Revoke::One {
+            id: session.id,
+            owner: Some(session.user),
+        },
+    )
+    .await
+    .map_err(ApiError::unavailable)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -192,9 +246,9 @@ async fn libraries(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<Library>>, ApiError> {
-    sqlx::query_as("SELECT l.id,l.name,l.kind,count(i.id) roots FROM library_access g JOIN library l ON l.id=g.library_id
-        LEFT JOIN media_item i ON i.library_id=l.id AND i.parent_id IS NULL AND i.available
-        WHERE g.account_id=$1 GROUP BY l.id ORDER BY l.name")
+    sqlx::query_as("SELECT l.id,l.name,l.kind,count(i.id) roots FROM library_access g JOIN libraries l ON l.id=g.library_id
+        LEFT JOIN entities i ON i.library_id=l.id AND i.parent_id IS NULL AND i.available
+        WHERE g.account_id=$1 AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name")
         .bind(session.user).fetch_all(&pool).await.map(Json).map_err(ApiError::unavailable)
 }
 
@@ -298,54 +352,66 @@ pub(in crate::http) struct Item {
 }
 
 macro_rules! visible {
-    ($filter:literal) => {concat!("SELECT i.id,i.library_id,i.parent_id,i.kind,
-    coalesce(nullif(m.local_edits->>'title',''),i.title) title,i.creator,i.year,i.disc,i.number,
-    CASE WHEN i.kind IN ('artist','album','tv','anime','season') THEN
-        (SELECT count(*) FROM media_item child WHERE child.parent_id=i.id AND child.available) ELSE 0 END children,
-    p.position,p.unit,coalesce(p.continue_hidden,false) AS continue_hidden,
-    p.finished,CASE WHEN i.kind='episode' THEN parent.number END AS season,
-    p.updated_at AS progress_at,m.state metadata_state,
-    CASE WHEN i.kind='track' THEN coalesce((p.reading_state#>>'{music,play_count}')::bigint,0) END AS play_count,
-    CASE WHEN i.kind='track' THEN (p.reading_state#>>'{music,last_played_at}')::timestamptz END AS last_played_at,
-    b.added_at,b.content_rating,b.resolution::text||'p' resolution,
-    coalesce(b.hdr,false) hdr,coalesce(b.dolby_vision,false) dolby_vision,
-    coalesce(b.hdr10_plus,false) hdr10_plus,coalesce(b.atmos,false) atmos,
-    CASE WHEN i.kind IN ('book','audiobook') THEN p.reading_state END AS reading_state,
-    CASE WHEN p.finished OR p.position>0 OR p.reading_state->'active'='true'::jsonb THEN p.updated_at END viewed_at,
-    CASE WHEN i.kind IN ('movie','tv','anime','episode','book','audiobook','track') THEN
+    ($filter:literal) => {concat!("SELECT i.id,i.library_id,i.parent_id,
+    CASE WHEN i.kind='series' THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END AS kind,
+    i.display_title AS title,
+    CASE WHEN i.kind='album' THEN parent.display_title WHEN i.kind='track' THEN artist.display_title END AS creator,
+    coalesce((SELECT o.value::integer FROM entity_overrides o
+              WHERE o.entity_id=i.id AND o.key='year' AND o.value ~ '^[1-9][0-9]{0,3}$'),i.year) AS year,
+    tr.disc_number AS disc,
+    coalesce(tr.track_number,ep.episode_number,se.season_number) AS number,
+    CASE WHEN i.kind IN ('artist','album','series','season') THEN
+        (SELECT count(*) FROM entities child WHERE child.parent_id=i.id AND child.available) ELSE 0 END children,
+    p.position,
+    CASE WHEN p.reading_spine_item IS NOT NULL THEN 'chapter' ELSE p.position_unit END AS unit,
+    coalesce(p.continue_hidden,false) AS continue_hidden, p.finished, ps.season_number AS season,
+    p.updated_at AS progress_at,
+    CASE WHEN m.match_state='needs_review' THEN 'needs_selection' ELSE m.match_state END AS metadata_state,
+    CASE WHEN i.kind='track' THEN coalesce(p.play_count,0)::bigint END AS play_count,
+    CASE WHEN i.kind='track' THEN p.last_played_at END AS last_played_at,
+    i.added_at, NULL::text AS content_rating, NULL::text AS resolution,
+    i.hdr, false AS dolby_vision, false AS hdr10_plus, false AS atmos,
+    CASE WHEN i.kind='book' AND p.reading_file_id IS NOT NULL THEN jsonb_build_object(
+        'reader', jsonb_build_object('file',p.reading_file_id,'locator',
+            CASE WHEN p.reading_spine_item IS NOT NULL AND p.reading_progression IS NOT NULL
+            THEN jsonb_build_object('href',p.reading_spine_item,'progression',p.reading_progression) END))
+    END AS reading_state,
+    CASE WHEN p.finished OR p.position>0 OR p.reading_progression>0 THEN p.updated_at END AS viewed_at,
+    CASE WHEN i.kind IN ('movie','series','episode','book','audiobook','track') THEN
       CASE WHEN p.finished THEN 'watched'
-           WHEN p.position>0 OR p.reading_state->'active'='true'::jsonb THEN 'in_progress'
+           WHEN p.position>0 OR p.reading_progression>0 THEN 'in_progress'
            ELSE 'unwatched' END
     END AS watch_state,
-    coalesce(nullif(pm.local_edits->>'title',''),parent.title) parent_title,
-    coalesce(nullif(sm.local_edits->>'title',''),series.title) series_title,
-    coalesce(CASE WHEN i.kind IN ('track','audiobook','movie','episode') THEN (
-      SELECT CASE WHEN f.probe#>>'{format,duration}' ~ '^[0-9]{1,9}([.][0-9]+)?$'
-          THEN round((f.probe#>>'{format,duration}')::numeric*1000)::bigint END
-      FROM media_source s JOIN library_file f ON f.id=s.file_id
-      WHERE s.item_id=i.id AND f.missing_since IS NULL AND NOT f.retired
-        AND NOT (f.probe ? 'error') AND f.probe->>'encrypted' IS DISTINCT FROM 'true'
-      ORDER BY s.position,f.id LIMIT 1
-    ) END,b.duration_ms,b.runtime_ms) AS duration_ms,
-    CASE WHEN i.kind IN ('track','audiobook','movie','episode') THEN EXISTS(
-      SELECT FROM media_source s JOIN library_file f ON f.id=s.file_id
-      WHERE s.item_id=i.id AND f.missing_since IS NULL AND NOT f.retired
-        AND NOT (f.probe ? 'error') AND f.probe->>'encrypted' IS DISTINCT FROM 'true'
-    ) END AS playable
-    FROM media_item i JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$1
-    LEFT JOIN browse_item b ON b.id=i.id
-    LEFT JOIN media_item parent ON parent.id=i.parent_id AND parent.library_id=i.library_id AND parent.available
-    LEFT JOIN metadata_item pm ON pm.local_id=parent.id::text
-    LEFT JOIN media_item series ON series.id=parent.parent_id AND i.kind='episode'
+    parent.display_title AS parent_title, series.display_title AS series_title,
+    coalesce(source.duration_ms,i.duration_ms) AS duration_ms,
+    CASE WHEN i.kind IN ('track','audiobook','movie','episode') THEN source.id IS NOT NULL END AS playable
+    FROM entities i JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$1
+    JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
+    LEFT JOIN entities parent ON parent.id=i.parent_id AND parent.library_id=i.library_id AND parent.available
+    LEFT JOIN entities series ON series.id=parent.parent_id AND i.kind='episode'
         AND series.library_id=i.library_id AND series.available
-    LEFT JOIN metadata_item sm ON sm.local_id=series.id::text
-    LEFT JOIN media_progress p ON p.item_id=i.id AND p.account_id=$1
-    LEFT JOIN metadata_item m ON m.local_id=i.id::text
+    LEFT JOIN entities artist ON artist.id=parent.parent_id AND i.kind='track'
+        AND artist.library_id=i.library_id AND artist.available
+    LEFT JOIN tv_series tv ON tv.id=i.id
+    LEFT JOIN tv_seasons se ON se.id=i.id
+    LEFT JOIN tv_seasons ps ON i.kind='episode' AND ps.id=parent.id
+    LEFT JOIN tv_episodes ep ON ep.id=i.id
+    LEFT JOIN music_tracks tr ON tr.id=i.id
+    LEFT JOIN entity_progress p ON p.entity_id=i.id AND p.account_id=$1
+    LEFT JOIN entity_metadata m ON m.entity_id=i.id
+    LEFT JOIN LATERAL (
+      SELECT f.id,f.duration_ms FROM entity_files s JOIN library_files f ON f.id=s.file_id
+      JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
+      WHERE i.kind IN ('track','audiobook','movie','episode') AND s.entity_id=i.id
+        AND ",available_source!("i.kind"),"
+      ORDER BY s.part_number,(f.probed_at IS NOT NULL) DESC,f.id LIMIT 1
+    ) source ON true
     WHERE i.available ",$filter)};
 }
 
 mod browse;
-pub(super) use browse::{SongPage, queue_page};
+pub(super) use browse::{SongPage, album_copies, queue_page};
+pub(crate) use display::choose as choose_artwork;
 mod progress;
 pub(in crate::http) mod reading;
 
@@ -361,8 +427,11 @@ pub(in crate::http) async fn audio_item(
         .bind(id)
         .fetch_one(pool)
         .await?;
-    if album.is_some() && row.parent_id != album {
-        return Err(hidden());
+    if let Some(requested) = album.filter(|_| row.parent_id != album) {
+        let (albums, _) = album_copies(pool, account, requested).await?;
+        if !row.parent_id.is_some_and(|id| albums.contains(&id)) {
+            return Err(hidden());
+        }
     }
     row.album_playback = row.kind == "track" && album_playback;
     let mut selection = reading::Selection {
@@ -402,10 +471,11 @@ async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> sqlx:
         (item.previous_id, item.next_id) = sqlx::query_as(
             "SELECT previous,following FROM (
                 SELECT s.id,lag(s.id) OVER listing AS previous,lead(s.id) OVER listing AS following
-                FROM media_item s JOIN library_access a USING(library_id)
-                JOIN browse_item b ON b.id=s.id
-                WHERE a.account_id=$1 AND s.parent_id=$2 AND s.library_id=$3 AND s.kind='season'
-                WINDOW listing AS (ORDER BY s.disc,s.number,b.title,b.id)
+                FROM entities s JOIN library_access a USING(library_id)
+                JOIN libraries lib ON lib.id=s.library_id AND lib.removed_at IS NULL
+                JOIN tv_seasons ts ON ts.id=s.id
+                WHERE a.account_id=$1 AND s.parent_id=$2 AND s.library_id=$3 AND s.kind='season' AND s.available
+                WINDOW listing AS (ORDER BY ts.season_number,s.sort_title,s.id)
             ) ordered WHERE id=$4",
         )
         .bind(account)
@@ -423,11 +493,13 @@ async fn video_neighbors(pool: &PgPool, account: Uuid, item: &mut Item) -> sqlx:
     let neighbors = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(concat!(
         "WITH viewer AS (SELECT $1::uuid AS account_id),
          roots AS (
-            SELECT CASE WHEN s.number=0 THEN s.id ELSE s.parent_id END AS id,
-                   s.library_id, CASE WHEN s.number=0 THEN 'season' ELSE 'tv' END AS kind
-            FROM media_item s JOIN library_access a USING(library_id)
-            JOIN media_item r ON r.id=s.parent_id AND r.available AND r.library_id=s.library_id
-            WHERE a.account_id=$1 AND s.id=$2 AND s.kind='season' AND s.available AND r.kind IN ('tv','anime')
+            SELECT CASE WHEN ts.season_number=0 THEN s.id ELSE s.parent_id END AS id,
+                   s.library_id, CASE WHEN ts.season_number=0 THEN 'season' ELSE 'series' END AS kind
+            FROM entities s JOIN library_access a USING(library_id)
+            JOIN libraries lib ON lib.id=s.library_id AND lib.removed_at IS NULL
+            JOIN tv_seasons ts ON ts.id=s.id
+            JOIN entities r ON r.id=s.parent_id AND r.available AND r.library_id=s.library_id
+            WHERE a.account_id=$1 AND s.id=$2 AND s.kind='season' AND s.available AND r.kind='series'
          ), ",
         include_str!("client/episode_progress.sql"),
         " SELECT (SELECT id FROM ordered_members WHERE following=$3), following FROM ordered_members WHERE id=$3"
@@ -450,20 +522,31 @@ async fn items(
         AND ($2::uuid IS NULL OR i.library_id=$2)
         AND (CASE WHEN $3::uuid IS NOT NULL THEN i.parent_id=$3
               ELSE i.parent_id IS NULL OR $4<>'' OR $5::text IS NOT NULL OR $6 OR $9 END)
-        AND ($4='' OR position(lower($4) in lower(concat_ws(' ',m.local_edits->>'title',i.title,i.creator)))>0)
-        AND ($5 IS NULL OR i.kind=$5) AND (NOT $6 OR ((p.position>0 OR p.reading_state->'active'='true'::jsonb)
+        AND ($4='' OR i.search_terms ILIKE $4 ESCAPE '!' OR i.display_title ILIKE $4 ESCAPE '!')
+        AND ($5 IS NULL OR CASE WHEN i.kind='series'
+            THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END=$5)
+        AND (NOT $6 OR ((p.position>0 OR p.reading_progression>0)
             AND NOT p.finished AND NOT p.continue_hidden
             AND (i.kind NOT IN ('movie','episode') OR p.position>=1000)))
-        ORDER BY CASE WHEN $6 THEN p.updated_at END DESC,
+        ORDER BY CASE WHEN $6 THEN p.updated_at END DESC NULLS LAST,
             CASE WHEN $3 IS NOT NULL AND i.kind='album' THEN i.year END DESC NULLS LAST,
-            CASE WHEN $3 IS NOT NULL THEN i.disc END,
-            CASE WHEN $3 IS NOT NULL THEN i.number END,title,i.id LIMIT $7 OFFSET $8");
+            CASE WHEN $3 IS NOT NULL THEN tr.disc_number END,
+            CASE WHEN $3 IS NOT NULL THEN coalesce(tr.track_number,ep.episode_number,se.season_number) END,
+            i.sort_title,i.id LIMIT $7 OFFSET $8");
     let flat = f.flat.unwrap_or(false);
+    let pattern = if q.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "%{}%",
+            q.replace('!', "!!").replace('%', "!%").replace('_', "!_")
+        )
+    };
     let mut rows: Vec<Item> = sqlx::query_as(sql)
         .bind(session.user)
         .bind(f.library_id)
         .bind(f.parent_id)
-        .bind(q)
+        .bind(pattern)
         .bind(f.kind)
         .bind(f.continuing.unwrap_or(false))
         .bind(f.limit.unwrap_or(50).clamp(1, 200))
@@ -484,6 +567,7 @@ struct Source {
     size_bytes: i64,
     extension: String,
     /// Full format, stream and chapter information, or document inspection results.
+    #[sqlx(skip)]
     probe: Option<Value>,
     available: bool,
 }
@@ -491,6 +575,9 @@ struct Source {
 struct Detail {
     item: Item,
     sources: Vec<Source>,
+    /// Song credits, release tags and recording identifiers. Only present for tracks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recording: Option<recording::RecordingInfo>,
     metadata: Option<Value>,
     local_edits: Value,
 }
@@ -513,12 +600,28 @@ async fn detail(
     ) {
         Vec::new()
     } else {
-        sqlx::query_as("SELECT f.id,s.position,f.size_bytes,lower(reverse(split_part(reverse(path),'.',1))) AS extension,
-            f.probe,coalesce(NOT(f.probe ? 'error') AND f.probe->>'encrypted' IS DISTINCT FROM 'true',false) AS available
-            FROM media_source s JOIN library_file f ON f.id=s.file_id
-            WHERE item_id=$1 AND f.missing_since IS NULL AND NOT f.retired ORDER BY s.position,f.id")
-            .bind(id).fetch_all(&pool).await.map_err(ApiError::unavailable)?
+        sqlx::query_as(concat!(
+            "SELECT f.id,s.part_number AS position,f.size_bytes,
+                    coalesce(lower(substring(f.path from '[.]([^/.]+)$')),'') AS extension,",
+            available_source!("$3::text"),
+            " AS available
+             FROM entity_files s JOIN library_files f ON f.id=s.file_id
+             JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=$2
+             WHERE s.entity_id=$1 AND f.status<>'missing'
+             ORDER BY s.part_number,(f.probed_at IS NOT NULL) DESC,f.id",
+        ))
+        .bind(id)
+        .bind(item.library_id)
+        .bind(&item.kind)
+        .fetch_all(&pool)
+        .await
+        .map_err(ApiError::unavailable)?
     };
+    let source_ids: Vec<_> = sources.iter().map(|source| source.id).collect();
+    let mut facts = display::load_facts(&pool, &source_ids).await?;
+    for source in &mut sources {
+        source.probe = facts.remove(&source.id).map(|facts| facts.probe);
+    }
     if matches!(item.kind.as_str(), "episode" | "movie") {
         for src in sources.iter_mut().filter(|s| s.available) {
             if let Some(probe) = &src.probe {
@@ -526,30 +629,78 @@ async fn detail(
             }
         }
     }
-    let (metadata, local_edits) = sqlx::query_as(
-        "SELECT s.edition,m.local_edits FROM metadata_item m
-        LEFT JOIN metadata_snapshot s USING(entity_id,language) WHERE m.local_id=$1",
+    let document_key = sqlx::query_scalar::<_, String>(
+        "SELECT document_key FROM entity_metadata WHERE entity_id=$1 AND document_key IS NOT NULL",
     )
-    .bind(id.to_string())
+    .bind(id)
     .fetch_optional(&pool)
-    .await
-    .map_err(ApiError::unavailable)?
-    .unwrap_or((None, serde_json::json!({})));
+    .await?;
+    let mut metadata = match document_key {
+        Some(key) => Some(
+            crate::metadata::document(&key)
+                .await
+                .map_err(ApiError::unavailable)?,
+        ),
+        None => None,
+    };
+    let links = metadata
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|edition| edition.remove("display_links"));
+    let edits = sqlx::query_as::<_, (String, String)>(
+        "SELECT key,value FROM entity_overrides WHERE entity_id=$1 ORDER BY key",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await?;
+    let local_edits = Value::Object(
+        edits
+            .into_iter()
+            .map(|(key, value)| {
+                let value = if key == "year" {
+                    value
+                        .parse::<i32>()
+                        .map(Value::from)
+                        .unwrap_or_else(|_| Value::String(value))
+                } else {
+                    Value::String(value)
+                };
+                (key, value)
+            })
+            .collect(),
+    );
     display::decorate(&pool, session.user, std::slice::from_mut(&mut item), false).await?;
+    let record = metadata
+        .as_ref()
+        .and_then(|edition| edition.get("record"))
+        .unwrap_or(&Value::Null);
+    display::apply(&mut item, record, &local_edits);
+    display::detail_credits(&pool, &mut item).await?;
+    if let Some(Value::Object(links)) = links
+        && let Some(details) = item.display.details.as_object_mut()
+    {
+        for (key, value) in links {
+            details.entry(key).or_insert(value);
+        }
+    }
     video_neighbors(&pool, session.user, &mut item).await?;
     if item.kind == "track"
         && let Some(file) = item.display.best_audio
     {
         sources.sort_by_key(|src| src.id != file);
     }
-    if let Value::Object(details) = crate::metadata::display_links(&pool, id).await?
-        && let Some(fields) = item.display.details.as_object_mut()
-    {
-        fields.extend(details);
-    }
+    let recording = (item.kind == "track").then(|| {
+        let probe = sources
+            .iter()
+            .find(|src| src.available)
+            .and_then(|src| src.probe.as_ref())
+            .unwrap_or(&Value::Null);
+        recording::RecordingInfo::new(probe, record)
+    });
     Ok(Json(Detail {
         item,
         sources,
+        recording,
         metadata,
         local_edits,
     }))

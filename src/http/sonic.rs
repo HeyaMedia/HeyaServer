@@ -1,6 +1,8 @@
 mod discovery;
+mod dj;
 mod mixes;
 mod search;
+mod stations;
 
 use super::{
     ApiError,
@@ -19,16 +21,19 @@ use axum::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-pub(super) use mixes::extend_music;
+pub(super) use discovery::described;
+pub(super) use dj::{GuestDj, dj_picks};
 use mixes::Mix;
+pub(super) use mixes::extend_music;
 use search::SimilarItem;
+pub(super) use search::sounds_like;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
+        .merge(stations::routes())
         .api_route(
             "/v1/admin/sonic",
             get_with(status, |op| {
@@ -68,7 +73,9 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/music/query",
             post_with(discovery::query, |op| {
-                protected(op).id("musicQuery").tag("Music")
+                protected(op)
+                    .id("musicQuery")
+                    .tag("Music")
                     .summary("Find tracks by local styles, moods, tempo, key and voice")
                     .response::<200, Json<discovery::Matches>>()
             }),
@@ -76,7 +83,9 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/items/{id}/music-credits",
             get_with(discovery::credits, |op| {
-                protected(op).id("musicCredits").tag("Music")
+                protected(op)
+                    .id("musicCredits")
+                    .tag("Music")
                     .summary("Find credited local artists on an album or artist's releases")
                     .response::<200, Json<Vec<discovery::Credit>>>()
             }),
@@ -136,10 +145,12 @@ async fn start(
     Json(input): Json<SonicOptions>,
 ) -> Result<(StatusCode, Json<SonicBatch>), ApiError> {
     let mut tx = pool.begin().await?;
-    let music: bool = sqlx::query_scalar("SELECT kind='music' FROM library WHERE id=$1 FOR UPDATE")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let music: bool = sqlx::query_scalar(
+        "SELECT kind = 'music' FROM libraries WHERE id = $1 AND removed_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
     if !music {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -184,20 +195,70 @@ async fn details(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<TrackAnalysis>, ApiError> {
-    let data: Value = sqlx::query_scalar(
-        "SELECT p.details FROM sonic_source s
-        JOIN library_access a USING(library_id) JOIN sonic_profile p USING(stamp)
-        WHERE s.track=$1 AND a.account_id=$2 AND p.version=$3 AND p.details IS NOT NULL
-        ORDER BY s.file_id LIMIT 1",
+    #[derive(sqlx::FromRow)]
+    struct Analysis {
+        model: String,
+        analyzed_ms: i64,
+        active_start_ms: i64,
+        active_end_ms: i64,
+        mono_lufs: Option<f32>,
+        mono_true_peak: f32,
+        loudness_lufs: Option<f32>,
+        true_peak_dbtp: Option<f32>,
+        waveform: Vec<f32>,
+        bpm: Option<f32>,
+        key: Option<String>,
+        styles: Vec<String>,
+        style_scores: Vec<f32>,
+        tags: Vec<String>,
+        tag_scores: Vec<f32>,
+    }
+
+    let data: Analysis = sqlx::query_as(
+        "SELECT p.model_version AS model, p.analyzed_ms, p.active_start_ms, p.active_end_ms,
+                p.mono_lufs, p.mono_true_peak, p.loudness_lufs, p.true_peak_dbtp,
+                coalesce(p.waveform_summary, '{}') AS waveform, p.tempo_bpm AS bpm,
+                p.musical_key AS key, p.styles, p.style_scores, p.tags, p.tag_scores
+         FROM entities t
+         JOIN library_access g ON g.library_id = t.library_id AND g.account_id = $2
+         JOIN libraries l ON l.id = t.library_id AND l.kind = 'music' AND l.removed_at IS NULL
+         JOIN entity_files s ON s.entity_id = t.id
+         JOIN library_files f ON f.id = s.file_id
+         JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
+         JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $3
+         WHERE t.id = $1 AND t.kind = 'track' AND t.available
+           AND p.analyzed_ms IS NOT NULL AND p.active_start_ms IS NOT NULL AND p.active_end_ms IS NOT NULL
+           AND f.class = 'primary' AND f.status = 'ok'
+           AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
+           AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
+         ORDER BY s.part_number, f.id LIMIT 1",
     )
     .bind(id)
     .bind(session.user)
     .bind(VERSION)
     .fetch_one(&pool)
     .await?;
-    serde_json::from_value(data)
-        .map(Json)
-        .map_err(ApiError::unavailable)
+    Ok(Json(TrackAnalysis {
+        model: data.model,
+        analyzed_ms: data.analyzed_ms as u64,
+        active_start_ms: data.active_start_ms as u64,
+        active_end_ms: data.active_end_ms as u64,
+        mono_lufs: data.mono_lufs.map(f64::from),
+        mono_true_peak: f64::from(data.mono_true_peak),
+        mix: crate::sonic::Mix::from_levels(data.loudness_lufs, data.true_peak_dbtp),
+        waveform: data.waveform,
+        bpm: data.bpm,
+        key: data.key,
+        inference: Predictions {
+            styles: data
+                .styles
+                .into_iter()
+                .zip(data.style_scores)
+                .map(|(name, score)| Style { name, score })
+                .collect(),
+            tags: data.tags.into_iter().zip(data.tag_scores).collect(),
+        },
+    }))
 }
 
 static MUSIC_SEARCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);

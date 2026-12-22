@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use rand_core::{OsRng, RngCore};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
@@ -10,6 +11,7 @@ use super::{ApiError, VERSION, search};
 const RECENT_SAMPLES: i64 = 256;
 const TASTE_SAMPLES: usize = 32;
 const REDISCOVER_DAYS: f32 = 30.0;
+const DEEP_CUT_MAX_PLAYS: i32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -39,17 +41,33 @@ pub(super) struct MixOption {
     title: &'static str,
     description: &'static str,
     available: bool,
+    /// Up to four distinct album covers, ordered by strength of the mix's seed evidence.
+    covers: Vec<MixCover>,
 }
 
-#[derive(sqlx::FromRow)]
-struct Track {
+#[derive(Serialize, JsonSchema)]
+struct MixCover {
     id: Uuid,
+    role: CoverRole,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum CoverRole {
+    Cover,
+}
+
+#[derive(Clone, sqlx::FromRow)]
+pub(super) struct Track {
+    pub(super) id: Uuid,
     album: Uuid,
-    artist: Uuid,
+    pub(super) artist: Uuid,
+    pub(super) file_id: Uuid,
     stamp: String,
     recording: Option<String>,
     fingerprint: Option<Vec<u8>>,
     age: Option<f32>,
+    pub(super) play_count: i32,
     finished: bool,
     loved: bool,
     liked: bool,
@@ -60,7 +78,7 @@ impl Track {
         self.loved || self.liked
     }
 
-    fn feedback(&self) -> f32 {
+    pub(super) fn feedback(&self) -> f32 {
         f32::from(self.loved) * 1.5 + f32::from(self.liked)
     }
 
@@ -74,60 +92,66 @@ macro_rules! tracks_with {
     ($candidates:literal, $version:literal) => {
         concat!($candidates, "
      SELECT i.id, a.id AS album,
-        CASE WHEN r.ids->>'musicbrainz' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-             AND r.ids->>'musicbrainz'<>'00000000-0000-0000-0000-000000000000'
-             THEN (r.ids->>'musicbrainz')::uuid ELSE r.id END AS artist,
-        active.stamp, nullif(lower(i.ids->>'musicbrainz'), '') AS recording,
+        CASE WHEN artist.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+             AND artist.value <> '00000000-0000-0000-0000-000000000000'
+             THEN artist.value::uuid ELSE r.id END AS artist,
+        active.file_id, active.stamp,
+        nullif(lower(recording.value), '00000000-0000-0000-0000-000000000000') AS recording,
         sha256(nullif(sp.fingerprint, ''::bytea)) AS fingerprint,
-        CASE WHEN p.position > 0 OR p.finished OR p.reading_state#>>'{music,last_played_at}' IS NOT NULL THEN
-            (extract(epoch FROM greatest(now() - greatest(p.updated_at,
-                (p.reading_state#>>'{music,last_played_at}')::timestamptz), interval '0')) / 86400)::real END AS age,
+        CASE WHEN p.last_played_at IS NOT NULL THEN
+            (extract(epoch FROM greatest(now() - p.last_played_at, interval '0')) / 86400)::real END AS age,
+        coalesce(p.play_count, 0) AS play_count,
         coalesce(p.finished, false) AS finished,
-        EXISTS(SELECT FROM profile_entry e WHERE e.account_id = $1 AND e.section = 'loved'
-            AND e.item_id = i.id AND e.value = 'true'::jsonb) AS loved,
-        EXISTS(SELECT FROM profile_entry e WHERE e.account_id = $1 AND e.section = 'reactions'
-            AND e.item_id = i.id AND e.value = '1'::jsonb) AS liked
-     FROM candidates c JOIN media_item i ON i.id = c.id AND i.available AND i.kind = 'track'
+        coalesce(reaction.loved, false) AS loved,
+        coalesce(reaction.liked, false) AS liked
+     FROM candidates c JOIN entities i ON i.id = c.id AND i.available AND i.kind = 'track'
      JOIN library_access g ON g.library_id = i.library_id AND g.account_id = $1
-     JOIN library l ON l.id = i.library_id AND l.kind = 'music'
-     JOIN media_item a ON a.id = i.parent_id AND a.library_id = i.library_id
+     JOIN libraries l ON l.id = i.library_id AND l.kind = 'music' AND l.removed_at IS NULL
+     JOIN entities a ON a.id = i.parent_id AND a.library_id = i.library_id
          AND a.available AND a.kind = 'album'
-     JOIN media_item r ON r.id = a.parent_id AND r.library_id = i.library_id
+     JOIN entities r ON r.id = a.parent_id AND r.library_id = i.library_id
          AND r.available AND r.kind = 'artist'
-     LEFT JOIN media_progress p ON p.account_id = $1 AND p.item_id = i.id AND p.unit = 'ms'
+     LEFT JOIN entities_details artist ON artist.entity_id = r.id AND artist.key = 'musicbrainz' AND artist.ordinal = 0
+     LEFT JOIN entities_details recording ON recording.entity_id = i.id AND recording.key = 'musicbrainz' AND recording.ordinal = 0
+     LEFT JOIN entity_progress p ON p.account_id = $1 AND p.entity_id = i.id AND p.position_unit = 'ms'
      CROSS JOIN LATERAL (
-         SELECT f.stamp FROM media_source s JOIN library_file f ON f.id = s.file_id
-         WHERE s.item_id = i.id AND f.library_id = i.library_id
-             AND sonic_indexable(f.class, f.missing_since, f.retired, f.probe)
-             AND f.probe->>'encrypted' IS DISTINCT FROM 'true'
-         ORDER BY s.position, f.id LIMIT 1
+         SELECT f.id AS file_id, f.content_stamp AS stamp FROM entity_files s
+         JOIN library_files f ON f.id = s.file_id
+         JOIN library_paths root ON root.id = f.library_path_id AND root.library_id = i.library_id
+         WHERE s.entity_id = i.id AND f.class = 'primary' AND f.status = 'ok'
+           AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
+           AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
+         ORDER BY s.part_number, f.id LIMIT 1
      ) active
-     LEFT JOIN sonic_profile sp ON sp.stamp=active.stamp AND sp.version=", $version, "
-     WHERE NOT EXISTS(SELECT FROM profile_entry e WHERE e.account_id = $1 AND e.section = 'reactions'
-         AND e.item_id = i.id AND e.value = '-1'::jsonb)")
+     CROSS JOIN LATERAL (
+         SELECT bool_or(l.type = 'loved') AS loved, bool_or(l.type = 'liked') AS liked,
+                bool_or(l.type = 'disliked') AS disliked
+         FROM lists l JOIN list_items li ON li.list_id = l.id AND li.entity_id = i.id
+         WHERE l.account_id = $1 AND l.type IN ('loved', 'liked', 'disliked')
+     ) reaction
+     LEFT JOIN sonic_analysis sp ON sp.file_id = active.file_id AND sp.model_version = ", $version, "
+     WHERE NOT coalesce(reaction.disliked, false)")
     };
 }
 
 async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<Track>, ApiError> {
     let query = tracks_with!(
         "WITH played AS MATERIALIZED (
-             SELECT p.item_id AS id FROM media_progress p
-             JOIN media_item i ON i.id = p.item_id AND i.available AND i.kind = 'track'
+             SELECT p.entity_id AS id FROM entity_progress p
+             JOIN entities i ON i.id = p.entity_id AND i.available AND i.kind = 'track'
              JOIN library_access g ON g.library_id = i.library_id AND g.account_id = p.account_id
-             WHERE p.account_id = $1 AND p.unit = 'ms'
-                 AND (p.position > 0 OR p.finished OR p.reading_state#>>'{music,last_played_at}' IS NOT NULL)
-                 AND ($2 <> 'rediscover' OR p.updated_at < now() - interval '30 days')
+             WHERE p.account_id = $1 AND p.position_unit = 'ms' AND p.last_played_at IS NOT NULL
+                 AND ($2 <> 'rediscover' OR p.last_played_at < now() - interval '30 days')
                  AND $2 <> 'favorites'
-             ORDER BY p.updated_at DESC, p.item_id DESC LIMIT $3
+             ORDER BY p.last_played_at DESC, p.entity_id DESC LIMIT $3
          ), positive AS MATERIALIZED (
-             SELECT e.item_id AS id FROM (VALUES ('loved', 'true'::jsonb), ('reactions', '1'::jsonb)) f(section, value)
+             SELECT e.entity_id AS id FROM (VALUES ('loved'), ('liked')) f(kind)
              CROSS JOIN LATERAL (
-                 SELECT e.item_id FROM profile_entry e
-                 JOIN media_item i ON i.id = e.item_id AND i.available AND i.kind = 'track'
-                 JOIN library_access g ON g.library_id = i.library_id AND g.account_id = e.account_id
-                 WHERE e.account_id = $1 AND e.item_id IS NOT NULL AND $2 <> 'rediscover'
-                     AND e.section = f.section AND e.section IN ('loved', 'reactions') AND e.value = f.value
-                 ORDER BY e.updated_at DESC, e.key LIMIT $3
+                 SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
+                 JOIN entities i ON i.id = li.entity_id AND i.available AND i.kind = 'track'
+                 JOIN library_access g ON g.library_id = i.library_id AND g.account_id = l.account_id
+                 WHERE l.account_id = $1 AND l.type = f.kind AND $2 <> 'rediscover'
+                 ORDER BY li.id DESC LIMIT $3
              ) e
          ), candidates AS (SELECT id FROM played UNION SELECT id FROM positive)", "$4"
     );
@@ -140,7 +164,11 @@ async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<T
         .await?)
 }
 
-async fn tracks(conn: &mut PgConnection, user: Uuid, ids: &[Uuid]) -> Result<Vec<Track>, ApiError> {
+pub(super) async fn tracks(
+    conn: &mut PgConnection,
+    user: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<Track>, ApiError> {
     let query = tracks_with!("WITH candidates AS (SELECT unnest($2::uuid[]) AS id)", "$3");
     Ok(sqlx::query_as(query)
         .bind(user)
@@ -150,44 +178,69 @@ async fn tracks(conn: &mut PgConnection, user: Uuid, ids: &[Uuid]) -> Result<Vec
         .await?)
 }
 
-fn taste_stamps(evidence: &[Track]) -> HashMap<&str, f32> {
+fn taste_files(evidence: &[Track]) -> HashMap<Uuid, f32> {
     let mut ranked: Vec<_> = evidence.iter().collect();
     ranked.sort_by(|a, b| b.taste().total_cmp(&a.taste()).then(a.id.cmp(&b.id)));
     let mut by_artist = HashMap::new();
-    let mut stamps = HashMap::new();
+    let mut stamps = HashSet::new();
+    let mut files = HashMap::new();
     for track in ranked {
         let count = by_artist.entry(track.artist).or_insert(0);
-        if *count < 4 && !stamps.contains_key(track.stamp.as_str()) {
+        if *count < 4 && stamps.insert(track.stamp.as_str()) {
             *count += 1;
-            stamps.insert(track.stamp.as_str(), track.taste().max(0.25));
-            if stamps.len() == TASTE_SAMPLES {
+            files.insert(track.file_id, track.taste().max(0.25));
+            if files.len() == TASTE_SAMPLES {
                 break;
             }
         }
     }
-    stamps
+    files
+}
+
+pub(super) async fn embeddings(
+    conn: &mut PgConnection,
+    files: &[Uuid],
+) -> Result<Vec<(Uuid, Vec<f32>)>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT file_id, embedding FROM sonic_analysis
+         WHERE file_id = ANY($1) AND model_version = $2 AND embedding IS NOT NULL ORDER BY file_id",
+    )
+    .bind(files)
+    .bind(VERSION)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Release years, from the album when the track has none.
+pub(super) async fn years(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, i32>, ApiError> {
+    Ok(sqlx::query_as::<_, (Uuid, i32)>(
+        "SELECT t.id, coalesce(t.year, a.year) FROM unnest($1::uuid[]) x(id)
+         JOIN entities t ON t.id = x.id JOIN entities a ON a.id = t.parent_id
+         WHERE coalesce(t.year, a.year) BETWEEN 1000 AND 9999",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .collect())
 }
 
 async fn taste_center(
     conn: &mut PgConnection,
     evidence: &[Track],
 ) -> Result<Option<Vec<f32>>, ApiError> {
-    let stamps = taste_stamps(evidence);
-    if stamps.is_empty() {
+    let files = taste_files(evidence);
+    if files.is_empty() {
         return Ok(None);
     }
-    let profiles: Vec<(String, Vec<f32>)> = sqlx::query_as(
-        "SELECT stamp, embedding FROM sonic_profile
-         WHERE stamp = ANY($1) AND version = $2 AND embedding IS NOT NULL ORDER BY stamp",
-    )
-    .bind(stamps.keys().copied().collect::<Vec<_>>())
-    .bind(VERSION)
-    .fetch_all(conn)
-    .await?;
+    let profiles = embeddings(conn, &files.keys().copied().collect::<Vec<_>>()).await?;
     Ok(search::center(
         profiles
             .into_iter()
-            .map(|(stamp, vector)| (vector, stamps[stamp.as_str()])),
+            .map(|(file_id, vector)| (vector, files[&file_id])),
     ))
 }
 
@@ -197,13 +250,35 @@ pub(super) async fn options(
 ) -> Result<Vec<MixOption>, ApiError> {
     let signals = evidence(conn, user, Mix::Daily).await?;
     let favorites = signals.iter().any(Track::positive);
-    let rediscover = !evidence(conn, user, Mix::Rediscover).await?.is_empty();
-    let stamps: Vec<_> = taste_stamps(&signals).into_keys().collect();
-    let discovery = !stamps.is_empty()
+    let rediscover = evidence(conn, user, Mix::Rediscover).await?;
+    let artwork = albums_with_covers(conn, signals.iter().chain(&rediscover)).await?;
+    let covers = |source: Vec<&Track>, id| {
+        let mut source = source;
+        let score = |track: &Track| match id {
+            Mix::Rediscover => {
+                track.feedback() + (track.age.unwrap_or_default() / REDISCOVER_DAYS).min(4.0)
+            }
+            _ => track.taste(),
+        };
+        source.sort_by(|a, b| score(b).total_cmp(&score(a)).then(a.id.cmp(&b.id)));
+        let mut seen = HashSet::new();
+        source
+            .into_iter()
+            .filter(|track| artwork.contains(&track.album) && seen.insert(track.album))
+            .take(4)
+            .map(|track| MixCover {
+                id: track.album,
+                role: CoverRole::Cover,
+            })
+            .collect()
+    };
+    let files: Vec<_> = taste_files(&signals).into_keys().collect();
+    let discovery = !files.is_empty()
         && sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM sonic_projection WHERE stamp = ANY($1) AND version = $2)",
+            "SELECT EXISTS (SELECT FROM sonic_analysis
+                            WHERE file_id = ANY($1) AND model_version = $2 AND embedding IS NOT NULL)",
         )
-        .bind(stamps)
+        .bind(files)
         .bind(VERSION)
         .fetch_one(conn)
         .await?;
@@ -224,7 +299,7 @@ pub(super) async fn options(
             Mix::Rediscover,
             "Rediscover",
             "Return to tracks you played at least 30 days ago.",
-            rediscover,
+            !rediscover.is_empty(),
         ),
         (
             Mix::Discovery,
@@ -239,8 +314,42 @@ pub(super) async fn options(
         title,
         description,
         available,
+        covers: if available {
+            let source = match id {
+                Mix::Favorites => signals.iter().filter(|track| track.positive()).collect(),
+                Mix::Rediscover => rediscover.iter().collect(),
+                _ => signals.iter().collect(),
+            };
+            covers(source, id)
+        } else {
+            Vec::new()
+        },
     })
     .collect())
+}
+
+async fn albums_with_covers<'a>(
+    conn: &mut PgConnection,
+    tracks: impl Iterator<Item = &'a Track>,
+) -> Result<HashSet<Uuid>, ApiError> {
+    let (albums, files): (Vec<_>, Vec<_>) =
+        tracks.map(|track| (track.album, track.file_id)).unzip();
+    let ids = sqlx::query_scalar(
+        "SELECT DISTINCT x.album FROM unnest($1::uuid[], $2::uuid[]) x(album, file_id)
+         JOIN library_files f ON f.id = x.file_id
+         CROSS JOIN LATERAL (SELECT regexp_replace(f.path, '[^/]*$', '') AS dir) p
+         WHERE EXISTS (SELECT FROM entities_details d WHERE d.entity_id = x.album
+                       AND d.key IN ('artwork_cover', 'artwork_poster', 'artwork_portrait') AND d.value <> '')
+            OR EXISTS (SELECT FROM library_files_details d WHERE d.file_id = f.id
+                       AND d.key = 'probe_stream_attached_pic' AND d.value = 'true')
+            OR (p.dir <> '' AND EXISTS (
+                SELECT FROM library_files art WHERE art.library_path_id = f.library_path_id
+                   AND art.class = 'artwork' AND art.status = 'ok'
+                   AND art.path >= p.dir AND art.path < left(p.dir, length(p.dir) - 1) || '0'
+                   AND substring(art.path FROM length(p.dir) + 1) ~* '^(cover|folder|poster|primary)\\.(jpg|jpeg|png|webp)$'
+            ))",
+    ).bind(albums).bind(files).fetch_all(conn).await?;
+    Ok(ids.into_iter().collect())
 }
 
 pub(super) async fn queue(
@@ -256,7 +365,7 @@ pub(super) async fn queue(
     Ok(select(ranked, limit, blocked, None))
 }
 
-async fn rank(
+pub(super) async fn rank(
     conn: &mut PgConnection,
     user: Uuid,
     mix: Mix,
@@ -275,27 +384,13 @@ async fn rank(
         (direct, center)
     };
 
-    let mut scores = HashMap::<Uuid, f32>::new();
-    if let Some(center) = center {
-        for row in search::neighbors(conn, user, &center).await? {
-            approximate |= row.approximate;
-            if seed
-                .as_ref()
-                .is_some_and(|s| s.kind == search::Kind::Track && s.id == row.id)
-            {
-                continue;
-            }
-            if let Some(embedding) = search::normalize(row.embedding) {
-                let similarity = search::cosine(&center, &embedding);
-                if similarity >= search::MIN_SIMILARITY {
-                    scores
-                        .entry(row.id)
-                        .and_modify(|score| *score = score.max(similarity))
-                        .or_insert(similarity);
-                }
-            }
-        }
-    }
+    let excluded: Vec<_> = seed
+        .filter(|s| s.kind == search::Kind::Track)
+        .map(|s| s.id)
+        .into_iter()
+        .collect();
+    let (scores, sampled) = neighbor_scores(conn, user, center.as_deref(), &excluded).await?;
+    approximate |= sampled;
 
     let mut candidates: HashMap<_, _> = if mix == Mix::Discovery {
         HashMap::new()
@@ -341,6 +436,98 @@ async fn rank(
     Ok((ranked, approximate))
 }
 
+pub(super) async fn neighbor_scores(
+    conn: &mut PgConnection,
+    user: Uuid,
+    center: Option<&[f32]>,
+    excluded: &[Uuid],
+) -> Result<(HashMap<Uuid, f32>, bool), ApiError> {
+    let mut scores = HashMap::<Uuid, f32>::new();
+    let mut approximate = false;
+    if let Some(center) = center {
+        for row in search::neighbors(conn, user, center).await? {
+            approximate |= row.approximate;
+            if excluded.contains(&row.id) {
+                continue;
+            }
+            if let Some(embedding) = search::normalize(row.embedding) {
+                let similarity = search::cosine(center, &embedding);
+                if similarity >= search::MIN_SIMILARITY {
+                    scores
+                        .entry(row.id)
+                        .and_modify(|score| *score = score.max(similarity))
+                        .or_insert(similarity);
+                }
+            }
+        }
+    }
+    Ok((scores, approximate))
+}
+
+pub(super) async fn start_radio(
+    conn: &mut PgConnection,
+    user: Uuid,
+    center: Option<&[f32]>,
+    preferred: Vec<(Track, f32)>,
+    excluded: &[Uuid],
+    limit: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let (scores, _) = neighbor_scores(conn, user, center, excluded).await?;
+    let mut candidates: HashMap<_, _> = preferred
+        .into_iter()
+        .map(|(track, score)| (track.id, (track, score)))
+        .collect();
+    let remaining: Vec<_> = scores
+        .keys()
+        .filter(|id| !candidates.contains_key(id))
+        .copied()
+        .collect();
+    candidates.extend(
+        tracks(conn, user, &remaining)
+            .await?
+            .into_iter()
+            .map(|track| (track.id, (track, 0.0))),
+    );
+    let ranked = candidates
+        .into_values()
+        .filter_map(|(track, priority)| {
+            if excluded.contains(&track.id) {
+                return None;
+            }
+            let score = priority
+                + scores.get(&track.id).copied().unwrap_or_default()
+                + track.feedback() * 0.12;
+            Some((track, score))
+        })
+        .collect();
+    let blocked = blocked_recordings(conn, user, excluded, false).await?;
+    Ok(select(ranked, limit, blocked, None))
+}
+
+pub(super) fn sample_queue(mut candidates: Vec<Track>, limit: usize, deep_cuts: bool) -> Vec<Uuid> {
+    if deep_cuts {
+        candidates.retain(|track| track.play_count <= DEEP_CUT_MAX_PLAYS);
+    }
+    candidates.sort_by_cached_key(|track| {
+        let plays = if deep_cuts { track.play_count } else { 0 };
+        (plays, deep_cuts && track.age.is_some(), OsRng.next_u64())
+    });
+    let mut seen = Recordings::default();
+    candidates
+        .into_iter()
+        .filter_map(|track| {
+            if seen.contains(&track) {
+                return None;
+            }
+            seen.stamps.insert(track.stamp);
+            seen.recordings.extend(track.recording);
+            seen.fingerprints.extend(track.fingerprint);
+            Some(track.id)
+        })
+        .take(limit)
+        .collect()
+}
+
 /// Recompute against the current grants and queue on each page. An absent
 /// seed selects listener history. A revoked seed must never become history.
 pub(in crate::http) async fn extend_music(
@@ -356,9 +543,15 @@ pub(in crate::http) async fn extend_music(
         Some(id) => Some(search::seed(conn, user, id).await?),
         None => None,
     };
-    let mode = if seed.is_some() { Mix::Radio } else { Mix::Daily };
+    let mode = if seed.is_some() {
+        Mix::Radio
+    } else {
+        Mix::Daily
+    };
     let (mut ranked, approximate) = rank(conn, user, mode, seed.as_ref()).await?;
-    ranked.retain(|(track, _)| !excluded.contains(&track.id) && track.age.is_none_or(|days| days >= 1.0));
+    ranked.retain(|(track, _)| {
+        !excluded.contains(&track.id) && track.age.is_none_or(|days| days >= 1.0)
+    });
     let blocked = blocked_recordings(conn, user, excluded, true).await?;
     let tail = tracks(conn, user, &visible[visible.len().saturating_sub(1)..]).await?;
     let ids = select(ranked, limit, blocked, tail.first());
@@ -366,14 +559,25 @@ pub(in crate::http) async fn extend_music(
 }
 
 pub(super) async fn unique_neighbors(
-    conn: &mut PgConnection, user: Uuid, seed: Uuid, results: &mut Vec<search::SimilarItem>,
+    conn: &mut PgConnection,
+    user: Uuid,
+    seed: Uuid,
+    results: &mut Vec<search::SimilarItem>,
 ) -> Result<(), ApiError> {
     let mut blocked = blocked_recordings(conn, user, &[seed], false).await?;
     let ids: Vec<_> = results.iter().map(|item| item.id).collect();
-    let mut eligible: HashMap<_, _> = tracks(conn, user, &ids).await?.into_iter().map(|t| (t.id, t)).collect();
+    let mut eligible: HashMap<_, _> = tracks(conn, user, &ids)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
     results.retain(|item| {
-        let Some(track) = eligible.remove(&item.id) else { return false };
-        if blocked.contains(&track) { return false; }
+        let Some(track) = eligible.remove(&item.id) else {
+            return false;
+        };
+        if blocked.contains(&track) {
+            return false;
+        }
         blocked.stamps.insert(track.stamp);
         blocked.recordings.extend(track.recording);
         blocked.fingerprints.extend(track.fingerprint);
@@ -383,17 +587,25 @@ pub(super) async fn unique_neighbors(
 }
 
 pub(super) async fn feature_matches(
-    conn: &mut PgConnection, user: Uuid, scores: &HashMap<Uuid, f32>,
+    conn: &mut PgConnection,
+    user: Uuid,
+    scores: &HashMap<Uuid, f32>,
 ) -> Result<Vec<Uuid>, ApiError> {
     let ids: Vec<_> = scores.keys().copied().collect();
-    let ranked = tracks(conn, user, &ids).await?.into_iter()
-        .map(|track| { let score = scores[&track.id]; (track, score) }).collect();
+    let ranked = tracks(conn, user, &ids)
+        .await?
+        .into_iter()
+        .map(|track| {
+            let score = scores[&track.id];
+            (track, score)
+        })
+        .collect();
     let blocked = blocked_recordings(conn, user, &[], false).await?;
     Ok(select(ranked, 30, blocked, None))
 }
 
 #[derive(Default)]
-struct Recordings {
+pub(super) struct Recordings {
     stamps: HashSet<String>,
     recordings: HashSet<String>,
     fingerprints: HashSet<Vec<u8>>,
@@ -402,29 +614,40 @@ struct Recordings {
 impl Recordings {
     fn contains(&self, track: &Track) -> bool {
         self.stamps.contains(&track.stamp)
-            || track.recording.as_ref().is_some_and(|id| self.recordings.contains(id))
-            || track.fingerprint.as_ref().is_some_and(|id| self.fingerprints.contains(id))
+            || track
+                .recording
+                .as_ref()
+                .is_some_and(|id| self.recordings.contains(id))
+            || track
+                .fingerprint
+                .as_ref()
+                .is_some_and(|id| self.fingerprints.contains(id))
     }
 }
 
-async fn blocked_recordings(
-    conn: &mut PgConnection, user: Uuid, excluded: &[Uuid], recent: bool,
+pub(super) async fn blocked_recordings(
+    conn: &mut PgConnection,
+    user: Uuid,
+    excluded: &[Uuid],
+    recent: bool,
 ) -> Result<Recordings, ApiError> {
     let rows: Vec<(String, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
         "WITH blocked AS (
             SELECT unnest($2::uuid[]) AS id
-            UNION SELECT item_id FROM profile_entry WHERE account_id=$1
-                AND section='reactions' AND value='-1'::jsonb
-            UNION SELECT item_id FROM media_progress WHERE account_id=$1 AND $3
-                AND unit='ms' AND (position>0 OR finished OR reading_state#>>'{music,last_played_at}' IS NOT NULL)
-                AND updated_at > now()-interval '1 day'
-         ) SELECT f.stamp, nullif(lower(t.ids->>'musicbrainz'), ''),
+            UNION SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
+                WHERE l.account_id = $1 AND l.type = 'disliked'
+            UNION SELECT entity_id FROM entity_progress WHERE account_id = $1 AND $3
+                AND position_unit = 'ms' AND last_played_at > now() - interval '1 day'
+         ) SELECT f.content_stamp, nullif(lower(recording.value), '00000000-0000-0000-0000-000000000000'),
                   sha256(nullif(p.fingerprint, ''::bytea))
-           FROM blocked b JOIN media_item t ON t.id=b.id AND t.kind='track'
-           JOIN library_access g ON g.library_id=t.library_id AND g.account_id=$1
-           JOIN media_source s ON s.item_id=t.id
-           JOIN library_file f ON f.id=s.file_id AND f.library_id=t.library_id
-           LEFT JOIN sonic_profile p ON p.stamp=f.stamp AND p.version=$4",
+           FROM blocked b JOIN entities t ON t.id = b.id AND t.kind = 'track'
+           JOIN library_access g ON g.library_id = t.library_id AND g.account_id = $1
+           JOIN libraries l ON l.id = t.library_id AND l.removed_at IS NULL
+           JOIN entity_files s ON s.entity_id = t.id
+           JOIN library_files f ON f.id = s.file_id
+           JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
+           LEFT JOIN entities_details recording ON recording.entity_id = t.id AND recording.key = 'musicbrainz' AND recording.ordinal = 0
+           LEFT JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $4",
     ).bind(user).bind(excluded).bind(recent).bind(VERSION).fetch_all(conn).await?;
     let mut blocked = Recordings::default();
     for (stamp, recording, fingerprint) in rows {
@@ -435,8 +658,11 @@ async fn blocked_recordings(
     Ok(blocked)
 }
 
-fn select(
-    mut ranked: Vec<(Track, f32)>, limit: usize, mut blocked: Recordings, tail: Option<&Track>,
+pub(super) fn select(
+    mut ranked: Vec<(Track, f32)>,
+    limit: usize,
+    mut blocked: Recordings,
+    tail: Option<&Track>,
 ) -> Vec<Uuid> {
     let mut selected = Vec::new();
     let mut artists = HashMap::<Uuid, u32>::new();
@@ -473,4 +699,29 @@ fn select(
         selected.push(track.id);
     }
     selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_cuts_puts_never_played_first_and_skips_frequent_tracks() {
+        let track = |id: u128, play_count| Track {
+            id: Uuid::from_u128(id),
+            album: Uuid::nil(),
+            artist: Uuid::nil(),
+            file_id: Uuid::nil(),
+            stamp: id.to_string(),
+            recording: None,
+            fingerprint: None,
+            age: (play_count > 0).then_some(1.0),
+            play_count,
+            finished: false,
+            loved: false,
+            liked: false,
+        };
+        let pool = vec![track(1, 50), track(2, 1), track(3, 0), track(4, 2)];
+        assert_eq!(sample_queue(pool, 10, true), [3, 2, 4].map(Uuid::from_u128));
+    }
 }

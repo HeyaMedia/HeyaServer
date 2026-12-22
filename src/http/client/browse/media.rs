@@ -11,6 +11,7 @@ struct MediaShelf {
 
 #[derive(Serialize, JsonSchema)]
 struct MediaDestination {
+    #[schemars(extend("const" = "library"))]
     view: &'static str,
     group: &'static str,
     sort: &'static str,
@@ -30,86 +31,333 @@ pub(super) struct Music {
     sections: Vec<MediaShelf>,
 }
 
+const MUSIC_PREVIEW: i64 = 16;
+
+#[derive(Clone, Copy)]
+pub(super) enum MusicAlbumShelf {
+    LatestReleases,
+    RecentlyAdded,
+    RecentlyPlayed,
+}
+
+impl MusicAlbumShelf {
+    /// The shelf whose order an album library `sort` names. Recently added uses the plain `added` sort.
+    pub(super) fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "latest_releases" => Some(Self::LatestReleases),
+            "recently_played" => Some(Self::RecentlyPlayed),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::LatestReleases => ("latest_releases", "Latest releases"),
+            Self::RecentlyAdded => ("releases", "Recently added"),
+            Self::RecentlyPlayed => ("recently_played", "Recently played"),
+        }
+    }
+
+    async fn read(
+        self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        offset: i64,
+        limit: i64,
+    ) -> sqlx::Result<(Vec<Uuid>, i64)> {
+        match self {
+            Self::LatestReleases => {
+                sqlx::query_as(
+                    "WITH albums AS (
+                    SELECT album.id,album.release_date,album.year FROM entities album
+                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
+                    WHERE album.library_id=ANY($1) AND album.kind='album' AND album.available
+                 ) SELECT ARRAY(SELECT id FROM albums
+                      ORDER BY release_date DESC NULLS LAST,year DESC NULLS LAST,id
+                      LIMIT $2 OFFSET $3), (SELECT count(*) FROM albums)",
+                )
+                .bind(libs)
+                .bind(limit)
+                .bind(offset)
+                .fetch_one(pool)
+                .await
+            }
+            Self::RecentlyAdded => {
+                sqlx::query_as(
+                    "WITH albums AS (
+                    SELECT album.id,album.added_at FROM entities album
+                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
+                    WHERE album.library_id=ANY($1) AND album.kind='album' AND album.available
+                 ) SELECT ARRAY(SELECT id FROM albums ORDER BY added_at DESC,id DESC
+                      LIMIT $2 OFFSET $3), (SELECT count(*) FROM albums)",
+                )
+                .bind(libs)
+                .bind(limit)
+                .bind(offset)
+                .fetch_one(pool)
+                .await
+            }
+            Self::RecentlyPlayed => {
+                sqlx::query_as(
+                    "WITH albums AS (
+                    SELECT album.id,max(p.last_played_at) AS played FROM entity_progress p
+                    JOIN entities track ON track.id=p.entity_id AND track.available
+                    JOIN entities album ON album.id=track.parent_id AND album.available
+                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
+                    WHERE p.account_id=$1 AND p.position_unit='ms' AND p.last_played_at IS NOT NULL
+                      AND track.library_id=ANY($2) AND track.kind='track'
+                    GROUP BY album.id
+                 ) SELECT ARRAY(SELECT id FROM albums ORDER BY played DESC,id
+                      LIMIT $3 OFFSET $4), (SELECT count(*) FROM albums)",
+                )
+                .bind(user)
+                .bind(libs)
+                .bind(limit)
+                .bind(offset)
+                .fetch_one(pool)
+                .await
+            }
+        }
+    }
+}
+
+/// The account's most played artists and their count.
+async fn played_artists(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<(Vec<Uuid>, i64)> {
+    sqlx::query_as(concat!(
+        "WITH viewer AS (SELECT $1::uuid AS account_id), listens AS (",
+        include_str!("../music_counts.sql"),
+        "), artists AS (
+            SELECT b.id,l.plays FROM listens l JOIN entities b ON b.id=l.id
+            WHERE b.available AND b.kind='artist' AND b.library_id=ANY($2) AND l.plays>0
+         ) SELECT ARRAY(SELECT id FROM artists ORDER BY plays DESC,id DESC
+              LIMIT $3 OFFSET $4), (SELECT count(*) FROM artists)",
+    ))
+    .bind(user)
+    .bind(libs)
+    .bind(limit)
+    .bind(offset)
+    .fetch_one(pool)
+    .await
+}
+
+/// The newest artists. They fill the artist shelf until the account has played one.
+async fn recent_artists(
+    pool: &PgPool,
+    libs: &[Uuid],
+    hidden: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM entities WHERE available AND kind='artist' AND library_id=ANY($1)
+           AND id<>ALL($2) ORDER BY added_at DESC,id DESC LIMIT $3 OFFSET $4",
+    )
+    .bind(libs)
+    .bind(hidden)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
 impl Page {
-    pub(super) async fn music(
-        &mut self, pool: &PgPool, user: Uuid, libs: &[Uuid], f: &Browse,
+    async fn music_album_preview(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        library_id: Option<Uuid>,
+        shelf: MusicAlbumShelf,
+    ) -> Result<Option<MediaShelf>, ApiError> {
+        let (ids, total) = shelf.read(pool, user, libs, 0, MUSIC_PREVIEW).await?;
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let (key, title) = shelf.label();
+        self.put(key, ids);
+        Ok(Some(MediaShelf {
+            title,
+            shelf: key,
+            total,
+            more: MediaDestination {
+                view: "library",
+                group: "albums",
+                sort: match shelf {
+                    MusicAlbumShelf::RecentlyAdded => "added",
+                    _ => key,
+                },
+                library_id,
+            },
+        }))
+    }
+
+    pub(super) async fn music_album_section(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+        shelf: MusicAlbumShelf,
     ) -> Result<(), ApiError> {
+        if f.after.is_some() {
+            return Err(invalid());
+        }
+        self.revision = Some(fingerprint(pool, user).await?);
+        let (limit, offset, take) = section_window(f);
+        let (ids, total) = shelf.read(pool, user, libs, offset, take).await?;
+        self.section_page(f, limit, total, ids);
+        Ok(())
+    }
+
+    /// One page of the artist shelf, in the order the Music page shows it.
+    async fn music_artist_section(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+    ) -> Result<(), ApiError> {
+        if f.after.is_some() {
+            return Err(invalid());
+        }
+        self.revision = Some(fingerprint(pool, user).await?);
+        let (limit, offset, take) = section_window(f);
+        let (mut ids, mut total) = played_artists(pool, user, libs, offset, take).await?;
+        if total == 0 {
+            let hidden = f.copies.hidden();
+            ids = recent_artists(pool, libs, hidden, offset, take).await?;
+            total = sqlx::query_scalar(
+                "SELECT count(*) FROM entities WHERE available AND kind='artist'
+                   AND library_id=ANY($1) AND id<>ALL($2)",
+            )
+            .bind(libs)
+            .bind(hidden)
+            .fetch_one(pool)
+            .await?;
+        }
+        self.section_page(f, limit, total, ids);
+        Ok(())
+    }
+
+    pub(super) async fn music(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+    ) -> Result<(), ApiError> {
+        if let Some(key) = &f.section {
+            let shelf = match key.as_str() {
+                "artists" => return self.music_artist_section(pool, user, libs, f).await,
+                "releases" => MusicAlbumShelf::RecentlyAdded,
+                key => MusicAlbumShelf::from_key(key).ok_or_else(invalid)?,
+            };
+            return self.music_album_section(pool, user, libs, f, shelf).await;
+        }
+        self.revision = Some(fingerprint(pool, user).await?);
         let (artists, albums, songs): (i64, i64, i64) = sqlx::query_as(
             "SELECT count(*) FILTER (WHERE kind='artist'),count(*) FILTER (WHERE kind='album'),
                     count(*) FILTER (WHERE kind='track')
-             FROM browse_item WHERE library_id=ANY($1) AND kind IN ('artist','album','track')",
-        ).bind(libs).fetch_one(pool).await?;
+             FROM entities WHERE available AND library_id=ANY($1) AND kind IN ('artist','album','track')
+               AND id<>ALL($2)",
+        )
+        .bind(libs)
+        .bind(f.copies.hidden())
+        .fetch_one(pool)
+        .await?;
         let (top_genre, genre_artists) = sqlx::query_as::<_, (String, i64)>(
-            "SELECT genre,count(DISTINCT b.id) n FROM browse_item b CROSS JOIN unnest(b.genres) AS genre
-             WHERE library_id=ANY($1) AND kind='artist' AND genre<>'' GROUP BY genre
-             ORDER BY n DESC,genre LIMIT 1",
-        ).bind(libs).fetch_optional(pool).await?.unzip();
+            "SELECT g.value,count(DISTINCT b.id) n FROM entities b
+             JOIN entities_details g ON g.entity_id=b.id AND g.key='genre'
+             WHERE b.available AND b.library_id=ANY($1) AND b.kind='artist' AND b.id<>ALL($2)
+             GROUP BY g.value ORDER BY n DESC,g.value LIMIT 1",
+        )
+        .bind(libs)
+        .bind(f.copies.hidden())
+        .fetch_optional(pool)
+        .await?
+        .unzip();
         let shuffle: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM browse_item t JOIN media_source s ON s.item_id=t.id
-             JOIN library_file file ON file.id=s.file_id
-             WHERE t.library_id=ANY($1) AND t.kind='track' AND file.missing_since IS NULL
-               AND NOT file.retired AND NOT (file.probe ? 'error')
-               AND file.probe->>'encrypted' IS DISTINCT FROM 'true')",
-        ).bind(libs).fetch_one(pool).await?;
+            "SELECT EXISTS(SELECT FROM entities t JOIN entity_files s ON s.entity_id=t.id
+             JOIN library_files file ON file.id=s.file_id
+             WHERE t.available AND t.library_id=ANY($1) AND t.kind='track' AND file.status='ok')",
+        )
+        .bind(libs)
+        .fetch_one(pool)
+        .await?;
         let radio_seed = sqlx::query_scalar(
-            "SELECT t.id FROM media_progress p JOIN browse_item t ON t.id=p.item_id
-             WHERE p.account_id=$1 AND t.kind='track' AND t.library_id=ANY($2)
-               AND p.reading_state#>>'{music,last_played_at}' IS NOT NULL
-               AND EXISTS(SELECT FROM media_source s JOIN library_file file ON file.id=s.file_id
-                   WHERE s.item_id=t.id AND file.missing_since IS NULL AND NOT file.retired
-                   AND NOT (file.probe ? 'error') AND file.probe->>'encrypted' IS DISTINCT FROM 'true')
-             ORDER BY (p.reading_state#>>'{music,last_played_at}')::timestamptz DESC,t.id LIMIT 1",
-        ).bind(user).bind(libs).fetch_optional(pool).await?;
+            "SELECT t.id FROM entity_progress p JOIN entities t ON t.id=p.entity_id
+             WHERE p.account_id=$1 AND t.available AND t.kind='track' AND t.library_id=ANY($2)
+               AND p.play_count>0 AND p.last_played_at IS NOT NULL
+               AND EXISTS(SELECT FROM entity_files s JOIN library_files file ON file.id=s.file_id
+                   WHERE s.entity_id=t.id AND file.status='ok')
+             ORDER BY p.last_played_at DESC,t.id LIMIT 1",
+        )
+        .bind(user)
+        .bind(libs)
+        .fetch_optional(pool)
+        .await?;
         let mut sections = Vec::new();
         if albums > 0 {
-            self.put("releases", sqlx::query_scalar(
-                "SELECT b.id FROM browse_item b JOIN browse_item a ON a.id=b.parent_id
-                 AND a.library_id=b.library_id AND a.kind='artist'
-                 WHERE b.kind='album' AND b.library_id=ANY($1)
-                 ORDER BY b.added_at DESC,b.id DESC LIMIT 16",
-            ).bind(libs).fetch_all(pool).await?);
-            sections.push(MediaShelf {
-                title: "Recently added", shelf: "releases", total: albums,
-                more: MediaDestination { view: "library", group: "albums", sort: "added", library_id: f.library_id },
-            });
+            for shelf in [
+                MusicAlbumShelf::LatestReleases,
+                MusicAlbumShelf::RecentlyAdded,
+                MusicAlbumShelf::RecentlyPlayed,
+            ] {
+                sections.extend(
+                    self.music_album_preview(pool, user, libs, f.library_id, shelf)
+                        .await?,
+                );
+            }
         }
         if artists > 0 {
-            let ranked: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
-                "WITH viewer AS (SELECT $1::uuid AS account_id), listens AS (",
-                include_str!("../music_counts.sql"),
-                ") SELECT b.id,count(*) OVER () FROM listens l JOIN browse_item b ON b.id=l.id
-                 WHERE b.kind='artist' AND b.library_id=ANY($2) AND l.plays>0
-                 ORDER BY l.plays DESC,b.id DESC LIMIT 16",
-            )).bind(user).bind(libs).fetch_all(pool).await?;
-            let recent: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM browse_item WHERE kind='artist' AND library_id=ANY($1)
-                 ORDER BY added_at DESC,id DESC LIMIT 16",
-            ).bind(libs).fetch_all(pool).await?;
+            let (ranked, played) = played_artists(pool, user, libs, 0, MUSIC_PREVIEW).await?;
+            let recent = recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW).await?;
             let sidebar = sqlx::query_scalar(
                 "SELECT id FROM (
-                    SELECT a.id,0 AS priority,max(p.updated_at) AS played,NULL::bigint AS n
-                    FROM media_progress p JOIN browse_item t ON t.id=p.item_id
-                    JOIN browse_item b ON b.id=t.parent_id AND b.library_id=t.library_id AND b.kind='album'
-                    JOIN browse_item a ON a.id=b.parent_id AND a.library_id=t.library_id AND a.kind='artist'
-                    WHERE p.account_id=$1 AND t.kind='track' AND t.library_id=ANY($2) GROUP BY a.id
+                    SELECT a.id,0 AS priority,max(p.last_played_at) AS played,NULL::bigint AS n
+                    FROM entity_progress p JOIN entities t ON t.id=p.entity_id
+                    JOIN entities b ON b.id=t.parent_id AND b.available
+                    JOIN entities a ON a.id=b.parent_id AND a.available
+                    WHERE p.account_id=$1 AND p.last_played_at IS NOT NULL
+                      AND t.available AND t.kind='track' AND t.library_id=ANY($2) GROUP BY a.id
                     UNION ALL SELECT id,1,NULL,n FROM unnest($3::uuid[]) WITH ORDINALITY AS r(id,n)
                  ) candidates GROUP BY id ORDER BY min(priority),max(played) DESC NULLS LAST,min(n),id LIMIT 4",
             ).bind(user).bind(libs).bind(&recent).fetch_all(pool).await?;
             self.put("sidebar_artists", sidebar);
-            let (title, total, sort, ids) = if let Some((_, total)) = ranked.first() {
-                ("Most played", *total, "plays", ranked.iter().map(|r| r.0).collect())
+            let (title, total, sort, ids) = if played > 0 {
+                ("Most played", played, "plays", ranked)
             } else {
                 ("Artists", artists, "added", recent)
             };
             self.put("artists", ids);
             sections.push(MediaShelf {
-                title, shelf: "artists", total,
-                more: MediaDestination { view: "library", group: "music", sort, library_id: f.library_id },
+                title,
+                shelf: "artists",
+                total,
+                more: MediaDestination {
+                    view: "library",
+                    group: "music",
+                    sort,
+                    library_id: f.library_id,
+                },
             });
         }
         self.music = Some(Music {
-            artists, albums, songs, shuffle, radio_seed, top_genre,
-            genre_artists: genre_artists.unwrap_or(0), sections,
+            artists,
+            albums,
+            songs,
+            shuffle,
+            radio_seed,
+            top_genre,
+            genre_artists: genre_artists.unwrap_or(0),
+            sections,
         });
         Ok(())
     }
@@ -128,11 +376,16 @@ impl ReadingDetail {
     pub(super) fn actions(&mut self, item: &Item) {
         let active = item.watch_state.as_deref() == Some("in_progress");
         let finished = item.finished == Some(true);
-        self.restart = item.kind == "audiobook" && item.playable == Some(true) && (active || finished);
+        self.restart =
+            item.kind == "audiobook" && item.playable == Some(true) && (active || finished);
         self.primary = match &item.next {
-            Some(progress::NextItem::Chapter(chapter)) => {
-                Some(if chapter.position > 0 { "resume" } else if finished { "replay" } else { "play" })
-            }
+            Some(progress::NextItem::Chapter(chapter)) => Some(if chapter.position > 0 {
+                "resume"
+            } else if finished {
+                "replay"
+            } else {
+                "play"
+            }),
             _ if item.display.has_reader() => Some(if active { "continue" } else { "read" }),
             _ => None,
         };
@@ -141,25 +394,44 @@ impl ReadingDetail {
 
 impl Page {
     pub(super) async fn reading_shelf(
-        &mut self, pool: &PgPool, libs: &[Uuid], f: &Browse, id: Uuid, kind: &str,
+        &mut self,
+        pool: &PgPool,
+        libs: &[Uuid],
+        f: &Browse,
+        id: Uuid,
+        kind: &str,
     ) -> Result<(), ApiError> {
-        let (title, group) = if kind == "book" { ("More books", "books") }
-            else { ("More audiobooks", "audiobooks") };
+        let (title, group) = if kind == "book" {
+            ("More books", "books")
+        } else {
+            ("More audiobooks", "audiobooks")
+        };
         let (total, ids): (i64, Vec<Uuid>) = sqlx::query_as(
             "WITH others AS NOT MATERIALIZED (
-                SELECT id,added_at FROM browse_item WHERE library_id=ANY($1) AND kind=$2 AND id<>$3
+                SELECT id,added_at FROM entities WHERE available AND library_id=ANY($1) AND kind=$2 AND id<>$3
              ) SELECT count(*),ARRAY(SELECT id FROM others ORDER BY added_at DESC,id DESC LIMIT 12) FROM others",
         ).bind(libs).bind(kind).bind(id).fetch_one(pool).await?;
         let mut sections = Vec::new();
         if total > 0 {
             self.put("more_reading", ids);
             sections.push(MediaShelf {
-                shelf: "more_reading", title, total,
-                more: MediaDestination { view: "library", group, sort: "added", library_id: f.library_id },
+                shelf: "more_reading",
+                title,
+                total,
+                more: MediaDestination {
+                    view: "library",
+                    group,
+                    sort: "added",
+                    library_id: f.library_id,
+                },
             });
         }
         self.reading = Some(ReadingDetail {
-            item_id: id, library_total: total + 1, primary: None, restart: false, sections,
+            item_id: id,
+            library_total: total + 1,
+            primary: None,
+            restart: false,
+            sections,
         });
         Ok(())
     }

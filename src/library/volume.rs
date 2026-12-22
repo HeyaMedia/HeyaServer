@@ -1,0 +1,849 @@
+//! Library storage. Every read of a library file goes through a volume.
+//! Heya's own files live in `crate::storage`, never here.
+mod local;
+mod loopback;
+pub(crate) mod paths;
+mod share;
+
+use std::{
+    ffi::{OsStr, OsString},
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, LazyLock},
+    task::{Context, Poll, ready},
+};
+
+use axum::body::Bytes;
+use futures_util::{
+    StreamExt,
+    future::BoxFuture,
+    stream::{self, BoxStream},
+};
+use sqlx::PgExecutor;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, ReadBuf};
+use tokio_util::sync::ReusableBoxFuture;
+use uuid::Uuid;
+
+pub(crate) use crate::smb::Purpose;
+pub(crate) use local::Local;
+
+/// Where a library keeps its files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub(crate) enum Storage {
+    Local,
+    /// A directory within an SMB share.
+    Smb,
+}
+
+/// One configured folder. A file's stored path is relative to this folder.
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct Root {
+    pub(crate) id: Uuid,
+    pub(crate) library_id: Uuid,
+    pub(crate) storage: Storage,
+    /// An absolute local path or a path within an SMB share.
+    pub(crate) root_path: String,
+}
+
+macro_rules! root_query {
+    ($filter:literal) => {
+        concat!(
+            "SELECT p.id,p.library_id,p.path AS root_path,
+            CASE c.value WHEN 'file' THEN 'local' ELSE c.value END AS storage
+            FROM library_paths p JOIN libraries l ON l.id=p.library_id
+            JOIN libraries_config c ON c.library_id=p.library_id
+                AND c.library_path_id=p.id AND c.key='share_type'
+            WHERE l.removed_at IS NULL AND ",
+            $filter,
+        )
+    };
+}
+
+impl Root {
+    pub(crate) async fn load(db: impl PgExecutor<'_>, path_id: Uuid) -> anyhow::Result<Self> {
+        Ok(sqlx::query_as(root_query!("p.id=$1"))
+            .bind(path_id)
+            .fetch_one(db)
+            .await?)
+    }
+
+    pub(crate) async fn for_library(
+        db: impl PgExecutor<'_>,
+        library_id: Uuid,
+    ) -> anyhow::Result<Vec<Self>> {
+        Ok(sqlx::query_as(root_query!("p.library_id=$1 ORDER BY p.id"))
+            .bind(library_id)
+            .fetch_all(db)
+            .await?)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Error {
+    NotFound(io::Error),
+    /// Offline, disconnected or busy. Retry later.
+    Unreachable(io::Error),
+    /// A link resolves outside the library and its link root.
+    Outside,
+    /// The file differs from the scanned observation or changed while open.
+    Changed,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound(_) => "library file not found",
+            Self::Unreachable(_) => "library root unreachable",
+            Self::Outside => "outside library",
+            Self::Changed => "file changed",
+            Self::Io(_) => "library storage error",
+        })
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotFound(error) | Self::Unreachable(error) | Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+fn outage(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        WouldBlock
+            | TimedOut
+            | NotConnected
+            | ConnectionReset
+            | ConnectionAborted
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+    )
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::NotFound(error),
+            kind if outage(kind) => Self::Unreachable(error),
+            _ => Self::Io(error),
+        }
+    }
+}
+
+impl From<Error> for io::Error {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::NotFound(error) | Error::Unreachable(error) | Error::Io(error) => error,
+            error => io::Error::other(error),
+        }
+    }
+}
+
+/// The name disappeared or the file changed underneath. Outages never count.
+pub(crate) fn changed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<Error>(),
+            Some(Error::NotFound(_) | Error::Changed)
+        ) || cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+/// Storage is temporarily unavailable and the same read can succeed later.
+pub(crate) fn unreachable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<Error>(), Some(Error::Unreachable(_)))
+            || cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| outage(e.kind()))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    File,
+    Directory,
+    /// Symlinks and reparse points.
+    Symlink,
+    Other,
+}
+
+/// Times are nanoseconds since the Unix epoch. `file_id` and `device` are
+/// stable identifiers when the storage has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stat {
+    pub(crate) kind: Kind,
+    pub(crate) size: u64,
+    pub(crate) modified_ns: i64,
+    pub(crate) changed_ns: Option<i64>,
+    pub(crate) created_ns: Option<i64>,
+    pub(crate) file_id: Option<u64>,
+    pub(crate) device: Option<u64>,
+}
+
+/// A directory entry. Network listings carry attributes. Local ones only the type.
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    pub(crate) name: OsString,
+    pub(crate) kind: Kind,
+    pub(crate) stat: Option<Stat>,
+}
+
+/// Opaque values. `stable` survives content changes and `generation`
+/// changes with the root directory.
+pub(crate) struct Identity {
+    pub(crate) stable: String,
+    pub(crate) generation: String,
+}
+
+/// An open handle and the attributes of the file it opened.
+pub(crate) type Opened = (Arc<dyn Handle>, Stat);
+
+/// Network storage. `crate::smb` implements this for a share. Paths are
+/// relative to the library root.
+pub(crate) trait Remote: Send + Sync {
+    /// The complete listing with attributes. Fetch it in batches.
+    fn list<'a>(&'a self, dir: &'a Path) -> BoxFuture<'a, Result<Vec<Entry>, Error>>;
+    /// Stat a name without following a final link.
+    fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat, Error>>;
+    fn open<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Opened, Error>>;
+    /// The observed version of a file or directory. Use only attributes the
+    /// server maintains, and the path when it has no file ID.
+    fn stamp(&self, path: &Path, stat: &Stat) -> String;
+    fn object_key(&self, stat: &Stat) -> Option<String>;
+    fn identity(&self) -> BoxFuture<'_, Result<Identity, Error>>;
+}
+
+/// An open file. Reads at different offsets may run concurrently.
+pub(crate) trait Handle: Send + Sync {
+    /// Up to `len` bytes. Fewer only at the end of the file.
+    fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, Result<Bytes, Error>>;
+}
+
+// Read local libraries as network storage to test those paths.
+static REMOTE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("HEYA_LIBRARY_TEST_REMOTE").is_some_and(|v| v == "1"));
+
+/// An opened library root. Paths are relative to it.
+#[derive(Clone)]
+pub(crate) enum Volume {
+    Local(Arc<Local>),
+    Remote(Arc<dyn Remote>),
+}
+
+// Reuse the scanner's connection while holding a library lock. Playback
+// borrows its own connection only when the file is on a share.
+pub(crate) enum Access<'a> {
+    Pool(&'a sqlx::PgPool),
+    Connection(&'a mut sqlx::PgConnection),
+}
+
+impl<'a> From<&'a sqlx::PgPool> for Access<'a> {
+    fn from(pool: &'a sqlx::PgPool) -> Self {
+        Self::Pool(pool)
+    }
+}
+
+impl<'a> From<&'a mut sqlx::PgConnection> for Access<'a> {
+    fn from(conn: &'a mut sqlx::PgConnection) -> Self {
+        Self::Connection(conn)
+    }
+}
+
+impl Volume {
+    /// SMB roots load the configuration and credential for their own path.
+    /// Scan connections are independent of playback connections.
+    pub(crate) async fn open<'a>(
+        db: impl Into<Access<'a>>,
+        root: &Root,
+        purpose: Purpose,
+    ) -> Result<Self, Error> {
+        match root.storage {
+            Storage::Local => Ok(Self::local(&root.root_path, None)),
+            Storage::Smb => {
+                let mut borrowed;
+                let conn = match db.into() {
+                    Access::Connection(conn) => conn,
+                    Access::Pool(pool) => {
+                        borrowed = pool.acquire().await.map_err(io::Error::other)?;
+                        &mut *borrowed
+                    }
+                };
+                Ok(Self::Remote(Arc::new(
+                    share::Share::open(conn, root, purpose).await?,
+                )))
+            }
+        }
+    }
+
+    pub(crate) async fn for_path(
+        db: &sqlx::PgPool,
+        path_id: Uuid,
+        purpose: Purpose,
+    ) -> Result<Self, Error> {
+        let root = Root::load(db, path_id).await.map_err(|error| {
+            if matches!(
+                error.downcast_ref::<sqlx::Error>(),
+                Some(sqlx::Error::RowNotFound)
+            ) {
+                Error::NotFound(io::Error::from(io::ErrorKind::NotFound))
+            } else {
+                Error::Io(io::Error::other(error))
+            }
+        })?;
+        Self::open(db, &root, purpose).await
+    }
+
+    pub(crate) fn local(root: &str, link_root: Option<&str>) -> Self {
+        let local = Arc::new(Local::new(root.into(), link_root.map(PathBuf::from)));
+        if *REMOTE {
+            Self::Remote(local)
+        } else {
+            Self::Local(local)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(root: &Path) -> Self {
+        Self::Remote(Arc::new(Local::fixture(root)))
+    }
+
+    /// A file outside any library, for operator commands.
+    pub(crate) async fn open_path(path: &Path) -> Result<File, Error> {
+        let path = tokio::fs::canonicalize(path).await?;
+        let (Some(root), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Error::Outside);
+        };
+        let volume = Self::Local(Arc::new(Local::new(root.to_owned(), None)));
+        let name = Path::new(name);
+        let stat = volume.stat(name).await?;
+        volume.checked(name, &volume.stamp(&path, &stat)).await
+    }
+
+    /// Local trees are walked in place, with links resolved under the link root.
+    /// Network storage is listed directory by directory with resumable checkpoints.
+    pub(crate) fn native(&self) -> Option<&Arc<Local>> {
+        match self {
+            Self::Local(local) => Some(local),
+            Self::Remote(_) => None,
+        }
+    }
+
+    pub(crate) async fn list(&self, dir: &Path) -> Result<Vec<Entry>, Error> {
+        match self {
+            Self::Local(local) => local.list(dir).await,
+            Self::Remote(remote) => remote.list(dir).await,
+        }
+    }
+
+    /// Stat a name without following a final link.
+    pub(crate) async fn stat(&self, path: &Path) -> Result<Stat, Error> {
+        match self {
+            Self::Local(local) => local.stat(path).await,
+            Self::Remote(remote) => remote.stat(path).await,
+        }
+    }
+
+    /// The observed version of a file or directory, independent of its library.
+    pub(crate) fn stamp(&self, path: &Path, stat: &Stat) -> String {
+        match self {
+            Self::Local(local) => local.stamp(path, stat),
+            Self::Remote(remote) => remote.stamp(path, stat),
+        }
+    }
+
+    /// The identity of a directory entry. Several entries can link to one target.
+    pub(crate) fn object_key(&self, stat: &Stat) -> Option<String> {
+        match self {
+            Self::Local(_) => Local::object_key(stat),
+            Self::Remote(remote) => remote.object_key(stat),
+        }
+    }
+
+    pub(crate) async fn identity(&self) -> Result<Identity, Error> {
+        match self {
+            Self::Local(local) => local.identity().await,
+            Self::Remote(remote) => remote.identity().await,
+        }
+    }
+
+    /// Open a file and confirm that it still matches the scanned stamp.
+    pub(crate) async fn checked(&self, path: &Path, stamp: &str) -> Result<File, Error> {
+        let (reader, target, stat) = match self {
+            Self::Local(local) => {
+                let (file, target, stat) = local.open(path).await?;
+                (Reader::Local(tokio::fs::File::from_std(file)), target, stat)
+            }
+            Self::Remote(remote) => {
+                let (handle, stat) = remote.open(path).await?;
+                let reader = Reader::Ranged(Ranged::new(handle, stat.size));
+                (reader, path.to_owned(), stat)
+            }
+        };
+        if stat.kind != Kind::File || self.stamp(&target, &stat) != stamp {
+            return Err(Error::Changed);
+        }
+        Ok(File {
+            volume: self.clone(),
+            path: path.to_owned(),
+            target,
+            stamp: stamp.to_owned(),
+            size: stat.size,
+            reader,
+        })
+    }
+}
+
+const CHUNK: usize = 256 << 10;
+
+/// Sequential reads and seeks over `read_at`, one chunk ahead.
+pub(crate) struct Ranged {
+    handle: Arc<dyn Handle>,
+    size: u64,
+    position: u64,
+    start: u64,
+    buffer: Bytes,
+    pending: Option<(u64, ReusableBoxFuture<'static, Result<Bytes, Error>>)>,
+}
+
+impl Ranged {
+    fn new(handle: Arc<dyn Handle>, size: u64) -> Self {
+        Self {
+            handle,
+            size,
+            position: 0,
+            start: 0,
+            buffer: Bytes::new(),
+            pending: None,
+        }
+    }
+}
+
+fn seek(position: u64, size: u64, to: SeekFrom) -> io::Result<u64> {
+    match to {
+        SeekFrom::Start(n) => Some(n),
+        SeekFrom::End(n) => size.checked_add_signed(n),
+        SeekFrom::Current(n) => position.checked_add_signed(n),
+    }
+    .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+impl AsyncRead for Ranged {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.position >= this.start && this.position - this.start < this.buffer.len() as u64
+            {
+                let at = (this.position - this.start) as usize;
+                let n = buf.remaining().min(this.buffer.len() - at);
+                buf.put_slice(&this.buffer[at..at + n]);
+                this.position += n as u64;
+                return Poll::Ready(Ok(()));
+            }
+            if this.position >= this.size || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let (at, bytes) = match &mut this.pending {
+                Some((at, read)) => (*at, ready!(read.poll(cx))),
+                None => {
+                    let (handle, at) = (this.handle.clone(), this.position);
+                    let len = CHUNK.min(usize::try_from(this.size - at).unwrap_or(CHUNK));
+                    let read = ReusableBoxFuture::new(async move { handle.read_at(at, len).await });
+                    this.pending = Some((at, read));
+                    continue;
+                }
+            };
+            this.pending = None;
+            this.buffer = bytes?;
+            this.start = at;
+            if this.buffer.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+
+impl AsyncSeek for Ranged {
+    fn start_seek(self: Pin<&mut Self>, to: SeekFrom) -> io::Result<()> {
+        let this = self.get_mut();
+        this.position = seek(this.position, this.size, to)?;
+        Ok(())
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Poll::Ready(Ok(self.position))
+    }
+}
+
+/// An async handle with random access.
+pub(crate) enum Reader {
+    Local(tokio::fs::File),
+    Ranged(Ranged),
+}
+
+impl AsyncRead for Reader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Local(file) => Pin::new(file).poll_read(cx, buf),
+            Self::Ranged(reader) => Pin::new(reader).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncSeek for Reader {
+    fn start_seek(self: Pin<&mut Self>, to: SeekFrom) -> io::Result<()> {
+        match self.get_mut() {
+            Self::Local(file) => Pin::new(file).start_seek(to),
+            Self::Ranged(reader) => Pin::new(reader).start_seek(to),
+        }
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        match self.get_mut() {
+            Self::Local(file) => Pin::new(file).poll_complete(cx),
+            Self::Ranged(reader) => Pin::new(reader).poll_complete(cx),
+        }
+    }
+}
+
+/// A checked library file. Reads use the handle that passed the stamp check.
+pub(crate) struct File {
+    volume: Volume,
+    path: PathBuf,
+    target: PathBuf,
+    stamp: String,
+    size: u64,
+    reader: Reader,
+}
+
+impl File {
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The resolved name. Compare it after a recheck and use it for extensions.
+    pub(crate) fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// FFmpeg and FFprobe input. Local files stay plain paths.
+    pub(crate) async fn input(&self) -> Result<MediaInput, Error> {
+        if matches!(self.reader, Reader::Local(_)) {
+            return Ok(MediaInput::Path(self.target.clone()));
+        }
+        loopback::lease(self.volume.clone(), self.path.clone(), self.stamp.clone())
+            .await
+            .map(MediaInput::Url)
+    }
+
+    /// Convert the checked handle for a synchronous parser.
+    pub(crate) async fn into_blocking(self) -> Blocking {
+        match self.reader {
+            Reader::Local(file) => Blocking::Local(file.into_std().await),
+            Reader::Ranged(reader) => Blocking::Bridged(Bridge {
+                handle: reader.handle,
+                size: reader.size,
+                position: reader.position,
+                runtime: tokio::runtime::Handle::current(),
+            }),
+        }
+    }
+
+    /// Another checked handle for a synchronous parser, at the start of the file.
+    pub(crate) async fn blocking(&self) -> Result<Blocking, Error> {
+        let file = self.volume.checked(&self.path, &self.stamp).await?;
+        Ok(file.into_blocking().await)
+    }
+
+    /// Bytes from `start`, with concurrent read-ahead on network storage.
+    pub(crate) async fn stream(
+        self,
+        start: u64,
+        len: u64,
+    ) -> io::Result<BoxStream<'static, io::Result<Bytes>>> {
+        const AHEAD: u64 = 1 << 20;
+        match self.reader {
+            Reader::Ranged(reader) => {
+                let end = start.saturating_add(len);
+                let handle = reader.handle;
+                Ok(stream::iter((start..end).step_by(AHEAD as usize))
+                    .map(move |at| {
+                        let handle = handle.clone();
+                        let n = AHEAD.min(end - at) as usize;
+                        async move {
+                            let bytes = handle.read_at(at, n).await?;
+                            if bytes.len() != n {
+                                return Err(io::ErrorKind::UnexpectedEof.into());
+                            }
+                            Ok(bytes)
+                        }
+                    })
+                    .buffered(4)
+                    .boxed())
+            }
+            Reader::Local(mut file) => {
+                file.seek(SeekFrom::Start(start)).await?;
+                Ok(tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 << 10).boxed())
+            }
+        }
+    }
+}
+
+impl AsyncRead for File {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().reader).poll_read(cx, buf)
+    }
+}
+
+impl AsyncSeek for File {
+    fn start_seek(self: Pin<&mut Self>, to: SeekFrom) -> io::Result<()> {
+        Pin::new(&mut self.get_mut().reader).start_seek(to)
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Pin::new(&mut self.get_mut().reader).poll_complete(cx)
+    }
+}
+
+/// `read_at` for a synchronous parser. It blocks on the runtime.
+pub(crate) struct Bridge {
+    handle: Arc<dyn Handle>,
+    size: u64,
+    position: u64,
+    runtime: tokio::runtime::Handle,
+}
+
+/// A synchronous reader for tag, archive and image parsers. Use it only
+/// inside `spawn_blocking`.
+pub(crate) enum Blocking {
+    Local(std::fs::File),
+    Bridged(Bridge),
+}
+
+impl Read for Blocking {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let bridge = match self {
+            Self::Local(file) => return file.read(buf),
+            Self::Bridged(bridge) => bridge,
+        };
+        if bridge.position >= bridge.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(CHUNK);
+        let bytes = bridge
+            .runtime
+            .block_on(bridge.handle.read_at(bridge.position, len))?;
+        let n = bytes.len().min(len);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        bridge.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Blocking {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Local(file) => file.seek(to),
+            Self::Bridged(bridge) => {
+                bridge.position = seek(bridge.position, bridge.size, to)?;
+                Ok(bridge.position)
+            }
+        }
+    }
+}
+
+/// How FFmpeg opens a library file: a plain local path, or a private
+/// loopback URL that stops working when the last clone drops.
+#[derive(Clone)]
+pub(crate) enum MediaInput {
+    Path(PathBuf),
+    Url(loopback::Lease),
+}
+
+impl MediaInput {
+    /// The value for `-protocol_whitelist`.
+    pub(crate) fn protocols(&self) -> &'static str {
+        match self {
+            Self::Path(_) => "file",
+            Self::Url(_) => "http,tcp",
+        }
+    }
+}
+
+impl AsRef<OsStr> for MediaInput {
+    fn as_ref(&self) -> &OsStr {
+        match self {
+            Self::Path(path) => path.as_os_str(),
+            Self::Url(lease) => OsStr::new(lease.url()),
+        }
+    }
+}
+
+/// Parse a single HTTP byte range against a known size.
+pub(crate) fn range(value: &str, size: u64) -> Option<(u64, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
+    if a.is_empty() {
+        let n = b.parse::<u64>().ok()?;
+        return (n > 0).then_some((size.saturating_sub(n), size - 1));
+    }
+    let start = a.parse::<u64>().ok()?;
+    let end = if b.is_empty() {
+        size - 1
+    } else {
+        b.parse::<u64>().ok()?.min(size - 1)
+    };
+    (start <= end).then_some((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_ranges() {
+        for (request, expected) in [
+            ("bytes=1-3", Some((1, 3))),
+            ("bytes=0-99", Some((0, 8))),
+            ("bytes=-2", Some((7, 8))),
+            ("bytes=5-", Some((5, 8))),
+            ("bytes=-0", None),
+            ("bytes=4-1", None),
+            ("bytes=9-", None),
+            ("bytes=0-1,4-5", None),
+        ] {
+            assert_eq!(range(request, 9), expected);
+        }
+        assert_eq!(range("bytes=0-", 0), None);
+    }
+
+    #[tokio::test]
+    async fn opening_a_local_root_does_not_query_the_database() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://heya@127.0.0.1:9/none").unwrap();
+        let root = Root {
+            id: Uuid::nil(),
+            library_id: Uuid::nil(),
+            storage: Storage::Local,
+            root_path: "/srv/media".into(),
+        };
+        assert!(Volume::open(&pool, &root, Purpose::Scan).await.is_ok());
+    }
+
+    async fn stamp(volume: &Volume, path: &Path) -> String {
+        volume.stamp(path, &volume.stat(path).await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn checked_network_reads_seek_reject_changes_and_serve_ranges() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let data: Vec<u8> = (0..5 * CHUNK + 17).map(|n| (n % 251) as u8).collect();
+        std::fs::write(root.join("a.mkv"), &data).unwrap();
+        let volume = Volume::fixture(&root);
+        let path = Path::new("a.mkv");
+        let stamp = stamp(&volume, path).await;
+        let mut file = volume.checked(path, &stamp).await.unwrap();
+        let mut all = Vec::new();
+        file.read_to_end(&mut all).await.unwrap();
+        assert_eq!((all == data, file.size()), (true, data.len() as u64));
+        file.seek(SeekFrom::Start(CHUNK as u64 - 3)).await.unwrap();
+        let mut window = [0; 9];
+        file.read_exact(&mut window).await.unwrap();
+        assert_eq!(window, data[CHUNK - 3..CHUNK + 6]);
+        let mut blocking = file.blocking().await.unwrap();
+        let tail = tokio::task::spawn_blocking(move || {
+            let mut tail = Vec::new();
+            blocking.seek(SeekFrom::End(-20)).unwrap();
+            blocking.read_to_end(&mut tail).unwrap();
+            tail
+        })
+        .await
+        .unwrap();
+        assert_eq!(tail, data[data.len() - 20..]);
+        let input = file.input().await.unwrap();
+        assert_eq!(input.protocols(), "http,tcp");
+        let url = AsRef::<OsStr>::as_ref(&input).to_str().unwrap().to_owned();
+        assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/a.mkv"));
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header("range", "bytes=10-19")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.bytes().await.unwrap(), data[10..20]);
+        let parts: Vec<_> = file
+            .stream(5, (1 << 20) + 100)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<io::Result<_>>()
+            .unwrap();
+        assert_eq!(parts.concat(), data[5..(1 << 20) + 105]);
+        drop(input);
+        let gone = reqwest::get(&url).await.unwrap();
+        assert_eq!(gone.status(), 404);
+        std::fs::write(root.join("a.mkv"), b"changed").unwrap();
+        assert!(matches!(
+            volume.checked(path, &stamp).await,
+            Err(Error::Changed)
+        ));
+        assert!(matches!(
+            volume.checked(Path::new("b.mkv"), &stamp).await,
+            Err(Error::NotFound(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_links_stay_inside_the_allowed_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_path = outside.path().canonicalize().unwrap();
+        std::fs::write(outside_path.join("b.mkv"), b"b").unwrap();
+        std::os::unix::fs::symlink(outside_path.join("b.mkv"), root.join("b.mkv")).unwrap();
+        let root_text = root.to_str().unwrap();
+        let volume = Volume::local(root_text, None);
+        let path = Path::new("b.mkv");
+        assert!(matches!(
+            volume.checked(path, "").await,
+            Err(Error::Outside)
+        ));
+        let linked = Volume::local(root_text, outside_path.to_str());
+        let target = outside_path.join("b.mkv");
+        let stat = linked.stat(Path::new("")).await.unwrap();
+        assert_eq!(stat.kind, Kind::Directory);
+        let meta = std::fs::metadata(&target).unwrap();
+        let stamp = linked.stamp(&target, &local::stat(&meta).unwrap());
+        let file = linked.checked(path, &stamp).await.unwrap();
+        assert_eq!(file.target(), target);
+        assert!(matches!(file.input().await.unwrap(), MediaInput::Path(p) if p == target));
+    }
+}

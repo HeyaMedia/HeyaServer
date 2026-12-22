@@ -1,8 +1,7 @@
-//! Short-lived undo for account-owned episode progress. The server stores
-//! the prior positions. A token can only affect the original account and scope.
+//! Short-lived typed undo for account-owned progress.
 use super::{
     ApiError,
-    client::{Identity, Session, hidden, reading},
+    client::{Identity, Session, reading},
 };
 use axum::{
     Json,
@@ -17,15 +16,6 @@ use uuid::Uuid;
 pub(super) enum Scope {
     Catalog,
     Podcast,
-}
-
-impl Scope {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Catalog => "catalog",
-            Self::Podcast => "podcast",
-        }
-    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -58,11 +48,13 @@ pub(super) async fn is_audiobook(
     item: Uuid,
 ) -> Result<bool, ApiError> {
     Ok(sqlx::query_scalar(
-        "SELECT i.kind='audiobook' FROM media_item i
-        JOIN library_access a USING(library_id) WHERE i.id=$1 AND a.account_id=$2 AND i.available",
+        "SELECT e.kind = 'audiobook' FROM entities e
+         JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+         JOIN library_access g ON g.library_id=l.id
+         WHERE g.account_id=$1 AND e.id=$2 AND e.available",
     )
-    .bind(item)
     .bind(account)
+    .bind(item)
     .fetch_one(pool)
     .await?)
 }
@@ -74,68 +66,64 @@ async fn begin(
     scope: Scope,
 ) -> Result<Transaction<'_, Postgres>, ApiError> {
     let mut tx = pool.begin().await?;
-    // Serialize bulk edits and restores for this account, including when a
-    // show and one of its seasons overlap. A player can still report progress.
-    let check = match scope {
-        Scope::Catalog => "SELECT a.id FROM account a JOIN library_access g ON g.account_id=a.id
-            JOIN browse_item b ON b.library_id=g.library_id
-            WHERE a.id=$1 AND a.enabled AND b.id=$2 AND b.kind IN ('movie','episode','season','tv','anime')
-            FOR UPDATE OF a FOR SHARE OF g",
-        Scope::Podcast => "SELECT a.id FROM account a JOIN listen_podcast p ON p.account_id=a.id
-            WHERE a.id=$1 AND a.enabled AND p.id=$2 FOR UPDATE OF a,p",
-    };
-    sqlx::query_scalar::<_, Uuid>(check)
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM accounts WHERE id=$1 AND NOT disabled FOR UPDATE",
+    )
+    .bind(account)
+    .fetch_one(&mut *tx)
+    .await?;
+    if matches!(scope, Scope::Catalog) {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT e.id FROM entities e JOIN libraries l ON l.id=e.library_id
+             JOIN library_access g ON g.library_id=l.id
+             WHERE g.account_id=$1 AND e.id=$2 AND l.removed_at IS NULL AND e.available
+               AND e.kind IN ('movie','episode','season','series') FOR SHARE OF g",
+        )
         .bind(account)
         .bind(target)
         .fetch_one(&mut *tx)
         .await?;
+    }
     Ok(tx)
 }
 
 macro_rules! targets {
     () => {
-        "root AS (SELECT id,kind,library_id FROM browse_item WHERE id=$2),
+        "root AS (SELECT id,kind,library_id FROM entities WHERE id=$2),
          targets AS (
            SELECT id FROM root WHERE kind IN ('movie','episode')
            UNION ALL
-           SELECT e.id FROM root r JOIN browse_item s ON s.kind='season' AND s.library_id=r.library_id
-             AND ((r.kind='season' AND s.id=r.id) OR (r.kind IN ('tv','anime') AND s.parent_id=r.id))
-           JOIN browse_item e ON e.parent_id=s.id AND e.kind='episode' AND e.library_id=r.library_id
+           SELECT e.id FROM root r JOIN entities s ON s.kind='season' AND s.library_id=r.library_id
+             AND ((r.kind='season' AND s.id=r.id) OR (r.kind='series' AND s.parent_id=r.id))
+           JOIN entities e ON e.parent_id=s.id AND e.kind='episode' AND e.library_id=r.library_id
+           WHERE e.available
          )"
     };
 }
 
-macro_rules! receipt {
-    () => {
-        "INSERT INTO progress_undo AS prior(account_id,scope,target,entries,applied_at)
-         SELECT $1,$4,$2,jsonb_agg(snapshot),statement_timestamp() FROM changed HAVING count(*)>0
-         ON CONFLICT(account_id,scope,target) DO UPDATE SET
-            token=excluded.token,entries=excluded.entries,applied_at=excluded.applied_at
-         RETURNING jsonb_array_length(entries)::bigint AS changed,token AS undo"
-    };
-}
-
-// PostgreSQL 18 returns the row as it was immediately before each write.
-// This avoids taking a stale snapshot while another device is playing.
-const MARK_VIDEO:&str=concat!("WITH ",targets!(),", changed AS (
-    INSERT INTO media_progress AS p(account_id,item_id,position,unit,finished,updated_at,shelf_changed_at)
-    SELECT $1,t.id,0,'ms',$3,statement_timestamp(),statement_timestamp()
-    FROM targets t LEFT JOIN media_progress m ON m.item_id=t.id AND m.account_id=$1
-    WHERE m.item_id IS NOT NULL OR $3
+const MARK_VIDEO: &str = concat!("WITH ", targets!(), ", changed AS (
+    INSERT INTO entity_progress AS p(account_id,entity_id,position,position_unit,finished,
+             updated_at,shelf_changed_at,undo_token,undo_expires_at,undo_root_id)
+    SELECT $1,t.id,0,'ms',$3,statement_timestamp(),statement_timestamp(),$4,
+             statement_timestamp()+interval '10 minutes',$2
+    FROM targets t LEFT JOIN entity_progress m ON m.entity_id=t.id AND m.account_id=$1
+    WHERE m.entity_id IS NOT NULL OR $3
     ORDER BY t.id
-    ON CONFLICT (account_id,item_id) DO UPDATE SET position=0,unit='ms',finished=$3,
-      updated_at=excluded.updated_at,continue_hidden=false,shelf_changed_at=excluded.shelf_changed_at
-    WHERE p.updated_at<=excluded.updated_at AND (p.finished<>$3 OR (NOT $3 AND p.position>0))
-    RETURNING jsonb_build_object('id',new.item_id,'ms',old.position,'done',old.finished,
-        'hidden',old.continue_hidden,'stamp',old.updated_at) AS snapshot
-) ",receipt!());
-
-const MARK_SHOW:&str=concat!("WITH changed AS (
-    UPDATE listen_episode SET position_ms=0,finished=$3,progress_at=statement_timestamp()
-    WHERE podcast_id=$2 AND (finished<>$3 OR (NOT $3 AND position_ms>0))
-      AND (progress_at IS NULL OR progress_at<=statement_timestamp())
-    RETURNING jsonb_build_object('id',new.id,'ms',old.position_ms,'done',old.finished,'stamp',old.progress_at) AS snapshot
-) ",receipt!());
+    ON CONFLICT (account_id,entity_id) DO UPDATE SET
+      previous_position=p.position, previous_position_unit=p.position_unit,
+      previous_finished=p.finished, previous_play_count=p.play_count,
+      previous_last_played_at=p.last_played_at, previous_preferred_file_id=p.preferred_file_id,
+      previous_continue_hidden=p.continue_hidden, previous_reading_file_id=p.reading_file_id,
+      previous_reading_spine_item=p.reading_spine_item, previous_reading_page=p.reading_page,
+      previous_reading_progression=p.reading_progression,
+      previous_audiobook_chapter_id=p.audiobook_chapter_id, previous_position_unknown=p.position_unknown,
+      position=0, position_unit='ms', finished=$3, position_unknown=false, continue_hidden=false,
+      updated_at=excluded.updated_at, shelf_changed_at=excluded.shelf_changed_at,
+      undo_token=$4, undo_expires_at=excluded.undo_expires_at, undo_root_id=$2
+    WHERE greatest(p.updated_at,p.last_observed_at)<=excluded.updated_at
+      AND (p.finished<>$3 OR (NOT $3 AND p.position>0))
+    RETURNING 1
+) SELECT count(*) FROM changed");
 
 pub(super) async fn apply(
     pool: &PgPool,
@@ -145,42 +133,70 @@ pub(super) async fn apply(
     finished: bool,
 ) -> Result<Change, ApiError> {
     let mut tx = begin(pool, user, id, scope).await?;
-    let sql = match scope {
-        Scope::Catalog => MARK_VIDEO,
-        Scope::Podcast => MARK_SHOW,
+    let token = Uuid::now_v7();
+    let changed = match scope {
+        Scope::Catalog => {
+            let changed: i64 = sqlx::query_scalar(MARK_VIDEO)
+                .bind(user)
+                .bind(id)
+                .bind(finished)
+                .bind(token)
+                .fetch_one(&mut *tx)
+                .await?;
+            if changed > 0 {
+                sqlx::query("UPDATE entity_progress SET undo_total=$3 WHERE account_id=$1 AND undo_token=$2")
+                    .bind(user).bind(token).bind(i32::try_from(changed).map_err(|_| sqlx::Error::Protocol("undo target count exceeds integer range".into()))?)
+                    .execute(&mut *tx).await?;
+                super::events::notify_watch(&mut tx, user, id).await?;
+            }
+            changed
+        }
+        Scope::Podcast => super::listen::bulk_mark(&mut tx, user, id, finished, token).await?,
     };
-    let change = sqlx::query_as::<_, Change>(sql)
-        .bind(user)
-        .bind(id)
-        .bind(finished)
-        .bind(scope.name())
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or_default();
     tx.commit().await?;
-    Ok(change)
+    Ok(Change {
+        changed,
+        undo: (changed > 0).then_some(token),
+    })
 }
 
-const RESTORE_VIDEO:&str=concat!("WITH ",targets!(),", previous AS (
-    SELECT s.* FROM jsonb_to_recordset($3) s(id uuid,ms bigint,done boolean,hidden boolean,stamp timestamptz)
-    JOIN targets t ON t.id=s.id
-), reset AS (
-    DELETE FROM media_progress p USING previous s
-      WHERE p.account_id=$1 AND p.item_id=s.id AND s.stamp IS NULL
-      AND p.updated_at=$4 AND p.shelf_changed_at=$4 RETURNING 1
+const RESTORE_VIDEO: &str = concat!("WITH ", targets!(), ", candidates AS MATERIALIZED (
+    SELECT p.entity_id, p.undo_total FROM entity_progress p JOIN targets t ON t.id=p.entity_id
+    WHERE p.account_id=$1 AND p.undo_root_id=$2 AND p.undo_token=$3
+      AND p.undo_expires_at>statement_timestamp() ORDER BY p.entity_id FOR UPDATE OF p
+), removed AS (
+    DELETE FROM entity_progress p USING candidates c
+    WHERE p.account_id=$1 AND p.entity_id=c.entity_id AND p.previous_position IS NULL
+      AND p.shelf_changed_at=p.updated_at RETURNING 1
 ), restored AS (
-    UPDATE media_progress p SET position=s.ms,finished=s.done,continue_hidden=s.hidden,
-         updated_at=s.stamp,shelf_changed_at=statement_timestamp()
-      FROM previous s WHERE p.account_id=$1 AND p.item_id=s.id AND s.stamp IS NOT NULL
-      AND p.updated_at=$4 AND p.shelf_changed_at=$4 RETURNING 1
-) SELECT (SELECT count(*) FROM reset)+(SELECT count(*) FROM restored)");
-
-const RESTORE_SHOW: &str = "WITH restored AS (
-    UPDATE listen_episode e SET position_ms=s.ms,finished=s.done,progress_at=s.stamp
-      FROM jsonb_to_recordset($3) s(id uuid,ms bigint,done boolean,stamp timestamptz)
-      JOIN listen_podcast p ON p.id=$2 AND p.account_id=$1
-      WHERE e.id=s.id AND e.podcast_id=p.id AND e.progress_at=$4 RETURNING 1
-) SELECT count(*) FROM restored";
+    UPDATE entity_progress p SET position=p.previous_position, position_unit=p.previous_position_unit,
+      finished=p.previous_finished, play_count=p.previous_play_count,
+      last_played_at=p.previous_last_played_at, preferred_file_id=p.previous_preferred_file_id,
+      continue_hidden=p.previous_continue_hidden, reading_file_id=p.previous_reading_file_id,
+      reading_spine_item=p.previous_reading_spine_item, reading_page=p.previous_reading_page,
+      reading_progression=p.previous_reading_progression,
+      audiobook_chapter_id=p.previous_audiobook_chapter_id,
+      position_unknown=coalesce(p.previous_position_unknown,false),
+      updated_at=statement_timestamp(), shelf_changed_at=statement_timestamp(),
+      undo_token=NULL, undo_expires_at=NULL, undo_root_id=NULL, undo_total=NULL,
+      previous_position=NULL, previous_position_unit=NULL, previous_finished=NULL,
+      previous_play_count=NULL, previous_last_played_at=NULL, previous_preferred_file_id=NULL,
+      previous_continue_hidden=NULL, previous_reading_file_id=NULL, previous_reading_spine_item=NULL,
+      previous_reading_page=NULL, previous_reading_progression=NULL, previous_audiobook_chapter_id=NULL,
+      previous_position_unknown=NULL
+    FROM candidates c WHERE p.account_id=$1 AND p.entity_id=c.entity_id
+      AND p.previous_position IS NOT NULL AND p.shelf_changed_at=p.updated_at RETURNING 1
+), skipped AS (
+    UPDATE entity_progress p SET undo_token=NULL, undo_expires_at=NULL, undo_root_id=NULL, undo_total=NULL,
+      previous_position=NULL, previous_position_unit=NULL, previous_finished=NULL,
+      previous_play_count=NULL, previous_last_played_at=NULL, previous_preferred_file_id=NULL,
+      previous_continue_hidden=NULL, previous_reading_file_id=NULL, previous_reading_spine_item=NULL,
+      previous_reading_page=NULL, previous_reading_progression=NULL, previous_audiobook_chapter_id=NULL,
+      previous_position_unknown=NULL
+    FROM candidates c WHERE p.account_id=$1 AND p.entity_id=c.entity_id
+      AND p.shelf_changed_at<>p.updated_at
+) SELECT (SELECT count(*) FROM removed)+(SELECT count(*) FROM restored),
+         coalesce((SELECT max(undo_total)::bigint FROM candidates),0)");
 
 async fn restore(
     pool: &PgPool,
@@ -190,34 +206,26 @@ async fn restore(
     token: Uuid,
 ) -> Result<Json<Restored>, ApiError> {
     let mut tx = begin(pool, user, id, scope).await?;
-    let prior = sqlx::query_as::<_, (serde_json::Value, chrono::DateTime<chrono::Utc>)>(
-        "DELETE FROM progress_undo WHERE account_id=$1 AND target=$2 AND scope=$3 AND token=$4
-          AND applied_at>now()-interval '10 minutes' RETURNING entries,applied_at",
-    )
-    .bind(user)
-    .bind(id)
-    .bind(scope.name())
-    .bind(token)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let mut result = Restored::default();
-    if let Some((entries, stamp)) = prior {
-        let total = entries.as_array().ok_or_else(hidden)?.len() as u64;
-        let sql = match scope {
-            Scope::Catalog => RESTORE_VIDEO,
-            Scope::Podcast => RESTORE_SHOW,
-        };
-        result.restored = sqlx::query_scalar::<_, i64>(sql)
-            .bind(user)
-            .bind(id)
-            .bind(entries)
-            .bind(stamp)
-            .fetch_one(&mut *tx)
-            .await? as u64;
-        result.skipped = total.saturating_sub(result.restored);
-    }
+    let (restored, total): (i64, i64) = match scope {
+        Scope::Catalog => {
+            let result: (i64, i64) = sqlx::query_as(RESTORE_VIDEO)
+                .bind(user)
+                .bind(id)
+                .bind(token)
+                .fetch_one(&mut *tx)
+                .await?;
+            if result.0 > 0 {
+                super::events::notify_watch(&mut tx, user, id).await?;
+            }
+            result
+        }
+        Scope::Podcast => super::listen::bulk_restore(&mut tx, user, id, token).await?,
+    };
     tx.commit().await?;
-    Ok(Json(result))
+    Ok(Json(Restored {
+        restored: restored as u64,
+        skipped: total.saturating_sub(restored) as u64,
+    }))
 }
 
 pub(super) async fn undo_catalog(

@@ -37,15 +37,20 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
                 count(*) FILTER (WHERE state = 'discarded') AS discarded
          FROM river_job WHERE state NOT IN ('completed','cancelled')"
     ).fetch_one(pool).await?;
-    // Keep readiness and status checks independent of the number of media files.
+    // One file can play multiple episodes. Count it only once in the inventory.
     let library = sqlx::query_as(
-        "SELECT count(*) AS libraries,
-                coalesce(sum((last_report->>'files')::integer),0) AS files,
-                coalesce(sum((last_report->>'identified')::integer),0) AS identified,
-                coalesce(sum((last_report->>'needs_review')::integer),0) AS needs_review,
-                coalesce(sum((last_report->>'invalid_media')::integer),0) AS invalid_media,
-                coalesce(sum((last_report->>'invalid_sidecars')::integer),0) AS invalid_sidecars
-         FROM library",
+        "SELECT (SELECT count(*) FROM libraries WHERE removed_at IS NULL) AS libraries,
+                count(*) AS files,
+                count(*) FILTER (WHERE class='primary' AND linked.file_id IS NOT NULL) AS identified,
+                count(*) FILTER (WHERE class='primary' AND NOT inspection_pending
+                                 AND linked.file_id IS NULL) AS needs_review,
+                count(*) FILTER (WHERE class='primary' AND status IN ('error','encrypted')) AS invalid_media,
+                count(*) FILTER (WHERE class='sidecar' AND status='error') AS invalid_sidecars
+         FROM library_files f
+         JOIN library_paths p ON p.id=f.library_path_id
+         JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
+         LEFT JOIN (SELECT DISTINCT file_id FROM entity_files) linked ON linked.file_id=f.id
+         WHERE f.status <> 'missing'",
     )
     .fetch_one(pool)
     .await?;

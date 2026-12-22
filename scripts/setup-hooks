@@ -10,42 +10,34 @@ if ! command -v gitleaks >/dev/null 2>&1; then
     exit 1
 fi
 
-local_hooks_path=$(git -C "$repo_root" config --local --get core.hooksPath || true)
-if [[ "$local_hooks_path" == ".githooks" || "$local_hooks_path" == "$repo_root/.githooks" ]]; then
-    chmod +x "$repo_root/.githooks/pre-commit" "$repo_root/.githooks/pre-push" "$repo_root/scripts/check-tree"
-    echo "Repository hooks are already enabled at $local_hooks_path."
-    exit 0
-fi
-
-if [[ -n "$local_hooks_path" ]]; then
-    echo "Refusing to overwrite existing local core.hooksPath: $local_hooks_path" >&2
-    echo "Chain .githooks/pre-commit and .githooks/pre-push from your custom hook directory, or run:" >&2
-    echo "  git config --local core.hooksPath .githooks" >&2
+command -v rustfmt >/dev/null || { echo 'Install rustfmt before enabling Git hooks.' >&2; exit 1; }
+command -v timeout >/dev/null || command -v gtimeout >/dev/null || {
+    echo 'Install timeout or GNU coreutils before enabling Git hooks.' >&2
     exit 1
-fi
+}
 
-effective_hooks_path=$(git -C "$repo_root" config --show-origin --get core.hooksPath || true)
-if [[ -n "$effective_hooks_path" ]]; then
-    echo "Refusing to override existing Git hook configuration: $effective_hooks_path" >&2
-    echo "Chain .githooks/pre-commit and .githooks/pre-push from that directory, or opt in locally:" >&2
-    echo "  git config --local core.hooksPath .githooks" >&2
-    exit 1
-fi
-
-git_dir=$(git -C "$repo_root" rev-parse --git-dir)
-if [[ "$git_dir" != /* ]]; then
-    git_dir="$repo_root/$git_dir"
-fi
-if [[ -d "$git_dir/hooks" ]]; then
-    custom_hooks=$(find "$git_dir/hooks" -maxdepth 1 -type f ! -name '*.sample' -print)
-    if [[ -n "$custom_hooks" ]]; then
-        echo "Refusing to displace existing custom hooks in $git_dir/hooks:" >&2
-        echo "$custom_hooks" >&2
-        echo "Move or chain them before running: git config --local core.hooksPath .githooks" >&2
+cd "$repo_root"
+hooks_path=$(git config --get core.hooksPath || true)
+case "$hooks_path" in
+    .githooks|"$repo_root/.githooks") ;;
+    '')
+        default_hooks=$(git rev-parse --git-path hooks)
+        if [[ -d "$default_hooks" ]]; then
+            custom_hooks=$(find "$default_hooks" -maxdepth 1 \( -type f -o -type l \) ! -name '*.sample' -print)
+            if [[ -n "$custom_hooks" ]]; then
+                printf 'Move or chain the existing Git hooks before running make hooks:\n%s\n' "$custom_hooks" >&2
+                exit 1
+            fi
+        fi
+        ;;
+    *)
+        printf 'Existing core.hooksPath is %s. Chain .githooks/pre-commit and .githooks/pre-push from that directory.\n' "$hooks_path" >&2
         exit 1
-    fi
-fi
+        ;;
+esac
 
-chmod +x "$repo_root/.githooks/pre-commit" "$repo_root/.githooks/pre-push" "$repo_root/scripts/check-tree"
-git -C "$repo_root" config --local core.hooksPath .githooks
-echo "Enabled .githooks for $repo_root."
+chmod +x .githooks/pre-commit .githooks/pre-push scripts/check-tree
+if [[ -z "$hooks_path" ]]; then
+    git config --local core.hooksPath .githooks
+fi
+printf 'Repository hooks enabled for %s.\n' "$repo_root"

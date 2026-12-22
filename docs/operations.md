@@ -100,7 +100,7 @@ The archive omits role ownership and access-control lists. Reapply the intended 
 
 1. Record the previous image digest, schema revision and configuration. Confirm the last private archive can restore.
 2. Rehearse the upgrade on a new isolated restore with the candidate binary.
-3. Apply only integrated migrations with `heya migrate`. Never edit a deployed migration or copy pending SQL into service startup.
+3. Run `heya migrate` before starting the service. Put schema changes in a new file under `migrations/` and keep applied files unchanged.
 4. Check `heya ready` and preserved account, grant and playback state.
 5. Schedule downtime. Drain writes and stop all old roles before taking a final consistent backup.
 6. Repeat the approved upgrade on a new restore of that backup. Keep the original database intact.

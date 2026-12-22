@@ -14,7 +14,7 @@ pub struct Problem {
 pub struct ApiError(StatusCode, Problem);
 
 impl ApiError {
-    pub(super) fn into_problem(self) -> (StatusCode, Problem) {
+    pub(in crate::http) fn into_problem(self) -> (StatusCode, Problem) {
         (self.0, self.1)
     }
 

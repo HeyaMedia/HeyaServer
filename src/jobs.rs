@@ -1,3 +1,5 @@
+pub(crate) mod media;
+
 use std::time::Duration;
 
 use anyhow::Result;
@@ -30,11 +32,14 @@ async fn probe(_: WorkContext, job: Job<Probe>) -> Result<WorkOutcome> {
 pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     let mut workers = Workers::new();
     workers.add_fn(probe)?;
+    media::register(&mut workers, &pool)?;
     workers.add(crate::sonic::queue::Analyzer(pool.clone()))?;
     workers.add(crate::library::markers::Detector(pool.clone()))?;
     workers.add(crate::library::Scanner(pool.clone()))?;
+    workers.add(crate::library::Remover(pool.clone()))?;
     workers.add(crate::library::deferred::Prober(pool.clone()))?;
     workers.add(crate::library::deferred::Processor(pool.clone()))?;
+    workers.add(crate::library::deferred::identify::Identifier(pool.clone()))?;
     workers.add(crate::scheduler::Maintenance(pool.clone()))?;
     let client = Client::builder(pool.clone())
         .workers(workers)
@@ -43,6 +48,9 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         .queue("markers", QueueConfig::new(1))
         .queue("library", QueueConfig::new(1))
         .queue("library_processing", QueueConfig::new(2))
+        .queue("audio_preparation", QueueConfig::new(1))
+        .queue("video_preparation", QueueConfig::new(1))
+        .queue("artwork", QueueConfig::new(4))
         .queue("maintenance", QueueConfig::new(1))
         .job_timeout(Duration::from_secs(30))
         .maintenance(MaintenanceConfig::default().with_rescue_after(Duration::from_secs(120)))
@@ -57,6 +65,8 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     let result = tokio::select! {
         result = run.wait() => return Ok(result?),
         result = crate::sonic::queue::maintain(&pool) => result,
+        result = media::maintain(&pool) => result,
+        result = media::artwork::maintain(&pool) => result,
         result = crate::metadata::consume(&pool) => result,
         result = crate::library::watch::run(&pool) => result,
         result = crate::library::deferred::maintain(&pool) => result,

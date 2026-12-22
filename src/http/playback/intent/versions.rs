@@ -28,6 +28,8 @@ struct Candidate {
     position: i32,
     size_bytes: i64,
     extension: String,
+    edition_label: Option<String>,
+    #[sqlx(skip)]
     probe: Value,
     duration_ms: Option<i64>,
     hdr: bool,
@@ -114,17 +116,36 @@ pub(super) async fn choose(
     file: Option<Uuid>,
     profile: &Profile,
 ) -> Result<Work> {
-    let rows=sqlx::query_as::<_,Candidate>(
-      "SELECT f.id file_id,s.position,f.size_bytes,lower(reverse(split_part(reverse(f.path),'.',1))) extension,
-            NOT f.retired AND f.missing_since IS NULL AS present,
-            coalesce(f.probe,'{}') probe,t.duration_ms,coalesce(t.hdr,false) hdr,
-            coalesce((p.reading_state#>'{video,files}') ? f.id::text,false) saved
-       FROM media_source s JOIN media_item i ON i.id=s.item_id JOIN library_access a ON a.library_id=i.library_id
-       JOIN library_file f ON f.id=s.file_id AND f.library_id=i.library_id
-       LEFT JOIN media_progress p ON p.account_id=a.account_id AND p.item_id=i.id
-       LEFT JOIN LATERAL browse_probe_facts(f.probe) t ON true
-       WHERE a.account_id=$1 AND i.id=$2 AND i.available AND f.class='primary' ORDER BY s.position,f.id")
-        .bind(user).bind(item).fetch_all(pool).await?;
+    let mut conn = pool.acquire().await?;
+    let mut rows = sqlx::query_as::<_, Candidate>(
+        "SELECT f.id AS file_id,link.part_number AS position,f.size_bytes,link.edition_label,
+                lower(reverse(split_part(reverse(f.path),'.',1))) AS extension,
+                f.status<>'missing' AS present,f.duration_ms,
+                EXISTS (SELECT FROM file_streams v WHERE v.file_id=f.id AND v.kind='video' AND v.hdr) AS hdr,
+                coalesce(p.preferred_file_id=f.id,false) AS saved
+         FROM entity_files link JOIN entities i ON i.id=link.entity_id
+         JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+         JOIN library_access a ON a.library_id=i.library_id
+         JOIN library_files f ON f.id=link.file_id
+         JOIN library_paths path ON path.id=f.library_path_id AND path.library_id=i.library_id
+         LEFT JOIN entity_progress p ON p.account_id=a.account_id AND p.entity_id=i.id
+         WHERE a.account_id=$1 AND i.id=$2 AND i.available AND f.class='primary'
+         ORDER BY link.part_number,f.id",
+    ).bind(user).bind(item).fetch_all(&mut *conn).await?;
+    let ids: Vec<_> = rows
+        .iter()
+        .filter(|row| row.present)
+        .map(|row| row.file_id)
+        .collect();
+    let mut facts = crate::library::inventory::facts::load(&mut conn, &ids)
+        .await
+        .map_err(ApiError::unavailable)?;
+    for row in rows.iter_mut().filter(|row| row.present) {
+        row.probe = facts
+            .remove(&row.file_id)
+            .map(|facts| facts.probe)
+            .ok_or_else(hidden)?;
+    }
     if let Some(id) = file {
         let requested = rows.iter().find(|r| r.file_id == id).ok_or_else(hidden)?;
         if !requested.present {
@@ -182,9 +203,7 @@ pub(super) async fn choose(
                 width: dim("width"),
                 height: dim("height"),
                 hdr: candidate.hdr,
-                cut: candidate.probe["format"]["tags"]["edition"]
-                    .as_str()
-                    .map(str::to_owned),
+                cut: candidate.edition_label.clone(),
             });
         }
     }

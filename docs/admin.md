@@ -5,7 +5,7 @@ The [OpenAPI document](http://127.0.0.1:3070/openapi.json) defines the request a
 
 ## Contract
 
-Create the first administrator from the Heya project root or `v3/`.
+Create the first administrator from the Heya project root.
 
 ```sh
 make cli ARGS='user add owner --admin'
@@ -80,9 +80,9 @@ Use the overview for live activity.
 | Request | Behavior |
 | --- | --- |
 | `GET /roots` | Returns the directories approved for remote registration |
-| `GET /libraries` | Lists registered paths, settings, last successful reports, latest attempts, item counts, missing files, and indexed bytes |
-| `POST /libraries` | Registers a directory using `name`, `kind`, and absolute `root_path` |
-| `PATCH /libraries/{id}` | Changes supplied fields among `name`, `root_path`, `watch`, `scheduled`, `enrich`, `refresh_metadata`, and `upstream` |
+| `GET /libraries` | Lists registered paths, `storage`, `smb_server_id`, settings, last successful reports, latest attempts, item counts, missing files, and indexed bytes |
+| `POST /libraries` | Registers a directory using `name`, `kind`, and `root_path`. The root is an absolute directory or an SMB URL. |
+| `PATCH /libraries/{id}` | Changes the supplied `name`, `scheduled`, `enrich`, and `metadata_refresh_days` fields |
 | `DELETE /libraries/{id}` | Removes the local library index, grants, item edits, playback links, and progress. Files stay on disk. |
 | `POST /libraries/{id}/markers` | Queues [intro and credit detection](playback.md#skip-markers) for TV or anime |
 | `POST /libraries/{id}/metadata/refresh` | Queues conditional checks of matched records in this library |
@@ -91,12 +91,27 @@ Use the overview for live activity.
 | `GET /libraries/{id}/issues` | Lists relative paths with missing files, unresolved names, or inspection errors. Accepts `limit` and `offset`. |
 | `GET /scans` | Lists scan attempts. Filters include `library_id`, `job_id`, `active`, `before`, and `limit`. |
 
-Set `HEYA_LIBRARY_ROOTS` on the HTTP process to permit registration.
-Use canonical absolute directories separated by the operating system's path separator.
+Set `metadata_refresh_days` to `30`, `60`, or `90` for periodic checks after the last successful metadata read.
+The default value `0` disables periodic checks. Omit the field to keep its current value.
+With `enrich` enabled, new items, manual requests, and changes from Heya Metadata still trigger lookups.
+The first library that enables periodic checks starts the `metadata_refresh` schedule.
+Each run queues up to 500 due records across libraries.
+To set the interval from the command line, run `heya library configure "Movies" --metadata-refresh-days 30`.
+
+Administrators can add any absolute local folder on the server.
+To restrict registration to certain folders, set `HEYA_LIBRARY_ROOTS` on the HTTP process to canonical absolute directories separated by the operating system's path separator.
 For example, on macOS or Linux, use `HEYA_LIBRARY_ROOTS=/media:/srv/books make backend`.
-An empty list disables remote registration.
+`GET /roots` returns that list. An empty list means every folder is allowed.
 Existing libraries remain manageable.
 A separate worker must see the same paths.
+
+An SMB `root_path` is `smb://HOST[:PORT]/SHARE[/PATH]` in a [saved SMB share](smb-servers.md).
+The server must be saved first. Otherwise the request returns HTTP 400 with `smb_server_unknown`.
+Heya opens the directory through the scan connection before it saves the library.
+The response is HTTP 502 with `smb_unreachable`, `smb_denied`, `smb_not_found` or `smb_failed` when that fails.
+The library stores the canonical URL, `storage` set to `smb`, and the `smb_server_id`.
+SMB libraries cannot use `watch`. A request to enable it returns HTTP 409 with `network_watch_unsupported`.
+A library with `storage` set to `mount` cannot be read. Remove it and add the share again.
 
 A changed `root_path` must pass the same checks as a new library.
 The server keeps the grants and clears the extra symlink directory.
@@ -112,7 +127,7 @@ Track a submitted job through `GET /scans?job_id=ID`.
 A queued job has no attempt until a worker starts it.
 The normal sequence is `walking`, `inspecting`, `publishing`, and `completed`.
 Leave progress indeterminate until the scanner knows the total.
-Use `progress_unit` with `processed` and `total`. During a batched SMB walk, `entries` counts top-level files and folders.
+Use `progress_unit` with `processed` and `total`. During a batched network storage walk, `entries` counts top-level files and folders.
 Inspection and publication count individual files.
 A failed or cancelled scan preserves the last good library report.
 The [scanner reference](library.md) covers file inspection and the effects of each setting.
@@ -188,6 +203,8 @@ HTTP 401 on a protected route requires sign-in.
 Sign-in failures use `invalid_credentials` for an unknown account, wrong password, or disabled account.
 HTTP 403 indicates insufficient privileges or a directory outside the allowed roots.
 HTTP 400 with `music_library_required` or `episode_library_required` means the library cannot run this analysis.
+HTTP 400 with `smb_server_unknown` means no saved SMB server matches the library URL.
+HTTP 502 with an `smb_` code means the SMB server refused or did not answer. See [SMB servers](smb-servers.md#failure-modes).
 HTTP 429 with `busy` can occur during sign-in, user creation, or password reset.
 Retry after a short delay.
 HTTP 409 indicates a conflicting action, such as a duplicate task or an outdated candidate selection.
@@ -199,4 +216,4 @@ A library scan with `root_offline` requires the storage path to become available
 - [Admin routes](../src/http/admin/mod.rs)
 - [Process heartbeats](../src/runtime.rs)
 - [Administration schema](../migrations/0001_heya.sql)
-- [End-to-end tests](../tests/admin.py)
+- [End-to-end tests](../tests/service/admin.rs)

@@ -1,0 +1,458 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use reqwest::{Method, Url};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::support::{Api, Postgres, Service};
+
+#[path = "browse_video.rs"]
+mod video;
+
+fn rows(value: &Value) -> &[Value] {
+    value.as_array().unwrap()
+}
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap()
+}
+
+async fn assets(db: &PgPool, library: Uuid, count: i32) {
+    sqlx::query("INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id) VALUES
+      (md5('artist')::uuid,$1,'artist','Dr. Peacock','dr peacock','Dr. Peacock','dr peacock','artist',NULL),
+      (md5('album')::uuid,$1,'album','Un été à Paris','un ete a paris','Un été à Paris','un ete a paris','album',md5('artist')::uuid)")
+        .bind(library).execute(db).await.unwrap();
+    sqlx::raw_sql("INSERT INTO music_artists(id) VALUES(md5('artist')::uuid);
+      INSERT INTO music_albums(id,primary_artist_id) VALUES(md5('album')::uuid,md5('artist')::uuid)")
+        .execute(db).await.unwrap();
+    sqlx::query("INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
+      SELECT md5(n::text)::uuid,$1,n::text,title,lower(title),title,lower(title),'track',md5('album')::uuid
+      FROM generate_series(1,$2) n CROSS JOIN LATERAL (SELECT 'Song '||lpad(n::text,7,'0') AS title) t")
+        .bind(library).bind(count).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO music_tracks(id,track_number) SELECT md5(n::text)::uuid,n FROM generate_series(1,$1) n")
+        .bind(count).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,status,inspection_pending,last_error,library_id)
+      SELECT e.id,p.id,e.entity_key||'.flac','primary',123,now(),e.entity_key,
+        CASE WHEN e.entity_key='1' THEN 'encrypted' WHEN e.entity_key='2' THEN 'error' ELSE 'ok' END,
+        e.entity_key NOT IN ('1','2'),CASE WHEN e.entity_key='2' THEN 'io' END,e.library_id
+      FROM entities e JOIN library_paths p ON p.library_id=e.library_id WHERE e.library_id=$1 AND e.kind='track'")
+        .bind(library).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO entity_files(entity_id,file_id,part_number,library_id) SELECT id,id,1,library_id FROM entities WHERE library_id=$1 AND kind='track'")
+        .bind(library).execute(db).await.unwrap();
+    sqlx::raw_sql(
+        "ANALYZE entities; ANALYZE entity_files; ANALYZE library_files; ANALYZE music_tracks",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn library(service: &Service, label: &str, kind: &str, root: &Path) -> Uuid {
+    let path = root.join(label);
+    std::fs::create_dir(&path).unwrap();
+    serde_json::from_value(
+        service
+            .json(&["library", "add", label, kind, path.to_str().unwrap()])
+            .await,
+    )
+    .unwrap()
+}
+
+async fn patch(api: &Api<'_>, section: &str, revision: &str, set: Value) -> Value {
+    api.request(
+        Method::PATCH,
+        &format!("/v1/profile/{section}"),
+        Some(&json!({"revision":revision,"set":set})),
+        200,
+    )
+    .await
+}
+
+async fn page(api: &Api<'_>, query: &str) -> Value {
+    api.get(&format!("/v1/browse{query}")).await
+}
+
+fn more(data: &Value) -> String {
+    let args: Vec<_> = data
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| {
+            (
+                key,
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            )
+        })
+        .collect();
+    let url = Url::parse_with_params("http://127.0.0.1/v1/browse", args).unwrap();
+    format!("?{}", url.query().unwrap())
+}
+
+async fn music(
+    api: &Api<'_>,
+    remote: &Api<'_>,
+    db: &PgPool,
+    count: i32,
+) -> (String, String, String) {
+    let home = page(api, "").await;
+    assert_eq!(home["totals"]["track"], count);
+    assert!(rows(&home["items"]).len() <= 5);
+    let sections = rows(&home["home"]["sections"]);
+    assert_eq!(
+        sections
+            .iter()
+            .map(|row| text(&row["id"]))
+            .collect::<Vec<_>>(),
+        ["albums"]
+    );
+    assert_eq!(home["totals"]["artist"], 1);
+    assert_eq!(sections[0]["total"], 1);
+    assert!(home["home"]["empty"].is_null());
+    assert_eq!(home["home"]["hero"], home["shelves"]["featured"]);
+    assert_eq!(
+        sections[0]["more"],
+        json!({"group":"albums","sort":"added"})
+    );
+    let revision = patch(api, "preferences", "0", json!({"homeRows":[{"id":"albums","shown":true},{"id":"summary","shown":true},{"id":"retired","shown":true}]})).await;
+    let updated = page(remote, "?view=home").await;
+    assert_ne!(updated["revision"]["content"], home["revision"]["content"]);
+    assert_eq!(
+        rows(&updated["home"]["sections"])
+            .iter()
+            .map(|row| text(&row["id"]))
+            .collect::<Vec<_>>(),
+        ["albums"]
+    );
+    let revision = patch(
+        api,
+        "preferences",
+        text(&revision["revision"]),
+        json!({"homeRows":[{"id":"albums","shown":false}]}),
+    )
+    .await;
+    assert_eq!(
+        page(remote, "?view=home").await["home"]["empty"],
+        "all_hidden"
+    );
+    patch(
+        api,
+        "preferences",
+        text(&revision["revision"]),
+        json!({"homeRows":[]}),
+    )
+    .await;
+    let artist = text(&home["shelves"]["artist"][0]).to_owned();
+    let album = text(&home["shelves"]["album"][0]).to_owned();
+    assert_eq!(home["shelves"]["sidebar_artists"], json!([artist]));
+    for query in ["dr%20peacock", "ete%20paris"] {
+        assert_eq!(
+            page(api, &format!("?view=search&q={query}")).await["shelves"]["results"],
+            json!([artist])
+        );
+    }
+    let found = page(api, &format!("?view=search&q=song%20{count:07}")).await;
+    assert_eq!(rows(&found["shelves"]["track"]).len(), 1);
+    assert_eq!(rows(&found["items"]).len(), 3);
+    let track = text(&found["shelves"]["track"][0]).to_owned();
+    let songs = page(api, "?view=search&q=song").await;
+    assert_eq!(rows(&songs["search"]["sections"]).len(), 1);
+    let section = &songs["search"]["sections"][0];
+    assert_eq!(section["id"], "songs");
+    assert_eq!(section["total"], count);
+    assert_eq!(rows(&songs["shelves"][text(&section["shelf"])]).len(), 12);
+    assert_eq!(rows(&songs["items"]).len(), 14);
+    let batch = page(api, &more(&section["more"])).await;
+    assert_eq!(batch["total"], count);
+    assert_eq!(batch["next_offset"], 60);
+    assert_eq!(
+        &rows(&batch["shelves"]["results"])[..12],
+        rows(&songs["shelves"]["track"])
+    );
+    assert_eq!(rows(&batch["items"]).len(), 62);
+    patch(api, "loved", "0", json!({track.clone():true})).await;
+    patch(
+        api,
+        "playlists",
+        "0",
+        json!({"set1":{"name":"Set one","tracks":[track]}}),
+    )
+    .await;
+    for list in ["loved", "set1"] {
+        assert_eq!(
+            page(api, &format!("?view=playlist&sort=shuffle&list={list}")).await["shelves"]["results"],
+            json!([track])
+        );
+    }
+    let one = page(api, "?view=library&group=songs&sort=title&limit=100").await;
+    let two = page(
+        api,
+        "?view=library&group=songs&sort=title&limit=100&offset=100",
+    )
+    .await;
+    assert_eq!(one["next_offset"], 100);
+    assert_eq!(rows(&one["items"]).len(), 102);
+    let ids = |page: &Value| {
+        rows(&page["shelves"]["results"])
+            .iter()
+            .map(|id| text(id).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert!(ids(&one).is_disjoint(&ids(&two)));
+    let detail = page(api, &format!("?view=detail&id={album}")).await;
+    assert!(detail.get("detail").is_none());
+    let children = rows(&detail["shelves"]["children"]);
+    assert_eq!(children.len(), 200);
+    let playable = |result: &Value| {
+        rows(&result["items"])
+            .iter()
+            .filter(|item| item["album_playback"].as_bool() == Some(true))
+            .map(|item| text(&item["id"]).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        playable(&detail),
+        children.iter().map(|id| text(id).to_owned()).collect()
+    );
+    assert!(playable(&one).is_empty());
+    let bad: Vec<String> =
+        sqlx::query_scalar("SELECT id::text FROM music_tracks WHERE track_number IN (1,2)")
+            .fetch_all(db)
+            .await
+            .unwrap();
+    let shuffled = ids(&page(api, "?view=shuffle&group=songs&limit=100").await);
+    assert_eq!(shuffled.len(), 100);
+    assert!(bad.iter().all(|id| !shuffled.contains(id)));
+    if count <= 1000 {
+        let album_order = page(
+            api,
+            &format!("?view=library&group=songs&id={album}&sort=sequence"),
+        )
+        .await;
+        let artist_order = page(
+            api,
+            &format!("?view=library&group=songs&id={artist}&sort=sequence"),
+        )
+        .await;
+        assert!(!playable(&album_order).is_empty());
+        assert!(playable(&artist_order).is_empty());
+        let first: String =
+            sqlx::query_scalar("SELECT id::text FROM music_tracks WHERE track_number=3")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(artist_order["shelves"]["results"][0], first);
+    }
+    api.request(Method::GET, "/v1/browse?view=library&sort=bogus", None, 400)
+        .await;
+    for (name, query) in [("Renamed", "Renamed"), ("My Artist", "My%20Artist")] {
+        sqlx::query("UPDATE entities SET display_title=$1,search_terms=lower($1),sort_title=lower($1),changed_at=now() WHERE entity_key='artist'").bind(name).execute(db).await.unwrap();
+        assert_eq!(
+            page(api, &format!("?view=search&q={query}")).await["shelves"]["results"],
+            json!([artist])
+        );
+    }
+    (artist, album, track)
+}
+
+async fn credits_and_progress(
+    service: &Service,
+    api: &Api<'_>,
+    db: &PgPool,
+    root: &Path,
+    artist: &str,
+) -> (Uuid, Uuid) {
+    let before = api.get("/v1/browse/revision").await;
+    let library = library(service, "films", "movies", root).await;
+    service.cli(&["user", "grant", "listener", "films"]).await;
+    let film: Uuid = sqlx::query_scalar("INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,search_terms,kind) VALUES($1,'film','Test film','test film','Test film','test film','movie') RETURNING id").bind(library).fetch_one(db).await.unwrap();
+    let person: Uuid =
+        sqlx::query_scalar("INSERT INTO people(name) VALUES('Zoë Smith') RETURNING id")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO credits(entity_id,person_id,role,character) VALUES($1,$2,'cast','Captain')",
+    )
+    .bind(film)
+    .bind(person)
+    .execute(db)
+    .await
+    .unwrap();
+    assert_ne!(
+        api.get("/v1/browse/revision").await["content"],
+        before["content"]
+    );
+    let hit = page(api, "?view=search&q=zoe%20smith").await;
+    assert_eq!(rows(&hit["people"]).len(), 1);
+    assert_eq!(hit["people"][0]["id"], person.to_string());
+    assert_eq!(hit["people"][0]["titles"], 1);
+    assert_eq!(
+        page(api, &format!("?view=person&person={person}")).await["items"][0]["details"]["cast"][0]
+            ["role"],
+        "Captain"
+    );
+    let item = format!("/v1/items/{film}");
+    let progress = async |position| {
+        api.request(
+            Method::PUT,
+            &format!("{item}/progress"),
+            Some(&json!({"position":position,"unit":"ms"})),
+            204,
+        )
+        .await
+    };
+    progress(250).await;
+    assert!(rows(&page(api, "").await["shelves"]["continuing"]).is_empty());
+    progress(1500).await;
+    let state = page(api, "").await;
+    assert_eq!(state["shelves"]["continuing"], json!([film]));
+    let section = &state["home"]["sections"][0];
+    assert_eq!(section["shelf"], "continuing");
+    assert_eq!(section["total"], 1);
+    assert_eq!(section["title"], "Continue watching");
+    let watching = page(api, "?view=home&section=watching").await;
+    assert_eq!(watching["shelves"]["results"], json!([film]));
+    assert_eq!(watching["total"], 1);
+    assert!(watching["next_offset"].is_null() && watching.get("home").is_none());
+    assert_eq!(watching["revision"], state["revision"]);
+    let original = api.get(&item).await;
+    let shelf = api.get("/v1/browse/revision").await;
+    let continuation = format!("{item}/continue");
+    let hide = async |hidden| {
+        api.request(
+            Method::PUT,
+            &continuation,
+            Some(&json!({"hidden":hidden})),
+            204,
+        )
+        .await
+    };
+    hide(true).await;
+    assert!(rows(&page(api, "").await["shelves"]["continuing"]).is_empty());
+    assert_ne!(
+        api.get("/v1/browse/revision").await["content"],
+        shelf["content"]
+    );
+    let hidden = api.get(&item).await;
+    assert_eq!(hidden["item"]["continue_hidden"], true);
+    assert_eq!(hidden["item"]["position"], 1500);
+    assert_eq!(hidden["item"]["finished"], false);
+    assert_eq!(
+        hidden["item"]["progress_at"],
+        original["item"]["progress_at"]
+    );
+    hide(false).await;
+    assert_eq!(page(api, "").await["shelves"]["continuing"], json!([film]));
+    hide(true).await;
+    progress(2000).await;
+    assert_eq!(page(api, "").await["shelves"]["continuing"], json!([film]));
+    patch(
+        api,
+        "lists",
+        "0",
+        json!({"mylist":{"name":"Weekend","items":[film,artist]}}),
+    )
+    .await;
+    let ordered = page(api, "?view=saved&list=mylist").await;
+    assert_eq!(
+        rows(&ordered["shelves"]["results"])
+            .iter()
+            .map(text)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([film.to_string().as_str(), artist])
+    );
+    assert_eq!(
+        page(api, "?view=saved&list=mylist&group=movies").await["shelves"]["results"],
+        json!([film])
+    );
+    assert!(rows(&page(api, "?view=saved").await["shelves"]["results"]).is_empty());
+    sqlx::query("DELETE FROM credits WHERE entity_id=$1")
+        .bind(film)
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(rows(&page(api, "?view=search&q=zoe%20smith").await["people"]).is_empty());
+    (film, person)
+}
+
+async fn explore(count: i32, storage: &str) {
+    let pg = Postgres::with_storage(storage).await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let id = library(&service, "songs", "music", root).await;
+    assets(&db, id, count).await;
+    let credentials = service.account("listener", "songs").await;
+    let server = service.start("serve").await;
+    let guest = Api::public(&service, &server);
+    guest.request(Method::GET, "/v1/browse", None, 401).await;
+    let api = Api::login(&service, &server, &credentials).await;
+    let remote = Api::login(&service, &server, &credentials).await;
+    let (artist, album, track) = music(&api, &remote, &db, count).await;
+    let (film, person) = credits_and_progress(&service, &api, &db, root, &artist).await;
+    for lib in ["songs", "films"] {
+        service.cli(&["user", "revoke", "listener", lib]).await;
+    }
+    api.request(
+        Method::PUT,
+        &format!("/v1/items/{film}/continue"),
+        Some(&json!({"hidden":true})),
+        404,
+    )
+    .await;
+    for query in [
+        "?view=saved&list=mylist",
+        "?view=shuffle&group=songs",
+        "?view=search&q=Renamed",
+    ] {
+        assert!(rows(&page(&api, query).await["items"]).is_empty());
+    }
+    for query in [
+        format!("?view=person&person={person}"),
+        format!("?view=detail&id={album}"),
+    ] {
+        api.request(Method::GET, &format!("/v1/browse{query}"), None, 404)
+            .await;
+    }
+    assert!(rows(&page(&api, "?view=search&q=zoe%20smith").await["people"]).is_empty());
+    let denied = api
+        .request(
+            Method::POST,
+            "/v1/browse/resolve",
+            Some(&json!({"ids":[track]})),
+            200,
+        )
+        .await;
+    assert!(rows(&denied["items"]).is_empty());
+    let home = page(&api, "").await;
+    assert!(rows(&home["items"]).is_empty());
+    assert_eq!(home["home"]["empty"], "no_grants");
+    assert_eq!(home["home"]["hero"], json!([]));
+    assert_eq!(home["shelves"]["featured"], json!([]));
+    assert!(rows(&home["home"]["sections"]).is_empty());
+    library(&service, "empty-shelf", "books", root).await;
+    service
+        .cli(&["user", "grant", "listener", "empty-shelf"])
+        .await;
+    let empty = page(&api, "").await;
+    assert_eq!(empty["home"]["empty"], "no_titles");
+    assert!(rows(&empty["home"]["sections"]).is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn bounded_music_browse_and_private_catalog() {
+    explore(600, "256m").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and 3 GiB of disposable PostgreSQL storage"]
+async fn large_music_browse() {
+    explore(400_000, "3g").await;
+}

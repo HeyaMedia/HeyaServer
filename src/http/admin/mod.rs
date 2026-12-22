@@ -119,6 +119,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminStartScan"
             | "adminDetectMarkers"
             | "adminLookup"
+            | "adminReviewFields"
+            | "adminReviewDecision"
             | "adminRefreshItem"
             | "adminRefreshLibrary"
             | "adminRetryLookup"
@@ -135,8 +137,17 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
     let conflicts: &[&str] = match id {
         "adminCreateUser" | "adminAddLibrary" => &["already_exists"],
         "adminChangeUser" | "adminDeleteUser" => &["cannot_remove_own_admin_access"],
-        "adminConfigureLibrary" => &["already_exists", "scan_active"],
+        "adminConfigureLibrary" => &["already_exists", "scan_active", "network_watch_unsupported"],
         "adminDeleteLibrary" => &["scan_active"],
+        "adminReviewDecision" => &[
+            "review_changed",
+            "title_unchanged",
+            "match_busy_or_disabled",
+            "fingerprint_unavailable",
+            "missing_lookup_evidence",
+            "numbered_season_required",
+            "absolute_positions_required",
+        ],
         "adminRefreshItem" => &["match_required", "enrichment_disabled"],
         "adminRefreshLibrary" => &["enrichment_disabled"],
         "adminRetryLookup" => &["not_retryable", "enrichment_disabled"],
@@ -157,12 +168,7 @@ pub(super) async fn audit(
     action: &'static str,
     subject: impl ToString,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO admin_event(actor_id,action,subject) VALUES($1,$2,$3)")
-        .bind(actor.0.user)
-        .bind(action)
-        .bind(subject.to_string())
-        .execute(conn)
-        .await?;
+    crate::db::audit(conn, Some(actor.0.user), action, subject).await?;
     Ok(())
 }
 

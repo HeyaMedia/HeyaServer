@@ -173,6 +173,45 @@ impl VideoDetail {
     }
 }
 
+pub(super) async fn catalog_links(pool: &PgPool, id: Uuid, links: &mut Value) -> sqlx::Result<()> {
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT c.role,jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+            'person',p.id,'name',p.name,'photo',p.photo,'character',c.character,'job',c.job,
+            'department',c.department)) ORDER BY c.rank)
+         FROM (
+             SELECT *,row_number() OVER (PARTITION BY role ORDER BY ordinal,person_id,job,character,department) AS rank
+             FROM credits WHERE entity_id=$1 AND role IN ('cast','crew')
+         ) c JOIN people p ON p.id=c.person_id
+         WHERE c.rank<=CASE c.role WHEN 'cast' THEN 60 ELSE 40 END GROUP BY c.role",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    if !links.is_object() {
+        *links = serde_json::json!({});
+    }
+    let details = links.as_object_mut().unwrap();
+    for key in ["cast", "crew", "collection"] {
+        details.remove(key);
+    }
+    details.extend(rows);
+    let collection: Option<(String, String)> = sqlx::query_as(
+        "SELECT coalesce(l.collection_key,l.id::text),l.name FROM lists l JOIN list_items m ON m.list_id=l.id
+         WHERE l.type='collection' AND l.name IS NOT NULL AND m.entity_id=$1
+         ORDER BY l.collection_key IS NULL,l.id LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((id, label)) = collection {
+        details.insert(
+            "collection".into(),
+            serde_json::json!({ "id": id, "label": label }),
+        );
+    }
+    Ok(())
+}
+
 impl Page {
     pub(super) async fn video_sections(
         &mut self,
@@ -210,18 +249,17 @@ impl Page {
                 }
             }
             let group = if kind == "movie" { "movies" } else { "tv" };
-            let roots = kinds(Some(group))?;
-            if let Some(key) = links["collection"]["id"]
-                .as_str()
-                .filter(|s| (1..=256).contains(&s.len()))
-            {
-                let rows = sqlx::query_as::<_, (Uuid, i64)>(
-                    "SELECT id, count(*) OVER () FROM browse_item
-                     WHERE library_id=ANY($1) AND kind=ANY($2) AND collection_id=$3
-                     ORDER BY year NULLS LAST,id LIMIT 16",
-                )
+            let root_kind = if kind == "movie" { "movie" } else { "series" };
+            if let Some(key) = links["collection"]["id"].as_str() {
+                let rows = sqlx::query_as::<_, (Uuid, i64)>(concat!(
+                    "SELECT b.id,count(*) OVER () FROM entities b
+                     WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2 AND EXISTS (
+                         SELECT FROM list_items m JOIN lists l ON l.id=m.list_id
+                         WHERE m.entity_id=b.id AND l.type='collection' AND coalesce(l.collection_key,l.id::text)=$3)
+                     ORDER BY ", effective_year!("b"), " NULLS LAST,b.id LIMIT 16"
+                ))
                 .bind(libs)
-                .bind(&roots)
+                .bind(root_kind)
                 .bind(key)
                 .fetch_all(pool)
                 .await?;
@@ -238,7 +276,7 @@ impl Page {
                             group,
                             sort: "oldest",
                             library_id: f.library_id,
-                            collection: key.into(),
+                            collection: key.to_string(),
                         }),
                     );
                 }
@@ -252,23 +290,22 @@ impl Page {
                     .flatten()
                     .find_map(|c| {
                         let job = c["job"].as_str()?.to_ascii_lowercase();
-                        let person = c["person"].as_str()?;
-                        (matches!(job.as_str(), "director" | "co-director" | "creator")
-                            && (1..=256).contains(&person.len()))
-                        .then_some((person, c["name"].as_str()?))
+                        let person = Uuid::parse_str(c["person"].as_str()?).ok()?;
+                        matches!(job.as_str(), "director" | "co-director" | "creator")
+                            .then_some((person, c["name"].as_str()?))
                     })
             {
-                let rows = sqlx::query_as(
-                    "SELECT b.id, count(*) OVER () FROM browse_item b
-                     WHERE b.library_id=ANY($1) AND b.kind=ANY($2) AND b.id<>$3
-                     AND EXISTS (SELECT FROM browse_credit c
-                       WHERE c.entity_id=b.credit_entity AND c.language=b.credit_language
-                         AND c.person=$4 AND c.department='crew'
-                         AND lower(c.credit->>'job') IN ('director','co-director','creator'))
-                     ORDER BY b.year DESC NULLS LAST,b.id DESC LIMIT 16",
-                )
+                let rows = sqlx::query_as(concat!(
+                    "SELECT b.id,count(*) OVER () FROM entities b
+                     WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2 AND b.id<>$3
+                     AND EXISTS (SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=$4
+                         AND c.role='crew' AND lower(c.job) IN ('director','co-director','creator'))
+                     ORDER BY ",
+                    effective_year!("b"),
+                    " DESC NULLS LAST,b.id DESC LIMIT 16"
+                ))
                 .bind(libs)
-                .bind(&roots)
+                .bind(root_kind)
                 .bind(id)
                 .bind(person)
                 .fetch_all(pool)
@@ -279,7 +316,7 @@ impl Page {
                     format!("More from {name}"),
                     rows,
                     Some(DetailDestination::Person {
-                        person: person.into(),
+                        person: person.to_string(),
                         library_id: f.library_id,
                     }),
                 );
@@ -290,11 +327,11 @@ impl Page {
             related.truncate(16);
             if related.is_empty() {
                 *related = sqlx::query_scalar(
-                    "SELECT b.id FROM browse_item seed JOIN browse_item b ON b.genres && seed.genres
-                     WHERE seed.id=$1 AND b.id<>seed.id AND b.library_id=ANY($2) AND b.kind=ANY($3)
-                     ORDER BY (SELECT count(*) FROM unnest(seed.genres) g WHERE g=ANY(b.genres)) DESC,
-                         b.rating DESC NULLS LAST,b.id LIMIT 16",
-                ).bind(id).bind(libs).bind(&roots).fetch_all(pool).await?;
+                    "SELECT b.id FROM entities b JOIN entities_details d ON d.entity_id=b.id AND d.key='genre'
+                     WHERE b.available AND b.id<>$1 AND b.library_id=ANY($2) AND b.kind=$3
+                       AND d.value IN (SELECT value FROM entities_details WHERE entity_id=$1 AND key='genre')
+                     GROUP BY b.id ORDER BY count(DISTINCT d.value) DESC,b.rating DESC NULLS LAST,b.id LIMIT 16",
+                ).bind(id).bind(libs).bind(root_kind).fetch_all(pool).await?;
             }
             if !related.is_empty() {
                 detail.sections.push(DetailSection {

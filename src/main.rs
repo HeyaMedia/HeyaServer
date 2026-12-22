@@ -5,14 +5,19 @@ mod db;
 mod diagnostics;
 mod http;
 mod jobs;
+mod keys;
 mod library;
 mod metadata;
 mod operations;
 mod runtime;
 mod scheduler;
+mod smb;
 mod sonic;
 mod stats;
 mod storage;
+#[cfg(test)]
+#[path = "../tests/service/postgres.rs"]
+mod test_postgres;
 
 use std::{net::SocketAddr, time::Duration};
 

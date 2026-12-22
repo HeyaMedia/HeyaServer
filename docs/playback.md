@@ -44,6 +44,10 @@ Leave this capability off for renderers without verified tone mapping.
 Set `dolby_vision` with `hdr` only if the player and display also accept the source's Dolby Vision format.
 Transcoded HDR10 and HLG use tone mapping to SDR in BT.709.
 The same conversion applies to Dolby Vision profiles 7 and 8 with a usable PQ or HLG base layer.
+Read `plan.source_dynamic_range` for the source and `plan.output.dynamic_range` for the delivered stream.
+Video range values are `sdr`, `hdr10`, `hlg`, `dolby_vision`, and `unknown`. Audio-only plans use `null`.
+A direct HDR stream keeps its source range when `plan.client_tone_mapping` is true. The native player maps those frames for the display.
+The server rejects conversion when HDR metadata has no recognized transfer function.
 The native client checks OpenGL availability and libmpv tone mapping options before it requests this path.
 If OpenGL symbols are missing, the client uses the software renderer and requests server conversion for HDR.
 
@@ -136,6 +140,15 @@ HLS burns selected PGS, DVD, and DVB bitmap subtitles into the video when `plan.
 An HLS ticket permits access to that playback session only.
 Use the final plan from the playback response.
 If the file lacks suitable keyframes, the server can change a copy plan to `transcode` during startup.
+The server checks the saved index for that file version, stream and duration first.
+A cache miss starts an immediate keyframe scan with a 15-second budget.
+The preview endpoint reads the saved frame for the requested interval or renders a frame on demand.
+
+Music playback prefers the track or album gain supplied by tags. Bit-perfect playback bypasses normalization.
+For an untagged single-stream track, Heya uses the measured loudness and true peak when available.
+If needed, playback can start a measurement and wait up to five seconds.
+A slower measurement can finish in the background without changing gain during playback.
+See [background preparation](library.md#prepare-playback-and-artwork) for the corresponding queues and CLI commands.
 Save progress through the [client API](client.md).
 
 ### Text subtitles
@@ -154,12 +167,51 @@ Render the text as plain text with line breaks.
 The server removes styling, voice annotations and position settings.
 The selected track retains its `forced` flag. Bitmap overlays remain part of the converted video.
 
+### Video quality
+
+Set `profile.quality` on `POST /v1/play`. For the file planning and playback routes, set `quality` in the profile body.
+Read `playback.plan.quality` for the effective selection and `playback.plan.quality_options` for the available choices.
+Each option contains `id`, `label`, `max_kbps`, and an estimated `output`. Use the final `playback.plan.output` after a switch.
+The server derives the choices from the source dimensions, range, selected tracks, and playback profile.
+
+| Quality | Max dimensions | Bandwidth target (kbps) |
+| --- | --- | --- |
+| `auto` (default) | Profile limits | Profile limit |
+| `original` | Source dimensions | Source rate |
+| `2160p` | 3840 × 2160 | 20,000 |
+| `1440p` | 2560 × 1440 | 14,000 |
+| `1080p` | 1920 × 1080 | 8,000 |
+| `720p` | 1280 × 720 | 4,000 |
+| `480p` | 854 × 480 | 2,500 |
+| `360p` | 640 × 360 | 1,400 |
+| `240p` | 426 × 240 | 700 |
+
+Automatic uses the existing profile limits and the least expensive compatible delivery path.
+Original bypasses the quality limits when the source qualifies for direct playback with the supplied capabilities.
+An incompatible original request returns HTTP 422 with `quality_unavailable`.
+A manual preset uses its own dimensions and bandwidth, and encodes a single H.264 rendition.
+The encoder preserves aspect ratio and fits the preset without upscaling. The dimensions swap for portrait video.
+Tone mapping uses at most 1920 by 1080, with the dimensions swapped for portrait presets.
+Manual choices require known dimensions and a compatible conversion path.
+
+To stage a quality change, send `POST /v1/play/{id}/quality` with `{ "quality": "720p", "part_position_ms": 45000 }`.
+The position is relative to the current file. The response is HTTP 201 with the same body as `POST /v1/play`.
+The server keeps the current file, audio track, and subtitle choice, including Off.
+The current ticket remains valid while the player opens the candidate.
+Close the old ticket with `DELETE /v1/playback/{id}` after accepting the candidate. Close the candidate if opening fails.
+
+For direct and HLS delivery, seek to the returned `part_position_ms`. For fragmented MP4, add `plan.stream_start_ms` to the new stream clock.
+Read the `selected` flags in `audio_tracks` and `subtitle_tracks` after the switch.
+Direct playback selects the returned streams by source index. Converted playback carries the selected audio and supplies separate text subtitles or a burned bitmap.
+Track changes and renewals retain the quality choice. If that choice becomes incompatible, the plan can fall back to `auto` and report `quality_fallback`.
+Advancing to another file also preserves the requested quality when compatible.
+
 ### Quality limits
 
-`max_width` and `max_height` describe the display dimensions in pixels.
+`max_width` and `max_height` describe the display dimensions in pixels for automatic quality.
 Video conversion preserves display aspect ratio and fits the requested dimensions.
-The server limits video conversion to 3840 pixels wide and 2160 pixels high.
-Server tone mapping limits the output to 1920 by 1080. Direct files keep their original resolution.
+Automatic conversion uses at most 3840 pixels wide and 2160 pixels high.
+Automatic tone mapping uses at most 1920 by 1080. Direct files keep their original resolution.
 `max_kbps` is a bandwidth target in kilobits per second.
 The server uses the probed average rate for direct play and copies.
 The server sets an encoder rate below the requested limit to allow for HLS transport overhead.
@@ -178,7 +230,6 @@ The statistics overlay shows this transfer rate separately from the video bitrat
 Transfer speed includes server delays. It cannot establish the maximum network speed.
 The player lowers quality for persistent stalls or a draining buffer with insufficient input.
 An increase requires eight buffered seconds, three samples with headroom and 20 seconds since the last change.
-Manual selection survives ticket renewal. If the ladder changes, the player prefers the closest resolution below the selected height.
 
 After an interruption the client requests renewal at the last file position.
 It limits automatic recovery to two attempts until playback advances 30 seconds or the file changes.
@@ -286,6 +337,6 @@ Preparation reduces server startup work. The native player still opens the next 
 - [Rendering and cache](../src/http/playback/render.rs)
 - [Next video preparation](../src/http/playback/intent/warm.rs)
 - [Skip marker detection](../src/library/markers/mod.rs)
-- [Generated episode tests](../tests/markers.py)
+- [Generated episode tests](../tests/service/markers.rs)
 - [Playback tests](../tests/playback.py)
 - [Native playback test](../../tests/native_video.py)

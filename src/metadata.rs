@@ -1,24 +1,32 @@
 //! Direct catalogue reads are stateless. Library operations persist locally.
+mod collections;
+mod credits;
 mod display_links;
+mod documents;
+mod evidence;
 mod hierarchy;
 mod items;
-mod recovery;
 mod snapshots;
 mod sync;
+mod work;
+mod writer;
 use crate::cli::json;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 pub use display_links::display_links;
+pub(crate) use documents::{document, gc_documents};
+pub(crate) use evidence::{performer, scope_series_ids, tag_mbid};
 use heya_metadata_client::{
     Client, Read, Uuid,
     api::{LinkQuery, Search},
 };
+pub(crate) use hierarchy::parts;
 pub(crate) use hierarchy::queue as queue_hierarchy;
 pub(crate) use items::enqueue_library;
-pub(crate) use items::select_in;
-pub(crate) use recovery::integrated;
+pub(crate) use items::{retry_in, review_candidates, review_search, select_in, start_root};
 pub(crate) use snapshots::{Recheck, recheck};
-pub use sync::{Report, consume};
+pub use sync::consume;
+pub(crate) use writer::set_title;
 
 #[derive(Args)]
 pub struct Metadata {
@@ -60,8 +68,11 @@ enum Action {
     Refresh { library: String },
     /// Rebuild items and lookup requests from the last published inventory.
     Reindex { library: String },
-    /// Queue a bounded page of parent scopes without contacting metadata.
+    /// Queue parent scopes, or reconcile one matched series now using its published links.
     Backfill {
+        /// Use the saved local edition and read season links immediately without rescanning files.
+        #[arg(long, conflicts_with_all = ["library", "limit", "retry_errors"])]
+        series: Option<Uuid>,
         /// Restrict work to one library with metadata lookups enabled.
         #[arg(long)]
         library: Option<String>,
@@ -142,7 +153,9 @@ impl Metadata {
                 let pool = local().await?;
                 let mut tx = pool.begin().await?;
                 let id =
-                    sqlx::query_scalar("SELECT id FROM library WHERE name=$1 AND enrich FOR SHARE")
+                    sqlx::query_scalar("SELECT l.id FROM libraries l JOIN libraries_config c ON c.library_id=l.id
+                        AND c.library_path_id IS NULL AND c.key='metadata_lookups' AND c.value='true'
+                        WHERE l.name=$1 AND l.removed_at IS NULL FOR SHARE OF l")
                         .bind(library)
                         .fetch_one(&mut *tx)
                         .await
@@ -152,6 +165,16 @@ impl Metadata {
                 return json(&serde_json::json!({"queued":queued}));
             }
             Action::Backfill {
+                series: Some(id), ..
+            } => {
+                let token = std::env::var("HEYA_METADATA_TOKEN")
+                    .context("set HEYA_METADATA_TOKEN to your installation's metadata token")?;
+                let client = Client::new(&self.url, &token)?;
+                let checked = hierarchy::reconcile_series(&local().await?, &client, id).await?;
+                return json(&serde_json::json!({"checked": checked}));
+            }
+            Action::Backfill {
+                series: None,
                 library,
                 limit,
                 retry_errors,
@@ -179,14 +202,8 @@ impl Metadata {
             }
             Action::Edit { item, fields } => {
                 let fields: serde_json::Value = serde_json::from_str(&fields)?;
-                anyhow::ensure!(fields.is_object(), "expected a JSON object");
-                let result =
-                    sqlx::query("UPDATE metadata_item SET local_edits=$2 WHERE local_id=$1")
-                        .bind(item)
-                        .bind(fields)
-                        .execute(&local().await?)
-                        .await?;
-                anyhow::ensure!(result.rows_affected() == 1, "unknown metadata binding");
+                let id = Uuid::parse_str(&item).context("expected a local entity UUID")?;
+                writer::replace_overrides(&local().await?, id, fields).await?;
                 return Ok(());
             }
             Action::Select { item, choice } => {
@@ -206,9 +223,8 @@ impl Metadata {
                 &sync::tick(
                     &local().await?,
                     &client,
-                    &self.url,
                     true,
-                    &mut hierarchy::EditionCache::default(),
+                    &mut sync::Consumer::default(),
                 )
                 .await?,
             ),

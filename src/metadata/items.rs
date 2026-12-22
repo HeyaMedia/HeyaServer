@@ -1,49 +1,79 @@
-//! The local item ID and edits never cross the service boundary.
-use super::{Tx, hierarchy, recovery, snapshots};
+//! Durable matching intents reconstructed from local catalog evidence.
+use super::{
+    Tx, documents, evidence, hierarchy, snapshots,
+    work::{self, Job},
+};
 use anyhow::{Context, Result, ensure};
 use heya_metadata_client::{
-    Client, Error, Read, Submission, Uuid,
-    api::{Claims, Detail, Discovery, Lookup, LookupResult, LookupState},
+    Client, Error, Submission,
+    api::{Discovery, Hit, Lookup, LookupResult, LookupState},
 };
-use serde_json::Value;
-use sqlx::{PgPool, types::Json};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection, PgPool};
+use uuid::Uuid;
 
-/// Keep offline scan intents in the same transaction as the local catalog.
-pub async fn enqueue_library(
-    conn: &mut sqlx::PgConnection,
-    items: Vec<(Uuid, Discovery)>,
-) -> Result<()> {
+fn fingerprint(input: &Discovery) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(input)?)))
+}
+
+pub async fn enqueue_library(conn: &mut PgConnection, items: Vec<(Uuid, Discovery)>) -> Result<()> {
     for batch in items.chunks(500) {
-        let payloads = batch
-            .iter()
-            .filter(|(_, evidence)| heya_metadata_client::api::KINDS.contains(&evidence.kind.as_str()))
-            .map(|(id, evidence)| {
-                let lookup = Lookup {
-                    key: Uuid::new_v4(),
-                    evidence: evidence.clone(),
-                    sections: vec![],
-                    candidate: None,
-                    entity_id: None,
-                };
-                serde_json::json!({"id":id,"payload":lookup})
-            })
-            .collect::<Vec<_>>();
-        // A rescan can preserve the local artist ID after correcting a guest
-        // credit. Do not keep showing the guest's snapshot during the new lookup.
-        sqlx::query("INSERT INTO metadata_item(local_id,intent,original,payload,state)
-            SELECT id,(payload->>'key')::uuid,payload-'key',payload,'queued'
-            FROM jsonb_to_recordset($1) AS r(id text,payload jsonb)
-            ON CONFLICT(local_id) DO UPDATE SET intent=excluded.intent,original=excluded.original,
-            (entity_id,language)=(SELECT metadata_item.entity_id,metadata_item.language
-                WHERE excluded.original#>>'{evidence,kind}' <> 'artist'
-                   OR metadata_item.original#>>'{evidence,ids,musicbrainz}' IS NULL
-                   OR metadata_item.original#>>'{evidence,ids,musicbrainz}'
-                       = excluded.original#>>'{evidence,ids,musicbrainz}'),
-            payload=excluded.payload,state='queued',request_id=NULL,outcome=NULL,error_code=NULL,attempts=0,identity_rechecks=0,due=now()
-            WHERE metadata_item.original IS DISTINCT FROM excluded.original
-              AND (metadata_item.payload-'key') IS DISTINCT FROM excluded.original
-              AND NOT (metadata_item.payload ? 'candidate' OR metadata_item.payload ? 'entity_id')")
-            .bind(Json(payloads)).execute(&mut *conn).await?;
+        let mut ids = Vec::new();
+        let mut languages = Vec::new();
+        let mut fingerprints = Vec::new();
+        for (id, input) in batch {
+            if heya_metadata_client::api::KINDS.contains(&input.kind.as_str()) {
+                ids.push(*id);
+                languages.push(
+                    heya_metadata_client::api::locale(input.language.as_deref()).unwrap_or("en-US"),
+                );
+                fingerprints.push(fingerprint(input)?);
+            }
+        }
+        if ids.is_empty() {
+            continue;
+        }
+        // A rescan can preserve the local UUID while replacing the provider identity.
+        // Remove the previous edition in the same transaction as the new intent.
+        let mut tx = conn.begin().await?;
+        let updates: Vec<(Uuid, bool)> = sqlx::query_as(
+            "INSERT INTO entity_metadata AS m(entity_id,language,evidence_fingerprint,next_retry_at)
+            SELECT e.id,x.language,x.fingerprint,now() FROM unnest($1::uuid[],$2::text[],$3::text[]) x(id,language,fingerprint)
+            JOIN entities e ON e.id=x.id AND e.available
+            JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+            JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+              AND c.key='metadata_lookups' AND c.value='true'
+            ORDER BY e.id ON CONFLICT(entity_id) DO UPDATE SET
+                match_state='queued',next_retry_at=now(),attempts=0,last_error=NULL,
+                evidence_fingerprint=excluded.evidence_fingerprint,language=excluded.language,
+                provider_entity_key=NULL,document_key=NULL,refreshed_at=NULL,
+                lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=NULL,dismissed_fingerprint=NULL
+            WHERE m.evidence_fingerprint IS DISTINCT FROM excluded.evidence_fingerprint
+              AND m.dismissed_fingerprint IS DISTINCT FROM excluded.evidence_fingerprint
+              AND m.review_choice_key IS NULL
+            RETURNING m.entity_id, OLD.provider_entity_key IS NOT NULL OR OLD.document_key IS NOT NULL",
+        )
+        .bind(ids)
+        .bind(languages)
+        .bind(fingerprints)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, was_bound) in updates {
+            if was_bound {
+                let year = batch
+                    .iter()
+                    .find(|(key, _)| *key == id)
+                    .and_then(|(_, input)| input.year);
+                sqlx::query("UPDATE entities SET year=$2 WHERE id=$1")
+                    .bind(id)
+                    .bind(year)
+                    .execute(&mut *tx)
+                    .await?;
+                snapshots::clear_projection(&mut tx, id).await?;
+            }
+        }
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -51,445 +81,743 @@ pub async fn enqueue_library(
 pub async fn enqueue(
     pool: &PgPool,
     item: &str,
-    mut evidence: Discovery,
-    mut sections: Vec<String>,
+    requested: Discovery,
+    sections: Vec<String>,
     retry: bool,
 ) -> Result<()> {
+    let id = Uuid::parse_str(item).context("expected a local entity UUID")?;
+    let language = heya_metadata_client::api::locale(requested.language.as_deref())
+        .context("unsupported language")?;
+    let mut tx = pool.begin().await?;
+    let evidence = evidence::load(&mut tx, id, Some(language))
+        .await?
+        .context("entity has no matching evidence")?;
     ensure!(
-        (1..=512).contains(&item.chars().count()),
-        "invalid local item ID"
+        !requested.upstream && sections.is_empty(),
+        "queued lookups use the local catalog evidence"
     );
     ensure!(
-        heya_metadata_client::api::KINDS.contains(&evidence.kind.as_str()),
-        "unsupported metadata kind"
+        evidence.kind == requested.kind
+            && (requested.ids.is_empty() || requested.ids == evidence.ids)
+            && requested
+                .query
+                .as_ref()
+                .is_none_or(|value| evidence.query.as_ref() == Some(value))
+            && requested
+                .year
+                .is_none_or(|value| evidence.year == Some(value))
+            && (requested.hints.is_none()
+                || serde_json::to_value(&requested.hints)?
+                    == serde_json::to_value(&evidence.hints)?),
+        "lookup evidence differs from the local catalog"
     );
-    evidence.language = Some(
-        heya_metadata_client::api::locale(evidence.language.as_deref())
-            .context("unsupported language")?
-            .into(),
-    );
-    sections.sort_unstable();
-    sections.dedup();
-    let input = Lookup {
-        key: Uuid::new_v4(),
-        evidence,
-        sections,
-        candidate: None,
-        entity_id: None,
-    };
-    // For library items, original is the scanner's evidence. Keep it when
-    // the operator supplies a corrected identity so a routine rescan cannot
-    // replace their choice. A changed file can still trigger a fresh match.
-    sqlx::query(
-        "INSERT INTO metadata_item(local_id,intent,original,payload,state)
-        VALUES ($1,$2,$3::jsonb-'key',$3,'queued')
-        ON CONFLICT(local_id) DO UPDATE SET intent=$2,
-          original=CASE WHEN EXISTS (SELECT FROM media_item WHERE id::text=$1)
-                        THEN metadata_item.original ELSE excluded.original END,
-          payload=$3,state='queued',request_id=NULL,outcome=NULL,error_code=NULL,attempts=0,identity_rechecks=0,due=now()
-        WHERE ($4 AND metadata_item.state NOT IN ('queued','pending'))
-           OR (metadata_item.original IS DISTINCT FROM excluded.original
-             AND (metadata_item.payload-'key') IS DISTINCT FROM excluded.original
-             AND NOT (metadata_item.payload ? 'candidate' OR metadata_item.payload ? 'entity_id'))",
-    )
-    .bind(item)
-    .bind(input.key)
-    .bind(Json(input))
-    .bind(retry)
-    .execute(pool)
-    .await?;
+    sqlx::query("INSERT INTO entity_metadata AS m(entity_id,language,next_retry_at)
+        SELECT e.id,$2,now() FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+        JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+          AND c.key='metadata_lookups' AND c.value='true' WHERE e.id=$1 AND e.available
+        ON CONFLICT(entity_id) DO UPDATE SET match_state='queued',next_retry_at=now(),attempts=0,
+            language=excluded.language,last_error=NULL,review_choice_key=NULL,dismissed_fingerprint=NULL,
+            lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=$4
+        WHERE $3 AND m.match_state NOT IN ('queued','pending')")
+        .bind(id).bind(language).bind(retry).bind(Uuid::now_v7()).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(())
 }
 
-pub async fn select(pool: &PgPool, item: &str, choice: Uuid) -> Result<()> {
+/// A library can contain available roots from before lookups were enabled.
+/// A retry must be able to start their first lookup without a rescan.
+pub(crate) async fn start_root(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
+    let missing: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entities e JOIN libraries l ON l.id=e.library_id
+           JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+             AND c.key='metadata_lookups' AND c.value='true'
+           WHERE e.id=$1 AND e.available AND l.removed_at IS NULL
+             AND e.kind IN ('movie','series','artist') AND e.parent_id IS NULL
+             AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id=e.id))",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !missing {
+        return Ok(false);
+    }
+    let Some(input) = evidence::load(conn, id, Some("en-US")).await? else {
+        return Ok(false);
+    };
+    if input.ids.is_empty() && input.query.is_none() {
+        return Ok(false);
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO entity_metadata(entity_id,language,evidence_fingerprint,next_retry_at)
+         VALUES($1,$2,$3,now()) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(&input.language)
+    .bind(fingerprint(&input)?)
+    .execute(conn)
+    .await?;
+    Ok(inserted.rows_affected() == 1)
+}
+
+/// The admin caller writes its audit row in the same transaction.
+pub(crate) async fn retry_in(
+    conn: &mut PgConnection,
+    id: Uuid,
+    replacement: Option<Uuid>,
+) -> sqlx::Result<bool> {
+    let replacement = replacement
+        .filter(|id| !id.is_nil())
+        .map(|id| format!("entity:{id}"));
+    let result = sqlx::query("UPDATE entity_metadata m SET match_state='queued',review_choice_key=$2,
+        last_error=NULL,next_retry_at=now(),attempts=0,dismissed_fingerprint=NULL,
+        lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=$3
+        FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+        JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+           AND c.key='metadata_lookups' AND c.value='true'
+        WHERE e.id=$1 AND m.entity_id=e.id AND e.available AND m.match_state NOT IN ('queued','pending')")
+        .bind(id).bind(replacement).bind(Uuid::now_v7()).execute(conn).await?;
+    Ok(result.rows_affected() != 0)
+}
+
+pub async fn select(pool: &PgPool, item: &str, selected: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
     ensure!(
-        select_in(&mut tx, item, choice).await?,
-        "not a pending choice for this item"
+        select_in(&mut tx, item, selected).await?,
+        "not a pending choice for this entity"
     );
     tx.commit().await?;
     Ok(())
 }
 
-pub(crate) async fn select_in(tx: &mut Tx<'_>, item: &str, choice: Uuid) -> sqlx::Result<bool> {
-    let Some((Json(mut input),Json(outcome)))=sqlx::query_as::<_,(Json<Lookup>,Json<LookupResult>)>(
-        "SELECT payload,outcome FROM metadata_item WHERE local_id=$1 AND state='needs_selection' FOR UPDATE")
-        .bind(item).fetch_optional(&mut **tx).await? else {return Ok(false);};
-    let Some(hit) = outcome
-        .candidates
-        .into_iter()
-        .find(|c| !choice.is_nil() && c.kind == input.evidence.kind
-            && c.candidate.or(c.id) == Some(choice))
-    else {
+/// Record the requested choice. The worker verifies it against the current reviewed result.
+pub(crate) async fn select_in(tx: &mut Tx<'_>, item: &str, selected: Uuid) -> sqlx::Result<bool> {
+    let Ok(id) = Uuid::parse_str(item) else {
         return Ok(false);
     };
-    input.key = Uuid::new_v4();
-    input.evidence = Discovery {
-        kind: hit.kind,
-        language: input.evidence.language,
-        ..Default::default()
-    };
-    input.candidate = hit.candidate;
-    input.entity_id = hit.id.filter(|_| input.candidate.is_none());
-    sqlx::query(
-        "UPDATE metadata_item SET intent=$2,payload=$3,state='queued',request_id=NULL,
-        outcome=NULL,error_code=NULL,attempts=0,identity_rechecks=0,due=now() WHERE local_id=$1",
+    if selected.is_nil() {
+        return Ok(false);
+    }
+    let result = sqlx::query(
+        "UPDATE entity_metadata SET match_state='queued',review_choice_key=$2,
+        next_retry_at=now(),last_error=NULL,attempts=0,dismissed_fingerprint=NULL,
+        refresh_request_key=NULL,lookup_retry_key=$3
+        WHERE entity_id=$1 AND match_state='needs_review' AND lookup_request_key IS NOT NULL",
     )
-    .bind(item)
-    .bind(input.key)
-    .bind(Json(input))
+    .bind(id)
+    .bind(format!("select:{selected}"))
+    .bind(Uuid::now_v7())
     .execute(&mut **tx)
     .await?;
-    Ok(true)
+    Ok(result.rows_affected() != 0)
+}
+
+fn review_client() -> Result<Client> {
+    let token = std::env::var("HEYA_METADATA_TOKEN").context("metadata token is not configured")?;
+    let root =
+        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
+    Ok(Client::new(&root, &token)?)
+}
+
+/// Search saved records only. Browsing options never starts a replacement or provider job.
+pub(crate) async fn review_search(
+    pool: &PgPool,
+    id: Uuid,
+    q: String,
+    series: Option<&str>,
+) -> Result<Vec<(Hit, Option<String>)>> {
+    use heya_metadata_client::api::{CatalogBulk, Search};
+    let Some(input) = evidence::load(&mut *pool.acquire().await?, id, None).await? else {
+        return Ok(Vec::new());
+    };
+    let kind = input.kind;
+    let nested = matches!(
+        kind.as_str(),
+        "season" | "episode" | "anime_season" | "anime_episode"
+    );
+    if nested && series.is_none() {
+        return Ok(Vec::new());
+    }
+    let client = review_client()?;
+    let mut hits = client
+        .search(&Search {
+            q,
+            kind: Some(kind.clone()),
+            limit: Some(20),
+            ..Default::default()
+        })
+        .await?;
+    let mut seen = std::collections::BTreeSet::new();
+    hits.retain(|hit| hit.kind == kind && hit.id.is_some_and(|id| !id.is_nil() && seen.insert(id)));
+    if !nested || hits.is_empty() {
+        return Ok(hits.into_iter().map(|hit| (hit, None)).collect());
+    }
+    // Titles like “Pilot” occur in many series. Only present verified slots
+    // in the matched show, including episodes numbered differently on disk.
+    let page = client
+        .bulk(&CatalogBulk {
+            ids: hits.iter().filter_map(|hit| hit.id).collect(),
+            depth: 0,
+            language: None,
+            queue_missing: false,
+        })
+        .await?;
+    let mut slots = std::collections::BTreeMap::new();
+    for item in page.items {
+        let record = item.edition.record;
+        if let Some((root, slot)) = record.ids.get("tmdb_order").and_then(|v| v.split_once('/'))
+            && Some(root) == series
+        {
+            slots.insert(record.id, slot.to_owned());
+        }
+    }
+    Ok(hits
+        .into_iter()
+        .filter_map(|hit| {
+            let slot = slots.remove(&hit.id?)?;
+            Some((hit, Some(slot)))
+        })
+        .collect())
+}
+
+pub(crate) async fn review_candidates(pool: &PgPool, id: Uuid) -> Result<Vec<Hit>> {
+    let Some(receipt) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT m.lookup_request_key FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+         JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+         WHERE m.entity_id=$1 AND m.match_state='needs_review' AND e.available AND m.lookup_request_key IS NOT NULL",
+    ).bind(id).fetch_optional(pool).await? else { return Ok(Vec::new()); };
+    let result = match review_client()?.lookup_status(receipt).await {
+        Ok(result) => result,
+        Err(Error::Service {
+            status: 404 | 410, ..
+        }) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(result.request_id == receipt, "mismatched metadata receipt");
+    if !matches!(result.state, LookupState::NeedsSelection) {
+        return Ok(Vec::new());
+    }
+    let still_reviewing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM entity_metadata m
+        JOIN entities e ON e.id=m.entity_id AND e.available JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+        WHERE m.entity_id=$1 AND m.match_state='needs_review' AND m.lookup_request_key=$2)")
+        .bind(id).bind(receipt).fetch_one(pool).await?;
+    Ok(if still_reviewing {
+        result.candidates
+    } else {
+        Vec::new()
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct Cached {
+    match_state: String,
+    provider_entity_key: Option<Uuid>,
+    language: Option<String>,
+    document_key: Option<String>,
+    attempts: i32,
+    next_retry_at: Option<crate::Timestamp>,
+    last_error: Option<String>,
+    review_choice_key: Option<String>,
+    lookup_request_key: Option<Uuid>,
 }
 
 pub async fn cached(pool: &PgPool, item: &str) -> Result<Value> {
-    sqlx::query_scalar("SELECT jsonb_build_object(
-        'local_id',local_id,'intent',intent,'state',state,'request_id',request_id,'outcome',outcome,
-        'attempts',i.attempts,'due',CASE WHEN state IN ('queued','pending') THEN i.due END,
-        'entity_id',i.entity_id,'language',i.language,'error_code',i.error_code,'local_edits',local_edits,
-        'refresh_pending',coalesce(s.wanted,false),'refresh_error',s.error_code,'snapshot',s.edition)
-        FROM metadata_item i LEFT JOIN metadata_snapshot s USING(entity_id,language) WHERE local_id=$1")
-        .bind(item).fetch_optional(pool).await?.context("unknown local item")
-}
-
-// Submission responses belong only to the intents captured before the POST.
-// Completion events must match the private receipt that is still active.
-pub async fn apply(
-    tx: &mut Tx<'_>,
-    intents: &[Uuid],
-    result: &LookupResult,
-    integrated: bool,
-) -> Result<usize> {
-    let rows: Vec<(String, Json<Lookup>, Option<Uuid>, Option<String>, i32)> = sqlx::query_as(
-        "SELECT local_id,payload,entity_id,language,attempts FROM metadata_item
-         WHERE (state='queued' AND intent=ANY($1))
-            OR (cardinality($1)=0 AND state='pending' AND request_id=$2)
-         ORDER BY local_id FOR UPDATE",
+    let id = Uuid::parse_str(item).context("expected a local entity UUID")?;
+    let row: Cached = sqlx::query_as(
+        "SELECT m.match_state,m.provider_entity_key,m.language,m.document_key,m.attempts,
+               m.next_retry_at,m.last_error,m.review_choice_key,m.lookup_request_key
+            FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+            JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL WHERE m.entity_id=$1",
     )
-    .bind(intents)
-    .bind(result.request_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let count = rows.len();
-    for (local, Json(input), previous, previous_lang, attempts) in rows {
-        let ready = matches!(result.state, LookupState::Ready);
-        let invalid = result.request_id.is_nil()
-            || matches!(result.state, LookupState::Pending)
-            || ready != result.entity_id.is_some()
-            || result.entity_id.is_some_and(|id| id.is_nil())
-            || (ready && (result.error_code.is_some() || input.evidence.language.is_none()))
-            || matches!(result.state, LookupState::NeedsSelection) != !result.candidates.is_empty()
-            || result.candidates.iter().any(|hit| {
-                hit.kind != input.evidence.kind || hit.candidate.or(hit.id).is_none_or(|id| id.is_nil())
-            });
-        let mut conflict = ready && input.entity_id.is_some() && input.entity_id != result.entity_id;
-        if !invalid && let Some(id) = result.entity_id {
-            // A conditional read can return 304. Check the saved edition
-            // before attaching it to a new local identity.
-            conflict |= sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM metadata_snapshot s
-                 WHERE entity_id=$1 AND language=$2 AND edition IS NOT NULL AND (
-                    edition#>>'{record,detail,kind}'<>$3 OR EXISTS(
-                        SELECT FROM jsonb_each_text($4) claim
-                        WHERE edition#>'{record,ids}' ? claim.key
-                        AND (edition#>'{record,ids}')->>claim.key<>claim.value)))",
-            )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .context("unknown local entity")?;
+    let overrides: Vec<(String, String)> =
+        sqlx::query_as("SELECT key,value FROM entity_overrides WHERE entity_id=$1 ORDER BY key")
             .bind(id)
-            .bind(&input.evidence.language)
-            .bind(&input.evidence.kind)
-            .bind(Json(&input.evidence.ids))
-            .fetch_one(&mut **tx).await?;
-        }
-        let mut error = if invalid {
-            Some("invalid_response".to_owned())
-        } else if conflict {
-            Some("binding_conflict".to_owned())
-        } else if matches!(result.state, LookupState::Failed) {
-            let code = result.error_code.as_deref().unwrap_or("provider_failed");
-            Some(if attempts >= recovery::RETRIES && recovery::temporary(code) {
-                format!("retry_exhausted_{code}")
+            .fetch_all(pool)
+            .await?;
+    let edits = overrides
+        .into_iter()
+        .map(|(key, value)| {
+            let value = if key == "year" {
+                value.parse::<i32>().map_or(Value::from(value), Value::from)
             } else {
-                code.to_owned()
-            })
-        } else {
-            result.error_code.clone()
-        };
-        if matches!(result.state, LookupState::NoMatch) && error.is_none()
-            && previous.is_none() && input.candidate.is_none() && input.entity_id.is_none()
-            && matches!(input.evidence.kind.as_str(), "release" | "release_group" | "recording")
-        {
-            let child: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM media_item i JOIN metadata_item m ON i.id::text=m.local_id
-                 WHERE m.local_id=$1 AND i.parent_id IS NOT NULL AND i.available
-                    AND m.payload-'key'=m.original AND m.local_edits='{}')",
-            ).bind(&local).fetch_one(&mut **tx).await?;
-            if child {
-                error = Some("parent_required".to_owned());
-            }
-        }
-        let target = result.entity_id.filter(|_| !invalid && !conflict);
-        let language = input.evidence.language.as_deref();
-        let staged = integrated && target.is_some() && previous.is_some()
-            && (previous != target || previous_lang.as_deref() != language);
-        sqlx::query(
-            "UPDATE metadata_item SET request_id=$2,outcome=$3,
-                state=CASE WHEN $4 THEN 'failed' ELSE $3::jsonb->>'state' END,error_code=$5,
-                entity_id=coalesce($6,entity_id),
-                language=CASE WHEN $6 IS NULL THEN language ELSE $7 END,
-                due=CASE WHEN $5='identity_conflict' THEN
-                     now()+CASE WHEN identity_rechecks=0 THEN interval '2 minutes' ELSE interval '15 minutes' END
-                     ELSE now() END WHERE local_id=$1",
-        )
-        .bind(&local)
-        .bind((!result.request_id.is_nil()).then_some(result.request_id))
-        .bind(Json(result))
-        .bind(invalid || conflict)
-        .bind(&error)
-        .bind(target.filter(|_| !staged))
-        .bind(language)
-        .execute(&mut **tx)
-        .await?;
-        if let (Some(id), Some(lang)) = (target, language) {
-            if staged {
-                snapshots::stage(tx, &local, input.key, id, lang).await?;
-            }
-            snapshots::schedule(tx, id, lang, false).await?;
-            if !staged {
-                hierarchy::matched(tx, &local).await?;
-            }
-        } else if error.as_deref() == Some("parent_required") && !invalid {
-            hierarchy::dependency(tx, &local).await?;
-        }
-    }
-    Ok(count)
-}
-
-pub fn transient(err: &Error) -> bool {
-    if matches!(err, Error::Service { code, .. } if matches!(code.as_str(),
-        "provider_paused" | "invalid_response" | "invalid_parameters" | "operator_retry_required"
-        | "identity_conflict" | "credentials_rejected" | "provider_disabled")) {
-        return false;
-    }
-    matches!(
-        err,
-        Error::Transport(_)
-            | Error::Timeout(_)
-            | Error::Service {
-                status: 408 | 429 | 500..=599,
-                ..
-            }
-    )
-}
-pub fn code(err: &Error) -> &str {
-    match err {
-        Error::Service { code, .. } => code,
-        Error::Protocol => "invalid_response",
-        Error::Timeout(_) => "timeout",
-        Error::Transport(_) => "service_unavailable",
-        _ => "configuration_error",
-    }
-}
-
-// A TVmaze link can arrive later than the series itself. Only a single,
-// published candidate with both canonical series IDs is eligible. A different
-// TVmaze ID, conflicting IMDb ID or an ambiguous list always needs review.
-fn verified_series(local: &Claims, published: &Claims) -> bool {
-    ["tmdb", "tvdb"].iter().all(|key| local.contains_key(*key))
-        && local.iter().all(|(key, value)| match published.get(key) {
-            Some(id) => value == id,
-            None => key == "tvmaze",
+                Value::from(value)
+            };
+            (key, value)
         })
+        .collect::<serde_json::Map<_, _>>();
+    let snapshot = match row.document_key {
+        Some(key) => documents::document(&key).await?,
+        None => Value::Null,
+    };
+    let refresh = row.match_state == "ready";
+    let wire_state = match (row.match_state.as_str(), row.last_error.as_deref()) {
+        ("needs_review", _) => "needs_selection",
+        ("no_match", Some("deleted")) => "deleted",
+        (state, _) => state,
+    };
+    Ok(
+        json!({"local_id":id,"intent":row.review_choice_key,"state":wire_state,"request_id":row.lookup_request_key,
+        "outcome":Value::Null,"attempts":row.attempts,"due":row.next_retry_at,"entity_id":row.provider_entity_key,
+        "language":row.language,"error_code":row.last_error,"local_edits":edits,
+        "refresh_pending":refresh && row.next_retry_at.is_some(),
+        "refresh_error":refresh.then_some(row.last_error).flatten(),"snapshot":snapshot}),
+    )
 }
 
-async fn check_series(pool: &PgPool, client: &Client) -> Result<()> {
-    let rows: Vec<(Json<Lookup>, Json<LookupResult>)> = sqlx::query_as(
-        "SELECT m.payload,m.outcome FROM metadata_item m
-         JOIN media_item i ON i.id::text=m.local_id JOIN library l ON l.id=i.library_id
-         WHERE m.state='needs_selection' AND i.kind IN ('tv','anime') AND l.enrich AND i.available
-           AND m.identity_rechecks<2 AND m.due<=now() AND m.original=m.payload-'key'
-           AND m.original#>'{evidence,ids}' ?& ARRAY['tmdb','tvdb','tvmaze']
-           AND jsonb_array_length(m.outcome->'candidates')=1
-           AND m.outcome#>>'{candidates,0,id}' IS NOT NULL
-         ORDER BY m.due,m.intent LIMIT 4",
-    )
-    .fetch_all(pool)
-    .await?;
-    for (Json(mut input), Json(outcome)) in rows {
-        let Some(id) = outcome.candidates.first().and_then(|hit| hit.id) else {
-            continue;
+fn input(job: &Job, evidence: Discovery, selected: Option<(Uuid, bool)>) -> Result<Lookup> {
+    let mut lookup = Lookup {
+        key: Uuid::nil(),
+        evidence,
+        sections: Vec::new(),
+        candidate: None,
+        entity_id: None,
+    };
+    if let Some((selected, private)) = selected {
+        lookup.evidence = Discovery {
+            kind: lookup.evidence.kind,
+            language: lookup.evidence.language,
+            ..Default::default()
         };
-        let prior = input.key;
-        let found = client
-            .record(id, input.evidence.language.as_deref(), None)
-            .await;
-        let mut next = None;
-        let mut retry = false;
-        let mut delay = 900.0_f64;
-        match found {
-            Ok(Read::Found { value, .. }) => {
-                let record = value.record;
-                if record.id == id
-                    && matches!(
-                        (input.evidence.kind.as_str(), record.detail),
-                        ("tv", Detail::Tv(_)) | ("anime", Detail::Anime(_))
-                    )
-                    && verified_series(&input.evidence.ids, &record.ids)
-                {
-                    // Submit verified claims through the normal durable lookup.
-                    // Preserve the full local evidence for later scans and edits.
-                    input
-                        .evidence
-                        .ids
-                        .retain(|key, _| record.ids.contains_key(key));
-                    input.key = Uuid::new_v4();
-                    next = Some(input);
+        if private {
+            lookup.candidate = Some(selected)
+        } else {
+            lookup.entity_id = Some(selected)
+        }
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"heya:entity-metadata-lookup:v1");
+    digest.update(job.id.as_bytes());
+    digest.update(job.lookup_retry_key.unwrap_or_default().as_bytes());
+    digest.update(serde_json::to_vec(&lookup)?);
+    let hash = digest.finalize();
+    let mut name = [0; 16];
+    name.copy_from_slice(&hash[..16]);
+    lookup.key = uuid::Builder::from_custom_bytes(name).into_uuid();
+    Ok(lookup)
+}
+
+fn candidate<'a>(result: &'a LookupResult, id: Uuid, kind: &str) -> Option<&'a Hit> {
+    if !matches!(result.state, LookupState::NeedsSelection) {
+        return None;
+    }
+    result
+        .candidates
+        .iter()
+        .find(|hit| hit.kind == kind && hit.candidate.or(hit.id) == Some(id))
+}
+
+fn choice(job: &Job) -> Option<(&str, Uuid)> {
+    let (mode, key) = job.review_choice_key.as_deref()?.split_once(':')?;
+    Some((mode, Uuid::parse_str(key).ok()?))
+}
+
+async fn acoustic_input(
+    pool: &PgPool,
+    job: &Job,
+    file: Uuid,
+) -> Result<Option<heya_metadata_client::api::FingerprintLookup>> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use heya_metadata_client::api::{FingerprintInput, FingerprintLookup};
+    use rusty_chromaprint::{Configuration, FingerprintCompressor};
+    let row = sqlx::query_as::<_, (i64, Vec<u8>)>(
+        "SELECT e.duration_ms,a.fingerprint FROM entities e JOIN entity_files ef ON e.id=ef.entity_id
+         JOIN library_files f ON f.id=ef.file_id JOIN sonic_analysis a ON a.file_id=f.id
+         WHERE e.id=$1 AND f.id=$2 AND e.available AND e.kind='track' AND f.status='ok'
+           AND NOT f.rescan_needed AND e.duration_ms BETWEEN 1000 AND 86400000
+           AND octet_length(a.fingerprint) BETWEEN 64 AND 65536",
+    ).bind(job.id).bind(file).fetch_optional(pool).await?;
+    let (Some((millis, raw)), Some(key)) = (row, job.lookup_retry_key) else {
+        return Ok(None);
+    };
+    let (words, tail) = raw.as_chunks::<4>();
+    if !tail.is_empty() {
+        return Ok(None);
+    }
+    let words: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+    let config = Configuration::preset_test2();
+    let packed = FingerprintCompressor::from(&config).compress(&words);
+    let fingerprint = URL_SAFE_NO_PAD.encode(packed);
+    if !(16..=65536).contains(&fingerprint.len()) {
+        return Ok(None);
+    }
+    Ok(Some(FingerprintLookup {
+        key,
+        input: FingerprintInput {
+            duration: ((millis + 500) / 1000) as i32,
+            fingerprint,
+        },
+    }))
+}
+
+pub(super) async fn submit(
+    pool: &PgPool,
+    client: &Client,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<(usize, usize)> {
+    let mut submitted = 0;
+    let mut finished = 0;
+    let mut due = Job::due(pool, &["pending"], 16).await?;
+    let in_flight: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (
+        SELECT FROM entity_metadata WHERE match_state='pending' LIMIT 48) active",
+    )
+    .fetch_one(pool)
+    .await?;
+    let budget = (16 - due.len() as i64).min(48 - in_flight);
+    if budget > 0 {
+        due.extend(Job::due(pool, &["queued"], budget).await?);
+    }
+    for mut job in due {
+        if job.match_state == "pending"
+            && let Some(receipt) = job.lookup_request_key
+        {
+            match client.lookup_status(receipt).await {
+                Ok(result) if result.request_id == receipt => {
+                    let complete = !matches!(result.state, LookupState::Pending);
+                    outcome(pool, client, &job, &result, cache).await?;
+                    finished += usize::from(complete);
+                }
+                Ok(_) => work::failure(pool, &job, "invalid_response", false).await?,
+                Err(Error::Service {
+                    status: 404 | 410, ..
+                }) => restart(pool, &job, "request_expired").await?,
+                Err(error) => {
+                    work::failure(pool, &job, work::code(&error), work::transient(&error)).await?
                 }
             }
-            Ok(Read::Pending(p)) => {
-                retry = true;
-                delay = delay.max(p.retry_after.as_secs_f64());
-            }
-            Err(ref err) if transient(err) => retry = true,
-            _ => {}
+            continue;
         }
-        if let Some(next) = next {
-            sqlx::query("UPDATE metadata_item SET intent=$2,payload=$3,state='queued',
-                request_id=NULL,outcome=NULL,error_code=NULL,identity_rechecks=2,due=now()
-                WHERE intent=$1 AND state='needs_selection'")
-                .bind(prior).bind(next.key).bind(Json(next)).execute(pool).await?;
-        } else {
-            sqlx::query(
-                "UPDATE metadata_item SET identity_rechecks=CASE WHEN $2
-                THEN identity_rechecks+1 ELSE 2 END,due=now()+make_interval(secs=>$3)
-                WHERE intent=$1 AND state='needs_selection'",
+        let Some(evidence) =
+            evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
+        else {
+            terminal(pool, &job, "no_match", Some("missing_lookup_evidence")).await?;
+            continue;
+        };
+        let selection = match choice(&job) {
+            Some(("entity", id)) => Some((id, false)),
+            Some(("select", id)) => {
+                let Some(receipt) = job.lookup_request_key else {
+                    terminal(pool, &job, "needs_review", Some("request_expired")).await?;
+                    continue;
+                };
+                match client.lookup_status(receipt).await {
+                    Ok(result) if result.request_id == receipt => {
+                        match candidate(&result, id, &evidence.kind) {
+                            Some(hit) => Some((id, hit.candidate.is_some())),
+                            None => {
+                                terminal(pool, &job, "needs_review", Some("candidate_not_found"))
+                                    .await?;
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        work::failure(pool, &job, "invalid_response", false).await?;
+                        continue;
+                    }
+                    Err(Error::Service {
+                        status: 404 | 410, ..
+                    }) => {
+                        terminal(pool, &job, "needs_review", Some("request_expired")).await?;
+                        continue;
+                    }
+                    Err(error) => {
+                        work::failure(pool, &job, work::code(&error), work::transient(&error))
+                            .await?;
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        if choice(&job).is_none() && evidence.query.is_none() && evidence.ids.is_empty() {
+            terminal(pool, &job, "no_match", Some("missing_lookup_evidence")).await?;
+            continue;
+        }
+        if choice(&job).is_none()
+            && evidence.kind == "recording"
+            && evidence.ids.contains_key("musicbrainz")
+        {
+            let edition: Option<String> = sqlx::query_scalar(
+                "SELECT min(d.value) FROM entities track
+                 JOIN entities_details d ON d.entity_id=track.parent_id
+                 WHERE track.id=$1 AND d.key='musicbrainz_release' AND d.ordinal<$2
+                 HAVING count(DISTINCT d.value)=1",
             )
-            .bind(prior)
-            .bind(retry)
-            .bind(delay)
-            .execute(pool)
+            .bind(job.id)
+            .bind(super::writer::PROVIDER_ORDINAL)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(id) = edition.as_deref().and_then(evidence::tag_mbid) {
+                cache.prime_release(client, id).await;
+            }
+        }
+        let submission = if let Some(("fingerprint", file)) = choice(&job) {
+            let Some(request) = acoustic_input(pool, &job, file).await? else {
+                terminal(pool, &job, "failed", Some("fingerprint_unavailable")).await?;
+                continue;
+            };
+            client.lookup_fingerprint(&request).await
+        } else {
+            let request = input(&job, evidence, selection)?;
+            client.lookup(&request).await
+        };
+        submitted += 1;
+        match submission {
+            Ok(Submission::Pending(receipt)) => {
+                save_receipt(
+                    pool,
+                    &mut job,
+                    receipt.id,
+                    receipt.retry_after.as_secs_f64().clamp(120.0, 3600.0),
+                )
+                .await?;
+            }
+            Ok(Submission::Complete(result)) if !result.request_id.is_nil() => {
+                if save_receipt(pool, &mut job, result.request_id, 0.0).await? {
+                    outcome(pool, client, &job, &result, cache).await?;
+                    finished += 1;
+                }
+            }
+            Ok(Submission::Complete(_)) => {
+                work::failure(pool, &job, "invalid_response", false).await?
+            }
+            Err(error) => {
+                let temporary = work::transient(&error);
+                // An admission limit applies to this client. A provider's
+                // rate_limited result on a receipt only backs off that item.
+                let code = match &error {
+                    Error::Service { status: 429, .. } => "lookup_rate_limited",
+                    _ => work::code(&error),
+                };
+                work::failure(pool, &job, code, temporary).await?;
+                if temporary {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((submitted, finished))
+}
+
+async fn save_receipt(pool: &PgPool, job: &mut Job, receipt: Uuid, delay: f64) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    if !job.lock(&mut tx).await? {
+        return Ok(false);
+    }
+    job.version = sqlx::query_scalar("UPDATE entity_metadata SET match_state='pending',lookup_request_key=$2,
+        next_retry_at=now()+make_interval(secs=>$3),last_error=NULL WHERE entity_id=$1 RETURNING xmin::text")
+        .bind(job.id).bind(receipt).bind(delay).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    job.match_state = "pending".to_owned();
+    job.lookup_request_key = Some(receipt);
+    Ok(true)
+}
+
+pub(super) async fn completed(
+    pool: &PgPool,
+    client: &Client,
+    result: &LookupResult,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<usize> {
+    ensure!(
+        !result.request_id.is_nil() && !matches!(result.state, LookupState::Pending),
+        "invalid metadata completion"
+    );
+    let rows = Job::for_receipt(pool, result.request_id).await?;
+    for job in &rows {
+        outcome(pool, client, job, result, cache).await?;
+    }
+    Ok(rows.len())
+}
+
+async fn outcome(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    result: &LookupResult,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    match result.state {
+        LookupState::Ready
+            if result.entity_id.is_some_and(|id| !id.is_nil())
+                && result.error_code.is_none()
+                && choice(job)
+                    .is_none_or(|(mode, id)| mode != "entity" || result.entity_id == Some(id)) =>
+        {
+            let evidence =
+                evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref())
+                    .await?;
+            let Some(mut evidence) = evidence else {
+                terminal(pool, job, "no_match", Some("missing_lookup_evidence")).await?;
+                return Ok(());
+            };
+            // An acoustic lookup is evidence, not an explicit override of file IDs.
+            if matches!(choice(job), Some(("entity" | "select", _))) {
+                evidence.ids.clear();
+            }
+            snapshots::initial(
+                pool,
+                client,
+                job,
+                result.entity_id.context("missing result entity")?,
+                &evidence,
+                cache,
+            )
             .await?;
         }
+        LookupState::Pending => {
+            if job.attempts >= 12 {
+                work::failure(pool, job, "receipt_timeout", false).await?;
+                return Ok(());
+            }
+            let mut tx = pool.begin().await?;
+            if job.lock(&mut tx).await? {
+                sqlx::query(
+                    "UPDATE entity_metadata SET attempts=attempts+1,
+                    next_retry_at=now()+make_interval(secs=>least(1800,120*(1<<least(attempts,4))))
+                    WHERE entity_id=$1",
+                )
+                .bind(job.id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
+        }
+        LookupState::NeedsSelection if !result.candidates.is_empty() => {
+            if let [hit] = result.candidates.as_slice()
+                && matches!(hit.kind.as_str(), "tv" | "anime")
+                && hit.candidate.is_none()
+                && let Some(id) = hit.id.filter(|id| !id.is_nil())
+                && result.error_code.is_none()
+                && job.provider.is_none()
+                && job.document_key.is_none()
+                && job.review_choice_key.is_none()
+                && snapshots::confirm_series(pool, client, job, id, &hit.kind, cache).await?
+            {
+                return Ok(());
+            }
+            if result.error_code.is_none()
+                && job.provider.is_none()
+                && job.document_key.is_none()
+                && job.review_choice_key.is_none()
+                && result.candidates.iter().any(|hit| hit.kind == "artist")
+            {
+                // Search can return unrelated names alongside the exact one.
+                // Two exact names still require review. The one remaining
+                // candidate must also prove a local album through its credits.
+                let title: Option<String> = sqlx::query_scalar(
+                    "SELECT title FROM entities WHERE id=$1 AND kind='artist' AND available",
+                )
+                .bind(job.id)
+                .fetch_optional(pool)
+                .await?;
+                if let Some(title) = title {
+                    let name = title.trim().to_lowercase();
+                    let tagged = evidence::performer(pool, job.id).await?;
+                    let mut exact = result.candidates.iter().filter(|hit| {
+                        hit.kind == "artist"
+                            && match tagged {
+                                Some(mbid) => hit.musicbrainz == Some(mbid),
+                                None => hit.title.trim().to_lowercase() == name,
+                            }
+                    });
+                    if let Some(hit) = exact.next()
+                        && exact.next().is_none()
+                        && hit.candidate.is_none()
+                        && let (Some(id), Some(mbid)) = (hit.id, hit.musicbrainz)
+                        && snapshots::confirm_artist(pool, client, job, id, mbid, cache).await?
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            terminal(pool, job, "needs_review", result.error_code.as_deref()).await?;
+        }
+        LookupState::NoMatch => {
+            terminal(pool, job, "no_match", result.error_code.as_deref()).await?
+        }
+        LookupState::Failed => {
+            let error = result.error_code.as_deref().unwrap_or("provider_failed");
+            // An upstream lease can expire while a source is waiting in the
+            // provider queue. Give an unbound automatic lookup one fresh intent.
+            // A second expiry stays visible for review instead of looping.
+            let first_expiry = error == "expired"
+                && job.provider.is_none()
+                && job.document_key.is_none()
+                && job.lookup_retry_key.is_none()
+                && job.review_choice_key.is_none();
+            let temporary = matches!(
+                error,
+                "queue_full"
+                    | "rate_limited"
+                    | "provider_timeout"
+                    | "service_unavailable"
+                    | "identity_conflict"
+            );
+            if first_expiry || (temporary && choice(job).is_none()) {
+                restart(pool, job, error).await?;
+            } else {
+                terminal(pool, job, "failed", Some(error)).await?;
+            }
+        }
+        _ => work::failure(pool, job, "invalid_response", false).await?,
     }
     Ok(())
 }
 
-pub async fn submit(pool: &PgPool, client: &Client, integrated: bool) -> Result<usize> {
-    // Reserve capacity for interactive lookups. A shared queue at capacity
-    // should slow this lane without delaying completions or cached records.
-    let budget: i64 = sqlx::query_scalar(
-        "SELECT CASE WHEN EXISTS(
-        SELECT FROM metadata_item WHERE state='queued' AND error_code IN ('queue_full','rate_limited') AND due>now())
-        THEN 0 ELSE least(16, 48-count(*)) END
-        FROM (SELECT FROM metadata_item WHERE state='pending' LIMIT 48) active",
-    )
-    .fetch_one(pool)
-    .await?;
-    if budget == 0 {
-        return Ok(0);
+async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
+    if job.attempts >= 6 || choice(job).is_some() {
+        work::failure(pool, job, error, false).await?;
+        return Ok(());
     }
-    if integrated {
-        recovery::requeue(pool, budget).await?;
-        let cooling: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM metadata_item
-             WHERE state='queued' AND error_code IN ('queue_full','rate_limited') AND due>now())",
-        ).fetch_one(pool).await?;
-        if cooling {
-            return Ok(0);
-        }
+    let mut tx = pool.begin().await?;
+    if job.lock(&mut tx).await? {
+        sqlx::query(
+            "UPDATE entity_metadata SET match_state='queued',attempts=attempts+1,last_error=$2,
+            lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=$3,
+            next_retry_at=now()+make_interval(secs=>greatest(
+                CASE WHEN $2 IN ('queue_full','rate_limited') THEN 300
+                     WHEN $2='expired' THEN 300 + floor(random()*300)::int ELSE 0 END,
+                30*(1<<least(attempts,6))))
+            WHERE entity_id=$1",
+        )
+        .bind(job.id)
+        .bind(error)
+        .bind(Uuid::now_v7())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
     }
-    check_series(pool, client).await?;
-    // The first published provider may not yet know the other providers' IDs.
-    // Ask again with identical evidence and a fresh receipt, never remove a
-    // conflicting claim or accept a proposed choice. Ignore hand-picked IDs.
-    sqlx::query("WITH retry AS (
-            SELECT m.local_id,gen_random_uuid() AS intent
-            FROM metadata_item m JOIN media_item i ON i.id::text=m.local_id
-            JOIN library l ON l.id=i.library_id
-            WHERE m.state='failed' AND m.error_code='identity_conflict'
-              AND m.identity_rechecks<2 AND m.due<=now() AND i.available AND l.enrich
-              AND m.original=m.payload-'key' AND i.kind IN ('movie','tv','anime','artist')
-              AND (SELECT count(*) FROM jsonb_object_keys(m.original#>'{evidence,ids}'))>1
-            ORDER BY m.due,m.intent LIMIT $1 FOR UPDATE OF m SKIP LOCKED
-        ) UPDATE metadata_item m SET intent=r.intent,payload=m.original||jsonb_build_object('key',r.intent),
-          state='queued',request_id=NULL,outcome=NULL,error_code=NULL,
-          identity_rechecks=m.identity_rechecks+1 FROM retry r WHERE m.local_id=r.local_id")
-        .bind(budget).execute(pool).await?;
-    let due: Vec<Json<Lookup>> = sqlx::query_scalar(
-        "SELECT m.payload FROM metadata_item m
-         LEFT JOIN media_item i ON i.id::text=m.local_id
-         LEFT JOIN library l ON l.id=i.library_id
-         WHERE m.state='queued' AND m.due<=now() AND (i.id IS NULL OR (i.available AND l.enrich))
-         ORDER BY m.due,m.intent LIMIT $1",
-    )
-    .bind(budget)
-    .fetch_all(pool)
-    .await?;
-    // Only the integrated schema supports multiple bindings per receipt.
-    // Compare the entire request except its random key, including selections,
-    // language and sections. Limit the group to the admission window above.
-    let mut groups: Vec<(Lookup, Vec<Uuid>)> = Vec::new();
-    for Json(input) in due {
-        if integrated && let Some((_, keys)) = groups.iter_mut().find(|(other, _)| {
-            let mut same_key = input.clone();
-            same_key.key = other.key;
-            serde_json::json!(same_key) == serde_json::json!(other)
-        }) {
-            keys.push(input.key);
-        } else {
-            let key = input.key;
-            groups.push((input, vec![key]));
-        }
-    }
-    let mut sent = 0;
-    for (input, keys) in groups {
-        if integrated {
-            let existing = sqlx::query(
-                "WITH active AS (
-                     SELECT request_id,due,error_code FROM metadata_item
-                     WHERE state='pending' AND payload-'key'=$2::jsonb-'key'
-                     ORDER BY due,request_id LIMIT 1 FOR SHARE
-                 ) UPDATE metadata_item m SET state='pending',request_id=a.request_id,
-                     due=a.due,error_code=a.error_code FROM active a
-                   WHERE m.intent=ANY($1) AND m.state='queued'",
-            )
-            .bind(&keys)
-            .bind(Json(&input))
-            .execute(pool)
-            .await?;
-            if existing.rows_affected() != 0 {
-                continue;
+    Ok(())
+}
+
+async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if job.lock(&mut tx).await? {
+        sqlx::query(
+            "UPDATE entity_metadata SET match_state=$2,next_retry_at=NULL,last_error=$3,
+            review_choice_key=NULL,refresh_request_key=NULL WHERE entity_id=$1",
+        )
+        .bind(job.id)
+        .bind(state)
+        .bind(error)
+        .execute(&mut *tx)
+        .await?;
+        if state == "no_match" && job.provider.is_none() {
+            let parent: Option<Uuid> =
+                sqlx::query_scalar("SELECT parent_id FROM entities WHERE id=$1")
+                    .bind(job.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if let Some(parent) = parent {
+                hierarchy::queue(&mut tx, vec![parent]).await?;
             }
         }
-        match client.lookup(&input).await {
-            Ok(Submission::Pending(p)) => {
-                sqlx::query(
-                    "UPDATE metadata_item SET request_id=$2,state='pending',
-                    error_code=NULL,due=now()+make_interval(secs=>$3)
-                    WHERE intent=ANY($1) AND state='queued'",
-                )
-                .bind(&keys)
-                .bind(p.id)
-                .bind(p.retry_after.as_secs_f64())
-                .execute(pool)
-                .await?;
-            }
-            Ok(Submission::Complete(result)) => {
-                let mut tx = pool.begin().await?;
-                apply(&mut tx, &keys, &result, integrated).await?;
-                tx.commit().await?;
-                if result.error_code.as_deref() == Some("rate_limited") {
-                    break;
-                }
-            }
-            Err(err) => {
-                recovery::failure(pool, &keys, None, &err).await?;
-                if transient(&err) {
-                    break;
-                }
-            }
-        }
-        sent += 1;
+        tx.commit().await?;
     }
-    Ok(sent)
+    Ok(())
 }

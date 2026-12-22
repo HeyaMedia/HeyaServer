@@ -6,17 +6,18 @@ Configure local Git hooks and review fixture and standalone-clone boundaries for
 
 - Git 2.30 or later
 - [Gitleaks v8](https://github.com/gitleaks/gitleaks) on `PATH` (for example, `brew install gitleaks`)
-- Optional for future formatting checks: `rustfmt` from `rustup`
+- Rust 2024 with `rustfmt`
+- `timeout` or `gtimeout` from GNU coreutils if your system lacks `timeout`
 
 ## Procedure
 
 1. Open the Heya Server repository root.
-2. Run `./scripts/setup-hooks`.
+2. Run `make hooks`.
 3. If the script reports an existing `core.hooksPath` or custom hook in `.git/hooks`, chain `.githooks/pre-commit` and `.githooks/pre-push` instead of overwriting it.
 
 ## Verification
 
-1. Run `git config --local --get core.hooksPath` and confirm it prints `.githooks`.
+1. Run `git config --get core.hooksPath` to see the active setting. Run `git rev-parse --git-path hooks/pre-commit` and `git rev-parse --git-path hooks/pre-push` to confirm that Git resolves both executable files in `.githooks`.
 2. Run `gitleaks version` and confirm version 8 is installed.
 3. Run the first full repository Gitleaks scan at the publication gate before the first push.
 
@@ -34,9 +35,11 @@ The repository configures [`.gitleaks.toml`](../.gitleaks.toml) with Gitleaks de
 | `.githooks/pre-commit` | Staged additions and edits | Checks whitespace, rejects private files and out-of-repository symlinks, and scans staged content with redacted Gitleaks output. Handles initial commits and partial staging. |
 | `.githooks/pre-push` | Outgoing commits and tip snapshot | Scans outgoing commit ranges, including initial commits and branches without upstream history, with redacted Gitleaks output and tree checks. |
 
-Formatting checks are configured in `scripts/check-tree` for staged `.rs` files using `rustfmt --edition 2024 --check`.
-They stay disabled by default (`HEYA_HOOK_FORMAT=0`) until production readiness.
-Set `HEYA_HOOK_FORMAT=1` to opt in locally.
+The commit hook checks staged Rust files with `rustfmt`. It leaves the index and working files unchanged.
+The hook stops the commit after 13 seconds. It allows one more second for tools to exit.
+
+Run `make fmt` to format the workspace. Review the diff and stage the changes you want.
+Run `git hook run pre-commit` with Git 2.36 or later to check the staged files again.
 
 ## Fixture boundaries
 
@@ -50,12 +53,13 @@ Set `HEYA_HOOK_FORMAT=1` to opt in locally.
 | `testdata/library/musicidv3/**/*.mp3` | Ignored (11 MiB) | Large encoded MP3 blobs. |
 | `testdata/library/**/*.{jpg,jpeg,png,webp}` | Ignored (15 MiB) | External movie, TV, and anime artwork. |
 | `testdata/library/` text, stubs, and relative links | Tracked | Safe NFO, SRT, LRC, stub files, and 379 intra-repository links into `testdata/media/`. |
-| `REFACTOR-CLEANUP.md` | Excluded in `.git/info/exclude` | Local symlink pointing outside the repository (`../../REFACTOR-CLEANUP.md`). |
+| `REFACTOR-CLEANUP.md` | Excluded in `.git/info/exclude` | Local symlink pointing outside the repository (`../REFACTOR-CLEANUP.md`). |
 
 ## Standalone checkout
 
 Use `cargo build --locked` in the standalone server repository. The combined checkout keeps its parent Cargo workspace, target directory and lockfile.
-The server manifest declares its own dependencies. Both layouts use the same local metadata client. Keep both locks aligned when changing dependencies.
+Both layouts use the same local metadata client. Update each lockfile in its own build context when dependencies change.
+The combined workspace can include optional dependencies that the standalone server omits. Keep the standalone lockfile with the server snapshot.
 Follow [operations](operations.md) for the standalone database and launch commands. Keep `docs/STYLE.md` local and the optional cleanup link untracked.
 
 The snapshot contains only API and client sources from HeyaMetadata 0.1.9, the client guide and independent crate manifests.
@@ -65,7 +69,7 @@ Keep the metadata service, credentials, database and release workflow separate.
 
 ### Refresh the snapshot
 
-1. Coordinate a reviewed metadata revision and compatible workspace lock with the integration owner.
+1. Confirm that the standalone server lockfile resolves the reviewed metadata client and API versions.
 2. Set `CANDIDATE` to a new directory under a private parent directory.
 3. From the combined server directory, run `python3 scripts/freeze-inputs.py --output "$CANDIDATE"` with Python 3.11 or later.
 4. Review the candidate manifests, source changes, licenses, checksum list and lockfile together.
@@ -83,5 +87,5 @@ The numeric tag workflow requires a matching manifest version and a commit on `m
 Neither workflow needs publication credentials. Complete the private full-history and tree scans before the first push. Review all exceptions and signing requirements separately.
 
 `make image` uses an allowlisted context, pinned Rust and Debian image digests, a dated package snapshot and `cargo build --locked`.
-The runtime includes media tools. Mount data outside the image. Keep models, optional device SDKs, pending SQL and private libraries outside the build context.
+The runtime includes media tools. Mount data outside the image. Keep models, optional device SDKs and private libraries outside the build context.
 The image and tag workflow still require an isolated build and [readiness review](readiness.md).

@@ -49,10 +49,7 @@ pub fn hash(password: &str) -> Result<String> {
 const MAX_PASSWORD_BYTES: usize = 1024;
 
 pub fn validate_new_password(password: &str) -> Result<()> {
-    ensure!(
-        password.len() >= 12,
-        "Password is too short. Use at least 12 UTF-8 bytes."
-    );
+    ensure!(!password.is_empty(), "Enter a password.");
     ensure!(
         password.len() <= MAX_PASSWORD_BYTES,
         "Password is too long. Use at most {MAX_PASSWORD_BYTES} UTF-8 bytes."
@@ -74,15 +71,55 @@ fn read_hash(stdin: bool) -> Result<String> {
     hash(&password)
 }
 
+/// A single session may be scoped to its owner. Only administrators and the
+/// local CLI may revoke another account's session.
+pub(crate) enum Revoke {
+    All(Uuid),
+    One { id: Uuid, owner: Option<Uuid> },
+}
+
+pub(crate) async fn revoke<'e>(db: impl sqlx::PgExecutor<'e>, target: Revoke) -> sqlx::Result<i64> {
+    let (owner, session) = match target {
+        Revoke::All(user) => (Some(user), None),
+        Revoke::One { id, owner } => (owner, Some(id)),
+    };
+    sqlx::query_scalar(
+        "WITH revoked AS (
+             UPDATE account_sessions SET revoked_at=clock_timestamp()
+             WHERE ($1::uuid IS NULL OR account_id=$1) AND ($2::uuid IS NULL OR id=$2)
+               AND revoked_at IS NULL RETURNING id
+         ), discarded AS (
+             DELETE FROM playback_sessions p USING revoked r WHERE p.account_session_id=r.id
+         ) SELECT count(*) FROM revoked",
+    )
+    .bind(owner)
+    .bind(session)
+    .fetch_one(db)
+    .await
+}
+
 pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
     let mut tx = pool.begin().await?;
     match action {
         Command::List => {
-            let rows: Vec<serde_json::Value>=sqlx::query_scalar(
-                "SELECT jsonb_build_object('id',a.id,'username',a.username,'enabled',a.enabled,'admin',a.is_admin,
-                'libraries',coalesce(jsonb_agg(l.name ORDER BY l.name) FILTER(WHERE l.id IS NOT NULL),'[]'))
-                FROM account a LEFT JOIN library_access g ON g.account_id=a.id LEFT JOIN library l ON g.library_id=l.id
-                GROUP BY a.id ORDER BY username").fetch_all(&mut *tx).await?;
+            #[derive(sqlx::FromRow, serde::Serialize)]
+            struct User {
+                id: Uuid,
+                username: String,
+                enabled: bool,
+                admin: bool,
+                libraries: Vec<String>,
+            }
+            let rows = sqlx::query_as::<_, User>(
+                "SELECT a.id, a.username, NOT a.disabled AS enabled, a.is_admin AS admin,
+                        ARRAY(SELECT l.name FROM library_access g
+                              JOIN libraries l ON l.id = g.library_id
+                              WHERE g.account_id = a.id AND l.removed_at IS NULL
+                              ORDER BY l.name) AS libraries
+                 FROM accounts a ORDER BY username",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
             crate::cli::json(&rows)?;
         }
         Command::Add {
@@ -94,7 +131,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                 !name.trim().is_empty() && name.trim() == name,
                 "invalid user name"
             );
-            sqlx::query("INSERT INTO account(username,password_hash,is_admin) VALUES ($1,$2,$3)")
+            sqlx::query("INSERT INTO accounts(username,password_hash,is_admin) VALUES ($1,$2,$3)")
                 .bind(name)
                 .bind(read_hash(password_stdin)?)
                 .bind(admin)
@@ -103,56 +140,48 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
         }
         Command::Promote { name } => {
             let user: Uuid = sqlx::query_scalar(
-                "UPDATE account SET is_admin=true WHERE username=$1 AND enabled RETURNING id",
+                "UPDATE accounts SET is_admin=true WHERE username=$1 AND NOT disabled RETURNING id",
             )
             .bind(name)
             .fetch_optional(&mut *tx)
             .await?
             .context("unknown or disabled account")?;
-            sqlx::query("DELETE FROM login_session WHERE account_id=$1")
-                .bind(user)
-                .execute(&mut *tx)
-                .await?;
+            revoke(&mut *tx, Revoke::All(user)).await?;
         }
         Command::Password {
             name,
             password_stdin,
         } => {
             let id: Uuid = sqlx::query_scalar(
-                "UPDATE account SET password_hash=$2 WHERE username=$1 RETURNING id",
+                "UPDATE accounts SET password_hash=$2 WHERE username=$1 RETURNING id",
             )
             .bind(name)
             .bind(read_hash(password_stdin)?)
             .fetch_optional(&mut *tx)
             .await?
             .context("unknown user")?;
-            sqlx::query("DELETE FROM login_session WHERE account_id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            revoke(&mut *tx, Revoke::All(id)).await?;
         }
         Command::Enable { ref name } | Command::Disable { ref name } => {
             let enabled = matches!(action, Command::Enable { .. });
             if !enabled {
-                let admins:Vec<String>=sqlx::query_scalar("SELECT username FROM account WHERE is_admin AND enabled ORDER BY id FOR UPDATE")
+                let admins:Vec<String>=sqlx::query_scalar("SELECT username FROM accounts WHERE is_admin AND NOT disabled ORDER BY id FOR UPDATE")
                     .fetch_all(&mut *tx).await?;
                 ensure!(
                     admins.len() != 1 || admins[0] != *name,
                     "cannot disable the last administrator"
                 );
             }
-            let id: Uuid =
-                sqlx::query_scalar("UPDATE account SET enabled=$2 WHERE username=$1 RETURNING id")
-                    .bind(name)
-                    .bind(enabled)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .context("unknown user")?;
+            let id: Uuid = sqlx::query_scalar(
+                "UPDATE accounts SET disabled=NOT $2 WHERE username=$1 RETURNING id",
+            )
+            .bind(name)
+            .bind(enabled)
+            .fetch_optional(&mut *tx)
+            .await?
+            .context("unknown user")?;
             if !enabled {
-                sqlx::query("DELETE FROM login_session WHERE account_id=$1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                revoke(&mut *tx, Revoke::All(id)).await?;
             }
         }
         Command::Grant {
@@ -164,7 +193,9 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             ref library,
         } => {
             let (user, library): (Uuid, Uuid) = sqlx::query_as(
-                "SELECT a.id,l.id FROM account a, library l WHERE a.username=$1 AND l.name=$2",
+                "SELECT a.id,l.id FROM accounts a, libraries l
+                 WHERE a.username=$1 AND l.name=$2 AND l.removed_at IS NULL
+                 FOR UPDATE OF a FOR SHARE OF l",
             )
             .bind(name)
             .bind(library)
@@ -172,7 +203,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             .await?
             .context("unknown user or library")?;
             if matches!(action, Command::Grant { .. }) {
-                sqlx::query("INSERT INTO library_access VALUES ($1,$2) ON CONFLICT DO NOTHING")
+                sqlx::query("INSERT INTO library_access(account_id,library_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
                     .bind(user)
                     .bind(library)
                     .execute(&mut *tx)
@@ -183,9 +214,15 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                     .bind(library)
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query("DELETE FROM file_ticket t USING login_session s, library_file f
-                    WHERE s.digest=t.session_digest AND s.account_id=$1 AND f.id=t.file_id AND f.library_id=$2")
-                    .bind(user).bind(library).execute(&mut *tx).await?;
+                sqlx::query(
+                    "DELETE FROM playback_sessions p USING library_files f, library_paths l
+                     WHERE p.account_id=$1 AND f.id=p.file_id AND l.id=f.library_path_id
+                       AND l.library_id=$2",
+                )
+                .bind(user)
+                .bind(library)
+                .execute(&mut *tx)
+                .await?;
             }
         }
     }
@@ -213,7 +250,7 @@ pub async fn login(
         return Ok(None);
     }
     let stored: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id,password_hash FROM account WHERE username=$1 AND enabled")
+        sqlx::query_as("SELECT id,password_hash FROM accounts WHERE username=$1 AND NOT disabled")
             .bind(name)
             .fetch_optional(pool)
             .await?;
@@ -234,8 +271,8 @@ pub async fn login(
     };
     let token = token();
     let result = sqlx::query(
-        "INSERT INTO login_session(digest,account_id,client_name)
-        SELECT $1,id,$4 FROM account WHERE id=$2 AND password_hash=$3 AND enabled FOR SHARE",
+        "INSERT INTO account_sessions(token_hash,account_id,device_name)
+         SELECT $1,id,$4 FROM accounts WHERE id=$2 AND password_hash=$3 AND NOT disabled FOR SHARE",
     )
     .bind(digest(&token))
     .bind(id)

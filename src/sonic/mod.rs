@@ -1,16 +1,47 @@
+pub(crate) mod basics;
 mod dsp;
 mod inference;
 mod mix;
 pub(crate) use mix::Mix;
 mod models;
+pub(crate) mod projection;
+
+// Apply a dispatch boundary to every ordered input. Otherwise a merge join
+// can read the entire processed prefix on one side before returning a file.
+macro_rules! eligible_files {
+    ($($lower:literal)?) => {
+        concat!(
+            "SELECT f.id AS file_id, f.content_stamp, f.library_id
+             FROM library_files f JOIN library_paths r ON r.id = f.library_path_id
+             JOIN libraries l ON l.id = r.library_id
+             WHERE l.kind = 'music' AND l.removed_at IS NULL
+               AND f.class = 'primary' AND f.status = 'ok'
+               AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed",
+            $(" AND f.id >= ", $lower,)?
+            " AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio'",
+            $(" AND a.file_id >= ", $lower,)?
+            ") AND EXISTS (
+               SELECT FROM entity_files m JOIN entities t ON t.id = m.entity_id
+               WHERE m.file_id = f.id AND t.library_id = l.id AND t.kind = 'track' AND t.available",
+            $(" AND m.file_id >= ", $lower,)?
+            ")"
+        )
+    };
+}
+
 pub mod queue;
 pub use models::VERSION;
 
-use crate::library::probe;
+use crate::library::{
+    probe,
+    volume::{File, MediaInput, Volume},
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use sqlx::PgPool;
+use std::{collections::BTreeMap, path::PathBuf};
 use tokio::process::Command as Process;
+use uuid::Uuid;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -43,7 +74,9 @@ pub async fn command(action: Command) -> Result<()> {
         } => {
             let pool = crate::db::connect().await?;
             crate::db::ready(&pool).await?;
-            let id = sqlx::query_scalar("SELECT id FROM library WHERE name=$1 AND kind='music'")
+            let id = sqlx::query_scalar(
+                "SELECT id FROM libraries WHERE name = $1 AND kind = 'music' AND removed_at IS NULL",
+            )
                 .bind(name)
                 .fetch_one(&pool)
                 .await
@@ -59,7 +92,7 @@ pub async fn command(action: Command) -> Result<()> {
             crate::cli::json(&status(&pool).await?)
         }
         Command::Analyze { path } => {
-            let mut profile = analyze(&path).await?;
+            let mut profile = analyze(&Volume::open_path(&path).await?).await?;
             profile.details["dimensions"] = json!(profile.vector.len());
             profile.details["fingerprint_words"] = json!(profile.fingerprint.len() / 4);
             crate::cli::json(&profile.details)
@@ -73,7 +106,7 @@ struct Profile {
     fingerprint: Vec<u8>,
 }
 
-async fn decode(path: &Path, recover: bool) -> Result<Option<Vec<u8>>> {
+async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
     let mut ffmpeg = Process::new("ffmpeg");
     if recover {
         ffmpeg.args(["-max_error_rate", "0.001"]);
@@ -86,14 +119,14 @@ async fn decode(path: &Path, recover: bool) -> Result<Option<Vec<u8>>> {
             "-v",
             "error",
             "-protocol_whitelist",
-            "file",
+            input.protocols(),
             "-format_whitelist",
             probe::FORMATS,
             "-threads",
             "2",
             "-i",
         ])
-        .arg(path)
+        .arg(input)
         .args([
             "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-t", "600", "-f", "s16le",
             "pipe:1",
@@ -109,19 +142,19 @@ fn complete_audio(duration: f64, bytes: usize) -> bool {
         && (bytes as f64 / 32_000.0 - duration.min(600.0)).abs() <= 0.1
 }
 
-async fn analyze(path: &Path) -> Result<Profile> {
-    let path = path.canonicalize()?;
-    let (bytes, recovered) = match decode(&path, false).await? {
+async fn analyze(file: &File) -> Result<Profile> {
+    let input = file.input().await?;
+    let (bytes, recovered) = match decode(&input, false).await? {
         Some(bytes) => (bytes, None),
         None => {
             // Some files have a malformed packet after their final audio
             // frame. Require both a low error rate and the expected length.
-            let info = probe::read_path(&path, tokio::fs::metadata(&path).await?.len()).await?;
+            let info = probe::read(file).await?;
             let duration = info["format"]["duration"]
                 .as_str()
                 .and_then(|v| v.parse::<f64>().ok())
                 .context("audio decode failed")?;
-            let bytes = decode(&path, true)
+            let bytes = decode(&input, true)
                 .await?
                 .filter(|data| complete_audio(duration, data.len()))
                 .context("audio decode failed")?;
@@ -158,11 +191,34 @@ async fn analyze(path: &Path) -> Result<Profile> {
         })
     })
     .await??;
-    profile.details["mix"] = json!(mix::measure(&path, recovered).await);
+    profile.details["mix"] = json!(mix::measure(&input, recovered).await);
     Ok(profile)
 }
 
-#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) async fn mix_for_file(
+    pool: &PgPool,
+    file_id: Uuid,
+    stamp: &str,
+) -> sqlx::Result<Option<Mix>> {
+    let row: Option<(Option<f32>, Option<f32>)> = sqlx::query_as(
+        "SELECT p.loudness_lufs, p.true_peak_dbtp FROM sonic_analysis p
+         JOIN library_files f ON f.id = p.file_id
+         JOIN library_paths r ON r.id = f.library_path_id
+         JOIN libraries l ON l.id = r.library_id AND l.removed_at IS NULL
+         WHERE f.id = $1 AND f.content_stamp = $2 AND p.model_version IN ($3, $4)
+           AND f.class = 'primary' AND f.status = 'ok'
+           AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed",
+    )
+    .bind(file_id)
+    .bind(stamp)
+    .bind(VERSION)
+    .bind(basics::VERSION)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(loudness, peak)| Mix::from_levels(loudness, peak)))
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct ProviderTiming {
     verified: bool,
     /// Median time per batch in microseconds.
@@ -172,7 +228,7 @@ struct ProviderTiming {
     error: Option<String>,
 }
 
-#[derive(serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct SonicLibrary {
     library_id: uuid::Uuid,
     name: String,
@@ -184,28 +240,107 @@ pub struct SonicLibrary {
     queued: i64,
     mean_ms: Option<f64>,
     latest_provider: Option<String>,
-    #[schemars(with = "Option<std::collections::BTreeMap<String,ProviderTiming>>")]
-    latest_timings: Option<Value>,
+    latest_timings: Option<BTreeMap<String, ProviderTiming>>,
 }
 
-pub async fn status(pool: &sqlx::PgPool) -> Result<Vec<SonicLibrary>> {
-    Ok(sqlx::query_as("WITH profiles AS (
-        SELECT DISTINCT s.library_id,s.stamp,p.job_id,p.finished_at,p.elapsed_ms,
-            coalesce(j.state IN ('available','scheduled','running','retryable','pending'),false) AS active
-        FROM sonic_source s LEFT JOIN sonic_profile p ON p.stamp=s.stamp AND p.version=$1
-        LEFT JOIN river_job j ON j.id=p.job_id
-    ) SELECT l.id AS library_id,l.name,l.sonic scheduled,l.sonic_pending pending,
-        count(q.stamp) eligible,count(q.finished_at) analyzed,
-        count(q.job_id) FILTER (WHERE q.finished_at IS NULL AND NOT q.active) failed,
-        count(q.job_id) FILTER (WHERE q.active) queued,
-        avg(q.elapsed_ms)::float8 mean_ms,
-        last.details#>>'{inference,provider}' AS latest_provider,
-        last.details#>'{inference,timings}' AS latest_timings
-        FROM library l LEFT JOIN profiles q ON q.library_id=l.id
-        LEFT JOIN sonic_profile last ON last.job_id=(SELECT job_id FROM profiles WHERE library_id=l.id
-        AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1)
-        WHERE l.kind='music' GROUP BY l.id,last.job_id,last.details ORDER BY l.name")
-        .bind(VERSION).fetch_all(pool).await?)
+pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
+    #[derive(sqlx::FromRow)]
+    struct Status {
+        library_id: Uuid,
+        name: String,
+        scheduled: bool,
+        pending: bool,
+        eligible: i64,
+        analyzed: i64,
+        failed: i64,
+        queued: i64,
+        mean_ms: Option<f64>,
+        provider_name: Option<String>,
+        timing_providers: Option<Vec<String>>,
+        timing_verified: Option<Vec<bool>>,
+        timing_us: Option<Vec<Option<i64>>>,
+        timing_cosine: Option<Vec<Option<f32>>>,
+        timing_errors: Option<Vec<Option<String>>>,
+    }
+
+    let rows: Vec<Status> = sqlx::query_as(concat!(
+        "WITH eligible AS MATERIALIZED (", eligible_files!(), "), jobs AS MATERIALIZED (
+            SELECT id, state, args->>'id' AS library_key, args#>>'{target,file_id}' AS file_key,
+                   args#>>'{target,stamp}' AS stamp, args#>>'{target,scope}' AS scope
+            FROM river_job WHERE queue = 'sonic' AND kind = 'sonic_analysis' AND args->>'version' = $1
+         ), last_job AS (
+            SELECT DISTINCT ON (library_key, file_key, stamp) library_key, file_key, stamp, state
+            FROM jobs WHERE scope = 'file' ORDER BY library_key, file_key, stamp, id DESC
+         ), coverage AS (
+            SELECT f.library_id, count(*) AS eligible, count(p.file_id) AS analyzed,
+                count(*) FILTER (WHERE j.state IN ('cancelled', 'discarded') AND p.file_id IS NULL) AS failed,
+                count(*) FILTER (WHERE j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')) AS queued,
+                avg(p.elapsed_ms)::float8 AS mean_ms
+            FROM eligible f
+            LEFT JOIN sonic_analysis p ON p.file_id = f.file_id AND p.model_version = $1
+            LEFT JOIN last_job j ON j.library_key = f.library_id::text AND j.file_key = f.file_id::text
+                AND j.stamp = f.content_stamp
+            GROUP BY f.library_id
+         ), latest AS (
+            SELECT DISTINCT ON (f.library_id) f.library_id, p.provider_name, p.timing_providers,
+                   p.timing_verified, p.timing_us, p.timing_cosine, p.timing_errors
+            FROM eligible f JOIN sonic_analysis p ON p.file_id = f.file_id AND p.model_version = $1
+            ORDER BY f.library_id, p.analyzed_at DESC, f.file_id
+         ) SELECT l.id AS library_id, l.name, coalesce(c.value = 'true', false) AS scheduled,
+             EXISTS (SELECT FROM jobs j WHERE j.library_key = l.id::text AND j.scope = 'dispatch'
+                     AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')) AS pending,
+             coalesce(q.eligible, 0) AS eligible, coalesce(q.analyzed, 0) AS analyzed,
+             coalesce(q.failed, 0) AS failed, coalesce(q.queued, 0) AS queued, q.mean_ms,
+             m.provider_name, m.timing_providers, m.timing_verified, m.timing_us, m.timing_cosine, m.timing_errors
+         FROM libraries l LEFT JOIN coverage q ON q.library_id = l.id
+         LEFT JOIN latest m ON m.library_id = l.id
+         LEFT JOIN libraries_config c ON c.library_id = l.id AND c.library_path_id IS NULL AND c.key = $2
+         WHERE l.kind = 'music' AND l.removed_at IS NULL ORDER BY l.name",
+    ))
+    .bind(VERSION)
+    .bind(queue::SCHEDULED_KEY)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let latest_timings = row.timing_providers.map(|providers| {
+                providers
+                    .into_iter()
+                    .zip(row.timing_verified.unwrap_or_default())
+                    .zip(row.timing_us.unwrap_or_default())
+                    .zip(row.timing_cosine.unwrap_or_default())
+                    .zip(row.timing_errors.unwrap_or_default())
+                    .map(|((((name, verified), us), cosine), error)| {
+                        let us = us.and_then(|us| u64::try_from(us).ok());
+                        (
+                            name,
+                            ProviderTiming {
+                                verified,
+                                us,
+                                cosine,
+                                error,
+                            },
+                        )
+                    })
+                    .collect()
+            });
+            SonicLibrary {
+                library_id: row.library_id,
+                name: row.name,
+                scheduled: row.scheduled,
+                pending: row.pending,
+                eligible: row.eligible,
+                analyzed: row.analyzed,
+                failed: row.failed,
+                queued: row.queued,
+                mean_ms: row.mean_ms,
+                latest_provider: row.provider_name,
+                latest_timings,
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]

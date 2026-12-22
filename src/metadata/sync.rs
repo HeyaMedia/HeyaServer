@@ -1,15 +1,11 @@
-//! Independent, replayable cursors. Persist page effects and the cursor in
-//! the same transaction. Use one session lock across a pass, no idle HTTP
-//! transactions, and no per-receipt polling during ordinary operation.
-use super::{display_links, hierarchy, items, recovery, snapshots};
+//! Ordered, replayable metadata feeds and one local consumer per database.
+use super::{Tx, hierarchy, items, snapshots};
 use anyhow::{Result, ensure};
-use heya_metadata_client::{
-    Client, Error, Uuid,
-    api::Cursor,
-};
+use heya_metadata_client::{Client, Error, api::Cursor};
 use serde::Serialize;
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
+use uuid::Uuid;
 
 #[derive(Default, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "SyncReport")]
@@ -23,202 +19,241 @@ pub struct Report {
     display_links: usize,
 }
 
-fn cursor(id: Option<Uuid>, after: i64) -> Cursor {
-    Cursor {
-        stream_id: id,
-        after: Some(after),
-        limit: Some(500),
-    }
-}
-fn reset(err: &Error) -> bool {
-    matches!(err,Error::Service{status:409,code,..} if code=="reset_cursor")
+#[derive(Default)]
+pub(super) struct Consumer {
+    editions: hierarchy::EditionCache,
+    refresh_editions: hierarchy::EditionCache,
 }
 
-async fn recover_pending(pool: &PgPool, client: &Client, integrated: bool) -> Result<usize> {
-    // Capture the head before marking outstanding receipts. A completion
-    // racing this write can also be replayed after the captured head.
-    let first = client.completions(&Cursor { limit: Some(1), ..Default::default() }).await?;
-    ensure!(!first.stream_id.is_nil() && first.head >= 0, "invalid private stream");
+impl Consumer {
+    fn invalidate(&mut self) {
+        self.editions.invalidate();
+        self.refresh_editions.invalidate();
+    }
+}
+
+fn reset(err: &Error) -> bool {
+    matches!(err, Error::Service { status: 409, code, .. } if code == "reset_cursor")
+}
+
+struct Feed {
+    key: &'static str,
+    stream: Option<Uuid>,
+    position: i64,
+    due: bool,
+}
+
+impl Feed {
+    async fn load(pool: &PgPool, key: &'static str) -> sqlx::Result<Self> {
+        let saved: Option<(Option<Uuid>, i64, bool)> = sqlx::query_as(
+            "SELECT stream_key,cursor,last_sync_at IS NULL OR last_sync_at<=now()-interval '10 minutes'
+             FROM metadata_sync WHERE feed_key=$1",
+        ).bind(key).fetch_optional(pool).await?;
+        let (stream, position, due) = saved.unwrap_or((None, 0, true));
+        Ok(Self {
+            key,
+            stream,
+            position,
+            due,
+        })
+    }
+
+    fn cursor(&self) -> Cursor {
+        Cursor {
+            stream_id: self.stream,
+            after: Some(self.position),
+            limit: Some(500),
+        }
+    }
+
+    fn validate(
+        &self,
+        stream: Uuid,
+        next: i64,
+        head: i64,
+        events: impl Iterator<Item = i64>,
+    ) -> Result<()> {
+        ensure!(
+            self.stream == Some(stream) && self.position <= next && next <= head,
+            "invalid metadata cursor"
+        );
+        let mut previous = self.position;
+        for seq in events {
+            ensure!(
+                seq > previous && seq <= next,
+                "invalid metadata event order"
+            );
+            previous = seq;
+        }
+        ensure!(
+            previous == next && (next > self.position || next == head),
+            "incomplete metadata page"
+        );
+        Ok(())
+    }
+
+    async fn advance(&mut self, tx: &mut Tx<'_>, stream: Uuid, next: i64, head: i64) -> Result<()> {
+        ensure!(
+            !stream.is_nil() && next >= 0 && next <= head,
+            "invalid metadata stream"
+        );
+        sqlx::query("INSERT INTO metadata_sync(feed_key,stream_key,cursor,last_sync_at)
+            VALUES($1,$2,$3,CASE WHEN $4 THEN now() END) ON CONFLICT(feed_key) DO UPDATE SET
+            stream_key=excluded.stream_key,cursor=excluded.cursor,last_sync_at=excluded.last_sync_at")
+            .bind(self.key).bind(stream).bind(next).bind(next == head).execute(&mut **tx).await?;
+        self.stream = Some(stream);
+        self.position = next;
+        Ok(())
+    }
+}
+
+fn head_query() -> Cursor {
+    Cursor {
+        limit: Some(1),
+        ..Default::default()
+    }
+}
+
+async fn catalog_reset(
+    pool: &PgPool,
+    client: &Client,
+    state: &mut Consumer,
+    feed: &mut Feed,
+) -> Result<()> {
+    let page = client.changes(&head_query()).await?;
     let mut tx = pool.begin().await?;
-    recovery::mark_receipts(&mut tx).await?;
-    sqlx::query("UPDATE metadata_sync SET private_id=$1, private_after=$2")
-        .bind(first.stream_id)
-        .bind(first.head)
-        .execute(&mut *tx)
+    // Reconcile all actual bindings from the new stream. The retry schedule
+    // and captured head become durable together, including after a restore.
+    sqlx::query("UPDATE entity_metadata SET next_retry_at=now(),refresh_request_key=NULL,
+        last_error='catalog_stream_reset',attempts=0 WHERE match_state='ready' AND provider_entity_key IS NOT NULL")
+        .execute(&mut *tx).await?;
+    feed.advance(&mut tx, page.stream_id, page.head, page.head)
         .await?;
     tx.commit().await?;
-    recovery::receipts(pool, client, integrated).await
-}
-
-async fn completions(pool: &PgPool, client: &Client, integrated: bool) -> Result<usize> {
-    let (id, after, pending, queued): (Option<Uuid>, i64, bool, bool) = sqlx::query_as(
-        "SELECT private_id,private_after,
-        EXISTS(SELECT FROM metadata_item WHERE state='pending' AND due<=now()),
-        EXISTS(SELECT FROM metadata_item WHERE state='queued' AND due<=now()) FROM metadata_sync",
-    )
-    .fetch_one(pool)
-    .await?;
-    if id.is_none() && (pending || queued) {
-        return recover_pending(pool, client, integrated).await;
-    }
-    if !pending {
-        return Ok(0);
-    }
-    let mut c = cursor(id, after);
-    let mut count = recovery::receipts(pool, client, integrated).await?;
-    for _ in 0..10 {
-        let page = match client.completions(&c).await {
-            Err(e) if reset(&e) => return Ok(count + recover_pending(pool, client, integrated).await?),
-            other => other?,
-        };
-        ensure!(
-            c.stream_id == Some(page.stream_id)
-                && page.next >= c.after.unwrap_or_default()
-                && page.next <= page.head,
-            "invalid completion cursor"
-        );
-        validate_page(&c, page.next, page.head, page.completions.iter().map(|event| event.seq))?;
-        if Some(page.next) == c.after {
-            break;
-        }
-        let mut tx = pool.begin().await?;
-        for event in page.completions {
-            count += items::apply(&mut tx, &[], &event.result, integrated).await?;
-        }
-        sqlx::query("UPDATE metadata_sync SET private_after=$1")
-            .bind(page.next)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        if page.next == page.head {
-            break;
-        }
-        c.after = Some(page.next);
-    }
-    Ok(count)
-}
-
-fn validate_page(c: &Cursor, next: i64, head: i64, sequence: impl Iterator<Item = i64>) -> Result<()> {
-    let mut prior = c.after.unwrap_or_default();
-    for seq in sequence {
-        ensure!(seq > prior && seq <= next, "invalid metadata event order");
-        prior = seq;
-    }
-    ensure!(prior == next && (next == head || Some(next) != c.after), "incomplete metadata page");
+    state.invalidate();
     Ok(())
 }
 
 async fn changes(
-    pool: &PgPool, client: &Client, force: bool, integrated: bool, editions: &mut hierarchy::EditionCache,
+    pool: &PgPool,
+    client: &Client,
+    force: bool,
+    state: &mut Consumer,
 ) -> Result<usize> {
-    if integrated && snapshots::resume(pool, client).await? {
+    let mut feed = Feed::load(pool, "catalog").await?;
+    if !force && !feed.due {
         return Ok(0);
     }
-    let (id, after, due): (Option<Uuid>, i64, bool) =
-        sqlx::query_as("SELECT catalog_id,catalog_after,next_poll<=now() FROM metadata_sync")
-            .fetch_one(pool)
-            .await?;
-    if !force && !due {
+    if feed.stream.is_none() {
+        catalog_reset(pool, client, state, &mut feed).await?;
         return Ok(0);
     }
-    let mut c = cursor(id, after);
     let mut count = 0;
     for _ in 0..10 {
-        let page = if c.stream_id.is_none() {
-            None
-        } else {
-            match client.changes(&c).await {
-                Err(e) if reset(&e) => None,
-                other => Some(other?),
+        let page = match client.changes(&feed.cursor()).await {
+            Err(err) if reset(&err) => {
+                catalog_reset(pool, client, state, &mut feed).await?;
+                break;
             }
+            other => other?,
         };
-        let Some(page) = page else {
-            let first = client
-                .changes(&Cursor {
-                    limit: Some(1),
-                    ..Default::default()
-                })
-                .await?;
-            ensure!(!first.stream_id.is_nil() && first.head >= 0, "invalid catalog stream");
-            if integrated {
-                sqlx::query(
-                    "UPDATE metadata_recovery SET stream_id=$1,head=$2,reset_revision=$3,
-                        after_id=NULL,after_language=NULL",
-                )
-                .bind(first.stream_id)
-                .bind(first.head)
-                .bind(c.stream_id.is_some())
-                .execute(pool)
-                .await?;
-                snapshots::resume(pool, client).await?;
-                return Ok(count);
-            }
-            snapshots::reconcile(pool, client, c.stream_id.is_some(), false).await?;
-            sqlx::query("UPDATE metadata_sync SET catalog_id=$1,catalog_after=$2,next_poll=now()")
-                .bind(first.stream_id)
-                .bind(first.head)
-                .execute(pool)
-                .await?;
-            c = cursor(Some(first.stream_id), first.head);
-            continue;
-        };
-        ensure!(
-            Some(page.stream_id) == c.stream_id
-                && page.next >= c.after.unwrap_or_default()
-                && page.next <= page.head,
-            "invalid change cursor"
-        );
-        validate_page(&c, page.next, page.head, page.changes.iter().map(|event| event.seq))?;
+        feed.validate(
+            page.stream_id,
+            page.next,
+            page.head,
+            page.changes.iter().map(|event| event.seq),
+        )?;
+        if !page.changes.is_empty() {
+            state.invalidate();
+        }
         let mut tx = pool.begin().await?;
-        let ids: Vec<_> = page.changes.iter().map(|e| e.entity_id).collect();
-        let mut tracked: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
-            "SELECT DISTINCT entity_id FROM metadata_item WHERE entity_id=ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .collect();
-        if integrated && !ids.is_empty() {
-            editions.invalidate();
-            tracked.extend(sqlx::query_scalar::<_, Uuid>(
-                "SELECT DISTINCT entity_id FROM metadata_replacement WHERE entity_id=ANY($1)",
-            ).bind(&ids).fetch_all(&mut *tx).await?);
-            hierarchy::changed_sources(&mut tx, &ids).await?;
-        }
-        for change in page.changes {
-            if tracked.contains(&change.entity_id) {
-                snapshots::change(&mut tx, &change, integrated).await?;
-                // Preserve the order of chains of redirects and deletes.
-                if let Some(target) = change.target {
-                    tracked.insert(target);
-                }
-                count += 1;
-            }
-        }
-        sqlx::query(
-            "UPDATE metadata_sync SET catalog_after=$1,
-            next_poll=CASE WHEN $2 THEN now()+make_interval(secs=>600+random()*300) ELSE now() END",
-        )
-        .bind(page.next)
-        .bind(page.next == page.head)
-        .execute(&mut *tx)
-        .await?;
+        count += snapshots::change(&mut tx, &page.changes).await?;
+        feed.advance(&mut tx, page.stream_id, page.next, page.head)
+            .await?;
         tx.commit().await?;
         if page.next == page.head {
             break;
         }
-        c.after = Some(page.next);
     }
     Ok(count)
 }
 
-pub async fn tick(
+async fn completion_reset(pool: &PgPool, client: &Client, feed: &mut Feed) -> Result<()> {
+    let page = client.completions(&head_query()).await?;
+    let mut tx = pool.begin().await?;
+    // A missed receipt is recoverable by status after the reset. A completion
+    // racing this transaction remains visible after the captured head as well.
+    sqlx::query(
+        "UPDATE entity_metadata SET next_retry_at=now()
+        WHERE match_state='pending' AND lookup_request_key IS NOT NULL",
+    )
+    .execute(&mut *tx)
+    .await?;
+    feed.advance(&mut tx, page.stream_id, page.head, page.head)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn completions(
     pool: &PgPool,
     client: &Client,
-    origin: &str,
     force: bool,
-    editions: &mut hierarchy::EditionCache,
+    state: &mut Consumer,
+) -> Result<usize> {
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM entity_metadata
+        WHERE match_state='pending' AND lookup_request_key IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !force && !pending {
+        return Ok(0);
+    }
+    let mut feed = Feed::load(pool, "completed").await?;
+    if feed.stream.is_none() {
+        completion_reset(pool, client, &mut feed).await?;
+        return Ok(0);
+    }
+    let mut count = 0;
+    for _ in 0..10 {
+        let page = match client.completions(&feed.cursor()).await {
+            Err(err) if reset(&err) => {
+                completion_reset(pool, client, &mut feed).await?;
+                break;
+            }
+            other => other?,
+        };
+        feed.validate(
+            page.stream_id,
+            page.next,
+            page.head,
+            page.completions.iter().map(|event| event.seq),
+        )?;
+        if Some(page.next) == feed.cursor().after && !feed.due {
+            break;
+        }
+        // Applying an event may read a record. Each effect is committed before the
+        // cursor, and replay checks that the same receipt is still pending.
+        for event in page.completions {
+            count += items::completed(pool, client, &event.result, &mut state.editions).await?;
+        }
+        let mut tx = pool.begin().await?;
+        feed.advance(&mut tx, page.stream_id, page.next, page.head)
+            .await?;
+        tx.commit().await?;
+        if page.next == page.head {
+            break;
+        }
+    }
+    Ok(count)
+}
+
+pub(super) async fn tick(
+    pool: &PgPool,
+    client: &Client,
+    force: bool,
+    state: &mut Consumer,
 ) -> Result<Report> {
     let lock = PgAdvisoryLock::new("heya:metadata:consumer");
     let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
@@ -227,50 +262,24 @@ pub async fn tick(
             ..Default::default()
         });
     };
-    let origin = origin.trim_end_matches('/');
-    let saved: Option<String> = sqlx::query_scalar("SELECT origin FROM metadata_sync")
-        .fetch_one(pool)
-        .await?;
-    ensure!(
-        saved.as_deref().is_none_or(|s| s == origin),
-        "database already bound to another metadata server"
+    let catalog = changes(pool, client, force, state).await;
+    let completed = completions(pool, client, force, state).await;
+    // Pending lookups and bound records have disjoint states. Keep both
+    // moving under the same consumer lock and retain the per-row xmin guard.
+    let (submission, refresh) = tokio::join!(
+        items::submit(pool, client, &mut state.editions),
+        snapshots::refresh(pool, client, &mut state.refresh_editions),
     );
-    // Process saved receipts before new submissions. A transient failure in one
-    // lane must not prevent an unrelated cached refresh or completion.
-    if saved.is_none() {
-        // Validate the configured root and installation before pinning it.
-        client
-            .changes(&Cursor {
-                limit: Some(1),
-                ..Default::default()
-            })
-            .await?;
-        sqlx::query("UPDATE metadata_sync SET origin=$1")
-            .bind(origin)
-            .execute(pool)
-            .await?;
-    }
-    let integrated = recovery::integrated(pool).await?;
-    let completed = completions(pool, client, integrated).await;
-    let submitted = if completed.is_ok() {
-        items::submit(pool, client, integrated).await
-    } else {
-        Ok(0)
-    };
-    let changes = changes(pool, client, force, integrated, editions).await;
-    let reads = snapshots::refresh(pool, client, integrated).await;
-    let (hierarchy, display_links) = tokio::join!(
-        hierarchy::tick(pool, client, editions, integrated),
-        display_links::tick(pool, client),
-    );
+    let (submitted, finished) = submission?;
+    let reads = refresh?;
     Ok(Report {
         busy: false,
-        submitted: submitted?,
-        completed: completed?,
-        changes: changes?,
-        reads: reads?,
-        hierarchy: hierarchy?,
-        display_links: display_links?,
+        submitted,
+        completed: finished + completed?,
+        changes: catalog?,
+        reads,
+        hierarchy: hierarchy::Report::default(),
+        display_links: reads,
     })
 }
 
@@ -278,40 +287,15 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
     let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
         return std::future::pending().await;
     };
-    let origin =
+    let root =
         std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-    let client = Client::new(&origin, &token)?;
-    let mut startup = true;
+    let client = Client::new(&root, &token)?;
+    let mut state = Consumer::default();
     let mut delay = 2;
-    let mut editions = hierarchy::EditionCache::default();
     loop {
-        match tick(pool, &client, &origin, startup, &mut editions).await {
-            Ok(report) => {
-                if !report.busy {
-                    startup = false;
-                    let active =
-                        report.submitted + report.completed + report.changes + report.reads > 0
-                            || report.hierarchy.scopes > 0
-                            || report.display_links > 0;
-                    // Idle workers publish liveness at most once per minute.
-                    let _ = sqlx::query(
-                        "UPDATE metadata_sync SET last_sync_at=now(),
-                        last_activity_at=CASE WHEN $1 THEN now() ELSE last_activity_at END,
-                        last_activity=CASE WHEN $1 THEN $2 ELSE last_activity END
-                        WHERE $1 OR last_sync_at IS NULL OR last_sync_at < now()-interval '1 minute'
-                            OR last_error_at>last_sync_at",
-                    )
-                    .bind(active)
-                    .bind(sqlx::types::Json(&report))
-                    .execute(pool)
-                    .await;
-                }
-                delay = 2;
-            }
+        match tick(pool, &client, false, &mut state).await {
+            Ok(_) => delay = 2,
             Err(err) => {
-                let _ = sqlx::query("UPDATE metadata_sync SET last_error_at=now()")
-                    .execute(pool)
-                    .await;
                 tracing::warn!(error=%err,"metadata sync deferred");
                 delay = (delay * 2).min(300);
             }

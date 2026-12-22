@@ -1,8 +1,5 @@
 use futures_util::TryStreamExt;
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json,
@@ -16,12 +13,53 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+use uuid::Uuid;
 
 use super::{
     ApiError,
     client::{Identity, Session, hidden, unauthorized},
 };
-use crate::{account, library::inventory::same_file};
+use crate::{
+    account,
+    library::volume::{self, MediaInput, Purpose, Volume, range},
+};
+
+// Shared by token reads, bearer playback checks, and transition locking.
+macro_rules! active_ticket {
+    ($select:literal, $filter:literal $(, $joins:literal)?) => {
+        concat!(
+            $select,
+            " FROM playback_sessions p
+            JOIN account_sessions s ON s.id=p.account_session_id AND s.account_id=p.account_id
+            JOIN accounts a ON a.id=s.account_id
+            JOIN library_files f ON f.id=p.file_id
+            JOIN library_paths root ON root.id=f.library_path_id
+            JOIN libraries l ON l.id=root.library_id
+            JOIN library_access g ON g.account_id=a.id AND g.library_id=l.id
+            LEFT JOIN file_streams v ON v.id=p.video_stream_id AND v.file_id=f.id AND v.kind='video' AND v.source='embedded'
+            LEFT JOIN file_streams au ON au.id=p.audio_stream_id AND au.file_id=f.id AND au.kind='audio' AND au.source='embedded'
+            LEFT JOIN file_streams sub ON sub.id=p.subtitle_stream_id AND sub.file_id=f.id AND sub.kind='subtitle'
+            LEFT JOIN library_files sidecar ON sub.source='sidecar' AND sidecar.library_path_id=f.library_path_id
+                AND sidecar.path=sub.external_path AND sidecar.class='sidecar' AND sidecar.status='ok'
+            LEFT JOIN LATERAL (SELECT CASE sub.source WHEN 'download' THEN f.content_stamp
+                WHEN 'sidecar' THEN sidecar.content_stamp END AS stamp) subtitle ON true ",
+            $($joins,)?
+            " WHERE p.expires_at>clock_timestamp() AND p.file_stamp=f.content_stamp
+              AND s.expires_at>clock_timestamp() AND s.revoked_at IS NULL AND NOT a.disabled
+              AND l.removed_at IS NULL AND f.status='ok' AND f.class IN ('primary','extra')
+              AND (p.video_stream_id IS NULL OR v.id IS NOT NULL)
+              AND (p.audio_stream_id IS NULL OR au.id IS NOT NULL)
+              AND (p.subtitle_stream_id IS NULL OR sub.id IS NOT NULL)
+              AND (sub.source IS DISTINCT FROM 'download' OR starts_with(sub.external_path,p.account_id::text || '.'))
+              AND (sub.source IS DISTINCT FROM 'sidecar' OR sidecar.id IS NOT NULL)
+              AND (p.entity_id IS NULL OR EXISTS (
+                  SELECT FROM entity_files link JOIN entities e ON e.id=link.entity_id
+                  WHERE link.file_id=f.id AND e.id=p.entity_id AND e.library_id=l.id AND e.available)) ",
+            $filter,
+        )
+    };
+}
+pub(super) use active_ticket;
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Ticket {
@@ -36,26 +74,30 @@ pub(super) async fn ticket(
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Ticket>, ApiError> {
     let token = account::token();
-    let result = sqlx::query(
-        "INSERT INTO file_ticket (digest,session_digest,file_id,stamp)
-        SELECT $1,$2,f.id,f.stamp FROM library_file f JOIN library_access a USING(library_id)
-        WHERE f.id=$3 AND a.account_id=$4 AND f.missing_since IS NULL AND NOT f.retired
-          AND f.class IN ('primary','extra') AND NOT(f.probe ? 'error')
-          AND f.probe->>'encrypted' IS DISTINCT FROM 'true'",
+    let expires_in_seconds: i32 = sqlx::query_scalar(
+        "INSERT INTO playback_sessions (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,mode)
+         SELECT $1,s.account_id,s.id,f.id,$2,f.content_stamp,least(s.expires_at,now()+interval '4 hours'),'direct'
+         FROM library_files f JOIN library_paths root ON root.id=f.library_path_id
+         JOIN libraries l ON l.id=root.library_id
+         JOIN library_access g ON g.library_id=l.id
+         JOIN account_sessions s ON s.account_id=g.account_id
+         JOIN accounts a ON a.id=s.account_id
+         WHERE f.id=$3 AND s.id=$4 AND s.token_hash=$5 AND s.revoked_at IS NULL
+           AND s.expires_at>clock_timestamp() AND NOT a.disabled AND l.removed_at IS NULL
+           AND f.status='ok' AND f.class IN ('primary','extra')
+         RETURNING floor(extract(epoch FROM expires_at-created_at))::integer",
     )
+    .bind(Uuid::now_v7())
     .bind(account::digest(&token))
-    .bind(session.digest)
     .bind(id)
-    .bind(session.user)
-    .execute(&pool)
-    .await
-    .map_err(ApiError::unavailable)?;
-    if result.rows_affected() == 0 {
-        return Err(hidden());
-    }
+    .bind(session.id)
+    .bind(session.digest)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(hidden)?;
     Ok(Json(Ticket {
         url: format!("/v1/files/{id}/content?ticket={token}"),
-        expires_in_seconds: 4 * 3600,
+        expires_in_seconds: expires_in_seconds as u32,
     }))
 }
 
@@ -64,35 +106,39 @@ pub(super) struct Access {
     ticket: Option<String>,
 }
 
+/// A scanned file relative to its own library path.
 #[derive(sqlx::FromRow)]
 pub(super) struct LocalFile {
-    root_path: String,
-    link_root: Option<String>,
+    pub library_path_id: Uuid,
     pub path: String,
     pub stamp: String,
     container: Option<String>,
 }
 
-pub(super) async fn open(file: &LocalFile) -> Result<(tokio::fs::File, PathBuf, u64), ApiError> {
-    let changed = || ApiError::new(StatusCode::CONFLICT, "rescan_required");
-    crate::library::smb::check_before_open(&file.root_path, &file.stamp)
+/// Open the file only while it matches the scanned stamp.
+pub(super) async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File, ApiError> {
+    let opened = match Volume::for_path(pool, file.library_path_id, Purpose::Playback).await {
+        Ok(volume) => {
+            volume
+                .checked(std::path::Path::new(&file.path), &file.stamp)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    opened.map_err(|error| match error {
+        volume::Error::Outside => hidden(),
+        volume::Error::Unreachable(_) => ApiError::unavailable(error),
+        _ => ApiError::new(StatusCode::CONFLICT, "rescan_required"),
+    })
+}
+
+/// The FFmpeg input for a checked file.
+pub(super) async fn input(pool: &PgPool, file: &LocalFile) -> Result<MediaInput, ApiError> {
+    open(pool, file)
+        .await?
+        .input()
         .await
-        .map_err(|_| changed())?;
-    let path = tokio::fs::canonicalize(PathBuf::from(&file.root_path).join(&file.path))
-        .await
-        .map_err(|_| changed())?;
-    if !path.starts_with(&file.root_path)
-        && !file.link_root.as_ref().is_some_and(|p| path.starts_with(p))
-    {
-        return Err(hidden());
-    }
-    let handle = tokio::fs::File::open(&path).await.map_err(|_| changed())?;
-    let meta = handle.metadata().await.map_err(|_| changed())?;
-    if !same_file(&path, &meta, &file.stamp) {
-        return Err(changed());
-    }
-    let size = meta.len();
-    Ok((handle, path, size))
+        .map_err(ApiError::unavailable)
 }
 
 /// Only scanned sidecars can be read here. Recheck both the grant and the file stamp.
@@ -101,13 +147,22 @@ pub(super) async fn artwork(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Response, ApiError> {
-    let file=sqlx::query_as::<_, LocalFile>(
-        "SELECT l.root_path,l.link_root,f.path,f.stamp,NULL::text AS container
-         FROM library_file f JOIN library l ON l.id=f.library_id JOIN library_access a ON a.library_id=l.id
-         WHERE f.id=$1 AND a.account_id=$2 AND f.class='artwork' AND NOT f.retired
-         AND f.missing_since IS NULL")
-        .bind(id).bind(session.user).fetch_one(&pool).await?;
-    let (mut reader, _, len) = open(&file).await?;
+    let file = sqlx::query_as::<_, LocalFile>(
+        "SELECT f.library_path_id,f.path,f.content_stamp AS stamp,f.container
+         FROM library_files f JOIN library_paths root ON root.id=f.library_path_id
+         JOIN libraries l ON l.id=root.library_id JOIN library_access g ON g.library_id=l.id
+         JOIN account_sessions s ON s.account_id=g.account_id JOIN accounts a ON a.id=s.account_id
+         WHERE f.id=$1 AND s.id=$2 AND s.token_hash=$3 AND s.revoked_at IS NULL
+           AND s.expires_at>clock_timestamp() AND NOT a.disabled AND l.removed_at IS NULL
+           AND f.class='artwork' AND f.status='ok'",
+    )
+    .bind(id)
+    .bind(session.id)
+    .bind(&session.digest)
+    .fetch_one(&pool)
+    .await?;
+    let mut reader = open(&pool, &file).await?;
+    let len = reader.size();
     if !(12..=16 * 1024 * 1024).contains(&len) {
         return Err(hidden());
     }
@@ -156,29 +211,13 @@ fn mime(path: &str, container: Option<&str>) -> &'static str {
     }
 }
 
-fn range(value: &str, size: u64) -> Option<(u64, u64)> {
-    if size == 0 {
-        return None;
-    }
-    let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
-    if a.is_empty() {
-        let n = b.parse::<u64>().ok()?;
-        return (n > 0).then_some((size.saturating_sub(n), size - 1));
-    }
-    let start = a.parse::<u64>().ok()?;
-    let end = if b.is_empty() {
-        size - 1
-    } else {
-        b.parse::<u64>().ok()?.min(size - 1)
-    };
-    (start <= end).then_some((start, end))
-}
-
 #[derive(sqlx::FromRow)]
 struct DeliveryFile {
     #[sqlx(flatten)]
     file: LocalFile,
-    playback_id: Option<uuid::Uuid>,
+    playback_id: Option<Uuid>,
+    subtitle_stamp: Option<String>,
+    planned: bool,
 }
 
 pub(super) async fn content(
@@ -200,25 +239,44 @@ pub(super) async fn content(
         }
         (token.to_owned(), false)
     };
-    if credential.len() != 64 {
+    if credential.len() != 64 || !credential.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(unauthorized());
     }
-    let delivery: DeliveryFile = sqlx::query_as(
-        "SELECT l.root_path,l.link_root,f.path,f.stamp,f.probe#>>'{format,format_name}' AS container,p.id playback_id
-         FROM library_file f JOIN library l ON l.id=f.library_id JOIN library_access g ON g.library_id=l.id
-         JOIN account a ON a.id=g.account_id JOIN login_session s ON s.account_id=a.id
-         LEFT JOIN playback p ON $3 AND p.ticket=$2
-         WHERE (p.id IS NULL OR p.plan->>'action'='direct') AND f.id=$1 AND f.missing_since IS NULL AND NOT f.retired
-           AND f.class IN ('primary','extra') AND NOT(f.probe ? 'error')
-           AND f.probe->>'encrypted' IS DISTINCT FROM 'true' AND a.enabled AND s.expires_at>now()
-           AND (CASE WHEN $3 THEN EXISTS(SELECT FROM file_ticket t WHERE t.digest=$2 AND t.session_digest=s.digest
-             AND t.file_id=f.id AND t.stamp=f.stamp AND t.expires_at>now()) ELSE s.digest=$2 END)")
-        .bind(id).bind(account::digest(&credential)).bind(ticket).fetch_optional(&pool).await
-        .map_err(ApiError::unavailable)?.ok_or_else(hidden)?;
+    let hash = account::digest(&credential);
+    let query = if ticket {
+        active_ticket!(
+            "SELECT f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
+                    p.id AS playback_id,subtitle.stamp AS subtitle_stamp,p.container IS NOT NULL AS planned",
+            "AND f.id=$1 AND p.ticket_hash=$2 AND p.mode='direct'"
+        )
+    } else {
+        "SELECT f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
+                NULL::uuid AS playback_id,NULL::text AS subtitle_stamp,false AS planned
+         FROM library_files f JOIN library_paths root ON root.id=f.library_path_id
+         JOIN libraries l ON l.id=root.library_id JOIN library_access g ON g.library_id=l.id
+         JOIN accounts a ON a.id=g.account_id JOIN account_sessions s ON s.account_id=a.id
+         WHERE f.id=$1 AND s.token_hash=$2 AND s.revoked_at IS NULL AND NOT a.disabled
+           AND s.expires_at>clock_timestamp() AND l.removed_at IS NULL AND f.status='ok'
+           AND f.class IN ('primary','extra')"
+    };
+    let delivery: DeliveryFile = sqlx::query_as(query)
+        .bind(id)
+        .bind(&hash)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(hidden)?;
+    let playback_id = delivery.playback_id;
+    let planned = delivery.planned;
+    let subtitle_stamp = delivery.subtitle_stamp;
+    if let Some(playback) = playback_id.filter(|_| planned) {
+        super::playback::check_direct_state(playback, subtitle_stamp.as_deref())?;
+    }
     let file = delivery.file;
-    let (mut handle, _, size) = open(&file).await?;
+    let mut handle = open(&pool, &file).await?;
+    let size = handle.size();
     let mut builder = Response::builder()
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "private, no-store")
         .header(
             header::CONTENT_TYPE,
             mime(&file.path, file.container.as_deref()),
@@ -247,59 +305,79 @@ pub(super) async fn content(
     let stream = ReaderStream::with_capacity(reader, 64 * 1024);
     // HEAD does not poll the stream. Count bytes as they leave the reader,
     // and stop a long response if the player or an administrator revokes it.
-    let body = if let Some(id) = delivery.playback_id {
-        Body::from_stream(futures_util::stream::try_unfold(
-            (stream, pool, 0_i64, 0_u64, Instant::now()),
-            move |(mut stream, pool, mut pending, mut sent, mut since)| async move {
-                let Some(bytes) = stream.try_next().await? else {
-                    return Ok::<_, std::io::Error>(None);
-                };
-                sent += bytes.len() as u64;
-                pending += bytes.len() as i64;
-                if sent == length || pending >= 4 << 20 || since.elapsed() >= Duration::from_secs(1)
-                {
-                    let updated=sqlx::query("UPDATE playback p SET delivered_bytes=delivered_bytes+$2,last_read_at=now()
-                        FROM file_ticket t JOIN login_session s ON s.digest=t.session_digest
-                        JOIN account a ON a.id=s.account_id JOIN library_file f ON f.id=t.file_id
-                        JOIN library_access g ON g.account_id=a.id AND g.library_id=f.library_id
-                        WHERE p.id=$1 AND p.ticket=t.digest AND a.enabled AND s.expires_at>now() AND t.expires_at>now()
-                        AND f.stamp=t.stamp AND NOT f.retired AND f.missing_since IS NULL")
-                        .bind(id).bind(pending).execute(&pool).await.map_err(std::io::Error::other)?;
-                    if updated.rows_affected() == 0 {
+    let body = Body::from_stream(futures_util::stream::try_unfold(
+        (
+            stream,
+            pool,
+            hash,
+            file.stamp,
+            subtitle_stamp,
+            0_i64,
+            0_u64,
+            Instant::now(),
+        ),
+        move |(mut stream, pool, hash, stamp, subtitle_stamp, mut pending, mut sent, mut since)| async move {
+            let Some(bytes) = stream.try_next().await? else {
+                return Ok::<_, std::io::Error>(None);
+            };
+            let first = sent == 0;
+            sent += bytes.len() as u64;
+            pending += bytes.len() as i64;
+            if first
+                || sent == length
+                || pending >= 4 << 20
+                || since.elapsed() >= Duration::from_secs(1)
+            {
+                let active = if let Some(playback) = playback_id {
+                    if planned
+                        && super::playback::check_direct_state(playback, subtitle_stamp.as_deref())
+                            .is_err()
+                    {
                         return Err(std::io::Error::other("playback ended"));
                     }
-                    pending = 0;
-                    since = Instant::now();
+                    let updated = sqlx::query(concat!(
+                        "UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id IN (",
+                        active_ticket!("SELECT p.id", "AND p.id=$1 AND p.ticket_hash=$2 AND p.file_stamp=$3 AND p.mode='direct' AND subtitle.stamp IS NOT DISTINCT FROM $4"),
+                        ")"
+                    ))
+                    .bind(playback).bind(&hash).bind(&stamp).bind(&subtitle_stamp).execute(&pool).await;
+                    let active = updated.map_err(std::io::Error::other)?.rows_affected() != 0;
+                    if active {
+                        super::playback::record_direct_bytes(playback, pending);
+                    }
+                    active
+                } else {
+                    sqlx::query_as::<_, DeliveryFile>(query)
+                        .bind(id)
+                        .bind(&hash)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(std::io::Error::other)?
+                        .is_some_and(|row| row.file.stamp == stamp)
+                };
+                if !active {
+                    return Err(std::io::Error::other("playback ended"));
                 }
-                Ok(Some((bytes, (stream, pool, pending, sent, since))))
-            },
-        ))
-    } else {
-        Body::from_stream(stream)
-    };
+                pending = 0;
+                since = Instant::now();
+            }
+            Ok(Some((
+                bytes,
+                (
+                    stream,
+                    pool,
+                    hash,
+                    stamp,
+                    subtitle_stamp,
+                    pending,
+                    sent,
+                    since,
+                ),
+            )))
+        },
+    ));
     builder
         .header(header::CONTENT_LENGTH, length)
         .body(body)
         .map_err(ApiError::unavailable)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn bounded_ranges() {
-        for (request, expected) in [
-            ("bytes=1-3", Some((1, 3))),
-            ("bytes=0-99", Some((0, 8))),
-            ("bytes=-2", Some((7, 8))),
-            ("bytes=5-", Some((5, 8))),
-            ("bytes=-0", None),
-            ("bytes=4-1", None),
-            ("bytes=9-", None),
-            ("bytes=0-1,4-5", None),
-        ] {
-            assert_eq!(range(request, 9), expected);
-        }
-        assert_eq!(range("bytes=0-", 0), None);
-    }
 }

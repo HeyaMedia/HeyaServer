@@ -1,5 +1,8 @@
 //! Local operator commands. Never include a connection string or a raw driver error in a support report.
-use std::{io::{self, Write}, time::Duration};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
@@ -23,11 +26,19 @@ pub async fn sessions(pool: &PgPool, action: Session) -> Result<()> {
     let mut tx = pool.begin().await?;
     let count = match action {
         Session::List { name } => {
-            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
-                "SELECT jsonb_build_object('id',s.id,'client',s.client_name,
-                 'created_at',s.created_at,'expires_at',s.expires_at)
-                 FROM login_session s JOIN account a ON a.id=s.account_id
-                 WHERE a.username=$1 AND s.expires_at>now() ORDER BY s.created_at DESC",
+            #[derive(sqlx::FromRow, serde::Serialize)]
+            struct SignIn {
+                id: Uuid,
+                client: Option<String>,
+                created_at: crate::Timestamp,
+                last_seen_at: crate::Timestamp,
+                expires_at: crate::Timestamp,
+            }
+            let rows = sqlx::query_as::<_, SignIn>(
+                "SELECT s.id,s.device_name AS client,s.created_at,s.last_seen_at,s.expires_at
+                 FROM account_sessions s JOIN accounts a ON a.id=s.account_id
+                 WHERE a.username=$1 AND s.revoked_at IS NULL AND s.expires_at>now()
+                 ORDER BY s.created_at DESC",
             )
             .bind(name)
             .fetch_all(&mut *tx)
@@ -36,24 +47,18 @@ pub async fn sessions(pool: &PgPool, action: Session) -> Result<()> {
             return cli::json(&rows);
         }
         Session::Revoke { id } => {
-            let result = sqlx::query("DELETE FROM login_session WHERE id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            ensure!(result.rows_affected() == 1, "unknown session");
+            let count = account::revoke(&mut *tx, account::Revoke::One { id, owner: None }).await?;
+            ensure!(count == 1, "unknown session");
             1
         }
         Session::RevokeAll { name } => {
-            let id: Uuid = sqlx::query_scalar("SELECT id FROM account WHERE username=$1 FOR UPDATE")
-                .bind(name)
-                .fetch_optional(&mut *tx)
-                .await?
-                .context("unknown account")?;
-            sqlx::query("DELETE FROM login_session WHERE account_id=$1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
+            let id: Uuid =
+                sqlx::query_scalar("SELECT id FROM accounts WHERE username=$1 FOR UPDATE")
+                    .bind(name)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .context("unknown account")?;
+            account::revoke(&mut *tx, account::Revoke::All(id)).await?
         }
     };
     tx.commit().await?;
@@ -62,10 +67,13 @@ pub async fn sessions(pool: &PgPool, action: Session) -> Result<()> {
 }
 
 pub async fn setup(pool: &PgPool) -> Result<()> {
-    let populated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM account)")
+    let populated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM accounts)")
         .fetch_one(pool)
         .await?;
-    ensure!(!populated, "accounts exist already. Use `user list` or `user promote`.");
+    ensure!(
+        !populated,
+        "accounts exist already. Use `user list` or `user promote`."
+    );
     let root = storage::dir("");
     std::fs::create_dir_all(&root).context("create the data directory")?;
     drop(tempfile::tempfile_in(root).context("check data directory write access")?);
@@ -76,33 +84,46 @@ pub async fn setup(pool: &PgPool) -> Result<()> {
     let mut name = String::new();
     io::stdin().read_line(&mut name)?;
     let name = name.trim();
-    ensure!(!name.is_empty() && !name.contains(char::is_control), "invalid name");
+    ensure!(
+        !name.is_empty() && !name.contains(char::is_control),
+        "invalid name"
+    );
     let password = rpassword::prompt_password("New password (12–1024 UTF-8 bytes): ")?;
     account::validate_new_password(&password)?;
-    ensure!(password == rpassword::prompt_password("Repeat password: ")?, "passwords differ");
+    ensure!(
+        password == rpassword::prompt_password("Repeat password: ")?,
+        "passwords differ"
+    );
     let hash = account::hash(&password)?;
     // Never hold a database lock while waiting for terminal input.
     let mut tx = pool.begin().await?;
-    sqlx::query("LOCK TABLE account IN SHARE ROW EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
     let inserted = sqlx::query(
-        "INSERT INTO account(username,password_hash,is_admin)
-         SELECT $1,$2,true WHERE NOT EXISTS (SELECT FROM account)",
+        "INSERT INTO accounts(username,password_hash,is_admin)
+         SELECT $1,$2,true WHERE NOT EXISTS (SELECT FROM accounts)",
     )
     .bind(name)
     .bind(hash)
     .execute(&mut *tx)
     .await?;
-    ensure!(inserted.rows_affected() == 1, "another operator created an account");
+    ensure!(
+        inserted.rows_affected() == 1,
+        "another operator created an account"
+    );
     tx.commit().await?;
     println!("Administrator created. Run `heya serve --worker --cron` and sign in locally.");
-    println!("Add a library in Administration, then grant access with `heya user grant <name> <library>`.");
+    println!(
+        "Add a library in Administration, then grant access with `heya user grant <name> <library>`."
+    );
     Ok(())
 }
 
 pub async fn support(command: cli::Command) -> Result<()> {
-    let pool = db::connect().await.map_err(|_| anyhow::anyhow!("database unavailable"))?;
+    let pool = db::connect()
+        .await
+        .map_err(|_| anyhow::anyhow!("database unavailable"))?;
     timeout(Duration::from_secs(5), db::ready(&pool))
         .await
         .context("database readiness timed out")?
@@ -118,9 +139,12 @@ pub async fn support(command: cli::Command) -> Result<()> {
             check_space().await?;
             let (workers, schedulers): (i64, i64) = timeout(
                 Duration::from_secs(3),
-                sqlx::query_as("SELECT count(*) FILTER (WHERE worker), count(*) FILTER (WHERE cron)
-                    FROM service_instance WHERE seen_at >= now() - interval '20 seconds'")
-                    .fetch_one(&pool),
+                sqlx::query_as(
+                    "SELECT count(*) FILTER (WHERE 'worker'=ANY(string_to_array(role,'+'))),
+                            count(*) FILTER (WHERE 'cron'=ANY(string_to_array(role,'+')))
+                     FROM service_status WHERE last_heartbeat_at >= now() - interval '20 seconds'",
+                )
+                .fetch_one(&pool),
             )
             .await
             .context("role check timed out")?
@@ -136,9 +160,27 @@ pub async fn support(command: cli::Command) -> Result<()> {
 
 // A configured reserve is an admission condition. Never remove media or caches to recover space.
 pub async fn check_space() -> Result<()> {
-    let Some(value) = std::env::var_os("HEYA_MIN_FREE_MIB") else { return Ok(()) };
-    let minimum: u64 = value.to_str().and_then(|s| s.parse().ok()).context("invalid HEYA_MIN_FREE_MIB")?;
-    if minimum == 0 { return Ok(()) }
+    let minimum = minimum_free_mib()?;
+    if minimum > 0 {
+        ensure!(
+            available_mib().await? >= minimum,
+            "data volume below HEYA_MIN_FREE_MIB"
+        );
+    }
+    Ok(())
+}
+
+fn minimum_free_mib() -> Result<u64> {
+    let Some(value) = std::env::var_os("HEYA_MIN_FREE_MIB") else {
+        return Ok(0);
+    };
+    value
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .context("invalid HEYA_MIN_FREE_MIB")
+}
+
+async fn available_mib() -> Result<u64> {
     #[cfg(unix)]
     let mut probe = {
         let mut cmd = Command::new("df");
@@ -154,7 +196,9 @@ pub async fn check_space() -> Result<()> {
         cmd
     };
     let output = timeout(Duration::from_secs(3), probe.kill_on_drop(true).output())
-        .await.context("disk check timed out")?.context("disk check unavailable")?;
+        .await
+        .context("disk check timed out")?
+        .context("disk check unavailable")?;
     ensure!(output.status.success(), "cannot inspect data volume");
     let text = std::str::from_utf8(&output.stdout).context("invalid disk report")?;
     #[cfg(unix)]
@@ -168,8 +212,33 @@ pub async fn check_space() -> Result<()> {
     });
     #[cfg(windows)]
     let available = text.trim().parse::<u64>().ok();
-    ensure!(available.context("unrecognized disk report")? >= minimum, "data volume below HEYA_MIN_FREE_MIB");
-    Ok(())
+    available.context("unrecognized disk report")
+}
+
+/// Leave room for queued writes and interactive playback above the hard reserve.
+/// Both media schedulers share one volume check per worker every 30 seconds.
+pub(crate) async fn preparation_space() -> bool {
+    use std::time::Instant;
+    static LAST: tokio::sync::Mutex<Option<(Instant, bool)>> = tokio::sync::Mutex::const_new(None);
+    let mut last = LAST.lock().await;
+    if let Some((at, enough)) = *last
+        && at.elapsed() < Duration::from_secs(30)
+    {
+        return enough;
+    }
+    let enough = match (minimum_free_mib(), available_mib().await) {
+        (Ok(reserve), Ok(free)) => free >= reserve.saturating_add(2048),
+        _ => false,
+    };
+    if !enough && last.is_none_or(|(_, previous)| previous) {
+        tracing::warn!(
+            "paused automatic artwork and video preparation until disk space is available"
+        );
+    } else if enough && last.is_some_and(|(_, previous)| !previous) {
+        tracing::info!("resumed automatic artwork and video preparation");
+    }
+    *last = Some((Instant::now(), enough));
+    enough
 }
 
 pub async fn disk_guard(stop: tokio_util::sync::CancellationToken) -> Result<()> {

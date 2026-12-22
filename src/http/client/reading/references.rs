@@ -1,17 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use futures_util::TryStreamExt;
-use serde_json::Value;
 use sqlx::{PgConnection, QueryBuilder};
 use uuid::Uuid;
-
-// Embedded chapter UUIDs keep the source's first six bytes. A prefix only
-// narrows the primary-key lookup. Always validate the full ID from the probe.
-fn chapter_range(id: Uuid) -> (Uuid, Uuid) {
-    const SUFFIX: u128 = (1 << 80) - 1;
-    let start = id.as_u128() & !SUFFIX;
-    (Uuid::from_u128(start), Uuid::from_u128(start | SUFFIX))
-}
 
 pub(in crate::http) async fn resolve_chapters(
     conn: &mut PgConnection,
@@ -19,62 +9,48 @@ pub(in crate::http) async fn resolve_chapters(
     requested: HashSet<Uuid>,
     lock: bool,
 ) -> sqlx::Result<HashMap<Uuid, Uuid>> {
-    let mut chapters = HashMap::new();
     if requested.is_empty() {
-        return Ok(chapters);
+        return Ok(HashMap::new());
     }
-    // A book with hundreds of queued chapters still needs one source probe.
-    let ranges: HashSet<_> = requested
-        .iter()
-        .map(|&id| {
-            if id.get_version_num() == 8 {
-                chapter_range(id)
-            } else {
-                (id, id)
-            }
-        })
-        .collect();
-    let (lower, upper): (Vec<_>, Vec<_>) = ranges.into_iter().unzip();
-    // PostgreSQL overestimates the size of a UUID range from unnest. Keep
-    // each lookup parameterized so a page of bookmarks uses the three
-    // indexes instead of scanning the catalog and all source associations.
     let mut query = QueryBuilder::new(
-        "SELECT f.id, i.id, jsonb_build_object('chapters',f.probe->'chapters',
-            'format',jsonb_build_object('duration',f.probe#>'{format,duration}'))
-         FROM unnest(",
+        "WITH requested(id) AS (SELECT unnest($2::uuid[])), chapter_files AS (
+            SELECT segment.id, segment.file_id FROM requested r
+            JOIN file_segments segment ON segment.chapter_ref=r.id
+            JOIN library_files file ON file.id=segment.file_id
+            WHERE segment.start_ms<coalesce(nullif(file.duration_ms,0),segment.end_ms)
+              AND (segment.kind='audiobook_chapter' OR NOT EXISTS (
+                SELECT FROM file_segments newer WHERE newer.file_id=segment.file_id AND newer.kind='audiobook_chapter'
+                  AND newer.start_ms<coalesce(nullif(file.duration_ms,0),newer.end_ms)
+              ))
+            UNION ALL
+            SELECT file.id, file.id FROM requested r JOIN library_files file ON file.id=r.id
+            WHERE NOT EXISTS (SELECT FROM file_segments segment WHERE segment.file_id=file.id
+                AND segment.kind IN ('audiobook_chapter','chapter')
+                AND segment.start_ms<coalesce(nullif(file.duration_ms,0),segment.end_ms))
+         )
+         SELECT chapter.id, i.id FROM chapter_files chapter
+         JOIN library_files f ON f.id=chapter.file_id
+         JOIN library_paths root ON root.id=f.library_path_id
+         JOIN libraries l ON l.id=root.library_id AND l.removed_at IS NULL
+         JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
+         JOIN entity_files s ON s.file_id=f.id
+         JOIN entities i ON i.id=s.entity_id AND i.library_id=l.id AND i.kind='audiobook' AND i.available
+         WHERE f.class='primary' AND f.status='ok' AND f.probed_at IS NOT NULL
+         ORDER BY chapter.id,i.id",
     );
-    query.push_bind(lower).push("::uuid[], ").push_bind(upper);
-    query.push(
-        "::uuid[]) AS r(lo,hi)
-         CROSS JOIN LATERAL (
-             SELECT id, library_id, probe FROM library_file
-             WHERE id BETWEEN r.lo AND r.hi AND NOT retired AND missing_since IS NULL
-               AND NOT (probe ? 'error') AND probe->>'encrypted' IS DISTINCT FROM 'true'
-             OFFSET 0
-         ) f
-         CROSS JOIN LATERAL (
-             SELECT item_id FROM media_source WHERE file_id=f.id OFFSET 0
-         ) s
-         CROSS JOIN LATERAL (
-             SELECT id, library_id FROM media_item
-             WHERE id=s.item_id AND library_id=f.library_id AND kind='audiobook' AND available OFFSET 0
-         ) i
-         JOIN library_access a ON a.library_id = i.library_id
-         WHERE a.account_id = ",
-    );
-    query
-        .push_bind(account)
-        .push(" ORDER BY a.library_id, f.id, i.id");
     if lock {
-        query.push(" FOR SHARE OF a");
+        query.push(" FOR SHARE OF l,a,s,i,f");
     }
-    let mut rows = query.build_query_as::<(Uuid, Uuid, Value)>().fetch(conn);
-    while let Some((file, book, probe)) = rows.try_next().await? {
-        for chapter in super::audio::file_chapters(file, &probe) {
-            if requested.contains(&chapter.id) {
-                chapters.entry(chapter.id).or_insert(book);
-            }
-        }
+    let ids: Vec<_> = requested.into_iter().collect();
+    let rows = query
+        .build_query_as::<(Uuid, Uuid)>()
+        .bind(account)
+        .bind(ids)
+        .fetch_all(conn)
+        .await?;
+    let mut chapters = HashMap::new();
+    for (chapter, book) in rows {
+        chapters.entry(chapter).or_insert(book);
     }
     Ok(chapters)
 }

@@ -1,0 +1,723 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use reqwest::{Method, Url};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::support::{Api, Postgres, Service};
+
+#[path = "../../src/sonic/projection.rs"]
+mod projection;
+
+struct Track {
+    item: Uuid,
+    file: Uuid,
+    artist: Uuid,
+    album: Uuid,
+}
+
+fn version() -> &'static str {
+    include_str!("../../src/sonic/models.rs")
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("pub const VERSION: &str = \"")
+                .and_then(|value| value.strip_suffix("\";"))
+        })
+        .expect("sonic model version")
+}
+
+fn embedding(phase: f64, frequency: f64) -> Vec<f32> {
+    (1..=1280)
+        .map(|n| (f64::from(n) * frequency + phase).sin() as f32)
+        .collect()
+}
+
+async fn publish(db: &PgPool, file: Uuid, phase: f64, frequency: f64) {
+    let embedding = embedding(phase, frequency);
+    let bands = projection::bands(&embedding);
+    sqlx::query("INSERT INTO sonic_analysis(file_id,model_version,embedding,projection_bands) VALUES($1,$2,$3,$4)")
+        .bind(file).bind(version()).bind(embedding).bind(bands).execute(db).await.unwrap();
+}
+
+async fn library(db: &PgPool, name: &str) -> Uuid {
+    sqlx::query_scalar(
+        "WITH inserted AS (INSERT INTO libraries(name,kind) VALUES($1,'music') RETURNING id),
+        path AS (INSERT INTO library_paths(library_id,path) SELECT id,$2 FROM inserted)
+        SELECT id FROM inserted",
+    )
+    .bind(name)
+    .bind(format!("/synthetic/{name}"))
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+async fn item(db: &PgPool, name: &str, kind: &str, library: Uuid, parent: Option<Uuid>) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
+        VALUES ($1,$2,$2,$2,$2,$2,$3,$4) RETURNING id",
+    )
+    .bind(library)
+    .bind(name)
+    .bind(kind)
+    .bind(parent)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+async fn catalog(db: &PgPool) -> (Uuid, BTreeMap<&'static str, Track>) {
+    let visible = library(db, "music").await;
+    let hidden = library(db, "hidden").await;
+    let mut tracks = BTreeMap::new();
+    for (name, library, songs) in [
+        (
+            "A",
+            visible,
+            &[
+                ("seed", Some((0.0, 0.07)), "seed"),
+                ("sibling", Some((0.06, 0.07)), "sibling"),
+            ][..],
+        ),
+        ("B", visible, &[("nearest", Some((0.01, 0.07)), "nearest")]),
+        ("C", visible, &[("next", Some((0.2, 0.07)), "next")]),
+        ("D", visible, &[("veto", Some((0.14, 0.07)), "veto")]),
+        (
+            "E",
+            visible,
+            &[("old", Some((0.1, 0.41)), "old"), ("quiet", None, "quiet")],
+        ),
+        // The same recording is indexed separately in another library.
+        ("Secret", hidden, &[("secret", Some((0.0, 0.07)), "seed")]),
+    ] {
+        let artist = item(db, name, "artist", library, None).await;
+        let album = item(db, &format!("{name}-album"), "album", library, Some(artist)).await;
+        sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+            .bind(artist)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+            .bind(album)
+            .bind(artist)
+            .execute(db)
+            .await
+            .unwrap();
+        for (name, vector, stamp) in songs {
+            let item = item(db, name, "track", library, Some(album)).await;
+            sqlx::query("INSERT INTO music_tracks(id) VALUES($1)")
+                .bind(item)
+                .execute(db)
+                .await
+                .unwrap();
+            let file = sqlx::query_scalar("WITH inserted AS (
+                INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,inspection_pending,library_id)
+                SELECT gen_random_uuid(),id,$2,'primary',1,now(),$3,120000,now(),false,library_id FROM library_paths WHERE library_id=$1 RETURNING id
+            ), stream AS (INSERT INTO file_streams(file_id,kind,codec) SELECT id,'audio','flac' FROM inserted)
+            SELECT id FROM inserted")
+                .bind(library).bind(format!("{name}.flac")).bind(stamp).fetch_one(db).await.unwrap();
+            sqlx::query("INSERT INTO entity_files(entity_id,file_id,part_number,library_id) SELECT id,$2,1,library_id FROM entities WHERE id=$1")
+                .bind(item)
+                .bind(file)
+                .execute(db)
+                .await
+                .unwrap();
+            if let Some((phase, frequency)) = vector {
+                publish(db, file, *phase, *frequency).await;
+            }
+            tracks.insert(
+                *name,
+                Track {
+                    item,
+                    file,
+                    artist,
+                    album,
+                },
+            );
+        }
+    }
+    (visible, tracks)
+}
+
+async fn queue_response(
+    api: &Api<'_>,
+    mix: &str,
+    seed: Option<Uuid>,
+    limit: Option<u32>,
+    status: u16,
+) -> Value {
+    let mut url = Url::parse("http://localhost/v1/music/queue").unwrap();
+    url.query_pairs_mut().append_pair("mix", mix);
+    if let Some(seed) = seed {
+        url.query_pairs_mut()
+            .append_pair("seed_id", &seed.to_string());
+    }
+    if let Some(limit) = limit {
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+    }
+    api.request(
+        Method::GET,
+        &format!("/v1/music/queue?{}", url.query().unwrap()),
+        None,
+        status,
+    )
+    .await
+}
+
+async fn queue(api: &Api<'_>, mix: &str, seed: Option<Uuid>) -> Vec<Uuid> {
+    serde_json::from_value(queue_response(api, mix, seed, None, 200).await).unwrap()
+}
+
+async fn similar(api: &Api<'_>, seed: Uuid) -> Vec<Uuid> {
+    let reply = api.get(&format!("/v1/items/{seed}/similar")).await;
+    reply
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| serde_json::from_value(row["id"].clone()).unwrap())
+        .collect()
+}
+
+async fn mixes(api: &Api<'_>) -> BTreeMap<String, bool> {
+    api.get("/v1/music/mixes")
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap().into(),
+                row["available"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn patch(api: &Api<'_>, section: &str, set: Value) {
+    let path = format!("/v1/profile/{section}");
+    let prior = api.get(&path).await;
+    api.request(
+        Method::PATCH,
+        &path,
+        Some(&json!({"revision":prior["revision"],"set":set})),
+        200,
+    )
+    .await;
+}
+
+async fn progress(api: &Api<'_>, item: Uuid, position: u64, finished: bool) {
+    api.request(
+        Method::PUT,
+        &format!("/v1/items/{item}/progress"),
+        Some(&json!({"position":position,"unit":"ms","finished":finished})),
+        204,
+    )
+    .await;
+}
+
+async fn distractors(db: &PgPool, visible: Uuid, count: i64) {
+    let artist = item(db, "scale-artist", "artist", visible, None).await;
+    let album = item(db, "scale-album", "album", visible, Some(artist)).await;
+    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+        .bind(artist)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+        .bind(album)
+        .bind(artist)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
+        SELECT md5('scale-'||n)::uuid,$1,'scale-'||n,'Scale '||n,'scale '||n,'Scale '||n,'scale '||n,'track',$2
+        FROM generate_series(1,$3::bigint) n")
+        .bind(visible).bind(album).bind(count).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO music_tracks(id) SELECT id FROM entities WHERE parent_id=$1")
+        .bind(album)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,inspection_pending,library_id)
+        SELECT e.id,r.id,e.entity_key||'.flac','primary',1,now(),e.entity_key,120000,now(),false,e.library_id
+        FROM entities e JOIN library_paths r ON r.library_id=e.library_id WHERE e.parent_id=$1")
+        .bind(album).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO file_streams(file_id,kind,codec) SELECT id,'audio','flac' FROM entities WHERE parent_id=$1")
+        .bind(album).execute(db).await.unwrap();
+    sqlx::query("INSERT INTO entity_files(entity_id,file_id,part_number,library_id) SELECT id,id,1,library_id FROM entities WHERE parent_id=$1")
+        .bind(album).execute(db).await.unwrap();
+
+    // Give each playable distractor one projected match and a compressible,
+    // distant vector. The real close matches should outrank these collisions.
+    let probes = projection::probes(&projection::bands(&embedding(0.0, 0.07)));
+    let count_inserted = sqlx::query(
+        "INSERT INTO sonic_analysis(file_id,model_version,embedding,projection_bands)
+        SELECT id,$2,array_fill(1::real,ARRAY[1280]),
+               ARRAY[($3::integer[])[1 + (substr(entity_key,7)::bigint % cardinality($3))::int]]
+        FROM entities WHERE parent_id=$1",
+    )
+    .bind(album)
+    .bind(version())
+    .bind(probes)
+    .execute(db)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(count_inserted, count as u64);
+    sqlx::raw_sql("ANALYZE sonic_analysis; ANALYZE entities; ANALYZE library_files; ANALYZE entity_files; ANALYZE file_streams")
+        .execute(db).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn ranked_music_queues_and_grants() {
+    run("256m", 640).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL; populates 400,000 synthetic analyzed tracks"]
+async fn ranked_music_scale() {
+    run("3g", 400_000).await;
+}
+
+async fn run(storage: &str, count: i64) {
+    let pg = Postgres::with_storage(storage).await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let (visible, tracks) = catalog(&db).await;
+    let credentials = service.account("viewer", "music").await;
+    let cold_credentials = service.account("cold", "music").await;
+    let outsider_credentials = service.account("outsider", "hidden").await;
+    let server = service.start("serve").await;
+    let viewer = Api::login(&service, &server, &credentials).await;
+    let cold = Api::login(&service, &server, &cold_credentials).await;
+    let outsider = Api::login(&service, &server, &outsider_credentials).await;
+    let guest = Api::public(&service, &server);
+    let seed = &tracks["seed"];
+    let nearest = &tracks["nearest"];
+    let quiet = tracks["quiet"].item;
+    let secret = tracks["secret"].item;
+    guest
+        .request(Method::GET, "/v1/music/mixes", None, 401)
+        .await;
+    for (api, mix, item, limit, code) in [
+        (&guest, "radio", Some(seed.item), None, 401),
+        (&viewer, "radio", None, None, 400),
+        (&viewer, "daily", Some(seed.item), None, 400),
+        (&viewer, "discovery", None, Some(101), 400),
+        (&viewer, "bad", None, None, 400),
+        (&viewer, "radio", Some(secret), None, 404),
+        (&outsider, "radio", Some(seed.item), None, 404),
+    ] {
+        queue_response(api, mix, item, limit, code).await;
+    }
+    assert!(queue(&viewer, "radio", Some(quiet)).await.is_empty());
+    viewer
+        .request(
+            Method::GET,
+            &format!("/v1/items/{quiet}/similar"),
+            None,
+            404,
+        )
+        .await;
+    assert_eq!(
+        mixes(&cold).await,
+        BTreeMap::from([
+            ("daily".into(), false),
+            ("favorites".into(), false),
+            ("rediscover".into(), false),
+            ("discovery".into(), false)
+        ])
+    );
+    for mix in mixes(&cold).await.keys() {
+        assert!(queue(&cold, mix, None).await.is_empty());
+    }
+    for (lead, expected) in [
+        (seed.item, nearest.item),
+        (seed.album, nearest.album),
+        (seed.artist, nearest.artist),
+    ] {
+        assert_eq!(similar(&viewer, lead).await[0], expected);
+    }
+    assert!(!similar(&viewer, seed.item).await.contains(&secret));
+    assert!(similar(&outsider, secret).await.is_empty());
+    guest_djs(&db, &viewer, &outsider, &tracks).await;
+    mixes_and_feedback(&db, &viewer, &cold, &tracks).await;
+    sqlx::query("UPDATE entity_progress SET last_played_at=now(),play_count=1 WHERE entity_id=$1")
+        .bind(seed.item)
+        .execute(&db)
+        .await
+        .unwrap();
+    smart_lists(&viewer, &cold, &tracks).await;
+    membership(&db, &service, &viewer, &tracks).await;
+    distractors(&db, visible, count).await;
+    let radio = queue(&viewer, "radio", Some(seed.item)).await;
+    assert!(radio.contains(&nearest.item) && radio.contains(&tracks["next"].item));
+    assert_eq!(similar(&viewer, seed.item).await[0], nearest.item);
+    assert_eq!(similar(&viewer, seed.artist).await[0], nearest.artist);
+    assert!(!radio.contains(&secret));
+    server.stop().await;
+}
+
+async fn dj(api: &Api<'_>, mode: Option<&str>) {
+    api.request(Method::PUT, "/v1/queue/dj", Some(&json!({"dj":mode})), 200)
+        .await;
+}
+
+async fn active_queue(api: &Api<'_>) -> Value {
+    api.get("/v1/profile/queue?format=operations").await["entries"]["active"].clone()
+}
+
+async fn queue_op(api: &Api<'_>, mut op: Value) {
+    let revision = api.get("/v1/profile/queue").await["revision"].clone();
+    op["op_id"] = json!(Uuid::now_v7());
+    op["expected_revision"] = revision;
+    api.request(Method::POST, "/v1/profile/queue/ops", Some(&op), 200)
+        .await;
+}
+
+/// The songs a smart view picks, by an automatic list's name or by rules.
+async fn smart(api: &Api<'_>, name: Option<&str>, rules: Value) -> Vec<Uuid> {
+    let pick = name.map_or_else(
+        || ("rules", rules.to_string()),
+        |name| ("list", name.to_owned()),
+    );
+    let url = reqwest::Url::parse_with_params("http://heya/", [pick]).unwrap();
+    let page = api
+        .get(&format!(
+            "/v1/browse?view=smart&limit=100&{}",
+            url.query().unwrap()
+        ))
+        .await;
+    let songs: Vec<Uuid> = serde_json::from_value(page["shelves"]["results"].clone()).unwrap();
+    assert_eq!(page["total"], json!(songs.len()));
+    assert!(page["smart"].is_object());
+    songs
+}
+
+async fn smart_lists(viewer: &Api<'_>, cold: &Api<'_>, tracks: &BTreeMap<&'static str, Track>) {
+    let id = |name: &str| tracks[name].item;
+    let set = |ids: Vec<Uuid>| ids.into_iter().collect::<BTreeSet<_>>();
+    // Loved or liked, not heard this month, and never a disliked song.
+    assert_eq!(
+        set(smart(viewer, Some("fresh"), Value::Null).await),
+        BTreeSet::from([id("sibling"), id("quiet")])
+    );
+    assert!(smart(cold, Some("fresh"), Value::Null).await.is_empty());
+    let played = smart(viewer, Some("recently_played"), Value::Null).await;
+    assert_eq!(played.first(), Some(&id("seed")));
+    assert_eq!(played.last(), Some(&id("old")));
+    let added = smart(viewer, Some("recently_added"), Value::Null).await;
+    assert!(added.contains(&id("nearest")));
+    assert!(!added.contains(&id("veto")) && !added.contains(&id("secret")));
+
+    // Sound rules rank by closeness and combine with the others.
+    let similar = json!({"field":"similar","id":id("seed")});
+    let close = smart(viewer, None, json!({"rules":[similar]})).await;
+    assert_eq!(close[0], id("seed"));
+    assert!(close.contains(&id("nearest")) && !close.contains(&id("secret")));
+    let unloved = smart(
+        viewer,
+        None,
+        json!({"rules":[similar,{"field":"loved","not":true}]}),
+    )
+    .await;
+    assert!(!unloved.contains(&id("seed")) && unloved.contains(&id("nearest")));
+    let either = smart(
+        viewer,
+        None,
+        json!({"match":"any","rules":[{"field":"loved"},{"field":"liked"}]}),
+    )
+    .await;
+    assert_eq!(
+        set(either),
+        BTreeSet::from([id("seed"), id("quiet"), id("sibling")])
+    );
+    viewer
+        .request(Method::GET, "/v1/browse?view=smart&list=nothing", None, 400)
+        .await;
+    viewer
+        .request(Method::GET, "/v1/browse?view=smart", None, 400)
+        .await;
+}
+
+async fn guest_djs(
+    db: &PgPool,
+    viewer: &Api<'_>,
+    outsider: &Api<'_>,
+    tracks: &BTreeMap<&'static str, Track>,
+) {
+    let id = |name: &str| tracks[name].item;
+    viewer
+        .request(
+            Method::PUT,
+            "/v1/queue/dj",
+            Some(&json!({"dj":"chaos"})),
+            400,
+        )
+        .await;
+    // A DJ can be on before there is a queue.
+    dj(outsider, Some("echo")).await;
+    assert_eq!(active_queue(outsider).await["dj"], "echo");
+    // The songs a DJ adds when `names[index]` plays.
+    let picks = async |mode: &str, names: &[&str], index: usize| -> Vec<Uuid> {
+        dj(viewer, None).await;
+        let items: Vec<_> = names.iter().map(|name| id(name)).collect();
+        queue_op(viewer, json!({"op":"replace","items":items,"index":index})).await;
+        dj(viewer, Some(mode)).await;
+        let state = active_queue(viewer).await;
+        let songs: Vec<Uuid> =
+            serde_json::from_value(state["dj_songs"].clone()).unwrap_or_default();
+        let after: Vec<Uuid> = serde_json::from_value(state["items"].clone()).unwrap();
+        assert_eq!(
+            after[index + 1..][..songs.len()],
+            songs,
+            "{mode} adds its songs next"
+        );
+        assert_eq!(after.len(), items.len() + songs.len());
+        songs
+    };
+    // Echo leaves the artist, Encore and Spotlight stay with them.
+    let echo = picks("echo", &["seed", "next"], 0).await;
+    assert_eq!(echo.len(), 2);
+    assert!(
+        echo.iter()
+            .all(|pick| [id("nearest"), id("veto")].contains(pick))
+    );
+    // The DJ stays on for the next queue. Its song becomes the listener's once queued by hand.
+    queue_op(
+        viewer,
+        json!({"op":"insert_next","items":[echo[1]],"expected_current":id("seed")}),
+    )
+    .await;
+    let state = active_queue(viewer).await;
+    assert_eq!(state["items"][1], json!(echo[1]));
+    assert!(
+        !state["dj_songs"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(echo[1]))
+    );
+    dj(viewer, None).await;
+    let state = active_queue(viewer).await;
+    assert_eq!(state["items"], json!([id("seed"), echo[1], id("next")]));
+    assert!(state.get("dj").is_none() && state.get("dj_songs").is_none());
+
+    for mode in ["encore", "spotlight"] {
+        assert_eq!(picks(mode, &["seed"], 0).await, [id("sibling")]);
+        assert!(picks(mode, &["sibling", "seed"], 1).await.is_empty());
+    }
+    assert!(picks("flow", &["seed"], 0).await.contains(&id("nearest")));
+    let voyage = picks("voyage", &["seed", "next"], 0).await;
+    assert!(!voyage.is_empty() && !voyage.contains(&id("next")));
+    // Without a release year Timewarp follows the sound. With one it keeps to the era.
+    assert!(!picks("timewarp", &["seed"], 0).await.is_empty());
+    for (name, year) in [("seed", 1984), ("quiet", 1986), ("next", 1999)] {
+        sqlx::query("UPDATE entities SET year=$2 WHERE id=$1")
+            .bind(tracks[name].album)
+            .bind(year)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let era = picks("timewarp", &["seed"], 0).await;
+    assert_eq!(era.len(), 2);
+    assert!(
+        era.iter()
+            .all(|pick| [id("sibling"), id("old"), id("quiet")].contains(pick))
+    );
+    // A short skit never interrupts a run.
+    sqlx::query("UPDATE entities SET duration_ms=20000 WHERE id=$1")
+        .bind(id("sibling"))
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(picks("encore", &["seed"], 0).await.is_empty());
+    sqlx::query("UPDATE entities SET duration_ms=NULL WHERE id=$1")
+        .bind(id("sibling"))
+        .execute(db)
+        .await
+        .unwrap();
+    dj(viewer, None).await;
+    dj(outsider, None).await;
+}
+
+async fn mixes_and_feedback(
+    db: &PgPool,
+    viewer: &Api<'_>,
+    cold: &Api<'_>,
+    tracks: &BTreeMap<&str, Track>,
+) {
+    let seed = &tracks["seed"];
+    let sibling = tracks["sibling"].item;
+    let nearest = tracks["nearest"].item;
+    let next = tracks["next"].item;
+    let veto = tracks["veto"].item;
+    let old = tracks["old"].item;
+    let quiet = tracks["quiet"].item;
+    let secret = tracks["secret"].item;
+    patch(
+        viewer,
+        "loved",
+        json!({(seed.item.to_string()):true,(quiet.to_string()):true,(veto.to_string()):true}),
+    )
+    .await;
+    patch(
+        viewer,
+        "reactions",
+        json!({(sibling.to_string()):1,(veto.to_string()):-1}),
+    )
+    .await;
+    progress(viewer, seed.item, 800, false).await;
+    progress(viewer, old, 800, true).await;
+    progress(viewer, next, 0, false).await;
+    sqlx::query(
+        "UPDATE entity_progress SET updated_at=now()-interval '45 days',last_played_at=now()-interval '45 days' WHERE entity_id=$1",
+    )
+    .bind(old)
+    .execute(db)
+    .await
+    .unwrap();
+    let state = mixes(viewer).await;
+    assert!(state.values().all(|available| *available), "{state:?}");
+    let set = |ids: Vec<Uuid>| ids.into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(
+        set(queue(viewer, "favorites", None).await),
+        BTreeSet::from([seed.item, sibling, quiet])
+    );
+    assert_eq!(queue(viewer, "rediscover", None).await, [old]);
+    assert_eq!(
+        set(queue(viewer, "discovery", None).await),
+        BTreeSet::from([nearest, next])
+    );
+    let daily = queue(viewer, "daily", None).await;
+    assert!(
+        [seed.item, sibling, old, quiet, nearest, next]
+            .iter()
+            .all(|id| daily.contains(id))
+    );
+    assert!(!daily.contains(&veto));
+    let resolved = viewer
+        .request(
+            Method::POST,
+            "/v1/browse/resolve",
+            Some(&json!({"ids":daily})),
+            200,
+        )
+        .await;
+    assert_eq!(resolved["shelves"]["results"], json!(daily));
+    let items = resolved["items"].as_array().unwrap();
+    assert!(
+        daily
+            .iter()
+            .all(|id| items.iter().any(|item| item["id"] == json!(id)))
+    );
+    let artists: BTreeMap<_, _> = tracks
+        .values()
+        .map(|track| (track.item, track.artist))
+        .collect();
+    assert!(
+        daily
+            .windows(2)
+            .all(|pair| artists[&pair[0]] != artists[&pair[1]])
+    );
+    for mix in mixes(cold).await.keys() {
+        assert!(queue(cold, mix, None).await.is_empty());
+    }
+    for lead in [seed.item, seed.album, seed.artist] {
+        let radio = queue(viewer, "radio", Some(lead)).await;
+        assert!(radio.contains(&nearest) && radio.contains(&next));
+        assert!(
+            [secret, veto, quiet, old]
+                .iter()
+                .all(|id| !radio.contains(id))
+        );
+        assert_eq!(radio.len(), radio.iter().collect::<BTreeSet<_>>().len());
+    }
+    let radio = queue(viewer, "radio", Some(seed.item)).await;
+    assert!(!radio.contains(&seed.item));
+    assert_eq!(
+        queue_response(viewer, "radio", Some(seed.item), Some(1), 200)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(queue(viewer, "radio", Some(seed.item)).await, radio);
+    let cold_radio = queue(cold, "radio", Some(seed.item)).await;
+    assert!(cold_radio.contains(&nearest) && cold_radio.contains(&veto));
+}
+
+async fn membership(
+    db: &PgPool,
+    service: &Service,
+    viewer: &Api<'_>,
+    tracks: &BTreeMap<&str, Track>,
+) {
+    let nearest = &tracks["nearest"];
+    let seed = &tracks["seed"];
+    let secret = tracks["secret"].item;
+    let set_status = |status| {
+        sqlx::query("UPDATE library_files SET status=$1 WHERE id=$2")
+            .bind(status)
+            .bind(nearest.file)
+            .execute(db)
+    };
+    set_status("missing").await.unwrap();
+    assert!(
+        !queue(viewer, "radio", Some(seed.item))
+            .await
+            .contains(&nearest.item)
+    );
+    assert!(!similar(viewer, seed.artist).await.contains(&nearest.artist));
+    set_status("ok").await.unwrap();
+    assert!(
+        queue(viewer, "radio", Some(seed.item))
+            .await
+            .contains(&nearest.item)
+    );
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("UPDATE library_files SET content_stamp='replacement' WHERE id=$1")
+        .bind(nearest.file)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM sonic_analysis WHERE file_id=$1")
+        .bind(nearest.file)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        !queue(viewer, "radio", Some(seed.item))
+            .await
+            .contains(&nearest.item)
+    );
+    publish(db, nearest.file, 0.01, 0.07).await;
+    assert!(
+        queue(viewer, "radio", Some(seed.item))
+            .await
+            .contains(&nearest.item)
+    );
+    let route = format!("/v1/items/{secret}/similar");
+    viewer.request(Method::GET, &route, None, 404).await;
+    let indexed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sonic_analysis WHERE file_id=$1 AND cardinality(projection_bands)>0",
+    )
+    .bind(tracks["secret"].file)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(indexed, 1);
+    service.cli(&["user", "grant", "viewer", "hidden"]).await;
+    assert!(similar(viewer, secret).await.contains(&nearest.item));
+    // The identical recording may be used as a seed after granting access.
+    // Similar results still suppress duplicates of the seed.
+    assert!(!similar(viewer, seed.item).await.contains(&secret));
+    service.cli(&["user", "revoke", "viewer", "hidden"]).await;
+    viewer.request(Method::GET, &route, None, 404).await;
+}

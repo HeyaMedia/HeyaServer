@@ -7,13 +7,32 @@ pub(crate) mod inventory;
 pub(crate) mod markers;
 mod parse;
 pub(crate) mod probe;
+pub(crate) mod progress;
 mod scan;
-pub use scan::Report;
+pub(crate) use catalog::place_episodes;
+
 pub(crate) fn scan_lock(id: uuid::Uuid) -> sqlx::postgres::PgAdvisoryLock {
     sqlx::postgres::PgAdvisoryLock::new(format!("heya:library:{id}"))
 }
+/// Hold the scan lock until the transaction ends. `false` while a scan or
+/// inventory holds it.
+pub(crate) async fn lock_inventory(
+    conn: &mut sqlx::PgConnection,
+    id: uuid::Uuid,
+) -> sqlx::Result<bool> {
+    let lock = scan_lock(id);
+    let sqlx::postgres::PgAdvisoryLockKey::BigInt(key) = lock.key() else {
+        unreachable!()
+    };
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(*key)
+        .fetch_one(conn)
+        .await
+}
+mod remove;
+pub(crate) use remove::{Remover, remove};
 mod sidecar;
-pub(crate) mod smb;
+pub(crate) mod volume;
 pub mod watch;
 
 use std::{path::PathBuf, time::Duration};
@@ -30,7 +49,16 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, ValueEnum, sqlx::Type, Deserialize, schemars::JsonSchema,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    ValueEnum,
+    sqlx::Type,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
@@ -43,29 +71,135 @@ pub enum Kind {
     Audiobooks,
 }
 
-#[derive(Clone, sqlx::FromRow)]
-struct Library {
-    id: Uuid,
-    name: String,
-    kind: Kind,
-    root_path: String,
-    link_root: Option<String>,
-    smb_url: Option<String>,
+#[derive(Clone, Serialize, sqlx::FromRow)]
+pub(crate) struct Library {
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
+}
+
+pub(crate) async fn lock_live(conn: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR UPDATE")
+        .bind(id)
+        .fetch_one(conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn audit(
+    conn: &mut sqlx::PgConnection,
+    actor: Option<Uuid>,
+    action: &str,
+    object: &str,
+    id: impl std::fmt::Display,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_log(account_id,action,object_type,object_key) VALUES($1,$2,$3,$4)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(object)
+    .bind(id.to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    name.trim() == name
+        && (1..=160).contains(&name.chars().count())
+        && !name.chars().any(char::is_control)
+}
+
+#[derive(clap::Args)]
+pub struct PathArguments {
+    /// Local directory or smb://HOST[:PORT]/SHARE[/PATH].
+    root: PathBuf,
+    /// Read the SMB username and password from separate lines on standard input.
+    #[arg(long, conflicts_with = "guest")]
+    smb_credentials_stdin: bool,
+    /// Connect as guest and clear any saved credentials on this path.
+    #[arg(long)]
+    guest: bool,
+}
+
+impl PathArguments {
+    async fn prepare(self) -> Result<volume::paths::Prepared> {
+        use std::io::{self, BufRead, IsTerminal};
+        use volume::paths::Input;
+
+        let input = match self.root.to_str().filter(|value| crate::smb::is_url(value)) {
+            Some(url) => {
+                let location = crate::smb::Location::parse(url)?;
+                let (username, password) = if self.smb_credentials_stdin {
+                    let (username, password) = if io::stdin().is_terminal() {
+                        (
+                            rpassword::prompt_password("SMB username: ")?,
+                            rpassword::prompt_password("SMB password: ")?,
+                        )
+                    } else {
+                        let stdin = io::stdin();
+                        let mut lines = stdin.lock().lines();
+                        (
+                            lines.next().context("missing SMB username")??,
+                            lines.next().context("missing SMB password")??,
+                        )
+                    };
+                    (
+                        Some(crate::smb::Password::new(username)),
+                        Some(crate::smb::Password::new(password)),
+                    )
+                } else {
+                    (None, None)
+                };
+                Input::Smb {
+                    path: location.path,
+                    host: location.host,
+                    port: Some(location.port),
+                    share: location.share,
+                    username,
+                    password,
+                    guest: self.guest,
+                }
+            }
+            None => {
+                ensure!(
+                    !self.guest && !self.smb_credentials_stdin,
+                    "credentials require an SMB path"
+                );
+                Input::Local { path: self.root }
+            }
+        };
+        input.prepare().await
+    }
 }
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Register a directory or a read-only SMB URL. Repeat the command to reuse it.
+    /// Register a library with its first local or SMB directory.
     Add {
         name: String,
         kind: Kind,
-        root: PathBuf,
-        /// Allow file symlinks to targets under this additional directory.
-        #[arg(long)]
-        link_root: Option<PathBuf>,
+        #[command(flatten)]
+        path: PathArguments,
     },
-    /// Check the configured read-only SMB mount and resolve a library URL.
-    SmbCheck { root: String },
+    /// List the paths in a library.
+    Paths { name: String },
+    /// Add a local or SMB path to a library.
+    AddPath {
+        name: String,
+        #[command(flatten)]
+        path: PathArguments,
+    },
+    /// Update a library path or rotate its credentials. Only empty paths can move.
+    ReplacePath {
+        name: String,
+        path_id: Uuid,
+        #[command(flatten)]
+        path: PathArguments,
+    },
+    /// Remove an empty path from a library with more than one path.
+    RemovePath { name: String, path_id: Uuid },
     /// Validate one movie NFO for the private export directory.
     ExportSidecar {
         name: String,
@@ -76,27 +210,40 @@ pub enum Command {
     },
     /// Show registered libraries and the last successful scan for each.
     List,
-    /// Configure filesystem events, scheduled scans and metadata lookups for this library.
+    /// Hide a library, revoke access and queue removal of its index. Media files stay on disk.
+    Remove {
+        name: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Configure scheduled scans and metadata lookups for this library.
     Configure {
         name: String,
         #[arg(long, action=clap::ArgAction::Set)]
-        watch: Option<bool>,
-        #[arg(long, action=clap::ArgAction::Set)]
         scheduled: Option<bool>,
-        /// Submit item evidence to the shared catalog on the next scan.
         #[arg(long, action=clap::ArgAction::Set)]
         enrich: Option<bool>,
-        /// Include matched items in the scheduled metadata refresh.
-        #[arg(long, action=clap::ArgAction::Set)]
-        refresh_metadata: Option<bool>,
-        /// Permit provider title searches when the catalog has no match.
-        #[arg(long, action=clap::ArgAction::Set)]
-        upstream: Option<bool>,
+        /// Recheck saved metadata every 30, 60 or 90 days. Use 0 to turn off periodic checks.
+        #[arg(long)]
+        metadata_refresh_days: Option<i32>,
+    },
+    /// Prepare a batch through River, or one file or artwork item immediately.
+    Prepare {
+        name: String,
+        #[command(flatten)]
+        options: crate::jobs::media::Options,
     },
     /// Queue local opening and credit detection for one TV or anime library.
     Markers { name: String },
     /// Show grouped local items and their IDs.
-    Items { name: String },
+    Items {
+        name: String,
+        #[arg(long)]
+        after: Option<Uuid>,
+        #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(i64).range(1..=1000))]
+        limit: i64,
+    },
     /// Inspect pending primary files from the last inventory.
     Probe {
         name: String,
@@ -125,10 +272,10 @@ pub enum Command {
         /// Inspect up to this many pending files. Use 0 to leave media inspection pending.
         #[arg(long, conflicts_with_all = ["reprobe", "verify"])]
         probe_limit: Option<usize>,
-        /// Resume SMB inventory in batches of this many top-level entries.
+        /// Resume a network library inventory in batches of this many top-level entries.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10_000), conflicts_with_all = ["queue", "reprobe", "verify", "allow_empty"])]
         batch_size: Option<u32>,
-        /// Discard the saved SMB inventory checkpoint after confirming the registered root.
+        /// Discard the saved inventory checkpoint after confirming the registered root.
         #[arg(long, requires = "batch_size")]
         restart_bootstrap: bool,
     },
@@ -141,99 +288,162 @@ pub enum Command {
         /// Include files missing from the last successful scan.
         #[arg(long)]
         missing: bool,
+        #[arg(long)]
+        after: Option<Uuid>,
+        #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(i64).range(1..=1000))]
+        limit: i64,
     },
 }
 
-fn directory(path: PathBuf) -> Result<String> {
-    let path = path.canonicalize().context("open library directory")?;
-    ensure!(path.is_dir(), "expected a directory");
-    Ok(path
-        .to_str()
-        .context("directory path is not UTF-8")?
-        .to_owned())
+async fn get(pool: &PgPool, name: &str) -> Result<Library> {
+    sqlx::query_as("SELECT id,name,kind FROM libraries WHERE name=$1 AND removed_at IS NULL")
+        .bind(name)
+        .fetch_optional(pool)
+        .await?
+        .context("unknown library")
 }
 
-async fn get(pool: &PgPool, name: &str) -> Result<Library> {
-    sqlx::query_as(
-        "SELECT id, name, kind, root_path, link_root, smb_url FROM library WHERE name = $1",
+pub(crate) async fn create(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    kind: Kind,
+    paths: Vec<volume::paths::Prepared>,
+) -> Result<Uuid> {
+    ensure!(valid_name(name), "invalid library name");
+    ensure!(!paths.is_empty(), "a library needs at least one path");
+    let id = sqlx::query_scalar("INSERT INTO libraries(name,kind) VALUES($1,$2) RETURNING id")
+        .bind(name)
+        .bind(kind)
+        .fetch_one(&mut *conn)
+        .await?;
+    // Metadata lookups are on unless an administrator turns them off.
+    sqlx::query(
+        "INSERT INTO libraries_config(library_id,key,value) VALUES($1,'metadata_lookups','true')
+         ON CONFLICT DO NOTHING",
     )
-    .bind(name)
-    .fetch_optional(pool)
-    .await?
-    .context("unknown library")
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    for path in paths {
+        volume::paths::add(conn, id, path).await?;
+    }
+    Ok(id)
 }
 
 pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
+    use volume::paths;
+
     match action {
-        Command::Add {
-            name,
-            kind,
-            root,
-            link_root,
-        } => {
-            let (smb_url, root) = if let Some(input) = root.to_str().filter(|s| smb::is_url(s)) {
-                ensure!(
-                    link_root.is_none(),
-                    "SMB libraries do not allow --link-root"
-                );
-                let (url, path) = smb::registration(input.to_owned()).await?;
-                (Some(url), path)
-            } else {
-                (None, directory(root)?)
-            };
-            let link_root = link_root.map(directory).transpose()?;
-            sqlx::query(
-                "INSERT INTO library(name,kind,root_path,link_root,smb_url) VALUES ($1,$2,$3,$4,$5)
-                         ON CONFLICT DO NOTHING",
+        Command::Add { name, kind, path } => {
+            let credentials_changed = path.smb_credentials_stdin || path.guest;
+            let path = path.prepare().await?;
+            let existing: Option<Library> = sqlx::query_as(
+                "SELECT id,name,kind FROM libraries WHERE name=$1 AND removed_at IS NULL",
             )
             .bind(&name)
-            .bind(kind)
-            .bind(&root)
-            .bind(&link_root)
-            .bind(&smb_url)
-            .execute(pool)
+            .fetch_optional(pool)
             .await?;
-            let saved = get(pool, &name)
-                .await
-                .context("directory already registered under another name")?;
-            ensure!(
-                saved.kind == kind
-                    && saved.root_path == root
-                    && saved.link_root == link_root
-                    && saved.smb_url == smb_url,
-                "library name already registered with different settings"
-            );
-            crate::cli::json(&saved.id)
+            if let Some(existing) = existing {
+                let rows = paths::list(pool, existing.id).await?;
+                ensure!(
+                    existing.kind == kind && rows.iter().any(|saved| path.same_location(saved)),
+                    "library name already registered with different settings"
+                );
+                ensure!(
+                    !credentials_changed,
+                    "use replace-path to update saved SMB credentials"
+                );
+                return crate::cli::json(&existing.id);
+            }
+            path.check_new().await?;
+            let mut tx = pool.begin().await?;
+            let id = create(&mut tx, &name, kind, vec![path]).await?;
+            audit(&mut tx, None, "library.created", "library", id).await?;
+            tx.commit().await?;
+            crate::cli::json(&id)
+        }
+        Command::Paths { name } => {
+            let library = get(pool, &name).await?;
+            crate::cli::json(&paths::list(pool, library.id).await?)
+        }
+        Command::AddPath { name, path } => {
+            let library = get(pool, &name).await?;
+            let path = path.prepare().await?;
+            path.check_new().await?;
+            let mut tx = pool.begin().await?;
+            paths::lock(&mut tx, library.id).await?;
+            let id = paths::add(&mut tx, library.id, path).await?;
+            audit(&mut tx, None, "library.path_added", "library_path", id).await?;
+            tx.commit().await?;
+            crate::cli::json(&id)
+        }
+        Command::ReplacePath {
+            name,
+            path_id,
+            path,
+        } => {
+            let path = path.prepare().await?;
+            let library = get(pool, &name).await?;
+            let mut tx = pool.begin().await?;
+            paths::lock(&mut tx, library.id).await?;
+            paths::replace(&mut tx, library.id, path_id, path).await?;
+            audit(
+                &mut tx,
+                None,
+                "library.path_updated",
+                "library_path",
+                path_id,
+            )
+            .await?;
+            tx.commit().await?;
+            crate::smb::forget(path_id);
+            Ok(())
+        }
+        Command::RemovePath { name, path_id } => {
+            let library = get(pool, &name).await?;
+            let mut tx = pool.begin().await?;
+            paths::lock(&mut tx, library.id).await?;
+            paths::delete(&mut tx, library.id, path_id).await?;
+            audit(
+                &mut tx,
+                None,
+                "library.path_deleted",
+                "library_path",
+                path_id,
+            )
+            .await?;
+            tx.commit().await?;
+            crate::smb::forget(path_id);
+            Ok(())
         }
         Command::ExportSidecar { name, item, write } => {
             let library = get(pool, &name).await?;
             sidecar::export_movie(pool, library.id, item, write).await
         }
-        Command::SmbCheck { root } => {
-            let (url, path) = smb::registration(root).await?;
-            crate::cli::json(&serde_json::json!({"smb_url":url,"root_path":path}))
-        }
         Command::Configure {
             name,
-            watch,
             scheduled,
             enrich,
-            refresh_metadata,
-            upstream,
+            metadata_refresh_days,
         } => {
-            let result=sqlx::query("UPDATE library SET watch=coalesce($2,watch),scheduled=coalesce($3,scheduled),
-                enrich=coalesce($4,enrich),upstream=coalesce($5,upstream),refresh_metadata=coalesce($6,refresh_metadata),indexed=false
-                WHERE name=$1 AND (smb_url IS NULL OR $2 IS DISTINCT FROM true)")
-                .bind(&name).bind(watch).bind(scheduled).bind(enrich).bind(upstream).bind(refresh_metadata).execute(pool).await?;
-            if result.rows_affected() == 0 {
-                let library = get(pool, &name).await?;
-                ensure!(
-                    library.smb_url.is_none(),
-                    "use scheduled scans for SMB libraries"
-                );
-                anyhow::bail!("library settings changed concurrently; retry the command");
-            }
+            let library = get(pool, &name).await?;
+            let mut tx = pool.begin().await?;
+            lock_live(&mut tx, library.id).await?;
+            configure(
+                &mut tx,
+                library.id,
+                scheduled,
+                enrich,
+                metadata_refresh_days,
+            )
+            .await?;
+            audit(&mut tx, None, "library.configured", "library", library.id).await?;
+            tx.commit().await?;
             Ok(())
+        }
+        Command::Prepare { name, options } => {
+            let library = get(pool, &name).await?;
+            crate::jobs::media::command(pool, library.id, options).await
         }
         Command::Markers { name } => {
             let library = get(pool, &name).await?;
@@ -246,23 +456,41 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             tx.commit().await?;
             crate::cli::json(&serde_json::json!({"job_id":job_id}))
         }
-        Command::Items { name } => {
+        Command::Items { name, after, limit } => {
             let library = get(pool, &name).await?;
             let rows: Vec<Value> = sqlx::query_scalar(
-                "SELECT to_jsonb(i)-'key' FROM media_item i
-                WHERE library_id=$1 AND available ORDER BY kind,title,id",
+                "SELECT to_jsonb(e)-'entity_key' FROM entities e
+                 WHERE library_id=$1 AND available AND ($2::uuid IS NULL OR id>$2)
+                 ORDER BY id LIMIT $3",
             )
             .bind(library.id)
+            .bind(after)
+            .bind(limit)
             .fetch_all(pool)
             .await?;
             crate::cli::json(&rows)
         }
         Command::List => {
-            let rows: Vec<Value> =
-                sqlx::query_scalar("SELECT to_jsonb(l) FROM library l ORDER BY name")
-                    .fetch_all(pool)
-                    .await?;
+            let rows: Vec<Value> = sqlx::query_scalar(
+                "SELECT jsonb_build_object('id',l.id,'name',l.name,'kind',l.kind,'scanned_at',(
+                    SELECT finished_at FROM task_runs r WHERE r.library_id=l.id
+                      AND r.task='library_scan' AND r.outcome='completed'
+                    ORDER BY r.started_at DESC,r.id LIMIT 1
+                 )) FROM libraries l WHERE l.removed_at IS NULL ORDER BY l.name",
+            )
+            .fetch_all(pool)
+            .await?;
             crate::cli::json(&rows)
+        }
+        Command::Remove { name, yes } => {
+            let id: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name=$1")
+                .bind(&name)
+                .fetch_one(pool)
+                .await?;
+            if !yes {
+                confirm_removal(&name)?;
+            }
+            crate::cli::json(&remove(pool, id, None).await?)
         }
         Command::Scan {
             name,
@@ -312,17 +540,80 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             name,
             review,
             missing,
+            after,
+            limit,
         } => {
             let library = get(pool, &name).await?;
             let rows: Vec<Value> = sqlx::query_scalar(
-                "SELECT (to_jsonb(f) - 'stamp' - 'revision') || jsonb_build_object('entry', to_jsonb(e) - 'file_id', 'probe', f.probe - '_scan_generation')
-                 FROM library_file f LEFT JOIN library_entry e ON e.file_id = f.id
-                 WHERE f.library_id = $1 AND NOT retired AND ($2 OR f.missing_since IS NULL)
-                 AND (NOT $3 OR f.issue IS NOT NULL OR f.probe ? 'error') ORDER BY f.path"
-            ).bind(library.id).bind(missing).bind(review).fetch_all(pool).await?;
+                "SELECT to_jsonb(f)-'content_stamp' FROM library_files f
+                 JOIN library_paths p ON p.id=f.library_path_id
+                 WHERE p.library_id=$1 AND ($2 OR f.status<>'missing')
+                   AND (NOT $3 OR f.last_error IS NOT NULL OR f.status IN ('error','encrypted'))
+                   AND ($4::uuid IS NULL OR f.id>$4) ORDER BY f.id LIMIT $5",
+            )
+            .bind(library.id)
+            .bind(missing)
+            .bind(review)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?;
             crate::cli::json(&rows)
         }
     }
+}
+
+pub(crate) async fn configure(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    scheduled: Option<bool>,
+    enrich: Option<bool>,
+    metadata_refresh_days: Option<i32>,
+) -> Result<()> {
+    if let Some(days) = metadata_refresh_days {
+        anyhow::ensure!(matches!(days, 0 | 30 | 60 | 90), "use 0, 30, 60 or 90 days");
+        if days > 0 {
+            // The scheduler ships paused. Start it on the first library opt-in.
+            // Subsequent edits must respect a deliberate pause in Schedules.
+            sqlx::query(
+                "UPDATE config SET value='true',updated_at=clock_timestamp()
+                 WHERE account_id IS NULL AND key='metadata_enabled' AND value='false'
+                   AND NOT EXISTS (SELECT FROM libraries_config c JOIN libraries l ON l.id=c.library_id
+                       WHERE c.library_path_id IS NULL AND c.key='metadata_refresh_days'
+                         AND c.value IN ('30','60','90') AND l.removed_at IS NULL)",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        volume::paths::set(conn, id, None, "metadata_refresh_days", &days.to_string()).await?;
+    }
+    for (name, value) in [("scheduled_scans", scheduled), ("metadata_lookups", enrich)] {
+        if let Some(value) = value {
+            volume::paths::set(conn, id, None, name, if value { "true" } else { "false" }).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Ask on a terminal for the library name. Scripts pass `--yes`.
+fn confirm_removal(name: &str) -> Result<()> {
+    use std::io::{self, BufRead, IsTerminal, Write};
+    ensure!(
+        io::stdin().is_terminal(),
+        "pass --yes to remove a library without a terminal"
+    );
+    eprint!(
+        "This revokes access to {name:?} and queues removal of its index and related records. \
+         Media files stay on disk.\nType the library name to remove it: "
+    );
+    io::stderr().flush()?;
+    let answer = io::stdin()
+        .lock()
+        .lines()
+        .next()
+        .context("missing confirmation")??;
+    ensure!(answer.trim() == name, "library kept");
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
@@ -346,6 +637,10 @@ pub async fn request(
     reprobe: bool,
     verify: bool,
 ) -> Result<i64> {
+    sqlx::query("SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR SHARE")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
     let job = Scan {
         id,
         reprobe,
@@ -371,13 +666,18 @@ fn options() -> InsertOpts {
             JobState::Retryable,
             JobState::Running,
         ]))
-        .with_max_attempts(1)
+        // Leave room for River to rescue a crashed worker or retry an outage.
+        .with_max_attempts(3)
 }
 
 pub async fn scheduled(pool: &PgPool) -> Result<i64> {
-    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM library WHERE scheduled ORDER BY id")
-        .fetch_all(pool)
-        .await?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT l.id FROM libraries l JOIN libraries_config c ON c.library_id=l.id
+         WHERE l.removed_at IS NULL AND c.library_path_id IS NULL
+           AND c.key='scheduled_scans' AND c.value='true' ORDER BY l.id",
+    )
+    .fetch_all(pool)
+    .await?;
     let jobs = Client::builder(pool.clone()).build()?;
     for &id in &ids {
         enqueue(
@@ -393,6 +693,12 @@ pub async fn scheduled(pool: &PgPool) -> Result<i64> {
         .await?;
     }
     Ok(ids.len() as i64)
+}
+
+// Boxing anyhow for River erases the top-level error's concrete type. Keep
+// WorkCancelled in the source chain so shutdown doesn't use a retry attempt.
+pub(crate) fn interrupted() -> anyhow::Error {
+    anyhow::Error::new(riverqueue::WorkCancelled).context("library work interrupted")
 }
 
 impl Worker<Scan> for Scanner {
@@ -415,9 +721,20 @@ impl Worker<Scan> for Scanner {
             Err(error) if error.is::<scan::Busy>() => {
                 return Ok(WorkOutcome::Snooze(Duration::from_secs(3)));
             }
+            Err(error) if !volume::unreachable(&error) && !error.is::<sqlx::Error>() => {
+                // A failed identity check or invalid configuration needs attention.
+                // Repeating the same walk cannot fix it.
+                tracing::warn!(library_id=%args.id, job_id=job.id(), "library scan stopped, see scan history");
+                return Ok(WorkOutcome::Discard);
+            }
             result => result?,
         };
         let Some(report) = run else {
+            // River distinguishes remote cancellation from a worker shutdown
+            // when the worker reports a cooperative interruption.
+            if ctx.cancellation_token().is_cancelled() {
+                return Err(interrupted());
+            }
             return Ok(WorkOutcome::Cancel);
         };
         tracing::info!(job_id = job.id(), ?report, "library scan complete");
@@ -425,26 +742,16 @@ impl Worker<Scan> for Scanner {
     }
 }
 
-/// Rebuild the hierarchy from the last complete local scan. Serialize with
-/// scanners and administrative relocations without opening the remote share.
+/// Rebuild the catalog from the current configured paths and file observations.
 pub async fn reindex(pool: &PgPool, name: &str) -> Result<()> {
     let library = get(pool, name).await?;
-    let lock = scan_lock(library.id);
-    let mut conn = lock
-        .try_acquire(pool.acquire().await?)
-        .await?
-        .left()
-        .context("library already scanning")?;
-    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    let scanned: bool = sqlx::query_scalar(
-        "SELECT scanned_at IS NOT NULL FROM library WHERE id=$1 AND name=$2 FOR UPDATE",
-    )
-    .bind(library.id)
-    .bind(name)
-    .fetch_one(&mut *tx)
-    .await?;
-    ensure!(scanned, "scan the library before rebuilding the catalog");
-    catalog::publish(&mut tx, &library, true).await?;
-    tx.commit().await?;
+    let job = Scan {
+        id: library.id,
+        reprobe: true,
+        verify: false,
+        allow_empty: false,
+        probe_limit: None,
+    };
+    scan::run(pool, &job, None, None).await?;
     Ok(())
 }

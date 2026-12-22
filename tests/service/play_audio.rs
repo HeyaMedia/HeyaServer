@@ -1,0 +1,658 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use reqwest::Method;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::process::Command;
+use uuid::Uuid;
+
+use super::reading_fixtures::{make_audio, observe};
+use super::support::{Api, Postgres, RunningService, Service, command_output, stdout};
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap()
+}
+fn id(value: &Value) -> Uuid {
+    Uuid::parse_str(text(value)).unwrap()
+}
+fn native() -> Value {
+    json!({"preset":"native","max_channels":32,"max_opus_channels":2,"hls":false,"exclusive":true})
+}
+
+async fn album(root: &Path) {
+    let folder = root.join("Sine/Waves");
+    fs::create_dir_all(&folder).unwrap();
+    for number in 1..=3 {
+        let mut command = Command::new("ffmpeg");
+        command
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!(
+                    "sine=frequency={}:duration=6:sample_rate=96000",
+                    250 * number
+                ),
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s32",
+                "-metadata",
+                &format!("track={number}"),
+                "-metadata",
+                "artist=Sine",
+                "-metadata",
+                "album=Waves",
+                "-metadata",
+                "REPLAYGAIN_TRACK_GAIN=-4.5 dB",
+                "-metadata",
+                "REPLAYGAIN_ALBUM_GAIN=-2 dB",
+                "-metadata",
+                "R128_ALBUM_GAIN=-256",
+            ])
+            .arg(folder.join(format!("{number:02} - Tone {number}.flac")));
+        stdout(
+            command_output(command, Duration::from_secs(30)).await,
+            "generate an album track",
+            true,
+        );
+    }
+    fs::write(folder.join("01 - Tone 1.lrc"), "[00:00.01]Hello").unwrap();
+}
+
+async fn play(api: &Api<'_>, item: &str, intent: &str, extra: Value, code: u16) -> Value {
+    let mut body = json!({"item":item,"intent":intent,"profile":native()});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    api.request(Method::POST, "/v1/play/audio", Some(&body), code)
+        .await
+}
+
+async fn start(api: &Api<'_>, item: &str, extra: Value) -> Value {
+    play(api, item, "start", extra, 201).await
+}
+async fn finish(api: &Api<'_>, playback: &Value) {
+    api.request(
+        Method::DELETE,
+        &format!("/v1/playback/{}", text(&playback["id"])),
+        None,
+        204,
+    )
+    .await;
+}
+
+async fn count(db: &PgPool, statement: &'static str) -> i64 {
+    sqlx::query_scalar(statement).fetch_one(db).await.unwrap()
+}
+
+struct Clients<'a> {
+    player: Api<'a>,
+    second: Api<'a>,
+    other: Api<'a>,
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn audio_sequences_and_private_play_counts() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    album(&root.path().join("music")).await;
+    make_audio(&root.path().join("spoken")).await;
+    for (name, kind) in [("music", "music"), ("spoken", "audiobooks")] {
+        service
+            .cli(&[
+                "library",
+                "add",
+                name,
+                kind,
+                root.path().join(name).to_str().unwrap(),
+            ])
+            .await;
+        assert_eq!(
+            service.json(&["library", "scan", name]).await["invalid_media"],
+            0
+        );
+    }
+    let parent: String = sqlx::query_scalar("SELECT id::text FROM entities WHERE kind='album'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let tracks: Vec<String> = sqlx::query_scalar(
+        "SELECT e.id::text FROM entities e JOIN music_tracks t ON t.id=e.id ORDER BY t.track_number,e.title",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let tracks = tracks
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("three tracks");
+    let books = sqlx::query_as::<_, (String, String)>(
+        "SELECT title,id::text FROM entities WHERE kind='audiobook'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+    let owner = service.account("listener", "music").await;
+    service.cli(&["user", "grant", "listener", "spoken"]).await;
+    let stranger = service.account("stranger", "spoken").await;
+    let server = service.start("serve").await;
+    play(
+        &Api::public(&service, &server),
+        &parent,
+        "start",
+        json!({}),
+        401,
+    )
+    .await;
+    let clients = Clients {
+        player: Api::login(&service, &server, &owner).await,
+        second: Api::login(&service, &server, &owner).await,
+        other: Api::login(&service, &server, &stranger).await,
+    };
+    music(&clients, &db, &server, &parent, tracks).await;
+    queue(&clients, &db, tracks).await;
+    spoken(
+        &clients,
+        &db,
+        &books["Long Story"],
+        &books["Separately Spoken"],
+    )
+    .await;
+    play_counts(&clients, &db, tracks).await;
+    service.cli(&["user", "grant", "stranger", "music"]).await;
+    for group in ["songs", "albums", "music"] {
+        let path = format!("/v1/browse?view=library&sort=plays&group={group}");
+        let page = clients.second.get(&path).await;
+        assert!(
+            page["options"]["sorts"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("plays"))
+        );
+        let top = &page["shelves"]["results"][0];
+        let row = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == *top)
+            .unwrap();
+        assert_eq!(row["play_count"], 2);
+        assert!(row["last_played_at"].as_str().is_some());
+        if group == "songs" {
+            assert_eq!(top, tracks[0]);
+            assert_eq!(
+                clients.second.get(&format!("{path}&order=asc")).await["shelves"]["results"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap(),
+                top
+            );
+        }
+        assert!(
+            clients.other.get(&path).await["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["play_count"] == 0)
+        );
+    }
+    let ticket = start(&clients.player, &parent, json!({})).await["playback"]["url"].take();
+    replace(&clients.player, &[tracks[0], &books["Long Story"]], None).await;
+    service.cli(&["user", "revoke", "listener", "music"]).await;
+    play(
+        &clients.second,
+        tracks[0],
+        "start",
+        json!({"context":"queue"}),
+        404,
+    )
+    .await;
+    clients
+        .other
+        .request(Method::GET, text(&ticket), None, 404)
+        .await;
+    assert_eq!(
+        start(
+            &clients.second,
+            &books["Long Story"],
+            json!({"context":"queue"})
+        )
+        .await["total"],
+        1
+    );
+    server.stop().await;
+}
+
+async fn music(
+    clients: &Clients<'_>,
+    db: &PgPool,
+    server: &RunningService,
+    parent: &str,
+    [one, two, three]: [&str; 3],
+) {
+    let Clients {
+        player: api,
+        second,
+        other,
+    } = clients;
+    for item in [parent, one] {
+        play(other, item, "start", json!({}), 404).await;
+    }
+    play(api, one, "start", json!({"member":two}), 404).await;
+    play(api, parent, "start", json!({"member":Uuid::new_v4()}), 404).await;
+    let mut restricted = native();
+    restricted["max_sample_rate"] = json!(10);
+    play(api, one, "start", json!({"profile":restricted}), 422).await;
+    assert_eq!(count(db, "SELECT count(*) FROM file_ticket").await, 0);
+    let first = start(api, parent, json!({})).await;
+    assert_eq!(first["item"]["id"], one);
+    assert_eq!(first["item"]["album_playback"], true);
+    assert_eq!(first["item"]["has_lyrics"], true);
+    assert_eq!(first["index"], 0);
+    assert_eq!(first["total"], 3);
+    assert_eq!(first["next_id"], two);
+    assert!(first["previous_id"].is_null());
+    assert_eq!(first["context"]["purpose"], "album_playback");
+    assert_eq!(first["loudness"]["mode"], "album");
+    assert_eq!(first["loudness"]["gain_db"].as_f64(), Some(-2.0));
+    assert_eq!(
+        first["loudness"]["album"]["r128_gain_db"].as_f64(),
+        Some(-1.0)
+    );
+    assert_eq!(first["playback"]["plan"]["action"], "direct");
+    assert_eq!(first["playback"]["expires_in_seconds"], 14_400);
+    let quality = &first["quality"];
+    assert_eq!(quality["source"]["label"], "FLAC 24/96");
+    assert_eq!(quality["delivered"], quality["source"]);
+    assert_eq!(quality["original_audio"], true);
+    assert_eq!(quality["source"]["sample_rate"], 96_000);
+    let preload = start(api, parent, json!({"member":two})).await;
+    assert_eq!(preload["index"], 1);
+    assert_eq!(preload["previous_id"], one);
+    assert_eq!(preload["next_id"], three);
+    assert_eq!(count(db, "SELECT count(*) FROM playback_sessions").await, 2);
+    assert_eq!(count(db, "SELECT count(*) FROM entity_progress").await, 0);
+    for deck in [&first, &preload] {
+        assert_eq!(
+            other
+                .range(text(&deck["playback"]["url"]), "bytes=0-3")
+                .await,
+            b"fLaC"
+        );
+    }
+    finish(api, &first["playback"]).await;
+    other
+        .request(Method::GET, text(&first["playback"]["url"]), None, 404)
+        .await;
+    assert_eq!(
+        other
+            .range(text(&preload["playback"]["url"]), "bytes=0-3")
+            .await,
+        b"fLaC"
+    );
+    let solo = start(api, one, json!({})).await;
+    assert_ne!(solo["item"]["album_playback"], true);
+    assert_eq!(solo["total"], 1);
+    assert_eq!(solo["loudness"]["mode"], "track");
+    assert_eq!(solo["loudness"]["gain_db"], -4.5);
+    assert!(solo["next_id"].is_null());
+    let mut bit_perfect = native();
+    bit_perfect["bit_perfect"] = json!(true);
+    let untouched = start(api, one, json!({"profile":bit_perfect})).await;
+    assert_eq!(untouched["quality"]["original_audio"], true);
+    assert!(untouched["loudness"]["gain_db"].is_null());
+    observe(api, two, 3456, "ms", json!({})).await;
+    let resume = play(second, parent, "resume", json!({}), 201).await;
+    assert_eq!(resume["index"], 1);
+    assert_eq!(resume["position_ms"], 3456);
+    assert_eq!(resume["file_position_ms"], 3456);
+    assert_eq!(
+        play(second, two, "resume", json!({}), 201).await["position_ms"],
+        3456
+    );
+    assert_eq!(
+        start(second, parent, json!({"member":two})).await["position_ms"],
+        0
+    );
+    observe(api, two, 6000, "ms", json!({"finished":true})).await;
+    assert_eq!(
+        play(second, parent, "resume", json!({}), 201).await["item"]["id"],
+        three
+    );
+    assert_eq!(
+        start(api, parent, json!({"member":three,"repeat":"all"})).await["next_id"],
+        one
+    );
+    assert_eq!(
+        start(api, parent, json!({"member":two,"repeat":"one"})).await["next_id"],
+        two
+    );
+    let mut limited = native();
+    limited["max_sample_rate"] = json!(48_000);
+    limited["max_bit_depth"] = json!(16);
+    assert_eq!(
+        play(api, one, "start", json!({"profile":limited}), 422).await["code"],
+        "no_compatible_output"
+    );
+    limited["hls"] = json!(true);
+    limited["bit_perfect"] = json!(true);
+    play(api, one, "start", json!({"profile":limited}), 422).await;
+    limited.as_object_mut().unwrap().remove("bit_perfect");
+    let converted = start(api, one, json!({"profile":limited})).await;
+    assert_eq!(converted["playback"]["plan"]["action"], "convert_audio");
+    let reasons = converted["playback"]["plan"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(text)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        reasons,
+        BTreeSet::from(["audio_sample_rate", "audio_bit_depth"])
+    );
+    assert_eq!(converted["quality"]["original_audio"], false);
+    let delivered = &converted["quality"]["delivered"];
+    assert_eq!(delivered["codec"], "aac");
+    assert_eq!(delivered["sample_rate"], 48_000);
+    assert!(delivered["bit_depth"].is_null());
+    let mut probe = Command::new("ffprobe");
+    probe
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name,sample_rate",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(server.url(text(&converted["playback"]["url"])));
+    assert!(
+        stdout(
+            command_output(probe, Duration::from_secs(20)).await,
+            "inspect loopback audio stream",
+            true
+        )
+        .contains("aac,48000")
+    );
+}
+
+async fn replace(api: &Api<'_>, items: &[&str], purpose: Option<&str>) -> Value {
+    let path = "/v1/profile/queue";
+    let revision = api.get(path).await["revision"].take();
+    api.request(Method::PATCH,path,Some(&json!({"revision":revision,"set":{"active":{"items":items,"index":0,"purpose":purpose}}})),200).await["revision"].take()
+}
+
+async fn order(api: &Api<'_>, item: &str, extra: Value, code: u16) -> Value {
+    let mut body = json!({"item":item,"intent":"start","context":"queue"});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    api.request(Method::POST, "/v1/play/audio/order", Some(&body), code)
+        .await
+}
+
+async fn queue(clients: &Clients<'_>, db: &PgPool, [one, two, three]: [&str; 3]) {
+    let Clients {
+        player: api,
+        second,
+        ..
+    } = clients;
+    let revision = replace(api, &[three, one, two], None).await;
+    let selected = start(second, one, json!({"context":"queue","member":one})).await;
+    assert_eq!(selected["index"], 1);
+    assert_eq!(selected["previous_id"], three);
+    assert_eq!(selected["next_id"], two);
+    assert_eq!(
+        selected["context"],
+        json!({"kind":"queue","id":null,"purpose":null,"revision":revision})
+    );
+    let tickets = count(db, "SELECT count(*) FROM file_ticket").await;
+    let expected = [
+        "context",
+        "index",
+        "total",
+        "previous_id",
+        "next_id",
+        "member",
+    ]
+    .into_iter()
+    .map(|key| (key.to_owned(), selected[key].clone()))
+    .collect();
+    assert_eq!(
+        order(api, one, json!({}), 200).await,
+        Value::Object(expected)
+    );
+    assert_eq!(
+        order(api, two, json!({"repeat":"all"}), 200).await["next_id"],
+        three
+    );
+    order(api, two, json!({"member":one}), 404).await;
+    assert_eq!(count(db, "SELECT count(*) FROM file_ticket").await, tickets);
+    assert_ne!(selected["item"]["album_playback"], true);
+    assert_eq!(selected["loudness"]["gain_db"], -4.5);
+    assert_eq!(
+        start(second, two, json!({"context":"queue","repeat":"all"})).await["next_id"],
+        three
+    );
+    assert_eq!(
+        start(second, three, json!({"context":"queue","repeat":"all"})).await["previous_id"],
+        two
+    );
+    assert_eq!(
+        api.get("/v1/profile/queue").await["entries"]["active"]["index"],
+        0
+    );
+    play(
+        api,
+        two,
+        "start",
+        json!({"context":"queue","member":one}),
+        404,
+    )
+    .await;
+    replace(api, &[one, three], Some("album_playback")).await;
+    assert_eq!(order(api, one, json!({}), 200).await["next_id"], three);
+    order(api, two, json!({}), 404).await;
+    play(api, two, "start", json!({"context":"queue"}), 404).await;
+    assert_eq!(
+        start(api, one, json!({"context":"queue"})).await["loudness"]["gain_db"].as_f64(),
+        Some(-2.0)
+    );
+    assert_eq!(count(db, "SELECT count(*) FROM entity_progress").await, 1);
+}
+
+async fn spoken(clients: &Clients<'_>, db: &PgPool, long: &str, parts: &str) {
+    let Clients {
+        player: api,
+        second,
+        other,
+    } = clients;
+    let first = start(api, long, json!({})).await;
+    assert_eq!(first["chapter"]["number"], 1);
+    assert_eq!(first["total"], 213);
+    let chapters = api
+        .get(&format!("/v1/items/{long}/chapters?offset=200"))
+        .await["items"]
+        .take();
+    let current = &chapters[1]["id"];
+    observe(api, long, 370, "ms", json!({"chapter_id":current})).await;
+    let resumed = play(second, long, "resume", json!({}), 201).await;
+    assert_eq!(resumed["chapter"]["id"], *current);
+    assert_eq!(resumed["index"], 201);
+    assert_eq!(resumed["position_ms"], 370);
+    assert_eq!(resumed["file_position_ms"], 201_370);
+    assert_eq!(resumed["previous_id"], chapters[0]["id"]);
+    assert_eq!(resumed["next_id"], chapters[2]["id"]);
+    assert_eq!(resumed["file_id"], first["file_id"]);
+    assert_eq!(
+        start(api, long, json!({"member":current})).await["file_position_ms"],
+        201_000
+    );
+    assert_eq!(
+        play(other, long, "resume", json!({}), 201).await["index"],
+        0
+    );
+    play(api, parts, "start", json!({"member":current}), 404).await;
+    let chapter = start(api, parts, json!({})).await;
+    let last = start(api, parts, json!({"member":chapter["next_id"]})).await;
+    assert_ne!(last["file_id"], chapter["file_id"]);
+    assert_eq!(last["file_position_ms"], 0);
+    assert!(last["next_id"].is_null());
+    assert_eq!(last["previous_id"], chapter["chapter"]["id"]);
+    replace(api, &[text(&last["chapter"]["id"]), text(current)], None).await;
+    assert_eq!(
+        start(api, long, json!({"context":"queue","member":current})).await["previous_id"],
+        last["chapter"]["id"]
+    );
+    let order = api
+        .request(
+            Method::POST,
+            "/v1/play/audio/order",
+            Some(&json!({"item":long,"intent":"resume"})),
+            200,
+        )
+        .await;
+    assert_eq!(order["member"], *current);
+    assert_eq!(order["next_id"], resumed["next_id"]);
+    api.request(
+        Method::POST,
+        "/v1/play/audio/order",
+        Some(&json!({"item":parts,"member":current,"intent":"resume","context":"queue"})),
+        404,
+    )
+    .await;
+    assert_eq!(count(db, "SELECT count(*) FROM entity_progress").await, 2);
+}
+
+struct Reports<'a> {
+    ticket: &'a Value,
+    file: &'a Value,
+    route: String,
+    stamps: &'a [String],
+}
+impl Reports<'_> {
+    async fn save(
+        &self,
+        api: &Api<'_>,
+        sample: (usize, i64, i64),
+        extra: Value,
+        code: u16,
+    ) -> Value {
+        let (seq, heard, position) = sample;
+        let mut body = json!({"file_id":self.file,"playback_id":self.ticket,"unit":"ms","observed_at":self.stamps[seq],"position":position,"listened_ms":heard});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        api.request(Method::PUT, &self.route, Some(&body), code)
+            .await
+    }
+}
+
+async fn age(db: &PgPool, playback: &Value) {
+    sqlx::query("UPDATE playback_sessions SET created_at=now()-interval '10 seconds' WHERE id=$1")
+        .bind(id(&playback["id"]))
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+async fn play_counts(clients: &Clients<'_>, db: &PgPool, [one, two, _]: [&str; 3]) {
+    let Clients {
+        player: api,
+        second,
+        ..
+    } = clients;
+    let stamps: Vec<String> = sqlx::query_scalar(
+        r#"SELECT to_char((now()-interval '10 seconds'+make_interval(secs=>i)) AT TIME ZONE 'UTC',
+        'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM generate_series(0,7) i ORDER BY i"#,
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    let song = start(api, one, json!({})).await;
+    let playback = &song["playback"];
+    let route = format!("/v1/items/{one}/progress?return_item=true");
+    let reports = Reports {
+        ticket: &playback["id"],
+        file: &song["file_id"],
+        route: route.clone(),
+        stamps: &stamps,
+    };
+    reports.save(second, (1, 2000, 1000), json!({}), 404).await;
+    reports
+        .save(api, (1, 2000, 1000), json!({"file_id":Uuid::new_v4()}), 404)
+        .await;
+    reports.save(api, (1, -1, 2000), json!({}), 400).await;
+    api.request(Method::PUT,&format!("/v1/items/{two}/progress"),Some(&json!({"file_id":song["file_id"],"playback_id":playback["id"],"unit":"ms","position":5,"observed_at":stamps[0],"listened_ms":0})),404).await;
+    age(db, playback).await;
+    assert_eq!(
+        reports.save(api, (1, 0, 5900), json!({}), 200).await["play_count"],
+        0
+    );
+    assert_eq!(
+        reports.save(api, (2, 2900, 5600), json!({}), 200).await["play_count"],
+        0
+    );
+    api.media(text(&playback["url"])).await;
+    assert_eq!(
+        reports.save(api, (3, 2999, 5900), json!({}), 200).await["play_count"],
+        0
+    );
+    let report = || reports.save(api, (4, 3000, 3200), json!({}), 200);
+    let (a, b) = tokio::join!(report(), report());
+    assert_eq!(a["play_count"], 1);
+    assert_eq!(b["play_count"], 1);
+    assert_eq!(
+        reports.save(api, (3, 3500, 200), json!({}), 200).await["position"],
+        3200
+    );
+    assert_eq!(
+        reports
+            .save(api, (5, 4000, 6000), json!({"finished":true}), 200)
+            .await["play_count"],
+        1
+    );
+    let history = second.get("/v1/profile/history").await;
+    let record = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == one)
+        .unwrap();
+    assert_eq!(record["play_count"], 1);
+    assert!(record["last_played_at"].as_str().is_some());
+    finish(api, playback).await;
+    reports.save(api, (6, 4300, 5000), json!({}), 404).await;
+    let song = start(api, one, json!({})).await;
+    let playback = &song["playback"];
+    age(db, playback).await;
+    api.media(text(&playback["url"])).await;
+    observe(second, one, 1400, "ms", json!({})).await;
+    let reports = Reports {
+        ticket: &playback["id"],
+        file: &song["file_id"],
+        route,
+        stamps: &stamps,
+    };
+    let late = reports.save(api, (7, 3300, 4500), json!({}), 200).await;
+    assert_eq!(late["play_count"], 2);
+    assert_eq!(late["position"], 1400);
+}

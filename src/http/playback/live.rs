@@ -1,0 +1,131 @@
+//! Transient render inputs and delivery counters for issued playback plans.
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+};
+
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+use super::*;
+
+static PLANS: LazyLock<Mutex<HashMap<Uuid, Arc<Runtime>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+// A replacement briefly holds both entries. Expired entries release their slots on the next access.
+static SLOTS: Semaphore = Semaphore::const_new(1024);
+
+pub(super) struct Runtime {
+    pub plan: Plan,
+    pub boundaries: Vec<i64>,
+    pub video: Option<intent::StateData>,
+    expires: crate::Timestamp,
+    stats: Arc<Mutex<Stats>>,
+    pub mutation: Arc<tokio::sync::Mutex<()>>,
+    pub revision: Uuid,
+    slot: Arc<SemaphorePermit<'static>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Stats {
+    pub last_segment: Option<i32>,
+    pub last_segment_kbps: Option<i64>,
+    pub seeks: i32,
+    pub delivered_bytes: i64,
+    pub decoder: Option<String>,
+    pub encoder: Option<String>,
+    pub error_code: Option<String>,
+    pub pipeline_failover: bool,
+}
+
+fn prune(entries: &mut HashMap<Uuid, Arc<Runtime>>) {
+    let now = chrono::Utc::now();
+    entries.retain(|_, entry| entry.expires > now);
+}
+
+pub(super) fn reserve() -> Result<SemaphorePermit<'static>> {
+    prune(&mut PLANS.lock().unwrap());
+    SLOTS
+        .try_acquire()
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))
+}
+
+pub(super) fn register(
+    id: Uuid,
+    plan: Plan,
+    boundaries: Vec<i64>,
+    video: Option<intent::StateData>,
+    expires: crate::Timestamp,
+    slot: SemaphorePermit<'static>,
+) {
+    PLANS.lock().unwrap().insert(
+        id,
+        Arc::new(Runtime {
+            plan,
+            boundaries,
+            video,
+            expires,
+            stats: Arc::new(Mutex::new(Stats::default())),
+            mutation: Arc::new(tokio::sync::Mutex::new(())),
+            revision: Uuid::now_v7(),
+            slot: Arc::new(slot),
+        }),
+    );
+}
+
+pub(super) fn get(id: Uuid) -> Option<Arc<Runtime>> {
+    let mut entries = PLANS.lock().unwrap();
+    if entries
+        .get(&id)
+        .is_some_and(|entry| entry.expires <= chrono::Utc::now())
+    {
+        entries.remove(&id);
+    }
+    entries.get(&id).cloned()
+}
+
+pub(super) fn require(id: Uuid) -> Result<Arc<Runtime>> {
+    get(id).ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "playback_changed"))
+}
+
+pub(super) fn remove(id: Uuid) {
+    PLANS.lock().unwrap().remove(&id);
+}
+
+pub(super) fn revise(id: Uuid, previous: &Runtime, plan: Plan, video: intent::StateData) {
+    PLANS.lock().unwrap().insert(
+        id,
+        Arc::new(Runtime {
+            plan,
+            boundaries: previous.boundaries.clone(),
+            video: Some(video),
+            expires: previous.expires,
+            stats: previous.stats.clone(),
+            mutation: previous.mutation.clone(),
+            revision: Uuid::now_v7(),
+            slot: previous.slot.clone(),
+        }),
+    );
+}
+
+impl Runtime {
+    pub fn subtitle_stamp(&self) -> Option<&str> {
+        self.plan
+            .external_subtitle
+            .as_ref()
+            .map(|selection| selection.revision.as_str())
+    }
+
+    pub fn check_subtitle_stamp(&self, stamp: Option<&str>) -> Result<()> {
+        if self.subtitle_stamp() != stamp {
+            return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
+        }
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats.lock().unwrap().clone()
+    }
+
+    pub fn record(&self, update: impl FnOnce(&mut Stats)) {
+        update(&mut self.stats.lock().unwrap());
+    }
+}

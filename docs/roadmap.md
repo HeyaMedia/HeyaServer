@@ -48,11 +48,13 @@ Replace client data fixtures with the [local server test harness](../../tests/RE
 
 ### Library enrichment
 
-- [x] Resume the initial read-only SMB inventory and keep the last published inventory during an outage.
+- [x] Resume the initial network inventory and keep the last published inventory during an outage.
+- [x] Read every library file through one storage volume. Remove the SMB mount support.
+- [ ] Add native SMB storage through the Heya client.
 - [x] Inspect pending files in bounded background batches or on the first playback request.
 - [x] Bind child metadata from verified series, artists and release relationships.
 - [x] Index cast and crew for accessible titles and serve cached artwork at display sizes.
-- [ ] Validate an entire large network library, including subsequent incremental changes and recovery after a remount.
+- [ ] Validate an entire large network library, including subsequent incremental changes and recovery after a reconnect.
 - [x] Recheck existing metadata by item or library and schedule conditional refreshes.
 - [ ] Schedule artwork, people, ratings, and missing episode discovery by library.
 - [ ] Support guarded sidecar publishing and prevent generated files from triggering repeated work.
@@ -102,4 +104,4 @@ Test new work with offline storage, unavailable providers, cancellation, and pro
 - [Server command definitions](../src/cli.rs)
 - [Worker registration](../src/jobs.rs)
 - [Administration handlers](../src/http/admin/mod.rs)
-- Legacy reference directories in the combined checkout include `Heya/internal/server`, `Heya/internal/worker`, `Heya/internal/transcoder`, `Heya/internal/sonicanalysis`, and `Heya/cmd/heya/cmd`.
+- Legacy reference directories under `../OldHeya` from the workspace root include `Heya/internal/server`, `Heya/internal/worker`, `Heya/internal/transcoder`, `Heya/internal/sonicanalysis`, and `Heya/cmd/heya/cmd`.

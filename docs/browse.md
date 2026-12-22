@@ -33,7 +33,7 @@ Read `people` for credited names, photos and accessible title counts.
 Use `sidebar_artists` on Home for recently played artists followed by new additions. The server removes duplicates.
 The Continue shelf has one entry per active series, plus unfinished films, books, and audiobooks.
 After an episode finishes, its series stays on the shelf with the next regular episode.
-The server orders entries by latest qualifying activity and returns up to 24.
+The server orders entries by latest qualifying activity and returns up to 24. [Section pages](#section-pages) return the rest.
 An unfinished video qualifies after one second. A completed series leaves the shelf.
 Hiding an episode hides the series without losing its position. The next changed playback position restores it.
 Read the [progress contract](client.md#progress-and-next-episode) before drawing progress or choosing Play.
@@ -46,9 +46,54 @@ For an artist's tracks, use `group=songs&sort=sequence&id=UUID`.
 Use the album ID in the same query to play one album in sequence.
 The server sets `album_playback` on tracks in this sequence and on direct children of an album detail request.
 This flag selects album gain and preserves album transitions. A track in a mix can have a parent album without this flag.
+The first page of a playlist gives its whole length in `duration_ms`. Add `q` to match song titles, albums and artists.
 Use `sort=shuffle` on a playlist for a single random selection of up to 100 tracks.
 For a whole-library shuffle, the server selects a random starting ID and shuffles a limited set of playable tracks.
 It can wrap to the start of the index. A shuffle response has no continuation.
+
+### Song lists
+
+Use `view=library&group=songs` for the library and add `genre` for tracks in one genre.
+The genre can match the track, its album, or its album artist.
+Use `view=playlist&list=loved` for the account's loved tracks.
+Both views apply the sort before paging. Send the same sort, order, and filters with each `next_offset`.
+
+| `sort` | Value | Default order |
+| --- | --- | --- |
+| `title` | Track title | `asc` |
+| `artist` | Artist shown below the track title | `asc` |
+| `album` | Album title | `asc` |
+| `year` | Album year | `desc` |
+| `duration` | Track length in milliseconds | `desc` |
+| `added` | Date the track entered the library | `desc` |
+
+Use `order=asc` or `order=desc` to set the direction. Missing values follow known values in both directions.
+Without a sort, the library uses title order and Loved tracks use the order the account loved them.
+Saved playlists keep their manual order. Album detail keeps disc and track order.
+
+### Smart lists
+
+Use `view=smart` for songs that rules pick on each read. Send one of these:
+
+- `list`: an automatic list, `recently_added`, `recently_played` or `fresh`.
+- `rules`: a JSON object with `match` (`all` or `any`), up to 20 `rules`, a `sort` and a `limit` of up to 500 songs.
+
+`fresh` holds favorites the account has not heard for 30 days, in an order that changes daily.
+A favorite is loved, has a thumbs up, or was played at least five times.
+The first page gives the list's `duration_ms`. Every page gives its `total` and the rules it used in `smart`.
+
+| `field` | Values | Picks |
+| --- | --- | --- |
+| `added`, `played` | `days` | Songs added or last played within the days |
+| `plays`, `year`, `length` | `from`, `to` or both | Play count, release year, or minutes |
+| `loved`, `liked`, `favorite` | none | Songs the account marked, or favorites |
+| `genre`, `text` | `text` | A genre, or words of the title, album or artist |
+| `describe` | `text` | A [local music query](sonic.md#local-music-queries) |
+| `similar` | `id` | Up to 200 songs that sound like a track, album or artist |
+
+Add `"not": true` to a rule to pick the other songs. Disliked songs never appear.
+Without a `sort`, a list with a sound rule puts the closest songs first. Other lists start with the newest.
+Heya does not store rules yet. The client sends them with each read.
 
 ### Search
 
@@ -57,10 +102,12 @@ Each word must match part of the indexed text. Case, punctuation and accents do 
 For example, `dr peacock` finds `Dr. Peacock`. The server ranks exact title matches first.
 An album match also returns the artist in the Artists group.
 
-Omit `group` or send `all` for the overview. Render `search.filters` and `search.sections` in the order supplied.
-Each nonempty group has a section. Each preview contains up to 12 results, independent of the other groups.
+Omit `group` or send `all` for the overview. Use `music_all` for songs, albums, artists, and playlists.
+Render `search.filters` and `search.sections` in the order supplied.
+Each nonempty media group has a section. Playlist results have their own field.
+Each preview contains up to 12 results, independent of the other groups.
 Use `section.title`, `section.layout` and `section.total` for presentation.
-Use `search.total` for the sum of all section totals. A matching artist and album each count once.
+Use `search.total` for the combined count. A matching artist, album, or playlist each counts once.
 The `items` array also contains parents for navigation.
 
 | Group | Layout | Results |
@@ -70,6 +117,7 @@ The `items` array also contains parents for navigation.
 | `music` | `artists` | Artists |
 | `albums` | `albums` | Albums |
 | `songs` | `tracks` | Tracks |
+| `playlists` | — | The current account's playlists in `search.playlists` |
 | `audiobooks` | `audiobooks` | Audiobooks |
 | `people` | `people` | People with credits in accessible titles |
 | `collections` | `collections` | Collection names, visible membership counts and library destinations |
@@ -78,6 +126,12 @@ For people, read the `people` array. The shelf is null.
 For collections, read `search.collections`. Use `cover_item_id` for artwork and `more` to open the full collection.
 Each collection appears once per destination group. TV includes anime.
 The query matches a visible collection name. The count includes all visible members of that collection in the destination.
+For playlists, read `search.playlists.items` and `search.playlists.total`.
+Each hit has an `id`, `name`, visible track `count`, and optional `cover_item_id`.
+Use `search.playlists.more` for the full group when the preview has more results.
+Open a playlist with `view=playlist&list=ID`. Only playlists owned by the current account match.
+A library-scoped search requires a visible track from that library in the playlist.
+Playlist results rank exact names first, then sort by name. `sort=added` sorts by latest update after exact matches.
 For other layouts, look up each ID from `shelves[section.shelf]` in `items`.
 When `section.more` has a value, send its fields to the browse route to open the full group.
 This request preserves the query, library scope and sort.
@@ -108,6 +162,17 @@ Continue to send edits and Undo through the profile operations. Refresh the page
 ### Music and reading
 
 Use `music.sections` in order. Each section supplies a shelf, a count and a scoped library query in `more`.
+The album shelves below show up to 16 available albums each.
+
+| Shelf | Order |
+| --- | --- |
+| `latest_releases` | Release date, then year, newest first. Albums without a release date follow the dated albums. |
+| `releases` | Recently added albums, newest first. |
+| `recently_played` | The account's latest playback time for any available track on the album, newest first. Each album appears once. |
+
+The `artists` shelf holds the account's most played artists. Before the account plays music, it holds the newest artists.
+Use [section pages](#section-pages) for more of any shelf in `music.sections`.
+The `more` query opens the same order in the album or artist library.
 Read `music.artists`, `music.albums` and `music.songs` for totals. Read `sidebar_artists` for up to four artist links.
 Offer Shuffle when `music.shuffle` is true. Use `music.radio_seed` for My Radio when present.
 The music service still selects mixes and queues.
@@ -141,7 +206,8 @@ A change to these settings changes the content revision for this account.
 
 Each section has an `id`, a `title`, a `layout` and a full `total`.
 Use `shelves[section.shelf]` for the visible items in a `continue`, `posters`, `squares` or `ranked` row.
-The server limits row lengths. For a non-null `more`, open the library view with the supplied `group` and `sort`.
+The server sends the first page of each row. Read later items with [section pages](#section-pages).
+For a non-null `more`, open the library view with the supplied `group` and `sort`.
 For a `summary` row, use `home.summary`. The series count includes anime. The next episode uses `up_next_id`.
 
 | `home.empty` | Action |
@@ -169,9 +235,52 @@ For multiple libraries of the same type, the server includes up to 24 individual
 
 The Collections row uses `dashboard.collections`. Each entry includes the collection ID, name, visible count and a `more` query.
 Look up `cover_item_id` in `items` for artwork.
+Each row holds its first page. Read later items with [section pages](#section-pages).
+
+### Section pages
+
+A section page continues one Home, dashboard or Music row past its first page.
+Send the request for that page again, and add `section` with the section `id` and an `offset`.
+For a dashboard, keep its `group` and `library_id`. For Music, use the shelf key as `section` and keep `library_id`.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/browse?view=home&section=movies&offset=16` | Recently added movies after Home's first 16 |
+| `GET /v1/browse?view=dashboard&group=tv&section=recent&offset=16` | Recently added TV after the dashboard's first 16 |
+| `GET /v1/browse?view=dashboard&group=movies&section=library-UUID&offset=12` | One library's row after its first 12 |
+| `GET /v1/browse?view=music&section=latest_releases&offset=16` | Latest releases after Music's first 16 |
+| `GET /v1/browse?view=music&section=recently_played&offset=16` | Recently played albums after Music's first 16 |
+| `GET /v1/browse?view=music&section=artists&offset=16` | More of Music's artist shelf after its first 16 |
+
+Read the IDs in `shelves.results` and their records in `items`.
+The response also has `total`, `next_offset` and `revision`. It has no `home`, `dashboard`, `music` or `libraries` content.
+A Collections page adds `collections`, with the cards whose covers are in `results`.
+A page has 24 entries by default and accepts up to 100.
+
+Each page uses the order of the row's first page. Ties end on the item ID, or the collection ID for collections.
+While the catalog stays the same, consecutive pages do not repeat or skip an item.
+Start at the number of IDs in the row. An item that the account cannot see makes the row shorter, so the next page can repeat an ID.
+Show a repeated ID once.
+
+| Section | Order |
+| --- | --- |
+| `watching`, `reading`, `listening` | Latest qualifying activity |
+| Home `movies`, `series`, `anime`, `albums`, `books`, `audiobooks` | Newest addition, then newest year |
+| Home `top-rated` | Highest rating |
+| Dashboard `recent`, `audiobooks`, `saved`, `saved-audiobooks`, `library-UUID` | Newest addition, with descending IDs |
+| Dashboard `suggested` or `top-rated` | Highest rating, then newest addition |
+| `collections` | Most titles, then name |
+
+Compare `revision.content` with the page that listed the row.
+A different value means the catalog changed. Discard the section page, read Home or the dashboard again, and continue from the new row.
+A `library-UUID` row needs a library of the group inside the request's scope.
 
 For Roulette, send the fields in `dashboard.roulette` to the browse route.
 The server excludes started and completed titles. Any episode activity, including specials, excludes its series.
+Set `limit` up to 30 to draw several titles in random order, for example to fill a spinning reel.
+To narrow the draw, add `genre`, `decade`, `min_rating` (the primary rating, 0 to 100) or `max_minutes`.
+`max_minutes` leaves out movies longer than that and movies with no known runtime. It never leaves out series.
+Set `filter` to `unwatched_everyone` to draw only titles that no account on the server has started.
 If the field is null, hide the action. If access or progress changes before selection, the result can be empty.
 
 ### Video details
@@ -248,6 +357,7 @@ The server puts missing values last and breaks ties by item ID in the selected d
 | Sort | Source |
 | --- | --- |
 | `title` | The metadata sort title or the display title with a leading “The,” “A,” or “An” removed |
+| `artist` | Artist sort title, then album sort title. Only available for `view=library&group=albums`. |
 | `year`, `release` | The indexed year and enrichment release date |
 | `rating`, `critic_rating`, `audience_rating` | Enrichment ratings on a common scale. IMDb takes precedence for the general rating. |
 | `content_rating` | The certification label |
@@ -296,18 +406,19 @@ Labels sort alphabetically. Years and decades sort newest first. People sort by 
 
 The library opens in ascending title order.
 Saved titles open in descending year order.
-Title and content rating default to ascending. Other sorts default to descending.
+Title, artist, and content rating default to ascending. Other sorts default to descending.
 The default random seed is zero.
 
 Start at offset zero. Pass `next_offset` as `offset` in the next request.
 A null value means the end. Library, saved, search, and facet pages default to 60 entries and accept up to 100.
+Section pages default to 24 entries.
 Artist details page through 100 releases. Other detail pages return up to 200 children at once.
 A series preview can include one representative episode per season. Open a season for its episodes.
 
 ## Failure modes
 
 A request for an inaccessible library returns `404`.
-An invalid filter, facet, or sort returns `400`.
+An invalid filter, facet, sort, or section returns `400`.
 
 Compare the revision on Home with `GET /v1/browse/revision`.
 A changed `content` value indicates different library content. Reload the selected shelves.

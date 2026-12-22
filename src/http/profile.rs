@@ -1,8 +1,13 @@
 mod changes;
+mod dj;
 mod entry;
 mod history;
+mod lists;
 mod media;
 mod ops;
+mod podcasts;
+mod preferences;
+mod queue;
 mod sessions;
 
 use std::collections::{BTreeMap, HashSet};
@@ -26,12 +31,15 @@ use uuid::Uuid;
 use super::{
     ApiError, Problem,
     client::{Identity, Session, hidden, protected},
+    openapi::text_media_type,
 };
 use entry::Section;
+pub(super) use lists::named_id;
 use media::Media;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
+        .merge(dj::routes())
         .api_route(
             "/v1/sessions",
             get_with(sessions::list, |op| {
@@ -70,11 +78,12 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 op.security_requirement("session")
                     .id("profileChanges")
                     .tag("Profile")
-                    .summary("Read the profile sections changed since an account cursor")
+                    .summary("Read the current profile sections")
                     .response::<200, Json<changes::Feed>>()
                     .response::<400, Json<TimedProblem>>()
                     .response::<401, Json<TimedProblem>>()
                     .response::<410, Json<TimedProblem>>()
+                    .response::<503, Json<TimedProblem>>()
             }),
         )
         .api_route(
@@ -83,7 +92,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 op.security_requirement("session")
                     .id("applyProfileOperation")
                     .tag("Profile")
-                    .summary("Apply one idempotent edit to a profile section")
+                    .summary("Apply one guarded edit to a profile section")
                     .response::<200, Json<ops::Applied>>()
                     .response::<400, Json<TimedProblem>>()
                     .response::<401, Json<TimedProblem>>()
@@ -92,6 +101,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<410, Json<ops::Expired>>()
                     .response::<413, Json<TimedProblem>>()
                     .response::<500, Json<TimedProblem>>()
+                    .response::<503, Json<TimedProblem>>()
             }),
         )
         .api_route(
@@ -113,7 +123,9 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<200, Json<Revision>>()
                     .response::<400, Json<Problem>>()
                     .response::<409, Json<Problem>>()
-                    .response::<413, ()>()
+                    .response_with::<413, String, _>(|r| {
+                        text_media_type(r, "text/plain").description("Request body too large")
+                    })
             }),
         )
         .layer(DefaultBodyLimit::max(512 * 1024))
@@ -163,7 +175,7 @@ fn timed_problem(error: ApiError) -> (StatusCode, Json<TimedProblem>) {
         status,
         Json(TimedProblem {
             code: problem.code,
-            server_time: std::time::SystemTime::now().into(),
+            server_time: Utc::now(),
         }),
     )
 }
@@ -182,13 +194,6 @@ struct Change {
 #[schemars(rename = "ProfileRevision")]
 struct Revision {
     revision: String,
-}
-
-#[derive(sqlx::FromRow)]
-struct Row {
-    row_id: Uuid,
-    key: String,
-    value: Value,
 }
 
 fn invalid() -> ApiError {
@@ -218,16 +223,41 @@ fn limit(value: Option<i64>) -> Result<i64, ApiError> {
 async fn current_revision(
     conn: &mut PgConnection,
     user: Uuid,
-    section: Section,
+    _section: Section,
 ) -> Result<i64, ApiError> {
-    Ok(sqlx::query_scalar(
-        "SELECT revision FROM profile_revision WHERE account_id = $1 AND section = $2",
+    Ok(
+        sqlx::query_scalar("SELECT profile_revision FROM accounts WHERE id=$1 AND NOT disabled")
+            .bind(user)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+async fn lock_revision(
+    conn: &mut PgConnection,
+    user: Uuid,
+    _section: Section,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT profile_revision FROM accounts WHERE id=$1 AND NOT disabled FOR NO KEY UPDATE",
     )
     .bind(user)
-    .bind(section.name())
-    .fetch_optional(conn)
-    .await?
-    .unwrap_or(0))
+    .fetch_one(conn)
+    .await
+}
+
+async fn bump_revision(
+    conn: &mut PgConnection,
+    user: Uuid,
+    _section: Section,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar("UPDATE accounts SET profile_revision=profile_revision+1 WHERE id=$1 RETURNING profile_revision")
+        .bind(user).fetch_one(conn).await
+}
+
+pub(super) async fn subscriptions_changed(conn: &mut PgConnection, user: Uuid) -> sqlx::Result<()> {
+    bump_revision(conn, user, Section::Subscriptions).await?;
+    Ok(())
 }
 
 async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> {
@@ -238,20 +268,14 @@ async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> 
     Ok(tx)
 }
 
-/// Read the same canonical, grant-filtered order as queue operations. A preload
-/// never changes the current entry.
+/// The playback sequence uses the same grant-filtered order as queue operations.
 pub(super) async fn playback_queue(
     pool: &PgPool,
     user: Uuid,
 ) -> Result<(Vec<Uuid>, bool, String), ApiError> {
     let mut tx = snapshot(pool).await?;
     let revision = current_revision(&mut tx, user, Section::Queue).await?;
-    let queue: sqlx::types::Json<entry::Queue> = sqlx::query_scalar(
-        "SELECT value FROM profile_entry WHERE account_id=$1 AND section='queue' AND key='active'",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (_, queue) = queue::load(&mut tx, user).await?.ok_or_else(hidden)?;
     let media = Media::load(&mut tx, user, queue.items.iter(), false, false).await?;
     tx.commit().await?;
     let (members, _) = queue.visible_members(&media);
@@ -277,13 +301,11 @@ async fn read(
     if query.after.is_some() && expected.is_none() {
         return Err(invalid());
     }
-
     let mut tx = snapshot(&pool).await?;
     let revision = current_revision(&mut tx, session.user, section).await?;
     if expected.is_some_and(|n| n != revision) {
         return Err(conflict());
     }
-
     let page = page(
         &mut tx,
         session.user,
@@ -307,96 +329,71 @@ async fn page(
     page_size: i64,
     operations: bool,
 ) -> Result<Page, ApiError> {
-    if operations && section == Section::Loved {
-        return ops::loved_page(conn, user, revision, after, page_size).await;
+    let loved_kind = match section {
+        Section::Loved if operations => Some("track"),
+        Section::LovedAlbums => Some("album"),
+        Section::LovedArtists => Some("artist"),
+        _ => None,
+    };
+    if let Some(kind) = loved_kind {
+        return lists::loved_page(conn, user, revision, after, page_size, kind).await;
     }
-    let mut rows: Vec<Row> = sqlx::query_as(
-        "SELECT row_id, key, value FROM profile_entry
-         WHERE account_id = $1 AND section = $2 AND ($3::uuid IS NULL OR row_id > $3)
-         ORDER BY row_id LIMIT $4",
-    )
-    .bind(user)
-    .bind(section.name())
-    .bind(after)
-    .bind(page_size + 1)
-    .fetch_all(&mut *conn)
-    .await?;
-    let next = if rows.len() > page_size as usize {
-        rows.pop();
-        rows.last().map(|r| r.row_id)
+    let mut rows: Vec<_> = match section {
+        Section::Preferences => preferences::load(conn, user)
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, value))| (Uuid::from_u128(i as u128 + 1), key, value))
+            .collect(),
+        Section::Subscriptions => podcasts::subscriptions(conn, user).await?,
+        _ => {
+            let entries = lists::rows(conn, user, section).await?;
+            let media = Media::load(
+                conn,
+                user,
+                entries.iter().flat_map(|(_, _, entry)| entry.references()),
+                false,
+                section == Section::AudioBookmarks,
+            )
+            .await?;
+            let mut rows: Vec<_> = entries
+                .into_iter()
+                .filter_map(|(id, key, entry)| {
+                    let value = if operations {
+                        entry.operations_view(&media)
+                    } else {
+                        entry.visible(&media)
+                    }?;
+                    Some((id, key, value))
+                })
+                .collect();
+            if section == Section::AudioBookmarks {
+                rows.extend(podcasts::bookmarks(conn, user).await?);
+            }
+            rows
+        }
+    };
+    rows.sort_unstable_by_key(|row| row.0);
+    if let Some(after) = after {
+        rows.retain(|(id, _, _)| *id > after);
+    }
+    let has_more = rows.len() > page_size as usize;
+    rows.truncate(page_size as usize);
+    let next = if has_more {
+        rows.last().map(|row| row.0)
     } else {
         None
     };
-    let entries: Vec<_> = rows
-        .into_iter()
-        .filter_map(|row| {
-            section
-                .entry(&row.key, row.value)
-                .ok()
-                .map(|entry| (row.key, entry))
-        })
-        .collect();
-    let media = Media::load(
-        conn,
-        user,
-        entries.iter().flat_map(|(_, entry)| entry.references()),
-        false,
-        section == Section::AudioBookmarks,
-    )
-    .await?;
     Ok(Page {
         revision: revision.to_string(),
-        entries: entries
+        entries: rows
             .into_iter()
-            .filter_map(|(key, entry)| {
-                let value = if operations {
-                    entry.operations_view(&media)
-                } else {
-                    entry.visible(&media)
-                };
-                Some((key, value?))
-            })
+            .map(|(_, key, value)| (key, value))
             .collect(),
         next,
         count: None,
         order: None,
     })
-}
-
-async fn lock_revision(
-    conn: &mut PgConnection,
-    user: Uuid,
-    section: Section,
-) -> Result<i64, ApiError> {
-    sqlx::query(
-        "INSERT INTO profile_revision (account_id, section) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(user)
-    .bind(section.name())
-    .execute(&mut *conn)
-    .await?;
-    Ok(sqlx::query_scalar(
-        "SELECT revision FROM profile_revision WHERE account_id = $1 AND section = $2 FOR UPDATE",
-    )
-    .bind(user)
-    .bind(section.name())
-    .fetch_one(conn)
-    .await?)
-}
-
-async fn bump_revision(
-    conn: &mut PgConnection,
-    user: Uuid,
-    section: Section,
-) -> Result<i64, ApiError> {
-    Ok(sqlx::query_scalar(
-        "UPDATE profile_revision SET revision = revision + 1
-         WHERE account_id = $1 AND section = $2 RETURNING revision",
-    )
-    .bind(user)
-    .bind(section.name())
-    .fetch_one(conn)
-    .await?)
 }
 
 async fn change(
@@ -419,104 +416,43 @@ async fn change(
     let entries = input
         .set
         .into_iter()
-        .map(|(key, value)| Ok((key.clone(), section.patch_entry(&key, value)?)))
-        .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
-
+        .map(|(key, value)| {
+            let entry = section.patch_entry(&key, value)?;
+            Ok((key, entry))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let mut tx = read_committed(&pool).await?;
-    // Keep the account, revision and grant locks in the same order as operations.
-    sqlx::query("SELECT id FROM account WHERE id = $1 FOR KEY SHARE")
-        .bind(session.user)
-        .fetch_one(&mut *tx)
-        .await?;
-    let revision = lock_revision(&mut tx, session.user, section).await?;
+    let user = session.user;
+    let revision = lock_revision(&mut tx, user, section).await?;
     if expected != revision {
         return Err(conflict());
     }
-
-    let mut old = if matches!(section, Section::Playlists | Section::Lists) && !entries.is_empty() {
-        let rows: Vec<(String, Value)> = sqlx::query_as(
-            "SELECT key, value FROM profile_entry
-             WHERE account_id = $1 AND section = $2 AND key = ANY($3)",
-        )
-        .bind(session.user)
-        .bind(section.name())
-        .bind(entries.keys().cloned().collect::<Vec<_>>())
-        .fetch_all(&mut *tx)
-        .await?;
-        rows.into_iter()
-            .filter_map(|(key, value)| section.entry(&key, value).ok().map(|entry| (key, entry)))
-            .collect::<BTreeMap<_, _>>()
-    } else {
-        BTreeMap::new()
-    };
-    let media = Media::load(
-        &mut tx,
-        session.user,
-        entries
-            .values()
-            .chain(old.values())
-            .flat_map(|entry| entry.references()),
-        true,
-        section == Section::AudioBookmarks,
-    )
-    .await?;
-    let mut rows = Vec::with_capacity(entries.len());
+    let mut changed = false;
     for (key, mut entry) in entries {
-        let id = entry.validate(&media)?;
-        entry.keep_hidden_members(old.remove(&key), &media);
-        rows.push((key, entry.value(), id));
+        if matches!(section, Section::Playlists | Section::Lists) {
+            let old = lists::entry(&mut tx, user, section, &key).await?;
+            let media = Media::load(
+                &mut tx,
+                user,
+                entry
+                    .references()
+                    .chain(old.iter().flat_map(|entry| entry.references())),
+                true,
+                false,
+            )
+            .await?;
+            entry.validate(&media)?;
+            entry.keep_hidden_members(old, &media);
+        }
+        changed |= lists::save(&mut tx, user, section, &key, entry).await?;
     }
-
-    let mut changed = 0;
-    if !rows.is_empty() {
-        let mut query = sqlx::QueryBuilder::new(
-            "INSERT INTO profile_entry (account_id, section, key, value, item_id, updated_at, loved_ordinal) ",
-        );
-        query.push_values(
-            rows.into_iter().enumerate(),
-            |mut row, (index, (key, value, item))| {
-                let ordinal = if section == Section::Loved {
-                    index as i16
-                } else {
-                    0
-                };
-                row.push_bind(session.user)
-                    .push_bind(section.name())
-                    .push_bind(key)
-                    .push_bind(value)
-                    .push_bind(item)
-                    .push(if section == Section::Loved {
-                        "statement_timestamp()"
-                    } else {
-                        "now()"
-                    })
-                    .push_bind(ordinal);
-            },
-        );
-        query.push(
-            " ON CONFLICT (account_id, section, key) DO UPDATE SET
-               value = excluded.value, item_id = excluded.item_id, loved_ordinal = excluded.loved_ordinal,
-               updated_at = CASE WHEN excluded.section = 'loved' THEN excluded.updated_at ELSE clock_timestamp() END
-              WHERE (profile_entry.value, profile_entry.item_id)
-                    IS DISTINCT FROM (excluded.value, excluded.item_id)",
-        );
-        changed += query.build().execute(&mut *tx).await?.rows_affected();
+    for key in input.remove {
+        changed |= lists::remove(&mut tx, user, section, &key).await?;
     }
-    if !input.remove.is_empty() {
-        changed += sqlx::query(
-            "DELETE FROM profile_entry WHERE account_id = $1 AND section = $2 AND key = ANY($3)",
-        )
-        .bind(session.user)
-        .bind(section.name())
-        .bind(input.remove)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    }
-    let revision = if changed == 0 {
-        revision
+    let revision = if changed {
+        bump_revision(&mut tx, user, section).await?
     } else {
-        bump_revision(&mut tx, session.user, section).await?
+        revision
     };
     tx.commit().await?;
     Ok(Json(Revision {

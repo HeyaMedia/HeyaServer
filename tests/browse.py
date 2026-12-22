@@ -125,6 +125,10 @@ def run(server, sql, folder):
         assert progress["home"]["sections"][0]["shelf"] == "continuing"
         assert progress["home"]["sections"][0]["total"] == 1
         assert progress["home"]["sections"][0]["title"] == "Continue watching"
+        watching = page("?view=home&section=watching")
+        assert watching["shelves"]["results"] == [film] and watching["total"] == 1
+        assert watching["next_offset"] is None and "home" not in watching
+        assert watching["revision"] == progress["revision"]
         original = api.fetch(f"/v1/items/{film}")["item"]
         shelf = api.fetch("/v1/browse/revision")
         route = f"/v1/items/{film}/continue"
@@ -293,6 +297,26 @@ def video(server, sql, folder, count):
         row = series_page["detail"]["sections"][0]
         assert row["layout"] == "episodes" and row["shelf"] == "previews" and row["total"] == 2
         assert len(series_page["shelves"]["previews"]) == 2
+
+        # Section pages continue a Home or dashboard row in the order of its first page.
+        home = timed("home", lambda: browse(view="home"))
+        movies = next(s for s in home["home"]["sections"] if s["id"] == "movies")
+        pages = [browse(view="home", section="movies", offset=n, limit=2) for n in (0, 2, 4)]
+        assert sum((p["shelves"]["results"] for p in pages), []) == home["shelves"]["movie"][:6]
+        assert all(p["total"] == movies["total"] == count and "home" not in p for p in pages)
+        assert [p["next_offset"] for p in pages] == [2, 4, 6 if count > 6 else None]
+        end = timed("last home section page", lambda: browse(view="home", section="movies", offset=count - 1))
+        assert len(end["shelves"]["results"]) == 1 and end["next_offset"] is None
+        board = browse(view="dashboard", group="movies")
+        recent = board["shelves"]["recent"]
+        section = browse(view="dashboard", group="movies", section="recent", limit=len(recent))
+        assert section["shelves"]["results"] == recent and "dashboard" not in section
+        assert section["total"] == count and not section["libraries"]
+        later = browse(view="dashboard", group="movies", section="recent", offset=len(recent))
+        assert not set(later["shelves"]["results"]) & set(recent)
+        for bad in (dict(view="home", section="bogus"), dict(view="dashboard", group="movies", section="bogus"),
+                    dict(view="dashboard", group="movies", section=f"library-{private}")):
+            api.fetch("/v1/browse?" + urlencode(bad), code=400)
 
         years = timed("year facet", lambda: facets("year", limit=3))
         assert years["next_offset"] == 3 and len(years["values"]) == 3

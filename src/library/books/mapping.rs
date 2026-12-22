@@ -1,7 +1,7 @@
 //! Select only bibliographic fields. Keep source IDs, reader state and chapter order local.
 use heya_metadata_client::api::{
-    BookDetails, BookFormat, BookIdentifiers, BookLookup, Claims, Discovery,
-    book_text, isbn13, publication_date,
+    BookDetails, BookFormat, BookIdentifiers, BookLookup, Claims, Discovery, book_text, isbn13,
+    publication_date,
 };
 use serde_json::Value;
 
@@ -29,7 +29,9 @@ fn credits(slot: &mut Vec<String>, values: Vec<String>, conflict: &mut bool) {
         if slot.is_empty() {
             *slot = values;
         } else {
-            *conflict |= values.iter().any(|name| !slot.iter().any(|s| s.eq_ignore_ascii_case(name)));
+            *conflict |= values
+                .iter()
+                .any(|name| !slot.iter().any(|s| s.eq_ignore_ascii_case(name)));
         }
     }
 }
@@ -41,7 +43,11 @@ impl Evidence {
                 title: None,
                 ids: BookIdentifiers::default(),
                 details: BookDetails {
-                    format: if kind == "audiobook" { BookFormat::Audiobook } else { BookFormat::Ebook },
+                    format: if kind == "audiobook" {
+                        BookFormat::Audiobook
+                    } else {
+                        BookFormat::Ebook
+                    },
                     authors: Vec::new(),
                     narrators: Vec::new(),
                     openlibrary_work: None,
@@ -70,12 +76,22 @@ impl Evidence {
 
         // A track title often names a chapter. Only album tags can name its parent.
         let embedded = text(&data[if audio { "album" } else { "title" }]);
-        agree(&mut b.title, Some(title.trim()).filter(|s| book_text(s)), conflict);
+        agree(
+            &mut b.title,
+            Some(title.trim()).filter(|s| book_text(s)),
+            conflict,
+        );
         agree(&mut b.title, embedded, conflict);
-        let mut authors: Vec<_> = data["authors"].as_array().into_iter().flatten()
-            .filter_map(text).take(16).map(str::to_owned).collect();
-        if authors.is_empty() && let Some(name) = text(&data["author"])
-            .or_else(|| text(&data["albumartist"]))
+        let mut authors: Vec<_> = data["authors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(text)
+            .take(16)
+            .map(str::to_owned)
+            .collect();
+        if authors.is_empty()
+            && let Some(name) = text(&data["author"]).or_else(|| text(&data["albumartist"]))
         {
             authors.push(name.to_owned());
         }
@@ -94,16 +110,26 @@ impl Evidence {
         ] {
             agree(field, text(&data[key]), conflict);
         }
-        if details.language.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("und")) {
+        if details
+            .language
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("und"))
+        {
             details.language = None;
         }
-        let date = text(&data["date"]).or_else(|| text(&data["year"]))
-            .and_then(|s| s.split('T').next()).filter(|s| publication_date(s));
+        let date = text(&data["date"])
+            .or_else(|| text(&data["year"]))
+            .and_then(|s| s.split('T').next())
+            .filter(|s| publication_date(s));
         if let Some(date) = date {
             if let Some(saved) = &details.published {
                 *conflict |= !(saved.starts_with(date) || date.starts_with(saved));
             }
-            if details.published.as_ref().is_none_or(|s| s.len() < date.len()) {
+            if details
+                .published
+                .as_ref()
+                .is_none_or(|s| s.len() < date.len())
+            {
                 details.published = Some(date.to_owned());
             }
         }
@@ -114,7 +140,10 @@ impl Evidence {
         }
 
         for key in ["isbn", "isbn10", "isbn13", "asin", "openlibrary"] {
-            for raw in [ids.get(key).map(String::as_str), text(&data[key])].into_iter().flatten() {
+            for raw in [ids.get(key).map(String::as_str), text(&data[key])]
+                .into_iter()
+                .flatten()
+            {
                 match key {
                     "asin" => agree(&mut b.ids.asin, Some(raw), conflict),
                     "openlibrary" => agree(&mut b.ids.openlibrary, Some(raw), conflict),
@@ -125,8 +154,13 @@ impl Evidence {
                 }
             }
         }
-        for raw in data["identifiers"].as_array().into_iter().flatten().take(16)
-            .chain(std::iter::once(&data["identifier"])).filter_map(text)
+        for raw in data["identifiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(16)
+            .chain(std::iter::once(&data["identifier"]))
+            .filter_map(text)
         {
             if let Some(value) = isbn13(raw) {
                 agree(&mut b.ids.isbn, Some(&value), conflict);

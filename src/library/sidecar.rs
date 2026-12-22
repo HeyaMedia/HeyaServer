@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,77 @@ impl Hints {
     }
 }
 
+fn xml_document(text: &str) -> Option<roxmltree::Document<'_>> {
+    roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            nodes_limit: 25_000,
+            allow_dtd: false,
+            ..Default::default()
+        },
+    )
+    .ok()
+}
+
+fn xml_hints(root: roxmltree::Node<'_, '_>) -> Hints {
+    let mut hints = Hints {
+        kind: root.tag_name().name().to_ascii_lowercase(),
+        ..Hints::default()
+    };
+    for node in root.children().filter(|n| n.is_element()) {
+        let name = match node.tag_name().name() {
+            "uniqueid" => node.attribute("type").unwrap_or(""),
+            name => name,
+        };
+        hints.field(name, node.text().unwrap_or(""));
+    }
+    hints
+}
+
+// A multi-episode NFO can have sibling roots under one XML declaration.
+// A file hint can carry shared coordinates, never one episode's title or IDs.
+fn episode_bundle(text: &str) -> Option<Hints> {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let (header, body) = if text.starts_with("<?xml ") {
+        text.split_at(text.find("?>")? + 2)
+    } else {
+        ("", text)
+    };
+    let wrapped = format!("{header}<episodes>{body}</episodes>");
+    let doc = xml_document(&wrapped)?;
+    let mut bundle = Hints {
+        kind: "episodedetails".into(),
+        ..Hints::default()
+    };
+    for node in doc.root_element().children() {
+        if node.is_comment() || (node.is_text() && node.text()?.trim().is_empty()) {
+            continue;
+        }
+        if !node.has_tag_name("episodedetails") || bundle.episodes.len() >= 128 {
+            return None;
+        }
+        let part = xml_hints(node);
+        let [episode] = part.episodes.as_slice() else {
+            return None;
+        };
+        let season = part.season?;
+        if season < 0 || *episode < 0 || bundle.episodes.contains(episode) {
+            return None;
+        }
+        if *bundle.season.get_or_insert(season) != season {
+            return None;
+        }
+        if let Some(show) = part.show_title {
+            if bundle.show_title.as_ref().is_some_and(|name| name != &show) {
+                return None;
+            }
+            bundle.show_title = Some(show);
+        }
+        bundle.episodes.push(*episode);
+    }
+    (bundle.episodes.len() > 1).then_some(bundle)
+}
+
 pub(super) fn parse(text: &str, plex: bool) -> Option<Hints> {
     let mut hints = Hints::default();
     if plex {
@@ -109,32 +180,19 @@ pub(super) fn parse(text: &str, plex: bool) -> Option<Hints> {
             }
         }
     } else {
-        let doc = roxmltree::Document::parse_with_options(
-            text,
-            roxmltree::ParsingOptions {
-                nodes_limit: 25_000,
-                allow_dtd: false,
-                ..Default::default()
-            },
-        )
-        .ok()?;
-        let root = doc.root_element();
-        hints.kind = root.tag_name().name().to_ascii_lowercase();
-        for node in root.children().filter(|n| n.is_element()) {
-            let name = match node.tag_name().name() {
-                "uniqueid" => node.attribute("type").unwrap_or(""),
-                name => name,
-            };
-            hints.field(name, node.text().unwrap_or(""));
+        if let Some(doc) = xml_document(text) {
+            return Some(xml_hints(doc.root_element()));
         }
+        return episode_bundle(text);
     }
     Some(hints)
 }
 
-pub fn read(target: &Path, plex: bool) -> Result<Option<Hints>> {
+pub async fn read(file: super::volume::File, plex: bool) -> Result<Option<Hints>> {
+    use tokio::io::AsyncReadExt;
     const LIMIT: u64 = 1024 * 1024;
     let mut buf = Vec::new();
-    File::open(target)?.take(LIMIT + 1).read_to_end(&mut buf)?;
+    file.take(LIMIT + 1).read_to_end(&mut buf).await?;
     if buf.len() as u64 > LIMIT {
         return Ok(None);
     }
@@ -154,73 +212,113 @@ pub(super) async fn export_movie(
 ) -> Result<()> {
     use anyhow::{Context, ensure};
     let outbox = std::env::var_os("HEYA_SIDECAR_EXPORT_DIR")
-        .map(std::path::PathBuf::from).context("sidecar export is disabled")?;
-    ensure!(outbox.is_absolute(), "expected an absolute export directory");
+        .map(std::path::PathBuf::from)
+        .context("sidecar export is disabled")?;
+    ensure!(
+        outbox.is_absolute(),
+        "expected an absolute export directory"
+    );
     let mut tx = pool.begin().await?;
-    ensure!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('library_review_queue') IS NOT NULL")
-        .fetch_one(&mut *tx).await?, "sidecar export needs library review support");
     // Do not race registration or relocation of a watched root.
-    sqlx::query("LOCK TABLE library IN SHARE MODE NOWAIT").execute(&mut *tx).await?;
+    sqlx::query("LOCK TABLE library_paths,libraries_config IN SHARE MODE NOWAIT")
+        .execute(&mut *tx)
+        .await?;
     let roots: Vec<String> = sqlx::query_scalar(
-        "SELECT root_path FROM library UNION SELECT link_root FROM library WHERE link_root IS NOT NULL",
+        "SELECT p.path FROM library_paths p JOIN libraries_config c ON c.library_path_id=p.id
+         WHERE c.key='share_type' AND c.value='file'
+         UNION SELECT value FROM libraries_config WHERE key='link_root' AND library_path_id IS NOT NULL",
     ).fetch_all(&mut *tx).await?;
     let (title, year): (String, i32) = sqlx::query_as(
-        "SELECT coalesce(nullif(m.local_edits->>'title',''),i.title),i.year
-         FROM media_item i JOIN metadata_item m ON m.local_id=i.id::text
-         JOIN metadata_snapshot s USING(entity_id,language) JOIN library l ON l.id=i.library_id
-         WHERE i.library_id=$1 AND i.id=$2 AND i.kind='movie' AND l.smb_url IS NULL
-           AND i.available AND m.state='ready' AND i.year BETWEEN 1000 AND 9999
-           AND NOT EXISTS(SELECT FROM metadata_replacement r WHERE r.local_id=m.local_id)
-           AND s.edition#>>'{record,detail,kind}'='movie' AND s.error_code IS NULL AND NOT s.reset_revision
-           AND EXISTS(SELECT FROM media_source WHERE item_id=i.id)
-           AND NOT EXISTS(SELECT FROM media_source a JOIN library_file f ON f.id=a.file_id
-              WHERE a.item_id=i.id AND (f.issue IS NOT NULL OR f.retired OR f.missing_since IS NOT NULL))
-         FOR SHARE OF i,m,s",
+        "SELECT e.display_title,e.year FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
+         JOIN libraries l ON l.id=e.library_id WHERE e.library_id=$1 AND e.id=$2 AND e.kind='movie'
+           AND l.removed_at IS NULL AND e.available AND m.match_state='ready' AND e.year BETWEEN 1000 AND 9999
+           AND EXISTS(SELECT FROM entity_files WHERE entity_id=e.id)
+           AND NOT EXISTS(SELECT FROM entity_files a JOIN library_files f ON f.id=a.file_id
+              WHERE a.entity_id=e.id AND (f.last_error IS NOT NULL OR f.status<>'ok' OR f.inspection_pending
+                  OR f.rescan_needed OR NOT EXISTS(SELECT FROM libraries_config c
+                     WHERE c.library_path_id=f.library_path_id AND c.key='share_type' AND c.value='file')))
+         FOR SHARE OF e,m,l",
     ).bind(library).bind(item).fetch_optional(&mut *tx).await?
         .context("export needs a matched local movie with a year and no outstanding file issues")?;
-    ensure!(!title.is_empty() && title.len() <= 1024 && !title.chars().any(char::is_control), "invalid movie title");
-    let escaped = title.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
-    let document = format!("<movie>\n  <title>{escaped}</title>\n  <year>{year}</year>\n</movie>\n");
-    let hints = parse(&document,false).context("unsupported NFO")?;
-    ensure!(hints.title.as_deref()==Some(title.as_str()) && hints.year==Some(year), "invalid NFO fields");
-    tokio::task::spawn_blocking(move || publish_outbox(&outbox, &roots, item, &document, write)).await??;
+    ensure!(
+        !title.is_empty() && title.len() <= 1024 && !title.chars().any(char::is_control),
+        "invalid movie title"
+    );
+    let escaped = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let document =
+        format!("<movie>\n  <title>{escaped}</title>\n  <year>{year}</year>\n</movie>\n");
+    let hints = parse(&document, false).context("unsupported NFO")?;
+    ensure!(
+        hints.title.as_deref() == Some(title.as_str()) && hints.year == Some(year),
+        "invalid NFO fields"
+    );
+    tokio::task::spawn_blocking(move || publish_outbox(&outbox, &roots, item, &document, write))
+        .await??;
     tx.commit().await?;
     crate::cli::json(&serde_json::json!({"item_id":item,"written":write}))
 }
 
 #[cfg(unix)]
-fn publish_outbox(dir: &Path, roots: &[String], item: uuid::Uuid, document: &str, write: bool) -> Result<()> {
+fn publish_outbox(
+    dir: &Path,
+    roots: &[String],
+    item: uuid::Uuid,
+    document: &str,
+    write: bool,
+) -> Result<()> {
     use anyhow::ensure;
-    use std::{io::Write,os::unix::fs::MetadataExt};
-    ensure!(dir.canonicalize()? == dir && dir.is_dir(), "use a canonical export directory without links");
+    use std::{io::Write, os::unix::fs::MetadataExt};
+    ensure!(
+        dir.canonicalize()? == dir && dir.is_dir(),
+        "use a canonical export directory without links"
+    );
     let normalized = std::path::PathBuf::from(dir.to_string_lossy().to_lowercase());
     for root in roots {
         let root = std::path::PathBuf::from(root.to_lowercase());
-        ensure!(root.is_absolute() && !normalized.starts_with(&root) && !root.starts_with(&normalized),
-            "export directory overlaps a library");
+        ensure!(
+            root.is_absolute() && !normalized.starts_with(&root) && !root.starts_with(&normalized),
+            "export directory overlaps a library"
+        );
     }
-    let folder = File::open(dir)?;
+    let folder = std::fs::File::open(dir)?;
     let original = folder.metadata()?;
-    ensure!(original.mode() & 0o077 == 0, "export directory must be private");
+    ensure!(
+        original.mode() & 0o077 == 0,
+        "export directory must be private"
+    );
     // An untrusted writer in any ancestor could redirect the temporary path.
     for parent in dir.ancestors().skip(1) {
         let meta = parent.symlink_metadata()?;
-        ensure!(meta.is_dir() && meta.mode() & 0o022 == 0 && (meta.uid()==0 || meta.uid()==original.uid()),
-            "export directory has an unsafe ancestor");
+        ensure!(
+            meta.is_dir()
+                && meta.mode() & 0o022 == 0
+                && (meta.uid() == 0 || meta.uid() == original.uid()),
+            "export directory has an unsafe ancestor"
+        );
     }
     let path = dir.join(format!("{item}.nfo"));
-    ensure!(matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
-        "export destination exists or is inaccessible");
+    ensure!(
+        matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "export destination exists or is inaccessible"
+    );
     if !write {
         return Ok(());
     }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    ensure!(temp.as_file().metadata()?.uid()==original.uid(), "expected a server-owned export directory");
+    ensure!(
+        temp.as_file().metadata()?.uid() == original.uid(),
+        "expected a server-owned export directory"
+    );
     temp.write_all(document.as_bytes())?;
     temp.as_file().sync_all()?;
     let current = dir.symlink_metadata()?;
-    ensure!(current.is_dir() && (current.dev(),current.ino())==(original.dev(),original.ino()),
-        "export directory changed");
+    ensure!(
+        current.is_dir() && (current.dev(), current.ino()) == (original.dev(), original.ino()),
+        "export directory changed"
+    );
     temp.persist_noclobber(path).map_err(|error| error.error)?;
     folder.sync_all()?;
     Ok(())

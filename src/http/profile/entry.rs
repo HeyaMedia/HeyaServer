@@ -9,6 +9,7 @@ use super::{
     ApiError, hidden, invalid,
     media::{Media, Reference, Role},
 };
+use crate::http::sonic::GuestDj;
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +17,8 @@ pub(super) enum Section {
     Preferences,
     Saved,
     Loved,
+    LovedAlbums,
+    LovedArtists,
     Reactions,
     Playlists,
     Lists,
@@ -26,10 +29,12 @@ pub(super) enum Section {
 }
 
 impl Section {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Preferences,
         Self::Saved,
         Self::Loved,
+        Self::LovedAlbums,
+        Self::LovedArtists,
         Self::Reactions,
         Self::Playlists,
         Self::Lists,
@@ -44,6 +49,8 @@ impl Section {
             Self::Preferences => "preferences",
             Self::Saved => "saved",
             Self::Loved => "loved",
+            Self::LovedAlbums => "loved_albums",
+            Self::LovedArtists => "loved_artists",
             Self::Reactions => "reactions",
             Self::Playlists => "playlists",
             Self::Lists => "lists",
@@ -51,6 +58,23 @@ impl Section {
             Self::AudioBookmarks => "audio_bookmarks",
             Self::Subscriptions => "subscriptions",
             Self::Queue => "queue",
+        }
+    }
+
+    pub(super) fn loved_role(self) -> Option<Role> {
+        match self {
+            Self::Loved => Some(Role::Song),
+            Self::LovedAlbums => Some(Role::Album),
+            Self::LovedArtists => Some(Role::Artist),
+            _ => None,
+        }
+    }
+
+    pub(super) fn list_type(self) -> &'static str {
+        if self.loved_role().is_some() {
+            "loved"
+        } else {
+            self.name()
         }
     }
 
@@ -92,14 +116,18 @@ impl Section {
                 }
                 Entry::Preference(value)
             }
-            Self::Saved | Self::Loved | Self::Subscriptions => {
+            Self::Saved
+            | Self::Loved
+            | Self::LovedAlbums
+            | Self::LovedArtists
+            | Self::Subscriptions => {
                 if value.as_bool() != Some(true) {
                     return Err(invalid());
                 }
                 let role = match self {
                     Self::Saved => Role::Saved,
-                    Self::Loved => Role::Song,
-                    _ => Role::Subscription,
+                    Self::Subscriptions => Role::Subscription,
+                    _ => self.loved_role().ok_or_else(invalid)?,
                 };
                 Entry::Flag(Reference::parse(key)?, role)
             }
@@ -169,6 +197,8 @@ impl Section {
                 queue.music = None;
                 queue.song_page = None;
                 queue.removed.clear();
+                queue.dj = None;
+                queue.dj_songs.clear();
                 queue.items.len()
             }
             _ => 0,
@@ -208,17 +238,17 @@ pub(super) struct NamedList {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BookBookmark {
-    at: f64,
-    label: String,
+    pub(super) at: f64,
+    pub(super) label: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AudioBookmark {
-    parent: Reference,
-    item: Reference,
-    title: String,
-    at: u64,
+    pub(super) parent: Reference,
+    pub(super) item: Reference,
+    pub(super) title: String,
+    pub(super) at: u64,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -238,6 +268,11 @@ pub(super) struct Queue {
     pub(super) song_page: Option<crate::http::client::SongPage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) removed: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dj: Option<GuestDj>,
+    /// The members the guest DJs added, in queue order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) dj_songs: Vec<Uuid>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -344,6 +379,8 @@ impl Entry {
                 q.music = None;
                 q.song_page = None;
                 q.removed.clear();
+                q.dj = None;
+                q.dj_songs.clear();
                 let original_index = q.index;
                 let fallback = q.visible_current.take().filter(|_| {
                     q.items
@@ -388,17 +425,39 @@ impl Entry {
             Self::Queue(queue) => {
                 let (items, index) = queue.visible_members(media);
                 let mut value = json!({"count": items.len(), "items": items, "index": index});
+                if let Some(dj) = queue.dj {
+                    value["dj"] = json!(dj);
+                }
+                let dj_songs: Vec<_> = queue
+                    .dj_songs
+                    .iter()
+                    .filter(|id| items.contains(id))
+                    .collect();
+                if !dj_songs.is_empty() {
+                    value["dj_songs"] = json!(dj_songs);
+                }
                 if queue.shuffle.is_some() {
                     value["shuffled"] = json!(true);
                 }
-                if queue.purpose.is_none() && queue.song_page.is_none() && !items.is_empty()
-                    && queue.items.len() < MAX_ITEMS && queue.removed.len() < MAX_ITEMS
-                    && queue.items.get(queue.index).and_then(Reference::single) == items.get(index).copied()
-                    && items.iter().all(|&id| media.canonical(&Reference::canonical(id), Role::Song).is_some())
+                if queue.purpose.is_none()
+                    && queue.song_page.is_none()
+                    && !items.is_empty()
+                    && queue.items.len() < MAX_ITEMS
+                    && queue.removed.len() < MAX_ITEMS
+                    && queue.items.get(queue.index).and_then(Reference::single)
+                        == items.get(index).copied()
+                    && items.iter().all(|&id| {
+                        media
+                            .canonical(&Reference::canonical(id), Role::Song)
+                            .is_some()
+                    })
                 {
                     value["can_extend_music"] = json!(true);
                 }
-                if queue.song_page.is_some() && queue.items.len() < MAX_ITEMS && queue.removed.len() < MAX_ITEMS {
+                if queue.song_page.is_some()
+                    && queue.items.len() < MAX_ITEMS
+                    && queue.removed.len() < MAX_ITEMS
+                {
                     value["has_more_songs"] = json!(true);
                 }
                 if let Some(music) = queue.music {

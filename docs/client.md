@@ -416,4 +416,4 @@ They cannot recall bytes already delivered to a client.
 - [Session and catalog routes](../src/http/client.rs)
 - [Audiobook chapter and reader progress](../src/http/client/reading.rs)
 - [File delivery](../src/http/files.rs)
-- [Integration tests](../tests/client.py)
+- [Integration tests](../tests/service/client.rs)

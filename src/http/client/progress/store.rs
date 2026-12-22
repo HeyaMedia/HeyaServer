@@ -1,0 +1,142 @@
+use super::*;
+use sqlx::PgConnection;
+
+pub(super) async fn target(
+    tx: &mut PgConnection,
+    session: &Session,
+    item: Uuid,
+    kinds: &[&str],
+) -> Result<(), ApiError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT a.id FROM accounts a JOIN account_sessions s ON s.account_id=a.id
+         JOIN entities i ON i.id=$3 JOIN libraries l ON l.id=i.library_id
+         JOIN library_access g ON g.library_id=l.id AND g.account_id=a.id
+         WHERE a.id=$1 AND s.id=$2 AND NOT a.disabled AND i.available AND i.kind=ANY($4)
+           AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp() AND l.removed_at IS NULL
+         FOR SHARE OF a,s,l,g,i",
+    )
+    .bind(session.user)
+    .bind(session.id)
+    .bind(item)
+    .bind(kinds)
+    .fetch_one(tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct Ticket {
+    pub issued: DateTime<Utc>,
+    pub now: DateTime<Utc>,
+    pub delivered: bool,
+    pub last_observed_at: Option<DateTime<Utc>>,
+    pub counted_at: Option<DateTime<Utc>>,
+    pub listened_ms: i64,
+    pub part_start_ms: Option<i64>,
+    pub part_duration_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub last_part: bool,
+    matches_stamp: bool,
+}
+
+pub(super) async fn ticket(
+    tx: &mut PgConnection,
+    session: &Session,
+    item: Uuid,
+    playback: Uuid,
+    file: Uuid,
+) -> Result<Ticket, ApiError> {
+    let ticket = sqlx::query_as::<_, Ticket>(
+        "SELECT p.created_at AS issued,clock_timestamp() AS now,p.last_read_at IS NOT NULL AS delivered,
+            p.last_observed_at,p.counted_at,p.listened_ms,p.part_start_ms,p.part_duration_ms,f.duration_ms,
+            f.content_stamp=p.file_stamp AS matches_stamp,
+            NOT EXISTS (SELECT FROM entity_files later JOIN library_files part ON part.id=later.file_id
+                JOIN library_paths next_root ON next_root.id=part.library_path_id AND next_root.library_id=i.library_id
+                WHERE later.entity_id=i.id AND later.part_number>link.part_number AND part.class='primary') AS last_part
+         FROM entities i JOIN entity_files link ON link.entity_id=i.id
+         JOIN library_files f ON f.id=link.file_id
+         JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
+         JOIN playback_sessions p ON p.entity_id=i.id AND p.file_id=f.id
+         WHERE i.id=$3 AND p.id=$4 AND f.id=$5 AND p.account_id=$1 AND p.account_session_id=$2
+           AND p.expires_at>clock_timestamp() AND f.class='primary'
+           AND f.status='ok' AND f.probed_at IS NOT NULL
+         FOR SHARE OF f,link FOR NO KEY UPDATE OF p",
+    )
+    .bind(session.user)
+    .bind(session.id)
+    .bind(item)
+    .bind(playback)
+    .bind(file)
+    .fetch_one(tx)
+    .await?;
+    if !ticket.matches_stamp {
+        return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
+    }
+    Ok(ticket)
+}
+
+pub(super) struct Observation {
+    pub position: Option<i64>,
+    pub finished: bool,
+    pub preferred_file: Option<Uuid>,
+    pub observed_at: Option<DateTime<Utc>>,
+    pub record_played_at: bool,
+}
+
+pub(super) async fn persist(
+    tx: &mut PgConnection,
+    account: Uuid,
+    item: Uuid,
+    observation: Observation,
+) -> sqlx::Result<()> {
+    let invalidate_undo: Option<bool> = sqlx::query_scalar(
+        "WITH stamp AS (SELECT least(coalesce($6,clock_timestamp()),clock_timestamp()) AS observed)
+         INSERT INTO entity_progress AS p(account_id,entity_id,position,position_unit,finished,
+             position_unknown,preferred_file_id,last_observed_at,updated_at,last_played_at,shelf_changed_at)
+         SELECT $1,$2,coalesce($3::bigint,0),'ms',$4,$3 IS NULL,$5,
+             stamp.observed,stamp.observed,CASE WHEN $7 THEN stamp.observed END,clock_timestamp() FROM stamp
+         ON CONFLICT(account_id,entity_id) DO UPDATE SET
+             position=coalesce($3,p.position),position_unit='ms',finished=excluded.finished,
+             position_unknown=p.position_unknown AND excluded.position_unknown,
+             preferred_file_id=coalesce(excluded.preferred_file_id,p.preferred_file_id),
+             last_observed_at=excluded.last_observed_at,
+             updated_at=CASE WHEN (p.position,p.finished) IS DISTINCT FROM (coalesce($3,p.position),excluded.finished)
+                 THEN excluded.updated_at ELSE p.updated_at END,
+             last_played_at=CASE WHEN $7 AND (p.position,p.finished) IS DISTINCT FROM (coalesce($3,p.position),excluded.finished)
+                 THEN excluded.last_played_at ELSE p.last_played_at END,
+             continue_hidden=p.continue_hidden AND (p.position,p.finished) IS NOT DISTINCT FROM
+                 (coalesce($3,p.position),excluded.finished),
+             shelf_changed_at=CASE WHEN (p.position,p.finished,p.preferred_file_id,p.position_unknown)
+                 IS DISTINCT FROM (coalesce($3,p.position),excluded.finished,
+                     coalesce(excluded.preferred_file_id,p.preferred_file_id),p.position_unknown AND excluded.position_unknown)
+                 THEN excluded.shelf_changed_at ELSE p.shelf_changed_at END
+         WHERE greatest(p.updated_at,p.last_observed_at)<excluded.last_observed_at
+         RETURNING WITH (OLD AS prior, NEW AS saved) prior.undo_token IS NOT NULL
+             AND (prior.position,prior.finished,prior.preferred_file_id,prior.position_unknown)
+                     IS DISTINCT FROM (saved.position,saved.finished,saved.preferred_file_id,saved.position_unknown)",
+    )
+    .bind(account)
+    .bind(item)
+    .bind(observation.position)
+    .bind(observation.finished)
+    .bind(observation.preferred_file)
+    .bind(observation.observed_at)
+    .bind(observation.record_played_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if invalidate_undo == Some(true) {
+        sqlx::query(
+            "UPDATE entity_progress SET undo_token=NULL,undo_expires_at=NULL,
+                previous_position=NULL,previous_position_unit=NULL,previous_finished=NULL,previous_play_count=NULL,
+                previous_last_played_at=NULL,previous_preferred_file_id=NULL,previous_continue_hidden=NULL,
+                previous_reading_file_id=NULL,previous_reading_spine_item=NULL,previous_reading_page=NULL,
+                previous_reading_progression=NULL,previous_audiobook_chapter_id=NULL,previous_position_unknown=NULL
+             WHERE account_id=$1 AND entity_id=$2",
+        )
+        .bind(account)
+        .bind(item)
+        .execute(tx)
+        .await?;
+    }
+    Ok(())
+}

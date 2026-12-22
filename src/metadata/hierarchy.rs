@@ -1,39 +1,70 @@
-//! Resolve a bounded page of local siblings against one matched parent.
-//! Keep the list while processing further pages of the same scope.
+//! Match typed local children against the verified links of their parent edition.
+pub(crate) mod parts;
 mod read;
 mod resolve;
+mod sequence;
 
-use super::{Tx, items};
-use anyhow::{Context, Result};
+use super::{Tx, documents, evidence, snapshots, writer::PROVIDER_ORDINAL};
+use anyhow::{Result, bail};
 use heya_metadata_client::{
-    Client, Uuid,
-    api::{Discovery, Link, Lookup, Record},
+    Client,
+    api::{Claims, Detail, Edition, Link, Record, SeasonRange},
 };
-pub(crate) use read::EditionCache;
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool, types::Json};
+use sqlx::{PgConnection, PgPool};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
-const CHILD_LIMIT: i64 = 32;
+pub(crate) use read::EditionCache;
 
-#[derive(sqlx::FromRow)]
+pub(super) async fn same_series_episode(
+    pool: &PgPool,
+    id: Uuid,
+    local: &str,
+    remote: &str,
+    record: &Record,
+) -> Result<bool> {
+    fn slot(order: &str) -> Option<(u64, u32, u32)> {
+        let mut parts = order.split('/');
+        let values = (
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        );
+        (parts.next().is_none() && values.0 > 0 && values.1 > 0 && values.2 > 0).then_some(values)
+    }
+    let (Some((a, season, _)), Some((b, target, _))) = (slot(local), slot(remote)) else {
+        return Ok(false);
+    };
+    if a != b || season.abs_diff(target) > 1 {
+        return Ok(false);
+    }
+    let title: Option<String> = sqlx::query_scalar(
+        "SELECT e.title FROM entities e JOIN tv_seasons p ON p.id=e.parent_id
+         JOIN entity_metadata m ON m.entity_id=p.id AND m.season_order IS NULL
+         WHERE e.id=$1 AND e.available AND e.kind='episode'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let key = resolve::episode_title(&record.title);
+    Ok(key.chars().count() >= 4
+        && !key.starts_with("episode ")
+        && title.is_some_and(|s| resolve::episode_title(&s) == key))
+}
+
 struct Parent {
-    scope_id: Uuid,
-    library_id: Uuid,
     kind: String,
     number: Option<i32>,
-    ids: Json<std::collections::BTreeMap<String, String>>,
-    binding_id: String,
+    ids: Claims,
     entity_id: Uuid,
     language: String,
-    record: Json<Record>,
+    record: Record,
     revision: i64,
     title: String,
     year: Option<i32>,
     artist_id: Option<Uuid>,
-    artist_record: Option<Json<Record>>,
-    generation: Uuid,
-    after_id: Option<Uuid>,
-    links: Option<Json<Vec<Link>>>,
+    artist_record: Option<Box<Record>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -46,175 +77,17 @@ struct Child {
     disc: Option<i32>,
     number: Option<i32>,
     absolute: Option<i32>,
+    duration_ms: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
-struct Evidence {
-    #[sqlx(flatten)]
-    child: Child,
-    ids: Json<heya_metadata_client::api::Claims>,
-}
-
-/// Select new work with no metadata HTTP calls or changes to local bindings.
-pub async fn backfill(
-    pool: &PgPool,
-    library: Option<&str>,
-    limit: i64,
-    retry_errors: bool,
-) -> Result<u64> {
-    let mut tx = pool.begin().await?;
-    let library_id: Option<Uuid> = if let Some(name) = library {
-        Some(
-            sqlx::query_scalar("SELECT id FROM library WHERE name=$1 AND enrich FOR SHARE")
-                .bind(name)
-                .fetch_optional(&mut *tx)
-                .await?
-                .context("expected a library with metadata lookups enabled")?,
-        )
-    } else {
-        None
-    };
-    let queued = sqlx::query(
-        "INSERT INTO metadata_hierarchy_job AS j(scope_id)
-         SELECT p.scope_id FROM metadata_hierarchy_parent p
-         LEFT JOIN metadata_hierarchy_job previous USING(scope_id)
-         WHERE ($1::uuid IS NULL OR p.library_id=$1)
-           AND (previous.scope_id IS NULL OR ($3 AND previous.due IS NULL AND previous.error_code IS NOT NULL))
-           AND EXISTS(SELECT FROM metadata_hierarchy_child c WHERE c.parent_id=p.scope_id)
-         ORDER BY p.scope_id LIMIT $2
-         ON CONFLICT(scope_id) DO UPDATE SET generation=excluded.generation,after_id=NULL,
-            links=NULL,due=now(),attempts=0,error_code=NULL
-         WHERE $3 AND j.due IS NULL AND j.error_code IS NOT NULL",
-    )
-    .bind(library_id)
-    .bind(limit)
-    .bind(retry_errors)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(queued.rows_affected())
-}
-
-/// Reopen a scope when its local children or its matched record change.
-pub async fn queue(conn: &mut PgConnection, scopes: Vec<Uuid>) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO metadata_hierarchy_job(scope_id)
-         SELECT p.scope_id FROM unnest($1::uuid[]) AS v(id)
-         JOIN metadata_hierarchy_parent p ON p.scope_id=v.id
-         WHERE EXISTS(SELECT FROM metadata_hierarchy_child c WHERE c.parent_id=p.scope_id)
-         ORDER BY p.scope_id
-         ON CONFLICT(scope_id) DO UPDATE SET generation=excluded.generation,after_id=NULL,
-            links=NULL,due=now(),attempts=0,error_code=NULL",
-    )
-    .bind(scopes)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
-// A direct lookup can finish after the parent has already been processed.
-pub(super) async fn dependency(tx: &mut Tx<'_>, local: &str) -> sqlx::Result<()> {
-    let parents = sqlx::query_scalar(
-        "SELECT parent_id FROM metadata_hierarchy_child WHERE id::text=$1",
-    )
-    .bind(local)
-    .fetch_all(&mut **tx)
-    .await?;
-    queue(tx, parents).await
-}
-
-pub(super) async fn changed_sources(tx: &mut Tx<'_>, ids: &[Uuid]) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO metadata_changed_scope(scope_id)
-         SELECT DISTINCT scope_id FROM metadata_hierarchy_source WHERE entity_id=ANY($1)
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(ids)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn reconcile_scopes(pool: &PgPool) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    let mut scopes: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM metadata_changed_scope WHERE scope_id IN
-            (SELECT scope_id FROM metadata_changed_scope ORDER BY scope_id LIMIT 16)
-         RETURNING scope_id",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    // Older, completed jobs have no edition dependencies. Visit their keys
-    // once after integration, excluding parked failures and active backoff.
-    let initialized: bool = sqlx::query_scalar("SELECT scopes_initialized FROM metadata_recovery")
-        .fetch_one(&mut *tx).await?;
-    if !initialized {
-        let page: Vec<(Uuid, bool)> = sqlx::query_as(
-            "SELECT i.id, j.scope_id IS NULL OR (j.due IS NULL AND j.error_code IS NULL)
-             FROM media_item i
-             LEFT JOIN metadata_hierarchy_job j ON j.scope_id=i.id
-             CROSS JOIN metadata_recovery r
-             WHERE i.kind IN ('artist','album','tv','anime','season') AND i.available
-               AND (r.scope_after IS NULL OR i.id>r.scope_after)
-             ORDER BY i.id LIMIT 16",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        sqlx::query("UPDATE metadata_recovery SET scope_after=$1,scopes_initialized=$2")
-            .bind(page.last().map(|(id, _)| *id))
-            .bind(page.len() < 16)
-            .execute(&mut *tx).await?;
-        scopes.extend(page.into_iter().filter_map(|(id, idle)| idle.then_some(id)));
-    }
-    if !scopes.is_empty() {
-        scopes.sort_unstable();
-        scopes.dedup();
-        queue(&mut tx, scopes).await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-pub async fn matched(tx: &mut Tx<'_>, local_id: &str) -> sqlx::Result<()> {
-    let scopes = sqlx::query_scalar(
-        "WITH owner AS MATERIALIZED (
-            SELECT id FROM media_item WHERE id::text=$1 AND available
-              AND kind IN ('tv','anime','artist','album','season')
-         )
-         SELECT id FROM owner
-         UNION ALL
-         SELECT s.id FROM owner p JOIN media_item s ON s.parent_id=p.id
-         WHERE s.available AND s.kind='season' AND s.number IS NULL",
-    )
-    .bind(local_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    if !scopes.is_empty() {
-        queue(tx, scopes).await?;
-    }
-    Ok(())
-}
-
-pub async fn published(tx: &mut Tx<'_>, id: Uuid, language: &str) -> sqlx::Result<()> {
-    let scopes = sqlx::query_scalar(
-        "WITH owners AS MATERIALIZED (
-            SELECT i.id FROM metadata_item b JOIN media_item i ON i.id::text=b.local_id
-            WHERE b.entity_id=$1 AND b.language=$2 AND b.state='ready' AND i.available
-              AND i.kind IN ('tv','anime','artist','album','season')
-         )
-         SELECT id FROM owners
-         UNION
-         SELECT s.id FROM owners p JOIN media_item s ON s.parent_id=p.id
-         WHERE s.available AND ((s.kind='season' AND s.number IS NULL) OR s.kind='album')",
-    )
-    .bind(id)
-    .bind(language)
-    .fetch_all(&mut **tx)
-    .await?;
-    if !scopes.is_empty() {
-        queue(tx, scopes).await?;
-    }
-    Ok(())
+struct Scope {
+    kind: String,
+    title: String,
+    year: Option<i32>,
+    number: Option<i32>,
+    order_choice: Option<String>,
+    parent_key: Option<String>,
 }
 
 #[derive(Default, Serialize, schemars::JsonSchema)]
@@ -223,258 +96,540 @@ pub struct Report {
     pub(crate) bound: u64,
 }
 
-pub async fn tick(
-    pool: &PgPool, client: &Client, cache: &mut EditionCache, integrated: bool,
-) -> Result<Report> {
-    // Waiting provider receipts still consume capacity during backoff.
-    // Reaching two pages pauses new scopes, never the status consumer.
-    let bindings = if integrated { "metadata_target" } else { "metadata_item" };
-    let waiting: bool = sqlx::QueryBuilder::new(
-        "SELECT EXISTS (
-        SELECT FROM metadata_snapshot s WHERE s.wanted
-        AND (s.due<=now() OR s.pending_request IS NOT NULL) AND EXISTS(
-            SELECT FROM ",
-    )
-    .push(bindings)
-    .push(
-        " m JOIN media_item i ON i.id::text=m.local_id
-            JOIN library l ON l.id=i.library_id
-            WHERE m.entity_id=s.entity_id AND m.language=s.language AND i.available AND l.enrich
-        ) LIMIT 1 OFFSET 99
-    ) OR EXISTS (SELECT FROM metadata_snapshot WHERE wanted AND error_code IN ('queue_full','rate_limited') AND due>now())
-      OR EXISTS (SELECT FROM metadata_item WHERE state='queued' AND error_code IN ('queue_full','rate_limited') AND due>now())",
-    )
-    .build_query_scalar()
-    .fetch_one(pool)
-    .await?;
-    if waiting {
-        return Ok(Report::default());
+/// Reuse the parent refresh lane for new children. This runs inside the scan transaction.
+pub async fn queue(conn: &mut PgConnection, scopes: Vec<Uuid>) -> sqlx::Result<()> {
+    sqlx::query("UPDATE entity_metadata m SET next_retry_at=now(),attempts=0,last_error=NULL
+        FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+        JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+          AND c.key='metadata_lookups' AND c.value='true'
+        WHERE e.id=m.entity_id AND e.id=ANY($1) AND e.available
+          AND e.kind IN ('series','season','artist','album') AND m.match_state='ready' AND m.next_retry_at IS NULL")
+        .bind(scopes).execute(conn).await?;
+    Ok(())
+}
+
+pub async fn backfill(
+    pool: &PgPool,
+    library: Option<&str>,
+    limit: i64,
+    retry_errors: bool,
+) -> Result<u64> {
+    let mut conn = pool.acquire().await?;
+    snapshots::queue_page(&mut conn, library, None, limit, retry_errors, false).await
+}
+
+pub(super) async fn reconcile_series(pool: &PgPool, client: &Client, id: Uuid) -> Result<usize> {
+    use super::work::Job;
+    use anyhow::Context;
+
+    let job = Job::series(pool, id)
+        .await
+        .context("expected a matched series with a saved edition and metadata lookups enabled")?;
+    let mut cache = EditionCache::default();
+    let language = heya_metadata_client::api::locale(job.language.as_deref());
+    if let (Some(target), Some(lang)) = (job.provider, language) {
+        cache.prefetch(client, vec![target], lang, 2, false).await;
     }
-    if integrated {
-        reconcile_scopes(pool).await?;
+    // Revalidate the parent first. New episode metadata can advance its link
+    // revision even if the series title and original numbering haven't changed.
+    snapshots::refresh_one(pool, client, &job, &mut cache).await?;
+    let mut count = 1;
+    if let Some(lang) = language {
+        let published: Vec<_> = cache.batch.keys().copied().collect();
+        let mut parents = Vec::new();
+        let mut remaining = Vec::new();
+        for season in Job::saved_seasons(pool, id, &published).await? {
+            if heya_metadata_client::api::locale(season.language.as_deref()) != language {
+                continue;
+            }
+            if season
+                .provider
+                .is_some_and(|id| cache.batch.contains_key(&id))
+            {
+                snapshots::refresh_one(pool, client, &season, &mut cache).await?;
+                parents.push(season.id);
+                count += 1;
+            } else {
+                remaining.push(season);
+            }
+        }
+        for episode in Job::bound_children(pool, &parents, &published).await? {
+            if heya_metadata_client::api::locale(episode.language.as_deref()) == language {
+                snapshots::refresh_one(pool, client, &episode, &mut cache).await?;
+                count += 1;
+            }
+        }
+        // Large casts can fill the entire bulk page before any seasons fit.
+        // Retry only saved seasons with gaps. Depth zero still includes their
+        // episode links and never queues a whole series of missing documents.
+        for group in remaining.chunks(8) {
+            let ids = group.iter().filter_map(|season| season.provider).collect();
+            cache.prefetch(client, ids, lang, 0, false).await;
+            for season in group {
+                if season
+                    .provider
+                    .is_some_and(|id| cache.batch.contains_key(&id))
+                {
+                    snapshots::refresh_one(pool, client, season, &mut cache).await?;
+                    count += 1;
+                }
+            }
+        }
     }
-    let Some(mut parent) = sqlx::query_as::<_, Parent>(
-        "SELECT p.*,j.generation,j.after_id,j.links,s.title,s.year,snap.revision,a.entity_id AS artist_id,
-                artist.edition->'record' AS artist_record
-         FROM metadata_hierarchy_job j JOIN metadata_hierarchy_parent p USING(scope_id)
-         JOIN metadata_snapshot snap ON snap.entity_id=p.entity_id AND snap.language=p.language
-         JOIN media_item s ON s.id=p.scope_id
-         LEFT JOIN metadata_item a ON p.kind='album' AND a.local_id=s.parent_id::text AND a.state='ready'
-         LEFT JOIN metadata_snapshot artist ON artist.entity_id=a.entity_id AND artist.language=a.language
-         WHERE j.due<=now() AND NOT snap.reset_revision AND snap.revision IS NOT NULL
-         ORDER BY j.due,j.scope_id LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?
-    else {
-        return Ok(Report::default());
+    for child in Job::mapped_children(pool, id).await? {
+        snapshots::refresh_one(pool, client, &child, &mut cache).await?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[derive(Default)]
+pub(super) struct Prepared {
+    bindings: Vec<Binding>,
+    order: Option<SeriesOrder>,
+    saved_artist_credit: bool,
+}
+
+impl Prepared {
+    pub(super) fn confirms_artist(&self) -> bool {
+        self.saved_artist_credit || self.bindings.iter().any(|binding| binding.confirms_artist)
+    }
+}
+
+struct SeriesOrder {
+    series: Uuid,
+    language: String,
+    links: Vec<Link>,
+    ranges: Vec<SeasonRange>,
+}
+
+pub(super) async fn prepare(
+    pool: &PgPool,
+    client: &Client,
+    scope: Uuid,
+    edition: &Edition,
+    cache: &mut EditionCache,
+) -> Result<Prepared> {
+    if !matches!(
+        edition.record.detail,
+        Detail::Tv(_)
+            | Detail::Anime(_)
+            | Detail::Season(_)
+            | Detail::AnimeSeason(_)
+            | Detail::Artist(_)
+            | Detail::Release(_)
+            | Detail::ReleaseGroup(_)
+    ) {
+        return Ok(Prepared::default());
+    }
+    let Some(local) = sqlx::query_as::<_,Scope>("SELECT e.kind,e.title,e.year,s.season_number AS number,
+        m.season_order AS order_choice,p.document_key AS parent_key
+        FROM entities e LEFT JOIN tv_seasons s ON s.id=e.id
+        LEFT JOIN entity_metadata m ON m.entity_id=e.id LEFT JOIN entity_metadata p ON p.entity_id=e.parent_id
+        WHERE e.id=$1 AND e.available").bind(scope).fetch_optional(pool).await? else { return Ok(Prepared::default()); };
+    let absolute = local.kind == "season" && local.order_choice.as_deref() == Some("absolute");
+    let children = sqlx::query_as::<_,Child>(
+        "SELECT e.id,e.kind,e.title,e.year,e.duration_ms,t.disc_number AS disc,s.absolute_number AS absolute,
+                CASE WHEN $2 THEN s.absolute_number ELSE coalesce(t.track_number,s.episode_number,n.season_number) END AS number,
+                CASE e.kind WHEN 'album' THEN p.title WHEN 'track' THEN coalesce(
+                    (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM music_credits c
+                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'),gp.title) END AS creator
+         FROM entities e JOIN entities p ON p.id=e.parent_id LEFT JOIN entities gp ON gp.id=p.parent_id
+         LEFT JOIN tv_episodes s ON s.id=e.id LEFT JOIN tv_seasons n ON n.id=e.id
+         LEFT JOIN music_tracks t ON t.id=e.id LEFT JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE p.id=$1 AND e.available AND (m.entity_id IS NULL OR (m.match_state='no_match'
+           AND m.provider_entity_key IS NULL AND m.dismissed_fingerprint IS NULL
+           AND m.review_choice_key IS NULL AND m.last_error IS DISTINCT FROM 'deleted'))
+         ORDER BY e.id",
+    ).bind(scope).bind(absolute).fetch_all(pool).await?;
+    // An album may match before its artist. Use the independent tag and the
+    // resolved group as evidence, without submitting the album for rebinding.
+    let saved: Vec<(Uuid, String, String, i32)> = if local.kind == "artist" {
+        sqlx::query_as(
+            "SELECT m.provider_entity_key,d.value,e.title,e.year FROM entities e
+             JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
+             JOIN entities_details d ON d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal=0
+             WHERE e.parent_id=$1 AND e.available AND e.kind='album' AND e.year IS NOT NULL
+               AND m.provider_entity_key IS NOT NULL AND m.dismissed_fingerprint IS NULL
+               AND NOT EXISTS (SELECT FROM entity_metadata a WHERE a.entity_id=$1
+                   AND a.provider_entity_key IS NOT NULL)",
+        )
+        .bind(scope)
+        .fetch_all(pool)
+        .await?
+    } else {
+        Vec::new()
     };
-    let mut children = sqlx::query_as::<_, Evidence>(
-        "SELECT c.*,i.ids FROM metadata_hierarchy_child c JOIN media_item i ON i.id=c.id
-         WHERE c.parent_id=$1 AND c.id>coalesce($2,'00000000-0000-0000-0000-000000000000'::uuid)
-         ORDER BY c.id LIMIT $3",
+    // A matched season can still contain files in another provider's order.
+    if children.is_empty() && saved.is_empty() && local.kind != "series" {
+        return Ok(Prepared::default());
+    }
+    let parent_edition = match local.parent_key.as_deref() {
+        Some(key) if absolute || local.kind == "album" => Some(serde_json::from_value::<Edition>(
+            documents::document(key).await?,
+        )?),
+        _ => None,
+    };
+    let actual = if absolute {
+        let Some(parent) = parent_edition.as_ref() else {
+            return Ok(Prepared::default());
+        };
+        parent
+    } else {
+        edition
+    };
+    let kind = if local.kind == "series" {
+        evidence::detail_kind(&actual.record.detail).to_owned()
+    } else {
+        local.kind
+    };
+    let ids = evidence::local_details(&mut *pool.acquire().await?, scope).await?;
+    let artist_record = if kind == "album" {
+        parent_edition.as_ref().map(|p| Box::new(p.record.clone()))
+    } else {
+        None
+    };
+    // A season grouped by air year keeps that year in the library. Follow
+    // only the provider season selected by the series matcher for its links.
+    let number = match (&actual.record.detail, local.number) {
+        _ if absolute => None,
+        (Detail::Season(season), Some(1900..=2100)) if local.order_choice.is_none() => {
+            Some(season.number)
+        }
+        _ => local.number,
+    };
+    let parent = Parent {
+        kind,
+        number,
+        ids,
+        entity_id: actual.record.id,
+        language: actual.record.language.clone(),
+        record: actual.record.clone(),
+        revision: actual.revision,
+        title: local.title,
+        year: local.year,
+        artist_id: artist_record.as_ref().map(|record| record.id),
+        artist_record,
+    };
+    let mut sources = BTreeSet::new();
+    let links = match read::scope(client, &parent, cache, &mut sources, &children).await {
+        Ok(links) => links,
+        Err(read::Error::Limit | read::Error::Invalid | read::Error::Pending) => {
+            return Ok(Prepared::default());
+        }
+        Err(read::Error::Remote(err)) => return Err(err.into()),
+        Err(read::Error::Changed) => bail!("metadata hierarchy revision changed"),
+    };
+    let ids: Vec<_> = children.iter().map(|child| child.id).collect();
+    let facts: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (entity_id,key) entity_id,key,value
+        FROM entities_details WHERE entity_id=ANY($1) AND ordinal<$2
+          AND key IN ('musicbrainz','musicbrainz_release','apple') ORDER BY entity_id,key,ordinal",
     )
-    .bind(parent.scope_id)
-    .bind(parent.after_id)
-    .bind(CHILD_LIMIT + 1)
+    .bind(ids)
+    .bind(PROVIDER_ORDINAL)
     .fetch_all(pool)
     .await?;
-    let more = children.len() > CHILD_LIMIT as usize;
-    children.truncate(CHILD_LIMIT as usize);
-    let mut sources = std::collections::BTreeSet::new();
-    let new_list = parent.links.is_none();
-    let links = match parent.links.take() {
-        Some(Json(links)) => Ok(links),
-        None if children.is_empty() => Ok(vec![]),
-        None => read::scope(client, &parent, cache, &mut sources).await,
-    };
-    let mut tx = pool.begin().await?;
-    if !current(&mut tx, &parent).await? {
-        return Ok(Report::default());
-    }
-    if integrated && new_list && parent.kind == "album" && (links.is_ok() || !sources.is_empty()) {
-        sqlx::query("DELETE FROM metadata_hierarchy_source WHERE scope_id=$1")
-            .bind(parent.scope_id).execute(&mut *tx).await?;
-        if !sources.is_empty() {
-            sqlx::query(
-                "INSERT INTO metadata_hierarchy_source(scope_id,entity_id) SELECT $1,unnest($2::uuid[])",
-            )
-            .bind(parent.scope_id)
-            .bind(sources.into_iter().collect::<Vec<_>>())
-            .execute(&mut *tx)
-            .await?;
+    let mut by_child = BTreeMap::<Uuid, Claims>::new();
+    for (id, key, value) in facts {
+        if evidence::usable_claim(&key, &value) {
+            by_child.entry(id).or_default().insert(key, value);
         }
     }
-    let links = match links {
-        Ok(links) => links,
-        Err(e) => {
-            let (code, retry) = match &e {
-                read::Error::Changed => ("list_changed", true),
-                read::Error::Pending(_) => ("edition_pending", true),
-                read::Error::Limit => ("list_limit", false),
-                read::Error::Invalid => ("invalid_list", false),
-                read::Error::Remote(err) => (items::code(err), items::transient(err)),
-            };
-            let delay = match &e {
-                read::Error::Pending(delay) => delay.as_secs_f64(),
-                _ => 0.0,
-            };
-            if matches!(e, read::Error::Changed) {
-                sqlx::query(
-                    "UPDATE metadata_snapshot SET wanted=true,due=now() WHERE entity_id=$1
-                     AND language=$2 AND revision=$3 AND NOT wanted AND error_code IS NULL",
-                )
-                .bind(parent.entity_id).bind(&parent.language).bind(parent.revision)
-                .execute(&mut *tx).await?;
-            }
-            sqlx::query(
-                "UPDATE metadata_hierarchy_job SET attempts=attempts+1,error_code=$2,
-                   due=CASE WHEN $3 AND attempts<5 THEN now()+make_interval(
-                      secs=>greatest($4::double precision,30*(1<<attempts))) END
-                 WHERE scope_id=$1",
-            )
-            .bind(parent.scope_id)
-            .bind(code)
-            .bind(retry)
-            .bind(delay)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            return Ok(Report {
-                scopes: 1,
-                bound: 0,
-            });
-        }
-    };
-    let bindings: Vec<_> = children
-        .iter()
-        .filter_map(|e| resolve::binding(&parent, &e.child, &e.ids, &links))
-        .collect();
-    let bound = save(&mut tx, &parent, &bindings).await?;
-    let after_id = children.last().map(|e| e.child.id);
-    let more = more && !links.is_empty();
-    sqlx::query(
-        "UPDATE metadata_hierarchy_job SET after_id=$2, links=$3,
-            error_code=CASE WHEN NOT $4 AND EXISTS(
-               SELECT FROM metadata_hierarchy_child WHERE parent_id=$1)
-               THEN 'no_consistent_match' END,attempts=0,
-            due=CASE WHEN $4 THEN now() END WHERE scope_id=$1",
-    )
-    .bind(parent.scope_id)
-    .bind(after_id)
-    .bind(more.then_some(Json(links)))
-    .bind(more)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Report { scopes: 1, bound })
-}
-
-// Scanner transactions take the same library lock before writing local items.
-// The generation prevents an older list from committing after a requeue.
-async fn current(tx: &mut Tx<'_>, job: &Parent) -> sqlx::Result<bool> {
-    let enabled: Option<bool> =
-        sqlx::query_scalar("SELECT enrich FROM library WHERE id=$1 FOR SHARE")
-            .bind(job.library_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-    if enabled != Some(true) {
-        return Ok(false);
-    }
-    let binding: Option<bool> = sqlx::query_scalar(
-        "SELECT state='ready' AND entity_id=$2 AND language=$3
-         FROM metadata_item WHERE local_id=$1 FOR SHARE",
-    )
-    .bind(&job.binding_id)
-    .bind(job.entity_id)
-    .bind(&job.language)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if binding != Some(true) {
-        return Ok(false);
-    }
-    if let Some(artist) = job.artist_id {
-        let still_matched: Option<bool> = sqlx::query_scalar(
-            "SELECT a.state='ready' AND a.entity_id=$2
-             FROM media_item s JOIN metadata_item a ON a.local_id=s.parent_id::text
-             WHERE s.id=$1 FOR SHARE OF a",
+    if parent.kind == "album" {
+        // A track may own several encodes. Only use a code on which the
+        // current files agree. Other tags stay in the local probe record.
+        let codes: Vec<(Uuid, String)> = sqlx::query_as(
+            "WITH codes AS (
+                SELECT ef.entity_id, upper(translate(d.value,'- ','')) AS code
+                FROM entities e JOIN entity_files ef ON ef.entity_id=e.id
+                JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND NOT f.rescan_needed
+                JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_music_tag_isrc'
+                WHERE e.parent_id=$1 AND e.available AND e.kind='track'
+            ) SELECT entity_id,min(code) FROM codes GROUP BY entity_id
+              HAVING min(code)=max(code) AND min(code) ~ '^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$'",
         )
-        .bind(job.scope_id)
-        .bind(artist)
-        .fetch_optional(&mut **tx)
+        .bind(scope)
+        .fetch_all(pool)
         .await?;
-        if still_matched != Some(true) {
-            return Ok(false);
+        for (id, code) in codes {
+            by_child.entry(id).or_default().insert("isrc".into(), code);
         }
     }
-    let generation: Option<Uuid> = sqlx::query_scalar(
-        "SELECT generation FROM metadata_hierarchy_job j JOIN metadata_hierarchy_parent p USING(scope_id)
-         WHERE scope_id=$1 AND p.binding_id=$2 FOR UPDATE OF j",
-    )
-    .bind(job.scope_id)
-    .bind(&job.binding_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(generation == Some(job.generation))
+    let generic: Vec<_> = children
+        .iter()
+        .filter(|child| {
+            child.kind == "episode"
+                && child
+                    .number
+                    .is_some_and(|n| child.title == format!("Episode {n}"))
+        })
+        .map(|child| child.id)
+        .collect();
+    let segments = parts::titles(pool, &generic).await?;
+    let empty = Claims::new();
+    let mut bindings: Vec<_> = children
+        .iter()
+        .filter_map(|child| {
+            let binding = resolve::binding(
+                &parent,
+                child,
+                by_child.get(&child.id).unwrap_or(&empty),
+                &links,
+            )?;
+            // A numbered slot alone cannot overrule the file's own segment title.
+            // Other orders may reuse that number for a different episode.
+            if let Some(titles) = segments.get(&child.id)
+                && !titles.iter().all(|title| {
+                    links.iter().any(|link| {
+                        link.entity_id == Some(binding.entity_id)
+                            && std::iter::once(&link.title)
+                                .chain(link.titles.values())
+                                .any(|name| parts::same_title(title, name))
+                    })
+                })
+            {
+                return None;
+            }
+            Some(binding)
+        })
+        .collect();
+    if local.order_choice.is_none()
+        && matches!(parent.record.detail, Detail::Season(_))
+        && children.len().saturating_sub(bindings.len()) >= 3
+    {
+        sequence::extend(
+            pool,
+            client,
+            scope,
+            &parent,
+            &children,
+            &links,
+            &mut bindings,
+        )
+        .await?;
+    }
+    let saved_artist_credit = !saved.is_empty()
+        && links.iter().any(|link| {
+            let Some(target) = link.target.as_ref() else {
+                return false;
+            };
+            link.relation == "release_group"
+                && target.scheme == "musicbrainz"
+                && target.kind == "release_group"
+                && link.credits.iter().any(|c| {
+                    c.id.is_some()
+                        && c.id.as_ref() == parent.record.ids.get("musicbrainz")
+                        && c.name.trim().to_lowercase() == parent.title.trim().to_lowercase()
+                })
+                && saved.iter().any(|(id, tag, title, year)| {
+                    link.entity_id == Some(*id)
+                        && target.value == *tag
+                        && link.title.trim().to_lowercase() == title.trim().to_lowercase()
+                        && link
+                            .date
+                            .as_deref()
+                            .and_then(|d| d.get(..4))
+                            .and_then(|d| d.parse::<i32>().ok())
+                            == Some(*year)
+                })
+        });
+    if parent.kind == "tv"
+        && children
+            .iter()
+            .any(|c| matches!(c.number, Some(1900..=2100)))
+    {
+        // Never attach a year folder to a season already represented by a
+        // numbered folder. Multiple matching start years are ambiguous too.
+        let claimed: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT m.provider_entity_key FROM entities s JOIN entity_metadata m ON m.entity_id=s.id
+             WHERE s.parent_id=$1 AND s.available AND m.provider_entity_key IS NOT NULL",
+        ).bind(scope).fetch_all(pool).await?;
+        let mut unique = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for binding in &bindings {
+            if !unique.insert(binding.entity_id) {
+                duplicates.insert(binding.entity_id);
+            }
+        }
+        bindings.retain(|b| !claimed.contains(&b.entity_id) && !duplicates.contains(&b.entity_id));
+    }
+    let order = match parent.record.detail {
+        Detail::Tv(series) | Detail::Anime(series)
+            if matches!(parent.kind.as_str(), "tv" | "anime")
+                && (!series.season_order.is_empty()
+                    || links.iter().any(|link| {
+                        link.relation == "placement" && link.source.as_deref() == Some("thexem")
+                    })) =>
+        {
+            Some(SeriesOrder {
+                series: scope,
+                language: parent.language,
+                links,
+                ranges: series.season_order,
+            })
+        }
+        _ => None,
+    };
+    Ok(Prepared {
+        bindings,
+        order,
+        saved_artist_credit,
+    })
 }
 
-#[derive(Serialize)]
-struct Binding {
+pub(super) struct Binding {
     local_id: Uuid,
+    title: String,
     entity_id: Uuid,
-    payload: Lookup,
+    language: String,
+    confirms_artist: bool,
+    preview: Vec<(&'static str, String)>,
 }
 
 impl Binding {
-    fn new(parent: &Parent, child: &Child, id: Uuid, kind: &str) -> Self {
+    fn new(parent: &Parent, child: &Child, id: Uuid, link: &Link) -> Self {
+        let mut preview = Vec::new();
+        if child.kind == "episode" && link.relation == "episode" {
+            if let Some(text) = link.overview.as_deref().and_then(super::writer::clean) {
+                preview.push(("overview", text.to_owned()));
+            }
+            // TMDB supplies a relative still path on season links. Never
+            // construct a fetch URL from an arbitrary host or nested path.
+            if let Some(file) = link
+                .image
+                .as_deref()
+                .and_then(|path| path.strip_prefix('/'))
+                && file.len() <= 128
+                && file.ends_with(".jpg")
+                && file[..file.len() - 4]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric())
+                && link
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.scheme == "tmdb_order")
+            {
+                preview.push((
+                    "artwork_still",
+                    format!("https://image.tmdb.org/t/p/w780/{file}"),
+                ));
+            }
+            preview.retain(|(name, value)| {
+                crate::keys::Key::lookup(crate::keys::Scope::Entity, name)
+                    .is_ok_and(|key| key.parse(value).is_ok())
+            });
+        }
+        // A release group can corroborate an artist only with a matching
+        // release year and a sole credit for that same artist MBID.
+        let confirms_artist = child.kind == "album"
+            && link.relation == "release_group"
+            && child.year.is_some_and(|year| {
+                link.date
+                    .as_deref()
+                    .and_then(|date| date.get(..4))
+                    .and_then(|year| year.parse::<i32>().ok())
+                    == Some(year)
+            })
+            && matches!(link.credits.as_slice(), [credit] if credit.id.as_ref()
+                .is_some_and(|id| parent.record.ids.get("musicbrainz") == Some(id)));
         Self {
             local_id: child.id,
+            title: child.title.clone(),
             entity_id: id,
-            payload: Lookup {
-                key: Uuid::new_v4(),
-                entity_id: Some(id),
-                candidate: None,
-                evidence: Discovery {
-                    kind: kind.into(),
-                    language: Some(parent.language.clone()),
-                    ..Default::default()
-                },
-                sections: vec![],
-            },
+            language: parent.language.clone(),
+            confirms_artist,
+            preview,
         }
     }
 }
 
-async fn save(tx: &mut Tx<'_>, parent: &Parent, bindings: &[Binding]) -> Result<u64> {
-    if bindings.is_empty() {
+pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
+    let Prepared {
+        mut bindings,
+        order,
+        ..
+    } = prepared;
+    if let Some(SeriesOrder {
+        series,
+        language,
+        links,
+        ranges,
+    }) = order
+    {
+        let mapped = crate::library::place_episodes(tx, series, &links, &ranges).await?;
+        // A series can acquire a published split after a source season has
+        // already been matched. Retire only old, automatic hierarchy bindings.
+        let local_ids: Vec<_> = mapped.iter().map(|row| row.0).collect();
+        let provider_ids: Vec<_> = mapped.iter().map(|row| row.2).collect();
+        let stale: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE entity_metadata m SET provider_entity_key=NULL,document_key=NULL,
+                 match_state='no_match',refreshed_at=NULL,refresh_request_key=NULL,next_retry_at=NULL
+             FROM unnest($1::uuid[],$2::uuid[]) x(id,provider)
+             WHERE m.entity_id=x.id AND m.match_state='ready' AND m.provider_entity_key<>x.provider
+               AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
+               AND m.lookup_request_key IS NULL AND m.season_order IS NULL
+             RETURNING m.entity_id",
+        ).bind(local_ids).bind(provider_ids).fetch_all(&mut **tx).await?;
+        for id in stale {
+            snapshots::clear_projection(tx, id).await?;
+        }
+        for (local_id, title, entity_id) in mapped {
+            bindings.push(Binding {
+                local_id,
+                title,
+                entity_id,
+                language: language.clone(),
+                confirms_artist: false,
+                preview: Vec::new(),
+            });
+        }
+        // A season already in the scanner's layout may also be a target.
+        bindings.sort_by_key(|binding| binding.local_id);
+        bindings.dedup_by_key(|binding| binding.local_id);
+    }
+    let (mut locals, mut titles, mut providers, mut languages) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut preview_ids, mut keys, mut values) = (Vec::new(), Vec::new(), Vec::new());
+    for binding in bindings {
+        for (key, value) in binding.preview {
+            preview_ids.push(binding.local_id);
+            keys.push(key);
+            values.push(value);
+        }
+        locals.push(binding.local_id);
+        titles.push(binding.title);
+        providers.push(binding.entity_id);
+        languages.push(binding.language);
+    }
+    if locals.is_empty() {
         return Ok(0);
     }
-    let count: i64 = sqlx::query_scalar(
-        "WITH saved AS (
-            INSERT INTO metadata_item AS b(local_id,intent,original,payload,state,entity_id,language)
-            SELECT x.local_id::text,(x.payload->>'key')::uuid,x.payload-'key',x.payload,
-                   'ready',x.entity_id,$2
-            FROM jsonb_to_recordset($1) AS x(local_id uuid,entity_id uuid,payload jsonb)
-            ON CONFLICT(local_id) DO UPDATE SET intent=excluded.intent,
-               payload=excluded.payload,state='ready',entity_id=excluded.entity_id,
-               language=excluded.language,request_id=NULL,outcome=NULL,error_code=NULL,attempts=0
-            WHERE b.state='no_match' AND b.error_code='parent_required' AND b.entity_id IS NULL
-               AND b.local_edits='{}' AND b.payload-'key'=b.original
-            RETURNING local_id,entity_id,language
-         ), snapshots AS (
-            INSERT INTO metadata_snapshot(entity_id,language)
-            SELECT DISTINCT entity_id,language FROM saved ORDER BY entity_id,language
-            ON CONFLICT DO NOTHING
-         )
-         SELECT count(*) FROM saved",
-    )
-    .bind(Json::<&[Binding]>(bindings))
-    .bind(&parent.language)
-    .fetch_one(&mut **tx)
-    .await?;
-    // A snapshot can already exist when another library matched the same item.
-    // Start the next layer without scheduling a duplicate snapshot refresh.
-    let ids = bindings.iter().map(|binding| binding.local_id).collect();
-    queue(tx, ids).await?;
-    Ok(count as u64)
+    let bound: Vec<Uuid> = sqlx::query_scalar("INSERT INTO entity_metadata AS m(entity_id,provider_entity_key,language,match_state,next_retry_at)
+        SELECT e.id,x.provider,x.language,'ready',now()
+        FROM unnest($1::uuid[],$2::text[],$3::uuid[],$4::text[]) x(id,title,provider,language)
+        JOIN entities e ON e.id=x.id AND e.title=x.title AND e.available ORDER BY e.id
+        ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
+           language=excluded.language,match_state='ready',next_retry_at=now(),last_error=NULL,attempts=0
+        WHERE m.match_state='no_match' AND m.provider_entity_key IS NULL AND m.dismissed_fingerprint IS NULL
+          AND m.review_choice_key IS NULL AND m.last_error IS DISTINCT FROM 'deleted'
+        RETURNING entity_id")
+        .bind(locals).bind(titles).bind(providers).bind(languages).fetch_all(&mut **tx).await?;
+    // Only the rows actually bound in this transaction can receive a preview.
+    // The full episode projection replaces these provider ordinals later.
+    if !preview_ids.is_empty() && !bound.is_empty() {
+        // A season can supply stills long after the library walk passed these
+        // episodes. Publish their change with the preview, before a full read.
+        sqlx::query("WITH added AS (
+            INSERT INTO entities_details(entity_id,key,ordinal,value)
+            SELECT p.id,p.key,$4,p.value FROM unnest($1::uuid[],$2::text[],$3::text[]) p(id,key,value)
+            WHERE p.id=ANY($5) AND NOT EXISTS (SELECT FROM entities_details d
+                WHERE d.entity_id=p.id AND d.key=p.key)
+              AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=p.id AND o.key=p.key)
+            ON CONFLICT DO NOTHING RETURNING entity_id)
+            UPDATE entities SET changed_at=clock_timestamp() WHERE id IN (SELECT entity_id FROM added)")
+            .bind(preview_ids).bind(keys).bind(values).bind(PROVIDER_ORDINAL).bind(&bound)
+            .execute(&mut **tx).await?;
+    }
+    Ok(bound.len() as u64)
 }

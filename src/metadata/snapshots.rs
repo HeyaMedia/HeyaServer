@@ -1,588 +1,872 @@
-//! Both feeds schedule reads here. Only the local consumer writes snapshots.
-//! An HTTP request never spans a database transaction.
-use super::{Tx, display_links, hierarchy, items, recovery};
-use anyhow::{Context, Result, bail, ensure};
-use futures_util::{StreamExt, stream};
-use heya_metadata_client::{
-    Client, Error, Pending, Read, Uuid,
-    api::{Batch, Change, Edition, Known},
+//! Fetch and publish immutable editions. HTTP never spans a database transaction.
+use super::{
+    Tx, collections, credits, display_links, documents, evidence, hierarchy,
+    work::{self, ACTIVE, Job},
+    writer,
 };
-use sqlx::{PgPool, QueryBuilder, types::Json};
+use anyhow::{Context, Result, ensure};
+use heya_metadata_client::{
+    Client, Error, Read,
+    api::{Change, Discovery, Edition},
+};
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool};
+use std::{collections::HashSet, time::Duration};
+use uuid::Uuid;
 
-pub(super) async fn stage(
-    tx: &mut Tx<'_>, local: &str, intent: Uuid, id: Uuid, lang: &str,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO metadata_replacement(local_id,intent,entity_id,language) VALUES ($1,$2,$3,$4)
-         ON CONFLICT(local_id) DO UPDATE SET intent=$2,entity_id=$3,language=$4",
-    )
-    .bind(local)
-    .bind(intent)
-    .bind(id)
-    .bind(lang)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn activate(tx: &mut Tx<'_>, id: Uuid, language: &str) -> Result<()> {
-    // The replacement and the first usable snapshot become visible together.
-    let prior: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT DISTINCT m.entity_id,m.language FROM metadata_item m
-         JOIN metadata_replacement r USING(local_id,intent)
-         WHERE r.entity_id=$1 AND r.language=$2 AND m.entity_id IS NOT NULL AND m.state='ready'",
-    ).bind(id).bind(language).fetch_all(&mut **tx).await?;
-    let locals: Vec<String> = sqlx::query_scalar(
-        "WITH switched AS (
-           UPDATE metadata_item m SET entity_id=$1,language=$2 FROM metadata_replacement r
-           WHERE r.local_id=m.local_id AND r.intent=m.intent AND m.state='ready'
-             AND r.entity_id=$1 AND r.language=$2
-           RETURNING m.local_id
-         ) DELETE FROM metadata_replacement r USING switched s
-           WHERE r.local_id=s.local_id RETURNING r.local_id",
-    )
-    .bind(id)
-    .bind(language)
-    .fetch_all(&mut **tx)
-    .await?;
-    for local in locals {
-        hierarchy::matched(tx, &local).await?;
-    }
-    for (old, lang) in prior {
-        sqlx::query(
-            "DELETE FROM metadata_snapshot WHERE entity_id=$1 AND language=$2
-               AND NOT EXISTS(SELECT FROM metadata_item WHERE entity_id=$1 AND language=$2)
-               AND NOT EXISTS(SELECT FROM metadata_replacement WHERE entity_id=$1 AND language=$2)",
-        ).bind(old).bind(lang).execute(&mut **tx).await?;
-    }
-    Ok(())
-}
-
-pub async fn schedule(tx: &mut Tx<'_>, id: Uuid, lang: &str, reset: bool) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO metadata_snapshot(entity_id,language,reset_revision) VALUES ($1,$2,$3)
-        ON CONFLICT(entity_id,language) DO UPDATE SET wanted=true,
-        due=CASE WHEN metadata_snapshot.wanted THEN metadata_snapshot.due ELSE now() END,
-        attempts=CASE WHEN metadata_snapshot.wanted THEN metadata_snapshot.attempts ELSE 0 END,
-        error_code=CASE WHEN metadata_snapshot.wanted THEN metadata_snapshot.error_code END,
-        reset_revision=metadata_snapshot.reset_revision OR excluded.reset_revision
-        WHERE excluded.reset_revision OR NOT metadata_snapshot.wanted",
-    )
-    .bind(id)
-    .bind(lang)
-    .bind(reset)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn retire(tx: &mut Tx<'_>, id: Uuid, target: Option<Uuid>, reset: bool, integrated: bool) -> Result<()> {
-    ensure!(Some(id) != target, "self redirect");
-    if integrated {
-        if let Some(target) = target {
-            let languages: Vec<String> = sqlx::query_scalar(
-                "WITH redirected AS (
-                    UPDATE metadata_replacement SET entity_id=$2 WHERE entity_id=$1 RETURNING language
-                 ), staged AS (
-                    INSERT INTO metadata_replacement(local_id,intent,entity_id,language)
-                    SELECT m.local_id,m.intent,$2,m.language FROM metadata_item m
-                    JOIN metadata_snapshot s USING(entity_id,language)
-                    WHERE m.entity_id=$1 AND m.state='ready' AND s.edition IS NOT NULL
-                    ON CONFLICT DO NOTHING RETURNING language
-                 ) SELECT language FROM redirected UNION SELECT language FROM staged",
-            )
-            .bind(id).bind(target).fetch_all(&mut **tx).await?;
-            sqlx::query(
-                "UPDATE metadata_snapshot SET wanted=false,pending_request=NULL
-                 WHERE entity_id=$1 AND wanted",
-            ).bind(id).execute(&mut **tx).await?;
-            for language in languages.into_iter().collect::<std::collections::BTreeSet<_>>() {
-                schedule(tx, target, &language, reset).await?;
-            }
-        } else {
-            sqlx::query(
-                "WITH removed AS (
-                    DELETE FROM metadata_replacement WHERE entity_id=$1 RETURNING local_id,intent
-                 ) UPDATE metadata_item m SET state='failed',error_code='replacement_deleted'
-                    FROM removed r WHERE m.local_id=r.local_id AND m.intent=r.intent",
-            ).bind(id).execute(&mut **tx).await?;
-        }
-    }
-    if let Some(target) = target {
-        let update = if integrated {
-            "UPDATE metadata_item m SET entity_id=$2 WHERE entity_id=$1
-             AND NOT EXISTS(SELECT FROM metadata_replacement WHERE local_id=m.local_id)
-             RETURNING language"
-        } else {
-            "UPDATE metadata_item SET entity_id=$2 WHERE entity_id=$1 RETURNING language"
-        };
-        let locales: Vec<String> = sqlx::query_scalar(update)
-        .bind(id)
-        .bind(target)
-        .fetch_all(&mut **tx)
-        .await?;
-        for lang in locales
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            schedule(tx, target, &lang, reset).await?;
-        }
-    } else {
-        sqlx::query(
-            "UPDATE metadata_item SET entity_id=NULL,language=NULL,
-            state=CASE WHEN state='ready' THEN 'deleted' ELSE state END WHERE entity_id=$1",
-        )
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-    }
-    sqlx::query("DELETE FROM metadata_snapshot WHERE entity_id=$1
-                 AND NOT EXISTS(SELECT FROM metadata_item WHERE entity_id=$1)")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-pub async fn change(tx: &mut Tx<'_>, c: &Change, integrated: bool) -> Result<()> {
-    match c.action.as_str() {
-        "upsert" => {
-            // A fallback may be superseded even by revision 1 of a new language.
-            sqlx::query(
-                "UPDATE metadata_snapshot SET wanted=true,
-                due=CASE WHEN wanted THEN due ELSE now() END,pending_request=NULL,
-                attempts=CASE WHEN wanted THEN attempts ELSE 0 END,error_code=NULL
-                WHERE entity_id=$1 AND (language=$2 OR actual_language IS DISTINCT FROM language)
-                AND (actual_language IS DISTINCT FROM $2 OR revision<$3)",
-            )
-            .bind(c.entity_id)
-            .bind(&c.language)
-            .bind(c.revision)
-            .execute(&mut **tx)
-            .await?;
-        }
-        "redirect" => {
-            retire(
-                tx,
-                c.entity_id,
-                Some(c.target.context("missing redirect")?),
-                false,
-                integrated,
-            )
-            .await?
-        }
-        "delete" => retire(tx, c.entity_id, None, false, integrated).await?,
-        _ => bail!("unknown catalogue change"),
-    }
-    Ok(())
-}
-
-// The caller captured a head before starting. Page through *local* bindings,
-// so a reset never requires downloading the whole shared catalogue.
-pub(super) async fn resume(pool: &PgPool, client: &Client) -> Result<bool> {
-    let reset: Option<bool> = sqlx::query_scalar(
-        "SELECT reset_revision FROM metadata_recovery WHERE stream_id IS NOT NULL",
-    ).fetch_optional(pool).await?;
-    let Some(reset) = reset else { return Ok(false) };
-    reconcile(pool, client, reset, true).await?;
-    Ok(true)
-}
-
-pub async fn reconcile(pool: &PgPool, client: &Client, reset: bool, integrated: bool) -> Result<()> {
-    let mut last: Option<(Uuid, String)> = if integrated {
-        sqlx::query_as(
-            "SELECT after_id,after_language FROM metadata_recovery WHERE after_id IS NOT NULL",
-        ).fetch_optional(pool).await?
-    } else {
-        None
-    };
-    loop {
-        let rows: Vec<Snapshot> = sqlx::query_as(
-            "SELECT entity_id,language,actual_language,revision,etag,reset_revision,pending_request,attempts
-            FROM metadata_snapshot WHERE ($1::uuid IS NULL OR (entity_id,language)>($1,$2))
-            ORDER BY entity_id,language LIMIT 100",
-        )
-        .bind(last.as_ref().map(|(id, _): &(Uuid, String)| id))
-        .bind(last.as_ref().map(|(_, lang)| lang))
-        .fetch_all(pool)
-        .await?;
-        let Some(end) = rows.last() else {
-            if integrated {
-                let mut tx = pool.begin().await?;
-                sqlx::query(
-                    "UPDATE metadata_sync SET catalog_id=r.stream_id,catalog_after=r.head,next_poll=now()
-                     FROM metadata_recovery r WHERE r.stream_id IS NOT NULL",
-                ).execute(&mut *tx).await?;
-                sqlx::query(
-                    "UPDATE metadata_recovery SET stream_id=NULL,head=NULL,after_id=NULL,after_language=NULL",
-                ).execute(&mut *tx).await?;
-                tx.commit().await?;
-            }
-            break;
-        };
-        last = Some((end.entity_id, end.language.clone()));
-        for lang in rows
-            .iter()
-            .map(|s| s.language.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            let items: Vec<_> = rows
-                .iter()
-                .filter(|s| s.language == lang)
-                .map(|s| Known {
-                    id: s.entity_id,
-                    language: s.actual_language.clone(),
-                    revision: s.revision,
-                })
-                .collect();
-            if items.is_empty() {
-                continue;
-            }
-            let batch = Batch {
-                language: Some(lang.to_owned()),
-                items,
-            };
-            let statuses = client.batch(&batch).await?;
-            ensure!(statuses.len() == batch.items.len(), "incomplete batch");
-            let mut tx = pool.begin().await?;
-            for (s, k) in statuses.into_iter().zip(&batch.items) {
-                ensure!(s.id == k.id, "invalid batch order");
-                match s.state.as_str() {
-                    "unchanged" if !reset => {}
-                    // A restore can reuse a revision number with different data.
-                    "changed" | "unchanged" => schedule(&mut tx, k.id, lang, reset).await?,
-                    "redirect" => {
-                        retire(
-                            &mut tx,
-                            k.id,
-                            Some(s.target.context("missing redirect")?),
-                            reset,
-                            integrated,
-                        )
-                        .await?
-                    }
-                    "deleted" => retire(&mut tx, k.id, None, reset, integrated).await?,
-                    "unknown" => {
-                        sqlx::query(
-                            "UPDATE metadata_snapshot SET error_code='unknown',wanted=false,pending_request=NULL,
-                            reset_revision=true WHERE entity_id=$1 AND language=$2 AND pending_request IS NULL",
-                        )
-                        .bind(k.id)
-                        .bind(lang)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    _ => bail!("unknown batch status"),
-                }
-            }
-            tx.commit().await?;
-        }
-        if integrated {
-            sqlx::query(
-                "UPDATE metadata_recovery SET after_id=$1,after_language=$2",
-            ).bind(end.entity_id).bind(&end.language).execute(pool).await?;
-            break;
-        }
-    }
-    Ok(())
-}
-
-#[derive(sqlx::FromRow)]
-struct Snapshot {
-    entity_id: Uuid,
-    language: String,
-    actual_language: Option<String>,
-    revision: Option<i64>,
-    etag: Option<String>,
-    reset_revision: bool,
-    pending_request: Option<Uuid>,
-    attempts: i32,
-    #[sqlx(default)]
-    receipt_polls: i32,
-}
-
-enum FetchError {
-    Service(Error),
-    Terminal(&'static str),
-    Provider(String),
-}
-
-// A 202 is a receipt, not an invitation to dispatch another catalogue read.
-// A status check survives restarts and never submits new provider work.
-async fn fetch(client: &Client, s: &Snapshot) -> Result<Read<Edition>, FetchError> {
-    if let Some(id) = s.pending_request {
-        match client.status(id).await {
-            Ok(status) => match status.state.as_str() {
-                "queued" | "running" => {
-                    return Ok(Read::Pending(Pending {
-                        id,
-                        retry_after: std::time::Duration::from_secs(2),
-                    }));
-                }
-                "missing" => return Err(FetchError::Terminal("missing")),
-                "failed" => return Err(FetchError::Provider(
-                    status.error_code.unwrap_or_else(|| "request_failed".into()),
-                )),
-                "ready" if status.entity_id.is_none_or(|id| id == s.entity_id) => {}
-                _ => return Err(FetchError::Service(Error::Protocol)),
-            },
-            Err(Error::Service {
-                status: 404 | 410, ..
-            }) => return Err(FetchError::Provider("request_expired".into())),
-            Err(error) => return Err(FetchError::Service(error)),
-        }
-    }
-    let tag = s.etag.as_deref().filter(|_| !s.reset_revision);
-    let result = client
-        .record(s.entity_id, Some(&s.language), tag)
-        .await
-        .map_err(FetchError::Service)?;
-    match &result {
-        Read::Found { value, .. } if value.record.id != s.entity_id || value.revision <= 0
-            || value.record.language.is_empty() => return Err(FetchError::Terminal("invalid_response")),
-        Read::Found { value, .. } if !s.reset_revision
-            && ((s.actual_language.as_deref() == Some(&value.record.language)
-                 && s.revision.is_some_and(|r| r > value.revision))
-                || (s.actual_language.as_ref() == Some(&s.language) && value.record.language != s.language))
-            => return Err(FetchError::Terminal("stale_revision")),
-        Read::Unchanged { .. } if tag.is_none() => return Err(FetchError::Terminal("invalid_response")),
-        Read::Redirect(id) if *id == s.entity_id || id.is_nil() => {
-            return Err(FetchError::Terminal("invalid_redirect"));
-        }
-        _ => {}
-    }
-    Ok(result)
-}
-
-async fn failed(
-    pool: &PgPool, s: &Snapshot, code: &str, temporary: bool, keep_receipt: bool,
-) -> Result<()> {
-    let retry = temporary && s.attempts < recovery::RETRIES;
-    let reason = if temporary && !retry {
-        format!("retry_exhausted_{code}")
-    } else {
-        code.to_owned()
-    };
-    sqlx::query(
-        "UPDATE metadata_snapshot SET wanted=$3,error_code=$4,attempts=attempts+1,
-            pending_request=CASE WHEN $3 AND $5 THEN pending_request END,
-            due=now()+make_interval(secs=>greatest(
-                CASE WHEN $4='rate_limited' THEN 300 ELSE 0 END,30*(1<<least(attempts,6))))
-         WHERE entity_id=$1 AND language=$2 AND wanted AND pending_request IS NOT DISTINCT FROM $6",
-    ).bind(s.entity_id).bind(&s.language).bind(retry).bind(reason)
-        .bind(keep_receipt).bind(s.pending_request).execute(pool).await?;
-    Ok(())
-}
-
-pub async fn refresh(pool: &PgPool, client: &Client, integrated: bool) -> Result<usize> {
-    let bindings = if integrated { "metadata_target" } else { "metadata_item" };
-    let polls = if integrated { "receipt_polls" } else { "attempts" };
-    let rows: Vec<Snapshot> = QueryBuilder::new(
-        "SELECT entity_id,language,actual_language,revision,etag,reset_revision,pending_request,attempts,",
-    )
-    .push(polls)
-    .push(
-        " AS receipt_polls
-        FROM metadata_snapshot s WHERE wanted AND due<=now()
-        AND (pending_request IS NOT NULL OR NOT EXISTS(
-            SELECT FROM metadata_snapshot WHERE wanted AND error_code IN ('queue_full','rate_limited') AND due>now()))
-        AND EXISTS(SELECT FROM ",
-    )
-    .push(bindings)
-    .push(
-        " m LEFT JOIN media_item i ON i.id::text=m.local_id LEFT JOIN library l ON l.id=i.library_id
-        WHERE m.entity_id=s.entity_id AND m.language=s.language AND (i.id IS NULL OR (i.available AND l.enrich)))
-        ORDER BY due,entity_id,language LIMIT 50",
-    )
-    .build_query_as()
-    .fetch_all(pool)
-    .await?;
-    let mut count = 0;
-    // Overlap a small window of HTTP reads. Apply them in queue order,
-    // keeping redirects and database writes on the single consumer.
-    let responses = stream::iter(rows)
-        .map(|s| async move {
-            let result = fetch(client, &s).await;
-            (s, result)
-        })
-        .buffered(3);
-    tokio::pin!(responses);
-    while let Some((s, result)) = responses.next().await {
-        count += 1;
-        let id = s.entity_id;
-        let lang = &s.language;
-        match result {
-            Ok(Read::Pending(_)) if s.receipt_polls >= 12 => {
-                failed(pool, &s, "receipt_timeout", false, false).await?;
-            }
-            Ok(Read::Pending(receipt)) => {
-                // Leave the last good revision intact while the shared request runs.
-                QueryBuilder::new("UPDATE metadata_snapshot SET pending_request=$4,")
-                    .push(polls)
-                    .push("=")
-                    .push(polls)
-                    .push(
-                        "+1, due=now()+make_interval(secs=>greatest(
-                            $3::double precision,least(300,2*(1<<least(",
-                    )
-                    .push(polls)
-                    .push(
-                        ",8))))), error_code=NULL
-                         WHERE entity_id=$1 AND language=$2 AND wanted",
-                    )
-                    .build()
-                    .bind(id)
-                    .bind(lang)
-                    .bind(receipt.retry_after.as_secs_f64())
-                    .bind(receipt.id)
-                    .execute(pool)
-                    .await?;
-            }
-            Ok(Read::Found { value, etag, .. }) => {
-                let conflict: bool = QueryBuilder::new("SELECT EXISTS(SELECT FROM ")
-                    .push(bindings)
-                    .push(
-                        " b JOIN metadata_item m USING(local_id)
-                       WHERE b.entity_id=$1 AND b.language=$2 AND m.state='ready' AND
-                         (m.payload#>>'{evidence,kind}' <> $3::jsonb#>>'{detail,kind}'
-                          OR EXISTS(SELECT FROM jsonb_each_text(m.payload#>'{evidence,ids}') claim
-                             WHERE $3::jsonb->'ids' ? claim.key
-                               AND $3::jsonb->'ids'->>claim.key <> claim.value)))",
-                    )
-                    .build_query_scalar()
-                    .bind(id)
-                    .bind(lang)
-                    .bind(Json(&value.record))
-                    .fetch_one(pool)
-                    .await?;
-                if conflict {
-                    failed(pool, &s, "identity_conflict", false, false).await?;
-                    continue;
-                }
-                let newer = s.reset_revision
-                    || s.actual_language.as_ref() != Some(&value.record.language)
-                    || s.revision.is_none_or(|r| r < value.revision);
-                let mut tx = pool.begin().await?;
-                sqlx::query(
-                    "UPDATE metadata_snapshot SET
-                    actual_language=CASE WHEN $3 THEN $4 ELSE actual_language END,
-                    revision=CASE WHEN $3 THEN $5 ELSE revision END,
-                    edition=CASE WHEN $3 THEN $6 ELSE edition END,
-                    etag=CASE WHEN $3 THEN $7 ELSE etag END,
-                    wanted=false,reset_revision=false,error_code=NULL,attempts=0,pending_request=NULL,checked_at=now()
-                    WHERE entity_id=$1 AND language=$2",
-                )
-                .bind(id)
-                .bind(lang)
-                .bind(newer)
-                .bind(&value.record.language)
-                .bind(value.revision)
-                .bind(Json(&value))
-                .bind(etag)
-                .execute(&mut *tx)
-                .await?;
-                if integrated {
-                    activate(&mut tx, id, lang).await?;
-                }
-                if newer {
-                    hierarchy::published(&mut tx, id, lang).await?;
-                    display_links::published(
-                        &mut tx,
-                        id,
-                        lang,
-                        &value.record.language,
-                        value.revision,
-                    )
-                    .await?;
-                }
-                tx.commit().await?;
-            }
-            Ok(Read::Unchanged { .. }) => {
-                let mut tx = pool.begin().await?;
-                sqlx::query(
-                    "UPDATE metadata_snapshot SET wanted=false,error_code=NULL,attempts=0,pending_request=NULL,checked_at=now()
-                    WHERE entity_id=$1 AND language=$2",
-                )
-                .bind(id)
-                .bind(lang)
-                .execute(&mut *tx)
-                .await?;
-                if integrated {
-                    activate(&mut tx, id, lang).await?;
-                }
-                tx.commit().await?;
-            }
-            response @ (Ok(Read::Redirect(_))
-            | Err(FetchError::Service(Error::Service { status: 410, .. }))) => {
-                let target = if let Ok(Read::Redirect(target)) = response {
-                    Some(target)
-                } else {
-                    None
-                };
-                let mut tx = pool.begin().await?;
-                retire(&mut tx, id, target, s.reset_revision, integrated).await?;
-                tx.commit().await?
-            }
-            Err(FetchError::Terminal(code)) => {
-                failed(pool, &s, code, false, false).await?;
-            }
-            Err(FetchError::Provider(code)) => {
-                failed(pool, &s, &code, recovery::temporary(&code), false).await?;
-            }
-            Err(FetchError::Service(err)) => {
-                failed(pool, &s, items::code(&err), items::transient(&err), true).await?;
-                if items::transient(&err) {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(count)
-}
-
-/// Revalidate a known binding via the conditional record endpoint. Keep
-/// pending receipts, local edits, ETags, and any in-progress backoff intact.
 pub enum Recheck {
     Item(Uuid),
     Library(Uuid),
     Scheduled,
 }
 
-pub async fn recheck(conn: &mut sqlx::PgConnection, scope: Recheck) -> sqlx::Result<i64> {
+/// Queue conditional reads. Existing work keeps its receipt and backoff.
+pub async fn recheck(conn: &mut PgConnection, scope: Recheck) -> sqlx::Result<i64> {
     let (library, item, scheduled) = match scope {
-        Recheck::Library(id) => (Some(id), None, false),
         Recheck::Item(id) => (None, Some(id), false),
+        Recheck::Library(id) => (Some(id), None, false),
         Recheck::Scheduled => (None, None, true),
     };
-    // Two libraries can share the same entity and locale. Lock each snapshot
-    // once. Scheduled runs skip parked errors and never refill an active job.
-    let integrated: bool = sqlx::query_scalar("SELECT to_regclass('metadata_recovery') IS NOT NULL")
-        .fetch_one(&mut *conn).await?;
-    let bindings = if integrated { "metadata_target" } else { "metadata_item" };
-    let queued = QueryBuilder::new(
-        "WITH candidates AS (
-        SELECT s.entity_id,s.language FROM metadata_snapshot s
-        WHERE NOT s.wanted AND (NOT $3 OR (s.error_code IS NULL
-          AND (s.checked_at IS NULL OR s.checked_at<now()-interval '7 days')))
-        AND EXISTS (SELECT FROM ",
-    )
-    .push(bindings)
-    .push(
-        " m JOIN media_item i ON i.id::text=m.local_id
-          JOIN library l ON l.id=i.library_id
-          WHERE m.entity_id=s.entity_id AND m.language=s.language AND m.state='ready'
-          AND i.available AND l.enrich AND (NOT $3 OR l.refresh_metadata)
-          AND ($1::uuid IS NULL OR i.library_id=$1) AND ($2::uuid IS NULL OR i.id=$2))
-        ORDER BY s.checked_at NULLS FIRST,s.entity_id,s.language
-        LIMIT CASE WHEN $3 THEN 500 END FOR UPDATE SKIP LOCKED)
-        UPDATE metadata_snapshot s SET wanted=true,due=now(),attempts=0,error_code=NULL,pending_request=NULL
-        FROM candidates c WHERE s.entity_id=c.entity_id AND s.language=c.language",
-    )
-    .build()
-    .bind(library)
-    .bind(item)
-    .bind(scheduled)
-    .execute(conn)
-    .await?;
+    let sql = format!("WITH due AS (
+        SELECT m.entity_id FROM entity_metadata m {ACTIVE} WHERE e.available
+        AND m.match_state='ready' AND m.provider_entity_key IS NOT NULL AND m.next_retry_at IS NULL
+        AND ($1::uuid IS NULL OR e.library_id=$1) AND ($2::uuid IS NULL OR e.id=$2)
+        AND (NOT $3 OR (m.last_error IS NULL AND EXISTS (
+            SELECT FROM libraries_config c WHERE c.library_id=e.library_id AND c.library_path_id IS NULL
+              AND c.key='metadata_refresh_days' AND m.refreshed_at<=now()-CASE c.value
+                  WHEN '30' THEN interval '30 days' WHEN '60' THEN interval '60 days'
+                  WHEN '90' THEN interval '90 days' END)))
+        ORDER BY m.refreshed_at NULLS FIRST,m.entity_id LIMIT CASE WHEN $3 THEN 500 END
+        FOR UPDATE OF m SKIP LOCKED)
+        UPDATE entity_metadata m SET next_retry_at=now(),attempts=0,last_error=NULL
+        FROM due WHERE m.entity_id=due.entity_id");
+    let queued = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(library)
+        .bind(item)
+        .bind(scheduled)
+        .execute(conn)
+        .await?;
     Ok(queued.rows_affected() as i64)
+}
+
+pub(super) async fn queue_page(
+    conn: &mut PgConnection,
+    library: Option<&str>,
+    item: Option<Uuid>,
+    limit: i64,
+    retry_errors: bool,
+    display_only: bool,
+) -> Result<u64> {
+    let sql = format!(
+        "WITH due AS (
+        SELECT m.entity_id FROM entity_metadata m {ACTIVE} WHERE e.available
+          AND m.match_state='ready' AND m.next_retry_at IS NULL
+          AND ($1::text IS NULL OR l.name=$1) AND ($2::uuid IS NULL OR e.id=$2)
+          AND ($4 OR m.last_error IS NULL)
+          AND (CASE WHEN $5 THEN e.kind IN ('movie','series','episode','artist','album')
+                    ELSE e.kind IN ('series','season','artist','album') END)
+        ORDER BY m.refreshed_at NULLS FIRST,m.entity_id LIMIT $3 FOR UPDATE OF m SKIP LOCKED)
+        UPDATE entity_metadata m SET next_retry_at=now(),attempts=0,last_error=NULL
+        FROM due WHERE m.entity_id=due.entity_id"
+    );
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(library)
+        .bind(item)
+        .bind(limit)
+        .bind(retry_errors)
+        .bind(display_only)
+        .execute(conn)
+        .await?
+        .rows_affected())
+}
+
+pub(super) async fn change(tx: &mut Tx<'_>, changes: &[Change]) -> Result<usize> {
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    let mut latest = std::collections::BTreeMap::new();
+    for event in changes {
+        ensure!(
+            matches!(event.action.as_str(), "upsert" | "redirect" | "delete"),
+            "unknown metadata event action"
+        );
+        ensure!(
+            event.action != "redirect"
+                || event
+                    .target
+                    .is_some_and(|id| !id.is_nil() && id != event.entity_id),
+            "invalid metadata redirect"
+        );
+        // Only same-language upserts can supersede each other locally. A
+        // redirect, withdrawal or language change always needs revalidation.
+        let current = (event.action == "upsert" && event.revision > 0).then_some(event);
+        latest
+            .entry(event.entity_id)
+            .and_modify(|previous: &mut Option<&Change>| {
+                if previous.is_some_and(|old| old.language == event.language) {
+                    *previous = current;
+                } else {
+                    *previous = None;
+                }
+            })
+            .or_insert(current);
+    }
+    // During a scan the receipt often publishes the edition before the feed
+    // reaches it. Compare the immutable document, never a wall-clock timestamp.
+    let ids: Vec<_> = latest.keys().copied().collect();
+    let saved: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT provider_entity_key,document_key FROM entity_metadata
+         WHERE provider_entity_key=ANY($1) AND match_state='ready' AND next_retry_at IS NULL
+           AND document_key IS NOT NULL AND last_error IS NULL",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut current = Vec::new();
+    for (id, key) in saved {
+        let Some(Some(event)) = latest.get(&id) else {
+            continue;
+        };
+        if let Ok(doc) = documents::document(&key).await
+            && doc["revision"].as_i64() == Some(event.revision)
+            && doc["record"]["id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                == Some(id)
+            && doc["record"]["language"].as_str() == Some(event.language.as_str())
+        {
+            current.push(key);
+        }
+    }
+    // The cursor advances in this transaction. A concurrent replacement gets
+    // a different key and therefore cannot be skipped by an older observation.
+    let count: i64 = sqlx::query_scalar(
+        "WITH changed AS (
+           UPDATE entity_metadata SET next_retry_at=now(),attempts=0,last_error=NULL
+           WHERE provider_entity_key=ANY($1) AND match_state='ready' AND next_retry_at IS NULL
+             AND (document_key IS NULL OR last_error IS NOT NULL OR document_key<>ALL($2::text[]))
+           RETURNING provider_entity_key
+         ) SELECT count(DISTINCT provider_entity_key) FROM changed",
+    )
+    .bind(&ids)
+    .bind(current)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count as usize)
+}
+
+pub(super) async fn refresh(
+    pool: &PgPool,
+    client: &Client,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<usize> {
+    use work::Lane;
+    const BATCH: usize = 32;
+    let due = |limit: usize, lane| Job::due_in_lane(pool, &["ready"], limit as i64, lane);
+    // Collect one status page first. Only committed publications release slots.
+    // The following read page can refill them immediately, even after a restart.
+    let (waiting, mut reads) =
+        tokio::try_join!(due(BATCH, Lane::Receipt), due(BATCH, Lane::Update),)?;
+    let checked = waiting.len();
+    if !waiting.is_empty() {
+        let mut receipts = hierarchy::EditionCache::default();
+        refresh_receipts(pool, client, waiting, &mut receipts).await?;
+    }
+    // A single season supplies previews for all its episodes. Keep it moving
+    // even when an older series added thousands of individual episode jobs.
+    // A scheduled receipt still occupies a provider slot between polls. Count
+    // those rows too, leaving headroom in the service's 100-job client quota
+    // for interactive lookups and enrichment. Never block existing receipts.
+    const WINDOW: usize = 64;
+    let sql = format!(
+        "SELECT count(*) FROM (
+        SELECT FROM entity_metadata m {ACTIVE} WHERE e.available
+          AND m.match_state='ready' AND m.refresh_request_key IS NOT NULL
+          AND m.next_retry_at IS NOT NULL LIMIT $1
+    ) outstanding"
+    );
+    let outstanding: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(WINDOW as i64)
+        .fetch_one(pool)
+        .await?;
+    let available = (BATCH - reads.len().min(BATCH / 4)).min(WINDOW - outstanding as usize);
+    let mut seasons = due(available, Lane::Season).await?;
+    let slots = available - seasons.len().min(available / 2);
+    // Keep an unrelated album or track from sitting behind an entire TV scan.
+    let mut initial = due(slots, Lane::Other).await?;
+    let episodes = due(slots - initial.len().min(1), Lane::Episode).await?;
+    initial.truncate(slots - episodes.len());
+    initial.extend(episodes);
+    seasons.truncate(available - initial.len());
+    reads.truncate(BATCH - initial.len() - seasons.len());
+    let count = checked + reads.len() + seasons.len() + initial.len();
+    if count == checked {
+        return Ok(count);
+    }
+    let mut updates = hierarchy::EditionCache::default();
+    let mut parents = hierarchy::EditionCache::default();
+    prefetch_jobs(
+        client,
+        cache,
+        reads.iter().chain(&seasons).chain(&initial),
+        true,
+    )
+    .await;
+    for lane in [&mut updates, &mut parents] {
+        lane.batch = cache.batch.clone();
+        lane.batch_language = cache.batch_language.clone();
+        lane.pending.clone_from(&cache.pending);
+        lane.busy.clone_from(&cache.busy);
+        lane.deferred.clone_from(&cache.deferred);
+    }
+    let (updated, expanded, started) = tokio::join!(
+        refresh_batch(pool, client, reads, &mut updates),
+        refresh_batch(pool, client, seasons, &mut parents),
+        refresh_batch(pool, client, initial, cache),
+    );
+    cache.clear_batch();
+    updated?;
+    expanded?;
+    started?;
+    Ok(count)
+}
+
+async fn refresh_receipts(
+    pool: &PgPool,
+    client: &Client,
+    waiting: Vec<Job>,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = waiting
+        .iter()
+        .filter_map(|job| job.refresh_request_key)
+        .collect();
+    let statuses = match client.statuses(&ids).await {
+        Ok(page) => page,
+        // Older metadata servers only have the individual receipt endpoint.
+        Err(Error::Service {
+            status: 404 | 405, ..
+        }) => {
+            return refresh_batch(pool, client, waiting, cache).await;
+        }
+        Err(error) => {
+            for job in &waiting {
+                work::failure(pool, job, work::code(&error), work::transient(&error)).await?;
+            }
+            return Ok(());
+        }
+    };
+    let mut ready = Vec::new();
+    for mut job in waiting {
+        let Some(id) = job.refresh_request_key else {
+            continue;
+        };
+        let status = statuses.get(&id);
+        if job.document_key.is_none()
+            && job.attempts <= 3
+            && status.is_some_and(|s| matches!(s.state.as_str(), "queued" | "running"))
+        {
+            // New editions share a ten-second poll boundary. Slow providers
+            // fall back to the ordinary exponential schedule after three polls.
+            defer(pool, &job, Some(id), Duration::from_secs(10)).await?;
+        } else if receipt_ready(pool, &job, id, status).await? {
+            // Only clear the in-memory copy. Publishing still checks the row
+            // version and commits the edition and receipt removal atomically.
+            job.refresh_request_key = None;
+            ready.push(job);
+        }
+    }
+    prefetch_jobs(client, cache, ready.iter(), false).await;
+    refresh_batch(pool, client, ready, cache).await
+}
+
+async fn receipt_ready(
+    pool: &PgPool,
+    job: &Job,
+    id: Uuid,
+    status: Option<&heya_metadata_client::api::Progress>,
+) -> Result<bool> {
+    match status.map(|item| item.state.as_str()) {
+        Some("ready") => return Ok(true),
+        Some("queued" | "running") => {
+            defer(pool, job, Some(id), Duration::from_secs(30)).await?;
+        }
+        Some("failed")
+            if status
+                .is_some_and(|s| s.attempts == 0 && s.error_code.as_deref() == Some("expired")) =>
+        {
+            // The upstream lease ended before any provider call. Drop this
+            // receipt and let the normal bounded admission path retry later.
+            defer(pool, job, None, Duration::from_secs(60)).await?;
+        }
+        Some("missing" | "failed") => {
+            let code = status
+                .and_then(|s| s.error_code.as_deref())
+                .unwrap_or("request_failed");
+            work::failure(pool, job, code, false).await?;
+        }
+        None => defer(pool, job, None, Duration::from_secs(30)).await?,
+        Some(_) => work::failure(pool, job, "invalid_response", false).await?,
+    }
+    Ok(false)
+}
+
+async fn prefetch_jobs<'a>(
+    client: &Client,
+    cache: &mut hierarchy::EditionCache,
+    jobs: impl Iterator<Item = &'a Job>,
+    queue_missing: bool,
+) {
+    let mut groups = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    for job in jobs {
+        let language = heya_metadata_client::api::locale(job.language.as_deref());
+        if let (Some(id), Some(lang)) = (job.provider, language) {
+            groups.entry(lang).or_default().insert(id);
+        }
+    }
+    cache.clear_batch();
+    if let Some((lang, ids)) = groups.into_iter().max_by_key(|(_, ids)| ids.len()) {
+        cache
+            .prefetch(client, ids.into_iter().collect(), lang, 0, queue_missing)
+            .await;
+    }
+}
+
+/// Consume a newly matched hierarchy in parent order. Each level goes through
+/// normal identity checks and commits before its children's jobs are read.
+pub(super) async fn initial(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    target: Uuid,
+    evidence: &Discovery,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    let depth = match evidence.kind.as_str() {
+        "tv" | "anime" => 2,
+        "artist" | "release_group" | "release" | "season" | "anime_season" => 1,
+        _ => return fetch(pool, client, job, target, Some(evidence), cache).await,
+    };
+    let Some(lang) = heya_metadata_client::api::locale(job.language.as_deref()) else {
+        return fetch(pool, client, job, target, Some(evidence), cache).await;
+    };
+    cache
+        .prefetch(client, vec![target], lang, depth, false)
+        .await;
+    let result = async {
+        fetch(pool, client, job, target, Some(evidence), cache).await?;
+        if !cache.batch.contains_key(&target) || cache.batch.len() < 2 {
+            return Ok(());
+        }
+        let published: Vec<_> = cache.batch.keys().copied().collect();
+        let mut parents = vec![job.id];
+        for _ in 0..depth {
+            let mut children = Job::bound_children(pool, &parents, &published).await?;
+            children.retain(|child| {
+                heya_metadata_client::api::locale(child.language.as_deref()) == Some(lang)
+            });
+            if children.is_empty() {
+                break;
+            }
+            parents = children.iter().map(|child| child.id).collect();
+            refresh_batch(pool, client, children, cache).await?;
+        }
+        Ok(())
+    }
+    .await;
+    cache.clear_batch();
+    result
+}
+
+async fn refresh_batch(
+    pool: &PgPool,
+    client: &Client,
+    jobs: Vec<Job>,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    let mut deferred = std::collections::VecDeque::new();
+    for job in jobs {
+        if job.refresh_request_key.is_none()
+            && heya_metadata_client::api::locale(job.language.as_deref())
+                == cache.batch_language.as_deref()
+            && job.provider.is_some_and(|id| cache.deferred.contains(&id))
+        {
+            deferred.push_back(job);
+        } else {
+            refresh_one(pool, client, &job, cache).await?;
+        }
+    }
+    // Large casts can fill the 4 MiB response with only a few series. Keep
+    // one extra page in memory and never resubmit missing roots. Each pass
+    // must consume at least one job, even for an oversized single record.
+    let mut smaller = hierarchy::EditionCache::default();
+    while !deferred.is_empty() {
+        let chunk: Vec<_> = deferred.drain(..deferred.len().min(8)).collect();
+        prefetch_jobs(client, &mut smaller, chunk.iter(), false).await;
+        let progress = chunk.iter().any(|job| {
+            job.provider
+                .is_some_and(|id| smaller.batch.contains_key(&id))
+        });
+        for job in chunk {
+            if progress
+                && job
+                    .provider
+                    .is_some_and(|id| smaller.deferred.contains(&id))
+            {
+                deferred.push_back(job);
+            } else {
+                refresh_one(pool, client, &job, &mut smaller).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn refresh_one(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    let Some(target) = job.provider else {
+        return Ok(());
+    };
+    if job.refresh_request_key.is_none()
+        && heya_metadata_client::api::locale(job.language.as_deref())
+            == cache.batch_language.as_deref()
+    {
+        if let Some(&receipt) = cache.pending.get(&target) {
+            let delay = if job.document_key.is_none() { 10 } else { 20 };
+            return defer(pool, job, Some(receipt), Duration::from_secs(delay)).await;
+        }
+        if cache.busy.contains(&target) {
+            work::failure(pool, job, "queue_full", true).await?;
+            return Ok(());
+        }
+    }
+    let mut discovery =
+        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?;
+    if job.review_choice_key.is_some()
+        && let Some(input) = &mut discovery
+    {
+        // A successful explicit choice supersedes conflicting scanner claims.
+        input.ids.clear();
+    }
+    fetch(pool, client, job, target, discovery.as_ref(), cache).await
+}
+
+pub(super) async fn fetch(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    target: Uuid,
+    discovery: Option<&Discovery>,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    // A verified first edition can arrive before its private receipt is
+    // polled. A refresh of a previously saved edition still needs the receipt.
+    let published = job.document_key.is_none()
+        && cache.batch.contains_key(&target)
+        && heya_metadata_client::api::locale(job.language.as_deref())
+            == cache.batch_language.as_deref();
+    if let Some(receipt) = job.refresh_request_key.filter(|_| !published) {
+        let status = match client.status(receipt).await {
+            Ok(status) => Some(status),
+            Err(Error::Service {
+                status: 404 | 410, ..
+            }) => None,
+            Err(error) => {
+                work::failure(pool, job, work::code(&error), work::transient(&error)).await?;
+                return Ok(());
+            }
+        };
+        if !receipt_ready(pool, job, receipt, status.as_ref()).await? {
+            return Ok(());
+        }
+    }
+    let saved = match job.document_key.as_deref() {
+        Some(key) if job.provider == Some(target) && job.match_state == "ready"
+            && job.last_error.as_deref() != Some("catalog_stream_reset") => documents::document(key).await.unwrap_or_else(|error| {
+            tracing::warn!(item=%job.id, error=%error, "metadata document revalidation requires a full read");
+            Value::Null
+        }),
+        _ => Value::Null,
+    };
+    let language = heya_metadata_client::api::locale(job.language.as_deref());
+    let mut tag = saved["etag"].as_str();
+    let mut seen = HashSet::new();
+    let mut id = target;
+    loop {
+        if id.is_nil() || seen.len() >= 8 || !seen.insert(id) {
+            work::failure(pool, job, "invalid_redirect", false).await?;
+            return Ok(());
+        }
+        let response = if language == cache.batch_language.as_deref()
+            && id == target
+            && let Some(item) = cache.batch.get(&id)
+        {
+            let etag = item.etag.clone();
+            if tag == Some(&etag) {
+                Ok(Read::Unchanged { etag, fresh: false })
+            } else {
+                Ok(Read::Found {
+                    value: item.edition.clone(),
+                    etag,
+                    fresh: false,
+                })
+            }
+        } else {
+            client.record(id, language, tag).await
+        };
+        match response {
+            Ok(Read::Found { value, etag, .. }) => {
+                let same =
+                    saved["record"]["language"].as_str() == Some(value.record.language.as_str());
+                if value.record.id != id
+                    || value.revision <= 0
+                    || value.record.language.is_empty()
+                    || (id == target
+                        && same
+                        && saved["revision"]
+                            .as_i64()
+                            .is_some_and(|rev| rev > value.revision))
+                {
+                    work::failure(pool, job, "invalid_edition", false).await?;
+                    return Ok(());
+                }
+                return publish(pool, client, job, (value, &etag), discovery, cache, None).await;
+            }
+            Ok(Read::Unchanged { .. }) if tag.is_some() => {
+                let edition: Edition = serde_json::from_value(saved.clone())?;
+                let children = hierarchy::prepare(pool, client, job.id, &edition, cache).await?;
+                let mut tx = pool.begin().await?;
+                if job.lock(&mut tx).await? {
+                    hierarchy::apply(&mut tx, children).await?;
+                    sqlx::query("UPDATE entity_metadata SET refreshed_at=now(),next_retry_at=NULL,attempts=0,last_error=NULL,refresh_request_key=NULL WHERE entity_id=$1")
+                        .bind(job.id).execute(&mut *tx).await?;
+                    tx.commit().await?;
+                }
+                return Ok(());
+            }
+            Ok(Read::Unchanged { .. }) => {
+                work::failure(pool, job, "invalid_response", false).await?;
+                return Ok(());
+            }
+            Ok(Read::Redirect(next)) => {
+                id = next;
+                tag = None;
+            }
+            Ok(Read::Pending(receipt)) => {
+                defer(pool, job, Some(receipt.id), receipt.retry_after).await?;
+                return Ok(());
+            }
+            Err(Error::Service { status: 410, .. }) if job.match_state == "ready" => {
+                return clear(pool, job).await;
+            }
+            Err(error) => {
+                work::failure(pool, job, work::code(&error), work::transient(&error)).await?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn defer(pool: &PgPool, job: &Job, receipt: Option<Uuid>, delay: Duration) -> Result<()> {
+    if job.attempts >= 12 {
+        work::failure(pool, job, "receipt_timeout", false).await?;
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    if job.lock(&mut tx).await? {
+        // Round longer waits up to a shared polling boundary. Otherwise each
+        // tick fills a few vacancies and creates another tiny batch forever.
+        sqlx::query("UPDATE entity_metadata SET
+            attempts=CASE WHEN last_error='queue_full' AND refresh_request_key IS NULL
+                          AND $3::uuid IS NOT NULL THEN 1 ELSE attempts+1 END,
+            last_error=CASE WHEN last_error='catalog_stream_reset' THEN last_error END,
+            refresh_request_key=$3,
+            next_retry_at=date_bin(
+                interval '10 seconds',
+                now()+make_interval(secs=>greatest($2::double precision,least(300,2*(1<<least(attempts,8))))),
+                timestamptz 'epoch'
+            ) + interval '10 seconds'
+            WHERE entity_id=$1")
+            .bind(job.id).bind(delay.as_secs_f64().clamp(1.0,3600.0)).bind(receipt).execute(&mut *tx).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+// Some series lack a TVmaze link even though the other identifiers agree.
+// Resolve only a single public candidate. Never relax a conflicting claim or
+// use a title match to infer an identity. Publish the exact revision checked.
+pub(super) async fn confirm_series(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    target: Uuid,
+    kind: &str,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<bool> {
+    let evidence =
+        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?;
+    let Some(wanted) = evidence else {
+        return Ok(false);
+    };
+    if wanted.kind != kind
+        || !["tmdb", "tvdb"].iter().all(|key| {
+            wanted
+                .ids
+                .get(*key)
+                .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n > 0))
+        })
+    {
+        return Ok(false);
+    }
+    let language = heya_metadata_client::api::locale(job.language.as_deref());
+    let Ok(Read::Found { value, etag, .. }) = client.record(target, language, None).await else {
+        return Ok(false);
+    };
+    let record = &value.record;
+    if record.id != target
+        || value.revision <= 0
+        || record.language.is_empty()
+        || evidence::detail_kind(&record.detail) != kind
+        || !wanted
+            .ids
+            .iter()
+            .all(|(key, local)| match record.ids.get(key) {
+                Some(remote) => remote == local,
+                None => key == "tvmaze",
+            })
+    {
+        return Ok(false);
+    }
+    publish(
+        pool,
+        client,
+        job,
+        (value, &etag),
+        Some(&wanted),
+        cache,
+        None,
+    )
+    .await?;
+    Ok(true)
+}
+
+pub(super) async fn confirm_artist(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    target: Uuid,
+    mbid: Uuid,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<bool> {
+    let Some(wanted) =
+        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
+    else {
+        return Ok(false);
+    };
+    if wanted.kind != "artist" || !wanted.ids.is_empty() || mbid.is_nil() {
+        return Ok(false);
+    }
+    let Ok(Read::Found { value, etag, .. }) = client
+        .record(target, wanted.language.as_deref(), None)
+        .await
+    else {
+        return Ok(false);
+    };
+    let record = &value.record;
+    if record.id != target
+        || value.revision <= 0
+        || record.language.is_empty()
+        || evidence::detail_kind(&record.detail) != "artist"
+        || record.ids.get("musicbrainz") != Some(&mbid.to_string())
+    {
+        return Ok(false);
+    }
+    let tagged = evidence::performer(pool, job.id).await?;
+    let Some(name) = wanted.query.as_deref() else {
+        return Ok(false);
+    };
+    let canonical = |s: &str| s.trim().replace(['‐', '‑'], "-").to_lowercase();
+    if let Some(tag) = tagged {
+        if tag != mbid
+            || !std::iter::once(&record.title)
+                .chain(record.original_title.iter())
+                .chain(&record.aliases)
+                .any(|candidate| canonical(candidate) == canonical(name))
+        {
+            return Ok(false);
+        }
+    } else if canonical(name) != canonical(&record.title) {
+        return Ok(false);
+    }
+    let children = hierarchy::prepare(pool, client, job.id, &value, cache).await?;
+    if tagged.is_none() && !children.confirms_artist() {
+        return Ok(false);
+    }
+    publish(
+        pool,
+        client,
+        job,
+        (value, &etag),
+        Some(&wanted),
+        cache,
+        Some(children),
+    )
+    .await?;
+    Ok(true)
+}
+
+async fn publish(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    snapshot: (Edition, &str),
+    wanted: Option<&Discovery>,
+    cache: &mut hierarchy::EditionCache,
+    prepared: Option<hierarchy::Prepared>,
+) -> Result<()> {
+    let (edition, etag) = snapshot;
+    let record = &edition.record;
+    if let Some(wanted) = wanted {
+        let kind = evidence::detail_kind(&record.detail);
+        let compatible = wanted.kind == kind
+            || (wanted.kind == "release_group" && kind == "release")
+            || (wanted.kind == "release" && kind == "release_group");
+        // A derived filename slot is not a competing provider claim when the
+        // sequence matcher proved a different slot in this very same series.
+        let mut conflict = false;
+        for (key, value) in &wanted.ids {
+            let Some(other) = record.ids.get(key) else {
+                continue;
+            };
+            if value == other {
+                continue;
+            }
+            if key == "tmdb_order"
+                && kind == "episode"
+                && job.provider == Some(record.id)
+                && job.match_state == "ready"
+                && job.lookup_request_key.is_none()
+                && hierarchy::same_series_episode(pool, job.id, value, other, record).await?
+            {
+                continue;
+            }
+            conflict = true;
+            break;
+        }
+        if !compatible || conflict {
+            work::failure(pool, job, "binding_conflict", false).await?;
+            return Ok(());
+        }
+    }
+    let load = async {
+        if let Some(item) = cache.batch.get(&record.id)
+            && item.etag == etag
+            && item.edition.revision == edition.revision
+        {
+            return Ok(display_links::bundled(&edition, &item.links));
+        }
+        display_links::load(client, &edition).await
+    };
+    let (display, links) = match tokio::time::timeout(Duration::from_secs(30), load).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
+            let remote = err.downcast_ref::<Error>();
+            let retry =
+                remote.is_some_and(work::transient) || err.to_string() == "revision_changed";
+            work::failure(
+                pool,
+                job,
+                remote.map_or("display_links_failed", work::code),
+                retry,
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {
+            work::failure(pool, job, "display_links_timeout", true).await?;
+            return Ok(());
+        }
+    };
+    let children = match prepared {
+        Some(children) => children,
+        None => hierarchy::prepare(pool, client, job.id, &edition, cache).await?,
+    };
+    let mut doc = serde_json::to_value(&edition)?;
+    doc["etag"] = Value::String(etag.to_owned());
+    doc["display_links"] = display.clone();
+    let mut tx = pool.begin().await?;
+    if !job.lock(&mut tx).await? {
+        return Ok(());
+    }
+    let artwork = artwork(
+        &doc["record"]["artwork"],
+        evidence::detail_kind(&record.detail),
+    );
+    let key = documents::write(&mut tx, doc).await?;
+    writer::apply(&mut tx, job.id, record, artwork, &links).await?;
+    credits::apply(&mut tx, job.id, record, &display).await?;
+    collections::apply(&mut tx, job.id, &display, &record.language).await?;
+    sqlx::query("UPDATE entity_metadata SET provider_entity_key=$2,document_key=$3,
+        match_state='ready',language=coalesce(language,'en-US'),refreshed_at=now(),
+        next_retry_at=NULL,attempts=0,last_error=NULL,refresh_request_key=NULL,dismissed_fingerprint=NULL
+        WHERE entity_id=$1")
+        .bind(job.id).bind(record.id).bind(key).execute(&mut *tx).await?;
+    hierarchy::apply(&mut tx, children).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn artwork(images: &Value, kind: &str) -> Vec<(&'static str, String)> {
+    let poster = match kind {
+        "artist" => "artwork_portrait",
+        "book" | "audiobook" | "release" | "release_group" | "recording" => "artwork_cover",
+        _ => "artwork_poster",
+    };
+    [
+        ("poster", poster),
+        ("backdrop", "artwork_backdrop"),
+        ("logo", "artwork_logo"),
+        ("still", "artwork_still"),
+    ]
+    .into_iter()
+    .filter_map(|(slot, key)| crate::http::choose_artwork(images, slot).map(|path| (key, path)))
+    .collect()
+}
+
+pub(super) async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    writer::clear(tx, id).await?;
+    credits::clear(tx, id).await?;
+    collections::apply(tx, id, &Value::Null, "und").await?;
+    sqlx::query("UPDATE tv_series SET status=NULL WHERE id=$1 AND status IS NOT NULL")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE music_albums SET release_type=NULL WHERE id=$1 AND release_type IS NOT NULL",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn clear(pool: &PgPool, job: &Job) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if !job.lock(&mut tx).await? {
+        return Ok(());
+    }
+    clear_projection(&mut tx, job.id).await?;
+    sqlx::query("UPDATE entity_metadata SET provider_entity_key=NULL,document_key=NULL,
+        match_state='no_match',last_error='deleted',refreshed_at=now(),next_retry_at=NULL,attempts=0,
+        lookup_request_key=NULL,refresh_request_key=NULL,review_choice_key=NULL
+        WHERE entity_id=$1").bind(job.id).execute(&mut *tx).await?;
+    tx.commit().await.context("remove deleted metadata edition")
 }

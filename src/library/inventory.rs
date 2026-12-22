@@ -1,26 +1,31 @@
-#[cfg(target_os = "macos")]
-mod bulk;
-
 use std::{
     collections::HashMap,
-    ffi::{OsStr, OsString},
-    fs,
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-        mpsc::sync_channel,
     },
-    time::UNIX_EPOCH,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
-use walkdir::{DirEntry, WalkDir};
 
-use super::{Kind, Library, smb};
+pub(crate) mod facts;
+
+use super::{
+    Kind,
+    volume::{self, Stat, Volume},
+};
+
+pub(super) fn modified_at(ns: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_micros(ns.div_euclid(1000))
+        .expect("i64 nanoseconds fit in a timestamp")
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct File {
@@ -31,10 +36,6 @@ pub struct File {
     pub modified_ns: i64,
     pub stamp: String,
     pub object_key: Option<String>,
-}
-
-fn visit(entry: &DirEntry) -> bool {
-    entry.depth() == 0 || visible(entry.file_name())
 }
 
 fn visible(name: &OsStr) -> bool {
@@ -48,27 +49,30 @@ fn visible(name: &OsStr) -> bool {
     )
 }
 
+/// The extras kind a folder name stands for, such as "Behind the Scenes" or "Trailers".
+pub(crate) fn extras_folder(name: &str) -> Option<&'static str> {
+    let key = name.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    Some(match key.as_str() {
+        "behindthescenes" => "behindthescenes",
+        "deletedscenes" => "deleted",
+        "ed" | "eds" | "ending" | "endings" | "nced" | "nceds" => "ending",
+        "op" | "ops" | "opening" | "openings" | "ncop" | "ncops" => "opening",
+        "pv" | "pvs" | "trailer" | "trailers" => "trailer",
+        "featurette" | "featurettes" => "featurette",
+        "interview" | "interviews" => "interview",
+        "sample" | "samples" => "sample",
+        "short" | "shorts" => "short",
+        "scene" | "scenes" => "scene",
+        "extras" | "other" => "other",
+        _ => return None,
+    })
+}
+
 fn extra(path: &Path) -> Option<&'static str> {
     for parent in path.ancestors().skip(1).filter_map(Path::file_name) {
-        let key = parent
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .replace([' ', '-', '_'], "");
-        let asset = match key.as_str() {
-            "behindthescenes" => "behindthescenes",
-            "deletedscenes" => "deleted",
-            "ed" | "eds" | "ending" | "endings" | "nced" | "nceds" => "ending",
-            "op" | "ops" | "opening" | "openings" | "ncop" | "ncops" => "opening",
-            "pv" | "pvs" | "trailer" | "trailers" => "trailer",
-            "featurette" | "featurettes" => "featurette",
-            "interview" | "interviews" => "interview",
-            "sample" | "samples" => "sample",
-            "short" | "shorts" => "short",
-            "scene" | "scenes" => "scene",
-            "extras" | "other" => "other",
-            _ => continue,
-        };
-        return Some(asset);
+        if let Some(asset) = extras_folder(&parent.to_string_lossy()) {
+            return Some(asset);
+        }
     }
     let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
     if stem == "sample" {
@@ -133,7 +137,7 @@ pub(super) fn audio_extension(ext: &str) -> bool {
     )
 }
 
-fn classify(kind: Kind, path: &Path) -> Option<(&'static str, Option<&'static str>)> {
+pub(crate) fn classify(kind: Kind, path: &Path) -> Option<(&'static str, Option<&'static str>)> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     if name == ".plexmatch" {
         return Some(("plexmatch", None));
@@ -200,127 +204,28 @@ fn classify(kind: Kind, path: &Path) -> Option<(&'static str, Option<&'static st
     }
 }
 
-// This stamp identifies the observed version of the target, independent of its library ID.
-fn stamp(path: &Path, meta: &fs::Metadata, modified_ns: i64) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = path;
-        format!(
-            "{}:{}:{}:{}:{}:{}",
-            meta.dev(),
-            meta.ino(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-            meta.len(),
-            modified_ns
-        )
-    }
-    #[cfg(not(unix))]
-    format!("{}:{}:{}", path.display(), meta.len(), modified_ns)
-}
-
-#[cfg(unix)]
-fn birth_ns(meta: &fs::Metadata) -> Option<u128> {
-    meta.created()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|t| t.as_nanos())
-}
-
-#[cfg(unix)]
-fn creation_stamp(device: u64, inode: u64, birth: u128, size: u64, modified_ns: i64) -> String {
-    format!("{device}:{inode}:born:{birth}:{size}:{modified_ns}")
-}
-
-// Permission maintenance on a NAS can rewrite ctime across an entire tree.
-// Prefer a stable creation time on SMB. Keep local and legacy stamps strict.
-fn smb_stamp(path: &Path, meta: &fs::Metadata, modified_ns: i64) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Some(birth) = birth_ns(meta)
-            && birth != 0
-            && meta.ino() != 0
-        {
-            return creation_stamp(meta.dev(), meta.ino(), birth, meta.len(), modified_ns);
-        }
-    }
-    stamp(path, meta, modified_ns)
-}
-
-fn current_smb_stamp(path: &Path, meta: &fs::Metadata, ns: i64, expected: &str) -> String {
-    if expected.split(':').nth(2) == Some("born") {
-        smb_stamp(path, meta, ns)
-    } else {
-        stamp(path, meta, ns)
-    }
-}
-
-// Use the directory entry, not its target. Several files can link to one clip.
-#[cfg(unix)]
-fn object_key(meta: &fs::Metadata, mounted: Option<&smb::Mounted>) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let birth = birth_ns(meta).unwrap_or_default();
-    let ino = meta.ino();
-    if mounted.is_some() {
-        // The client can assign a different device number after a remount.
-        return (ino != 0).then(|| format!("smb:{ino}:{birth}"));
-    }
-    Some(format!("{}:{ino}:{birth}", meta.dev()))
-}
-
-#[cfg(not(unix))]
-fn object_key(_: &fs::Metadata, _: Option<&smb::Mounted>) -> Option<String> {
-    None
-}
-
-pub fn same_file(path: &Path, meta: &fs::Metadata, expected: &str) -> bool {
-    let Ok(ns) = modified_ns(meta) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    if let Some((_, file_stamp)) = smb::stamp_parts(expected) {
-        file_stamp == current_smb_stamp(path, meta, ns, file_stamp)
-            && smb::file_on_mount(path, expected)
-    } else {
-        expected == stamp(path, meta, ns)
-    }
-}
-
-fn modified_ns(meta: &fs::Metadata) -> Result<i64> {
-    Ok(match meta.modified()?.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos())?,
-        Err(e) => -i64::try_from(e.duration().as_nanos())?,
-    })
-}
-
+// The stamp identifies the observed version of the target. The object key
+// identifies the directory entry, since several files can link to one clip.
 fn observe_file(
+    volume: &Volume,
     path: String,
     target: &Path,
     (class, asset): (&'static str, Option<&'static str>),
-    entry_meta: &fs::Metadata,
-    meta: &fs::Metadata,
-    mount: Option<&smb::Mounted>,
+    entry: &Stat,
+    stat: &Stat,
 ) -> Result<File> {
-    ensure!(meta.is_file(), "{path} is not a regular file");
-    let modified_ns = modified_ns(meta)?;
-    let stamp = if let Some(mount) = mount {
-        mount.stamp_prefix.clone() + &smb_stamp(target, meta, modified_ns)
-    } else {
-        stamp(target, meta, modified_ns)
-    };
+    ensure!(
+        stat.kind == volume::Kind::File,
+        "{path} is not a regular file"
+    );
     Ok(File {
         path,
-        object_key: object_key(entry_meta, mount),
-        stamp,
+        object_key: volume.object_key(entry),
+        stamp: volume.stamp(target, stat),
         class,
         asset,
-        size_bytes: meta.len().try_into()?,
-        modified_ns,
+        size_bytes: stat.size.try_into()?,
+        modified_ns: stat.modified_ns,
     })
 }
 
@@ -332,57 +237,33 @@ fn relative_path(relative: &Path) -> Result<String> {
 }
 
 fn walk_local(
-    library: &Library,
+    volume: &Volume,
+    kind: Kind,
     cancelled: &CancellationToken,
     visited: &AtomicUsize,
     mut observe: impl FnMut(File) -> Result<()>,
 ) -> Result<()> {
-    let root = Path::new(&library.root_path);
-    ensure!(
-        root.is_dir() && root.canonicalize()? == root,
-        "library root is offline or changed"
-    );
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .follow_root_links(false)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(visit)
-    {
-        ensure!(!cancelled.is_cancelled(), "library scan cancelled");
-        let entry = entry.context("incomplete directory walk")?;
-        visited.fetch_add(1, Ordering::Relaxed);
-        if entry.file_type().is_dir() {
-            continue;
-        }
-        let relative = entry.path().strip_prefix(root)?;
-        let Some(class) = classify(library.kind, relative) else {
-            continue;
-        };
-        let path = relative_path(relative)?;
-        let entry_meta = entry.metadata()?;
-        let target = entry
-            .path()
-            .canonicalize()
-            .with_context(|| format!("resolve {path}"))?;
-        ensure!(
-            target.starts_with(root)
-                || library
-                    .link_root
-                    .as_ref()
-                    .is_some_and(|p| target.starts_with(p)),
-            "{path} points outside the allowed roots"
-        );
-        let resolved_meta;
-        let meta = if entry_meta.is_symlink() {
-            resolved_meta = target.metadata()?;
-            &resolved_meta
-        } else {
-            &entry_meta
-        };
-        observe(observe_file(path, &target, class, &entry_meta, meta, None)?)?;
-    }
-    Ok(())
+    let local = volume.native().context("expected local storage")?;
+    local.walk(
+        cancelled,
+        visited,
+        visible,
+        |relative| {
+            classify(kind, relative)
+                .map(|class| Ok((relative_path(relative)?, class)))
+                .transpose()
+        },
+        |(path, class), linked| {
+            observe(observe_file(
+                volume,
+                path,
+                &linked.target,
+                class,
+                &linked.entry,
+                &linked.stat,
+            )?)
+        },
+    )
 }
 
 enum Observation {
@@ -397,306 +278,239 @@ pub(super) enum SkipReason {
     CaseCollision,
 }
 
-struct SmbEntry {
-    name: OsString,
-    entry: fs::DirEntry,
+#[derive(Clone)]
+struct Listed {
+    entry: volume::Entry,
     ambiguous: bool,
-    #[cfg(target_os = "macos")]
-    bulk: Option<bulk::Attributes>,
+}
+
+fn case_key(name: &OsStr) -> String {
+    name.to_string_lossy().to_lowercase()
 }
 
 fn name_groups<'a>(names: impl Iterator<Item = &'a OsStr>) -> HashMap<String, bool> {
     let mut groups = HashMap::new();
     for name in names {
         groups
-            .entry(smb::case_key(name))
+            .entry(case_key(name))
             .and_modify(|duplicate| *duplicate = true)
             .or_insert(false);
     }
     groups
 }
 
-fn entries(path: &Path) -> Result<Vec<SmbEntry>> {
-    let mut entries = smb::retry_io(|| {
-        fs::read_dir(path).and_then(|entries| {
-            entries
-                .filter_map(|entry| match entry {
-                    Ok(entry) => {
-                        let name = entry.file_name();
-                        visible(&name).then_some(Ok(SmbEntry {
-                            name,
-                            entry,
-                            ambiguous: false,
-                            #[cfg(target_os = "macos")]
-                            bulk: None,
-                        }))
-                    }
-                    Err(error) => Some(Err(error)),
-                })
-                .collect::<std::io::Result<Vec<_>>>()
+// Network storage can be case-insensitive. Skip every spelling of a name that
+// differs only in case instead of guessing which one the server returns.
+async fn listing(volume: &Volume, dir: &Path) -> Result<Vec<Listed>> {
+    let mut entries: Vec<_> = volume
+        .list(dir)
+        .await
+        .with_context(|| format!("incomplete directory walk at {}", dir.display()))?
+        .into_iter()
+        .filter(|entry| visible(&entry.name))
+        .map(|entry| Listed {
+            entry,
+            ambiguous: false,
         })
-    })
-    .with_context(|| format!("incomplete directory walk at {}", path.display()))?;
-    let groups = name_groups(entries.iter().map(|entry| entry.name.as_os_str()));
-    for entry in &mut entries {
-        entry.ambiguous = groups[&smb::case_key(&entry.name)];
+        .collect();
+    let groups = name_groups(entries.iter().map(|e| e.entry.name.as_os_str()));
+    for listed in &mut entries {
+        listed.ambiguous = groups[&case_key(&listed.entry.name)];
     }
-    entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_unstable_by(|a, b| a.entry.name.cmp(&b.entry.name));
     Ok(entries)
 }
 
-// SMB can list a name which the mounted client cannot look up, for example
-// after Unicode normalization. Never infer that from a transient failure or
-// turn a disappearing file or disconnected share into a successful scan.
-fn inspect_entry<T>(
+// Storage can list a name that it cannot look up, for example after Unicode
+// normalization. Never infer that from a transient failure or turn a
+// disappearing file or disconnected share into a successful scan.
+async fn inspect_entry<T, F: Future<Output = Result<T, volume::Error>>>(
+    volume: &Volume,
     path: &Path,
-    mut read: impl FnMut() -> std::io::Result<T>,
+    mut read: impl FnMut() -> F,
 ) -> Result<Option<T>> {
-    use std::io::ErrorKind::NotFound;
-    match smb::retry_io(&mut read) {
+    match read().await {
         Ok(value) => return Ok(Some(value)),
-        Err(error) if error.kind() == NotFound => {
-            let parent = path.parent().context("missing SMB parent")?;
-            if !entries(parent)?
-                .iter()
-                .any(|entry| !entry.ambiguous && Some(entry.name.as_os_str()) == path.file_name())
-            {
-                return Err(error.into());
+        Err(volume::Error::NotFound(error)) => {
+            let parent = path.parent().context("missing parent")?;
+            if !listing(volume, parent).await?.iter().any(|listed| {
+                !listed.ambiguous && Some(listed.entry.name.as_os_str()) == path.file_name()
+            }) {
+                return Err(volume::Error::NotFound(error).into());
             }
         }
         Err(error) => return Err(error.into()),
     }
-    match smb::retry_io(read) {
+    match read().await {
         Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == NotFound => Ok(None),
+        Err(volume::Error::NotFound(_)) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-struct SmbWalk<'a> {
-    root: &'a Path,
-    kind: Kind,
-    mount: &'a smb::Mounted,
-    cancelled: &'a CancellationToken,
-    visited: &'a AtomicUsize,
-    prove_directories: bool,
-}
-
-// The blocking walk runs outside Tokio. Retry temporary outages before
-// throwing away a batch of directory entries.
-fn read_with_backoff<T>(
+// Retry temporary outages before throwing away a batch of directory entries.
+async fn read_with_backoff<T, F: Future<Output = Result<T>>>(
     cancelled: &CancellationToken,
-    mut operation: impl FnMut() -> Result<T>,
+    mut operation: impl FnMut() -> F,
 ) -> Result<T> {
     for delay in [1, 2, 4, 8, 15] {
-        match operation() {
-            Err(error) if smb::reconnecting(&error) => {
-                for _ in 0..delay * 10 {
-                    ensure!(!cancelled.is_cancelled(), "library scan cancelled");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+        match operation().await {
+            Err(error) if volume::unreachable(&error) => {
+                tokio::select! {
+                    _ = cancelled.cancelled() => anyhow::bail!("library scan cancelled"),
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
                 }
             }
             result => return result,
         }
     }
-    operation()
+    operation().await
 }
 
-impl SmbWalk<'_> {
-    fn read<T>(&self, operation: impl FnMut() -> Result<T>) -> Result<T> {
-        read_with_backoff(self.cancelled, operation)
+type Observe<'a> = dyn FnMut(Observation) -> Result<()> + Send + 'a;
+
+/// Walk storage that has no native tree walk, one listing at a time.
+/// Links are never followed.
+struct Walker<'a> {
+    volume: &'a Volume,
+    kind: Kind,
+    cancelled: &'a CancellationToken,
+    visited: &'a AtomicUsize,
+    prove_directories: bool,
+}
+
+impl Walker<'_> {
+    async fn read<T, F: Future<Output = Result<T>>>(
+        &self,
+        operation: impl FnMut() -> F,
+    ) -> Result<T> {
+        read_with_backoff(self.cancelled, operation).await
     }
 
-    fn branch(
-        &self,
-        first: &SmbEntry,
-        mut observe: impl FnMut(Observation) -> Result<()>,
-    ) -> Result<()> {
-        let mut stack = Vec::new();
-        let mut first = Some(first);
+    async fn branch(&self, first: &Listed, observe: &mut Observe<'_>) -> Result<()> {
+        let mut stack: Vec<(PathBuf, std::vec::IntoIter<Listed>)> = Vec::new();
+        let mut next = Some((PathBuf::from(&first.entry.name), first.clone(), true));
         loop {
             ensure!(!self.cancelled.is_cancelled(), "library scan cancelled");
-            let next;
-            let top = first.is_some();
-            let SmbEntry {
-                entry,
-                ambiguous,
-                #[cfg(target_os = "macos")]
-                bulk,
-                ..
-            } = if let Some(first) = first.take() {
-                first
-            } else if let Some(children) = stack.last_mut() {
-                next = Iterator::next(children);
-                let Some(ref entry) = next else {
+            let (relative, listed, top) = if let Some(next) = next.take() {
+                next
+            } else if let Some((dir, children)) = stack.last_mut() {
+                let Some(listed) = children.next() else {
                     stack.pop();
                     continue;
                 };
-                entry
+                (dir.join(&listed.entry.name), listed, false)
             } else {
                 break;
             };
             self.visited.fetch_add(1, Ordering::Relaxed);
-            let path = entry.path();
-            let relative = path.strip_prefix(self.root)?;
-            if *ambiguous {
+            if listed.ambiguous {
                 observe(Observation::Skipped(
-                    relative_path(relative)?,
+                    relative_path(&relative)?,
                     SkipReason::CaseCollision,
                 ))?;
                 continue;
             }
-            let class = classify(self.kind, relative);
-            #[cfg(target_os = "macos")]
-            if let (Some(attributes), Some(class)) = (*bulk, class) {
-                observe(Observation::File(attributes.observe(
-                    relative_path(relative)?,
-                    class,
-                    self.mount,
-                )))?;
+            let class = classify(self.kind, &relative);
+            // A saved root listing may still carry an old type for a name
+            // replaced during this bootstrap.
+            let fresh = top && self.prove_directories;
+            let entry = &listed.entry;
+            if !fresh
+                && (entry.kind == volume::Kind::Symlink
+                    || (entry.kind != volume::Kind::Directory && class.is_none()))
+            {
                 continue;
             }
-            let Some(result) = self
-                .read(|| {
-                    inspect_entry(&path, || {
-                        if top && self.prove_directories {
-                            // A saved root listing may still carry an old type
-                            // for a name replaced during this bootstrap.
-                            return fs::symlink_metadata(&path).map(Some);
-                        }
-                        let file_type = entry.file_type()?;
-                        if file_type.is_symlink() || (!file_type.is_dir() && class.is_none()) {
-                            return Ok(None);
-                        }
-                        entry.metadata().map(Some)
-                    })
-                })
-                .with_context(|| format!("inspect SMB path {}", relative.display()))?
-            else {
-                observe(Observation::Skipped(
-                    relative_path(relative)?,
-                    SkipReason::MissingName,
-                ))?;
-                continue;
-            };
-            let Some(meta) = result else { continue };
-            if meta.is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                ensure!(
-                    self.mount.contains(&path, &meta)
-                        && self
-                            .read(|| Ok(smb::retry_io(|| path.canonicalize())?))
-                            .with_context(|| format!("resolve SMB path {}", relative.display()))?
-                            == path,
-                    "SMB directory leaves the mounted library"
-                );
-                if self.prove_directories {
-                    observe(Observation::Directory(DirectoryProof {
-                        path: relative_path(relative)?,
-                        generation: stamp(&path, &meta, modified_ns(&meta)?),
-                    }))?;
+            let stat = match entry.stat.filter(|_| !fresh) {
+                Some(stat) => stat,
+                None => {
+                    let Some(stat) = self
+                        .read(|| {
+                            inspect_entry(self.volume, &relative, || self.volume.stat(&relative))
+                        })
+                        .await
+                        .with_context(|| format!("inspect path {}", relative.display()))?
+                    else {
+                        observe(Observation::Skipped(
+                            relative_path(&relative)?,
+                            SkipReason::MissingName,
+                        ))?;
+                        continue;
+                    };
+                    stat
                 }
-                let children = self.read(|| entries(&path))?;
-                #[cfg(target_os = "macos")]
-                let children = {
-                    let mut children = children;
-                    if children.len() >= 4 {
-                        // Only cache children of this pass. Top-level entries are
-                        // shared with the verification walk and must stay fresh.
-                        bulk::fill(&path, &mut children, self.mount);
+            };
+            match (stat.kind, class) {
+                (volume::Kind::Directory, _) => {
+                    if self.prove_directories {
+                        observe(Observation::Directory(DirectoryProof {
+                            path: relative_path(&relative)?,
+                            generation: self.volume.stamp(&relative, &stat),
+                        }))?;
                     }
-                    children
-                };
-                stack.push(children.into_iter());
-            } else if let Some(class) = class {
-                ensure!(
-                    self.mount.contains(&path, &meta),
-                    "SMB file leaves the mounted library"
-                );
-                observe(Observation::File(observe_file(
-                    relative_path(relative)?,
-                    &path,
-                    class,
-                    &meta,
-                    &meta,
-                    Some(self.mount),
-                )?))?;
+                    let children = self.read(|| listing(self.volume, &relative)).await?;
+                    stack.push((relative, children.into_iter()));
+                }
+                (volume::Kind::File, Some(class)) => {
+                    observe(Observation::File(observe_file(
+                        self.volume,
+                        relative_path(&relative)?,
+                        &relative,
+                        class,
+                        &stat,
+                        &stat,
+                    )?))?;
+                }
+                _ => {}
             }
         }
         Ok(())
     }
 
-    fn walk(&self, mut observe: impl FnMut(Observation) -> Result<()>) -> Result<()> {
-        self.walk_entries(&self.read(|| entries(self.root))?, &mut observe)
-    }
-
-    fn walk_entries(
-        &self,
-        entries: &[SmbEntry],
-        mut observe: impl FnMut(Observation) -> Result<()>,
-    ) -> Result<()> {
+    // Top-level branches run concurrently. Observations keep name order.
+    async fn walk(&self, observe: &mut Observe<'_>) -> Result<()> {
         const WORKERS: usize = 4;
-        const BUFFER: usize = 64;
-        let width = WORKERS.min(entries.len());
-        std::thread::scope(|scope| {
-            let mut receivers = Vec::with_capacity(width);
-            for slot in 0..width {
-                let (send, receive) = sync_channel(BUFFER);
-                receivers.push(receive);
-                scope.spawn(move || {
-                    for entry in entries.iter().skip(slot).step_by(width) {
-                        let end = self
-                            .branch(entry, |item| {
-                                send.send(Ok(Some(item))).context("scan stopped")
-                            })
-                            .map(|()| None);
-                        let failed = end.is_err();
-                        if send.send(end).is_err() || failed {
-                            break;
-                        }
-                    }
-                });
+        let entries = self.read(|| listing(self.volume, Path::new(""))).await?;
+        let mut branches = stream::iter(entries)
+            .map(|entry| async move {
+                let mut items = Vec::new();
+                self.branch(&entry, &mut |item| {
+                    items.push(item);
+                    Ok(())
+                })
+                .await?;
+                Ok::<_, anyhow::Error>(items)
+            })
+            .buffered(WORKERS);
+        while let Some(items) = branches.try_next().await? {
+            for item in items {
+                observe(item)?;
             }
-            // Merge in sorted traversal order. Drop all receivers on error so senders can exit.
-            for n in 0..entries.len() {
-                while let Some(item) = receivers[n % width]
-                    .recv()
-                    .context("SMB directory walk stopped")??
-                {
-                    observe(item)?;
-                }
-            }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 
-fn walk(
-    library: &Library,
+async fn walk(
+    volume: &Volume,
+    kind: Kind,
     cancelled: &CancellationToken,
     visited: &AtomicUsize,
-    mut observe: impl FnMut(Observation) -> Result<()>,
+    observe: &mut Observe<'_>,
 ) -> Result<()> {
-    let Some(url) = &library.smb_url else {
-        return walk_local(library, cancelled, visited, |file| {
-            observe(Observation::File(file))
-        });
-    };
-    let root = Path::new(&library.root_path);
-    let mount = smb::scan_mount(url, root)?;
-    SmbWalk {
-        root,
-        kind: library.kind,
-        mount: &mount,
+    let before = volume.identity().await?.stable;
+    Walker {
+        volume,
+        kind,
         cancelled,
         visited,
         prove_directories: false,
     }
-    .walk(observe)?;
+    .walk(observe)
+    .await?;
     ensure!(
-        smb::scan_mount(url, root)? == mount,
+        volume.identity().await?.stable == before,
         "library changed during scan"
     );
     Ok(())
@@ -722,41 +536,6 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BootstrapMount {
-    Smb,
-    #[cfg(test)]
-    Fixture,
-}
-
-impl BootstrapMount {
-    fn open(self, library: &Library, path: &Path) -> Result<smb::Mounted> {
-        match self {
-            Self::Smb => {
-                let url = library
-                    .smb_url
-                    .as_deref()
-                    .context("batched initial inventory requires an SMB library")?;
-                smb::scan_mount(url, path)
-            }
-            #[cfg(test)]
-            Self::Fixture => Ok(smb::Mounted::fixture(path)),
-        }
-    }
-
-    fn identity(self, mount: &smb::Mounted, meta: &fs::Metadata, generation: &str) -> String {
-        #[cfg(test)]
-        if matches!(self, Self::Fixture)
-            && let Some(key) = object_key(meta, Some(mount))
-        {
-            // Model a server with stable directory identifiers even when the
-            // test's temporary filesystem does not expose a creation time.
-            return format!("{}{}:{key}", mount.stamp_prefix, mount.device);
-        }
-        root_identity(mount, meta, generation)
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct DirectoryProof {
     path: String,
@@ -776,56 +555,34 @@ pub(super) struct ObservedBranch {
     pub(super) proof: BranchProof,
 }
 
+/// The root of a resumable inventory. Each top-level entry is one branch.
 pub(super) struct BootstrapRoot {
-    library: Library,
-    source: BootstrapMount,
-    mount: smb::Mounted,
-    entries: Vec<SmbEntry>,
+    volume: Volume,
+    kind: Kind,
+    entries: Vec<Listed>,
     root_stamp: String,
     pub(super) identity: String,
     pub(super) manifest: String,
 }
 
 impl BootstrapRoot {
-    pub(super) async fn open(library: &Library) -> Result<Self> {
-        Self::open_from(library.clone(), BootstrapMount::Smb).await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn fixture(library: &Library) -> Result<Self> {
-        Self::open_from(library.clone(), BootstrapMount::Fixture).await
-    }
-
-    async fn open_from(library: Library, source: BootstrapMount) -> Result<Self> {
-        tokio::task::spawn_blocking(move || {
-            let path = Path::new(&library.root_path);
-            let mount = source.open(&library, path)?;
-            let meta = directory_metadata(path)?;
-            ensure!(
-                mount.contains(path, &meta),
-                "library root leaves the mounted share"
-            );
-            let root_stamp = stamp(path, &meta, modified_ns(&meta)?);
-            let identity = source.identity(&mount, &meta, &root_stamp);
-            let entries = entries(path)?;
-            let manifest = root_manifest(&root_stamp, &mount, &entries);
-            let root = Self {
-                library,
-                source,
-                mount,
-                entries,
-                root_stamp,
-                identity,
-                manifest,
-            };
-            root.check_generation()?;
-            Ok(root)
-        })
-        .await?
+    pub(super) async fn open(volume: &Volume, kind: Kind) -> Result<Self> {
+        let root = volume.identity().await?;
+        let entries = listing(volume, Path::new("")).await?;
+        let root = Self {
+            manifest: root_manifest(&root.generation, &entries),
+            volume: volume.clone(),
+            kind,
+            entries,
+            root_stamp: root.generation,
+            identity: root.stable,
+        };
+        root.check_generation().await?;
+        Ok(root)
     }
 
     pub(super) async fn refresh(&self) -> Result<Self> {
-        let current = Self::open_from(self.library.clone(), self.source).await?;
+        let current = Self::open(&self.volume, self.kind).await?;
         ensure!(current.identity == self.identity, "{ROOT_CHANGED}");
         Ok(current)
     }
@@ -833,74 +590,57 @@ impl BootstrapRoot {
     pub(super) fn names(&self) -> Result<Vec<String>> {
         self.entries
             .iter()
-            .map(|e| {
-                e.name
+            .map(|listed| {
+                listed
+                    .entry
+                    .name
                     .to_str()
-                    .context("SMB bootstrap entry name is not UTF-8")
+                    .context("bootstrap entry name is not UTF-8")
                     .map(str::to_owned)
             })
             .collect()
     }
 
-    fn check_identity(&self) -> Result<fs::Metadata> {
-        let path = Path::new(&self.library.root_path);
-        let mount = self.source.open(&self.library, path)?;
-        let meta = directory_metadata(path)?;
-        let generation = stamp(path, &meta, modified_ns(&meta)?);
-        ensure!(
-            mount == self.mount
-                && mount.contains(path, &meta)
-                && self.source.identity(&mount, &meta, &generation) == self.identity,
-            "{ROOT_CHANGED}"
-        );
-        Ok(meta)
+    async fn check_identity(&self) -> Result<String> {
+        let current = self.volume.identity().await?;
+        ensure!(current.stable == self.identity, "{ROOT_CHANGED}");
+        Ok(current.generation)
     }
 
-    fn check_generation(&self) -> Result<()> {
-        let path = Path::new(&self.library.root_path);
-        let meta = self.check_identity()?;
+    async fn check_generation(&self) -> Result<()> {
         ensure!(
-            stamp(path, &meta, modified_ns(&meta)?) == self.root_stamp,
+            self.check_identity().await? == self.root_stamp,
             "{BOOTSTRAP_CHANGED}"
         );
         Ok(())
     }
 
-    pub(super) async fn check_mount(self: Arc<Self>) -> Result<()> {
-        tokio::task::spawn_blocking(move || self.check_identity().map(drop)).await?
+    pub(super) async fn confirm(self: Arc<Self>) -> Result<()> {
+        self.check_identity().await.map(drop)
     }
 
     pub(super) async fn guard_generation(self: Arc<Self>) -> Result<()> {
-        tokio::task::spawn_blocking(move || self.check_generation()).await?
+        self.check_generation().await
     }
 
     pub(super) async fn finish(self: Arc<Self>) -> Result<()> {
-        tokio::task::spawn_blocking(move || {
-            self.check_generation()?;
-            let current = entries(Path::new(&self.library.root_path))?;
-            ensure!(
-                root_manifest(&self.root_stamp, &self.mount, &current) == self.manifest,
-                "{BOOTSTRAP_CHANGED}"
-            );
-            self.check_generation()
-        })
-        .await?
+        self.check_generation().await?;
+        let current = listing(&self.volume, Path::new("")).await?;
+        ensure!(
+            root_manifest(&self.root_stamp, &current) == self.manifest,
+            "{BOOTSTRAP_CHANGED}"
+        );
+        self.check_generation().await
     }
 
-    fn top_stamp(&self, entry: &SmbEntry) -> Result<Option<String>> {
-        if entry.ambiguous {
+    async fn top_stamp(&self, listed: &Listed) -> Result<Option<String>> {
+        if listed.ambiguous {
             return Ok(None);
         }
-        let path = entry.entry.path();
-        inspect_entry(&path, || fs::symlink_metadata(&path))?
-            .map(|meta| {
-                ensure!(
-                    self.mount.contains(&path, &meta),
-                    "SMB entry leaves the mounted library"
-                );
-                Ok(stamp(&path, &meta, modified_ns(&meta)?))
-            })
-            .transpose()
+        let path = Path::new(&listed.entry.name);
+        Ok(inspect_entry(&self.volume, path, || self.volume.stat(path))
+            .await?
+            .map(|stat| self.volume.stamp(path, &stat)))
     }
 
     pub(super) async fn observe_branch(
@@ -909,37 +649,35 @@ impl BootstrapRoot {
         expected: Option<String>,
         cancelled: &CancellationToken,
     ) -> Result<ObservedBranch> {
-        let cancelled = cancelled.clone();
-        tokio::task::spawn_blocking(move || {
-            let entry = &self.entries[at];
-            let top = self.top_stamp(entry)?;
-            let walk = SmbWalk {
-                root: Path::new(&self.library.root_path),
-                kind: self.library.kind,
-                mount: &self.mount,
-                cancelled: &cancelled,
-                visited: &AtomicUsize::new(0),
-                prove_directories: true,
-            };
-            let mut observed = Snapshot::default();
-            walk.branch(entry, |item| observed.observe(item))?;
-            let fingerprint = BranchDigest::of(&observed);
-            if expected.as_ref() != Some(&fingerprint) {
-                verify_snapshot(&observed, |check| walk.branch(entry, check))?;
-            }
-            ensure!(top == self.top_stamp(entry)?, "{BOOTSTRAP_CHANGED}");
-            let proof = BranchProof {
-                stamp: top,
-                ambiguous: entry.ambiguous,
-                directories: std::mem::take(&mut observed.directories),
-            };
-            Ok(ObservedBranch {
-                snapshot: observed,
-                fingerprint,
-                proof,
-            })
+        let entry = &self.entries[at];
+        let top = self.top_stamp(entry).await?;
+        let walk = Walker {
+            volume: &self.volume,
+            kind: self.kind,
+            cancelled,
+            visited: &AtomicUsize::new(0),
+            prove_directories: true,
+        };
+        let mut observed = Snapshot::default();
+        walk.branch(entry, &mut |item| observed.observe(item))
+            .await?;
+        let fingerprint = BranchDigest::of(&observed);
+        if expected.as_ref() != Some(&fingerprint) {
+            let mut check = Verifier::new(&observed);
+            walk.branch(entry, &mut |item| check.check(item)).await?;
+            check.finish()?;
+        }
+        ensure!(top == self.top_stamp(entry).await?, "{BOOTSTRAP_CHANGED}");
+        let proof = BranchProof {
+            stamp: top,
+            ambiguous: entry.ambiguous,
+            directories: std::mem::take(&mut observed.directories),
+        };
+        Ok(ObservedBranch {
+            snapshot: observed,
+            fingerprint,
+            proof,
         })
-        .await?
     }
 
     pub(super) async fn validate_branch(
@@ -948,89 +686,90 @@ impl BootstrapRoot {
         proof: Arc<BranchProof>,
         cancelled: &CancellationToken,
     ) -> Result<bool> {
-        let cancelled = cancelled.clone();
-        tokio::task::spawn_blocking(move || {
-            let root = Path::new(&self.library.root_path);
-            if self.entries[at].ambiguous != proof.ambiguous
-                || self.top_stamp(&self.entries[at])? != proof.stamp
+        let entry = &self.entries[at];
+        if entry.ambiguous != proof.ambiguous || self.top_stamp(entry).await? != proof.stamp {
+            return Ok(false);
+        }
+        for directory in &proof.directories {
+            ensure!(!cancelled.is_cancelled(), "library scan cancelled");
+            let path = Path::new(&directory.path);
+            let stat = self.volume.stat(path).await?;
+            if stat.kind != volume::Kind::Directory
+                || self.volume.stamp(path, &stat) != directory.generation
             {
                 return Ok(false);
             }
-            for directory in &proof.directories {
-                ensure!(!cancelled.is_cancelled(), "library scan cancelled");
-                let path = root.join(&directory.path);
-                let meta = smb::retry_io(|| fs::symlink_metadata(&path))?;
-                if !meta.is_dir()
-                    || !self.mount.contains(&path, &meta)
-                    || stamp(&path, &meta, modified_ns(&meta)?) != directory.generation
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        })
-        .await?
+        }
+        Ok(true)
     }
 }
 
-const ROOT_CHANGED: &str = "library changed during scan. The SMB bootstrap root identity changed; confirm the root before using --restart-bootstrap";
+const ROOT_CHANGED: &str = "library changed during scan. The bootstrap root identity changed; confirm the root before using --restart-bootstrap";
 const BOOTSTRAP_CHANGED: &str =
-    "library changed during scan. The SMB bootstrap root or branch generation changed";
+    "library changed during scan. The bootstrap root or branch generation changed";
 const WALK_CHANGED: &str = "library changed during scan. Retry when file transfers finish";
 
-// A missing child during a verified mount read is a namespace change. Root
-// identity and mount errors take precedence and must never become absences.
+// A missing or replaced child during a verified read is a namespace change.
+// Root identity changes and outages must never become absences.
 pub(super) fn bootstrap_churn(error: &anyhow::Error) -> bool {
     let message = error.to_string();
     message.starts_with(BOOTSTRAP_CHANGED)
         || message.starts_with(WALK_CHANGED)
-        || error.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-        })
+        || volume::changed(error)
 }
 
-fn directory_metadata(path: &Path) -> Result<fs::Metadata> {
-    let meta = smb::retry_io(|| fs::symlink_metadata(path))?;
-    ensure!(meta.is_dir(), "library root is offline or changed");
-    Ok(meta)
+const ROOT_IDENTITY_KEY: &str = "scan_root_identity";
+
+pub(super) async fn check_root_identity(
+    conn: &mut sqlx::PgConnection,
+    path_id: uuid::Uuid,
+    stable: &str,
+) -> Result<()> {
+    let identity = hex::encode(Sha256::digest(stable.as_bytes()));
+    let saved: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM libraries_config WHERE library_path_id=$1 AND key=$2",
+    )
+    .bind(path_id)
+    .bind(ROOT_IDENTITY_KEY)
+    .fetch_optional(conn)
+    .await?;
+    ensure!(
+        saved.is_none_or(|saved| saved == identity),
+        "library changed during scan. Root identity differs from the published inventory"
+    );
+    Ok(())
 }
 
-fn root_identity(mount: &smb::Mounted, _meta: &fs::Metadata, generation: &str) -> String {
-    #[cfg(unix)]
-    if birth_ns(_meta).is_some_and(|birth| birth != 0)
-        && let Some(key) = object_key(_meta, Some(mount))
-    {
-        return format!("{}{}:{key}", mount.stamp_prefix, mount.device);
-    }
-    // Without a birth time and stable file number, a changed root generation
-    // cannot safely be distinguished from a replaced directory.
-    format!("{}{}:strict:{generation}", mount.stamp_prefix, mount.device)
+/// Publish the proof in the same transaction as the first observations.
+pub(super) async fn save_root_identity(
+    conn: &mut sqlx::PgConnection,
+    library_id: uuid::Uuid,
+    path_id: uuid::Uuid,
+    stable: &str,
+) -> Result<()> {
+    use crate::keys::{Key, Scope};
+
+    let identity = hex::encode(Sha256::digest(stable.as_bytes()));
+    Key::lookup(Scope::Path, ROOT_IDENTITY_KEY)?.parse(&identity)?;
+    sqlx::query(
+        "INSERT INTO libraries_config (library_id,library_path_id,key,value)
+         VALUES ($1,$2,$3,$4) ON CONFLICT (library_id,library_path_id,key) DO NOTHING",
+    )
+    .bind(library_id)
+    .bind(path_id)
+    .bind(ROOT_IDENTITY_KEY)
+    .bind(identity)
+    .execute(&mut *conn)
+    .await?;
+    check_root_identity(conn, path_id, stable).await
 }
 
-pub(super) async fn processing_identity(library: &Library, expected: Vec<u8>) -> Result<()> {
-    let library = library.clone();
-    tokio::task::spawn_blocking(move || {
-        let path = Path::new(&library.root_path);
-        let mount = BootstrapMount::Smb.open(&library, path)?;
-        let meta = directory_metadata(path)?;
-        let generation = stamp(path, &meta, modified_ns(&meta)?);
-        let current = root_identity(&mount, &meta, &generation);
-        ensure!(mount.contains(path, &meta) && Sha256::digest(current.as_bytes()).to_vec()==expected,
-            "library root changed since inventory publication");
-        Ok(())
-    }).await?
-}
-
-fn root_manifest(root_stamp: &str, mount: &smb::Mounted, entries: &[SmbEntry]) -> String {
+fn root_manifest(root_stamp: &str, entries: &[Listed]) -> String {
     let mut digest = Sha256::new();
     digest.update(root_stamp);
-    digest.update([0]);
-    digest.update(&mount.stamp_prefix);
-    for entry in entries {
+    for listed in entries {
         digest.update([0]);
-        digest.update(entry.name.as_encoded_bytes());
+        digest.update(listed.entry.name.as_encoded_bytes());
     }
     hex::encode(digest.finalize())
 }
@@ -1086,8 +825,9 @@ impl BranchDigest {
     }
 }
 
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
-pub(super) struct StagedFile {
+struct StagedFile {
     path: String,
     size_bytes: i64,
     modified_ns: i64,
@@ -1095,6 +835,7 @@ pub(super) struct StagedFile {
     object_key: Option<String>,
 }
 
+#[cfg(test)]
 impl StagedFile {
     pub(super) fn stage(file: &File) -> Self {
         Self {
@@ -1106,46 +847,16 @@ impl StagedFile {
         }
     }
 
-    // Pre-creation-time checkpoints already stored birth time in object_key.
-    // Upgrade only when the stored inode and object key agree.
-    fn upgrade_stamp(&mut self) {
-        let Some((mapping, inner)) = smb::stamp_parts(&self.stamp) else {
-            return;
-        };
-        let Some((inode, birth)) = self
-            .object_key
-            .as_deref()
-            .and_then(|key| key.strip_prefix("smb:"))
-            .and_then(|key| key.split_once(':'))
-        else {
-            return;
-        };
-        let mut fields = inner.split(':');
-        let Some(device) = fields.next() else { return };
-        if fields.next() == Some(inode)
-            && fields.next().is_some_and(|s| s.parse::<i64>().is_ok())
-            && birth.parse::<u128>().is_ok_and(|ns| ns > 0)
-            && inode != "0"
-        {
-            self.stamp = format!(
-                "smb1:{mapping}:{device}:{inode}:born:{birth}:{}:{}",
-                self.size_bytes, self.modified_ns
-            );
-        }
-    }
-
-    pub(super) fn restore(mut self, library: &Library) -> Result<File> {
-        self.upgrade_stamp();
+    pub(super) fn restore(self, kind: Kind) -> Result<File> {
         let path = Path::new(&self.path);
         ensure!(
             !self.path.is_empty()
                 && path
                     .components()
                     .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "invalid staged SMB file path"
+            "invalid staged file path"
         );
-        let (class, asset) =
-            classify(library.kind, path).context("unknown staged SMB file class")?;
+        let (class, asset) = classify(kind, path).context("unknown staged file class")?;
         Ok(File {
             path: self.path,
             class,
@@ -1167,57 +878,87 @@ pub(super) fn under_skipped(path: &str, skipped: &HashMap<String, SkipReason>) -
 }
 
 pub(super) async fn read(
-    library: &Library,
+    volume: &Volume,
+    kind: Kind,
     cancelled: &CancellationToken,
     visited: Arc<AtomicUsize>,
 ) -> Result<Snapshot> {
-    let library = library.clone();
-    let cancelled = cancelled.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut snapshot = Snapshot::default();
-        walk(&library, &cancelled, &visited, |item| {
-            snapshot.observe(item)
-        })?;
-        Ok(snapshot)
+    if volume.native().is_some() {
+        let (volume, cancelled) = (volume.clone(), cancelled.clone());
+        return tokio::task::spawn_blocking(move || {
+            let mut snapshot = Snapshot::default();
+            walk_local(&volume, kind, &cancelled, &visited, |file| {
+                snapshot.observe(Observation::File(file))
+            })?;
+            Ok(snapshot)
+        })
+        .await?;
+    }
+    let mut snapshot = Snapshot::default();
+    walk(volume, kind, cancelled, &visited, &mut |item| {
+        snapshot.observe(item)
     })
-    .await?
+    .await?;
+    Ok(snapshot)
 }
 
 pub(super) async fn verify(
-    library: &Library,
+    volume: &Volume,
+    kind: Kind,
     snapshot: Arc<Snapshot>,
     cancelled: &CancellationToken,
     processed: Arc<AtomicUsize>,
 ) -> Result<()> {
-    let library = library.clone();
-    let cancelled = cancelled.clone();
-    tokio::task::spawn_blocking(move || {
-        verify_snapshot(&snapshot, |check| {
-            walk(&library, &cancelled, &AtomicUsize::new(0), |item| {
-                let file = matches!(&item, Observation::File(_));
-                check(item)?;
-                if file {
-                    processed.fetch_add(1, Ordering::Relaxed);
-                }
+    if volume.native().is_some() {
+        let (volume, cancelled) = (volume.clone(), cancelled.clone());
+        return tokio::task::spawn_blocking(move || {
+            let mut check = Verifier::new(&snapshot);
+            walk_local(&volume, kind, &cancelled, &AtomicUsize::new(0), |file| {
+                check.check(Observation::File(file))?;
+                processed.fetch_add(1, Ordering::Relaxed);
                 Ok(())
-            })
+            })?;
+            check.finish()
         })
+        .await?;
+    }
+    let mut check = Verifier::new(&snapshot);
+    walk(volume, kind, cancelled, &AtomicUsize::new(0), &mut |item| {
+        let file = matches!(&item, Observation::File(_));
+        check.check(item)?;
+        if file {
+            processed.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     })
-    .await?
+    .await?;
+    check.finish()
 }
 
-fn verify_snapshot(
-    snapshot: &Snapshot,
-    walk: impl FnOnce(&mut dyn FnMut(Observation) -> Result<()>) -> Result<()>,
-) -> Result<()> {
-    const CHANGED: &str = WALK_CHANGED;
-    let mut previous = snapshot.files.iter();
-    let mut directories = snapshot.directories.iter();
-    let mut skipped = 0;
-    walk(&mut |item| {
+/// Compare a second walk with a snapshot, observation by observation.
+struct Verifier<'a> {
+    snapshot: &'a Snapshot,
+    previous: std::slice::Iter<'a, File>,
+    directories: std::slice::Iter<'a, DirectoryProof>,
+    skipped: usize,
+}
+
+impl<'a> Verifier<'a> {
+    fn new(snapshot: &'a Snapshot) -> Self {
+        Self {
+            snapshot,
+            previous: snapshot.files.iter(),
+            directories: snapshot.directories.iter(),
+            skipped: 0,
+        }
+    }
+
+    fn check(&mut self, item: Observation) -> Result<()> {
+        const CHANGED: &str = WALK_CHANGED;
         match item {
             Observation::File(file) => {
-                let before = previous
+                let before = self
+                    .previous
                     .next()
                     .with_context(|| format!("{CHANGED} (added {})", file.path))?;
                 if before != &file {
@@ -1229,14 +970,9 @@ fn verify_snapshot(
                         );
                     }
                     if before.stamp != file.stamp {
-                        let old = smb::stamp_parts(&before.stamp)
-                            .map_or(before.stamp.as_str(), |(_, stamp)| stamp);
-                        let new = smb::stamp_parts(&file.stamp)
-                            .map_or(file.stamp.as_str(), |(_, stamp)| stamp);
                         anyhow::bail!(
-                            "{CHANGED} ({}: {}; sizes {} and {})",
+                            "{CHANGED} ({}: file identity changed; sizes {} and {})",
                             file.path,
-                            changed_stamp_fields(old, new),
                             before.size_bytes,
                             file.size_bytes,
                         );
@@ -1251,155 +987,91 @@ fn verify_snapshot(
                 }
             }
             Observation::Skipped(path, reason) => {
-                ensure!(snapshot.skipped.get(&path) == Some(&reason), "{CHANGED}");
-                skipped += 1;
+                ensure!(
+                    self.snapshot.skipped.get(&path) == Some(&reason),
+                    "{CHANGED}"
+                );
+                self.skipped += 1;
             }
             Observation::Directory(proof) => {
                 ensure!(
-                    directories.next() == Some(&proof),
+                    self.directories.next() == Some(&proof),
                     "{CHANGED} (directory {})",
                     proof.path
                 );
             }
         }
         Ok(())
-    })?;
-    ensure!(
-        previous.next().is_none()
-            && directories.next().is_none()
-            && skipped == snapshot.skipped.len(),
-        "{CHANGED}"
-    );
-    Ok(())
-}
+    }
 
-fn changed_stamp_fields(expected: &str, actual: &str) -> String {
-    let fields = [
-        "device",
-        "inode",
-        "timestamp kind or change time",
-        if expected.contains(":born:") {
-            "creation time"
-        } else {
-            "change time precision"
-        },
-        "size",
-        "modification time",
-    ];
-    let changed = expected
-        .split(':')
-        .zip(actual.split(':'))
-        .zip(fields)
-        .filter_map(|((before, after), field)| (before != after).then_some(field))
-        .collect::<Vec<_>>();
-    format!("file identity changed: {}", changed.join(", "))
+    fn finish(mut self) -> Result<()> {
+        ensure!(
+            self.previous.next().is_none()
+                && self.directories.next().is_none()
+                && self.skipped == self.snapshot.skipped.len(),
+            "{WALK_CHANGED}"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
-    struct Scratch(PathBuf);
+    fn scratch() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        (temp, root)
+    }
 
-    impl Scratch {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("heya-smb-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&path).unwrap();
-            Self(path.canonicalize().unwrap())
+    fn walker<'a>(
+        volume: &'a Volume,
+        cancelled: &'a CancellationToken,
+        visited: &'a AtomicUsize,
+    ) -> Walker<'a> {
+        Walker {
+            volume,
+            kind: Kind::Movies,
+            cancelled,
+            visited,
+            prove_directories: false,
         }
     }
 
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-
-    #[test]
-    fn checkpoint_uses_only_stat_data_and_ignores_legacy_hints() {
-        let scratch = Scratch::new();
-        let library = Library {
-            id: uuid::Uuid::new_v4(),
-            name: "TV".into(),
-            kind: Kind::Tv,
-            root_path: scratch.0.to_str().unwrap().into(),
-            link_root: None,
-            smb_url: Some("smb://test.invalid/storage".into()),
-        };
-        let path = scratch.0.join("Show.nfo");
-        fs::write(&path, "<tvshow><title>Saved show</title></tvshow>").unwrap();
-        let meta = path.metadata().unwrap();
+    #[tokio::test]
+    async fn checkpoint_uses_only_stat_data_and_ignores_legacy_hints() {
+        let (_temp, root) = scratch();
+        let volume = Volume::fixture(&root);
+        fs::write(
+            root.join("Show.nfo"),
+            "<tvshow><title>Saved show</title></tvshow>",
+        )
+        .unwrap();
+        let path = Path::new("Show.nfo");
+        let stat = volume.stat(path).await.unwrap();
         let file = observe_file(
+            &volume,
             "Show.nfo".into(),
-            &path,
+            path,
             ("nfo", None),
-            &meta,
-            &meta,
-            Some(&smb::Mounted::fixture(&scratch.0)),
+            &stat,
+            &stat,
         )
         .unwrap();
         let staged = StagedFile::stage(&file);
         let mut encoded = serde_json::to_value(&staged).unwrap();
         assert!(encoded.get("hints").is_none());
         encoded["hints"] = serde_json::json!({"title":"Untrusted legacy title"});
-        fs::remove_file(path).unwrap();
+        fs::remove_file(root.join(path)).unwrap();
         let saved: StagedFile = serde_json::from_value(encoded).unwrap();
-        assert_eq!(saved.restore(&library).unwrap(), file);
+        assert_eq!(saved.restore(Kind::Tv).unwrap(), file);
     }
 
-    #[test]
-    fn only_upgrade_matching_legacy_smb_checkpoint_stamps() {
-        let mut staged = StagedFile {
-            path: "track.flac".into(),
-            size_bytes: 90,
-            modified_ns: 456,
-            stamp: "smb1:fixture:7:8:12:34:90:456".into(),
-            object_key: Some("smb:9:123".into()),
-        };
-        staged.upgrade_stamp();
-        assert_eq!(staged.stamp, "smb1:fixture:7:8:12:34:90:456");
-        staged.object_key = Some("smb:8:123".into());
-        staged.upgrade_stamp();
-        staged.upgrade_stamp();
-        assert_eq!(staged.stamp, "smb1:fixture:7:8:born:123:90:456");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn smb_identity_survives_permission_changes_but_rejects_rewrites_and_replacements() {
-        use std::os::unix::fs::PermissionsExt;
-        let scratch = Scratch::new();
-        let path = scratch.0.join("episode.mkv");
-        fs::write(&path, b"episode").unwrap();
-        let before = path.metadata().unwrap();
-        let ns = modified_ns(&before).unwrap();
-        let original = smb_stamp(&path, &before, ns);
-        let local = stamp(&path, &before, ns);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let after = path.metadata().unwrap();
-        if original.contains(":born:") {
-            assert_eq!(
-                original,
-                smb_stamp(&path, &after, modified_ns(&after).unwrap())
-            );
-        }
-        assert_eq!(
-            current_smb_stamp(&path, &after, ns, &local),
-            stamp(&path, &after, ns)
-        );
-        assert_ne!(original, smb_stamp(&path, &after, ns + 1));
-        fs::write(&path, b"episode extended").unwrap();
-        assert_ne!(original, smb_stamp(&path, &path.metadata().unwrap(), ns));
-        fs::rename(&path, scratch.0.join("old")).unwrap();
-        fs::write(&path, b"episode").unwrap();
-        assert_ne!(original, smb_stamp(&path, &path.metadata().unwrap(), ns));
-    }
-
-    #[test]
-    fn smb_parallel_walk_preserves_sorted_order_with_bounded_buffers() {
-        let scratch = Scratch::new();
-        let root = &scratch.0;
+    #[tokio::test]
+    async fn listing_walk_preserves_sorted_order_across_concurrent_branches() {
+        let (_temp, root) = scratch();
         let names = [
             "Nine", "Eight", "Five", "Four", "One.", "Seven ", "Six", "Three", "Two",
         ];
@@ -1410,36 +1082,33 @@ mod tests {
                 fs::write(directory.join(format!("Media {n:02}.mkv")), []).unwrap();
             }
         }
-        let visited = AtomicUsize::new(0);
-        let walk = SmbWalk {
-            root,
-            kind: Kind::Movies,
-            mount: &smb::Mounted::fixture(root),
-            cancelled: &CancellationToken::new(),
-            visited: &visited,
-            prove_directories: false,
-        };
+        let (volume, cancelled, visited) = (
+            Volume::fixture(&root),
+            CancellationToken::new(),
+            AtomicUsize::new(0),
+        );
+        let walk = walker(&volume, &cancelled, &visited);
         let mut files = Vec::new();
-        walk.walk(|item| {
+        walk.walk(&mut |item| {
             let Observation::File(file) = item else {
                 panic!("skipped a readable name")
             };
             files.push(file.path);
             Ok(())
         })
+        .await
         .unwrap();
         let mut expected = files.clone();
         expected.sort_unstable();
         assert_eq!(files, expected);
         assert_eq!(files.len(), names.len() * 70);
         assert_eq!(visited.load(Ordering::Relaxed), names.len() * 71);
-        assert!(walk.walk(|_| anyhow::bail!("stop")).is_err());
+        assert!(walk.walk(&mut |_| anyhow::bail!("stop")).await.is_err());
     }
 
-    #[test]
-    fn simulated_smb_inventory_checks_assets_and_rejects_a_changed_walk() {
-        let scratch = Scratch::new();
-        let root = &scratch.0;
+    #[tokio::test]
+    async fn listing_inventory_checks_assets_and_rejects_a_changed_walk() {
+        let (_temp, root) = scratch();
         fs::create_dir(root.join("Film (2024).trickplay")).unwrap();
         for path in [
             "Film (2024).mkv",
@@ -1451,79 +1120,110 @@ mod tests {
         ] {
             fs::write(root.join(path), b"unread content").unwrap();
         }
-        let walk = SmbWalk {
-            root,
-            kind: Kind::Movies,
-            mount: &smb::Mounted::fixture(root),
-            cancelled: &CancellationToken::new(),
-            visited: &AtomicUsize::new(0),
-            prove_directories: false,
-        };
+        let (volume, cancelled, visited) = (
+            Volume::fixture(&root),
+            CancellationToken::new(),
+            AtomicUsize::new(0),
+        );
+        let walk = walker(&volume, &cancelled, &visited);
         let mut snapshot = Snapshot::default();
-        walk.walk(|item| snapshot.observe(item)).unwrap();
-        assert_eq!(
-            snapshot
-                .files
-                .iter()
-                .filter(|file| file.class == "primary")
-                .count(),
-            1
-        );
-        assert_eq!(
-            snapshot
-                .files
-                .iter()
-                .filter(|file| file.class == "index")
-                .count(),
-            2
-        );
-        verify_snapshot(&snapshot, |check| walk.walk(check)).unwrap();
+        walk.walk(&mut |item| snapshot.observe(item)).await.unwrap();
+        let count = |class| snapshot.files.iter().filter(|f| f.class == class).count();
+        assert_eq!((count("primary"), count("index")), (1, 2));
+        let mut check = Verifier::new(&snapshot);
+        walk.walk(&mut |item| check.check(item)).await.unwrap();
+        check.finish().unwrap();
         fs::write(root.join("movie.nfo"), b"new data during inventory").unwrap();
+        let mut check = Verifier::new(&snapshot);
+        let changed = walk
+            .walk(&mut |item| check.check(item))
+            .await
+            .and_then(|()| check.finish());
         assert!(
-            verify_snapshot(&snapshot, |check| walk.walk(check))
+            changed
                 .unwrap_err()
                 .to_string()
                 .contains("library changed during scan")
         );
-        walk.cancelled.cancel();
-        assert!(walk.walk(|item| snapshot.observe(item)).is_err());
+        cancelled.cancel();
+        let mut later = Snapshot::default();
+        assert!(walk.walk(&mut |item| later.observe(item)).await.is_err());
     }
 
-    #[test]
-    fn smb_skips_only_names_still_listed_after_failed_lookup() {
+    #[tokio::test]
+    async fn skips_only_names_still_listed_after_failed_lookup() {
         use std::io::ErrorKind::{NotFound, PermissionDenied};
-        let scratch = Scratch::new();
-        let root = &scratch.0;
+        let (_temp, root) = scratch();
+        let volume = Volume::fixture(&root);
+        let missing = || async { Err::<(), _>(volume::Error::NotFound(NotFound.into())) };
         for name in ["Listed.", "Listed ", "Che\u{301}ri", "track.mp3"] {
             fs::create_dir(root.join(name)).unwrap();
-            let entry = entries(root).unwrap().pop().unwrap();
-            let path = entry.entry.path();
-            let missing = || Err::<(), _>(std::io::Error::from(NotFound));
-            assert_eq!(inspect_entry(&path, missing).unwrap(), None);
+            let entry = listing(&volume, Path::new(""))
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let path = Path::new(&entry.entry.name);
+            assert_eq!(inspect_entry(&volume, path, missing).await.unwrap(), None);
             let mut first = true;
-            let retried = inspect_entry(&path, || {
-                if std::mem::take(&mut first) {
-                    missing()
-                } else {
-                    Ok(())
+            let retried = inspect_entry(&volume, path, || {
+                let fail = std::mem::take(&mut first);
+                async move {
+                    if fail {
+                        Err(volume::Error::NotFound(NotFound.into()))
+                    } else {
+                        Ok(())
+                    }
                 }
             });
-            assert_eq!(retried.unwrap(), Some(()));
-            assert!(
-                inspect_entry(&path, || Err::<(), _>(std::io::Error::from(
-                    PermissionDenied
-                )))
-                .is_err()
-            );
-            fs::remove_dir(&path).unwrap();
-            assert!(inspect_entry(&path, missing).is_err());
+            assert_eq!(retried.await.unwrap(), Some(()));
+            let denied = || async { Err::<(), _>(volume::Error::Io(PermissionDenied.into())) };
+            assert!(inspect_entry(&volume, path, denied).await.is_err());
+            fs::remove_dir(root.join(path)).unwrap();
+            assert!(inspect_entry(&volume, path, missing).await.is_err());
             let skipped = HashMap::from([(
-                entry.name.to_string_lossy().into_owned(),
+                entry.entry.name.to_string_lossy().into_owned(),
                 SkipReason::MissingName,
             )]);
             assert!(under_skipped(&format!("{name}/Track.flac"), &skipped));
             assert!(!under_skipped("Other/Track.flac", &skipped));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_walk_follows_file_links_only_into_the_link_root() {
+        let (_temp, root) = scratch();
+        let (_links, link_root) = scratch();
+        fs::write(link_root.join("clip.mkv"), b"clip").unwrap();
+        std::os::unix::fs::symlink(link_root.join("clip.mkv"), root.join("Film.mkv")).unwrap();
+        let read = |link_root: Option<&Path>| {
+            let volume = Volume::local(root.to_str().unwrap(), link_root.and_then(Path::to_str));
+            async move {
+                read(
+                    &volume,
+                    Kind::Movies,
+                    &CancellationToken::new(),
+                    Arc::default(),
+                )
+                .await
+            }
+        };
+        let snapshot = read(Some(&link_root)).await.unwrap();
+        let [file] = snapshot.files.as_slice() else {
+            panic!("expected one file")
+        };
+        let target = fs::metadata(link_root.join("clip.mkv")).unwrap();
+        assert_eq!((file.path.as_str(), file.size_bytes), ("Film.mkv", 4));
+        assert!(file.stamp.contains(&format!(":{}:", {
+            use std::os::unix::fs::MetadataExt;
+            target.ino()
+        })));
+        assert!(
+            read(None)
+                .await
+                .is_err_and(|e| e.to_string().contains("points outside the allowed roots"))
+        );
     }
 
     #[test]
@@ -1593,72 +1293,51 @@ mod tests {
     }
 }
 
+/// A scanned file and the library that holds it.
 #[derive(sqlx::FromRow)]
 pub(crate) struct Source {
-    root_path: String,
-    link_root: Option<String>,
+    #[sqlx(flatten)]
+    root: volume::Root,
     pub(super) path: String,
     pub stamp: String,
 }
 
-#[derive(Debug)]
-enum SourceChanged {
-    OutsideLibrary,
-    Identity,
-}
-
-impl std::fmt::Display for SourceChanged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::OutsideLibrary => "outside library",
-            Self::Identity => "file changed",
-        })
-    }
-}
-
-impl std::error::Error for SourceChanged {}
-
 impl Source {
-    pub async fn checked(&self) -> Result<PathBuf> {
-        smb::check_before_open(&self.root_path, &self.stamp).await?;
-        let target =
-            tokio::fs::canonicalize(PathBuf::from(&self.root_path).join(&self.path)).await?;
-        if !(target.starts_with(&self.root_path)
-            || self
-                .link_root
-                .as_ref()
-                .is_some_and(|p| target.starts_with(p)))
-        {
-            return Err(SourceChanged::OutsideLibrary.into());
-        }
-        let meta = tokio::fs::metadata(&target).await?;
-        if !same_file(&target, &meta, &self.stamp) {
-            return Err(SourceChanged::Identity.into());
-        }
-        Ok(target)
+    pub(crate) async fn load(
+        conn: &mut sqlx::PgConnection,
+        id: uuid::Uuid,
+    ) -> Result<Option<Self>> {
+        let row: Option<(uuid::Uuid, String, String)> = sqlx::query_as(
+            "SELECT f.library_path_id,f.path,f.content_stamp FROM library_files f
+             JOIN library_paths p ON p.id=f.library_path_id JOIN libraries l ON l.id=p.library_id
+             WHERE f.id=$1 AND f.status<>'missing' AND l.removed_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((path_id, path, stamp)) = row else {
+            return Ok(None);
+        };
+        let root = volume::Root::load(conn, path_id).await?;
+        Ok(Some(Self { root, path, stamp }))
     }
 
-    pub(super) async fn checked_probe(&self) -> Result<Option<PathBuf>> {
-        let open = async {
-            let target = self.checked().await?;
-            let handle = tokio::fs::File::open(&target).await?;
-            if !same_file(&target, &handle.metadata().await?, &self.stamp) {
-                return Err(SourceChanged::Identity.into());
-            }
-            Ok::<_, anyhow::Error>(target)
-        };
-        match open.await {
-            Ok(path) => Ok(Some(path)),
-            Err(error)
-                if error.is::<SourceChanged>()
-                    || error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                smb::check_before_open(&self.root_path, &self.stamp).await?;
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+    async fn open<'a>(
+        &self,
+        db: impl Into<volume::Access<'a>>,
+        purpose: volume::Purpose,
+    ) -> Result<volume::File, volume::Error> {
+        Volume::open(db, &self.root, purpose)
+            .await?
+            .checked(Path::new(&self.path), &self.stamp)
+            .await
+    }
+
+    pub async fn checked<'a>(
+        &self,
+        db: impl Into<volume::Access<'a>>,
+        purpose: volume::Purpose,
+    ) -> Result<volume::File> {
+        Ok(self.open(db, purpose).await?)
     }
 }

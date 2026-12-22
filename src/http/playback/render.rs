@@ -1,13 +1,12 @@
-use super::plan::{Action, Plan, Profile, Rendition};
+use super::plan::{Action, DynamicRange, Plan, Profile, Rendition};
 use crate::{
     accelerator::{self, Route},
-    library::probe,
+    library::{probe, volume::MediaInput},
 };
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use std::{
     collections::VecDeque,
-    path::Path,
     process::Stdio,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -35,17 +34,27 @@ async fn filters(plan: &Plan) -> Filters {
     if !plan.tone_map && !plan.burn_subtitle {
         return Filters::default();
     }
-    static FILTERS: tokio::sync::Mutex<Option<(Instant, Filters)>> = tokio::sync::Mutex::const_new(None);
+    static FILTERS: tokio::sync::Mutex<Option<(Instant, Filters)>> =
+        tokio::sync::Mutex::const_new(None);
     let mut cached = FILTERS.lock().await;
-    if let Some((until, filters)) = *cached && until > Instant::now() {
+    if let Some((until, filters)) = *cached
+        && until > Instant::now()
+    {
         return filters;
     }
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-filters"]);
     let bytes = tokio::time::timeout(Duration::from_secs(3), probe::output(cmd, 256 << 10))
-        .await.ok().and_then(Result::ok).flatten().unwrap_or_default();
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or_default();
     let list = String::from_utf8_lossy(&bytes);
-    let has = |name| list.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
+    let has = |name| {
+        list.lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(name))
+    };
     let filters = Filters {
         zscale: has("zscale") && has("tonemap"),
         vaapi: has("tonemap_vaapi") && has("scale_vaapi"),
@@ -57,7 +66,7 @@ async fn filters(plan: &Plan) -> Filters {
 }
 
 fn input(
-    path: &Path,
+    path: &MediaInput,
     start: u64,
     route: Option<&Route>,
     native: Option<(&str, &str)>,
@@ -84,7 +93,7 @@ fn input(
         "-threads",
         "2",
         "-protocol_whitelist",
-        "file",
+        path.protocols(),
         "-format_whitelist",
         probe::FORMATS,
     ]);
@@ -113,14 +122,26 @@ impl Segment<'_> {
         let p = self.plan;
         let r = self.rendition;
         let mux = if p.fragmented() { "fmp4" } else { "ts" };
-        let filter = if p.tone_map || p.deinterlace || p.burn_subtitle { "cpu-filter" } else { "scale" };
+        let filter = if p.tone_map || p.deinterlace || p.burn_subtitle {
+            "cpu-filter"
+        } else {
+            "scale"
+        };
         let audio = if p.copy_audio { "copy" } else { "aac" };
-        format!("{}/{mux}/h264/{}x{}/{}/{filter}/zscale={}/vaapi-hdr={}/{audio}-{}ch",
-            p.workload, r.width, r.height, r.kbps, self.filters.zscale, self.filters.vaapi, p.channels)
+        format!(
+            "{}/{mux}/h264/{}x{}/{}/{filter}/zscale={}/vaapi-hdr={}/{audio}-{}ch",
+            p.workload,
+            r.width,
+            r.height,
+            r.kbps,
+            self.filters.zscale,
+            self.filters.vaapi,
+            p.channels
+        )
     }
 }
 
-fn segment(path: &Path, work: Segment<'_>, route: Option<&Route>, sample: bool) -> Command {
+fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: bool) -> Command {
     let Segment {
         plan,
         rendition,
@@ -138,7 +159,9 @@ fn segment(path: &Path, work: Segment<'_>, route: Option<&Route>, sample: bool) 
         .and_then(|route| {
             if !plan.tone_map {
                 route.native_scale()
-            } else if available.vaapi && plan.workload.contains("/smpte2084/")
+            } else if available.vaapi
+                && plan.workload.contains("/smpte2084/")
+                && plan.source_dynamic_range != Some(DynamicRange::DolbyVision)
                 && !plan.reasons.iter().any(|r| r == "dolby_vision")
             {
                 route.native_hdr()
@@ -169,7 +192,8 @@ fn segment(path: &Path, work: Segment<'_>, route: Option<&Route>, sample: bool) 
             }
             // Scale high-bit-depth frames before the RGB float conversion.
             // Bitmap overlays still need the source's full coordinates.
-            let early_scale = plan.tone_map && native.is_none() && !plan.burn_subtitle && rendition.width > 0;
+            let early_scale =
+                plan.tone_map && native.is_none() && !plan.burn_subtitle && rendition.width > 0;
             if early_scale {
                 filters.push(format!(
                     "scale={}:{},setsar=1",
@@ -185,6 +209,8 @@ fn segment(path: &Path, work: Segment<'_>, route: Option<&Route>, sample: bool) 
                     "scale=out_transfer=linear,format=gbrpf32le,tonemap=mobius:desat=2,scale=out_primaries=bt709:out_transfer=bt709:out_color_matrix=bt709:out_range=tv,format=yuv420p"
                 };
                 filters.push(tone_map.into());
+                filters.push("sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA".into());
+                filters.push("sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL".into());
                 cmd.args([
                     "-color_primaries",
                     "bt709",
@@ -202,10 +228,13 @@ fn segment(path: &Path, work: Segment<'_>, route: Option<&Route>, sample: bool) 
                 }
                 // DVD and DVB can describe a smaller bitmap canvas than
                 // the coded picture. Align both before resizing the result.
-                let overlay = if available.scale_bitmap &&
-                    (plan.workload.contains("/sub=dvd_subtitle/") || plan.workload.contains("/sub=dvb_subtitle/"))
+                let overlay = if available.scale_bitmap
+                    && (plan.workload.contains("/sub=dvd_subtitle/")
+                        || plan.workload.contains("/sub=dvb_subtitle/"))
                 {
-                    format!("[0:{subtitle}][base]scale2ref=w=iw:h=ih[bitmap][picture];[picture][bitmap]")
+                    format!(
+                        "[0:{subtitle}][base]scale2ref=w=iw:h=ih[bitmap][picture];[picture][bitmap]"
+                    )
                 } else {
                     format!("[base][0:{subtitle}]")
                 };
@@ -228,8 +257,9 @@ fn segment(path: &Path, work: Segment<'_>, route: Option<&Route>, sample: bool) 
                     rendition.width, rendition.height
                 ));
             } else if !early_scale {
+                let max_width = if plan.tone_map { 1920 } else { 3840 };
                 filters.push(format!(
-                    "scale=-2:'min(ih,{})':force_divisible_by=2,setsar=1",
+                    "scale='min(iw,{max_width})':'min(ih,{})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
                     rendition.height.max(2)
                 ));
             }
@@ -322,7 +352,12 @@ fn segment(path: &Path, work: Segment<'_>, route: Option<&Route>, sample: bool) 
 
 // Copied video must start at a real random access point. Use a transcoded
 // timeline when the source has sparse, missing or unreadable keyframes.
-async fn keyframes(path: &Path, video: u32, duration: u64) -> Result<Vec<i64>> {
+pub(super) async fn keyframes(
+    path: &MediaInput,
+    video: u32,
+    duration: u64,
+    budget: Duration,
+) -> Result<Vec<i64>> {
     let _slot = COPIES.acquire().await?;
     let mut command = Command::new("ffprobe");
     command
@@ -330,7 +365,7 @@ async fn keyframes(path: &Path, video: u32, duration: u64) -> Result<Vec<i64>> {
             "-v",
             "error",
             "-protocol_whitelist",
-            "file",
+            path.protocols(),
             "-format_whitelist",
             probe::FORMATS,
             "-select_streams",
@@ -342,7 +377,7 @@ async fn keyframes(path: &Path, video: u32, duration: u64) -> Result<Vec<i64>> {
             "-i",
         ])
         .arg(path);
-    let bytes = probe::output(command, 16 << 20)
+    let bytes = probe::output_with_timeout(command, 16 << 20, budget)
         .await?
         .context("no keyframe index")?;
     let mut offsets = vec![0];
@@ -359,22 +394,21 @@ async fn keyframes(path: &Path, video: u32, duration: u64) -> Result<Vec<i64>> {
         };
         let origin = *first.get_or_insert(t);
         let ms = ((t - origin) * 1000.).round() as i64;
-        if ms >= offsets.last().unwrap() + SEGMENT as i64 - 50 && ms + 150 < duration as i64 {
+        if ms >= offsets.last().unwrap() + SEGMENT as i64 - 50 && ms < duration as i64 - 150 {
             offsets.push(ms);
         }
     }
     offsets.push(duration as i64);
-    ensure!(
-        first.is_some() && offsets.windows(2).all(|p| p[1] - p[0] <= 12000),
-        "unsupported keyframe intervals"
-    );
+    ensure!(first.is_some(), "no usable keyframe timestamps");
     Ok(offsets)
 }
 
 pub async fn boundaries(
-    path: &Path,
+    path: &MediaInput,
     plan: &mut Plan,
     profile: &Profile,
+    file: Uuid,
+    stamp: &str,
 ) -> Result<Vec<i64>, &'static str> {
     if plan.action == Action::Direct || plan.fragmented() {
         return Ok(vec![]);
@@ -382,7 +416,13 @@ pub async fn boundaries(
     if let Some(video) = plan.video
         && plan.action != Action::Transcode
     {
-        if let Ok(v) = keyframes(path, video, plan.duration_ms).await {
+        let index = super::prepared::Video::new(file, stamp, video, plan.duration_ms);
+        let budget = Duration::from_secs(15);
+        // Remember sparse indexes too, so another play can choose the safe
+        // transcode fallback without walking the same packets again.
+        if let Ok(Ok(v)) = tokio::time::timeout(budget, index.boundaries(path, budget)).await
+            && v.windows(2).all(|p| p[1] - p[0] <= 12_000)
+        {
             return Ok(v);
         }
         plan.keyframe_fallback(profile)?;
@@ -469,7 +509,7 @@ pub async fn chunk(
     id: Uuid,
     index: usize,
     variant: Option<usize>,
-    path: &Path,
+    path: &MediaInput,
     plan: &Plan,
     times: &[i64],
 ) -> Result<Chunk> {
@@ -559,6 +599,8 @@ pub(super) struct Pipe {
     pub encoder: String,
     pub lease: Option<accelerator::Lease>,
     _copy: Option<tokio::sync::SemaphorePermit<'static>>,
+    // A loopback input must outlive the process that reads it.
+    _input: Option<MediaInput>,
 }
 
 async fn start_pipe(mut command: Command) -> Option<Pipe> {
@@ -594,10 +636,11 @@ async fn start_pipe(mut command: Command) -> Option<Pipe> {
         encoder: "copy".into(),
         lease: None,
         _copy: None,
+        _input: None,
     })
 }
 
-pub(super) async fn stream(path: &Path, plan: &Plan) -> Result<Pipe> {
+pub(super) async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
     ensure!(
         plan.fragmented() && plan.stream_start_ms < plan.duration_ms,
         "invalid MP4 stream"
@@ -621,6 +664,7 @@ pub(super) async fn stream(path: &Path, plan: &Plan) -> Result<Pipe> {
         pipe.decoder = selected.decoder;
         pipe.encoder = selected.encoder;
         pipe.lease = Some(lease);
+        pipe._input = Some(path.clone());
         Ok(pipe)
     } else {
         let permit = COPIES.acquire().await?;
@@ -628,6 +672,7 @@ pub(super) async fn stream(path: &Path, plan: &Plan) -> Result<Pipe> {
             .await
             .context("MP4 remux failed")?;
         pipe._copy = Some(permit);
+        pipe._input = Some(path.clone());
         Ok(pipe)
     }
 }
@@ -635,7 +680,7 @@ pub(super) async fn stream(path: &Path, plan: &Plan) -> Result<Pipe> {
 const MAX_VTT: u64 = 8 << 20;
 pub(super) const MAX_SIDECAR: u64 = 4 << 20;
 
-pub async fn subtitle(path: &Path, stream: u32) -> Result<Vec<u8>> {
+pub async fn subtitle(path: &MediaInput, stream: u32) -> Result<Vec<u8>> {
     let _slot = COPIES.acquire().await?;
     let mut cmd = input(path, 0, None, None, false);
     cmd.args(["-map", &format!("0:{stream}"), "-f", "webvtt", "pipe:1"]);
@@ -714,7 +759,7 @@ pub(super) async fn sidecar_subtitle(bytes: &[u8], codec: &str) -> Result<Vec<u8
     .context("subtitle conversion timed out")?
 }
 
-pub async fn preview(path: &Path, at: u64, video: u32, key: &str) -> Result<Vec<u8>> {
+pub async fn preview(path: &MediaInput, at: u64, video: u32, key: &str) -> Result<Vec<u8>> {
     let (data, _) = accelerator::run(
         &format!("preview/{key}"),
         false,

@@ -1,64 +1,70 @@
 use super::*;
 
+pub(super) fn active_video(op: TransformOperation<'_>) -> TransformOperation<'_> {
+    protected(op)
+        .response::<409, Json<Problem>>()
+        .response::<410, Json<Problem>>()
+        .response::<503, Json<Problem>>()
+}
+
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
             "/v1/play/{id}/next",
             post_with(next, |op| {
-                protected(op)
+                active_video(op)
                     .id("nextVideo")
                     .tag("Playback")
                     .summary("Advance an active session to the next part or episode")
                     .response::<201, Json<Play>>()
-                    .response::<409, Json<Problem>>()
                     .response::<422, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             }),
         )
         .api_route(
             "/v1/play/{id}/renew",
             post_with(renew, |op| {
-                protected(op)
+                active_video(op)
                     .id("renewVideo")
                     .tag("Playback")
                     .summary("Replace a live session at a file position")
                     .response::<201, Json<Play>>()
-                    .response::<409, Json<Problem>>()
                     .response::<422, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             }),
         )
         .api_route(
             "/v1/play/{id}/quality",
             post_with(switch_quality, |op| {
-                protected(op)
+                active_video(op)
                     .id("changeVideoQuality")
                     .tag("Playback")
-                    .summary("Stage playback at a different quality without closing the current session")
+                    .summary(
+                        "Stage playback at a different quality without closing the current session",
+                    )
                     .response::<201, Json<Play>>()
-                    .response::<409, Json<Problem>>()
                     .response::<422, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             }),
         )
         .api_route(
             "/v1/play/{id}/tracks",
             post_with(switch_tracks, |op| {
-                protected(op)
+                active_video(op)
                     .id("changeVideoTracks")
                     .tag("Playback")
                     .summary("Select audio and subtitles for an active session")
                     .response::<200, Json<Switched>>()
-                    .response::<409, Json<Problem>>()
                     .response::<422, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
             }),
         )
 }
 
-#[derive(sqlx::FromRow)]
 pub(super) struct Active {
-    pub state: DbJson<StateData>,
-    pub snapshot: Value,
-    pub plan: DbJson<Plan>,
-    changed: bool,
-    expired: bool,
+    pub state: StateData,
+    pub snapshot: Snapshot,
+    pub plan: Plan,
 }
 
 pub(super) fn conflict(code: &'static str) -> ApiError {
@@ -66,31 +72,49 @@ pub(super) fn conflict(code: &'static str) -> ApiError {
 }
 
 pub(super) async fn active(pool: &PgPool, session: &Session, id: Uuid) -> Result<Active> {
-    let active = sqlx::query_as::<_, Active>(
-        "SELECT p.plan->'_intent' AS state,p.plan->'_intent' AS snapshot,p.plan,f.stamp<>t.stamp AS changed,
-             t.expires_at<=clock_timestamp() AS expired
-         FROM playback p JOIN file_ticket t ON t.digest=p.ticket
-         JOIN library_file f ON f.id=t.file_id JOIN library_access a ON a.library_id=f.library_id
-         JOIN media_source s ON s.file_id=f.id AND s.item_id=(p.plan#>>'{_intent,item_id}')::uuid
-         JOIN media_item i ON i.id=s.item_id AND i.library_id=f.library_id
-         WHERE p.id=$1 AND t.session_digest=$2 AND a.account_id=$3 AND i.available
-           AND p.plan ? '_intent' AND NOT f.retired AND f.missing_since IS NULL",
-    )
-    .bind(id)
-    .bind(&session.digest)
-    .bind(session.user)
-    .fetch_one(pool)
-    .await?;
-    if active.expired {
-        return Err(ApiError::new(StatusCode::GONE, "playback_expired"));
-    }
-    if active.changed {
-        return Err(conflict("rescan_required"));
-    }
-    if active.state.parts.get(active.state.part_index).map(|p| p.file_id) != Some(active.state.file_id) {
+    let row: Option<(Observation, Uuid, Uuid, Option<String>)> =
+        sqlx::query_as(files::active_ticket!(
+            "SELECT p.last_observed_at,p.file_id,p.entity_id,subtitle.stamp",
+            "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.entity_id IS NOT NULL"
+        ))
+        .bind(id)
+        .bind(session.id)
+        .bind(&session.digest)
+        .fetch_optional(pool)
+        .await?;
+    let Some((observed, file_id, entity, subtitle_stamp)) = row else {
+        let reason: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT p.expires_at<=clock_timestamp(),p.file_stamp<>f.content_stamp
+             FROM playback_sessions p JOIN account_sessions s ON s.id=p.account_session_id AND s.account_id=p.account_id
+             JOIN accounts a ON a.id=s.account_id JOIN library_files f ON f.id=p.file_id
+             JOIN library_paths root ON root.id=f.library_path_id JOIN libraries l ON l.id=root.library_id
+             JOIN library_access g ON g.account_id=a.id AND g.library_id=l.id
+             JOIN entity_files link ON link.file_id=f.id AND link.entity_id=p.entity_id
+             JOIN entities e ON e.id=link.entity_id AND e.library_id=l.id AND e.available
+             WHERE p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND s.revoked_at IS NULL
+               AND s.expires_at>clock_timestamp() AND NOT a.disabled AND l.removed_at IS NULL AND f.status='ok'",
+        )
+        .bind(id).bind(session.id).bind(&session.digest).fetch_optional(pool).await?;
+        return Err(match reason {
+            Some((true, _)) => ApiError::new(StatusCode::GONE, "playback_expired"),
+            Some((_, true)) => conflict("rescan_required"),
+            _ => hidden(),
+        });
+    };
+    let runtime = live::require(id)?;
+    runtime.check_subtitle_stamp(subtitle_stamp.as_deref())?;
+    let state = runtime.video.clone().ok_or_else(hidden)?;
+    if state.item_id != entity
+        || state.file_id != file_id
+        || state.parts.get(state.part_index).map(|part| part.file_id) != Some(file_id)
+    {
         return Err(conflict("sequence_changed"));
     }
-    Ok(active)
+    Ok(Active {
+        state,
+        plan: runtime.plan.clone(),
+        snapshot: Snapshot { observed, runtime },
+    })
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -115,12 +139,22 @@ async fn next(
         discard(id);
         None
     };
-    let pending = successor(&pool, &session, current.state.0, input.automatic, warm.as_ref()).await?;
+    let pending = successor(
+        &pool,
+        &session,
+        current.state,
+        input.automatic,
+        warm.as_ref(),
+    )
+    .await?;
     let prepared = &pending.prepared;
     let warm = warm.filter(|w| {
-        w.matches(prepared.file_id, &prepared.stamp, &prepared.plan) && w.boundaries == prepared.boundaries
+        w.matches(prepared.file_id, &prepared.stamp, &prepared.plan)
+            && w.boundaries == prepared.boundaries
     });
-    let play = pending.start(&pool, &session, Some((id, current.snapshot))).await?;
+    let play = pending
+        .start(&pool, &session, Some((id, current.snapshot)))
+        .await?;
     if let Some(warm) = warm {
         warm.promote(&play);
     }
@@ -136,8 +170,8 @@ pub(super) async fn successor(
 ) -> Result<Pending> {
     let (action, next) = state.transition();
     let item = next.ok_or_else(|| conflict("no_next"))?;
-    let src = source(pool, session.user, state.file_id).await?;
-    files::open(&src.file).await?;
+    let src = source(pool, session, state.file_id).await?;
+    files::open(pool, &src.file).await?;
     let (file_id, consecutive) = if action == Transition::NextPart {
         (
             Some(state.parts[state.part_index + 1].file_id),
@@ -163,20 +197,17 @@ pub(super) async fn successor(
         if current.following != Some(item) {
             return Err(conflict("sequence_changed"));
         }
-        (
-            None,
-            if automatic {
-                state.consecutive + 1
-            } else {
-                0
-            },
-        )
+        (None, if automatic { state.consecutive + 1 } else { 0 })
     };
     let mut profile = state.profile;
     profile.allow_quality_fallback = true;
     // Stream indices are local to the old file, even for consecutive discs.
-    let audio = state.audio_track.or_else(|| profile.audio_stream.and_then(|n| n.try_into().ok()));
-    let sub = state.subtitle_track.or_else(|| profile.subtitle_stream.and_then(|n| n.try_into().ok()));
+    let audio = state
+        .audio_track
+        .or_else(|| profile.audio_stream.and_then(|n| n.try_into().ok()));
+    let sub = state
+        .subtitle_track
+        .or_else(|| profile.subtitle_stream.and_then(|n| n.try_into().ok()));
     profile.audio_stream = None;
     profile.subtitle_stream = None;
     let mut request = Request {
@@ -189,15 +220,23 @@ pub(super) async fn successor(
         subtitle_track: sub.filter(|&n| n == -1),
     };
     if let Some(file) = file_id {
-        let next = source(pool, session.user, file).await?;
+        let next = source(pool, session, file).await?;
         request.audio_track = tracks::corresponding(&src.probe, &next.probe, "audio", audio);
         if request.subtitle_track.is_none() {
-            request.subtitle_track = tracks::corresponding(&src.probe, &next.probe, "subtitle", sub);
+            request.subtitle_track =
+                tracks::corresponding(&src.probe, &next.probe, "subtitle", sub);
         }
     }
     let pending = build(pool, session, request, Some(0), consecutive, warm).await?;
     if action == Transition::NextPart {
-        let current = versions::choose(pool, session.user, state.item_id, Some(state.file_id), &pending.state.profile).await?;
+        let current = versions::choose(
+            pool,
+            session.user,
+            state.item_id,
+            Some(state.file_id),
+            &pending.state.profile,
+        )
+        .await?;
         if pending.state.part_index != state.part_index + 1
             || current.parts.get(state.part_index).map(|p| p.file_id) != Some(state.file_id)
         {
@@ -219,6 +258,14 @@ impl StateData {
             subtitle_track: self.subtitle_track,
         }
     }
+
+    fn replay_selected(self, _plan: &Plan) -> Request {
+        let (audio, subtitle) = self.selected_tracks;
+        let mut request = self.replay();
+        request.audio_track = audio;
+        request.subtitle_track = Some(subtitle.unwrap_or(-1));
+        request
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -237,26 +284,32 @@ async fn renew(
 ) -> Result<(StatusCode, Json<Play>)> {
     let current = active(&pool, &session, id).await?;
     discard(id);
-    let mut state = current.state.0;
+    let mut state = current.state;
     state.profile.allow_quality_fallback = true;
     if input.decoder_failed && current.plan.action == Action::Direct
         || current.plan.reasons.iter().any(|r| r == "decoder_failed")
     {
         state.profile.compatible_stream();
     }
+    let requested = (state.audio_track, state.subtitle_track);
     let consecutive = state.consecutive;
-    let pending = build(
+    let mut pending = build(
         &pool,
         &session,
-        state.replay(),
+        state.replay_selected(&current.plan),
         Some(input.part_position_ms),
         consecutive,
         None,
     )
     .await?;
+    (pending.state.audio_track, pending.state.subtitle_track) = requested;
     Ok((
         StatusCode::CREATED,
-        Json(pending.start(&pool, &session, Some((id, current.snapshot))).await?),
+        Json(
+            pending
+                .start(&pool, &session, Some((id, current.snapshot)))
+                .await?,
+        ),
     ))
 }
 
@@ -274,30 +327,34 @@ async fn switch_quality(
     Json(input): Json<QualityChange>,
 ) -> Result<(StatusCode, Json<Play>)> {
     let current = active(&pool, &session, id).await?;
-    let state = current.state.0;
+    let state = current.state;
     let requested = (state.audio_track, state.subtitle_track);
-    let selected = state.selected_tracks;
     let consecutive = state.consecutive;
-    let mut request = state.replay();
-    if current.plan.reasons.iter().any(|reason| reason == "decoder_failed") {
+    let mut request = state.replay_selected(&current.plan);
+    if current
+        .plan
+        .reasons
+        .iter()
+        .any(|reason| reason == "decoder_failed")
+    {
         request.profile.compatible_stream();
     }
     request.profile.quality = input.quality;
-    if let Some((audio, subtitle)) = selected {
-        request.audio_track = audio;
-        request.subtitle_track = Some(subtitle.unwrap_or(-1));
-    } else {
-        // Older plans did not save resolved track IDs. Embedded stream IDs
-        // are still available in the delivery plan.
-        request.audio_track = current.plan.audio.and_then(|id| i32::try_from(id).ok()).or(request.audio_track);
-        if current.plan.external_subtitle.is_none() {
-            request.subtitle_track = Some(current.plan.subtitle.and_then(|id| i32::try_from(id).ok()).unwrap_or(-1));
-        }
-    }
-    let mut pending = build(&pool, &session, request, Some(input.part_position_ms), consecutive, None).await?;
+    let mut pending = build(
+        &pool,
+        &session,
+        request,
+        Some(input.part_position_ms),
+        consecutive,
+        None,
+    )
+    .await?;
     (pending.state.audio_track, pending.state.subtitle_track) = requested;
     pending.staging_from = Some((id, current.snapshot));
-    Ok((StatusCode::CREATED, Json(pending.start(&pool, &session, None).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(pending.start(&pool, &session, None).await?),
+    ))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -329,7 +386,7 @@ async fn switch_tracks(
     let current = active(&pool, &session, id).await?;
     discard(id);
     let consecutive = current.state.consecutive;
-    let mut request = current.state.0.replay();
+    let mut request = current.state.replay();
     request.profile.allow_quality_fallback = true;
     if current.plan.reasons.iter().any(|r| r == "decoder_failed") {
         request.profile.compatible_stream();
@@ -351,25 +408,33 @@ async fn switch_tracks(
         && !tracks::needs_vtt(&current.plan)
         && !tracks::needs_vtt(&plan);
     let (choices, replacement) = if reused {
-        let stored = stored_plan(&plan, Some(&pending.state))?;
-        sqlx::query(
-            "UPDATE playback p SET plan=CASE WHEN p.plan#>'{_intent,last_observed_at}' IS NULL THEN $1::jsonb
-                ELSE jsonb_set($1::jsonb,'{_intent,last_observed_at}',p.plan#>'{_intent,last_observed_at}') END
-             FROM file_ticket t,library_file f,library_access a
-            WHERE p.id=$2 AND p.ticket=t.digest AND t.session_digest=$3 AND t.expires_at>now()
-              AND t.file_id=f.id AND f.stamp=t.stamp AND NOT f.retired AND f.missing_since IS NULL
-              AND f.library_id=a.library_id AND a.account_id=$4 AND p.plan->'_intent'=$5 RETURNING p.id",
+        let snapshot = current.snapshot;
+        let _mutation = snapshot.runtime.mutation.lock().await;
+        snapshot.current(id)?;
+        let mut tx = pool.begin().await?;
+        let file: Uuid = sqlx::query_scalar(files::active_ticket!("SELECT f.id",
+            "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.last_observed_at IS NOT DISTINCT FROM $4
+             AND p.mode='direct' AND p.file_stamp=$5 FOR UPDATE OF p"))
+            .bind(id).bind(session.id).bind(&session.digest).bind(snapshot.observed).bind(&pending.prepared.stamp)
+            .fetch_optional(&mut *tx).await?.ok_or_else(playback_changed)?;
+        let selected = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>, Option<String>)>(
+            "SELECT au.id,sub.id,sub.codec FROM library_files f
+             LEFT JOIN file_streams au ON au.file_id=f.id AND au.kind='audio' AND au.source='embedded' AND au.stream_index=$2
+             LEFT JOIN file_streams sub ON sub.file_id=f.id AND sub.kind='subtitle' AND sub.source='embedded' AND sub.stream_index=$3
+             WHERE f.id=$1 AND ($2::integer IS NULL OR au.id IS NOT NULL) AND ($3::integer IS NULL OR sub.id IS NOT NULL)",
         )
-        .bind(DbJson(stored))
-        .bind(id)
-        .bind(&session.digest)
-        .bind(session.user)
-        .bind(current.snapshot)
-        .fetch_optional(&pool)
-        .await?.ok_or_else(|| conflict("playback_changed"))?;
+        .bind(file).bind(plan.audio.map(|index| index as i32)).bind(plan.subtitle.map(|index| index as i32))
+        .fetch_optional(&mut *tx).await?.ok_or_else(playback_changed)?;
+        sqlx::query("UPDATE playback_sessions SET audio_stream_id=$2,subtitle_stream_id=$3,subtitle_codec=$4,audio_codec=$5 WHERE id=$1")
+            .bind(id).bind(selected.0).bind(selected.1).bind(selected.2).bind(&plan.audio_codec)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        live::revise(id, &snapshot.runtime, plan.clone(), pending.state);
         (pending.choices, None)
     } else {
-        let replacement = pending.start(&pool, &session, Some((id, current.snapshot))).await?;
+        let replacement = pending
+            .start(&pool, &session, Some((id, current.snapshot)))
+            .await?;
         (replacement.choices.clone(), Some(replacement))
     };
     Ok(Json(Switched {

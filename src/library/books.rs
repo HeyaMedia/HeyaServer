@@ -2,13 +2,15 @@
 mod mapping;
 pub(super) use mapping::Evidence;
 
-use std::{collections::HashMap, fs::File, io::Read, path::Path};
+use std::{collections::HashMap, io::Read};
 
 use anyhow::{Context, Result, ensure};
 use percent_encoding::percent_decode_str;
 use roxmltree::{Document, Node};
 use serde_json::{Value, json};
 use zip::ZipArchive;
+
+use super::volume::{self, Blocking};
 
 const XML_LIMIT: u64 = 4 << 20;
 const MAX_ENTRIES: usize = 20_000;
@@ -41,7 +43,7 @@ fn values(doc: &Document<'_>, name: &str) -> Vec<String> {
         .collect()
 }
 
-fn member(archive: &mut ZipArchive<File>, name: &str) -> Result<String> {
+fn member(archive: &mut ZipArchive<Blocking>, name: &str) -> Result<String> {
     let entry = archive.by_name(name)?;
     ensure!(
         entry.size() <= XML_LIMIT && entry.enclosed_name().is_some(),
@@ -84,7 +86,7 @@ fn resource_path(base: &str, href: &str) -> Result<String> {
 // The native reader weighs each word by its Unicode length plus a space.
 // Stop counting at the archive budget. A readable book can still have
 // sections with unknown weights, malformed markup or only illustrations.
-fn weight(archive: &mut ZipArchive<File>, href: &str, budget: &mut u64) -> Option<usize> {
+fn weight(archive: &mut ZipArchive<Blocking>, href: &str, budget: &mut u64) -> Option<usize> {
     let file = archive.by_name(href).ok()?;
     let size = file.size();
     if file.enclosed_name().is_none() || size > XML_LIMIT || size > *budget {
@@ -109,7 +111,7 @@ fn weight(archive: &mut ZipArchive<File>, href: &str, budget: &mut u64) -> Optio
     )
 }
 
-fn epub(archive: &mut ZipArchive<File>) -> Result<Value> {
+fn epub(archive: &mut ZipArchive<Blocking>) -> Result<Value> {
     let container = member(archive, "META-INF/container.xml")?;
     let doc = xml(&container)?;
     let opf = doc
@@ -183,6 +185,7 @@ fn epub(archive: &mut ZipArchive<File>) -> Result<Value> {
         "title":text(&doc,"title"),"author":text(&doc,"creator"),"language":text(&doc,"language"),
         "identifier":text(&doc,"identifier"),"publisher":text(&doc,"publisher"),"date":text(&doc,"date"),
         "identifiers":values(&doc,"identifier"),"authors":values(&doc,"creator"),
+        "description":text(&doc,"description"),"subject":text(&doc,"subject"),
         "sections":sections,"spine":reading_order,"fixed_layout":fixed,"direction":spine.attribute("page-progression-direction"),
         "encrypted":encrypted,"reader":(!encrypted).then_some("epub")}),
     )
@@ -201,7 +204,7 @@ fn image(name: &str) -> bool {
         )
 }
 
-fn comic(archive: &mut ZipArchive<File>) -> Result<Value> {
+fn comic(archive: &mut ZipArchive<Blocking>) -> Result<Value> {
     let mut names: Vec<_> = archive
         .file_names()
         .filter(|s| image(s))
@@ -247,6 +250,8 @@ fn comic(archive: &mut ZipArchive<File>) -> Result<Value> {
             ("LanguageISO", "language"),
             ("Manga", "manga"),
             ("Publisher", "publisher"),
+            ("Summary", "description"),
+            ("Genre", "subject"),
             ("GTIN", "identifier"),
         ] {
             if let Some(s) = text(&doc, field) {
@@ -257,8 +262,8 @@ fn comic(archive: &mut ZipArchive<File>) -> Result<Value> {
     Ok(data)
 }
 
-fn pdf(path: &Path) -> Result<Value> {
-    let doc = lopdf::Document::load(path)?;
+fn pdf(file: Blocking) -> Result<Value> {
+    let doc = lopdf::Document::load_from(file)?;
     if doc.is_encrypted() {
         return Ok(json!({"format":"pdf","encrypted":true,"reader":null}));
     }
@@ -276,6 +281,9 @@ fn pdf(path: &Path) -> Result<Value> {
             ("Title", "title"),
             ("Author", "author"),
             ("Subject", "subject"),
+            ("ISBN", "identifier"),
+            ("Publisher", "publisher"),
+            ("Description", "description"),
             ("Creator", "creator"),
         ] {
             if let Ok(s) = info
@@ -303,14 +311,14 @@ fn pdf(path: &Path) -> Result<Value> {
     Ok(data)
 }
 
-fn inspect(path: &Path, ext: &str, size: i64) -> Result<Value> {
+fn inspect(file: Blocking, ext: &str, size: i64) -> Result<Value> {
     match ext {
         "pdf" => {
             ensure!(size <= 256 << 20, "PDF over inspection limit");
-            pdf(path)
+            pdf(file)
         }
         "epub" | "cbz" => {
-            let mut archive = ZipArchive::new(File::open(path)?)?;
+            let mut archive = ZipArchive::new(file)?;
             ensure!(archive.len() <= MAX_ENTRIES, "too many members");
             if ext == "epub" {
                 epub(&mut archive)
@@ -320,9 +328,7 @@ fn inspect(path: &Path, ext: &str, size: i64) -> Result<Value> {
         }
         "txt" | "fb2" => {
             let mut content = String::new();
-            File::open(path)?
-                .take(16 << 20)
-                .read_to_string(&mut content)?;
+            file.take(16 << 20).read_to_string(&mut content)?;
             ensure!(size <= 16 << 20 && !content.contains('\0'), "invalid text");
             if ext == "txt" {
                 return Ok(
@@ -343,12 +349,13 @@ fn inspect(path: &Path, ext: &str, size: i64) -> Result<Value> {
             Ok(
                 json!({"format":"fb2","reader":null,"title":text(&doc,"book-title"),"author":author,
                 "identifier":text(&doc,"isbn"),"publisher":text(&doc,"publisher"),"year":text(&doc,"year"),
+                "description":text(&doc,"annotation"),"subject":text(&doc,"genre"),
                 "language":text(&doc,"lang"),"sections":doc.descendants().filter(|n|n.has_tag_name("section")).count()}),
             )
         }
         "mobi" | "azw3" => {
             let mut bytes = Vec::new();
-            File::open(path)?.take(XML_LIMIT).read_to_end(&mut bytes)?;
+            file.take(XML_LIMIT).read_to_end(&mut bytes)?;
             ensure!(bytes.get(60..68) == Some(b"BOOKMOBI"), "invalid MOBI");
             let number = |pos: usize| -> Option<usize> {
                 Some(u32::from_be_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize)
@@ -390,33 +397,48 @@ fn describe(mut probe: Value, size: i64) -> Value {
     probe
 }
 
-pub async fn read(path: &Path, size: i64) -> Result<Value> {
-    let ext = path
+pub async fn read(file: &volume::File, size: i64) -> Result<Value> {
+    let ext = file
+        .target()
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let path = path.to_owned();
     if matches!(ext.as_str(), "cbr" | "cb7" | "cbt") {
+        // RAR and 7z listings need a seekable file. bsdtar cannot read a URL.
+        let volume::MediaInput::Path(path) = file.input().await? else {
+            anyhow::bail!("RAR, 7z and tar comics need local storage");
+        };
         let mut cmd = tokio::process::Command::new("bsdtar");
         cmd.arg("-tf").arg(&path);
         let Some(list) = super::probe::output(cmd, 4 << 20).await? else {
-            return Ok(describe(json!({"format":ext,"error":"invalid_comic"}), size));
+            return Ok(describe(
+                json!({"format":ext,"error":"invalid_comic"}),
+                size,
+            ));
         };
         let pages = String::from_utf8_lossy(&list)
             .lines()
             .filter(|s| image(s))
             .count();
         if pages == 0 || pages > MAX_ENTRIES {
-            return Ok(describe(json!({"format":ext,"error":"invalid_comic"}), size));
+            return Ok(describe(
+                json!({"format":ext,"error":"invalid_comic"}),
+                size,
+            ));
         }
-        return Ok(describe(json!({"format":ext,"pages":pages,"reader":null}), size));
+        return Ok(describe(
+            json!({"format":ext,"pages":pages,"reader":null}),
+            size,
+        ));
     }
+    // An offline drive is a scan failure. Corrupt document data is a file result.
+    let reader = file.blocking().await?;
     tokio::task::spawn_blocking(move || {
-        // An offline drive is a scan failure. Corrupt document data is a file result.
-        File::open(&path)?;
-        let probe = inspect(&path, &ext, size)
-            .unwrap_or_else(|_| json!({"format":ext,"error":"invalid_document"}));
+        let probe = match inspect(reader, &ext, size) {
+            Err(error) if volume::unreachable(&error) => return Err(error),
+            probe => probe.unwrap_or_else(|_| json!({"format":ext,"error":"invalid_document"})),
+        };
         Ok(describe(probe, size))
     })
     .await?

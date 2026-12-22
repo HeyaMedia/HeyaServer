@@ -45,7 +45,7 @@ impl DashboardGroup {
     fn roots(self) -> &'static [&'static str] {
         match self {
             Self::Movies => &["movie"],
-            Self::Tv => &["tv", "anime"],
+            Self::Tv => &["series"],
             Self::Books => &["book"],
         }
     }
@@ -93,6 +93,7 @@ struct DashboardSummary {
 
 #[derive(Serialize, JsonSchema)]
 struct Roulette {
+    #[schemars(extend("const" = "shuffle"))]
     view: &'static str,
     filter: &'static str,
     group: DashboardGroup,
@@ -102,6 +103,7 @@ struct Roulette {
 
 #[derive(Serialize, JsonSchema)]
 struct Destination {
+    #[schemars(extend("enum" = ["library", "saved"]))]
     view: &'static str,
     group: &'static str,
     sort: &'static str,
@@ -166,23 +168,22 @@ async fn saved_shelf(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<(i64, Vec<Uuid>)> {
-    let rows = sqlx::query_as::<_, (Uuid, i64)>(
-        "SELECT b.id,count(*) OVER () FROM browse_item b
-         WHERE b.library_id=ANY($1) AND b.kind=ANY($2) AND EXISTS(
-             SELECT FROM profile_entry u WHERE u.account_id=$3 AND u.section='saved' AND u.item_id=b.id)
-         ORDER BY b.added_at DESC,b.id DESC LIMIT $4 OFFSET $5",
+    sqlx::query_as(
+        "WITH kept AS NOT MATERIALIZED (
+            SELECT b.id,b.added_at FROM entities b
+            WHERE b.available AND b.library_id=ANY($1) AND b.kind=ANY($2) AND EXISTS(
+                SELECT FROM lists l JOIN list_items m ON m.list_id=l.id
+                WHERE l.account_id=$3 AND l.type='saved' AND m.entity_id=b.id)
+         ) SELECT count(*),ARRAY(SELECT id FROM kept ORDER BY added_at DESC,id DESC LIMIT $4 OFFSET $5)
+         FROM kept",
     )
     .bind(libs)
     .bind(roots)
     .bind(user)
     .bind(limit)
     .bind(offset)
-    .fetch_all(pool)
-    .await?;
-    Ok((
-        rows.first().map_or(0, |r| r.1),
-        rows.into_iter().map(|r| r.0).collect(),
-    ))
+    .fetch_one(pool)
+    .await
 }
 
 /// The newest roots, for Recently added and Audiobooks.
@@ -194,7 +195,7 @@ async fn recent_shelf(
     limit: i64,
 ) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
-        "SELECT id FROM browse_item WHERE library_id=ANY($1) AND kind=ANY($2)
+        "SELECT id FROM entities WHERE available AND library_id=ANY($1) AND kind=ANY($2)
          ORDER BY added_at DESC,id DESC LIMIT $3 OFFSET $4",
     )
     .bind(libs)
@@ -213,8 +214,8 @@ async fn library_shelves(
     limit: i64,
 ) -> sqlx::Result<Vec<Vec<Uuid>>> {
     sqlx::query_scalar(
-        "SELECT ARRAY(SELECT b.id FROM browse_item b WHERE b.library_id=l.id
-         AND b.kind IN ('movie','tv','anime','book','audiobook')
+        "SELECT ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=l.id
+         AND b.kind IN ('movie','series','book','audiobook')
          ORDER BY b.added_at DESC,b.id DESC LIMIT $2 OFFSET $3)
          FROM unnest($1::uuid[]) WITH ORDINALITY l(id,n) ORDER BY n",
     )
@@ -234,11 +235,11 @@ async fn collection_shelf(
     limit: i64,
 ) -> sqlx::Result<(i64, Vec<CollectionRow>)> {
     let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(
-        "SELECT collection_id,min(collection_name),count(*),
-         (array_agg(id ORDER BY year NULLS LAST,id))[1],count(*) OVER ()
-         FROM browse_item WHERE library_id=ANY($1) AND kind=ANY($2)
-           AND collection_id IS NOT NULL AND collection_name IS NOT NULL
-         GROUP BY collection_id ORDER BY count(*) DESC,min(collection_name),collection_id LIMIT $3 OFFSET $4")
+        concat!("SELECT coalesce(l.collection_key,l.id::text),l.name,count(DISTINCT b.id),
+         (array_agg(b.id ORDER BY ", effective_year!("b"), " NULLS LAST,b.id))[1],count(*) OVER ()
+         FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
+         WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)
+         GROUP BY l.id ORDER BY count(DISTINCT b.id) DESC,l.name,l.id LIMIT $3 OFFSET $4"))
     .bind(libs).bind(roots).bind(limit).bind(offset).fetch_all(pool).await?;
     let total = rows.first().map_or(0, |r| r.4);
     Ok((
@@ -257,8 +258,8 @@ pub(super) async fn libraries(
     let group = DashboardGroup::read(f)?;
     Ok(sqlx::query_as(
         "SELECT l.id,l.name,l.kind,count(b.id) AS roots FROM library_access g
-         JOIN library l ON l.id=g.library_id
-         LEFT JOIN browse_item b ON b.library_id=l.id AND b.parent_id IS NULL
+         JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
+         LEFT JOIN entities b ON b.library_id=l.id AND b.parent_id IS NULL AND b.available
          WHERE g.account_id=$1 AND l.kind=ANY($2) GROUP BY l.id ORDER BY lower(l.name),l.id",
     )
     .bind(user)
@@ -267,6 +268,12 @@ pub(super) async fn libraries(
     .await?)
 }
 
+/// The most titles one spin returns: enough to fill the client's reel.
+const ROULETTE_REEL: u32 = 30;
+
+/// Random unstarted titles, one by default or up to a reel's worth. A genre, a
+/// decade, a lowest rating and a longest movie runtime narrow the draw. Filter
+/// `unwatched_everyone` leaves out titles any account has started.
 pub(super) async fn roulette(
     pool: &PgPool,
     user: Uuid,
@@ -274,16 +281,37 @@ pub(super) async fn roulette(
     f: &Browse,
 ) -> Result<Vec<Uuid>, ApiError> {
     let group = DashboardGroup::read(f)?;
-    if f.offset != 0 || f.limit.is_some_and(|n| n != 1) {
+    let limit = f.limit.unwrap_or(1);
+    if f.offset != 0
+        || !(1..=ROULETTE_REEL).contains(&limit)
+        || f.min_rating.is_some_and(|rating| rating > 100)
+        || f.genre
+            .as_deref()
+            .is_some_and(|g| g.is_empty() || g.len() > 256)
+    {
         return Err(invalid());
     }
     Ok(sqlx::query_scalar(concat!(
         include_str!("unstarted.sql"),
-        " SELECT id FROM candidates ORDER BY random() LIMIT 1"
+        " SELECT c.id FROM candidates c JOIN entities b ON b.id=c.id
+          WHERE ($4::text IS NULL OR EXISTS(SELECT FROM entities_details d
+                  WHERE d.entity_id=b.id AND d.key='genre' AND octet_length(d.value)<=2500
+                    AND d.value=$4))
+            AND ($5::integer IS NULL OR (",
+        effective_year!("b"),
+        "/10*10)=$5)
+            AND ($6::real IS NULL OR b.rating>=$6)
+            AND ($7::bigint IS NULL OR b.kind<>'movie' OR b.duration_ms<=$7)
+          ORDER BY random() LIMIT $8"
     ))
-    .bind(user)
+    .bind((f.filter.as_deref() != Some("unwatched_everyone")).then_some(user))
     .bind(libs)
     .bind(group.roots())
+    .bind(f.genre.as_deref())
+    .bind(f.decade)
+    .bind(f.min_rating.map(f32::from))
+    .bind(f.max_minutes.map(|minutes| i64::from(minutes) * 60_000))
+    .bind(i64::from(limit))
     .fetch_all(pool)
     .await?)
 }
@@ -307,15 +335,16 @@ async fn picks(
 ) -> sqlx::Result<Picks> {
     sqlx::query_as(concat!(include_str!("unstarted.sql"),
         ", recent AS (
-            SELECT b.genres FROM activity a JOIN browse_item b USING(id)
-            WHERE b.library_id=ANY($2) AND b.kind=ANY($3)
-            ORDER BY a.touched DESC,b.id LIMIT 40
+            SELECT b.id FROM activity a JOIN entities b USING(id)
+            WHERE b.available AND b.library_id=ANY($2) AND b.kind=ANY($3)
+            ORDER BY a.touched DESC NULLS LAST,b.id LIMIT 40
          ), interests AS (
-            SELECT genre FROM recent CROSS JOIN LATERAL unnest(genres) genre
-            GROUP BY genre ORDER BY count(*) DESC,genre LIMIT 5
+            SELECT d.value FROM recent r JOIN entities_details d ON d.entity_id=r.id AND d.key='genre'
+            GROUP BY d.value ORDER BY count(*) DESC,d.value LIMIT 5
          ), ranked AS (
-            SELECT id,rating,added_at,genres && ARRAY(SELECT genre FROM interests) AS genre_match
-            FROM candidates
+            SELECT id,rating,added_at,EXISTS (SELECT FROM entities_details d
+                WHERE d.entity_id=candidates.id AND d.key='genre' AND d.value IN (SELECT value FROM interests)
+            ) AS genre_match FROM candidates
          ), stats AS (
             SELECT count(*) AS eligible, count(*) FILTER(WHERE genre_match) matches,count(rating) rated, coalesce(bool_or(genre_match),false) AS personalized FROM ranked
          )
@@ -429,18 +458,13 @@ impl Page {
             sections: Vec::new(),
             collections: Vec::new(),
         };
-        let totals: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT kind,count(*) FROM browse_item WHERE library_id=ANY($1) GROUP BY kind",
-        )
-        .bind(libs)
-        .fetch_all(pool)
-        .await?;
-        self.totals.extend(totals);
-        dashboard.summary.titles = group
-            .roots()
-            .iter()
-            .filter_map(|k| self.totals.get(*k))
-            .sum();
+        self.totals.extend(catalog_totals(pool, libs).await?);
+        let title_kinds: &[&str] = if group == DashboardGroup::Tv {
+            &["tv", "anime"]
+        } else {
+            group.roots()
+        };
+        dashboard.summary.titles = title_kinds.iter().filter_map(|k| self.totals.get(*k)).sum();
         dashboard.summary.episodes = self.totals.get("episode").copied().unwrap_or_default();
         dashboard.summary.audiobooks = self.totals.get("audiobook").copied().unwrap_or_default();
         if dashboard.summary.titles + dashboard.summary.audiobooks == 0 {
@@ -594,7 +618,7 @@ impl Page {
                 }
                 "recent" | "audiobooks" => (
                     sqlx::query_scalar(
-                        "SELECT count(*) FROM browse_item WHERE library_id=ANY($1) AND kind=ANY($2)",
+                        "SELECT count(*) FROM entities WHERE available AND library_id=ANY($1) AND kind=ANY($2)",
                     )
                     .bind(libs)
                     .bind(roots)
@@ -613,7 +637,7 @@ impl Page {
                     (total, ids)
                 }
                 _ => {
-                    // A library row exists only beside its group's other libraries.
+                    // A library row names a library of the group inside the request's scope.
                     let library = id
                         .strip_prefix("library-")
                         .and_then(|key| Uuid::parse_str(key).ok())

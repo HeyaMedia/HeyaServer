@@ -9,7 +9,6 @@ use super::{ApiError, VERSION, hidden};
 
 const DIMENSIONS: usize = 1280;
 const SHORTLIST: i64 = 512;
-const BUCKET_LIMIT: i64 = 128;
 const SEED_SAMPLES: i64 = 48;
 const GROUP_LIMIT: usize = 32;
 const GROUP_SAMPLES: i64 = 12;
@@ -30,9 +29,10 @@ pub(super) struct Seed {
 
 pub(super) async fn seed(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Result<Seed, ApiError> {
     let (kind, library): (String, Uuid) = sqlx::query_as(
-        "SELECT i.kind, i.library_id FROM media_item i
-         JOIN library_access a USING (library_id) JOIN library l ON l.id = i.library_id
-         WHERE i.id = $1 AND a.account_id = $2 AND i.available AND l.kind = 'music'",
+        "SELECT i.kind, i.library_id FROM entities i
+         JOIN library_access a USING (library_id) JOIN libraries l ON l.id = i.library_id
+         WHERE i.id = $1 AND a.account_id = $2 AND i.available AND l.kind = 'music'
+           AND l.removed_at IS NULL",
     )
     .bind(id)
     .bind(user)
@@ -72,12 +72,15 @@ async fn centers(
                 $tracks,
                 ") t
                  CROSS JOIN LATERAL (
-                     SELECT p.stamp, p.embedding FROM media_source s
-                     JOIN library_file f ON f.id = s.file_id
-                     JOIN sonic_profile p ON p.stamp = f.stamp AND p.version = $3
-                     WHERE s.item_id = t.id AND f.library_id = g.library_id AND p.embedding IS NOT NULL
-                         AND sonic_indexable(f.class, f.missing_since, f.retired, f.probe)
-                     ORDER BY s.position, f.id LIMIT 1
+                     SELECT f.content_stamp AS stamp, p.embedding FROM entity_files s
+                     JOIN library_files f ON f.id = s.file_id
+                     JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = g.library_id
+                     JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $3
+                     WHERE s.entity_id = t.id AND p.embedding IS NOT NULL
+                       AND f.class = 'primary' AND f.status = 'ok'
+                       AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
+                       AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
+                     ORDER BY s.part_number, f.id LIMIT 1
                  ) p LIMIT $4) p"
             )
         };
@@ -85,20 +88,21 @@ async fn centers(
     let query = match kind {
         Kind::Track => seed_tracks!("SELECT g.id"),
         Kind::Album => seed_tracks!(
-            "SELECT id FROM media_item
-             WHERE library_id = g.library_id AND parent_id = g.id AND kind = 'track' AND available
-             ORDER BY number, title LIMIT 256"
+            "SELECT e.id FROM entities e JOIN music_tracks t ON t.id = e.id
+             WHERE e.library_id = g.library_id AND e.parent_id = g.id AND e.available
+             ORDER BY t.disc_number, t.track_number, e.sort_title, e.id LIMIT 256"
         ),
         Kind::Artist => seed_tracks!(
             "SELECT t.id FROM (
-                 SELECT id FROM media_item
+                 SELECT id FROM entities
                  WHERE library_id = g.library_id AND parent_id = g.id AND kind = 'album' AND available
-                 ORDER BY number, title LIMIT 64
+                 ORDER BY release_date, sort_title, id LIMIT 64
              ) a CROSS JOIN LATERAL (
-                 SELECT id, number FROM media_item
-                 WHERE library_id = g.library_id AND parent_id = a.id AND kind = 'track' AND available
-                 ORDER BY number, title LIMIT 8
-             ) t ORDER BY t.number, a.id, t.id LIMIT 256"
+                 SELECT e.id, m.disc_number, m.track_number FROM entities e
+                 JOIN music_tracks m ON m.id = e.id
+                 WHERE e.library_id = g.library_id AND e.parent_id = a.id AND e.available
+                 ORDER BY m.disc_number, m.track_number, e.sort_title, e.id LIMIT 8
+             ) t ORDER BY t.disc_number, t.track_number, a.id, t.id LIMIT 256"
         ),
     };
     let profiles: Vec<(Uuid, String, Vec<f32>)> = sqlx::query_as(query)
@@ -135,73 +139,71 @@ pub(super) struct Neighbor {
     pub approximate: bool,
 }
 
-/// Retrieve indexed candidates inside each granted library. Fetch full vectors
-/// only for the final shortlist. Small catalogs can rank every available stamp.
+/// Resolve grant-scoped candidates before retrieving full vectors. Small catalogs
+/// use exact scoring and large catalogs use indexed projection bands.
 pub(super) async fn neighbors(
     conn: &mut PgConnection,
     user: Uuid,
     vector: &[f32],
 ) -> Result<Vec<Neighbor>, ApiError> {
+    let exact = crate::sonic::projection::bands(vector);
+    let probes = crate::sonic::projection::probes(&exact);
     Ok(sqlx::query_as(
-        "WITH grants AS MATERIALIZED (
-             SELECT a.library_id FROM library_access a JOIN library l ON l.id = a.library_id
-             WHERE a.account_id = $1 AND l.kind = 'music'
+        "WITH disliked AS MATERIALIZED (
+             SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
+             WHERE l.account_id = $1 AND l.type = 'disliked'
+         ), playable AS NOT MATERIALIZED (
+             SELECT p.file_id, r.library_id, f.content_stamp AS stamp, p.projection_bands
+             FROM sonic_analysis p JOIN library_files f ON f.id = p.file_id
+             JOIN library_paths r ON r.id = f.library_path_id
+             JOIN libraries l ON l.id = r.library_id AND l.kind = 'music' AND l.removed_at IS NULL
+             JOIN library_access g ON g.library_id = r.library_id AND g.account_id = $1
+             WHERE p.model_version = $2 AND p.embedding IS NOT NULL
+               AND f.class = 'primary' AND f.status = 'ok'
+               AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
+               AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
+               AND EXISTS (
+                   SELECT FROM entity_files m JOIN entities t ON t.id = m.entity_id
+                   WHERE m.file_id = f.id AND t.library_id = r.library_id AND t.available AND t.kind = 'track'
+                     AND NOT EXISTS (SELECT FROM disliked d WHERE d.entity_id = t.id)
+               )
          ), small AS MATERIALIZED (
-             SELECT g.library_id, s.stamp FROM grants g
-             CROSS JOIN LATERAL (
-                 SELECT stamp FROM sonic_search
-                 WHERE library_id = g.library_id AND version = $2 AND band = 1
-                 ORDER BY bucket, stamp LIMIT $4 + 1
-             ) s LIMIT $4 + 1
-         ), probes AS MATERIALIZED (
-             SELECT (((n - 1) % 8) + 1)::smallint AS band, bucket
-             FROM unnest(sonic_bands($3)) WITH ORDINALITY AS b(bucket, n)
-         ), approximate AS (
-             SELECT g.library_id, s.stamp FROM grants g CROSS JOIN probes b
-             CROSS JOIN LATERAL (
-                 SELECT stamp FROM sonic_search
-                 WHERE library_id = g.library_id AND version = $2
-                     AND band = b.band AND bucket = b.bucket
-                 ORDER BY stamp LIMIT $5
-             ) s
-             WHERE (SELECT count(*) FROM small) > $4
-             GROUP BY g.library_id, s.stamp
-             ORDER BY count(*) DESC, s.stamp, g.library_id LIMIT $4
+             SELECT file_id, library_id, stamp FROM playable ORDER BY file_id LIMIT $4 + 1
+         ), indexed AS MATERIALIZED (
+             SELECT file_id, library_id, stamp FROM playable
+             WHERE (SELECT count(*) FROM small) > $4 AND projection_bands && $3::integer[]
+             ORDER BY (SELECT sum(CASE WHEN band = ANY($5::integer[]) THEN 2 ELSE 1 END)
+                       FROM unnest(projection_bands) AS band WHERE band = ANY($3)) DESC, file_id
+             LIMIT $4
          ), shortlist AS MATERIALIZED (
-             SELECT library_id, stamp FROM small WHERE (SELECT count(*) FROM small) <= $4
+             SELECT file_id, library_id, stamp FROM
+                 (SELECT * FROM small ORDER BY file_id LIMIT $4) sample
+             WHERE NOT EXISTS (SELECT FROM indexed)
              UNION ALL
-             SELECT library_id, stamp FROM approximate
+             SELECT * FROM indexed
          )
-         SELECT t.*, s.library_id, p.stamp, p.embedding,
-             (SELECT count(*) FROM small) > $4 AS approximate FROM shortlist s
+         SELECT t.*, s.library_id, s.stamp, p.embedding,
+                (SELECT count(*) FROM small) > $4 AS approximate
+         FROM shortlist s JOIN sonic_analysis p ON p.file_id = s.file_id
          CROSS JOIN LATERAL (
-             SELECT stamp, embedding FROM sonic_profile
-             WHERE stamp = s.stamp AND version = $2 AND embedding IS NOT NULL
-             LIMIT 1
-         ) p
-         CROSS JOIN LATERAL (
-             SELECT i.id, i.title, a.id AS album, a.title AS album_title,
-                 r.id AS artist, r.title AS artist_title
-             FROM library_file f JOIN media_source m ON m.file_id = f.id
-             JOIN media_item i ON i.id = m.item_id AND i.library_id = f.library_id
+             SELECT i.id, i.display_title AS title, a.id AS album, a.display_title AS album_title,
+                    r.id AS artist, r.display_title AS artist_title
+             FROM entity_files m
+             JOIN entities i ON i.id = m.entity_id AND i.library_id = s.library_id
                  AND i.available AND i.kind = 'track'
-             JOIN media_item a ON a.id = i.parent_id AND a.library_id = f.library_id
+             JOIN entities a ON a.id = i.parent_id AND a.library_id = s.library_id
                  AND a.available AND a.kind = 'album'
-             JOIN media_item r ON r.id = a.parent_id AND r.library_id = f.library_id
+             JOIN entities r ON r.id = a.parent_id AND r.library_id = s.library_id
                  AND r.available AND r.kind = 'artist'
-             WHERE f.library_id = s.library_id AND f.stamp = s.stamp
-                 AND f.probe->>'encrypted' IS DISTINCT FROM 'true'
-                 AND NOT EXISTS (SELECT FROM profile_entry e WHERE e.account_id=$1
-                     AND e.section='reactions' AND e.item_id=i.id AND e.value='-1'::jsonb)
-                 AND sonic_indexable(f.class, f.missing_since, f.retired, f.probe)
-             ORDER BY f.id LIMIT 2
+             WHERE m.file_id = s.file_id AND NOT EXISTS (SELECT FROM disliked d WHERE d.entity_id = i.id)
+             ORDER BY i.id LIMIT 2
          ) t",
     )
     .bind(user)
     .bind(VERSION)
-    .bind(vector)
+    .bind(probes)
     .bind(SHORTLIST)
-    .bind(BUCKET_LIMIT)
+    .bind(exact)
     .fetch_all(conn)
     .await?)
 }
@@ -222,7 +224,11 @@ pub(super) async fn similar(
     neighbors: Vec<Neighbor>,
 ) -> Result<Vec<SimilarItem>, ApiError> {
     let approximate = seed.kind != Kind::Track || neighbors.iter().any(|row| row.approximate);
-    let reason = if seed.kind == Kind::Track { "Similar sound" } else { "Similar sound across sampled tracks" };
+    let reason = if seed.kind == Kind::Track {
+        "Similar sound"
+    } else {
+        "Similar sound across sampled tracks"
+    };
     let mut groups = BTreeMap::<_, (_, _, BTreeMap<_, _>)>::new();
     for row in neighbors {
         let (id, title) = match seed.kind {
@@ -244,7 +250,16 @@ pub(super) async fn similar(
         .filter_map(|(id, (title, library, profiles))| {
             let candidate = center(profiles.into_values().map(|vector| (vector, 1.0)))?;
             let score = cosine(vector, &candidate);
-            (score > 0.0).then_some((SimilarItem { id, title, score, approximate, reason }, library))
+            (score > 0.0).then_some((
+                SimilarItem {
+                    id,
+                    title,
+                    score,
+                    approximate,
+                    reason,
+                },
+                library,
+            ))
         })
         .collect();
     let order = |(a, _): &(SimilarItem, _), (b, _): &(SimilarItem, _)| {
@@ -269,10 +284,14 @@ pub(super) async fn similar(
         let mut ids: Vec<_> = matches.iter().map(|(item, _)| item.id).collect();
         ids.push(seed.id);
         let identities: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id, lower(ids->>'musicbrainz') FROM media_item WHERE id=ANY($1)
-             AND ids->>'musicbrainz' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-             AND ids->>'musicbrainz'<>'00000000-0000-0000-0000-000000000000'",
-        ).bind(ids).fetch_all(conn).await?;
+            "SELECT entity_id, lower(value) FROM entities_details
+             WHERE entity_id = ANY($1) AND key = 'musicbrainz' AND ordinal = 0
+               AND value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+               AND value <> '00000000-0000-0000-0000-000000000000'",
+        )
+        .bind(ids)
+        .fetch_all(conn)
+        .await?;
         let by_id: BTreeMap<_, _> = identities.into_iter().collect();
         let mut seen = std::collections::HashSet::new();
         seen.extend(by_id.get(&seed.id));
@@ -284,6 +303,33 @@ pub(super) async fn similar(
         .filter(|item| item.score >= MIN_SIMILARITY)
         .take(20)
         .collect())
+}
+
+/// The songs closest in sound to a track, album or artist, best first.
+pub(in crate::http) async fn sounds_like(
+    pool: &sqlx::PgPool,
+    user: Uuid,
+    id: Uuid,
+    limit: usize,
+) -> Result<Vec<(Uuid, f32)>, ApiError> {
+    let _slot = super::search_slot()?;
+    let mut tx = super::snapshot(pool).await?;
+    let seed = seed(&mut tx, user, id).await?;
+    // A seed that is not analyzed yet matches nothing.
+    let mut found: Vec<_> = match seed_center(&mut tx, &seed).await? {
+        Some(vector) => neighbors(&mut tx, user, &vector)
+            .await?
+            .into_iter()
+            .map(|song| (song.id, cosine(&vector, &song.embedding)))
+            .filter(|(_, score)| *score >= MIN_SIMILARITY)
+            .collect(),
+        None => Vec::new(),
+    };
+    tx.commit().await?;
+    found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    found.dedup_by_key(|(id, _)| *id);
+    found.truncate(limit);
+    Ok(found)
 }
 
 pub(super) fn normalize(mut vector: Vec<f32>) -> Option<Vec<f32>> {

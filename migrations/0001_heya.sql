@@ -1,1474 +1,884 @@
--- Heya media server. River manages its own queue schema.
+-- Heya media server baseline for PostgreSQL 18. River manages its own schema.
 
--- Extensions
-
--- Narrow, indexed projection. Scans, corrections and metadata refreshes update it
--- in their own transaction. No provider JSON or file probes in the search index.
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
-CREATE EXTENSION IF NOT EXISTS unaccent;
+-- Fold titles at publication and the query once per search. Predicates can then
+-- use the trigram index on entities.search_terms without transforming each row.
+CREATE FUNCTION heya_search_fold(input_text text) RETURNS text
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    RETURN regexp_replace(lower(normalize(input_text, NFKD)), U&'[\0300-\036f]', '', 'g');
 
--- Tables
+-- Accounts, access and library roots
 
--- Each service has its own database, including its own River queue.
-CREATE TABLE service_identity (
-    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    service text NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
+CREATE TABLE accounts (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    username text NOT NULL UNIQUE CHECK (length(btrim(username)) BETWEEN 1 AND 100),
+    password_hash text NOT NULL CHECK (password_hash <> ''),
+    is_admin boolean NOT NULL DEFAULT false,
+    disabled boolean NOT NULL DEFAULT false,
+    profile_revision bigint NOT NULL DEFAULT 0 CHECK (profile_revision >= 0)
 );
 
--- One upstream catalogue per Heya installation. Local item IDs and edits
--- never leave this database. Scanning only has to commit an intent.
-CREATE TABLE metadata_item (
-    local_id text PRIMARY KEY CHECK (length(local_id) BETWEEN 1 AND 512),
-    intent uuid NOT NULL UNIQUE,
-    original jsonb NOT NULL,
-    payload jsonb NOT NULL,
-    state text NOT NULL CHECK(state IN ('queued','pending','ready','needs_selection','no_match','failed','deleted')),
-    request_id uuid,
-    outcome jsonb,
-    error_code text,
-    attempts integer NOT NULL DEFAULT 0,
-    due timestamptz NOT NULL DEFAULT now(),
-    entity_id uuid,
+CREATE TABLE account_sessions (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    token_hash bytea NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32),
+    device_name text CHECK (length(btrim(device_name)) BETWEEN 1 AND 80),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    last_seen_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL DEFAULT (now() + interval '30 days'),
+    revoked_at timestamptz,
+    UNIQUE (id, account_id),
+    CHECK (last_seen_at >= created_at AND expires_at > created_at AND revoked_at >= created_at)
+);
+
+CREATE INDEX account_sessions_account ON account_sessions (account_id, last_seen_at DESC);
+CREATE INDEX account_sessions_expiry ON account_sessions (expires_at);
+
+CREATE TABLE config (
+    account_id uuid REFERENCES accounts(id) ON DELETE CASCADE,
+    key text NOT NULL CHECK (octet_length(key) BETWEEN 1 AND 160),
+    value text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE NULLS NOT DISTINCT (account_id, key)
+);
+
+CREATE TABLE libraries (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    name text NOT NULL UNIQUE CHECK (length(btrim(name)) BETWEEN 1 AND 160),
+    kind text NOT NULL CHECK (kind IN ('movies', 'tv', 'anime', 'music', 'books', 'audiobooks')),
+    removed_at timestamptz
+);
+
+CREATE INDEX libraries_purge ON libraries (removed_at, id) WHERE removed_at IS NOT NULL;
+
+CREATE TABLE library_access (
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    library_id uuid NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    PRIMARY KEY (account_id, library_id)
+);
+
+CREATE INDEX library_access_library ON library_access (library_id, account_id);
+
+CREATE TABLE library_paths (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    library_id uuid NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    -- An SMB path is relative to the share. A local path is absolute.
+    path text NOT NULL,
+    UNIQUE (id, library_id)
+);
+
+CREATE INDEX library_paths_library ON library_paths (library_id, id);
+
+CREATE TABLE libraries_config (
+    library_id uuid NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    library_path_id uuid,
+    key text NOT NULL CHECK (octet_length(key) BETWEEN 1 AND 160),
+    value text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE NULLS NOT DISTINCT (library_id, library_path_id, key),
+    FOREIGN KEY (library_path_id, library_id) REFERENCES library_paths (id, library_id) ON DELETE CASCADE,
+    CHECK (CASE
+        WHEN key IN ('share_type', 'smb_host', 'smb_port', 'smb_share',
+                     'smb_credential', 'smb_credential_scheme') THEN library_path_id IS NOT NULL
+        WHEN key IN ('scheduled_scans', 'metadata_lookups') THEN library_path_id IS NULL
+        ELSE true
+    END)
+);
+
+CREATE INDEX libraries_config_path ON libraries_config (library_path_id, library_id);
+
+-- Catalog and file inventory
+
+CREATE TABLE library_files (
+    -- Use the scanner's existing file UUID so chapter lookups keep working.
+    id uuid PRIMARY KEY,
+    library_path_id uuid NOT NULL,
+    path text COLLATE "C" NOT NULL CHECK (
+        octet_length(path) BETWEEN 1 AND 2500 AND left(path, 1) <> '/'
+        AND path !~ '(^|/)[.][.]?(/|$)'
+    ),
+    size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
+    modified_at timestamptz NOT NULL,
+    class text NOT NULL CHECK (class IN ('primary', 'extra', 'sidecar', 'artwork')),
+    status text NOT NULL DEFAULT 'ok' CHECK (status IN ('ok', 'missing', 'error', 'encrypted')),
+    probed_at timestamptz,
+    container text,
+    duration_ms bigint CHECK (duration_ms >= 0),
+    content_stamp text NOT NULL CHECK (content_stamp <> ''),
+    inspection_pending boolean NOT NULL DEFAULT false,
+    rescan_needed boolean NOT NULL DEFAULT false,
+    verification_needed boolean NOT NULL DEFAULT false,
+    retry_count integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+    last_error text,
+    primary_file_id uuid,
+    library_id uuid NOT NULL,
+    primary_scope uuid GENERATED ALWAYS AS (CASE WHEN class = 'primary' THEN library_id END) STORED,
+    UNIQUE (id, library_id),
+    UNIQUE (id, primary_scope),
+    FOREIGN KEY (library_path_id, library_id) REFERENCES library_paths (id, library_id) ON DELETE CASCADE,
+    FOREIGN KEY (primary_file_id, library_id) REFERENCES library_files (id, primary_scope)
+        ON DELETE SET NULL (primary_file_id),
+    CHECK (primary_file_id IS NULL OR (primary_file_id <> id AND class <> 'primary'))
+);
+
+CREATE INDEX library_files_library ON library_files (library_id, id);
+CREATE INDEX library_files_path ON library_files (library_path_id, library_id, id);
+CREATE INDEX library_files_primary ON library_files (primary_file_id, library_id);
+CREATE UNIQUE INDEX library_files_current_path ON library_files (library_path_id, path)
+    WHERE status <> 'missing';
+CREATE INDEX library_files_pending ON library_files (library_path_id, id)
+    WHERE status <> 'missing' AND (inspection_pending OR rescan_needed OR verification_needed);
+
+CREATE TABLE library_files_details (
+    file_id uuid NOT NULL REFERENCES library_files(id) ON DELETE CASCADE,
+    key text NOT NULL CHECK (octet_length(key) BETWEEN 1 AND 160),
+    ordinal integer NOT NULL DEFAULT 0 CHECK (ordinal >= 0),
+    value text NOT NULL,
+    PRIMARY KEY (file_id, key, ordinal)
+);
+
+CREATE TABLE file_streams (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    file_id uuid NOT NULL REFERENCES library_files(id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK (kind IN ('video', 'audio', 'subtitle')),
+    source text NOT NULL DEFAULT 'embedded' CHECK (source IN ('embedded', 'sidecar', 'download')),
+    stream_index integer NOT NULL DEFAULT 0 CHECK (stream_index >= 0),
+    codec text,
     language text,
-    local_edits jsonb NOT NULL DEFAULT '{}',
-    CHECK ((entity_id IS NULL) = (language IS NULL)),
-    identity_rechecks smallint NOT NULL DEFAULT 0 CHECK (identity_rechecks BETWEEN 0 AND 2)
+    title text,
+    channels integer CHECK (channels > 0),
+    width integer CHECK (width > 0),
+    height integer CHECK (height > 0),
+    bitrate_bps bigint CHECK (bitrate_bps >= 0),
+    hdr boolean NOT NULL DEFAULT false,
+    color_transfer text,
+    color_primaries text,
+    is_default boolean NOT NULL DEFAULT false,
+    is_forced boolean NOT NULL DEFAULT false,
+    external_path text CHECK (octet_length(external_path) BETWEEN 1 AND 2500),
+    gapless_delay_samples bigint CHECK (gapless_delay_samples >= 0),
+    gapless_padding_samples bigint CHECK (gapless_padding_samples >= 0),
+    track_gain_db real CHECK (abs(track_gain_db) < 'Infinity'::real),
+    album_gain_db real CHECK (abs(album_gain_db) < 'Infinity'::real),
+    CHECK (CASE WHEN source = 'embedded' THEN external_path IS NULL
+                ELSE kind = 'subtitle' AND external_path IS NOT NULL END),
+    UNIQUE NULLS NOT DISTINCT (file_id, source, stream_index, external_path),
+    UNIQUE (id, file_id, kind)
 );
 
--- This row doubles as a durable, coalescing refresh intent. A feed page can
--- commit before an HTTP read without losing work if the process crashes.
-CREATE TABLE metadata_snapshot (
+CREATE TABLE file_segments (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    file_id uuid NOT NULL REFERENCES library_files(id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK (kind IN ('chapter', 'audiobook_chapter', 'intro', 'credits')),
+    title text,
+    start_ms bigint NOT NULL CHECK (start_ms >= 0),
+    end_ms bigint NOT NULL CHECK (end_ms > start_ms),
+    ordinal integer NOT NULL DEFAULT 0 CHECK (ordinal >= 0),
+    detection_signature text,
+    chapter_ref uuid GENERATED ALWAYS AS (CASE WHEN kind IN ('chapter', 'audiobook_chapter') THEN id END) STORED,
+    CHECK ((kind IN ('intro', 'credits')) = (detection_signature IS NOT NULL)),
+    UNIQUE (file_id, kind, ordinal),
+    UNIQUE (chapter_ref)
+);
+
+CREATE TABLE entities (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    library_id uuid NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+    entity_key text NOT NULL CHECK (octet_length(entity_key) BETWEEN 1 AND 2048),
+    kind text NOT NULL CHECK (kind IN (
+        'movie', 'series', 'season', 'episode', 'artist', 'album', 'track', 'book', 'audiobook'
+    )),
+    parent_id uuid,
+    title text NOT NULL CHECK (btrim(title) <> ''),
+    sort_title text COLLATE "C" NOT NULL CHECK (octet_length(sort_title) BETWEEN 1 AND 2500),
+    display_title text NOT NULL CHECK (btrim(display_title) <> ''),
+    search_terms text NOT NULL DEFAULT '',
+    year integer CHECK (year BETWEEN 1 AND 9999),
+    release_date date,
+    duration_ms bigint CHECK (duration_ms >= 0),
+    rating real CHECK (rating BETWEEN 0 AND 100),
+    critic_rating real CHECK (critic_rating BETWEEN 0 AND 100),
+    audience_rating real CHECK (audience_rating BETWEEN 0 AND 100),
+    added_at timestamptz NOT NULL DEFAULT now(),
+    changed_at timestamptz NOT NULL DEFAULT now(),
+    available boolean NOT NULL DEFAULT true,
+    uhd boolean NOT NULL DEFAULT false,
+    hdr boolean NOT NULL DEFAULT false,
+    lossless boolean NOT NULL DEFAULT false,
+    parent_kind text GENERATED ALWAYS AS (CASE kind
+        WHEN 'season' THEN 'series'
+        WHEN 'episode' THEN 'season'
+        WHEN 'album' THEN 'artist'
+        WHEN 'track' THEN 'album'
+    END) STORED,
+    UNIQUE (library_id, entity_key),
+    UNIQUE (id, parent_id),
+    UNIQUE (id, kind),
+    UNIQUE (id, library_id),
+    UNIQUE (id, library_id, kind),
+    FOREIGN KEY (parent_id, library_id, parent_kind) REFERENCES entities (id, library_id, kind)
+        ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+    CHECK ((parent_id IS NOT NULL) = (kind IN ('season', 'episode', 'album', 'track'))),
+    CHECK (parent_id <> id)
+);
+
+CREATE INDEX entities_parent ON entities (parent_id, kind, id);
+CREATE INDEX entities_parent_scope ON entities (parent_id, library_id, parent_kind);
+CREATE INDEX entities_search ON entities USING gin (search_terms gin_trgm_ops) WHERE available;
+CREATE INDEX entities_sort_title ON entities (library_id, kind, sort_title, id) WHERE available;
+CREATE INDEX entities_sort_year ON entities (library_id, kind, year DESC NULLS LAST, id)
+    WHERE available;
+CREATE INDEX entities_sort_release ON entities (library_id, kind, release_date DESC NULLS LAST, id)
+    WHERE available AND release_date IS NOT NULL;
+CREATE INDEX entities_sort_rating ON entities (library_id, kind, rating DESC NULLS LAST, id)
+    WHERE available AND rating IS NOT NULL;
+CREATE INDEX entities_sort_critic ON entities (library_id, kind, critic_rating DESC NULLS LAST, id)
+    WHERE available AND critic_rating IS NOT NULL;
+CREATE INDEX entities_sort_audience ON entities (library_id, kind, audience_rating DESC NULLS LAST, id)
+    WHERE available AND audience_rating IS NOT NULL;
+CREATE INDEX entities_sort_duration ON entities (library_id, kind, duration_ms DESC NULLS LAST, id)
+    WHERE available AND duration_ms IS NOT NULL;
+CREATE INDEX entities_added ON entities (library_id, kind, added_at DESC, id) WHERE available;
+CREATE INDEX entities_library_recent ON entities (library_id, added_at DESC, id DESC) WHERE available;
+CREATE INDEX entities_changed ON entities (library_id, changed_at DESC, id);
+CREATE INDEX entities_uhd ON entities (library_id, kind, id) WHERE available AND uhd;
+CREATE INDEX entities_hdr ON entities (library_id, kind, id) WHERE available AND hdr;
+CREATE INDEX entities_lossless ON entities (library_id, kind, id) WHERE available AND lossless;
+
+CREATE TABLE entity_files (
     entity_id uuid NOT NULL,
-    language text NOT NULL,
-    actual_language text,
-    revision bigint,
-    edition jsonb,
-    etag text,
-    wanted boolean NOT NULL DEFAULT true,
-    reset_revision boolean NOT NULL DEFAULT false,
-    due timestamptz NOT NULL DEFAULT now(),
-    attempts integer NOT NULL DEFAULT 0,
-    error_code text,
-    checked_at timestamptz,
-    pending_request uuid,
-    PRIMARY KEY (entity_id,language)
+    file_id uuid NOT NULL,
+    part_number integer NOT NULL DEFAULT 1 CHECK (part_number > 0),
+    edition_label text,
+    library_id uuid NOT NULL,
+    PRIMARY KEY (entity_id, file_id),
+    FOREIGN KEY (entity_id, library_id) REFERENCES entities (id, library_id) ON DELETE CASCADE,
+    FOREIGN KEY (file_id, library_id) REFERENCES library_files (id, library_id) ON DELETE CASCADE
+);
+
+CREATE INDEX entity_files_entity_scope ON entity_files (entity_id, library_id);
+CREATE INDEX entity_files_file ON entity_files (file_id, library_id, entity_id);
+CREATE INDEX entity_files_library ON entity_files (library_id, entity_id, file_id);
+
+-- Keep the scope column authoritative without requiring callers to supply it.
+-- Composite foreign keys also protect the link when a referenced row changes.
+CREATE FUNCTION derive_file_library_scope() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_TABLE_NAME = 'library_files' THEN
+        SELECT root.library_id INTO NEW.library_id
+        FROM library_paths AS root WHERE root.id = NEW.library_path_id;
+    ELSE
+        SELECT file.library_id INTO NEW.library_id
+        FROM library_files AS file WHERE file.id = NEW.file_id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER library_files_derive_scope
+    BEFORE INSERT OR UPDATE OF library_path_id, library_id ON library_files
+    FOR EACH ROW EXECUTE FUNCTION derive_file_library_scope();
+
+CREATE TRIGGER entity_files_derive_scope
+    BEFORE INSERT OR UPDATE OF file_id, library_id ON entity_files
+    FOR EACH ROW EXECUTE FUNCTION derive_file_library_scope();
+
+CREATE TABLE entities_details (
+    entity_id uuid NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    key text NOT NULL CHECK (octet_length(key) BETWEEN 1 AND 160),
+    ordinal integer NOT NULL DEFAULT 0 CHECK (ordinal >= 0),
+    value text NOT NULL,
+    PRIMARY KEY (entity_id, key, ordinal)
+);
+
+-- Keep large values in the table. The indexed keys have a maximum of five bytes.
+CREATE INDEX entities_details_lookup ON entities_details (key, value, entity_id)
+    WHERE key IN ('genre', 'tmdb', 'imdb') AND octet_length(value) <= 2500;
+
+CREATE TABLE tv_series (
+    id uuid PRIMARY KEY,
+    anime boolean NOT NULL DEFAULT false,
+    status text,
+    episode_order text,
+    kind text GENERATED ALWAYS AS ('series'::text) STORED,
+    FOREIGN KEY (id, kind) REFERENCES entities (id, kind) ON DELETE CASCADE
+);
+
+CREATE TABLE tv_seasons (
+    id uuid PRIMARY KEY,
+    season_number integer NOT NULL CHECK (season_number >= 0),
+    kind text GENERATED ALWAYS AS ('season'::text) STORED,
+    FOREIGN KEY (id, kind) REFERENCES entities (id, kind) ON DELETE CASCADE
+);
+
+CREATE TABLE tv_episodes (
+    id uuid PRIMARY KEY,
+    episode_number integer NOT NULL CHECK (episode_number >= 0),
+    absolute_number integer CHECK (absolute_number > 0),
+    kind text GENERATED ALWAYS AS ('episode'::text) STORED,
+    FOREIGN KEY (id, kind) REFERENCES entities (id, kind) ON DELETE CASCADE
+);
+
+CREATE TABLE music_artists (
+    id uuid PRIMARY KEY,
+    artist_type text CHECK (artist_type IN ('person', 'group')),
+    kind text GENERATED ALWAYS AS ('artist'::text) STORED,
+    FOREIGN KEY (id, kind) REFERENCES entities (id, kind) ON DELETE CASCADE
+);
+
+CREATE TABLE music_albums (
+    id uuid PRIMARY KEY,
+    release_type text,
+    primary_artist_id uuid NOT NULL REFERENCES music_artists(id) ON DELETE CASCADE,
+    kind text GENERATED ALWAYS AS ('album'::text) STORED,
+    FOREIGN KEY (id, kind) REFERENCES entities (id, kind) ON DELETE CASCADE,
+    FOREIGN KEY (id, primary_artist_id) REFERENCES entities (id, parent_id) DEFERRABLE INITIALLY DEFERRED
+);
+
+CREATE INDEX music_albums_primary_artist ON music_albums (primary_artist_id, id);
+
+CREATE TABLE music_tracks (
+    id uuid PRIMARY KEY,
+    disc_number integer NOT NULL DEFAULT 1 CHECK (disc_number > 0),
+    track_number integer CHECK (track_number > 0),
+    kind text GENERATED ALWAYS AS ('track'::text) STORED,
+    FOREIGN KEY (id, kind) REFERENCES entities (id, kind) ON DELETE CASCADE
+);
+
+CREATE TABLE music_credits (
+    entity_id uuid NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    artist_id uuid NOT NULL REFERENCES music_artists(id) ON DELETE CASCADE,
+    role text NOT NULL CHECK (octet_length(role) BETWEEN 1 AND 160),
+    PRIMARY KEY (entity_id, artist_id, role)
+);
+
+CREATE INDEX music_credits_artist ON music_credits (artist_id, entity_id);
+
+CREATE TABLE people (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    name text NOT NULL CHECK (btrim(name) <> ''),
+    photo text,
+    external_keys text[] NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE credits (
+    entity_id uuid NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    person_id uuid NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    role text NOT NULL CHECK (role IN ('cast', 'crew', 'author', 'narrator')),
+    character text CHECK (octet_length(character) <= 512),
+    job text CHECK (octet_length(job) <= 512),
+    department text CHECK (octet_length(department) <= 512),
+    ordinal integer NOT NULL DEFAULT 0 CHECK (ordinal >= 0),
+    UNIQUE NULLS NOT DISTINCT (entity_id, person_id, role, character, job, department, ordinal)
+);
+
+CREATE INDEX credits_person ON credits (person_id, entity_id);
+
+-- Metadata pointers and local overrides
+
+CREATE TABLE entity_metadata (
+    entity_id uuid PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
+    provider_entity_key uuid,
+    match_state text NOT NULL DEFAULT 'queued' CHECK (
+        match_state IN ('queued', 'pending', 'ready', 'needs_review', 'no_match', 'failed')
+    ),
+    language text,
+    refreshed_at timestamptz,
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_retry_at timestamptz,
+    last_error text,
+    review_choice_key text,
+    dismissed_fingerprint text,
+    season_order text,
+    document_key text,
+    lookup_request_key uuid,
+    refresh_request_key uuid,
+    lookup_retry_key uuid,
+    evidence_fingerprint text,
+    CHECK (match_state <> 'ready' OR provider_entity_key IS NOT NULL),
+    CHECK (document_key IS NULL OR provider_entity_key IS NOT NULL)
+);
+
+CREATE INDEX entity_metadata_provider ON entity_metadata (provider_entity_key, language);
+CREATE INDEX entity_metadata_retry ON entity_metadata (next_retry_at, entity_id)
+    WHERE next_retry_at IS NOT NULL;
+CREATE INDEX entity_metadata_lookup_request ON entity_metadata (lookup_request_key)
+    WHERE lookup_request_key IS NOT NULL;
+CREATE INDEX entity_metadata_refresh_request ON entity_metadata (refresh_request_key)
+    WHERE refresh_request_key IS NOT NULL;
+
+CREATE TABLE entity_overrides (
+    entity_id uuid NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    key text NOT NULL CHECK (octet_length(key) BETWEEN 1 AND 160),
+    value text NOT NULL,
+    PRIMARY KEY (entity_id, key)
 );
 
 CREATE TABLE metadata_sync (
-    singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
-    origin text,
-    private_id uuid,
-    private_after bigint NOT NULL DEFAULT 0,
-    catalog_id uuid,
-    catalog_after bigint NOT NULL DEFAULT 0,
-    next_poll timestamptz NOT NULL DEFAULT now(),
+    feed_key text PRIMARY KEY CHECK (octet_length(feed_key) BETWEEN 1 AND 160),
+    cursor bigint NOT NULL DEFAULT 0 CHECK (cursor >= 0),
     last_sync_at timestamptz,
-    last_error_at timestamptz,
-    last_activity_at timestamptz,
-    last_activity jsonb
+    stream_key uuid
 );
 
--- A null next_run pauses automatic dispatch. Manual runs leave it alone.
-CREATE TABLE task_schedule (
-    name text PRIMARY KEY,
-    expression text NOT NULL,
-    next_run timestamptz
+-- Scan staging. The empty relative path represents the branch fingerprint.
+
+CREATE TABLE scan_checkpoints (
+    library_path_id uuid NOT NULL REFERENCES library_paths(id) ON DELETE CASCADE,
+    branch_path text COLLATE "C" NOT NULL,
+    relative_path text COLLATE "C" NOT NULL,
+    branch_fingerprint text,
+    size_bytes bigint CHECK (size_bytes >= 0),
+    modified_at timestamptz,
+    content_stamp text,
+    skip_reason text,
+    PRIMARY KEY (library_path_id, branch_path, relative_path),
+    CHECK (octet_length(branch_path) + octet_length(relative_path) <= 2500),
+    CHECK (left(branch_path, 1) <> '/' AND branch_path !~ '(^|/)[.][.]?(/|$)'),
+    CHECK (left(relative_path, 1) <> '/' AND relative_path !~ '(^|/)[.][.]?(/|$)'),
+    CHECK (CASE
+        WHEN relative_path = '' THEN branch_fingerprint IS NOT NULL AND skip_reason IS NULL
+            AND size_bytes IS NULL AND modified_at IS NULL AND content_stamp IS NULL
+        WHEN skip_reason IS NOT NULL THEN branch_fingerprint IS NULL
+            AND size_bytes IS NULL AND modified_at IS NULL AND content_stamp IS NULL
+        ELSE branch_fingerprint IS NULL AND size_bytes IS NOT NULL AND modified_at IS NOT NULL
+            AND content_stamp IS NOT NULL
+    END)
 );
 
--- Keep history even after River retires the corresponding jobs.
-CREATE TABLE task_run (
-    job_id bigint PRIMARY KEY,
-    name text NOT NULL REFERENCES task_schedule,
-    queued_at timestamptz NOT NULL DEFAULT now(),
-    started_at timestamptz,
-    finished_at timestamptz,
-    outcome text CHECK (outcome IN ('completed','failed','cancelled','interrupted')),
-    affected bigint
-);
+-- Playback and reading progress
 
-CREATE TABLE library (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    name text NOT NULL UNIQUE CHECK (length(trim(name)) BETWEEN 1 AND 160),
-    kind text NOT NULL CHECK (kind IN ('movies','tv','anime','music','books','audiobooks')),
-    root_path text NOT NULL UNIQUE,
-    link_root text,
-    scanned_at timestamptz,
-    last_report jsonb,
-    watch boolean NOT NULL DEFAULT false,
-    scheduled boolean NOT NULL DEFAULT false,
-    enrich boolean NOT NULL DEFAULT false,
-    upstream boolean NOT NULL DEFAULT false,
-    indexed boolean NOT NULL DEFAULT false,
-    sonic boolean NOT NULL DEFAULT false,
-    sonic_pending boolean NOT NULL DEFAULT false,
-    refresh_metadata boolean NOT NULL DEFAULT false,
-    smb_url text,
-    scan_catalog_dirty boolean NOT NULL DEFAULT false,
-    scan_catalog_changes bigint NOT NULL DEFAULT 0,
-    scan_catalog_window bigint NOT NULL DEFAULT 4096,
-    visibility_revision bigint NOT NULL DEFAULT 0,
-    CONSTRAINT library_smb_settings CHECK (
-        smb_url IS NULL OR (smb_url LIKE 'smb://%' AND link_root IS NULL AND NOT watch)
-    )
-);
-
--- Each visible path has its own identity, even when two links use the same bytes.
-CREATE TABLE library_file (
-    id uuid PRIMARY KEY,
-    library_id uuid NOT NULL REFERENCES library ON DELETE CASCADE,
-    path text NOT NULL CHECK (path <> '' AND left(path, 1) <> '/'),
-    class text NOT NULL,
-    asset text,
-    size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
-    modified_ns bigint NOT NULL,
-    stamp text NOT NULL,
-    revision bytea NOT NULL,
-    probe jsonb,
-    sidecar jsonb,
-    issue text,
-    missing_since timestamptz,
-    retired boolean NOT NULL DEFAULT false,
-    object_key text,
-    companions jsonb NOT NULL DEFAULT '[]',
-    CONSTRAINT library_file_class_check CHECK (class IN ('primary','extra','nfo','plexmatch','artwork','subtitle','lyrics','index'))
-);
-
--- Local observations stay separate from shared catalogue identities and user edits.
--- One file can contain multiple episodes. Film parts and chapters have separate files.
-CREATE TABLE library_entry (
-    file_id uuid PRIMARY KEY REFERENCES library_file ON DELETE CASCADE,
-    title text NOT NULL CHECK (title <> ''),
-    year integer,
-    creator text,
-    album text,
-    artist text,
-    disc integer,
-    track integer,
-    part integer,
-    season integer,
-    episodes integer[] NOT NULL,
-    absolute integer,
-    episode_title text,
-    ids jsonb NOT NULL
-);
-
-CREATE TABLE media_item (
-    id uuid PRIMARY KEY,
-    library_id uuid NOT NULL REFERENCES library ON DELETE CASCADE,
-    key text NOT NULL,
-    kind text NOT NULL,
-    parent_id uuid REFERENCES media_item DEFERRABLE INITIALLY DEFERRED,
-    title text NOT NULL,
-    creator text,
-    year integer,
-    disc integer,
-    number integer,
-    ids jsonb NOT NULL,
-    available boolean NOT NULL DEFAULT true,
-    absolute integer,
-    UNIQUE (library_id,key)
-);
-
-CREATE TABLE media_source (
-    item_id uuid NOT NULL REFERENCES media_item ON DELETE CASCADE,
-    file_id uuid NOT NULL REFERENCES library_file ON DELETE CASCADE,
-    position integer NOT NULL,
-    PRIMARY KEY (item_id,file_id)
-);
-
-CREATE TABLE account (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    username text UNIQUE NOT NULL CHECK (length(username) BETWEEN 1 AND 100),
-    password_hash text NOT NULL,
-    enabled boolean NOT NULL DEFAULT true,
-    is_admin boolean NOT NULL DEFAULT false
-);
-
-CREATE TABLE library_access (
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    library_id uuid NOT NULL REFERENCES library ON DELETE CASCADE,
-    PRIMARY KEY (account_id,library_id)
-);
-
-CREATE TABLE login_session (
-    digest bytea PRIMARY KEY,
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    expires_at timestamptz NOT NULL DEFAULT now() + interval '30 days',
-    id uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
-    created_at timestamptz NOT NULL DEFAULT now(),
-    client_name text CHECK (length(client_name) BETWEEN 1 AND 80)
-);
-
-CREATE TABLE file_ticket (
-    digest bytea PRIMARY KEY,
-    session_digest bytea NOT NULL REFERENCES login_session ON DELETE CASCADE,
-    file_id uuid NOT NULL REFERENCES library_file ON DELETE CASCADE,
-    stamp text NOT NULL,
-    expires_at timestamptz NOT NULL DEFAULT now() + interval '4 hours'
-);
-
-CREATE TABLE media_progress (
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    item_id uuid NOT NULL REFERENCES media_item ON DELETE CASCADE,
-    position bigint NOT NULL CHECK (position >= 0),
-    unit text NOT NULL CHECK (unit IN ('ms','page','chapter','character')),
-    finished boolean NOT NULL,
-    updated_at timestamptz NOT NULL DEFAULT now(),
+CREATE TABLE entity_progress (
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    entity_id uuid NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    position bigint NOT NULL DEFAULT 0 CHECK (position >= 0),
+    position_unit text NOT NULL CHECK (position_unit IN ('ms', 'page', 'percent')),
+    finished boolean NOT NULL DEFAULT false,
+    play_count integer NOT NULL DEFAULT 0 CHECK (play_count >= 0),
+    last_played_at timestamptz,
+    preferred_file_id uuid,
     continue_hidden boolean NOT NULL DEFAULT false,
-    shelf_changed_at timestamptz NOT NULL DEFAULT now(),
-    -- Older clients keep using position and unit without a locator.
-    reading_state jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(reading_state) = 'object'),
-    PRIMARY KEY (account_id,item_id)
-);
-
--- A process can own several roles. Expire heartbeats after an unclean exit.
-CREATE TABLE service_instance (
-    id uuid PRIMARY KEY,
-    version text NOT NULL,
-    http boolean NOT NULL,
-    worker boolean NOT NULL,
-    cron boolean NOT NULL,
-    metadata_configured boolean NOT NULL,
-    started_at timestamptz NOT NULL DEFAULT now(),
-    seen_at timestamptz NOT NULL DEFAULT now()
-);
-
--- Keep failures and interrupted attempts independent of the last good inventory.
-CREATE TABLE scan_run (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    library_id uuid NOT NULL REFERENCES library ON DELETE CASCADE,
-    job_id bigint,
-    backend_pid integer NOT NULL DEFAULT pg_backend_pid(),
-    started_at timestamptz NOT NULL DEFAULT now(),
-    finished_at timestamptz,
-    stage text NOT NULL DEFAULT 'walking',
-    total bigint,
-    processed bigint NOT NULL DEFAULT 0,
-    report jsonb,
-    error_code text
-);
-
--- Only stable identifiers and controlled event names belong in this log.
-CREATE TABLE admin_event (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    actor_id uuid REFERENCES account ON DELETE SET NULL,
-    action text NOT NULL,
-    subject text NOT NULL,
-    subject_name text
-);
-
--- Dropping a ticket also ends playback, including session and access revocation.
-CREATE TABLE playback (
-    id uuid PRIMARY KEY,
-    ticket bytea UNIQUE NOT NULL REFERENCES file_ticket(digest) ON DELETE CASCADE,
-    plan jsonb NOT NULL,
-    boundaries bigint[] NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    last_read_at timestamptz,
-    last_segment integer,
-    seeks integer NOT NULL DEFAULT 0,
-    delivered_bytes bigint NOT NULL DEFAULT 0,
-    decoder text,
-    encoder text,
-    error_code text,
-    last_segment_kbps bigint
-);
-
-CREATE TABLE sonic_profile (
-    stamp text NOT NULL,
-    version text NOT NULL,
-    job_id bigint NOT NULL UNIQUE,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    finished_at timestamptz,
-    elapsed_ms bigint,
-    error_code text,
-    details jsonb,
-    fingerprint bytea,
-    embedding real[] CHECK (cardinality(embedding)=1280),
-    PRIMARY KEY (stamp,version)
-);
-
--- Disposable ring of recent samples. A clean process exit removes its history.
-CREATE UNLOGGED TABLE process_sample (
-    instance_id uuid NOT NULL REFERENCES service_instance ON DELETE CASCADE,
-    slot smallint NOT NULL CHECK (slot BETWEEN 0 AND 119),
-    sampled_at timestamptz NOT NULL DEFAULT now(),
-    cpu_percent real,
-    resident_bytes bigint NOT NULL,
-    total_bytes bigint NOT NULL,
-    available_bytes bigint NOT NULL,
-    video_jobs integer NOT NULL,
-    PRIMARY KEY(instance_id,slot)
-);
-
--- Local audio fingerprints can be reused across runs until a file changes.
-CREATE TABLE episode_signature (
-    file_id uuid PRIMARY KEY REFERENCES library_file ON DELETE CASCADE,
-    stamp text NOT NULL,
-    version integer NOT NULL,
-    opening integer[] NOT NULL,
-    ending integer[] NOT NULL,
-    tail_ms bigint NOT NULL
-);
-
-CREATE TABLE skip_marker (
-    file_id uuid NOT NULL REFERENCES library_file ON DELETE CASCADE,
-    stamp text NOT NULL,
-    reference_id uuid NOT NULL REFERENCES library_file ON DELETE CASCADE,
-    reference_stamp text NOT NULL,
-    season_id uuid NOT NULL REFERENCES media_item ON DELETE CASCADE,
-    kind text NOT NULL CHECK (kind IN ('intro','credits')),
-    start_ms bigint NOT NULL CHECK(start_ms>=0),
-    end_ms bigint NOT NULL CHECK(end_ms>start_ms),
-    CHECK(file_id<>reference_id AND stamp<>reference_stamp),
-    PRIMARY KEY (file_id,kind)
-);
-
-CREATE TABLE marker_run (
-    job_id bigint PRIMARY KEY,
-    library_id uuid NOT NULL REFERENCES library ON DELETE CASCADE,
-    processed integer NOT NULL DEFAULT 0,
-    reused integer NOT NULL DEFAULT 0,
-    failed integer NOT NULL DEFAULT 0,
-    detected integer NOT NULL DEFAULT 0
-);
-
-CREATE TABLE browse_item (
-    id uuid PRIMARY KEY REFERENCES media_item ON DELETE CASCADE,
-    library_id uuid NOT NULL,
-    kind text NOT NULL,
-    parent_id uuid,
-    title text NOT NULL,
-    year int,
-    rating real,
-    genres text[] NOT NULL,
-    terms text NOT NULL,
-    added_at timestamptz NOT NULL DEFAULT now(),
-    changed_at timestamptz NOT NULL DEFAULT now(),
-    sort_title text COLLATE "C" NOT NULL DEFAULT '',
-    release_date text COLLATE "C",
-    critic_rating real,
-    audience_rating real,
-    content_rating text,
-    countries text[] NOT NULL DEFAULT '{}',
-    studios text[] NOT NULL DEFAULT '{}',
-    collection_id text,
-    collection_name text,
-    credit_entity uuid,
-    credit_language text,
-    unmatched boolean NOT NULL DEFAULT false,
-    runtime_ms bigint,
-    duration_ms bigint,
-    resolution bigint,
-    bitrate bigint,
-    uhd boolean NOT NULL DEFAULT false,
-    hdr boolean NOT NULL DEFAULT false,
-    dolby_vision boolean NOT NULL DEFAULT false,
-    hdr10_plus boolean NOT NULL DEFAULT false,
-    atmos boolean NOT NULL DEFAULT false,
-    duplicates boolean NOT NULL DEFAULT false
-);
-
-CREATE TABLE metadata_hierarchy_job (
-    scope_id uuid PRIMARY KEY REFERENCES media_item ON DELETE CASCADE,
-    generation uuid NOT NULL DEFAULT gen_random_uuid(),
-    after_id uuid,
-    links jsonb,
-    due timestamptz DEFAULT now(),
-    attempts integer NOT NULL DEFAULT 0,
-    error_code text
-);
-
-CREATE TABLE profile_revision (
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    section text NOT NULL,
-    revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    PRIMARY KEY (account_id, section),
-    CONSTRAINT profile_revision_section_check CHECK (section IN (
-        'preferences', 'saved', 'loved', 'reactions', 'playlists', 'lists',
-        'book_bookmarks', 'audio_bookmarks', 'subscriptions', 'queue'
-    ))
-);
-
-CREATE TABLE profile_entry (
-    account_id uuid NOT NULL,
-    section text NOT NULL,
-    key text NOT NULL CHECK (length(key) BETWEEN 1 AND 160),
-    value jsonb NOT NULL,
-    -- The validated catalog anchor for entries that refer to one media item.
-    -- Keep private state through catalog changes and check availability on reads.
-    item_id uuid,
-    row_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    reading_file_id uuid,
+    reading_spine_item text,
+    reading_page integer CHECK (reading_page >= 0),
+    reading_progression real CHECK (reading_progression BETWEEN 0 AND 1),
+    audiobook_chapter_id uuid REFERENCES file_segments(chapter_ref) ON DELETE SET NULL,
+    -- An undo without a previous position removes the newly created progress row.
+    undo_expires_at timestamptz,
+    previous_position bigint CHECK (previous_position >= 0),
+    previous_position_unit text CHECK (previous_position_unit IN ('ms', 'page', 'percent')),
+    previous_finished boolean,
+    previous_play_count integer CHECK (previous_play_count >= 0),
+    previous_last_played_at timestamptz,
+    previous_preferred_file_id uuid,
+    previous_continue_hidden boolean,
+    previous_reading_file_id uuid,
+    previous_reading_spine_item text,
+    previous_reading_page integer CHECK (previous_reading_page >= 0),
+    previous_reading_progression real CHECK (previous_reading_progression BETWEEN 0 AND 1),
+    previous_audiobook_chapter_id uuid REFERENCES file_segments(chapter_ref) ON DELETE SET NULL,
     updated_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (account_id, section, key),
-    loved_ordinal smallint NOT NULL DEFAULT 0 CHECK (loved_ordinal BETWEEN 0 AND 499),
-    UNIQUE (account_id, section, row_id),
-    FOREIGN KEY (account_id, section)
-        REFERENCES profile_revision ON DELETE CASCADE
+    last_observed_at timestamptz,
+    shelf_changed_at timestamptz NOT NULL DEFAULT now(),
+    position_unknown boolean NOT NULL DEFAULT false,
+    previous_position_unknown boolean,
+    undo_token uuid,
+    undo_root_id uuid REFERENCES entities(id) ON DELETE SET NULL,
+    undo_total integer CHECK (undo_total > 0),
+    PRIMARY KEY (account_id, entity_id),
+    FOREIGN KEY (preferred_file_id, entity_id) REFERENCES entity_files(file_id, entity_id)
+        ON DELETE SET NULL (preferred_file_id),
+    FOREIGN KEY (reading_file_id, entity_id) REFERENCES entity_files(file_id, entity_id)
+        ON DELETE SET NULL (reading_file_id),
+    FOREIGN KEY (previous_preferred_file_id, entity_id) REFERENCES entity_files(file_id, entity_id)
+        ON DELETE SET NULL (previous_preferred_file_id),
+    FOREIGN KEY (previous_reading_file_id, entity_id) REFERENCES entity_files(file_id, entity_id)
+        ON DELETE SET NULL (previous_reading_file_id),
+    CHECK (position_unit <> 'percent' OR position <= 100),
+    CHECK (previous_position_unit <> 'percent' OR previous_position <= 100),
+    CHECK (CASE WHEN previous_position IS NULL THEN
+        previous_position_unit IS NULL AND previous_finished IS NULL AND previous_play_count IS NULL
+        AND previous_last_played_at IS NULL AND previous_preferred_file_id IS NULL
+        AND previous_continue_hidden IS NULL AND previous_reading_file_id IS NULL
+        AND previous_reading_spine_item IS NULL AND previous_reading_page IS NULL
+        AND previous_reading_progression IS NULL AND previous_audiobook_chapter_id IS NULL
+        AND previous_position_unknown IS NULL
+    ELSE undo_expires_at IS NOT NULL AND previous_position_unit IS NOT NULL
+        AND previous_finished IS NOT NULL AND previous_play_count IS NOT NULL
+        AND previous_continue_hidden IS NOT NULL
+    END)
 );
 
-CREATE TABLE sonic_projection (
-    stamp text NOT NULL,
-    version text NOT NULL,
-    bands smallint[] NOT NULL CHECK (cardinality(bands) = 16),
-    PRIMARY KEY (stamp, version),
-    FOREIGN KEY (stamp, version) REFERENCES sonic_profile ON DELETE CASCADE
+CREATE INDEX entity_progress_entity ON entity_progress (entity_id, account_id);
+CREATE INDEX entity_progress_recent ON entity_progress (account_id, updated_at DESC, entity_id DESC);
+CREATE INDEX entity_progress_shelf ON entity_progress (account_id, shelf_changed_at DESC, entity_id DESC);
+CREATE INDEX entity_progress_preferred_file ON entity_progress (preferred_file_id, entity_id);
+CREATE INDEX entity_progress_reading_file ON entity_progress (reading_file_id, entity_id);
+CREATE INDEX entity_progress_audiobook_chapter ON entity_progress (audiobook_chapter_id);
+CREATE INDEX entity_progress_previous_preferred ON entity_progress (previous_preferred_file_id, entity_id);
+CREATE INDEX entity_progress_previous_reading ON entity_progress (previous_reading_file_id, entity_id);
+CREATE INDEX entity_progress_previous_chapter ON entity_progress (previous_audiobook_chapter_id);
+CREATE INDEX entity_progress_undo_root ON entity_progress (undo_root_id);
+CREATE INDEX entity_progress_undo_group ON entity_progress (account_id, undo_root_id, undo_token)
+    WHERE undo_token IS NOT NULL;
+CREATE INDEX entity_progress_undo_expiry ON entity_progress (undo_expires_at)
+    WHERE undo_expires_at IS NOT NULL;
+CREATE INDEX entity_progress_continue ON entity_progress (account_id, last_played_at DESC, entity_id)
+    WHERE NOT continue_hidden AND NOT finished AND last_played_at IS NOT NULL;
+
+CREATE TABLE lists (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    account_id uuid REFERENCES accounts(id) ON DELETE CASCADE,
+    type text NOT NULL CHECK (type IN (
+        'collection', 'list', 'playlist', 'queue', 'saved', 'loved', 'liked', 'disliked', 'bookmarks'
+    )),
+    name text,
+    current_item_id uuid,
+    shuffle boolean NOT NULL DEFAULT false,
+    repeat_mode text NOT NULL DEFAULT 'off' CHECK (repeat_mode IN ('off', 'one', 'all')),
+    collection_key text CHECK (octet_length(collection_key) BETWEEN 1 AND 2500),
+    seed_key text,
+    queue_purpose text CHECK (queue_purpose = 'album_playback'),
+    queue_shuffle_seed bigint CHECK (queue_shuffle_seed BETWEEN 0 AND 4294967295),
+    queue_music_seed_id uuid REFERENCES entities(id) ON DELETE SET NULL,
+    queue_music_remaining integer CHECK (queue_music_remaining BETWEEN 0 AND 100),
+    queue_music_approximate boolean NOT NULL DEFAULT false,
+    queue_page_view text CHECK (queue_page_view IN ('library', 'playlist')),
+    queue_page_library_id uuid REFERENCES libraries(id) ON DELETE SET NULL,
+    queue_page_entity_id uuid REFERENCES entities(id) ON DELETE SET NULL,
+    queue_page_list_id uuid,
+    queue_page_sort text,
+    queue_page_order text CHECK (queue_page_order IN ('asc', 'desc')),
+    queue_page_limit integer CHECK (queue_page_limit BETWEEN 1 AND 100),
+    queue_page_offset integer CHECK (queue_page_offset BETWEEN 1 AND 10000000),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (id, account_id),
+    FOREIGN KEY (queue_page_list_id, account_id) REFERENCES lists (id, account_id)
+        ON DELETE SET NULL (queue_page_list_id),
+    CHECK (queue_page_list_id <> id),
+    CHECK ((queue_page_view IS NULL) = (queue_page_limit IS NULL)
+        AND (queue_page_view IS NULL) = (queue_page_offset IS NULL)),
+    CHECK (queue_page_view IS NOT NULL OR (queue_page_library_id IS NULL AND queue_page_entity_id IS NULL
+        AND queue_page_list_id IS NULL AND queue_page_sort IS NULL AND queue_page_order IS NULL)),
+    CHECK ((type = 'collection') = (account_id IS NULL)),
+    CHECK (type = 'collection' OR collection_key IS NULL),
+    CHECK (type = 'queue' OR (current_item_id IS NULL AND NOT shuffle AND repeat_mode = 'off'
+        AND seed_key IS NULL AND queue_purpose IS NULL AND queue_shuffle_seed IS NULL
+        AND queue_music_seed_id IS NULL AND queue_music_remaining IS NULL
+        AND NOT queue_music_approximate AND queue_page_view IS NULL))
 );
 
-CREATE TABLE sonic_search (
-    library_id uuid NOT NULL,
-    version text NOT NULL,
-    band smallint NOT NULL,
-    bucket smallint NOT NULL,
-    stamp text NOT NULL,
-    PRIMARY KEY (library_id, version, band, bucket, stamp),
-    FOREIGN KEY (stamp, version) REFERENCES sonic_projection ON DELETE CASCADE
+CREATE INDEX lists_account ON lists (account_id, type, id);
+CREATE UNIQUE INDEX lists_one_queue ON lists (account_id) WHERE type = 'queue';
+CREATE UNIQUE INDEX lists_collection_key ON lists (collection_key) WHERE type = 'collection';
+CREATE INDEX lists_current_item ON lists (current_item_id, id);
+CREATE INDEX lists_music_seed ON lists (queue_music_seed_id);
+CREATE INDEX lists_page_library ON lists (queue_page_library_id);
+CREATE INDEX lists_page_entity ON lists (queue_page_entity_id);
+CREATE INDEX lists_page_list ON lists (queue_page_list_id, account_id);
+
+CREATE TABLE list_items (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    list_id uuid NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+    entity_id uuid NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    position integer NOT NULL CHECK (position >= 0),
+    original_position integer CHECK (original_position >= 0),
+    offset_ms bigint CHECK (offset_ms >= 0),
+    note text,
+    queue_removed boolean NOT NULL DEFAULT false,
+    queue_shuffle_added boolean NOT NULL DEFAULT false,
+    bookmark_chapter_id uuid REFERENCES file_segments(chapter_ref) ON DELETE CASCADE,
+    bookmark_page double precision CHECK (bookmark_page BETWEEN 0 AND 1e12),
+    UNIQUE (list_id, position) DEFERRABLE INITIALLY IMMEDIATE,
+    UNIQUE (list_id, original_position) DEFERRABLE INITIALLY IMMEDIATE,
+    UNIQUE (id, list_id)
 );
 
--- One reusable, revision-bound display bundle per local metadata snapshot.
-CREATE TABLE metadata_display_link (
-    entity_id uuid NOT NULL,
-    language text NOT NULL,
-    actual_language text NOT NULL,
-    revision bigint NOT NULL CHECK (revision > 0),
-    generation uuid NOT NULL DEFAULT gen_random_uuid(),
-    details jsonb CHECK (jsonb_typeof(details) = 'object' AND octet_length(details::text) <= 262144),
-    due timestamptz DEFAULT now(),
-    attempts integer NOT NULL DEFAULT 0,
-    error_code text,
-    PRIMARY KEY (entity_id, language),
-    FOREIGN KEY (entity_id, language) REFERENCES metadata_snapshot ON DELETE CASCADE
+CREATE INDEX list_items_entity ON list_items (entity_id, list_id);
+CREATE INDEX list_items_chapter ON list_items (bookmark_chapter_id);
+
+ALTER TABLE lists ADD CONSTRAINT lists_current_item_in_list
+    FOREIGN KEY (current_item_id, id) REFERENCES list_items (id, list_id)
+    ON DELETE SET NULL (current_item_id);
+
+-- Music analysis
+
+CREATE TABLE sonic_analysis (
+    file_id uuid PRIMARY KEY REFERENCES library_files(id) ON DELETE CASCADE,
+    model_version text NOT NULL CHECK (model_version <> ''),
+    fingerprint bytea,
+    tempo_bpm real CHECK (tempo_bpm > 0 AND tempo_bpm < 'Infinity'::real),
+    musical_key text,
+    loudness_lufs real CHECK (abs(loudness_lufs) < 'Infinity'::real),
+    waveform_summary real[],
+    embedding real[] CHECK (array_ndims(embedding) = 1 AND cardinality(embedding) = 1280),
+    tags text[] NOT NULL DEFAULT '{}',
+    tag_scores real[] NOT NULL DEFAULT '{}',
+    styles text[] NOT NULL DEFAULT '{}',
+    style_scores real[] NOT NULL DEFAULT '{}',
+    analyzed_at timestamptz NOT NULL DEFAULT now(),
+    analyzed_ms bigint CHECK (analyzed_ms >= 0),
+    active_start_ms bigint CHECK (active_start_ms >= 0),
+    active_end_ms bigint CHECK (active_end_ms >= active_start_ms AND active_end_ms >= 0),
+    mono_lufs real CHECK (abs(mono_lufs) < 'Infinity'::real),
+    mono_true_peak real NOT NULL DEFAULT 0 CHECK (abs(mono_true_peak) < 'Infinity'::real),
+    true_peak_dbtp real CHECK (abs(true_peak_dbtp) < 'Infinity'::real),
+    elapsed_ms bigint CHECK (elapsed_ms >= 0),
+    provider_name text,
+    timing_providers text[],
+    timing_verified boolean[],
+    timing_us bigint[],
+    timing_cosine real[],
+    timing_errors text[],
+    projection_bands integer[],
+    CHECK (coalesce(array_ndims(timing_providers), 1) = 1
+        AND coalesce(array_ndims(timing_verified), 1) = 1
+        AND coalesce(array_ndims(timing_us), 1) = 1
+        AND coalesce(array_ndims(timing_cosine), 1) = 1
+        AND coalesce(array_ndims(timing_errors), 1) = 1
+        AND cardinality(timing_providers) IS NOT DISTINCT FROM cardinality(timing_verified)
+        AND cardinality(timing_providers) IS NOT DISTINCT FROM cardinality(timing_us)
+        AND cardinality(timing_providers) IS NOT DISTINCT FROM cardinality(timing_cosine)
+        AND cardinality(timing_providers) IS NOT DISTINCT FROM cardinality(timing_errors)),
+    CHECK (coalesce(array_ndims(tags), 1) = 1 AND coalesce(array_ndims(tag_scores), 1) = 1
+        AND cardinality(tags) = cardinality(tag_scores)),
+    CHECK (coalesce(array_ndims(styles), 1) = 1 AND coalesce(array_ndims(style_scores), 1) = 1
+        AND cardinality(styles) = cardinality(style_scores))
 );
 
--- Index cast and crew once per catalog revision. Visibility always comes
--- from the local library and its account grants at read time.
-CREATE TABLE browse_credit (
-    entity_id uuid NOT NULL,
-    language text NOT NULL,
-    person text NOT NULL,
-    name text NOT NULL,
-    terms text NOT NULL,
-    credit jsonb NOT NULL,
-    department text NOT NULL,
-    FOREIGN KEY(entity_id,language) REFERENCES metadata_display_link ON DELETE CASCADE
+CREATE INDEX sonic_analysis_projection ON sonic_analysis USING gin (projection_bands);
+
+-- Playback plans and expiring file tickets share a row.
+
+CREATE TABLE playback_sessions (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    account_session_id uuid NOT NULL,
+    file_id uuid NOT NULL REFERENCES library_files(id) ON DELETE CASCADE,
+    ticket_hash bytea NOT NULL UNIQUE CHECK (octet_length(ticket_hash) = 32),
+    file_stamp text NOT NULL CHECK (file_stamp <> ''),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL DEFAULT (now() + interval '4 hours'),
+    last_read_at timestamptz,
+    mode text NOT NULL CHECK (mode IN ('direct', 'transcode')),
+    container text,
+    video_codec text,
+    audio_codec text,
+    subtitle_codec text,
+    quality text,
+    video_stream_id uuid,
+    audio_stream_id uuid,
+    subtitle_stream_id uuid,
+    next_entity_id uuid REFERENCES entities(id) ON DELETE SET NULL,
+    entity_id uuid REFERENCES entities(id) ON DELETE CASCADE,
+    counted_at timestamptz,
+    last_observed_at timestamptz,
+    listened_ms bigint NOT NULL DEFAULT 0 CHECK (listened_ms >= 0),
+    part_start_ms bigint CHECK (part_start_ms >= 0),
+    part_duration_ms bigint CHECK (part_duration_ms >= 0),
+    video_stream_kind text GENERATED ALWAYS AS ('video'::text) STORED,
+    audio_stream_kind text GENERATED ALWAYS AS ('audio'::text) STORED,
+    subtitle_stream_kind text GENERATED ALWAYS AS ('subtitle'::text) STORED,
+    FOREIGN KEY (account_session_id, account_id) REFERENCES account_sessions (id, account_id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (entity_id, file_id) REFERENCES entity_files (entity_id, file_id) ON DELETE CASCADE,
+    FOREIGN KEY (video_stream_id, file_id, video_stream_kind) REFERENCES file_streams (id, file_id, kind)
+        ON DELETE CASCADE,
+    FOREIGN KEY (audio_stream_id, file_id, audio_stream_kind) REFERENCES file_streams (id, file_id, kind)
+        ON DELETE CASCADE,
+    FOREIGN KEY (subtitle_stream_id, file_id, subtitle_stream_kind) REFERENCES file_streams (id, file_id, kind)
+        ON DELETE CASCADE,
+    CHECK (expires_at > created_at AND last_read_at >= created_at)
 );
 
-CREATE TABLE library_bootstrap (
-    library_id uuid PRIMARY KEY REFERENCES library(id) ON DELETE CASCADE,
-    root_stamp text NOT NULL,
-    next_entry bigint NOT NULL DEFAULT 0 CHECK (next_entry >= 0),
-    root_identity text
+CREATE INDEX playback_sessions_account ON playback_sessions (account_id, created_at DESC, id);
+CREATE INDEX playback_sessions_sign_in ON playback_sessions (account_session_id, account_id);
+CREATE INDEX playback_sessions_file ON playback_sessions (file_id, id);
+CREATE INDEX playback_sessions_entity ON playback_sessions (entity_id, file_id);
+CREATE INDEX playback_sessions_video ON playback_sessions (video_stream_id, file_id);
+CREATE INDEX playback_sessions_audio ON playback_sessions (audio_stream_id, file_id);
+CREATE INDEX playback_sessions_subtitle ON playback_sessions (subtitle_stream_id, file_id);
+CREATE INDEX playback_sessions_next ON playback_sessions (next_entity_id);
+CREATE INDEX playback_sessions_expiry ON playback_sessions (expires_at);
+
+-- Hide and revoke in the transaction that sets removed_at. The purge worker
+-- can then find the tombstone after a restart and remove children in batches.
+
+CREATE FUNCTION require_active_library() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    removed timestamptz;
+    current_stamp text;
+BEGIN
+    -- These locks serialize new grants and tickets with library retirement.
+    IF TG_TABLE_NAME = 'playback_sessions' THEN
+        SELECT library.removed_at, file.content_stamp INTO removed, current_stamp
+        FROM library_files AS file
+        JOIN library_paths AS root ON root.id = file.library_path_id
+        JOIN libraries AS library ON library.id = root.library_id
+        WHERE file.id = NEW.file_id
+        FOR SHARE OF library, file;
+
+        IF FOUND AND current_stamp IS DISTINCT FROM NEW.file_stamp THEN
+            RAISE EXCEPTION 'ticket does not match the current file stamp' USING ERRCODE = 'check_violation';
+        END IF;
+    ELSE
+        SELECT removed_at INTO removed FROM libraries WHERE id = NEW.library_id FOR SHARE;
+    END IF;
+
+    IF removed IS NOT NULL THEN
+        RAISE EXCEPTION 'library is being removed' USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER library_access_active
+    BEFORE INSERT OR UPDATE OF library_id ON library_access
+    FOR EACH ROW EXECUTE FUNCTION require_active_library();
+
+CREATE TRIGGER playback_sessions_library_active
+    BEFORE INSERT OR UPDATE OF file_id, file_stamp ON playback_sessions
+    FOR EACH ROW EXECUTE FUNCTION require_active_library();
+
+CREATE FUNCTION revoke_removed_library_access() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.removed_at IS NULL THEN
+        RAISE EXCEPTION 'a library pending purge cannot be restored' USING ERRCODE = 'check_violation';
+    END IF;
+    IF OLD.removed_at IS NOT NULL THEN
+        RETURN NULL;
+    END IF;
+
+    DELETE FROM library_access WHERE library_id = NEW.id;
+    DELETE FROM playback_sessions AS playback
+    USING library_files AS file, library_paths AS root
+    WHERE playback.file_id = file.id AND file.library_path_id = root.id AND root.library_id = NEW.id;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER libraries_revoke_access
+    AFTER UPDATE OF removed_at ON libraries
+    FOR EACH ROW WHEN (OLD.removed_at IS DISTINCT FROM NEW.removed_at)
+    EXECUTE FUNCTION revoke_removed_library_access();
+
+
+-- Account state whose references are independent of the catalog
+
+CREATE TABLE podcast_state (
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    feed_key text NOT NULL CHECK (octet_length(feed_key) BETWEEN 1 AND 192),
+    feed_url text NOT NULL CHECK (octet_length(feed_url) BETWEEN 1 AND 2048),
+    episode_key text CHECK (octet_length(episode_key) BETWEEN 1 AND 384),
+    subscribed boolean NOT NULL DEFAULT false,
+    position_ms bigint NOT NULL DEFAULT 0 CHECK (position_ms >= 0),
+    played boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    last_played_at timestamptz,
+    undo_token uuid,
+    undo_expires_at timestamptz,
+    undo_total integer CHECK (undo_total > 0),
+    previous_position_ms bigint CHECK (previous_position_ms >= 0),
+    previous_played boolean,
+    previous_updated_at timestamptz,
+    previous_last_played_at timestamptz,
+    bookmark_offsets_ms bigint[],
+    bookmark_notes text[],
+    CHECK (CASE WHEN episode_key IS NULL THEN position_ms = 0 AND NOT played ELSE NOT subscribed END),
+    CHECK ((bookmark_offsets_ms IS NULL AND bookmark_notes IS NULL) OR
+        (episode_key IS NOT NULL AND bookmark_offsets_ms IS NOT NULL AND bookmark_notes IS NOT NULL
+         AND coalesce(array_ndims(bookmark_offsets_ms), 1) = 1 AND coalesce(array_ndims(bookmark_notes), 1) = 1
+         AND cardinality(bookmark_offsets_ms) = cardinality(bookmark_notes)
+         AND array_position(bookmark_offsets_ms, NULL) IS NULL AND 0 <= ALL(bookmark_offsets_ms))),
+    UNIQUE NULLS NOT DISTINCT (account_id, feed_url, episode_key)
 );
 
-CREATE TABLE library_bootstrap_chunk (
-    library_id uuid NOT NULL REFERENCES library_bootstrap(library_id) ON DELETE CASCADE,
-    batch_start bigint NOT NULL,
-    chunk_index integer NOT NULL,
-    files jsonb NOT NULL,
-    skipped jsonb NOT NULL,
-    PRIMARY KEY (library_id, batch_start, chunk_index)
-);
+CREATE INDEX podcast_state_undo_group ON podcast_state (account_id, feed_url, undo_token)
+    WHERE undo_token IS NOT NULL;
+CREATE INDEX podcast_state_undo_expiry ON podcast_state (undo_expires_at)
+    WHERE undo_expires_at IS NOT NULL;
 
-CREATE TABLE library_bootstrap_branch (
-    library_id uuid NOT NULL REFERENCES library_bootstrap(library_id) ON DELETE CASCADE,
-    name text NOT NULL CHECK (name <> '' AND name NOT IN ('.','..') AND position('/' IN name)=0),
-    fingerprint text NOT NULL,
-    PRIMARY KEY (library_id, name)
-);
-
-CREATE TABLE library_bootstrap_branch_chunk (
-    library_id uuid NOT NULL,
-    name text NOT NULL,
-    chunk_index integer NOT NULL CHECK (chunk_index >= 0),
-    files jsonb NOT NULL,
-    skipped jsonb NOT NULL,
-    PRIMARY KEY (library_id, name, chunk_index),
-    FOREIGN KEY (library_id, name)
-        REFERENCES library_bootstrap_branch(library_id, name) ON DELETE CASCADE
-);
-
-CREATE TABLE listen_radio (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    stream_url text NOT NULL CHECK (octet_length(stream_url) BETWEEN 1 AND 2048),
-    title text NOT NULL CHECK (length(title) BETWEEN 1 AND 240),
-    genre text,
-    description text,
+CREATE TABLE radio_stations (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    station_key text CHECK (octet_length(station_key) BETWEEN 1 AND 512),
+    name text CHECK (length(btrim(name)) BETWEEN 1 AND 240),
+    stream_url text CHECK (octet_length(stream_url) BETWEEN 1 AND 2048),
     favorite boolean NOT NULL DEFAULT false,
+    -- Custom stations keep their user-supplied details independently of any directory.
+    genre text CHECK (octet_length(genre) BETWEEN 1 AND 120),
+    description text CHECK (octet_length(description) BETWEEN 1 AND 4000),
+    CHECK (CASE WHEN station_key IS NULL THEN name IS NOT NULL AND stream_url IS NOT NULL
+                ELSE name IS NULL AND stream_url IS NULL END),
+    UNIQUE (account_id, station_key),
     UNIQUE (account_id, stream_url)
 );
 
-CREATE TABLE listen_podcast (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    feed_url text NOT NULL CHECK (octet_length(feed_url) BETWEEN 1 AND 2048),
-    title text NOT NULL CHECK (length(title) BETWEEN 1 AND 240),
-    publisher text NOT NULL,
-    summary text NOT NULL,
-    image_url text,
-    language text,
-    subscribed boolean NOT NULL DEFAULT true,
-    fetched_at timestamptz NOT NULL DEFAULT now(),
-    visibility_revision bigint NOT NULL DEFAULT 0,
-    UNIQUE (account_id, feed_url)
+-- Server operations
+
+CREATE TABLE task_runs (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    task text NOT NULL CHECK (task <> ''),
+    library_id uuid REFERENCES libraries(id) ON DELETE CASCADE,
+    started_at timestamptz DEFAULT now(),
+    finished_at timestamptz,
+    outcome text CHECK (outcome IN ('completed', 'failed', 'cancelled', 'interrupted')),
+    added_count bigint NOT NULL DEFAULT 0 CHECK (added_count >= 0),
+    changed_count bigint NOT NULL DEFAULT 0 CHECK (changed_count >= 0),
+    missing_count bigint NOT NULL DEFAULT 0 CHECK (missing_count >= 0),
+    failed_count bigint NOT NULL DEFAULT 0 CHECK (failed_count >= 0),
+    summary text,
+    job_key bigint UNIQUE,
+    queued_at timestamptz NOT NULL DEFAULT now(),
+    manual boolean NOT NULL DEFAULT false,
+    processed_count bigint NOT NULL DEFAULT 0 CHECK (processed_count >= 0),
+    reused_count bigint NOT NULL DEFAULT 0 CHECK (reused_count >= 0),
+    detected_count bigint NOT NULL DEFAULT 0 CHECK (detected_count >= 0),
+    CHECK ((finished_at IS NULL) = (outcome IS NULL) AND finished_at >= started_at)
 );
 
-CREATE TABLE listen_episode (
-    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    podcast_id uuid NOT NULL REFERENCES listen_podcast ON DELETE CASCADE,
-    source_key text NOT NULL,
-    title text NOT NULL CHECK (length(title) BETWEEN 1 AND 240),
-    summary text NOT NULL,
-    published_at timestamptz,
-    duration_seconds integer CHECK (duration_seconds BETWEEN 1 AND 604800),
-    audio_url text NOT NULL CHECK (octet_length(audio_url) BETWEEN 1 AND 2048),
-    ordinal integer NOT NULL CHECK (ordinal >= 0),
-    seen_at timestamptz NOT NULL DEFAULT now(),
-    position_ms bigint NOT NULL DEFAULT 0 CHECK (position_ms BETWEEN 0 AND 604800000),
-    finished boolean NOT NULL DEFAULT false,
-    progress_at timestamptz,
-    UNIQUE (podcast_id, source_key)
-);
+CREATE INDEX task_runs_library ON task_runs (library_id, started_at DESC, id);
+CREATE INDEX task_runs_task ON task_runs (task, started_at DESC, id);
+CREATE INDEX task_runs_schedule ON task_runs (task, queued_at DESC) WHERE library_id IS NULL;
 
--- Share outbound pacing across backend instances without holding a transaction
--- while a feed is fetched.
-CREATE TABLE listen_outbound (
-    account_id uuid PRIMARY KEY REFERENCES account ON DELETE CASCADE,
-    next_at timestamptz NOT NULL
-);
-
-CREATE TABLE profile_operation (
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    op_id uuid NOT NULL,
-    request_hash bytea NOT NULL CHECK (octet_length(request_hash) = 32),
-    collection_id text,
-    applied_revision bigint NOT NULL CHECK (applied_revision >= 0),
-    unchanged boolean NOT NULL,
+CREATE TABLE audit_log (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    account_id uuid REFERENCES accounts(id) ON DELETE SET NULL,
+    action text NOT NULL CHECK (action <> ''),
+    object_type text NOT NULL CHECK (object_type <> ''),
+    object_key text NOT NULL CHECK (object_key <> ''),
     created_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (account_id, op_id)
+    summary text
 );
 
-CREATE TABLE profile_receipt_pruning (
-    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    issued_before timestamptz NOT NULL DEFAULT '-infinity'
+CREATE INDEX audit_log_account ON audit_log (account_id, created_at DESC, id);
+CREATE INDEX audit_log_time ON audit_log (created_at DESC, id);
+
+CREATE TABLE service_status (
+    id uuid PRIMARY KEY DEFAULT uuidv7(),
+    role text NOT NULL CHECK (role <> ''),
+    started_at timestamptz NOT NULL DEFAULT now(),
+    last_heartbeat_at timestamptz NOT NULL DEFAULT now(),
+    cpu_percent real CHECK (cpu_percent >= 0 AND cpu_percent < 'Infinity'::real),
+    resident_bytes bigint CHECK (resident_bytes >= 0),
+    total_bytes bigint CHECK (total_bytes >= 0),
+    available_bytes bigint CHECK (available_bytes >= 0),
+    video_jobs integer CHECK (video_jobs >= 0),
+    version text NOT NULL DEFAULT 'unknown',
+    metadata_configured boolean NOT NULL DEFAULT false,
+    CHECK (last_heartbeat_at >= started_at AND available_bytes <= total_bytes)
 );
 
-CREATE TABLE profile_cursor (
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    cursor uuid NOT NULL DEFAULT gen_random_uuid(),
-    version smallint NOT NULL,
-    scope text NOT NULL,
-    revisions jsonb NOT NULL,
-    expires_at timestamptz NOT NULL DEFAULT (now() + interval '7 days'),
-    PRIMARY KEY (account_id, cursor)
-);
-
-CREATE TABLE library_file_work (
-    file_id uuid PRIMARY KEY REFERENCES library_file(id) ON DELETE CASCADE,
-    library_id uuid NOT NULL REFERENCES library(id) ON DELETE CASCADE,
-    generation bigint NOT NULL,
-    path text COLLATE "C" NOT NULL,
-    sidecar boolean NOT NULL,
-    parse_entry boolean NOT NULL,
-    probe_required boolean NOT NULL,
-    probe boolean NOT NULL,
-    force_probe boolean NOT NULL,
-    verify boolean NOT NULL,
-    due timestamptz,
-    attempts smallint NOT NULL DEFAULT 0,
-    error_code text
-);
-
--- Keep only the latest reversible change for each account and target.
-CREATE TABLE progress_undo (
-    account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-    scope text NOT NULL CHECK (scope IN ('catalog','podcast')),
-    target uuid NOT NULL,
-    token uuid NOT NULL DEFAULT gen_random_uuid(),
-    applied_at timestamptz NOT NULL DEFAULT now(),
-    entries jsonb NOT NULL CHECK (jsonb_typeof(entries)='array'),
-    PRIMARY KEY (account_id,scope,target)
-);
-
--- Functions and views
-
-CREATE FUNCTION record_run_event() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF TG_TABLE_NAME = 'scan_run' THEN
-        INSERT INTO admin_event(action,subject)
-        VALUES ('scan.' || CASE WHEN TG_OP='INSERT' THEN 'started' ELSE NEW.stage END, NEW.id::text);
-    ELSE
-        INSERT INTO admin_event(action,subject)
-        VALUES ('task.' || coalesce(NEW.outcome,'queued'), NEW.job_id::text);
-    END IF;
-    RETURN NEW;
-END $$;
-
--- Only current music files can supply a profile. Several library paths may
--- refer to the same physical file. Its stamp changes on replacement or edit.
-CREATE VIEW sonic_source AS
-SELECT f.library_id, f.id AS file_id, f.stamp, i.id AS track, i.parent_id AS album,
-       a.parent_id AS artist
-FROM library_file f
-JOIN library l ON l.id=f.library_id AND l.kind='music'
-JOIN media_source s ON s.file_id=f.id
-JOIN media_item i ON i.id=s.item_id AND i.kind='track' AND i.available
-JOIN media_item a ON a.id=i.parent_id AND a.available
-WHERE f.class='primary' AND f.missing_since IS NULL AND NOT f.retired
-    AND f.probe->'streams' @> '[{"codec_type":"audio"}]'::jsonb AND NOT f.probe ? 'error';
-
--- Capture names at action time. A later rename or deletion must not label a
--- different record. Only copy display fields, never paths or credentials.
-CREATE FUNCTION admin_subject() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    CASE split_part(NEW.action,'.',1)
-        WHEN 'library','sonic' THEN
-            SELECT name INTO NEW.subject_name FROM library WHERE id=NEW.subject::uuid;
-        WHEN 'user' THEN
-            SELECT username INTO NEW.subject_name FROM account WHERE id=NEW.subject::uuid;
-        WHEN 'metadata' THEN
-            SELECT title INTO NEW.subject_name FROM media_item WHERE id=NEW.subject::uuid;
-        WHEN 'scan' THEN
-            IF NEW.action='scan.requested' THEN
-                SELECT l.name INTO NEW.subject_name FROM river_job j
-                    JOIN library l ON l.id=(j.args->>'id')::uuid WHERE j.id=NEW.subject::bigint;
-            ELSE
-                SELECT l.name INTO NEW.subject_name FROM scan_run r JOIN library l
-                    ON l.id=r.library_id WHERE r.id=NEW.subject::bigint;
-            END IF;
-        WHEN 'task' THEN
-            SELECT name INTO NEW.subject_name FROM task_run WHERE job_id=NEW.subject::bigint;
-        WHEN 'job' THEN
-            SELECT kind INTO NEW.subject_name FROM river_job WHERE id=NEW.subject::bigint;
-        WHEN 'session' THEN
-            SELECT a.username INTO NEW.subject_name FROM login_session s
-                JOIN account a ON a.id=s.account_id WHERE s.id=NEW.subject::uuid;
-        WHEN 'playback' THEN
-            SELECT a.username INTO NEW.subject_name FROM playback p JOIN file_ticket t ON t.digest=p.ticket
-                JOIN login_session s ON s.digest=t.session_digest JOIN account a ON a.id=s.account_id
-                WHERE p.id=NEW.subject::uuid;
-        ELSE NEW.subject_name:=NEW.subject;
-    END CASE;
-    RETURN NEW;
-END $$;
-
-CREATE FUNCTION browse_fold(value text) RETURNS text LANGUAGE sql STABLE PARALLEL SAFE AS $$
-    SELECT trim(regexp_replace(lower(unaccent(value)), '[^[:alnum:]]+', ' ', 'g'))
-$$;
-
--- The server validates profile references before saving them. New catalog
--- and feed IDs cannot already be in a profile. A previously hidden chapter
--- or a composite reference can become visible again after a rescan.
-CREATE VIEW profile_playable_reference AS
-SELECT account_id, section, ref
-FROM profile_entry e
-CROSS JOIN LATERAL jsonb_array_elements_text(
-    CASE section WHEN 'queue' THEN value->'items' WHEN 'playlists' THEN value->'tracks'
-        WHEN 'audio_bookmarks' THEN jsonb_build_array(value->>'item')
-        ELSE jsonb_build_array(key) END
-) AS refs(ref)
-WHERE section IN ('queue','audio_bookmarks','playlists','loved','reactions');
-
-CREATE FUNCTION browse_publish() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM browse_refresh(array_agg(id)) FROM published;
-    RETURN NULL;
-END $$;
-
-CREATE FUNCTION browse_binding() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM browse_refresh(array_agg(id)) FROM media_item WHERE id::text=coalesce(NEW.local_id,OLD.local_id);
-    RETURN NULL;
-END $$;
-
-CREATE FUNCTION browse_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM browse_refresh(array_agg(i.id)) FROM media_item i JOIN metadata_item m ON m.local_id=i.id::text
-    WHERE m.entity_id=coalesce(NEW.entity_id,OLD.entity_id) AND m.language=coalesce(NEW.language,OLD.language);
-    RETURN NULL;
-END $$;
-
--- A scope is one ordered list of siblings. An absolute-order season is a
--- local container for episodes whose actual season is not known.
-CREATE VIEW metadata_hierarchy_parent AS
-SELECT s.id AS scope_id, s.library_id, s.kind, s.number, s.ids,
-       b.local_id AS binding_id, b.entity_id, b.language,
-       p.edition->'record' AS record
-FROM media_item s JOIN library l ON l.id=s.library_id
-JOIN metadata_item b ON b.local_id=(
-    CASE WHEN s.kind='season' AND s.number IS NULL THEN s.parent_id ELSE s.id END)::text
-JOIN metadata_snapshot p USING(entity_id,language)
-WHERE s.kind IN ('tv','anime','season','artist','album') AND s.available AND l.enrich
-    AND b.state='ready' AND p.edition IS NOT NULL
-    AND EXISTS (
-        SELECT FROM media_item owner
-        WHERE owner.id::text=b.local_id AND owner.available AND owner.library_id=s.library_id
-    );
-
-CREATE VIEW metadata_hierarchy_child AS
-SELECT i.id, i.parent_id, i.kind, i.title, i.creator, i.year, i.disc, i.number, i.absolute
-FROM media_item i LEFT JOIN metadata_item b ON b.local_id=i.id::text
-WHERE i.available AND i.parent_id IS NOT NULL
-    AND i.kind IN ('season','episode','track','album')
-    AND (i.kind='album' OR i.number IS NOT NULL)
-    AND (b.local_id IS NULL OR (b.state='no_match' AND b.error_code='parent_required'
-        AND b.entity_id IS NULL AND b.local_edits='{}' AND b.payload-'key'=b.original));
-
--- Eight 10-bit locality-sensitive bands and one alternate bucket per band.
--- Sparse signed sums give a deterministic projection without a custom
--- PostgreSQL extension. Only exact cosine scores leave the search service.
-CREATE FUNCTION sonic_bands(v real[]) RETURNS smallint[]
-LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
-DECLARE
-    hashes smallint[] := ARRAY[]::smallint[];
-    alternatives smallint[] := ARRAY[]::smallint[];
-    band integer;
-    bit integer;
-    base integer;
-    i integer;
-    value real;
-    closest real;
-    flip integer;
-    bucket integer;
-BEGIN
-    FOR band IN 0..7 LOOP
-        closest := 'Infinity'::real;
-        flip := 1;
-        bucket := 0;
-        FOR bit IN 0..9 LOOP
-            base := (band * 10 + bit) * 16;
-            value := 0;
-            FOR i IN 0..7 LOOP
-                -- 137 is coprime to 1280. Each dimension appears once.
-                value := value + v[1 + ((base + i * 2) * 137 + 239) % 1280]
-                               - v[1 + ((base + i * 2 + 1) * 137 + 239) % 1280];
-            END LOOP;
-            IF value >= 0 THEN
-                bucket := bucket | (1 << bit);
-            END IF;
-            IF abs(value) < closest THEN
-                closest := abs(value);
-                flip := 1 << bit;
-            END IF;
-        END LOOP;
-        hashes := array_append(hashes, bucket::smallint);
-        alternatives := array_append(alternatives, (bucket # flip)::smallint);
-    END LOOP;
-    RETURN hashes || alternatives;
-END $$;
-
-CREATE FUNCTION sonic_indexable(class text, missing_since timestamptz, retired boolean, probe jsonb)
-RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT class = 'primary' AND missing_since IS NULL AND NOT retired
-        AND probe->'streams' @> '[{"codec_type":"audio"}]'::jsonb
-        AND NOT probe ? 'error' AND probe->>'encrypted' IS DISTINCT FROM 'true'
-$$;
-
-CREATE FUNCTION sonic_publish_projection() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF TG_OP = 'UPDATE' THEN
-        IF NEW.embedding IS NOT DISTINCT FROM OLD.embedding THEN RETURN NULL; END IF;
-    ELSIF NEW.embedding IS NULL THEN
-        RETURN NULL;
-    END IF;
-    -- Serialize projection publication with batches that change file stamps.
-    -- The API never acquires this lock.
-    PERFORM pg_advisory_xact_lock(hashtext('heya.sonic.search'));
-    DELETE FROM sonic_projection WHERE stamp = NEW.stamp AND version = NEW.version;
-    IF NEW.embedding IS NOT NULL THEN
-        INSERT INTO sonic_projection VALUES (NEW.stamp, NEW.version, sonic_bands(NEW.embedding));
-        INSERT INTO sonic_search
-        SELECT DISTINCT f.library_id, p.version, b, p.bands[b], p.stamp
-        FROM sonic_projection p JOIN library_file f USING (stamp)
-        JOIN library l ON l.id = f.library_id AND l.kind = 'music'
-        CROSS JOIN generate_series(1, 8) b
-        WHERE p.stamp = NEW.stamp AND p.version = NEW.version
-            AND sonic_indexable(f.class, f.missing_since, f.retired, f.probe);
-    END IF;
-    RETURN NULL;
-END $$;
-
-CREATE TYPE sonic_library_stamp AS (library_id uuid, stamp text);
-
-CREATE FUNCTION sonic_refresh_search(affected sonic_library_stamp[]) RETURNS void LANGUAGE plpgsql AS $$
-BEGIN
-    IF affected IS NULL THEN RETURN; END IF;
-    PERFORM pg_advisory_xact_lock(hashtext('heya.sonic.search'));
-
-    DELETE FROM sonic_search s USING unnest(affected) a
-    WHERE s.library_id = a.library_id AND s.stamp = a.stamp
-        AND NOT EXISTS (SELECT FROM library_file f WHERE f.library_id = a.library_id AND f.stamp = a.stamp
-            AND sonic_indexable(f.class, f.missing_since, f.retired, f.probe));
-
-    INSERT INTO sonic_search
-    SELECT a.library_id, p.version, b, p.bands[b], p.stamp
-    FROM unnest(affected) a JOIN sonic_projection p USING (stamp)
-    CROSS JOIN generate_series(1, 8) b
-    WHERE EXISTS (SELECT FROM library_file f JOIN library l ON l.id = f.library_id AND l.kind = 'music'
-        WHERE f.library_id = a.library_id AND f.stamp = a.stamp
-        AND sonic_indexable(f.class, f.missing_since, f.retired, f.probe))
-    ON CONFLICT DO NOTHING;
-END $$;
-
-CREATE FUNCTION sonic_search_files() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF TG_OP = 'INSERT' THEN
-        PERFORM sonic_refresh_search(array_agg(DISTINCT (f.library_id, f.stamp)::sonic_library_stamp))
-        FROM active_files f JOIN library l ON l.id = f.library_id AND l.kind = 'music'
-        WHERE sonic_indexable(f.class, f.missing_since, f.retired, f.probe);
-    ELSIF TG_OP = 'DELETE' THEN
-        PERFORM sonic_refresh_search(array_agg(DISTINCT (f.library_id, f.stamp)::sonic_library_stamp))
-        FROM previous_files f
-        WHERE sonic_indexable(f.class, f.missing_since, f.retired, f.probe);
-    ELSE
-        PERFORM sonic_refresh_search((
-            WITH changed AS (
-                SELECT old_file.library_id old_library, old_file.stamp old_stamp,
-                    new_file.library_id new_library, new_file.stamp new_stamp,
-                    sonic_indexable(old_file.class, old_file.missing_since, old_file.retired, old_file.probe) AS old_active,
-                    sonic_indexable(new_file.class, new_file.missing_since, new_file.retired, new_file.probe) AS new_active
-                FROM previous_files old_file JOIN active_files new_file USING (id)
-                JOIN library l ON l.id = new_file.library_id AND l.kind = 'music'
-            )
-            SELECT array_agg(DISTINCT (library_id, stamp)::sonic_library_stamp)
-            FROM changed c
-            CROSS JOIN LATERAL (VALUES (old_library, old_stamp, old_active),
-                (new_library, new_stamp, new_active)) f(library_id, stamp, active)
-            WHERE f.active AND (c.old_library, c.old_stamp, c.old_active)
-                IS DISTINCT FROM (c.new_library, c.new_stamp, c.new_active)
-        ));
-    END IF;
-    RETURN NULL;
-END $$;
-
-CREATE VIEW metadata_display_binding AS
-SELECT i.id, i.library_id, l.enrich, s.entity_id, s.language, s.actual_language, s.revision
-FROM media_item i JOIN library l ON l.id=i.library_id
-JOIN metadata_item m ON m.local_id=i.id::text
-JOIN metadata_snapshot s USING (entity_id, language)
-WHERE i.available AND m.state='ready' AND s.edition IS NOT NULL
-    AND s.actual_language IS NOT NULL AND s.revision>0 AND NOT s.reset_revision
-    AND (i.kind=s.edition#>>'{record,detail,kind}' AND i.kind IN ('movie','tv','anime','artist')
-        OR i.kind='album' AND s.edition#>>'{record,detail,kind}' IN ('release_group','release'));
-
-CREATE FUNCTION browse_credits(doc jsonb) RETURNS TABLE(person text,name text,terms text,credit jsonb,department text)
-LANGUAGE sql STABLE AS $$
-    SELECT DISTINCT c->>'person', c->>'name', browse_fold(c->>'name'), c, field
-    FROM unnest(ARRAY['cast','crew']) field
-    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(doc->field)='array'
-        THEN doc->field ELSE '[]' END) c
-    WHERE length(c->>'person') BETWEEN 1 AND 256 AND length(c->>'name') BETWEEN 1 AND 512
-$$;
-
-CREATE FUNCTION refresh_browse_credits() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    DELETE FROM browse_credit WHERE entity_id=NEW.entity_id AND language=NEW.language;
-    INSERT INTO browse_credit SELECT NEW.entity_id,NEW.language,c.* FROM browse_credits(NEW.details) c;
-    RETURN NULL;
-END $$;
-
-CREATE VIEW visible_credit AS
-SELECT b.library_id,b.id AS item_id,c.person,c.name,c.terms,c.credit,c.department
-FROM metadata_display_binding b
-JOIN metadata_display_link m USING(entity_id,language,actual_language,revision)
-JOIN browse_credit c USING(entity_id,language);
-
-CREATE FUNCTION browse_sort_title(preferred text, title text) RETURNS text
-LANGUAGE sql STABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN key ~ '^[[:alpha:]]' THEN key ELSE ' '||key END
-    FROM (SELECT coalesce(nullif(lower(unaccent(trim(preferred))), ''),
-        regexp_replace(lower(unaccent(trim(title))), '^(the|an|a)[[:space:]]+', '')) AS key) t
-$$;
-
-CREATE FUNCTION browse_array(value jsonb) RETURNS jsonb
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN jsonb_typeof(value)='array' THEN value ELSE '[]'::jsonb END
-$$;
-
-CREATE FUNCTION browse_strings(value jsonb) RETURNS text[]
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT ARRAY(SELECT DISTINCT trim(x) FROM jsonb_array_elements_text(browse_array(value)) x
-                 WHERE octet_length(trim(x)) BETWEEN 1 AND 256 ORDER BY trim(x))
-$$;
-
-CREATE FUNCTION browse_role(department text, credit jsonb) RETURNS text
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE
-        WHEN department='cast' THEN 'actor'
-        WHEN lower(credit->>'job') IN ('director','co-director') THEN 'director'
-        WHEN lower(credit->>'job') IN ('writer','screenplay','story','teleplay','author','series composition') THEN 'writer'
-        WHEN lower(credit->>'job') IN ('producer','co-producer','executive producer','associate producer') THEN 'producer'
-    END
-$$;
-
-CREATE VIEW browse_source AS
-SELECT i.id, i.library_id, i.kind, i.parent_id, local_data.title,
-       CASE WHEN r->>'date' ~ '^[0-9]{4}' THEN left(r->>'date',4)::int ELSE i.year END AS year,
-       rating, genres,
-       browse_fold(concat_ws(' ',m.local_edits->>'title',r->>'title',i.title,i.creator,r->>'original_title',
-           CASE WHEN i.kind IN ('artist','album','movie','tv','anime') THEN r->>'aliases' END, g::text)) terms,
-       browse_sort_title(coalesce(nullif(m.local_edits->>'sort_title',''),r->>'sort_title'),local_data.title) AS sort_title,
-       CASE WHEN r->>'date' ~ '^[0-9]{4}(-[0-9]{2}){0,2}$' THEN r->>'date' END AS release_date,
-       critic_rating, audience_rating,
-       coalesce(nullif(trim(m.local_edits->>'content_rating'),''), cert.label) AS content_rating,
-       browse_strings(d->'countries') AS countries,
-       browse_strings(link.details->'studios') AS studios,
-       nullif(link.details#>>'{collection,id}','') AS collection_id,
-       nullif(link.details#>>'{collection,label}','') AS collection_name,
-       link.entity_id AS credit_entity, link.language AS credit_language,
-       i.kind IN ('movie','tv','anime','artist','album','book','audiobook','episode','track')
-           AND m.state IN ('no_match','needs_selection') AND m.entity_id IS NULL AS unmatched,
-       CASE WHEN runtime ~ '^[1-9][0-9]{0,5}$' THEN runtime::bigint*60000 END AS runtime_ms
-FROM media_item i
-LEFT JOIN metadata_item m ON m.local_id=i.id::text
-LEFT JOIN metadata_snapshot s USING(entity_id,language)
-LEFT JOIN metadata_display_link link ON link.entity_id=s.entity_id AND link.language=s.language
-    AND link.actual_language=s.actual_language AND link.revision=s.revision
-    AND m.state='ready' AND NOT s.reset_revision
-CROSS JOIN LATERAL (SELECT s.edition->'record' r, s.edition#>'{record,detail,data}' d) record_data
-CROSS JOIN LATERAL (SELECT coalesce(nullif(m.local_edits->>'title',''),nullif(r->>'title',''),i.title) title,
-    coalesce(d->>'runtime',d#>>'{runtimes,0}') runtime,
-    coalesce(nullif(m.local_edits->'genres','null'),r->'genres') g) local_data
-CROSS JOIN LATERAL (SELECT browse_strings(CASE WHEN jsonb_typeof(g)='array' THEN g ELSE r->'genres' END) genres) genre_data
-CROSS JOIN LATERAL (
-    SELECT (array_agg(score ORDER BY system NOT IN ('imdb','internet movie database'), n))[1] rating,
-           (array_agg(score ORDER BY n) FILTER (WHERE system IN ('metacritic','rotten tomatoes')))[1] critic_rating,
-           (array_agg(score ORDER BY system NOT IN ('imdb','internet movie database'), n)
-               FILTER (WHERE system IN ('imdb','internet movie database','tmdb','rotten tomatoes audience')))[1] audience_rating
-    FROM (
-        SELECT (value/nullif(scale,0)*10)::real score, lower(system) system, n
-        FROM ROWS FROM (jsonb_to_recordset(browse_array(r->'ratings')) AS (value float,scale float,system text))
-             WITH ORDINALITY AS a(value,scale,system,n)
-        WHERE value BETWEEN 0.000001 AND scale AND scale>0
-    ) scores
-) ratings
-LEFT JOIN LATERAL (
-    SELECT trim(label) label FROM (
-        SELECT x->>'region' region,x->>'certification' label,x->>'format' format,x->>'date' date
-        FROM jsonb_array_elements(browse_array(d->'releases')) x
-        UNION ALL
-        SELECT key,value,NULL,NULL FROM jsonb_each_text(
-            CASE WHEN jsonb_typeof(d->'certifications')='object' THEN d->'certifications' ELSE '{}' END)
-    ) labels
-    WHERE length(trim(label)) BETWEEN 1 AND 120
-    ORDER BY (upper(region)=upper(split_part(s.actual_language,'-',2))) DESC NULLS LAST,
-             (region='US') DESC NULLS LAST, region, (format='3') DESC NULLS LAST, date, label
-    LIMIT 1
-) cert ON true
-WHERE i.available;
-
-CREATE FUNCTION browse_refresh(affected_ids uuid[]) RETURNS void LANGUAGE plpgsql AS $$
-BEGIN
-    IF coalesce(cardinality(affected_ids),0)=0 THEN RETURN; END IF;
-    DELETE FROM browse_item b USING media_item i WHERE i.id=ANY(affected_ids) AND b.id=i.id AND NOT i.available;
-    INSERT INTO browse_item (id,library_id,kind,parent_id,title,year,rating,genres,terms,sort_title,release_date,
-        critic_rating,audience_rating,content_rating,countries,studios,collection_id,collection_name,
-        credit_entity,credit_language,unmatched,runtime_ms)
-    SELECT id,library_id,kind,parent_id,title,year,rating,genres,terms,sort_title,release_date,
-        critic_rating,audience_rating,content_rating,countries,studios,collection_id,collection_name,
-        credit_entity,credit_language,coalesce(unmatched,false),runtime_ms
-    FROM browse_source WHERE id=ANY(affected_ids) ORDER BY id
-    ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id,kind=excluded.kind,library_id=excluded.library_id,
-        title=excluded.title,year=excluded.year,rating=excluded.rating,genres=excluded.genres,terms=excluded.terms,
-        sort_title=excluded.sort_title,release_date=excluded.release_date,critic_rating=excluded.critic_rating,
-        audience_rating=excluded.audience_rating,content_rating=excluded.content_rating,countries=excluded.countries,
-        studios=excluded.studios,collection_id=excluded.collection_id,collection_name=excluded.collection_name,
-        credit_entity=excluded.credit_entity,credit_language=excluded.credit_language,unmatched=excluded.unmatched,
-        runtime_ms=excluded.runtime_ms,changed_at=clock_timestamp();
-END $$;
-
-CREATE FUNCTION browse_details_changed() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM browse_refresh(array_agg(i.id)) FROM media_item i JOIN metadata_item m ON m.local_id=i.id::text
-    WHERE m.entity_id=coalesce(NEW.entity_id,OLD.entity_id) AND m.language=coalesce(NEW.language,OLD.language);
-    RETURN NULL;
-END $$;
-
-CREATE FUNCTION browse_probe_facts(probe jsonb)
-RETURNS TABLE(duration_ms bigint,bitrate bigint,resolution bigint,uhd boolean,hdr boolean,
-              dolby_vision boolean,hdr10_plus boolean,atmos boolean)
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN duration ~ '^[0-9]{1,9}(\.[0-9]{1,12})?$' THEN nullif(round(duration::numeric*1000),0)::bigint END,
-           CASE WHEN rate ~ '^[1-9][0-9]{0,14}$' THEN rate::bigint END,
-           max(CASE WHEN width>=3800 THEN greatest(height,2160) ELSE height END),
-           bool_or(width>=3800 OR height>=2160),
-           bool_or(pq OR dv OR plus),
-           bool_or(dv), bool_or(plus), bool_or(atmos)
-    FROM (SELECT probe#>>'{format,duration}' duration, probe#>>'{format,bit_rate}' rate) format
-    LEFT JOIN LATERAL (
-        SELECT CASE WHEN video AND stream->>'width' ~ '^[1-9][0-9]{0,4}$' THEN (stream->>'width')::bigint END width,
-               CASE WHEN video AND stream->>'height' ~ '^[1-9][0-9]{0,4}$' THEN (stream->>'height')::bigint END height,
-               video AND stream->>'color_transfer' IN ('smpte2084','arib-std-b67') pq,
-               video AND EXISTS (SELECT FROM jsonb_array_elements(browse_array(stream->'side_data_list')) side
-                   WHERE side ? 'dv_profile' OR lower(side->>'side_data_type') LIKE '%dovi%') dv,
-               video AND EXISTS (SELECT FROM jsonb_array_elements(browse_array(stream->'side_data_list')) side
-                   WHERE lower(side->>'side_data_type') ~ 'hdr10[+]|2094[ -]40') plus,
-               stream->>'codec_type'='audio' AND lower(stream->>'profile') LIKE '%atmos%' atmos
-        FROM jsonb_array_elements(browse_array(probe->'streams')) stream
-        CROSS JOIN LATERAL (SELECT stream->>'codec_type'='video'
-            AND stream#>>'{disposition,attached_pic}' IS DISTINCT FROM '1' video) type
-    ) streams ON true
-    GROUP BY duration,rate
-$$;
-
-CREATE FUNCTION browse_refresh_sources(affected_ids uuid[]) RETURNS void LANGUAGE plpgsql AS $$
-BEGIN
-    IF coalesce(cardinality(affected_ids),0)=0 THEN RETURN; END IF;
-    -- Lock before reading files so concurrent source updates cannot publish older facts.
-    PERFORM id FROM browse_item WHERE id=ANY(affected_ids) ORDER BY id FOR NO KEY UPDATE;
-    WITH facts AS (
-        SELECT b.id, max(t.duration_ms) FILTER (WHERE b.kind NOT IN ('tv','anime')) duration_ms,
-               max(t.bitrate) bitrate, max(t.resolution) resolution, coalesce(bool_or(t.uhd),false) uhd,
-               coalesce(bool_or(t.hdr),false) hdr, coalesce(bool_or(t.dolby_vision),false) dolby_vision,
-               coalesce(bool_or(t.hdr10_plus),false) hdr10_plus, coalesce(bool_or(t.atmos),false) atmos,
-               count(f.id)>count(DISTINCT (s.item_id,s.position)) FILTER (WHERE f.id IS NOT NULL) duplicates
-        FROM browse_item b
-        LEFT JOIN LATERAL (
-            SELECT b.id
-            UNION ALL
-            SELECT e.id FROM browse_item season JOIN browse_item e ON e.parent_id=season.id AND e.kind='episode'
-            WHERE b.kind IN ('tv','anime') AND season.parent_id=b.id AND season.kind='season'
-        ) member ON true
-        LEFT JOIN media_source s ON s.item_id=member.id
-        LEFT JOIN library_file f ON f.id=s.file_id AND NOT f.retired AND f.missing_since IS NULL
-        LEFT JOIN LATERAL browse_probe_facts(f.probe) t ON f.probe ?| ARRAY['format','streams']
-            AND NOT (f.probe ? 'error') AND f.probe->>'encrypted' IS DISTINCT FROM 'true'
-        WHERE b.id=ANY(affected_ids)
-        GROUP BY b.id
-    )
-    UPDATE browse_item b SET duration_ms=t.duration_ms,bitrate=t.bitrate,resolution=t.resolution,uhd=t.uhd,
-        hdr=t.hdr,dolby_vision=t.dolby_vision,hdr10_plus=t.hdr10_plus,atmos=t.atmos,duplicates=t.duplicates,
-        changed_at=clock_timestamp()
-    FROM facts t WHERE b.id=t.id AND
-        (b.duration_ms,b.bitrate,b.resolution,b.uhd,b.hdr,b.dolby_vision,b.hdr10_plus,b.atmos,b.duplicates)
-        IS DISTINCT FROM (t.duration_ms,t.bitrate,t.resolution,t.uhd,t.hdr,t.dolby_vision,t.hdr10_plus,t.atmos,t.duplicates);
-END $$;
-
-CREATE FUNCTION browse_refresh_members(changed_ids uuid[]) RETURNS void LANGUAGE sql AS $$
-    SELECT browse_refresh_sources(array_agg(DISTINCT id)) FROM (
-        SELECT unnest(changed_ids) id
-        UNION ALL
-        SELECT season.parent_id FROM media_item e JOIN media_item season ON season.id=e.parent_id
-        WHERE e.id=ANY(changed_ids) AND e.kind='episode' AND season.kind='season' AND season.parent_id IS NOT NULL
-    ) affected
-$$;
-
-CREATE FUNCTION browse_source_changed() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE ids uuid[];
-BEGIN
-    IF TG_OP='DELETE' THEN
-        SELECT array_agg(DISTINCT item_id) INTO ids FROM old_sources;
-    ELSIF TG_OP='UPDATE' THEN
-        SELECT array_agg(DISTINCT item_id) INTO ids FROM (
-            SELECT item_id FROM old_sources UNION ALL SELECT item_id FROM new_sources
-        ) changed;
-    ELSE
-        -- Pending audio files have no facts. A repeated position can still be a duplicate.
-        SELECT array_agg(DISTINCT n.item_id) INTO ids FROM new_sources n
-        JOIN browse_item b ON b.id=n.item_id JOIN library_file f ON f.id=n.file_id
-        WHERE b.kind IN ('movie','episode') OR f.probe ?| ARRAY['format','streams']
-           OR EXISTS (SELECT FROM media_source other WHERE other.item_id=n.item_id AND other.file_id<>n.file_id);
-    END IF;
-    PERFORM browse_refresh_members(ids);
-    IF TG_OP='INSERT' THEN
-        UPDATE library l SET visibility_revision=visibility_revision+1
-        WHERE l.kind='audiobooks' AND EXISTS (
-            SELECT FROM new_sources s JOIN media_item i ON i.id=s.item_id
-            WHERE i.library_id=l.id AND i.available AND i.kind='audiobook'
-              AND left(s.file_id::text,13) IN (
-                  SELECT left(r.ref,13) FROM profile_playable_reference r
-                  JOIN library_access a USING(account_id)
-                  WHERE a.library_id=l.id AND r.section IN ('queue','audio_bookmarks')
-              )
-        );
-    ELSIF TG_OP='DELETE' THEN
-        UPDATE library l SET visibility_revision=visibility_revision+1
-        WHERE l.kind='audiobooks' AND EXISTS (
-            SELECT FROM old_sources s JOIN media_item i ON i.id=s.item_id
-            WHERE i.library_id=l.id AND i.available AND i.kind='audiobook'
-        );
-    END IF;
-    RETURN NULL;
-END $$;
-
-CREATE FUNCTION browse_file_changed() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM browse_refresh_members(array_agg(DISTINCT s.item_id))
-    FROM new_files n JOIN old_files o USING(id) JOIN media_source s ON s.file_id=n.id
-    WHERE (n.probe,n.retired,n.missing_since) IS DISTINCT FROM (o.probe,o.retired,o.missing_since);
-    -- A file can disappear or lose an embedded chapter before its parent
-    -- is republished. Keep profile queues and bookmarks in sync with both.
-    UPDATE library l SET visibility_revision=visibility_revision+1
-    WHERE l.kind='audiobooks' AND EXISTS (
-        SELECT FROM new_files n JOIN old_files o USING(id)
-        WHERE n.library_id=l.id AND (n.class='primary' OR o.class='primary')
-          AND ((n.retired OR n.missing_since IS NOT NULL) <> (o.retired OR o.missing_since IS NOT NULL)
-               OR (n.probe IS DISTINCT FROM o.probe AND
-                   (n.probe->'chapters',n.probe#>'{format,duration}',n.probe->'error',n.probe->'encrypted')
-                   IS DISTINCT FROM (o.probe->'chapters',o.probe#>'{format,duration}',o.probe->'error',o.probe->'encrypted')))
-          -- Match both standalone IDs and the 48-bit source prefix of embedded IDs.
-          AND left(n.id::text,13) IN (
-              SELECT left(r.ref,13) FROM profile_playable_reference r
-              JOIN library_access a USING(account_id)
-              WHERE a.library_id=l.id AND r.section IN ('queue','audio_bookmarks')
-          )
-    );
-    RETURN NULL;
-END $$;
-
-CREATE FUNCTION browse_catalog_changed() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE ids uuid[];
-BEGIN
-    PERFORM browse_refresh(array_agg(id)) FROM published;
-    -- Changes in availability and membership affect the old and new series.
-    WITH changed AS (
-        SELECT n.id,n.kind,n.available,n.parent_id,o.kind old_kind,o.parent_id old_parent
-        FROM published n JOIN previous o USING(id)
-        WHERE (n.available,n.kind,n.parent_id) IS DISTINCT FROM (o.available,o.kind,o.parent_id)
-    ), affected AS (
-        SELECT id FROM changed WHERE available
-        UNION ALL
-        SELECT parent_id FROM changed WHERE kind='season'
-        UNION ALL
-        SELECT old_parent FROM changed WHERE old_kind='season'
-        UNION ALL
-        SELECT season.parent_id FROM changed c JOIN media_item season ON season.id=c.parent_id
-        WHERE c.kind='episode' AND season.kind='season'
-        UNION ALL
-        SELECT season.parent_id FROM changed c JOIN media_item season ON season.id=c.old_parent
-        WHERE c.old_kind='episode' AND season.kind='season'
-    )
-    SELECT array_agg(DISTINCT id) INTO ids FROM affected WHERE id IS NOT NULL;
-    PERFORM browse_refresh_sources(ids);
-    -- A scan may finish long before publication. Advance the profile feed in
-    -- this transaction, only when references can resolve differently.
-    UPDATE library SET visibility_revision=visibility_revision+1
-    WHERE id IN (
-        SELECT affected.library_id
-        FROM published n JOIN previous o USING(id)
-        CROSS JOIN LATERAL (VALUES (n.library_id), (o.library_id)) affected(library_id)
-        WHERE (n.available OR o.available) AND (
-            (n.available,n.library_id,n.kind) IS DISTINCT FROM (o.available,o.library_id,o.kind)
-            OR (n.parent_id IS DISTINCT FROM o.parent_id AND EXISTS (
-                SELECT FROM profile_playable_reference r JOIN library_access a USING(account_id)
-                WHERE a.library_id=affected.library_id AND (
-                    (r.section='audio_bookmarks' AND r.ref=n.id::text)
-                    OR (strpos(r.ref,'/')>0 AND (
-                        n.id::text=ANY(string_to_array(r.ref,'/'))
-                        OR (n.kind='season' AND split_part(r.ref,'/',1) IN (n.parent_id::text,o.parent_id::text))
-                    ))
-                )
-            ))
-        )
-    );
-    RETURN NULL;
-END $$;
-
-CREATE FUNCTION profile_catalog_deleted() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    UPDATE library SET visibility_revision=visibility_revision+1
-    WHERE id IN (SELECT library_id FROM removed WHERE available);
-    RETURN NULL;
-END $$;
-
-CREATE FUNCTION profile_feed_membership() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    UPDATE listen_podcast SET visibility_revision=visibility_revision+1
-    WHERE id IN (SELECT podcast_id FROM members);
-    RETURN NULL;
-END $$;
-
--- Indexes
-
-CREATE INDEX metadata_item_queue ON metadata_item(due) WHERE state='queued';
-
-CREATE UNIQUE INDEX metadata_item_request ON metadata_item(request_id) WHERE request_id IS NOT NULL;
-
-CREATE INDEX metadata_item_pending ON metadata_item(request_id) WHERE state='pending';
-
-CREATE INDEX metadata_binding ON metadata_item(entity_id,language) WHERE entity_id IS NOT NULL;
-
-CREATE INDEX metadata_refresh ON metadata_snapshot(due) WHERE wanted;
-
-CREATE INDEX task_history ON task_run (name, job_id DESC);
-
-CREATE UNIQUE INDEX task_active ON task_run (name) WHERE finished_at IS NULL;
-
-CREATE INDEX library_file_active ON library_file(library_id, class) WHERE missing_since IS NULL;
-
-CREATE INDEX library_entry_title ON library_entry (lower(title), year);
-
-CREATE INDEX library_entry_album ON library_entry (creator, album, disc, track) WHERE album IS NOT NULL;
-
-CREATE UNIQUE INDEX current_library_path ON library_file(library_id,path) WHERE NOT retired;
-
-CREATE INDEX media_siblings ON media_item(library_id,parent_id,number,title) WHERE available;
-
-CREATE INDEX media_parent ON media_item(parent_id) WHERE available;
-
-CREATE INDEX media_binding ON media_item((id::text));
-
-CREATE INDEX media_source_file ON media_source(file_id);
-
-CREATE INDEX account_session ON login_session(account_id);
-
-CREATE INDEX file_ticket_session ON file_ticket(session_digest);
-
-CREATE INDEX scan_history ON scan_run(library_id,id DESC);
-
-CREATE INDEX scan_pending ON scan_run(library_id) WHERE finished_at IS NULL;
-
-CREATE INDEX scan_job ON scan_run(job_id) WHERE job_id IS NOT NULL;
-
-CREATE INDEX admin_event_retention ON admin_event(occurred_at);
-
-CREATE INDEX recent_playback ON playback(created_at DESC);
-
-CREATE INDEX sonic_stamp ON library_file(stamp) WHERE NOT retired;
-
-CREATE INDEX scan_latest ON scan_run(library_id,id DESC);
-
-CREATE INDEX admin_issue_page ON library_file(library_id,path)
-    WHERE NOT retired AND (issue IS NOT NULL OR probe ? 'error' OR missing_since IS NOT NULL);
-
-CREATE INDEX snapshot_age ON metadata_snapshot(checked_at NULLS FIRST,entity_id,language)
-    WHERE NOT wanted AND error_code IS NULL;
-
-CREATE INDEX marker_reference ON skip_marker(reference_id);
-
-CREATE INDEX marker_season ON skip_marker(season_id);
-
-CREATE INDEX browse_name ON browse_item(kind,lower(title),id);
-
-CREATE INDEX browse_recent ON browse_item(kind,added_at DESC,year DESC NULLS LAST,id);
-
-CREATE INDEX browse_year ON browse_item(kind,year DESC NULLS LAST,id);
-
-CREATE INDEX browse_score ON browse_item(rating DESC NULLS LAST,id) WHERE rating IS NOT NULL;
-
-CREATE INDEX browse_group ON browse_item(library_id,kind,id);
-
-CREATE INDEX browse_child ON browse_item(parent_id,kind,id);
-
-CREATE INDEX browse_terms ON browse_item USING gin(terms gin_trgm_ops);
-
-CREATE INDEX browse_changed ON browse_item(library_id,changed_at DESC);
-
-CREATE INDEX browse_art_folder ON library_file(library_id,regexp_replace(path,'(^|/)[^/]*$',''))
-  WHERE class='artwork' AND NOT retired AND missing_since IS NULL;
-
-CREATE INDEX progress_history ON media_progress(account_id,updated_at DESC);
-
-CREATE INDEX metadata_hierarchy_due ON metadata_hierarchy_job(due, scope_id)
-    WHERE due IS NOT NULL;
-
-CREATE INDEX metadata_hierarchy_children ON media_item(parent_id, id)
-    WHERE available AND kind IN ('season', 'episode', 'album', 'track');
-
-CREATE INDEX profile_media ON profile_entry(account_id, section, item_id)
-    WHERE item_id IS NOT NULL;
-
-CREATE INDEX listening_progress ON media_progress(account_id, updated_at DESC, item_id DESC)
-    WHERE unit = 'ms' AND (position > 0 OR finished);
-
-CREATE UNIQUE INDEX library_smb_url ON library (smb_url) WHERE smb_url IS NOT NULL;
-
-CREATE INDEX sonic_search_profile ON sonic_search (stamp, version);
-
-CREATE INDEX sonic_search_file ON library_file (library_id, stamp, id)
-    WHERE sonic_indexable(class, missing_since, retired, probe);
-
-CREATE INDEX sonic_search_recent_feedback ON profile_entry (account_id, section, updated_at DESC, key)
-    WHERE item_id IS NOT NULL AND section IN ('loved', 'reactions');
-
-CREATE INDEX metadata_display_link_due ON metadata_display_link(due, entity_id, language)
-    WHERE due IS NOT NULL;
-
-CREATE INDEX browse_credit_parent ON browse_credit(entity_id, language);
-
-CREATE INDEX browse_credit_id ON browse_credit(person);
-
-CREATE INDEX browse_credit_name ON browse_credit USING gin(terms gin_trgm_ops);
-
-CREATE INDEX library_pending_probe ON library_file(library_id, path)
-WHERE class='primary' AND NOT retired AND missing_since IS NULL
-  AND probe @> '{"pending":true}' AND NOT probe @> '{"rescan_required":true}';
-
--- Match a scanned lyrics sidecar without walking the share while a track plays.
-CREATE INDEX library_lyrics ON library_file(library_id,lower(path))
-    WHERE class='lyrics' AND missing_since IS NULL AND NOT retired;
-
-CREATE INDEX metadata_conflict_due ON metadata_item(due)
-    WHERE state='failed' AND error_code='identity_conflict' AND identity_rechecks<2;
-
-CREATE INDEX media_shelf_changed ON media_progress (account_id,shelf_changed_at DESC);
-
-CREATE INDEX listen_radio_list ON listen_radio(account_id, favorite DESC, lower(title), id);
-
-CREATE INDEX listen_podcast_list ON listen_podcast(account_id, subscribed DESC, lower(title), id);
-
-CREATE INDEX listen_episode_page ON listen_episode(podcast_id, published_at DESC NULLS LAST, seen_at DESC, ordinal, id);
-
-CREATE INDEX browse_sort_name ON browse_item(library_id,kind,sort_title,id);
-
-CREATE INDEX browse_sort_year ON browse_item(library_id,kind,year DESC NULLS LAST,id DESC);
-
-CREATE INDEX browse_sort_decade ON browse_item(library_id,kind,(year/10*10));
-
-CREATE INDEX browse_sort_release ON browse_item(library_id,kind,release_date DESC NULLS LAST,id DESC) WHERE release_date IS NOT NULL;
-
-CREATE INDEX browse_sort_rating ON browse_item(library_id,kind,rating DESC NULLS LAST,id DESC) WHERE rating IS NOT NULL;
-
-CREATE INDEX browse_sort_critic ON browse_item(library_id,kind,critic_rating DESC NULLS LAST,id DESC) WHERE critic_rating IS NOT NULL;
-
-CREATE INDEX browse_sort_audience ON browse_item(library_id,kind,audience_rating DESC NULLS LAST,id DESC) WHERE audience_rating IS NOT NULL;
-
-CREATE INDEX browse_sort_cert ON browse_item(library_id,kind,content_rating,id) WHERE content_rating IS NOT NULL;
-
-CREATE INDEX browse_sort_duration ON browse_item(library_id,kind,coalesce(duration_ms,runtime_ms) DESC NULLS LAST,id DESC)
-    WHERE duration_ms IS NOT NULL OR runtime_ms IS NOT NULL;
-
-CREATE INDEX browse_sort_resolution ON browse_item(library_id,kind,resolution DESC NULLS LAST,id DESC) WHERE resolution IS NOT NULL;
-
-CREATE INDEX browse_sort_bitrate ON browse_item(library_id,kind,bitrate DESC NULLS LAST,id DESC) WHERE bitrate IS NOT NULL;
-
-CREATE INDEX browse_sort_added ON browse_item(library_id,kind,added_at DESC,id DESC);
-
-CREATE INDEX browse_filter_collection ON browse_item(library_id,kind,collection_id) WHERE collection_id IS NOT NULL;
-
-CREATE INDEX browse_filter_genre ON browse_item USING gin(genres);
-
-CREATE INDEX browse_filter_country ON browse_item USING gin(countries) WHERE cardinality(countries)>0;
-
-CREATE INDEX browse_filter_studio ON browse_item USING gin(studios) WHERE cardinality(studios)>0;
-
-CREATE INDEX browse_filter_uhd ON browse_item(library_id,kind,id) WHERE uhd;
-
-CREATE INDEX browse_filter_hdr ON browse_item(library_id,kind,id) WHERE hdr;
-
-CREATE INDEX browse_filter_dolby_vision ON browse_item(library_id,kind,id) WHERE dolby_vision;
-
-CREATE INDEX browse_filter_hdr10_plus ON browse_item(library_id,kind,id) WHERE hdr10_plus;
-
-CREATE INDEX browse_filter_atmos ON browse_item(library_id,kind,id) WHERE atmos;
-
-CREATE INDEX browse_filter_unmatched ON browse_item(library_id,kind,id) WHERE unmatched;
-
-CREATE INDEX browse_filter_duplicates ON browse_item(library_id,kind,id) WHERE duplicates;
-
-CREATE INDEX browse_filter_credit ON browse_credit(person,browse_role(department,credit),entity_id,language);
-
-CREATE INDEX browse_facet_credit ON browse_item(library_id,kind,credit_entity,credit_language) WHERE credit_entity IS NOT NULL;
-
-CREATE INDEX profile_operation_expiry ON profile_operation(created_at, account_id, op_id);
-
-CREATE UNIQUE INDEX profile_cursor_snapshot ON profile_cursor(account_id, version, scope, revisions);
-CREATE INDEX profile_cursor_expiry ON profile_cursor(expires_at, account_id, cursor);
-CREATE INDEX profile_cursor_account_expiry ON profile_cursor(account_id, expires_at, cursor);
-
-CREATE INDEX library_scan_path_fold ON library_file(library_id,lower(path))
-    WHERE NOT retired AND missing_since IS NULL AND class IN ('nfo','plexmatch');
-
-CREATE INDEX library_scan_work_ready ON library_file_work(library_id,sidecar DESC,due,path)
-    WHERE due IS NOT NULL;
-
-CREATE INDEX library_scan_work_parked ON library_file_work(library_id,path)
-    WHERE probe_required AND NOT probe AND error_code IS NULL;
-
-CREATE INDEX progress_undo_age ON progress_undo(applied_at);
-
--- Triggers
-
-CREATE TRIGGER scan_event AFTER INSERT OR UPDATE OF finished_at ON scan_run
-    FOR EACH ROW EXECUTE FUNCTION record_run_event();
-
-CREATE TRIGGER task_event AFTER INSERT OR UPDATE OF finished_at ON task_run
-    FOR EACH ROW EXECUTE FUNCTION record_run_event();
-
-CREATE TRIGGER label_admin_event BEFORE INSERT ON admin_event
-    FOR EACH ROW EXECUTE FUNCTION admin_subject();
-
-CREATE TRIGGER browse_insert AFTER INSERT ON media_item REFERENCING NEW TABLE AS published
-    FOR EACH STATEMENT EXECUTE FUNCTION browse_publish();
-
-CREATE TRIGGER browse_match AFTER UPDATE OF entity_id,language,local_edits ON metadata_item
-    FOR EACH ROW WHEN ((OLD.entity_id,OLD.language,OLD.local_edits) IS DISTINCT FROM
-        (NEW.entity_id,NEW.language,NEW.local_edits)) EXECUTE FUNCTION browse_binding();
-
-CREATE TRIGGER sonic_project_profile AFTER INSERT OR UPDATE OF embedding ON sonic_profile
-    FOR EACH ROW EXECUTE FUNCTION sonic_publish_projection();
-
-CREATE TRIGGER sonic_index_new_files AFTER INSERT ON library_file
-    REFERENCING NEW TABLE AS active_files FOR EACH STATEMENT EXECUTE FUNCTION sonic_search_files();
-
-CREATE TRIGGER sonic_index_changed_files AFTER UPDATE ON library_file
-    REFERENCING OLD TABLE AS previous_files NEW TABLE AS active_files
-    FOR EACH STATEMENT EXECUTE FUNCTION sonic_search_files();
-
-CREATE TRIGGER sonic_index_deleted_files AFTER DELETE ON library_file
-    REFERENCING OLD TABLE AS previous_files FOR EACH STATEMENT EXECUTE FUNCTION sonic_search_files();
-
-CREATE TRIGGER refresh_credits AFTER INSERT OR UPDATE OF details ON metadata_display_link
-    FOR EACH ROW EXECUTE FUNCTION refresh_browse_credits();
-
-CREATE TRIGGER browse_details_ready AFTER INSERT OR DELETE ON metadata_display_link
-    FOR EACH ROW EXECUTE FUNCTION browse_details_changed();
-
-CREATE TRIGGER browse_match_state AFTER UPDATE OF state ON metadata_item
-    FOR EACH ROW WHEN (OLD.state IS DISTINCT FROM NEW.state AND
-        (OLD.entity_id,OLD.language,OLD.local_edits) IS NOT DISTINCT FROM (NEW.entity_id,NEW.language,NEW.local_edits))
-    EXECUTE FUNCTION browse_binding();
-
-CREATE TRIGGER browse_bound AFTER INSERT ON metadata_item
-    FOR EACH ROW WHEN (NEW.entity_id IS NOT NULL OR NEW.local_edits <> '{}' OR NEW.state IN ('no_match','needs_selection'))
-    EXECUTE FUNCTION browse_binding();
-
-CREATE TRIGGER browse_unbound AFTER DELETE ON metadata_item
-    FOR EACH ROW WHEN (OLD.entity_id IS NOT NULL OR OLD.local_edits <> '{}' OR OLD.state IN ('no_match','needs_selection'))
-    EXECUTE FUNCTION browse_binding();
-
-CREATE TRIGGER browse_snapshot_refresh AFTER INSERT OR UPDATE OF edition,actual_language,revision,reset_revision
-    OR DELETE ON metadata_snapshot FOR EACH ROW EXECUTE FUNCTION browse_snapshot();
-
-CREATE TRIGGER browse_details_changed AFTER UPDATE OF details,revision,actual_language ON metadata_display_link
-    FOR EACH ROW WHEN ((NEW.details,NEW.revision,NEW.actual_language) IS DISTINCT FROM
-        (OLD.details,OLD.revision,OLD.actual_language))
-    EXECUTE FUNCTION browse_details_changed();
-
-CREATE TRIGGER browse_source_insert AFTER INSERT ON media_source REFERENCING NEW TABLE AS new_sources
-    FOR EACH STATEMENT EXECUTE FUNCTION browse_source_changed();
-
-CREATE TRIGGER browse_source_update AFTER UPDATE ON media_source REFERENCING OLD TABLE AS old_sources NEW TABLE AS new_sources
-    FOR EACH STATEMENT EXECUTE FUNCTION browse_source_changed();
-
-CREATE TRIGGER browse_source_delete AFTER DELETE ON media_source REFERENCING OLD TABLE AS old_sources
-    FOR EACH STATEMENT EXECUTE FUNCTION browse_source_changed();
-
-CREATE TRIGGER browse_file_update AFTER UPDATE ON library_file REFERENCING OLD TABLE AS old_files NEW TABLE AS new_files
-    FOR EACH STATEMENT EXECUTE FUNCTION browse_file_changed();
-
-CREATE TRIGGER browse_update AFTER UPDATE ON media_item REFERENCING OLD TABLE AS previous NEW TABLE AS published
-    FOR EACH STATEMENT EXECUTE FUNCTION browse_catalog_changed();
-
-CREATE TRIGGER profile_catalog_delete AFTER DELETE ON media_item
-    REFERENCING OLD TABLE AS removed FOR EACH STATEMENT EXECUTE FUNCTION profile_catalog_deleted();
-
-CREATE TRIGGER profile_episode_delete AFTER DELETE ON listen_episode
-    REFERENCING OLD TABLE AS members FOR EACH STATEMENT EXECUTE FUNCTION profile_feed_membership();
-
--- Initial state
-
-INSERT INTO service_identity (service) VALUES ('heya');
-
-INSERT INTO metadata_sync DEFAULT VALUES;
-
-INSERT INTO profile_receipt_pruning DEFAULT VALUES;
-
-INSERT INTO task_schedule (name, expression, next_run) VALUES
-    ('cleanup', '17 * * * *', now()),
-    ('library_scan', '37 * * * *', NULL),
-    ('sonic_analysis', '43 * * * *', NULL),
-    ('metadata_refresh', '23 * * * *', NULL);
+CREATE INDEX service_status_heartbeat ON service_status (last_heartbeat_at);
+
+-- Fresh installations use these schedules when recurring jobs are enabled.
+INSERT INTO config (account_id, key, value) VALUES
+    (NULL, 'scan_schedule', '37 * * * *'),
+    (NULL, 'sonic_schedule', '43 * * * *'),
+    (NULL, 'metadata_schedule', '23 * * * *'),
+    (NULL, 'cleanup_schedule', '17 * * * *'),
+    (NULL, 'scan_enabled', 'false'),
+    (NULL, 'sonic_enabled', 'false'),
+    (NULL, 'metadata_enabled', 'false'),
+    (NULL, 'cleanup_enabled', 'true');

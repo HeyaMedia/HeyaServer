@@ -53,20 +53,17 @@ pub(super) async fn read(
     let limit = limit(query.limit)?;
     let before = query.before.as_deref().map(cursor).transpose()?;
     let mut entries: Vec<Progress> = sqlx::query_as(
-        "SELECT i.id, i.kind, p.position, p.finished, p.updated_at,
-         CASE WHEN i.kind='track' THEN coalesce((p.reading_state#>>'{music,play_count}')::bigint,0) END AS play_count,
-         CASE WHEN i.kind='track' THEN (p.reading_state#>>'{music,last_played_at}')::timestamptz END AS last_played_at
-         FROM media_progress p
-         JOIN media_item i ON i.id = p.item_id
+        "SELECT i.id, i.kind, p.position, p.finished, p.last_played_at AS updated_at,
+                CASE WHEN i.kind = 'track' THEN p.play_count::bigint END AS play_count,
+                CASE WHEN i.kind = 'track' THEN p.last_played_at END AS last_played_at
+         FROM entity_progress p
+         JOIN entities i ON i.id = p.entity_id
+         JOIN libraries l ON l.id = i.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.account_id = p.account_id AND a.library_id = i.library_id
-         LEFT JOIN media_item parent ON parent.id = i.parent_id
-            AND parent.library_id = i.library_id AND parent.available
-         WHERE p.account_id = $1 AND i.available AND p.unit = 'ms'
-           AND (p.position > 0 OR p.finished)
-           AND (i.kind IN ('track', 'audiobook', 'podcast_episode')
-                OR (i.kind = 'episode' AND parent.kind = 'podcast'))
-           AND ($2::timestamptz IS NULL OR (p.updated_at, p.item_id) < ($2, $3::uuid))
-         ORDER BY p.updated_at DESC, p.item_id DESC LIMIT $4",
+         WHERE p.account_id = $1 AND i.available AND p.position_unit = 'ms'
+           AND p.last_played_at IS NOT NULL AND i.kind IN ('track', 'audiobook')
+           AND (p.last_played_at, p.entity_id) < (coalesce($2::timestamptz,'infinity'), $3::uuid)
+         ORDER BY p.last_played_at DESC, p.entity_id DESC LIMIT $4",
     )
     .bind(session.user)
     .bind(before.map(|(at, _)| at))
@@ -74,8 +71,43 @@ pub(super) async fn read(
     .bind(limit + 1)
     .fetch_all(&pool)
     .await?;
+    let podcast: Vec<(String, String, i64, bool, DateTime<Utc>)> = sqlx::query_as(
+        "WITH listened AS NOT MATERIALIZED (
+            SELECT p.feed_key,p.episode_key,p.position_ms,p.played,p.last_played_at
+            FROM podcast_state p JOIN podcast_state f ON f.account_id=p.account_id
+              AND f.feed_url=p.feed_url AND f.episode_key IS NULL
+            WHERE p.account_id=$1 AND p.episode_key IS NOT NULL AND p.last_played_at IS NOT NULL
+         ) SELECT * FROM listened WHERE last_played_at=$2
+         UNION ALL (SELECT * FROM listened WHERE last_played_at<coalesce($2::timestamptz,'infinity')
+             ORDER BY last_played_at DESC FETCH FIRST $3 ROWS WITH TIES)",
+    )
+    .bind(session.user)
+    .bind(before.map(|(at, _)| at))
+    .bind(limit + 1)
+    .fetch_all(&pool)
+    .await?;
+    entries.extend(
+        podcast
+            .into_iter()
+            .filter_map(|(feed, episode, position, finished, at)| {
+                let id = crate::http::listen::episode_id(&feed, &episode);
+                if before.is_some_and(|cursor| (at, id) >= cursor) {
+                    return None;
+                }
+                Some(Progress {
+                    id,
+                    kind: "podcast_episode".into(),
+                    position,
+                    finished,
+                    updated_at: at,
+                    play_count: None,
+                    last_played_at: None,
+                })
+            }),
+    );
+    entries.sort_unstable_by_key(|row| std::cmp::Reverse((row.updated_at, row.id)));
     let next = if entries.len() > limit as usize {
-        entries.pop();
+        entries.truncate(limit as usize);
         entries
             .last()
             .map(|row| format!("{}/{}", row.updated_at.to_rfc3339(), row.id))

@@ -25,6 +25,7 @@ impl Loudness {
     pub(super) async fn fallback(
         &mut self,
         pool: &sqlx::PgPool,
+        file_id: uuid::Uuid,
         stamp: &str,
         probe: &Value,
     ) -> sqlx::Result<()> {
@@ -40,19 +41,30 @@ impl Loudness {
         {
             return Ok(());
         }
-        let mix: Option<sqlx::types::Json<crate::sonic::Mix>> = sqlx::query_scalar(
-            "SELECT details->'mix' FROM sonic_profile WHERE stamp=$1 AND version=$2
-             AND jsonb_typeof(details->'mix')='object' AND finished_at IS NOT NULL",
-        )
-        .bind(stamp)
-        .bind(crate::sonic::VERSION)
-        .fetch_optional(pool)
-        .await?;
-        if let Some(mix) = mix {
+        let mut measured = crate::sonic::mix_for_file(pool, file_id, stamp).await?;
+        if measured.is_none() {
+            use crate::sonic::basics::{Task, prepare};
+            // Playback remains usable when the storage or meter is slow. Let
+            // the bounded task finish and retain the result for the next play.
+            static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            if let Ok(slot) = SLOTS.try_acquire() {
+                let (pool, stamp) = (pool.clone(), stamp.to_owned());
+                let task = tokio::spawn(async move {
+                    let _slot = slot;
+                    prepare(&pool, file_id, &stamp, Task::Loudness).await
+                });
+                if let Ok(Ok(Ok(level))) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), task).await
+                {
+                    measured = level;
+                }
+            }
+        }
+        if let Some(mix) = measured {
             self.gain_db = Some(mix.gain_db());
             self.peak_limited = -18.0 - mix.integrated_lufs > -mix.true_peak_dbtp;
             self.gain_source = Some("original_mix");
-            self.measured = Some(mix.0);
+            self.measured = Some(mix);
         }
         Ok(())
     }
@@ -129,8 +141,17 @@ pub(super) fn describe(probe: &Value, stream: &Value, album_playback: bool) -> (
         None => (Mode::Track, track.gain(), track.peak),
     };
     let gain_db = gain.map(|db| peak.map_or(db, |p| db.min(-20.0 * p.log10())));
-    let level = match mode { Mode::Album => &album, Mode::Track => &track };
-    let gain_source = gain.map(|_| if level.replay_gain_db.is_some() { "replay_gain" } else { "r128" });
+    let level = match mode {
+        Mode::Album => &album,
+        Mode::Track => &track,
+    };
+    let gain_source = gain.map(|_| {
+        if level.replay_gain_db.is_some() {
+            "replay_gain"
+        } else {
+            "r128"
+        }
+    });
     let gapless = &stream["gapless"];
     (
         Loudness {

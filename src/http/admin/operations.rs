@@ -96,7 +96,7 @@ pub(super) async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
         count(*) FILTER(WHERE j.state='discarded') discarded,count(*) FILTER(WHERE j.state='cancelled') cancelled,
         floor(extract(epoch FROM now()-min(j.scheduled_at) FILTER(WHERE j.state IN ('available','retryable','scheduled')
             AND j.scheduled_at<now())))::bigint oldest_wait_seconds
-        FROM (VALUES ('default'),('library'),('library_processing'),('maintenance'),('sonic'),('markers')) n(name)
+        FROM (VALUES ('default'),('library'),('library_processing'),('audio_preparation'),('video_preparation'),('artwork'),('maintenance'),('sonic'),('markers')) n(name)
         LEFT JOIN river_queue q USING(name) LEFT JOIN river_job j ON j.queue=n.name
         GROUP BY n.name,q.name,q.paused_at ORDER BY n.name").fetch_all(pool).await?)
 }
@@ -128,7 +128,15 @@ async fn pause(
 ) -> Result<StatusCode> {
     if !matches!(
         name.as_str(),
-        "default" | "library" | "library_processing" | "maintenance" | "sonic" | "markers"
+        "default"
+            | "library"
+            | "library_processing"
+            | "maintenance"
+            | "sonic"
+            | "markers"
+            | "audio_preparation"
+            | "video_preparation"
+            | "artwork"
     ) {
         return Err(hidden());
     }
@@ -178,7 +186,7 @@ struct Job {
     marker_failed: Option<i32>,
     marker_detected: Option<i32>,
     queue: String,
-    #[schemars(extend("enum" = ["probe","library_scan","library_process","library_probe","maintenance","sonic_analysis","detect_markers"]))]
+    #[schemars(extend("enum" = ["probe","library_scan","library_identify","library_process","library_probe","maintenance","sonic_analysis","detect_markers","track_loudness","track_fingerprint","video_keyframes","video_trickplay","artwork_warm"]))]
     kind: String,
     #[schemars(extend("enum" = ["available","scheduled","running","completed","cancelled","discarded","pending","retryable"]))]
     state: String,
@@ -230,15 +238,16 @@ async fn one_job(
 async fn find_jobs(pool: &PgPool, q: JobFilter, id: Option<i64>) -> Result<Vec<Job>> {
     Ok(sqlx::query_as("SELECT j.id,j.queue,j.kind,j.state::text,j.attempt::integer,j.max_attempts::integer,
         j.created_at,j.scheduled_at,j.attempted_at,j.finalized_at,
-        t.name AS task,l.id AS library_id,
-        d.processed marker_processed,d.reused marker_reused,d.failed marker_failed,d.detected marker_detected,
-        coalesce(p.error_code,s.error_code,CASE WHEN j.state='discarded' THEN 'job_failed' END) AS error_code
-        FROM river_job j LEFT JOIN task_run t ON t.job_id=j.id
-        LEFT JOIN library l ON j.kind IN ('library_scan','library_process','library_probe','sonic_analysis','detect_markers')
-            AND l.id::text=coalesce(j.args->>'library_id',j.args->>'id')
-        LEFT JOIN marker_run d ON d.job_id=j.id
-        LEFT JOIN sonic_profile p ON p.job_id=j.id
-        LEFT JOIN LATERAL (SELECT error_code FROM scan_run WHERE job_id=j.id ORDER BY id DESC LIMIT 1) s ON true
+        t.task,l.id AS library_id,
+        CASE WHEN j.kind='detect_markers' THEN t.processed_count::integer END marker_processed,
+        CASE WHEN j.kind='detect_markers' THEN t.reused_count::integer END marker_reused,
+        CASE WHEN j.kind='detect_markers' THEN t.failed_count::integer END marker_failed,
+        CASE WHEN j.kind='detect_markers' THEN t.detected_count::integer END marker_detected,
+        CASE WHEN j.state='discarded' OR t.outcome='failed' THEN 'job_failed' END AS error_code
+        FROM river_job j LEFT JOIN task_runs t ON t.job_key=j.id
+        LEFT JOIN libraries l ON l.removed_at IS NULL AND (l.id=t.library_id OR (
+            j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
+            AND l.id::text=coalesce(j.args->>'library_id',j.args->>'id')))
         WHERE ($1::text IS NULL OR j.queue=$1) AND ($2::text IS NULL OR j.state::text=$2)
         AND ($3::text IS NULL OR j.kind=$3) AND ($4::bigint IS NULL OR j.id<$4)
         AND ($6::bigint IS NULL OR j.id=$6)
@@ -295,6 +304,19 @@ async fn job(
                 .tx(&mut tx)
                 .await
                 .map_err(ApiError::unavailable)?;
+            if kind == "library_scan" {
+                // River reuses the job ID. Only an explicit retry may release the
+                // previous attempt's key so redelivery alone cannot rerun a scan.
+                sqlx::query(
+                    "UPDATE task_runs SET job_key=NULL,
+                        finished_at=coalesce(finished_at,clock_timestamp()),
+                        outcome=coalesce(outcome,'interrupted')
+                     WHERE task='library_scan' AND job_key=$1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
             (job, "job.retried")
         }
         Action::Cancel => {
@@ -307,8 +329,8 @@ async fn job(
                 .tx(&mut tx)
                 .await
                 .map_err(ApiError::unavailable)?;
-            if job.state.as_str() == "cancelled" && kind == "maintenance" {
-                sqlx::query("UPDATE task_run SET finished_at=now(),outcome='cancelled' WHERE job_id=$1 AND finished_at IS NULL")
+            if job.state.as_str() == "cancelled" {
+                sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp(),outcome='cancelled' WHERE job_key=$1 AND finished_at IS NULL")
                     .bind(id).execute(&mut *tx).await?;
             }
             (job, "job.cancel_requested")
@@ -343,21 +365,10 @@ async fn set_schedule(
     if data.expression.is_none() && data.enabled.is_none() {
         return Err(invalid());
     }
-    let (current, now, enabled): (String, i64, bool) = sqlx::query_as(
-        "SELECT expression,floor(extract(epoch FROM now()))::bigint,next_run IS NOT NULL
-        FROM task_schedule WHERE name=$1 FOR UPDATE",
-    )
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await?;
-    let spec = data.expression.unwrap_or(current);
-    let next = scheduler::next(&spec, now).map_err(|_| invalid())?;
-    sqlx::query("UPDATE task_schedule SET expression=$2,next_run=to_timestamp($3) WHERE name=$1")
-        .bind(&name)
-        .bind(spec)
-        .bind(data.enabled.unwrap_or(enabled).then_some(next as f64))
-        .execute(&mut *tx)
-        .await?;
+    if let Some(spec) = data.expression.as_deref() {
+        scheduler::next(spec, chrono::Utc::now().timestamp()).map_err(|_| invalid())?;
+    }
+    scheduler::configure(&mut tx, &name, data.expression.as_deref(), data.enabled).await?;
     audit(&mut tx, &actor, "schedule.configured", name).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -369,10 +380,9 @@ async fn run(
     Path(Named { name }): Path<Named>,
 ) -> Result<(StatusCode, Json<Delivery>)> {
     let mut tx = begin_postgres(&pool).await?;
-    sqlx::query("SELECT name FROM task_schedule WHERE name=$1")
-        .bind(&name)
-        .fetch_one(&mut *tx)
-        .await?;
+    if !scheduler::known(&name) {
+        return Err(hidden());
+    }
     let job_id = scheduler::tick_in(&mut tx, &client(&pool)?, Some(&name))
         .await
         .map_err(ApiError::unavailable)?
@@ -402,15 +412,20 @@ struct Run {
 async fn history(_: Admin, State(pool): State<PgPool>, Query(p): Query<Page>) -> Result<List<Run>> {
     let total = if p.include_total == Some(true) {
         Some(
-            sqlx::query_scalar("SELECT count(*) FROM task_run")
-                .fetch_one(&pool)
-                .await?,
+            sqlx::query_scalar(
+                "SELECT count(*) FROM task_runs WHERE library_id IS NULL AND job_key IS NOT NULL",
+            )
+            .fetch_one(&pool)
+            .await?,
         )
     } else {
         None
     };
-    Ok(page(sqlx::query_as("SELECT r.job_id,r.name,r.queued_at,r.started_at,r.finished_at,
-        coalesce(r.outcome,j.state::text,'interrupted') state,r.affected FROM task_run r LEFT JOIN river_job j ON j.id=r.job_id
-        WHERE ($1::bigint IS NULL OR r.job_id<$1) ORDER BY r.job_id DESC LIMIT $2 OFFSET $3")
+    Ok(page(sqlx::query_as("SELECT r.job_key AS job_id,r.task AS name,r.queued_at,r.started_at,r.finished_at,
+        coalesce(r.outcome,j.state::text,'interrupted') state,
+        CASE WHEN r.finished_at IS NOT NULL THEN r.changed_count END AS affected
+        FROM task_runs r LEFT JOIN river_job j ON j.id=r.job_key
+        WHERE r.library_id IS NULL AND r.job_key IS NOT NULL AND ($1::bigint IS NULL OR r.job_key<$1)
+        ORDER BY r.job_key DESC LIMIT $2 OFFSET $3")
         .bind(p.before).bind(limit(p.limit)).bind(offset(p.offset,p.before)?).fetch_all(&pool).await?,total))
 }

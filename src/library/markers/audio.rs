@@ -1,22 +1,21 @@
 //! Fingerprint short windows only. Keep the end of a shared sequence inside
 //! the match so an unrelated scene after the credits is never included.
-use super::{Episode, Marker};
+use super::{Episode, Marker, cache::Cache};
 use crate::library::probe;
+use crate::library::volume::{MediaInput, Purpose, Volume};
 use anyhow::{Context, Result, ensure};
 use rusty_chromaprint::{Configuration, Fingerprinter, match_fingerprints};
 use sqlx::PgPool;
 use std::{collections::HashSet, path::Path};
 use tokio::process::Command;
 
-const VERSION: i32 = 1;
-#[derive(sqlx::FromRow)]
 pub(super) struct Signature {
-    opening: Vec<i32>,
-    ending: Vec<i32>,
-    tail_ms: i64,
+    pub(super) opening: Vec<i32>,
+    pub(super) ending: Vec<i32>,
+    pub(super) tail_ms: i64,
 }
 
-async fn window(path: &Path, start: i64, len: i64) -> Result<Vec<i32>> {
+async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg
         .args([
@@ -25,14 +24,14 @@ async fn window(path: &Path, start: i64, len: i64) -> Result<Vec<i32>> {
             "error",
             "-xerror",
             "-protocol_whitelist",
-            "file",
+            input.protocols(),
             "-format_whitelist",
             probe::FORMATS,
             "-ss",
             &format!("{:.3}", start as f64 / 1000.),
             "-i",
         ])
-        .arg(path)
+        .arg(input)
         .args([
             "-map",
             "0:a:0",
@@ -73,31 +72,30 @@ async fn window(path: &Path, start: i64, len: i64) -> Result<Vec<i32>> {
 }
 
 pub(super) async fn signature(pool: &PgPool, episode: &Episode) -> Result<(Signature, bool)> {
-    let source = &episode.source;
-    let path = source.checked().await?;
-    if let Some(record)=sqlx::query_as("SELECT opening,ending,tail_ms FROM episode_signature WHERE file_id=$1 AND stamp=$2 AND version=$3")
-        .bind(episode.id).bind(&source.stamp).bind(VERSION).fetch_optional(pool).await?{
-        return Ok((record,true));
-    }
-    let duration = episode.duration_ms();
-    let opening = window(&path, 0, (duration / 4).min(600_000)).await?;
+    let volume = Volume::for_path(pool, episode.library_path_id, Purpose::Scan).await?;
+    let path = Path::new(&episode.path);
+    let file = volume.checked(path, &episode.content_stamp).await?;
+    let duration = episode.duration_ms;
     let tail_ms = duration - (duration / 10 + 120_000).min(360_000).min(duration / 3);
-    let ending = window(&path, tail_ms, duration - tail_ms).await?;
-    ensure!(source.checked().await? == path, "source changed");
-    let stored=sqlx::query("INSERT INTO episode_signature(file_id,stamp,version,opening,ending,tail_ms)
-        SELECT id,stamp,$3,$4,$5,$6 FROM library_file WHERE id=$1 AND stamp=$2 AND missing_since IS NULL AND NOT retired
-        ON CONFLICT(file_id) DO UPDATE SET stamp=excluded.stamp,version=excluded.version,opening=excluded.opening,
-        ending=excluded.ending,tail_ms=excluded.tail_ms")
-        .bind(episode.id).bind(&source.stamp).bind(VERSION).bind(&opening).bind(&ending).bind(tail_ms).execute(pool).await?;
-    ensure!(stored.rows_affected() == 1, "source changed");
-    Ok((
-        Signature {
-            opening,
-            ending,
-            tail_ms,
-        },
-        false,
-    ))
+    let cache = Cache::new(episode);
+    if let Some(signature) = cache.load(tail_ms).await {
+        return Ok((signature, true));
+    }
+
+    let input = file.input().await?;
+    let opening = window(&input, 0, (duration / 4).min(600_000)).await?;
+    let ending = window(&input, tail_ms, duration - tail_ms).await?;
+    ensure!(
+        volume.checked(path, &episode.content_stamp).await?.target() == file.target(),
+        "source changed"
+    );
+    let signature = Signature {
+        opening,
+        ending,
+        tail_ms,
+    };
+    cache.save(&signature).await;
+    Ok((signature, false))
 }
 
 // Long flat stretches, e.g. silence or a fixed test tone, can otherwise

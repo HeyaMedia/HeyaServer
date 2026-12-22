@@ -1,0 +1,410 @@
+//! Bounded background preparation. River owns retries, individual tasks own
+//! their results. Neither a scan nor a playback request waits for the queue.
+pub(super) mod artwork;
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, ensure};
+use riverqueue::{
+    Client, InsertOpts, Job, JobArgs, JobState, UniqueOpts, WorkContext, WorkOutcome, Worker,
+    WorkerTimeout, Workers,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{http, sonic::basics};
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum, PartialEq, Eq)]
+pub(crate) enum Task {
+    Keyframes,
+    Trickplay,
+    Loudness,
+    Fingerprint,
+    Artwork,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, sqlx::FromRow)]
+struct Target {
+    library_id: Uuid,
+    item_id: Uuid,
+    stamp: String,
+}
+
+struct Runner(PgPool);
+
+macro_rules! worker {
+    ($args:ident, $name:literal, $task:ident) => {
+        #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
+        #[river(kind = $name)]
+        struct $args {
+            #[serde(flatten)]
+            target: Target,
+        }
+
+        impl Worker<$args> for Runner {
+            type Error = anyhow::Error;
+
+            fn timeout(&self, _: &Job<$args>) -> WorkerTimeout {
+                WorkerTimeout::After(Duration::from_secs(660))
+            }
+
+            fn next_retry(
+                &self,
+                _: &Job<$args>,
+                _: &riverqueue::WorkError,
+                _: riverqueue::jiff::Timestamp,
+            ) -> Option<Duration> {
+                // A failed image source stays in the negative cache for ten minutes.
+                (Task::$task == Task::Artwork).then_some(Duration::from_secs(11 * 60))
+            }
+
+            async fn work(&self, ctx: WorkContext, job: Job<$args>) -> Result<WorkOutcome> {
+                let target = &job.args.target;
+                let outcome = tokio::select! {
+                    _ = ctx.cancellation_token().cancelled() => return Err(crate::library::interrupted()),
+                    result = Task::$task.perform(&self.0, target) => result,
+                };
+                // Avoid including filenames, upstream URLs or SMB details in River.
+                match outcome {
+                    Ok(count) => {
+                        ctx.record_output(&serde_json::json!({"prepared":count}))?;
+                        Ok(WorkOutcome::Complete)
+                    }
+                    Err(_) => anyhow::bail!(concat!($name, " failed")),
+                }
+            }
+        }
+    };
+}
+
+worker!(IndexVideo, "video_keyframes", Keyframes);
+worker!(ScrubVideo, "video_trickplay", Trickplay);
+worker!(MeterTrack, "track_loudness", Loudness);
+worker!(PrintTrack, "track_fingerprint", Fingerprint);
+worker!(WarmImages, "artwork_warm", Artwork);
+
+pub(super) fn register(workers: &mut Workers, pool: &PgPool) -> Result<()> {
+    workers.add::<IndexVideo, _>(Runner(pool.clone()))?;
+    workers.add::<ScrubVideo, _>(Runner(pool.clone()))?;
+    workers.add::<MeterTrack, _>(Runner(pool.clone()))?;
+    workers.add::<PrintTrack, _>(Runner(pool.clone()))?;
+    workers.add::<WarmImages, _>(Runner(pool.clone()))?;
+    Ok(())
+}
+
+impl Task {
+    fn queue(self) -> &'static str {
+        match self {
+            Self::Keyframes | Self::Trickplay => "video_preparation",
+            Self::Loudness | Self::Fingerprint => "audio_preparation",
+            Self::Artwork => "artwork",
+        }
+    }
+
+    async fn perform(self, pool: &PgPool, target: &Target) -> Result<usize> {
+        let id = target.item_id;
+        let stamp = &target.stamp;
+        if self == Self::Artwork {
+            return http::warm_artwork(pool, target.library_id, id).await;
+        }
+        let video = matches!(self, Self::Keyframes | Self::Trickplay);
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM library_files f JOIN libraries l ON l.id=f.library_id
+             WHERE f.id=$1 AND f.library_id=$2 AND l.removed_at IS NULL AND f.content_stamp=$3
+               AND f.status='ok' AND f.class='primary' AND f.probed_at IS NOT NULL
+               AND NOT f.rescan_needed AND CASE WHEN $4 THEN l.kind IN ('movies','tv','anime')
+                   ELSE l.kind='music' END)",
+        )
+        .bind(id)
+        .bind(target.library_id)
+        .bind(stamp)
+        .bind(video)
+        .fetch_one(pool)
+        .await?;
+        if !live {
+            return Ok(0);
+        }
+        if video {
+            http::prepared::prepare(pool, id, stamp, self == Self::Trickplay).await?;
+        } else {
+            let task = if self == Self::Loudness {
+                basics::Task::Loudness
+            } else {
+                basics::Task::Fingerprint
+            };
+            basics::prepare(pool, id, stamp, task).await?;
+        }
+        Ok(1)
+    }
+
+    async fn enqueue(self, client: &Client, target: Target) -> Result<i64> {
+        let opts = InsertOpts::default()
+            .with_queue(self.queue())
+            .with_max_attempts(3)
+            .with_unique(UniqueOpts::new().with_by_args(true).with_by_state([
+                JobState::Available,
+                JobState::Pending,
+                JobState::Running,
+                JobState::Scheduled,
+                JobState::Retryable,
+                JobState::Completed,
+                JobState::Discarded,
+                JobState::Cancelled,
+            ]));
+        macro_rules! insert {
+            ($args:ident) => {
+                client.insert($args { target }).opts(opts).await?.id()
+            };
+        }
+        Ok(match self {
+            Self::Keyframes => insert!(IndexVideo),
+            Self::Trickplay => insert!(ScrubVideo),
+            Self::Loudness => insert!(MeterTrack),
+            Self::Fingerprint => insert!(PrintTrack),
+            Self::Artwork => insert!(WarmImages),
+        })
+    }
+
+    async fn page(self, pool: &PgPool, selection: Selection, limit: i64) -> Result<Vec<Target>> {
+        let Selection {
+            library,
+            after,
+            item,
+        } = selection;
+        let after = after.unwrap_or_default();
+        if self == Self::Artwork {
+            return Ok(sqlx::query_as(
+                "SELECT e.library_id,e.id item_id,coalesce(m.document_key,e.changed_at::text) stamp
+                 FROM entities e JOIN libraries l ON l.id=e.library_id
+                 LEFT JOIN entity_metadata m ON m.entity_id=e.id AND m.refreshed_at>=e.changed_at
+                 WHERE l.removed_at IS NULL AND e.available AND e.id>$1
+                   AND ($2::uuid IS NULL OR e.library_id=$2) AND ($3::uuid IS NULL OR e.id=$3)
+                   AND (e.kind IN ('movie','series','album','artist','book','audiobook','season')
+                     OR (e.kind='episode' AND ($2 IS NOT NULL OR EXISTS (SELECT FROM entities_details d
+                         WHERE d.entity_id=e.id AND d.key='artwork_still'))))
+                 ORDER BY e.id LIMIT $4",
+            ).bind(after).bind(library).bind(item).bind(limit).fetch_all(pool).await?);
+        }
+        let video = matches!(self, Self::Keyframes | Self::Trickplay);
+        let remote = library.is_some()
+            || !video
+            || std::env::var("HEYA_VIDEO_PREPARE").as_deref() == Ok("all");
+        Ok(sqlx::query_as(
+            "SELECT candidate.* FROM libraries l JOIN libraries_config c ON c.library_id=l.id
+               AND c.key='share_type' AND c.library_path_id IS NOT NULL
+             CROSS JOIN LATERAL (
+               SELECT f.library_id,f.id item_id,f.content_stamp stamp
+               FROM library_files f LEFT JOIN sonic_analysis a ON NOT $6 AND a.file_id=f.id
+               WHERE f.library_id=l.id AND f.library_path_id=c.library_path_id AND f.id>$1
+                 AND ($3::uuid IS NULL OR f.id=$3) AND f.status='ok' AND f.class='primary'
+                 AND f.probed_at IS NOT NULL AND NOT f.rescan_needed
+                 AND NOT f.inspection_pending AND NOT f.verification_needed
+                 AND CASE WHEN $6 THEN f.duration_ms>0
+                     ELSE $2::uuid IS NOT NULL OR CASE WHEN $7 THEN
+                       a.loudness_lufs IS NULL OR a.true_peak_dbtp IS NULL
+                       ELSE coalesce(octet_length(a.fingerprint),0)=0 END END
+                 AND EXISTS (SELECT FROM file_streams s WHERE s.file_id=f.id AND s.source='embedded'
+                       AND s.kind=CASE WHEN $6 THEN 'video' ELSE 'audio' END)
+               ORDER BY f.id LIMIT $4
+             ) candidate
+             WHERE l.removed_at IS NULL AND ($2 IS NULL OR l.id=$2)
+               AND ($5 OR c.value IN ('file','local'))
+               AND CASE WHEN $6 THEN l.kind IN ('movies','tv','anime') ELSE l.kind='music' END
+             ORDER BY candidate.item_id LIMIT $4",
+        )
+        .bind(after)
+        .bind(library)
+        .bind(item)
+        .bind(limit)
+        .bind(remote)
+        .bind(video)
+        .bind(self == Self::Loudness)
+        .fetch_all(pool)
+        .await?)
+    }
+}
+
+/// A played file gets both indexes even on a remote library. Hand the work
+/// to River after the ticket commits without delaying the response.
+pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return;
+    };
+    let (pool, stamp) = (pool.clone(), stamp.to_owned());
+    tokio::spawn(async move {
+        let _slot = slot;
+        let result: Result<()> = async {
+            let library = sqlx::query_scalar::<_, Uuid>(
+                "SELECT f.library_id FROM library_files f JOIN libraries l ON l.id=f.library_id
+                 WHERE f.id=$1 AND f.content_stamp=$2 AND f.status='ok' AND f.class='primary'
+                   AND l.removed_at IS NULL AND l.kind IN ('movies','tv','anime')",
+            )
+            .bind(id)
+            .bind(&stamp)
+            .fetch_optional(&pool)
+            .await?;
+            if let Some(library_id) = library {
+                let target = Target {
+                    library_id,
+                    item_id: id,
+                    stamp,
+                };
+                let client = Client::builder(pool).build()?;
+                Task::Trickplay.enqueue(&client, target.clone()).await?;
+                Task::Keyframes.enqueue(&client, target).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            tracing::warn!(file_id=%id, "could not queue playback indexes");
+        }
+    });
+}
+
+#[derive(Default, Clone, Copy)]
+struct Selection {
+    library: Option<Uuid>,
+    after: Option<Uuid>,
+    item: Option<Uuid>,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct Options {
+    #[arg(value_enum)]
+    task: Task,
+    /// A file UUID, or an entity UUID for artwork.
+    #[arg(long, conflicts_with = "after")]
+    item: Option<Uuid>,
+    #[arg(long)]
+    after: Option<Uuid>,
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(i64).range(1..=128))]
+    limit: i64,
+    /// Prepare one item now, even if the queue is paused.
+    #[arg(long, requires = "item")]
+    now: bool,
+}
+
+pub(crate) async fn command(pool: &PgPool, library: Uuid, options: Options) -> Result<()> {
+    let selection = Selection {
+        library: Some(library),
+        item: options.item,
+        after: options.after,
+    };
+    let page = options.task.page(pool, selection, options.limit).await?;
+    ensure!(
+        options.item.is_none() || !page.is_empty(),
+        "no eligible item in library"
+    );
+    let mut ids = Vec::new();
+    let mut count = 0;
+    let client = Client::builder(pool.clone()).build()?;
+    for target in &page {
+        if options.now {
+            count += options.task.perform(pool, target).await?;
+        } else {
+            ids.push(options.task.enqueue(&client, target.clone()).await?);
+        }
+    }
+    let after = page.last().map(|t| t.item_id);
+    crate::cli::json(&serde_json::json!({"job_ids":ids,"prepared":count,"after":after}))
+}
+
+struct Cursor {
+    task: Task,
+    after: Option<Uuid>,
+    next: Instant,
+}
+
+impl Cursor {
+    async fn fill(&mut self, pool: &PgPool, client: &Client) -> Result<()> {
+        if self.next > Instant::now() {
+            return Ok(());
+        }
+        let outstanding: i64 = sqlx::query_scalar(
+            "SELECT CASE WHEN EXISTS (SELECT FROM river_queue WHERE name=$1 AND paused_at IS NOT NULL)
+                THEN 32 ELSE (SELECT count(*) FROM (SELECT FROM river_job WHERE queue=$1 AND state IN
+               ('available','running','scheduled','retryable','pending') LIMIT 32) jobs) END",
+        )
+        .bind(self.task.queue())
+        .fetch_one(pool)
+        .await?;
+        let limit = (32 - outstanding).min(8);
+        if limit == 0 {
+            return Ok(());
+        }
+        let selection = Selection {
+            after: self.after,
+            ..Selection::default()
+        };
+        // Video indexes live on disk. Skip versions River has already seen in
+        // bounded pages so a worker restart needn't reinsert every old video.
+        let video_kind = match self.task {
+            Task::Keyframes => Some("video_keyframes"),
+            Task::Trickplay => Some("video_trickplay"),
+            _ => None,
+        };
+        if video_kind.is_some() && !crate::operations::preparation_space().await {
+            return Ok(());
+        }
+        let window = if video_kind.is_some() { 128 } else { limit };
+        let page = self.task.page(pool, selection, window).await?;
+        let end = page.len() < window as usize;
+        let mut known = std::collections::HashSet::new();
+        if let Some(kind) = video_kind.filter(|_| !page.is_empty()) {
+            let ids: Vec<_> = page.iter().map(|t| t.item_id).collect();
+            let stamps: Vec<_> = page.iter().map(|t| &t.stamp).collect();
+            let seen = sqlx::query_scalar::<_, Uuid>(
+                "SELECT p.id FROM unnest($1::uuid[], $2::text[]) p(id,stamp)
+                 WHERE EXISTS (SELECT FROM river_job j WHERE j.kind=$3
+                    AND j.args @> jsonb_build_object('item_id',p.id,'stamp',p.stamp))",
+            )
+            .bind(ids)
+            .bind(stamps)
+            .bind(kind)
+            .fetch_all(pool)
+            .await?;
+            known.extend(seen);
+        }
+        let mut added = 0;
+        for target in page {
+            let next = target.item_id;
+            if !known.contains(&next) {
+                if added == limit {
+                    return Ok(());
+                }
+                self.task.enqueue(client, target).await?;
+                added += 1;
+            }
+            self.after = Some(next);
+        }
+        if end {
+            self.after = None;
+            self.next = Instant::now() + Duration::from_secs(300);
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn maintain(pool: &PgPool) -> Result<()> {
+    use Task::*;
+    let client = Client::builder(pool.clone()).build()?;
+    let mut cursors = [Loudness, Fingerprint, Keyframes, Trickplay].map(|task| Cursor {
+        task,
+        after: None,
+        next: Instant::now(),
+    });
+    let mut timer = tokio::time::interval(Duration::from_secs(15));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        for cursor in &mut cursors {
+            if let Err(error) = cursor.fill(pool, &client).await {
+                tracing::warn!(task=?cursor.task,%error,"could not queue media preparation");
+            }
+        }
+        cursors.rotate_left(1);
+    }
+}

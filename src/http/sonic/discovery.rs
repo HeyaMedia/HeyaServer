@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use sqlx::PgConnection;
 
 use super::*;
 
@@ -45,8 +45,14 @@ impl Features {
             i += 1;
             if matches!(next, Some("minor" | "major")) {
                 let root = match word {
-                    "db" => "c#", "eb" => "d#", "gb" => "f#", "ab" => "g#", "bb" => "a#",
-                    "a" | "a#" | "b" | "c" | "c#" | "d" | "d#" | "e" | "f" | "f#" | "g" | "g#" => word,
+                    "db" => "c#",
+                    "eb" => "d#",
+                    "gb" => "f#",
+                    "ab" => "g#",
+                    "bb" => "a#",
+                    "a" | "a#" | "b" | "c" | "c#" | "d" | "d#" | "e" | "f" | "f#" | "g" | "g#" => {
+                        word
+                    }
                     _ => "",
                 };
                 if !root.is_empty() {
@@ -56,7 +62,9 @@ impl Features {
                 }
             }
             if let Ok(bpm) = word.trim_end_matches("bpm").parse::<u16>() {
-                if !(30..=300).contains(&bpm) { return Err(invalid()); }
+                if !(30..=300).contains(&bpm) {
+                    return Err(invalid());
+                }
                 let bpm = f32::from(bpm);
                 match previous {
                     Some("under" | "below" | "to") => filters.upper = Some(bpm),
@@ -81,7 +89,9 @@ impl Features {
                 "slow" => filters.upper = Some(90.0),
                 "fast" => filters.lower = Some(125.0),
                 "minor" | "major" => filters.key = Some(word.to_owned()),
-                "relaxed" | "relaxing" | "calm" | "chill" | "mellow" => filters.tags.push("mood_relaxed"),
+                "relaxed" | "relaxing" | "calm" | "chill" | "mellow" => {
+                    filters.tags.push("mood_relaxed")
+                }
                 "happy" | "upbeat" | "cheerful" => filters.tags.push("mood_happy"),
                 "sad" | "melancholy" => filters.tags.push("mood_sad"),
                 "aggressive" | "intense" => filters.tags.push("mood_aggressive"),
@@ -94,8 +104,12 @@ impl Features {
                 _ => filters.styles.push(word.to_owned()),
             }
         }
-        if filters.description().is_empty() || filters.styles.len() > 8
-            || filters.lower.zip(filters.upper).is_some_and(|(lo, hi)| lo > hi)
+        if filters.description().is_empty()
+            || filters.styles.len() > 8
+            || filters
+                .lower
+                .zip(filters.upper)
+                .is_some_and(|(lo, hi)| lo > hi)
         {
             return Err(invalid());
         }
@@ -104,9 +118,17 @@ impl Features {
 
     fn description(&self) -> String {
         let mut terms = self.styles.clone();
-        terms.extend(self.tags.iter().map(|tag| tag.trim_start_matches("mood_").to_owned()));
-        if self.instrumental { terms.push("instrumental".into()); }
-        if let Some(key) = &self.key { terms.push(key.clone()); }
+        terms.extend(
+            self.tags
+                .iter()
+                .map(|tag| tag.trim_start_matches("mood_").to_owned()),
+        );
+        if self.instrumental {
+            terms.push("instrumental".into());
+        }
+        if let Some(key) = &self.key {
+            terms.push(key.clone());
+        }
         match (self.lower, self.upper) {
             (Some(lo), Some(hi)) => terms.push(format!("{lo}–{hi} BPM")),
             (Some(lo), None) => terms.push(format!("{lo}+ BPM")),
@@ -117,46 +139,99 @@ impl Features {
     }
 }
 
+/// Songs whose analysis fits every filter, best first.
+async fn scores(
+    conn: &mut PgConnection,
+    user: Uuid,
+    filters: &Features,
+) -> Result<Vec<(Uuid, f32)>, ApiError> {
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *conn)
+        .await?;
+    // Explicit filters require measured scores, including the voice score for instrumentals.
+    let mut tags = filters.tags.clone();
+    tags.sort_unstable();
+    tags.dedup();
+    let rows = sqlx::query_as(
+        "SELECT t.id, max(coalesce(style.score, 0) + coalesce(mood.score, 0)
+                   + CASE WHEN $8 THEN 1 - mood.voice ELSE 0 END)::real
+         FROM entities t
+         JOIN library_access g ON g.library_id = t.library_id AND g.account_id = $1
+         JOIN libraries l ON l.id = t.library_id AND l.kind = 'music' AND l.removed_at IS NULL
+         JOIN entity_files s ON s.entity_id = t.id
+         JOIN library_files f ON f.id = s.file_id
+         JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
+         JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $2
+         CROSS JOIN LATERAL (
+             SELECT max(score) AS score
+             FROM unnest(p.styles, p.style_scores) AS label(name, score)
+             WHERE NOT EXISTS (SELECT FROM unnest($3::text[]) word
+                 WHERE strpos(lower(label.name), word) = 0)
+         ) style
+         CROSS JOIN LATERAL (
+             SELECT avg(score) FILTER (WHERE name = ANY($4::text[])) AS score,
+                    count(*) FILTER (WHERE name = ANY($4) AND score >= 0.5) AS hits,
+                    max(score) FILTER (WHERE name = 'voice') AS voice
+             FROM unnest(p.tags, p.tag_scores) AS tag(name, score)
+         ) mood
+         WHERE t.kind = 'track' AND t.available AND f.class = 'primary' AND f.status = 'ok'
+           AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed
+           AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
+           AND (cardinality($3) = 0 OR style.score IS NOT NULL)
+           AND mood.hits = cardinality($4)
+           AND ($5::real IS NULL OR p.tempo_bpm >= $5)
+           AND ($6::real IS NULL OR p.tempo_bpm <= $6)
+           AND ($7::text IS NULL OR lower(p.musical_key) = $7
+                OR split_part(lower(p.musical_key), ' ', 2) = $7)
+           AND (NOT $8::boolean OR mood.voice < 0.5)
+         GROUP BY t.id ORDER BY 2 DESC, t.id LIMIT 512",
+    )
+    .bind(user)
+    .bind(VERSION)
+    .bind(&filters.styles)
+    .bind(&tags)
+    .bind(filters.lower)
+    .bind(filters.upper)
+    .bind(&filters.key)
+    .bind(filters.instrumental)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows)
+}
+
+/// The songs a description such as "calm jazz under 100 BPM" fits, best first.
+pub(in crate::http) async fn described(
+    pool: &PgPool,
+    user: Uuid,
+    text: &str,
+) -> Result<Vec<(Uuid, f32)>, ApiError> {
+    let filters = Features::parse(text)?;
+    let _slot = search_slot()?;
+    let mut tx = snapshot(pool).await?;
+    let found = scores(&mut tx, user, &filters).await?;
+    tx.commit().await?;
+    Ok(found)
+}
+
 pub(super) async fn query(
-    session: Session, State(pool): State<PgPool>, Json(input): Json<QueryText>,
+    session: Session,
+    State(pool): State<PgPool>,
+    Json(input): Json<QueryText>,
 ) -> Result<Json<Matches>, ApiError> {
     let filters = Features::parse(&input.text)?;
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;
-    sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
-    // Match terms against actual labels, not arbitrary detail JSON or paths.
-    // Missing features cannot satisfy an explicit filter, including instrumentals.
-    let rows: Vec<(Uuid, f32)> = sqlx::query_as(
-        "SELECT s.track, max(coalesce(style.score, 0) + coalesce(mood.score, 0)
-                   + CASE WHEN $8 THEN 1 - (p.details#>>'{inference,tags,voice}')::real ELSE 0 END)::real
-         FROM sonic_source s JOIN library_access g USING(library_id)
-         JOIN sonic_profile p ON p.stamp=s.stamp AND p.version=$2
-         CROSS JOIN LATERAL (
-             SELECT max((label->>'score')::real) AS score
-             FROM jsonb_array_elements(p.details#>'{inference,styles}') label
-             WHERE NOT EXISTS (SELECT FROM unnest($3::text[]) word
-                 WHERE strpos(lower(label->>'name'), word) = 0)
-         ) style
-         CROSS JOIN LATERAL (
-             SELECT avg((p.details->'inference'->'tags'->>tag)::real) AS score,
-                    count(*) FILTER (WHERE (p.details->'inference'->'tags'->>tag)::real >= 0.5) AS hits
-             FROM unnest($4::text[]) tag
-         ) mood
-         WHERE g.account_id=$1 AND p.details IS NOT NULL AND p.finished_at IS NOT NULL
-           AND (cardinality($3)=0 OR style.score IS NOT NULL) AND mood.hits=cardinality($4)
-           AND ($5::real IS NULL OR (p.details->>'bpm')::real >= $5)
-           AND ($6::real IS NULL OR (p.details->>'bpm')::real <= $6)
-           AND ($7::text IS NULL OR lower(p.details->>'key')=$7
-                OR split_part(lower(p.details->>'key'),' ',2)=$7)
-           AND (NOT $8::boolean OR (p.details#>>'{inference,tags,voice}')::real < 0.5)
-         GROUP BY s.track ORDER BY 2 DESC, s.track LIMIT 512",
-    ).bind(session.user).bind(VERSION).bind(&filters.styles).bind(&filters.tags)
-        .bind(filters.lower).bind(filters.upper).bind(&filters.key).bind(filters.instrumental)
-        .fetch_all(&mut *tx).await?;
-    let scores = rows.into_iter().collect::<HashMap<_, _>>();
+    let scores = scores(&mut tx, session.user, &filters)
+        .await?
+        .into_iter()
+        .collect();
     let ids = mixes::feature_matches(&mut tx, session.user, &scores).await?;
     tx.commit().await?;
-    Ok(Json(Matches { ids, reason: filters.description(), approximate: true }))
+    Ok(Json(Matches {
+        ids,
+        reason: filters.description(),
+        approximate: true,
+    }))
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
@@ -167,44 +242,46 @@ pub(super) struct Credit {
     role: String,
 }
 
-/// Resolve only local artists with an explicit MusicBrainz credit or the
-/// actual parent ID. Never join display names, including on compilations.
+/// Resolve local artists through the album's primary artist and typed music credits.
 pub(super) async fn credits(
-    session: Session, State(pool): State<PgPool>, Path(Identity { id }): Path<Identity>,
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Vec<Credit>>, ApiError> {
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;
     let seed = search::seed(&mut tx, session.user, id).await?;
-    if seed.kind == search::Kind::Track { return Err(hidden()); }
+    if seed.kind == search::Kind::Track {
+        return Err(hidden());
+    }
     let rows = sqlx::query_as::<_, Credit>(
-        "WITH sources AS MATERIALIZED (
-            SELECT a.id, a.title, a.parent_id, f.probe#>'{music,tags}' AS tags
-            FROM media_item a JOIN library_access g ON g.library_id=a.library_id AND g.account_id=$1
-            JOIN media_item t ON t.parent_id=a.id AND t.library_id=a.library_id AND t.available AND t.kind='track'
-            JOIN media_source s ON s.item_id=t.id
-            JOIN library_file f ON f.id=s.file_id AND f.library_id=t.library_id
-            WHERE a.kind='album' AND a.available AND (a.id=$2 OR a.parent_id=$2)
-                AND sonic_indexable(f.class,f.missing_since,f.retired,f.probe)
-            ORDER BY a.id, t.number, t.id, f.id LIMIT 512
+        "WITH albums AS MATERIALIZED (
+            SELECT a.id, a.display_title, a.library_id, m.primary_artist_id
+            FROM entities a JOIN music_albums m ON m.id = a.id
+            JOIN library_access g ON g.library_id = a.library_id AND g.account_id = $1
+            JOIN libraries l ON l.id = a.library_id AND l.removed_at IS NULL
+            WHERE a.available AND (a.id = $2 OR a.parent_id = $2)
+            ORDER BY a.id LIMIT 512
          ), roles AS (
-            SELECT DISTINCT s.id, s.title, s.parent_id, credit.role, lower(mbid) AS mbid
-            FROM sources s CROSS JOIN (VALUES ('musicbrainz_albumartistid','Album artist'),
-                ('musicbrainz_artistid','Track credit')) credit(tag,role)
-            CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(s.tags->credit.tag)='array'
-                THEN s.tags->credit.tag ELSE '[]'::jsonb END) mbid
-            WHERE mbid ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-                AND mbid <> '00000000-0000-0000-0000-000000000000'
-         ), matches AS (
-            SELECT DISTINCT r.id, r.title, s.title AS album, 'Album artist' AS role, r.id::text AS identity
-            FROM sources s JOIN media_item r ON r.id=s.parent_id AND r.available AND r.kind='artist'
-            JOIN library_access g ON g.library_id=r.library_id AND g.account_id=$1 WHERE r.id<>$2
+            SELECT a.primary_artist_id AS artist_id, a.display_title AS album, 'Album artist' AS role
+            FROM albums a
             UNION ALL
-            SELECT r.id, r.title, c.title, c.role, c.mbid FROM roles c
-            JOIN media_item owner ON owner.id=c.parent_id
-            JOIN media_item r ON lower(r.ids->>'musicbrainz')=c.mbid AND r.available AND r.kind='artist'
-            JOIN library_access g ON g.library_id=r.library_id AND g.account_id=$1
-            WHERE r.id<>$2 AND r.id<>c.parent_id AND lower(owner.ids->>'musicbrainz') IS DISTINCT FROM c.mbid
-         ) SELECT DISTINCT ON (identity) id,title,album,role FROM matches
+            SELECT c.artist_id, a.display_title, CASE WHEN c.role = 'performer' THEN 'Album artist' ELSE c.role END
+            FROM albums a JOIN music_credits c ON c.entity_id = a.id
+            UNION ALL
+            SELECT c.artist_id, a.display_title, CASE WHEN c.role = 'performer' THEN 'Track credit' ELSE c.role END
+            FROM albums a JOIN entities t ON t.parent_id = a.id AND t.library_id = a.library_id
+                AND t.kind = 'track' AND t.available
+            JOIN music_credits c ON c.entity_id = t.id WHERE c.artist_id <> a.primary_artist_id
+         ), matches AS (
+            SELECT r.id, r.display_title AS title, c.album, c.role,
+                   coalesce(nullif(m.value, '00000000-0000-0000-0000-000000000000'), r.id::text) AS identity
+            FROM roles c JOIN entities r ON r.id = c.artist_id AND r.available AND r.kind = 'artist'
+            JOIN library_access g ON g.library_id = r.library_id AND g.account_id = $1
+            JOIN libraries l ON l.id = r.library_id AND l.removed_at IS NULL
+            LEFT JOIN entities_details m ON m.entity_id = r.id AND m.key = 'musicbrainz' AND m.ordinal = 0
+            WHERE r.id <> $2
+         ) SELECT DISTINCT ON (identity) id, title, album, role FROM matches
            ORDER BY identity, role, album, id LIMIT 24",
     ).bind(session.user).bind(id).fetch_all(&mut *tx).await?;
     tx.commit().await?;

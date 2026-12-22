@@ -55,21 +55,95 @@ pub struct Schedule {
     pub affected: Option<i64>,
 }
 
+const TASKS: [(&str, &str, &str); 4] = [
+    ("cleanup", "cleanup_schedule", "cleanup_enabled"),
+    ("library_scan", "scan_schedule", "scan_enabled"),
+    ("metadata_refresh", "metadata_schedule", "metadata_enabled"),
+    ("sonic_analysis", "sonic_schedule", "sonic_enabled"),
+];
+
 pub async fn schedules(pool: &PgPool) -> sqlx::Result<Vec<Schedule>> {
-    sqlx::query_as(
-        "SELECT s.name, s.expression,
-                s.next_run,s.next_run IS NOT NULL AS enabled,r.queued_at AS last_run,
-                coalesce(r.outcome, j.state::text, CASE WHEN r.job_id IS NOT NULL THEN 'interrupted' END) AS state,
-                r.affected
-         FROM task_schedule s
+    let mut conn = pool.acquire().await?;
+    load(&mut conn).await
+}
+
+// Derive the next slot from the most recent automatic dispatch or setting change.
+// A manual run belongs in history but must never shift the scheduled slot.
+async fn load(conn: &mut sqlx::PgConnection) -> sqlx::Result<Vec<Schedule>> {
+    let mut rows = sqlx::query_as::<_, Schedule>(
+        "SELECT t.name,s.value AS expression,e.value::boolean AS enabled,
+                greatest(s.updated_at,e.updated_at,automatic.queued_at) AS next_run,
+                r.queued_at AS last_run,coalesce(r.outcome,j.state::text,
+                    CASE WHEN r.job_key IS NOT NULL THEN 'interrupted' END) AS state,
+                CASE WHEN r.finished_at IS NOT NULL THEN r.changed_count END AS affected
+         FROM unnest($1::text[],$2::text[],$3::text[]) AS t(name,schedule_key,enabled_key)
+         JOIN config s ON s.account_id IS NULL AND s.key=t.schedule_key
+         JOIN config e ON e.account_id IS NULL AND e.key=t.enabled_key
          LEFT JOIN LATERAL (
-             SELECT * FROM task_run WHERE name = s.name ORDER BY job_id DESC LIMIT 1
+             SELECT queued_at FROM task_runs WHERE task=t.name AND library_id IS NULL
+               AND NOT manual ORDER BY queued_at DESC LIMIT 1
+         ) automatic ON true
+         LEFT JOIN LATERAL (
+             SELECT * FROM task_runs WHERE task=t.name AND library_id IS NULL
+             ORDER BY queued_at DESC LIMIT 1
          ) r ON true
-         LEFT JOIN river_job j ON j.id = r.job_id
-         ORDER BY s.name",
+         LEFT JOIN river_job j ON j.id=r.job_key
+         ORDER BY t.name",
     )
-    .fetch_all(pool)
-    .await
+    .bind(TASKS.map(|t| t.0).as_slice())
+    .bind(TASKS.map(|t| t.1).as_slice())
+    .bind(TASKS.map(|t| t.2).as_slice())
+    .fetch_all(conn)
+    .await?;
+    if rows.len() != TASKS.len() {
+        return Err(sqlx::Error::Protocol("missing scheduler settings".into()));
+    }
+    for row in &mut rows {
+        row.next_run = match row.next_run {
+            Some(anchor) if row.enabled => {
+                let slot = next(&row.expression, anchor.timestamp())
+                    .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+                Some(crate::Timestamp::from_timestamp(slot, 0).ok_or_else(|| {
+                    sqlx::Error::Protocol("scheduled time outside timestamp range".into())
+                })?)
+            }
+            _ => None,
+        };
+    }
+    Ok(rows)
+}
+
+pub(crate) fn known(name: &str) -> bool {
+    TASKS.iter().any(|t| t.0 == name)
+}
+
+pub(crate) async fn configure(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    expression: Option<&str>,
+    enabled: Option<bool>,
+) -> sqlx::Result<()> {
+    use crate::keys::{Key, Scope};
+    let &(_, schedule, flag) = TASKS
+        .iter()
+        .find(|t| t.0 == name)
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let enabled = enabled.map(|value| if value { "true" } else { "false" });
+    for (key, value) in [(flag, enabled), (schedule, expression)] {
+        let Some(value) = value else { continue };
+        Key::lookup(Scope::Server, key)
+            .and_then(|k| k.parse(value))
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        sqlx::query(
+            "UPDATE config SET value=$2,updated_at=clock_timestamp()
+             WHERE account_id IS NULL AND key=$1 RETURNING key",
+        )
+        .bind(key)
+        .bind(value)
+        .fetch_one(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) fn next(expression: &str, now: i64) -> Result<i64> {
@@ -89,9 +163,12 @@ pub async fn command(pool: &PgPool, command: Command) -> Result<()> {
         Command::List => crate::cli::json(&schedules(pool).await?),
         Command::History => {
             let rows: Vec<serde_json::Value> = sqlx::query_scalar(
-                "SELECT to_jsonb(r) || jsonb_build_object('state', coalesce(r.outcome, j.state::text, 'interrupted'))
-                 FROM task_run r LEFT JOIN river_job j ON j.id = r.job_id
-                 ORDER BY r.job_id DESC LIMIT 50",
+                "SELECT json_build_object('job_id',r.job_key,'name',r.task,'queued_at',r.queued_at,
+                    'started_at',r.started_at,'finished_at',r.finished_at,'affected',r.changed_count,
+                    'state',coalesce(r.outcome,j.state::text,'interrupted'))
+                 FROM task_runs r LEFT JOIN river_job j ON j.id=r.job_key
+                 WHERE r.library_id IS NULL AND r.job_key IS NOT NULL
+                 ORDER BY r.job_key DESC LIMIT 50",
             )
             .fetch_all(pool)
             .await?;
@@ -102,11 +179,9 @@ pub async fn command(pool: &PgPool, command: Command) -> Result<()> {
         Command::Set { name, expression } => enable(pool, &name, Some(expression)).await,
         Command::Resume { name } => enable(pool, &name, None).await,
         Command::Pause { name } => {
-            let result = sqlx::query("UPDATE task_schedule SET next_run = NULL WHERE name = $1")
-                .bind(name)
-                .execute(pool)
-                .await?;
-            ensure!(result.rows_affected() == 1, "unknown task");
+            let mut tx = pool.begin().await?;
+            configure(&mut tx, &name, None, Some(false)).await?;
+            tx.commit().await?;
             Ok(())
         }
     }
@@ -114,24 +189,7 @@ pub async fn command(pool: &PgPool, command: Command) -> Result<()> {
 
 async fn enable(pool: &PgPool, name: &str, expression: Option<String>) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let (spec, now): (String, i64) = sqlx::query_as(
-        "SELECT expression, floor(extract(epoch FROM now()))::bigint
-         FROM task_schedule WHERE name = $1 FOR UPDATE",
-    )
-    .bind(name)
-    .fetch_optional(&mut *tx)
-    .await?
-    .context("unknown task")?;
-    let spec = expression.unwrap_or(spec);
-    let due = next(&spec, now)?;
-    sqlx::query(
-        "UPDATE task_schedule SET expression = $2, next_run = to_timestamp($3) WHERE name = $1",
-    )
-    .bind(name)
-    .bind(spec)
-    .bind(due as f64)
-    .execute(&mut *tx)
-    .await?;
+    configure(&mut tx, name, expression.as_deref(), Some(true)).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -178,21 +236,42 @@ pub(crate) async fn tick_in(
     jobs: &Client,
     manual: Option<&str>,
 ) -> Result<Vec<i64>> {
-    let due: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT name,expression,floor(extract(epoch FROM now()))::bigint
-        FROM task_schedule WHERE CASE WHEN $1::text IS NULL THEN next_run<=now() ELSE name=$1 END
-        ORDER BY name FOR UPDATE SKIP LOCKED",
+    // Serialize the short dispatch transaction across cron replicas. Read the
+    // previous run in a new statement after acquiring the lock.
+    let locked: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('heya.scheduler.dispatch',0))",
     )
-    .bind(manual)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !locked {
+        return Ok(Vec::new());
+    }
+    let keys: Vec<_> = TASKS.iter().flat_map(|t| [t.1, t.2]).collect();
+    sqlx::query(
+        "SELECT key FROM config WHERE account_id IS NULL AND key=ANY($1)
+         ORDER BY key FOR SHARE",
+    )
+    .bind(&keys)
     .fetch_all(&mut **tx)
     .await?;
+    let now: crate::Timestamp = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut **tx)
+        .await?;
     let mut ids = Vec::new();
-    for (name, spec, now) in due {
+    for schedule in load(tx).await? {
+        let name = schedule.name;
+        let due = match manual {
+            Some(requested) => name == requested,
+            None => schedule.next_run.is_some_and(|at| at <= now),
+        };
+        if !due {
+            continue;
+        }
         // Reap a delivery lost to process exit, job cancellation or River retention.
         sqlx::query(
-            "UPDATE task_run r SET outcome = 'interrupted', finished_at = now()
-             WHERE name = $1 AND finished_at IS NULL AND NOT EXISTS (
-                 SELECT FROM river_job j WHERE j.id = r.job_id
+            "UPDATE task_runs r SET outcome = 'interrupted', finished_at = clock_timestamp()
+             WHERE task = $1 AND library_id IS NULL AND finished_at IS NULL AND NOT EXISTS (
+                 SELECT FROM river_job j WHERE j.id = r.job_key
                  AND j.state IN ('available','scheduled','running','retryable','pending')
              )",
         )
@@ -200,7 +279,7 @@ pub(crate) async fn tick_in(
         .execute(&mut **tx)
         .await?;
         let busy: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM task_run WHERE name=$1 AND finished_at IS NULL)",
+            "SELECT EXISTS(SELECT FROM task_runs WHERE task=$1 AND library_id IS NULL AND finished_at IS NULL)",
         )
         .bind(&name)
         .fetch_one(&mut **tx)
@@ -215,20 +294,15 @@ pub(crate) async fn tick_in(
                 )
                 .tx(&mut *tx)
                 .await?;
-            sqlx::query("INSERT INTO task_run(job_id,name) VALUES($1,$2)")
-                .bind(inserted.id())
-                .bind(&name)
-                .execute(&mut **tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO task_runs(job_key,task,manual,started_at) VALUES($1,$2,$3,NULL)",
+            )
+            .bind(inserted.id())
+            .bind(&name)
+            .bind(manual.is_some())
+            .execute(&mut **tx)
+            .await?;
             ids.push(inserted.id());
-        }
-        // Coalesce missed slots across downtime. A manual run never shifts the schedule.
-        if manual.is_none() {
-            sqlx::query("UPDATE task_schedule SET next_run=to_timestamp($2) WHERE name=$1")
-                .bind(&name)
-                .bind(next(&spec, now)? as f64)
-                .execute(&mut **tx)
-                .await?;
         }
     }
     Ok(ids)

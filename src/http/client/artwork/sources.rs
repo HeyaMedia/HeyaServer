@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 
-use serde_json::Value;
-use sqlx::{PgPool, types::Json};
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
@@ -9,26 +9,40 @@ use super::{
     MAX_SOURCE_BYTES, Original, RESIZERS, Role, embedded,
     library::{Node, Place},
 };
-use crate::http::{
-    client::display,
-    files::{self, LocalFile},
+use crate::{
+    http::{
+        client::display,
+        files::{self, LocalFile},
+    },
+    keys::{Key, Scope},
+    library::{Kind, inventory},
 };
 
-#[derive(sqlx::FromRow)]
 pub(super) struct Item {
     library_id: Uuid,
-    kind: String,
+    library_kind: Kind,
+    pub(super) kind: String,
     number: Option<i32>,
-    artwork: Option<Value>,
-    chain: Json<Vec<Node>>,
+    artwork: Vec<(String, String)>,
+    chain: Vec<Node>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ItemNode {
+    library_id: Uuid,
+    library_kind: Kind,
+    #[sqlx(flatten)]
+    node: Node,
 }
 
 #[derive(sqlx::FromRow)]
 pub(super) struct Source {
     id: Uuid,
     size_bytes: i64,
-    modified_ns: i64,
-    asset: Option<String>,
+    modified_at: DateTime<Utc>,
+    can_extract: bool,
+    #[sqlx(skip)]
+    asset: Option<&'static str>,
     #[sqlx(flatten)]
     file: LocalFile,
 }
@@ -46,12 +60,14 @@ fn stem(path: &str) -> &str {
 
 impl Source {
     pub(super) fn identity(&self) -> String {
-        format!("file:{}:{}:{}", self.id, self.size_bytes, self.modified_ns)
+        let version = self.modified_at.timestamp_nanos_opt().unwrap_or_default();
+        format!("file:{}:{}:{version}", self.id, self.size_bytes)
     }
 
     /// Read a sidecar in place, or extract an embedded cover to keep as the original.
-    pub(super) async fn original(&self, role: Role, width: u32) -> Option<Original> {
-        let (file, path, length) = files::open(&self.file).await.ok()?;
+    pub(super) async fn original(&self, pool: &PgPool, role: Role, width: u32) -> Option<Original> {
+        let file = files::open(pool, &self.file).await.ok()?;
+        let length = file.size();
         if self.asset.is_some() {
             if length > MAX_SOURCE_BYTES as u64 {
                 return None;
@@ -60,8 +76,8 @@ impl Source {
             file.take(length).read_to_end(&mut data).await.ok()?;
             return Original::new(data, role, width, false).await;
         }
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        let file = file.into_std().await;
+        let extension = file.target().extension()?.to_str()?.to_ascii_lowercase();
+        let file = file.into_blocking().await;
         let slot = RESIZERS.acquire().await.ok()?;
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -75,29 +91,47 @@ impl Source {
 
 impl Item {
     pub(super) async fn get(pool: &PgPool, id: Uuid, user: Uuid) -> sqlx::Result<Option<Self>> {
-        sqlx::query_as(concat!(
-            "WITH RECURSIVE chain(id,parent_id,depth) AS (
-                SELECT id,parent_id,0 FROM media_item WHERE id=$1
-                UNION ALL SELECT p.id,p.parent_id,h.depth+1
-                FROM chain h JOIN media_item p ON p.id=h.parent_id WHERE h.depth<3
-             )
-             SELECT i.library_id,i.kind,i.number,s.edition#>'{record,artwork}' AS artwork,
-               (SELECT jsonb_agg(to_jsonb(x)-'depth' ORDER BY x.depth DESC) FROM (
-                  SELECT h.depth,c.id,c.kind,c.number,",
-            label!(),
-            " FROM chain h JOIN media_item c ON c.id=h.id
-                  LEFT JOIN metadata_item m ON m.local_id=c.id::text
-                  LEFT JOIN metadata_snapshot s ON s.entity_id=m.entity_id AND s.language=m.language
-               ) x) AS chain
-             FROM media_item i JOIN library_access a USING(library_id)
-             LEFT JOIN metadata_item m ON m.local_id=i.id::text
-             LEFT JOIN metadata_snapshot s USING(entity_id,language)
-             WHERE i.id=$1 AND a.account_id=$2 AND i.available",
+        let chain: Vec<ItemNode> = sqlx::query_as(concat!(
+            "WITH RECURSIVE chain(id,parent_id,library_id,depth) AS (
+                SELECT i.id,i.parent_id,i.library_id,0 FROM entities i
+                JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
+                JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$2
+                WHERE i.id=$1 AND i.available
+                UNION ALL SELECT p.id,p.parent_id,p.library_id,h.depth+1
+                FROM chain h JOIN entities p ON p.id=h.parent_id AND p.library_id=h.library_id
+                WHERE h.depth<2
+             ) SELECT c.library_id,lib.kind AS library_kind,",
+            node_columns!(),
+            " FROM chain h JOIN entities c ON c.id=h.id JOIN libraries lib ON lib.id=c.library_id ",
+            node_joins!(),
+            "ORDER BY h.depth DESC",
         ))
         .bind(id)
         .bind(user)
-        .fetch_optional(pool)
-        .await
+        .fetch_all(pool)
+        .await?;
+        let Some(item) = chain.last() else {
+            return Ok(None);
+        };
+        let artwork = sqlx::query_as(
+            "SELECT key,value FROM (
+                SELECT key,value,-1 AS ordinal FROM entity_overrides WHERE entity_id=$1
+                UNION ALL SELECT key,value,ordinal FROM entities_details WHERE entity_id=$1
+             ) images WHERE key IN ('artwork_poster','artwork_cover','artwork_portrait',
+                                    'artwork_backdrop','artwork_logo','artwork_still')
+             ORDER BY ordinal,key",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        Ok(Some(Self {
+            library_id: item.library_id,
+            library_kind: item.library_kind,
+            kind: item.node.kind.clone(),
+            number: item.node.number,
+            artwork,
+            chain: chain.into_iter().map(|row| row.node).collect(),
+        }))
     }
 
     pub(super) fn place(&self, role: Role) -> Option<Place> {
@@ -105,7 +139,20 @@ impl Item {
     }
 
     pub(super) fn provider(&self, role: Role) -> Option<String> {
-        display::choose(self.artwork.as_ref()?, role.slot())
+        let slot = role.slot();
+        self.artwork.iter().find_map(|(name, raw)| {
+            let stored_slot = match name.strip_prefix("artwork_")? {
+                "cover" | "portrait" => "poster",
+                other => other,
+            };
+            if stored_slot != slot {
+                return None;
+            }
+            let value = Key::lookup(Scope::Entity, name).ok()?.parse(raw).ok()?;
+            let path = value.public_text()?;
+            let source = if path.starts_with('/') { "tmdb" } else { "" };
+            display::image_url(&serde_json::json!({"path":path,"source":source}), slot)
+        })
     }
 
     pub(super) async fn local_sources(
@@ -114,20 +161,33 @@ impl Item {
         id: Uuid,
         role: Role,
     ) -> sqlx::Result<Vec<Source>> {
-        let containers = matches!(
-            self.kind.as_str(),
-            "tv" | "anime" | "artist" | "album" | "season"
-        );
-        let primary: Vec<String> = sqlx::query_scalar(
-            "SELECT f.path FROM media_source s JOIN library_file f ON f.id=s.file_id
-             WHERE s.item_id=$1 AND f.library_id=$2 AND NOT f.retired AND f.missing_since IS NULL
-             ORDER BY CASE WHEN $3 THEN 0 ELSE s.position END,
-                CASE WHEN $3 THEN f.path ELSE f.id::text END
-             LIMIT CASE WHEN $3 THEN 1 ELSE NULL END",
+        let primary: Vec<Source> = sqlx::query_as(
+            "SELECT f.id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
+                    f.size_bytes,f.modified_at,f.status='ok' AND f.class='primary' AS can_extract
+             FROM entities i JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
+             JOIN LATERAL (
+                 SELECT ef.file_id,ef.part_number FROM entity_files ef WHERE ef.entity_id=i.id
+                 UNION ALL
+                 SELECT ef.file_id,ef.part_number FROM entities track
+                 JOIN entity_files ef ON ef.entity_id=track.id
+                 WHERE i.kind='album' AND track.parent_id=i.id AND track.library_id=i.library_id
+                   AND track.kind='track' AND track.available
+                 UNION ALL
+                 (SELECT ef.file_id,ef.part_number FROM entities child
+                  LEFT JOIN entities leaf ON i.kind IN ('series','artist') AND leaf.parent_id=child.id
+                      AND leaf.library_id=i.library_id AND leaf.available
+                  JOIN entity_files ef ON ef.entity_id=coalesce(leaf.id,child.id)
+                  JOIN library_files candidate ON candidate.id=ef.file_id AND candidate.status='ok'
+                  WHERE i.kind IN ('series','artist','season') AND child.parent_id=i.id
+                    AND child.library_id=i.library_id AND child.available
+                  ORDER BY child.id,leaf.id,ef.part_number,ef.file_id LIMIT 1)
+             ) s ON true
+             JOIN library_files f ON f.id=s.file_id AND f.library_id=i.library_id
+             WHERE i.id=$1 AND i.library_id=$2 AND i.available AND f.status<>'missing'
+             ORDER BY s.part_number,f.id",
         )
         .bind(id)
         .bind(self.library_id)
-        .bind(containers)
         .fetch_all(pool)
         .await?;
         if primary.is_empty() {
@@ -135,23 +195,38 @@ impl Item {
         }
         let directories: BTreeSet<_> = primary
             .iter()
-            .map(|path| self.sidecar_directory(path))
+            .map(|src| {
+                (
+                    src.file.library_path_id,
+                    self.sidecar_directory(&src.file.path),
+                )
+            })
             .collect();
+        let (paths, folders): (Vec<_>, Vec<_>) = directories.into_iter().unzip();
         let sidecars: Vec<Source> = sqlx::query_as(
-            "SELECT l.root_path,l.link_root,f.path,f.stamp,NULL::text AS container,
-             f.id,f.asset,f.size_bytes,f.modified_ns
-             FROM library_file f JOIN library l ON l.id=f.library_id
-             WHERE f.library_id=$1 AND f.class='artwork' AND NOT f.retired AND f.missing_since IS NULL
-             AND f.asset IN ('poster','backdrop','logo','thumb','season_poster')
-             AND regexp_replace(f.path,'(^|/)[^/]*$','')=ANY($2)
-             ORDER BY length(f.path),f.path",
-        ).bind(self.library_id).bind(directories.into_iter().collect::<Vec<_>>()).fetch_all(pool).await?;
+            "SELECT f.id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
+                    f.size_bytes,f.modified_at,false AS can_extract
+             FROM unnest($1::uuid[],$2::text[]) dirs(root,folder)
+             JOIN library_files f ON f.library_path_id=dirs.root AND f.status='ok' AND f.class='artwork'
+               AND (dirs.folder='' OR (f.path >= dirs.folder||'/' AND f.path < dirs.folder||'0'))
+               AND regexp_replace(f.path,'(^|/)[^/]*$','')=dirs.folder
+             WHERE f.library_id=$3 ORDER BY length(f.path),f.path,f.id",
+        )
+        .bind(paths)
+        .bind(folders)
+        .bind(self.library_id)
+        .fetch_all(pool)
+        .await?;
         let mut ranked: Vec<_> = sidecars
             .into_iter()
-            .filter_map(|source| {
-                let position = primary
-                    .iter()
-                    .position(|path| self.sidecar_matches(path, &source, role))?;
+            .filter_map(|mut source| {
+                let (_, asset) =
+                    inventory::classify(self.library_kind, Path::new(&source.file.path))?;
+                source.asset = asset;
+                let position = primary.iter().position(|src| {
+                    src.file.library_path_id == source.file.library_path_id
+                        && self.sidecar_matches(&src.file.path, &source, role)
+                })?;
                 Some((position, source))
             })
             .collect();
@@ -160,16 +235,27 @@ impl Item {
         if matches!(role, Role::Cover | Role::Poster)
             && matches!(self.kind.as_str(), "book" | "audiobook" | "track" | "album")
         {
-            let media: Vec<Source> = sqlx::query_as(
-                "SELECT l.root_path,l.link_root,f.path,f.stamp,NULL::text AS container,
-                 f.id,NULL::text AS asset,f.size_bytes,f.modified_ns
-                 FROM media_source s JOIN library_file f ON f.id=s.file_id JOIN library l ON l.id=f.library_id
-                 WHERE s.item_id=$1 AND f.library_id=$2 AND f.class='primary' AND NOT f.retired
-                 AND f.missing_since IS NULL AND f.probe->>'encrypted' IS DISTINCT FROM 'true'
-                 AND lower(f.path) ~ '\\.(mp3|flac|m4a|m4b|mp4|alac|ogg|oga|opus|wav|aif|aiff|cbz|epub)$'
-                 ORDER BY s.position,f.id",
-            ).bind(id).bind(self.library_id).fetch_all(pool).await?;
-            candidates.extend(media);
+            candidates.extend(primary.into_iter().filter(|src| {
+                let extension = src.file.path.rsplit('.').next().unwrap_or_default();
+                src.can_extract
+                    && matches!(
+                        extension.to_ascii_lowercase().as_str(),
+                        "mp3"
+                            | "flac"
+                            | "m4a"
+                            | "m4b"
+                            | "mp4"
+                            | "alac"
+                            | "ogg"
+                            | "oga"
+                            | "opus"
+                            | "wav"
+                            | "aif"
+                            | "aiff"
+                            | "cbz"
+                            | "epub"
+                    )
+            }));
         }
         Ok(candidates)
     }
@@ -204,7 +290,7 @@ impl Item {
         if dir.is_empty() && !own && self.kind != "season" {
             return false;
         }
-        match (self.kind.as_str(), role.slot(), candidate.asset.as_deref()) {
+        match (self.kind.as_str(), role.slot(), candidate.asset) {
             ("episode", "still", Some("thumb")) => own,
             ("season", "poster", Some("season_poster")) => self
                 .number

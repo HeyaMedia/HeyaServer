@@ -1,519 +1,331 @@
-//! Materialize the local hierarchy from the processed file inventory.
-use std::collections::{BTreeMap, HashMap, HashSet};
+//! Publish parsed inventory facts as the library's local catalog.
 
-use anyhow::Result;
-use heya_metadata_client::api::{Discovery, Hints};
-use serde::Serialize;
-use serde_json::json;
-use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, types::Json};
+mod order;
+mod plan;
+mod project;
+mod store;
+
+pub(crate) use order::place_episodes;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::{Result, ensure};
+use sqlx::{Acquire, PgConnection};
 use uuid::Uuid;
 
-use super::{Kind, Library, books, sidecar::Ids};
+use crate::keys::{Key, ParsedValue, Scope};
+
+use super::{Kind, inventory, parse::Entry};
+use plan::Plan;
+
+const BATCH_SIZE: usize = 500;
+
+type SourceSet = BTreeSet<Uuid>;
 
 #[derive(sqlx::FromRow)]
-struct Entry {
+struct Previous {
     file_id: Uuid,
-    title: String,
-    year: Option<i32>,
-    creator: Option<String>,
-    artist: Option<String>,
-    album: Option<String>,
-    disc: Option<i32>,
-    track: Option<i32>,
-    part: Option<i32>,
-    season: Option<i32>,
-    episodes: Vec<i32>,
-    absolute: Option<i32>,
-    episode_title: Option<String>,
-    ids: Json<Ids>,
-    book_probe: Option<Json<serde_json::Value>>,
-}
-
-#[derive(Serialize)]
-struct Item {
     id: Uuid,
-    kind: &'static str,
-    key: String,
-    #[serde(skip)]
-    parent: Option<String>,
-    parent_id: Option<Uuid>,
-    title: String,
-    creator: Option<String>,
-    disc: Option<i32>,
+    kind: String,
     number: Option<i32>,
-    absolute: Option<i32>,
-    year: Option<i32>,
-    ids: Ids,
-    #[serde(skip)]
-    edition_conflict: bool,
-    #[serde(skip)]
-    book: Option<Box<books::Evidence>>,
-    #[serde(skip)]
-    sources: BTreeMap<Uuid, i32>,
 }
 
-#[derive(Default)]
-struct Plan(BTreeMap<String, Item>, HashMap<String, HashSet<Uuid>>);
-
-// Album sidecars can supply different subsets of the same artist's IDs.
-// Never infer a missing ID when the library contains conflicting owners.
-fn reconcile_artists(entries: &mut [Entry]) {
-    let mut claims: HashMap<String, Option<Ids>> = HashMap::new();
-    for entry in entries.iter() {
-        let Some(creator) = &entry.creator else {
-            continue;
-        };
-        let ids = claims
-            .entry(creator.to_lowercase())
-            .or_insert_with(|| Some(Ids::new()));
-        for key in ["musicbrainz_artist", "itunes_artist"] {
-            if let Some(value) = entry.ids.get(key)
-                && let Some(map) = ids
-                && map
-                    .insert(key.into(), value.clone())
-                    .is_some_and(|v| v != *value)
-            {
-                *ids = None;
-            }
-        }
-    }
-    for entry in entries {
-        if let Some(creator) = &entry.creator
-            && let Some(Some(ids)) = claims.get(&creator.to_lowercase())
-        {
-            entry.ids.0.extend(ids.clone());
-        }
-    }
+async fn lock_library(conn: &mut PgConnection, library_id: Uuid) -> Result<Kind> {
+    Ok(sqlx::query_scalar(
+        "SELECT kind FROM libraries WHERE id=$1 AND removed_at IS NULL FOR NO KEY UPDATE",
+    )
+    .bind(library_id)
+    .fetch_one(conn)
+    .await?)
 }
 
-impl Plan {
-    fn add(
-        &mut self,
-        entry: &Entry,
-        kind: &'static str,
-        parent: Option<&str>,
-        title: &str,
-        number: Option<i32>,
-        mut ids: Ids,
-    ) -> String {
-        let creator = match kind {
-            "track" => entry.artist.clone().or_else(|| entry.creator.clone()),
-            "artist" => None,
-            _ => entry.creator.clone(),
-        };
-        let year = if kind == "artist" { None } else { entry.year };
-        let identity = match kind {
-            "season" | "episode" => json!(number),
-            "track" => json!([entry.disc, entry.track, title.to_lowercase(), creator]),
-            "album" => match ids.get("apple").or_else(|| ids.get("musicbrainz")) {
-                Some(id) => json!(id),
-                None => json!([title.to_lowercase(), year]),
-            },
-            _ if !ids.is_empty() => json!(
-                ids.get_key_value("tmdb")
-                    .or_else(|| ids.get_key_value("musicbrainz"))
-                    .or_else(|| ids.get_key_value("imdb"))
-                    .or_else(|| ids.first_key_value())
-            ),
-            _ => json!([title.to_lowercase(), year, creator]),
-        };
-        let mut key = hex::encode(Sha256::digest(
-            json!([kind, parent, identity]).to_string().as_bytes(),
-        ));
-        // Title and year alone do not prove that two independent films are
-        // editions. Reserve the existing key for its previous source(s), even
-        // when a new path sorts first. Explicit numbered parts stay together.
-        if kind == "movie" && entry.part.is_none() && ids.is_empty() {
-            let individual = hex::encode(Sha256::digest(json!([key,entry.file_id]).to_string().as_bytes()));
-            if self.1.contains_key(&individual) || self.1.get(&key).map_or_else(
-                || self.0.contains_key(&key), |files| !files.contains(&entry.file_id),
-            ) {
-                key = individual;
-            }
-        }
-        let item = self.0.entry(key.clone()).or_insert_with(|| Item {
-            id: Uuid::nil(),
-            kind,
-            key: key.clone(),
-            parent: parent.map(str::to_owned),
-            parent_id: None,
-            title: title.into(),
-            creator,
-            disc: if kind == "track" { entry.disc } else { None },
-            number,
-            absolute: None,
-            year,
-            ids: Ids::new(),
-            edition_conflict: false,
-            book: None,
-            sources: BTreeMap::new(),
-        });
-        if let Some(probe) = entry.book_probe.as_deref() {
-            let evidence = item.book.get_or_insert_with(|| Box::new(books::Evidence::new(kind)));
-            evidence.observe(
-                title,
-                entry.creator.as_deref(),
-                entry.year,
-                &ids,
-                probe,
-            );
-        }
-        let edition = ids.remove("musicbrainz_release");
-        let previous_edition = item.ids.remove("musicbrainz_release");
-        if ids.len() > item.ids.len() {
-            item.title = title.to_owned();
-            item.ids = ids;
-        }
-        // Several local pressings can share a release-group identity.
-        item.edition_conflict |= previous_edition
-            .as_ref()
-            .zip(edition.as_ref())
-            .is_some_and(|(a, b)| a != b);
-        if !item.edition_conflict
-            && let Some(edition) = previous_edition.or(edition)
-        {
-            item.ids.insert("musicbrainz_release".to_owned(), edition);
-        }
-        if kind == "episode"
-            && entry.episodes.as_slice() == number.as_slice()
-            && let Some(n) = entry.absolute.filter(|n| *n > 0)
-        {
-            item.absolute = Some(match item.absolute {
-                Some(previous) if previous != n => 0,
-                _ => n,
-            });
-        }
-        item.sources.insert(entry.file_id, entry.part.unwrap_or(1));
-        key
-    }
-
-    fn observe(&mut self, kind: Kind, e: Entry) {
-        let claims = |fields: &[(&str, &str)]| -> Ids {
-            fields
-                .iter()
-                .filter_map(|(from, to)| Some((to.to_string(), e.ids.get(*from)?.clone())))
-                .collect()
-        };
-        match kind {
-            Kind::Movies | Kind::Books | Kind::Audiobooks => {
-                let name = match kind {
-                    Kind::Movies => "movie",
-                    Kind::Books => "book",
-                    _ => "audiobook",
-                };
-                self.add(&e, name, None, &e.title, None, e.ids.0.clone());
-            }
-            Kind::Music => {
-                let Some(creator) = &e.creator else {
-                    return;
-                };
-                let artist = self.add(
-                    &e,
-                    "artist",
-                    None,
-                    creator,
-                    None,
-                    claims(&[
-                        ("musicbrainz_artist", "musicbrainz"),
-                        ("itunes_artist", "apple"),
-                    ]),
-                );
-                let album = self.add(
-                    &e,
-                    "album",
-                    Some(&artist),
-                    e.album.as_deref().unwrap_or(&e.title),
-                    None,
-                    claims(&[
-                        ("musicbrainz_release_group", "musicbrainz"),
-                        ("musicbrainz_album", "musicbrainz_release"),
-                        ("itunes_album", "apple"),
-                    ]),
-                );
-                self.add(
-                    &e,
-                    "track",
-                    Some(&album),
-                    &e.title,
-                    e.track,
-                    claims(&[("musicbrainz_track", "musicbrainz")]),
-                );
-            }
-            Kind::Tv | Kind::Anime => {
-                let series = self.add(
-                    &e,
-                    if kind == Kind::Anime { "anime" } else { "tv" },
-                    None,
-                    &e.title,
-                    None,
-                    e.ids.0.clone(),
-                );
-                let order = |number: Option<i32>| -> Ids {
-                    let mut ids = Ids::new();
-                    if let (Some(show), Some(season)) = (e.ids.get("tmdb"), e.season) {
-                        let mut path = format!("{show}/{season}");
-                        if let Some(n) = number {
-                            path.push_str(&format!("/{n}"));
-                        }
-                        ids.insert("tmdb_order".into(), path);
-                    }
-                    ids
-                };
-                let label = match e.season {
-                    Some(0) => "Specials".to_owned(),
-                    Some(n) => format!("Season {n}"),
-                    None => "Absolute order".to_owned(),
-                };
-                let season = self.add(&e, "season", Some(&series), &label, e.season, order(None));
-                let numbers = if e.episodes.is_empty() {
-                    e.absolute.into_iter().collect()
-                } else {
-                    e.episodes.clone()
-                };
-                for n in numbers {
-                    let title = e
-                        .episode_title
-                        .as_ref()
-                        .filter(|_| e.episodes.len() <= 1)
-                        .cloned()
-                        .unwrap_or_else(|| format!("Episode {n}"));
-                    self.add(
-                        &e,
-                        "episode",
-                        Some(&season),
-                        &title,
-                        Some(n),
-                        order(Some(n)),
-                    );
-                }
-            }
-        }
-    }
+async fn metadata_enabled(conn: &mut PgConnection, library_id: Uuid) -> Result<bool> {
+    let value: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM libraries_config
+         WHERE library_id=$1 AND library_path_id IS NULL AND key='metadata_lookups'",
+    )
+    .bind(library_id)
+    .fetch_optional(conn)
+    .await?;
+    let key = Key::lookup(Scope::Library, "metadata_lookups")?;
+    Ok(matches!(
+        key.parse(value.as_deref().unwrap_or("false"))?.parsed(),
+        ParsedValue::Bool(true)
+    ))
 }
 
-impl Item {
-    fn evidence(&self, upstream: bool) -> Option<Discovery> {
-        let remote = match self.kind {
-            "book" | "audiobook" => return self.book.as_ref()?.discovery(),
-            "episode" | "season" => return None,
-            "album" | "track" if self.ids.is_empty() => return None,
-            "track" => "recording",
-            // Storefront IDs point to editions. A MusicBrainz release-group
-            // claim, when present, stays the canonical album identity.
-            "album" if !self.ids.contains_key("musicbrainz") => "release",
-            "album" => "release_group",
-            k => k,
-        };
-        let mut ids = self.ids.clone();
-        if let Some(edition) = ids.remove("musicbrainz_release")
-            && remote == "release"
-        {
-            ids.insert("musicbrainz".into(), edition);
-        }
-        ids.retain(|_, v| !v.is_empty() && v.len() <= 128);
-        // An AniDB ID can refer to a single cour. Keep it in the local
-        // inventory, but do not require a series to own one entry's ID.
-        if remote == "anime"
-            && ["tmdb", "tvdb", "tvmaze"]
-                .iter()
-                .any(|key| ids.contains_key(*key))
-        {
-            ids.remove("anidb");
-        }
-        if matches!(self.kind, "album" | "track") && ids.is_empty() {
-            return None;
-        }
-        // AniDB identifies an entry rather than a whole series. Keep the
-        // claim for local resolution and supply a search name on a miss.
-        let anime_search = upstream && remote == "anime" && ids.keys().all(|id| id == "anidb");
-        let query = ((ids.is_empty() || anime_search) && self.title.len() <= 256)
-            .then(|| self.title.clone());
-        if ids.is_empty() && query.is_none() {
-            return None;
-        }
-        let hints = self
-            .creator
-            .clone()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(|artist| Hints {
-                artist: Some(artist),
-                ..Default::default()
-            });
-        Some(Discovery {
-            kind: remote.to_owned(),
-            ids,
-            query,
-            year: self.year,
-            language: Some("en-US".to_owned()),
-            upstream: upstream && !matches!(self.kind, "album" | "track"),
-            hints,
-        })
-    }
-}
-
-#[derive(Serialize)]
-struct Link {
-    item_id: Uuid,
-    file_id: Uuid,
-    position: i32,
-}
-
-pub async fn publish(conn: &mut PgConnection, library: &Library, dirty: bool) -> Result<()> {
-    let (indexed, enrich, upstream): (bool, bool, bool) =
-        sqlx::query_as("SELECT indexed,enrich,upstream FROM library WHERE id=$1 FOR UPDATE")
-            .bind(library.id)
-            .fetch_one(&mut *conn)
-            .await?;
-    if indexed && !dirty {
+/// Apply changed inspections within the caller's inventory transaction. `None`
+/// clears that file's links. Missing files keep their links so they can return
+/// with their original progress and edition preferences.
+pub(super) async fn apply_entries(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    entries: &[(Uuid, Option<Entry>)],
+) -> Result<()> {
+    if entries.is_empty() {
         return Ok(());
     }
-    let mut entries = sqlx::query_as::<_, Entry>(
-        "SELECT e.*, CASE
-           WHEN $2='books' THEN CASE WHEN jsonb_typeof(f.probe)='object'
-             THEN f.probe - 'spine' ELSE '{}'::jsonb END
-           WHEN $2='audiobooks' THEN coalesce(f.probe->'book','{}') || jsonb_build_object(
-             'album',f.probe#>'{music,tags,album,0}',
-             'albumartist',f.probe#>'{music,tags,albumartist,0}',
-             'date',f.probe#>'{music,tags,date,0}')
-         END AS book_probe
-         FROM library_entry e JOIN library_file f ON f.id=e.file_id
-         WHERE f.library_id=$1 AND f.class='primary' AND f.missing_since IS NULL AND NOT f.retired ORDER BY f.path",
-    )
-    .bind(library.id)
-    .bind(enrich.then_some(library.kind))
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut plan = Plan::default();
-    if library.kind == Kind::Music {
-        reconcile_artists(&mut entries);
+    let mut tx = conn.begin().await?;
+    let kind = lock_library(&mut tx, library_id).await?;
+    let enrich = metadata_enabled(&mut tx, library_id).await?;
+    let entries: BTreeMap<_, _> = entries
+        .iter()
+        .map(|(id, entry)| (*id, entry.as_ref()))
+        .collect();
+    let entries: Vec<_> = entries.into_iter().collect();
+    for batch in entries.chunks(BATCH_SIZE) {
+        apply_batch(&mut tx, library_id, kind, batch, enrich).await?;
     }
-    type PreviousItem = (String, Uuid, String, Option<i32>, Vec<Uuid>);
-    let old: Vec<PreviousItem> = sqlx::query_as(
-        "SELECT i.key,i.id,i.kind,i.number,coalesce(array_agg(s.file_id ORDER BY s.file_id)
-         FILTER(WHERE s.file_id IS NOT NULL),'{}') FROM media_item i
-         LEFT JOIN media_source s ON s.item_id=i.id WHERE library_id=$1 GROUP BY i.id",
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_batch(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    kind: Kind,
+    batch: &[(Uuid, Option<&Entry>)],
+    enrich: bool,
+) -> Result<()> {
+    let files: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
+    let paths: HashMap<_, _> = sqlx::query_as::<_, (Uuid, String, bool, bool)>(
+        "SELECT f.id,f.path,f.class='primary',f.status<>'missing'
+         FROM library_files f JOIN library_paths p ON p.id=f.library_path_id
+         WHERE p.library_id=$1 AND f.id=ANY($2)",
     )
-    .bind(library.id)
+    .bind(library_id)
+    .bind(&files)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(id, path, primary, current)| (id, (path, primary, current)))
+    .collect();
+    ensure!(
+        paths.len() == files.len(),
+        "catalog inspection contains a file outside the library"
+    );
+    let files: Vec<_> = files.into_iter().filter(|id| paths[id].2).collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+
+    let reading = matches!(kind, Kind::Books | Kind::Audiobooks);
+    let book_facts = if reading {
+        inventory::facts::load(conn, &files).await?
+    } else {
+        HashMap::new()
+    };
+    let mut plan = Plan::default();
+    for &(id, entry) in batch {
+        let (path, primary, current) = &paths[&id];
+        if *primary
+            && *current
+            && let Some(entry) = entry
+        {
+            let probe = book_facts.get(&id).map(|facts| &facts.probe);
+            plan.observe(kind, id, path, entry, probe);
+        }
+    }
+
+    let previous: Vec<Previous> = sqlx::query_as(
+        "WITH RECURSIVE lineage(file_id,id,parent_id,kind) AS (
+             SELECT ef.file_id,e.id,e.parent_id,e.kind FROM entity_files ef
+             JOIN entities e ON e.id=ef.entity_id
+             WHERE ef.file_id=ANY($2) AND e.library_id=$1
+             UNION ALL
+             SELECT l.file_id,p.id,p.parent_id,p.kind FROM lineage l
+             JOIN entities p ON p.id=l.parent_id
+         )
+         SELECT l.file_id,l.id,l.kind,coalesce(ep.episode_number,s.season_number) AS number
+         FROM lineage l LEFT JOIN tv_episodes ep ON ep.id=l.id LEFT JOIN tv_seasons s ON s.id=l.id
+         UNION
+         SELECT l.file_id,c.artist_id,'artist',NULL::integer FROM lineage l
+         JOIN music_credits c ON c.entity_id=l.id",
+    )
+    .bind(library_id)
+    .bind(&files)
     .fetch_all(&mut *conn)
     .await?;
-    if library.kind == Kind::Movies {
-        for (key, _, _, _, files) in &old {
-            if !files.is_empty() {
-                plan.1.insert(key.clone(), files.iter().copied().collect());
+    let ids = identities(conn, library_id, &files, &plan, &previous).await?;
+    let affected: Vec<_> = previous
+        .iter()
+        .map(|row| row.id)
+        .chain(ids.values().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let before = visible(conn, library_id, &affected).await?;
+    let entities_changed = store::publish(conn, library_id, &plan, &ids).await?;
+    let links_changed = store::replace_links(conn, library_id, &files, &plan, &ids).await?;
+    project::refresh(conn, library_id, Some(&affected)).await?;
+    let mut after = visible(conn, library_id, &affected).await?;
+    let mut events = Vec::new();
+    for (id, (item, stamp)) in before {
+        match after.remove(&id) {
+            None => events.push((Some(item), None)),
+            Some((current, updated))
+                if links_changed || stamp != updated || item.parent_id != current.parent_id =>
+            {
+                events.push((Some(item), Some(current)));
+            }
+            _ => {}
+        }
+    }
+    events.extend(after.into_values().map(|(item, _)| (None, Some(item))));
+    crate::http::notify_catalog_batch(conn, library_id, events).await?;
+    if enrich {
+        let requests = plan
+            .0
+            .iter()
+            .filter_map(|(key, item)| Some((ids[key], item.discovery()?)))
+            .collect::<Vec<_>>();
+        if !requests.is_empty() {
+            crate::metadata::enqueue_library(conn, requests).await?;
+        }
+        if entities_changed || links_changed {
+            let scopes: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM entities WHERE id=ANY($1) AND available AND kind IN ('season','album')
+                 UNION
+                 SELECT s.id FROM tv_series s WHERE s.id=ANY($1) AND (s.episode_order='thexem'
+                    OR EXISTS (SELECT FROM entities n LEFT JOIN entity_metadata m ON m.entity_id=n.id
+                               WHERE n.parent_id=s.id AND n.available AND m.entity_id IS NULL))",
+            )
+            .bind(&affected)
+            .fetch_all(&mut *conn)
+            .await?;
+            for batch in scopes.chunks(BATCH_SIZE) {
+                crate::metadata::queue_hierarchy(conn, batch.to_vec()).await?;
             }
         }
     }
-    for e in entries {
-        plan.observe(library.kind, e);
+    Ok(())
+}
+
+// Bounded by the files and ancestor IDs of one publication batch.
+async fn visible(
+    conn: &mut PgConnection,
+    library: Uuid,
+    ids: &[Uuid],
+) -> sqlx::Result<BTreeMap<Uuid, (crate::http::CatalogEntity, crate::Timestamp)>> {
+    let rows = sqlx::query_as::<_, (Uuid, Option<Uuid>, String, crate::Timestamp)>(
+        "SELECT id,parent_id,kind,changed_at FROM entities WHERE library_id=$1 AND id=ANY($2) AND available",
+    )
+    .bind(library)
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, parent_id, kind, stamp)| {
+            (
+                id,
+                (
+                    crate::http::CatalogEntity {
+                        id,
+                        parent_id,
+                        kind,
+                    },
+                    stamp,
+                ),
+            )
+        })
+        .collect())
+}
+
+// A stable key wins. If the parsed identity changed, retain the previous ID
+// only when the old and new items have exactly the same sources and there is
+// a one-to-one match. Guard against moving part of a series or album when its
+// other files are outside this batch.
+async fn identities(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    files: &[Uuid],
+    plan: &Plan,
+    previous: &[Previous],
+) -> Result<HashMap<String, Uuid>> {
+    let keys: Vec<_> = plan.0.keys().cloned().collect();
+    let mut ids: HashMap<_, _> = sqlx::query_as::<_, (String, Uuid)>(
+        "SELECT entity_key,id FROM entities WHERE library_id=$1 AND entity_key=ANY($2)",
+    )
+    .bind(library_id)
+    .bind(&keys)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let fixed: BTreeSet<_> = ids.values().copied().collect();
+    let mut old = BTreeMap::new();
+    for row in previous.iter().filter(|row| !fixed.contains(&row.id)) {
+        old.entry(row.id)
+            .or_insert_with(|| (row.kind.as_str(), row.number, SourceSet::new()))
+            .2
+            .insert(row.file_id);
     }
-    drop(plan.1);
-    let mut identities = HashMap::new();
-    let mut by_files = HashMap::new();
-    for (key, id, kind, number, files) in old {
-        if !files.is_empty() && !plan.0.contains_key(&key) {
-            by_files.entry((kind, number, files))
-                .and_modify(|candidate| *candidate = None)
-                .or_insert(Some(id));
+    type Match<'a> = (&'a str, Option<i32>, &'a SourceSet);
+    let mut by_sources: BTreeMap<Match<'_>, Option<Uuid>> = BTreeMap::new();
+    for (&id, (kind, number, sources)) in &old {
+        by_sources
+            .entry((*kind, *number, sources))
+            .and_modify(|id| *id = None)
+            .or_insert(Some(id));
+    }
+    let mut replacements = BTreeMap::new();
+    for (key, item) in plan.0.iter().filter(|(key, _)| !ids.contains_key(*key)) {
+        let item_match = (
+            item.layout.kind(),
+            item.layout.hierarchy_number(),
+            &item.sources,
+        );
+        if let Some(Some(id)) = by_sources.get(&item_match) {
+            replacements
+                .entry(*id)
+                .and_modify(|key| *key = None)
+                .or_insert(Some(key));
         }
-        identities.insert(key, id);
     }
-    // Existing identities win. A rename can change the parsed title while keeping
-    // the same set of files, kind and episode number.
-    let mut active = HashSet::new();
-    for item in plan.0.values_mut() {
-        item.id = identities
-            .get(&item.key)
-            .copied()
-            .or_else(|| {
-                by_files.remove(&(
-                    item.kind.to_owned(),
-                    item.number,
-                    item.sources.keys().copied().collect(),
-                )).flatten()
-            })
-            .unwrap_or_else(Uuid::new_v4);
-        active.insert(item.id);
-        identities.insert(item.key.clone(), item.id);
-    }
-    let mut links = Vec::new();
-    let mut requests = Vec::new();
-    for item in plan.0.values_mut() {
-        item.parent_id = item.parent.as_ref().map(|k| identities[k]);
-        for (&file_id, &position) in &item.sources {
-            links.push(Link {
-                item_id: item.id,
-                file_id,
-                position,
-            });
-        }
-        if enrich && let Some(evidence) = item.evidence(upstream) {
-            requests.push((item.id, evidence));
-        }
-    }
-    let items = plan.0.into_values().collect::<Vec<_>>();
-    let mut scopes = HashSet::new();
-    for batch in items.chunks(500) {
-        let changed: Vec<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
-            "INSERT INTO media_item AS i (id,library_id,key,kind,parent_id,title,creator,year,disc,number,ids,absolute)
-             SELECT id,$1,key,kind,parent_id,title,creator,year,disc,number,ids,absolute
-             FROM jsonb_to_recordset($2)
-             AS x(id uuid,key text,kind text,parent_id uuid,title text,creator text,year int,disc int,
-                  number int,ids jsonb,absolute int)
-             ON CONFLICT(id) DO UPDATE SET key=excluded.key,parent_id=excluded.parent_id,title=excluded.title,
-               creator=excluded.creator,year=excluded.year,disc=excluded.disc,number=excluded.number,
-               ids=excluded.ids,absolute=excluded.absolute,available=true
-             WHERE i IS DISTINCT FROM excluded
-             RETURNING id,parent_id,kind",
+    let candidates: Vec<_> = replacements
+        .iter()
+        .filter_map(|(&id, key)| key.map(|_| id))
+        .collect();
+    if !candidates.is_empty() {
+        let outside: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE descendants(root,id) AS (
+                 SELECT id,id FROM unnest($1::uuid[]) AS u(id)
+                 UNION ALL
+                 SELECT d.root,e.id FROM descendants d JOIN entities e ON e.parent_id=d.id
+             )
+             SELECT DISTINCT d.root FROM descendants d
+             JOIN entity_files ef ON ef.entity_id=d.id
+             WHERE NOT ef.file_id=ANY($2)",
         )
-        .bind(library.id)
-        .bind(Json(batch))
+        .bind(&candidates)
+        .bind(files)
         .fetch_all(&mut *conn)
         .await?;
-        if enrich {
-            for (id, parent, kind) in changed {
-                scopes.extend(parent);
-                if matches!(kind.as_str(), "season" | "album") {
-                    scopes.insert(id);
-                }
+        let outside: BTreeSet<_> = outside.into_iter().collect();
+        for (id, key) in replacements {
+            if let Some(key) = key
+                && !outside.contains(&id)
+            {
+                ids.insert(key.clone(), id);
             }
         }
     }
-    for batch in identities.values().filter(|id| !active.contains(*id)).copied().collect::<Vec<_>>().chunks(500) {
-        sqlx::query("UPDATE media_item SET available=false WHERE library_id=$1 AND available AND id=ANY($2)")
-            .bind(library.id).bind(batch).execute(&mut *conn).await?;
+    for key in keys {
+        ids.entry(key).or_insert_with(Uuid::now_v7);
     }
-    sqlx::query(
-        "CREATE TEMP TABLE current_source (LIKE media_source INCLUDING INDEXES) ON COMMIT DROP",
-    )
-    .execute(&mut *conn)
-    .await?;
-    for batch in links.chunks(1000) {
-        sqlx::query(
-            "INSERT INTO current_source SELECT * FROM jsonb_to_recordset($1)
-             AS x(item_id uuid,file_id uuid,position integer)",
-        )
-        .bind(Json(batch))
-        .execute(&mut *conn)
-        .await?;
-    }
-    sqlx::query("DELETE FROM media_source s USING media_item i WHERE s.item_id=i.id AND i.library_id=$1
-            AND NOT EXISTS(SELECT FROM current_source c WHERE c.item_id=s.item_id AND c.file_id=s.file_id)")
-        .bind(library.id).execute(&mut *conn).await?;
-    sqlx::query("INSERT INTO media_source AS s SELECT * FROM current_source
-        ON CONFLICT(item_id,file_id) DO UPDATE SET position=excluded.position WHERE s.position<>excluded.position")
-        .execute(&mut *conn).await?;
-    crate::metadata::enqueue_library(conn, requests).await?;
-    if !scopes.is_empty() {
-        let mut scopes = scopes.into_iter().collect::<Vec<_>>();
-        scopes.sort_unstable();
-        for batch in scopes.chunks(500) {
-            crate::metadata::queue_hierarchy(conn, batch.to_vec()).await?;
-        }
-    }
-    sqlx::query("UPDATE library SET indexed=true WHERE id=$1")
-        .bind(library.id)
-        .execute(conn)
-        .await?;
+    Ok(ids)
+}
+
+/// Refresh the projection after an inventory marks files missing or changes
+/// their class without applying a new parsed entry.
+pub(super) async fn reconcile_availability(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    lock_library(&mut tx, library_id).await?;
+    project::refresh(&mut tx, library_id, None).await?;
+    tx.commit().await?;
     Ok(())
 }

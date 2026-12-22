@@ -1,5 +1,11 @@
+mod assessment;
+mod fields;
+
 use super::*;
-use crate::metadata::{Recheck, recheck};
+use crate::metadata::{
+    Recheck, queue_hierarchy, recheck, retry_in, review_candidates, select_in, set_title,
+};
+use futures_util::{StreamExt, stream};
 use heya_metadata_client::api::Hit;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
@@ -10,6 +16,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminLibraryReview")
                     .summary("Review local evidence and match decisions in one library")
                     .response::<200, Json<ReviewPage>>()
+                    .response::<404, Json<Problem>>()
             }),
         )
         .api_route(
@@ -18,6 +25,11 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminReviewDecision")
                     .summary("Apply one versioned local decision or queue a replacement match")
                     .response::<204, ()>()
+            })
+            .get_with(fields::read, |op| {
+                admin(op, "adminReviewFields")
+                    .summary("Compare the saved catalog edition and local field locks")
+                    .response::<200, Json<fields::ReviewFields>>()
             }),
         )
         .api_route(
@@ -26,6 +38,26 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminLookup")
                     .summary("Read the current match and candidate list for one available item")
                     .response::<200, Json<Lookup>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/metadata/{id}/matches",
+            get_with(matches_for_review, |op| {
+                admin(op, "adminSearchMatches")
+                    .summary("Find saved replacement records of the same kind for manual review")
+                    .response::<200, Json<Vec<ReviewMatch>>>()
+                    .response::<404, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/metadata/{id}/match",
+            get_with(assessment::read, |op| {
+                admin(op, "adminMatchAssessment")
+                    .summary(
+                        "Explain current match evidence and identify the first unresolved parent",
+                    )
+                    .response::<200, Json<assessment::MatchAssessment>>()
+                    .response::<404, Json<Problem>>()
             }),
         )
         .api_route(
@@ -73,6 +105,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReviewFilter {
+    /// Local item UUID, or text in the title of the item, its parent or its series or artist.
+    q: Option<String>,
     scope: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -93,6 +127,7 @@ struct ReviewRow {
     id: Uuid,
     kind: String,
     title: String,
+    context: Option<String>,
     year: Option<i32>,
     status: String,
     reason: String,
@@ -114,14 +149,86 @@ struct ReviewRow {
 
 #[derive(Serialize, JsonSchema)]
 struct ReviewPage {
-    counts: Option<ReviewCounts>,
+    counts: ReviewCounts,
     rows: Vec<ReviewRow>,
 }
 
-async fn review_ready(conn: &mut PgConnection) -> sqlx::Result<bool> {
-    sqlx::query_scalar("SELECT to_regclass('library_review_queue') IS NOT NULL")
-        .fetch_one(conn).await
-}
+// Shared projection for both admin metadata lists. A row that only carries a
+// dismissal or season order remains an unmatched item without a lookup.
+const CATALOG: &str = r#"
+    WITH catalog AS (
+        SELECT e.id, e.library_id, e.kind AS local_kind, e.parent_id, e.title, e.display_title,
+               e.year, e.entity_key, e.xmin::text AS entity_version, m.xmin::text AS metadata_version,
+               CASE WHEN e.kind = 'series' THEN CASE WHEN coalesce(s.anime, l.kind = 'anime')
+                    THEN 'anime' ELSE 'tv' END ELSE e.kind END AS kind,
+               coalesce(cfg.value = 'true', false) AS enabled,
+               CASE WHEN m.match_state = 'needs_review' THEN 'needs_selection'
+                    WHEN m.match_state = 'no_match' AND m.last_error = 'deleted' THEN 'deleted'
+                    WHEN m.match_state = 'no_match' AND m.language IS NULL AND m.last_error IS NULL
+                         AND m.provider_entity_key IS NULL AND m.evidence_fingerprint IS NULL
+                         AND m.lookup_request_key IS NULL THEN NULL
+                    ELSE m.match_state END AS state,
+               m.provider_entity_key AS entity_id, m.attempts, m.next_retry_at, m.last_error,
+               m.lookup_request_key, m.review_choice_key, m.season_order, m.evidence_fingerprint,
+               m.dismissed_fingerprint, m.refreshed_at, m.document_key
+        FROM entities e JOIN libraries l ON l.id = e.library_id AND l.removed_at IS NULL
+        LEFT JOIN libraries_config cfg ON cfg.library_id = l.id AND cfg.library_path_id IS NULL
+            AND cfg.key = 'metadata_lookups'
+        LEFT JOIN entity_metadata m ON m.entity_id = e.id
+        LEFT JOIN tv_series s ON s.id = e.id
+        WHERE e.available AND ($1::uuid IS NULL OR e.library_id = $1)
+                          AND ($2::uuid IS NULL OR e.id = $2)
+    )"#;
+
+// Keep the classification identical for the counts, displayed rows and the
+// optimistic concurrency check on a submitted decision.
+const REVIEW_QUEUE: &str = r#",
+    review_issues AS (
+        SELECT DISTINCT ON (link.entity_id) link.entity_id, f.last_error AS issue, f.content_stamp
+        FROM library_files f JOIN entity_files link ON link.file_id=f.id AND link.library_id=$1
+        WHERE f.library_id=$1 AND f.status <> 'missing'
+          AND f.last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
+          AND ($2::uuid IS NULL OR link.entity_id=$2)
+        ORDER BY link.entity_id, f.last_error, f.id
+    ), review_facts AS (
+        SELECT q.*, coalesce(s.season_number, ep.episode_number, t.track_number) AS number,
+               q.state IS NOT NULL AS has_lookup,
+               q.entity_id IS NOT NULL AND q.state IN ('queued', 'pending') AS replacing,
+               coalesce(q.season_order = 'absolute', false) AS absolute_order,
+               CASE WHEN q.state = 'ready' THEN q.last_error END AS refresh_error,
+               CASE WHEN q.state IS DISTINCT FROM 'ready' THEN q.last_error END AS error_code,
+               coalesce(f.issue, CASE WHEN q.part_conflict THEN 'embedded_title_conflict' END) AS issue,
+               title_edit.value AS local_title,
+               coalesce(q.evidence_fingerprint, md5(ROW(q.entity_key, q.title, q.year,
+                   f.issue, f.content_stamp, s.season_number, ep.episode_number,
+                   t.track_number)::text)) AS fingerprint,
+               md5(ROW(q.entity_version, q.metadata_version, q.enabled, f.issue, f.content_stamp,
+                   s.season_number, ep.episode_number, t.track_number, title_edit.value)::text) AS version
+        FROM selected q
+        LEFT JOIN entity_overrides title_edit ON title_edit.entity_id = q.id AND title_edit.key = 'title'
+        LEFT JOIN tv_seasons s ON s.id = q.id
+        LEFT JOIN tv_episodes ep ON ep.id = q.id
+        LEFT JOIN music_tracks t ON t.id = q.id
+        LEFT JOIN review_issues f ON f.entity_id=q.id
+    ), review_queue AS (
+        SELECT r.*, CASE
+            WHEN r.dismissed_fingerprint = r.fingerprint THEN 'rejected'
+            WHEN r.issue IS NOT NULL OR r.state IN ('needs_selection', 'queued', 'pending') THEN 'pending'
+            WHEN NOT r.enabled AND r.state IS DISTINCT FROM 'ready' THEN 'blocked'
+            WHEN NOT r.has_lookup OR r.error_code = 'parent_required' THEN 'blocked'
+            WHEN r.state IN ('failed', 'deleted', 'no_match') OR r.refresh_error IS NOT NULL THEN 'retryable'
+            ELSE 'matched' END AS status
+        FROM review_facts r
+    )"#;
+
+const DUPLICATE_KEYS: &str = r#",
+    duplicate_keys AS (
+        SELECT kind, lower(title) AS title, year, parent_id
+        FROM entities
+        WHERE library_id = $1 AND available
+          AND kind IN ('movie', 'series', 'artist', 'album', 'book', 'audiobook')
+        GROUP BY kind, lower(title), year, parent_id HAVING count(*) > 1
+    )"#;
 
 async fn review_page(
     _: Admin,
@@ -129,12 +236,21 @@ async fn review_page(
     Path(Identity { id }): Path<Identity>,
     Query(filter): Query<ReviewFilter>,
 ) -> Result<Json<ReviewPage>> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
-    sqlx::query("SELECT id FROM library WHERE id=$1").bind(id).fetch_one(&mut *tx).await?;
-    if !review_ready(&mut tx).await? {
-        return Ok(Json(ReviewPage { counts: None, rows: vec![] }));
+    let query = filter.q.as_deref().unwrap_or_default().trim();
+    if query.len() > 256 || query.chars().any(char::is_control) {
+        return Err(invalid());
     }
+    let item = Uuid::parse_str(query).ok();
+    let search = (!query.is_empty() && item.is_none()).then_some(query);
+    let conflicts = assessment::shared_conflicts(&pool, id, item).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT id FROM libraries WHERE id = $1 AND removed_at IS NULL")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
     let scope = match filter.scope.as_deref().unwrap_or("attention") {
         "attention" => "q.status IN ('pending','retryable','blocked')",
         "all" => "true",
@@ -145,67 +261,130 @@ async fn review_page(
         "blocked" => "q.status='blocked'",
         "ambiguous" => "q.state='needs_selection'",
         "missing" => "q.state IS NULL OR q.state IN ('no_match','deleted')",
-        "expired" => "q.error_code LIKE '%expired%' OR q.error_code='candidate_not_found' OR q.refresh_error LIKE '%expired%'",
-        "conflicts" => "q.issue IS NOT NULL OR q.error_code LIKE '%conflict%' OR q.refresh_error LIKE '%conflict%'",
-        "duplicates" => "EXISTS(SELECT FROM library_review_duplicates d WHERE d.id=q.id)",
+        "expired" => "q.last_error LIKE '%expired%' OR q.error_code='candidate_not_found'",
+        "conflicts" => "q.issue IS NOT NULL OR q.last_error LIKE '%conflict%'",
+        "duplicates" => "EXISTS (SELECT FROM duplicate_keys d
+            WHERE d.kind = q.local_kind AND d.title = lower(q.title)
+              AND d.year IS NOT DISTINCT FROM q.year AND d.parent_id IS NOT DISTINCT FROM q.parent_id)",
         "seasons" => "q.kind='season'",
         _ => return Err(invalid()),
     };
-    let mut summary = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT count(*) FILTER(WHERE status='pending') pending,
-            count(*) FILTER(WHERE status='matched') matched,
-            count(*) FILTER(WHERE status='rejected') rejected,
-            count(*) FILTER(WHERE status='retryable') retryable,
-            count(*) FILTER(WHERE status='blocked') blocked,
-            count(*) FILTER(WHERE ",
+    let duplicates = if filter.scope.as_deref() == Some("duplicates") {
+        DUPLICATE_KEYS
+    } else {
+        ""
+    };
+    // Match names once per library. Descendants inherit the match without
+    // resolving file evidence or making provider calls for every search hit.
+    let selected = r#", names AS MATERIALIZED (
+        SELECT id FROM entities WHERE $3::text IS NOT NULL AND library_id=$1 AND available
+          AND (strpos(lower(title),lower($3))>0 OR strpos(lower(display_title),lower($3))>0)
+    ), selected AS (
+        SELECT q.*, q.id=ANY($4::uuid[]) AS part_conflict FROM catalog q
+        WHERE $3::text IS NULL OR q.id IN (SELECT id FROM names)
+           OR q.parent_id IN (SELECT id FROM names)
+           OR q.parent_id IN (SELECT p.id FROM entities p JOIN names n ON p.parent_id=n.id
+                              WHERE p.library_id=$1 AND p.available)
+    )"#;
+    let summary = format!(
+        "{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}
+        SELECT count(*) FILTER (WHERE status='pending') AS pending,
+               count(*) FILTER (WHERE status='matched') AS matched,
+               count(*) FILTER (WHERE status='rejected') AS rejected,
+               count(*) FILTER (WHERE status='retryable') AS retryable,
+               count(*) FILTER (WHERE status='blocked') AS blocked,
+               count(*) FILTER (WHERE {scope}) AS total FROM review_queue q"
     );
-    summary.push(scope).push(") total FROM library_review_queue q WHERE q.library_id=").push_bind(id);
-    let counts = summary.build_query_as::<ReviewCounts>().fetch_one(&mut *tx).await?;
-    // Expand evidence only for this page. Never return paths, probe JSON,
-    // service payloads, private receipts, or arbitrary XML fields.
-    let mut page = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "WITH page AS MATERIALIZED (SELECT * FROM library_review_queue q WHERE q.library_id=",
-    );
-    page.push_bind(id).push(" AND (").push(scope).push(") ORDER BY q.id LIMIT ")
-        .push_bind(limit(filter.limit).min(50)).push(" OFFSET ").push_bind(offset(filter.offset,None)?);
-    page.push(r#")
-        SELECT q.id,q.title,q.kind,q.year,q.status,q.state,q.enabled,q.has_lookup,q.version,
-               q.entity_id,q.absolute_order,q.number,m.local_edits->>'title' local_title,
-               coalesce(q.issue,CASE WHEN q.replacing THEN 'replacement_pending'
+    let counts = sqlx::query_as(sqlx::AssertSqlSafe(summary))
+        .bind(id)
+        .bind(item)
+        .bind(search)
+        .bind(&conflicts)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    // Expand display evidence only for paged IDs. The sidecar fields are a
+    // whitelist and the audit lookup shares one scan across the page.
+    let page = format!(
+        r#"{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}, page AS MATERIALIZED (
+            SELECT * FROM review_queue q WHERE {scope} ORDER BY id LIMIT $5 OFFSET $6
+        ), duplicate_rows AS (
+            SELECT q.id AS item, d.title, d.year, d.id,
+                   row_number() OVER (PARTITION BY q.id ORDER BY d.id) AS position
+            FROM page q JOIN entities d ON d.library_id = q.library_id AND d.kind = q.local_kind
+                AND d.id <> q.id AND lower(d.title) = lower(q.title)
+                AND d.year IS NOT DISTINCT FROM q.year AND d.parent_id IS NOT DISTINCT FROM q.parent_id
+            WHERE d.available AND d.kind IN ('movie', 'series', 'artist', 'album', 'book', 'audiobook')
+        ), activity AS (
+            SELECT DISTINCT ON (a.object_key) a.object_key, a.action, a.created_at
+            FROM audit_log a JOIN page q ON a.object_key = q.id::text
+            WHERE a.object_type = 'metadata' ORDER BY a.object_key, a.created_at DESC, a.id DESC
+        )
+        SELECT q.id, q.title, q.kind, q.year, q.status, q.state, q.enabled, q.has_lookup, q.version,
+               nullif(concat_ws(' · ', g.title, p.title), '') AS context,
+               q.entity_id, q.absolute_order, q.number, q.local_title,
+               coalesce(q.issue, CASE WHEN q.replacing THEN 'replacement_pending'
                    WHEN NOT q.enabled AND q.state IS DISTINCT FROM 'ready' THEN 'enrichment_disabled'
-                   WHEN NOT q.has_lookup AND p.id IS NOT NULL AND pm.state IS DISTINCT FROM 'ready' THEN 'parent_unmatched'
+                   WHEN NOT q.has_lookup AND p.id IS NOT NULL AND pm.match_state IS DISTINCT FROM 'ready' THEN 'parent_unmatched'
                    WHEN NOT q.has_lookup THEN 'missing_lookup_evidence' END,
-                   q.error_code,q.refresh_error,q.state,'missing_lookup_evidence') reason,
-               coalesce(m.outcome#>>'{candidates,0,title}',
-                   CASE WHEN m.state IN ('queued','pending','failed') THEN m.payload->>'entity_id' END,
-                   s.edition#>>'{record,title}',t.entity_id::text) proposed,
-               concat_ws(' · ',p.title,i.creator,i.year::text,
-                   CASE WHEN i.number IS NOT NULL THEN '#'||i.number END,
-                   nullif(i.ids,'{}'::jsonb)::text,m.original#>>'{evidence,title}') evidence,
-               ARRAY(SELECT DISTINCT left(concat_ws(' · ',n.sidecar->>'kind',n.sidecar->>'title',
-                       n.sidecar->>'year',n.sidecar->>'season',nullif(n.sidecar->'ids','{}'::jsonb)::text),320)
-                   FROM media_source ms JOIN library_file f ON f.id=ms.file_id
-                   CROSS JOIN LATERAL jsonb_array_elements(f.companions) c
-                   JOIN library_file n ON n.library_id=q.library_id AND n.path=c->>'path'
-                   WHERE ms.item_id=q.id AND f.issue IS NOT NULL AND n.sidecar IS NOT NULL
-                     AND NOT n.retired AND n.missing_since IS NULL LIMIT 4) sidecars,
-               ARRAY(SELECT concat_ws(' · ',d.title,d.year::text,d.other_id::text)
-                   FROM library_review_duplicates d WHERE d.id=q.id ORDER BY d.other_id LIMIT 5) duplicates,
-               last.action latest,last.occurred_at
-        FROM page q JOIN media_item i ON i.id=q.id
-        LEFT JOIN media_item p ON p.id=i.parent_id
-        LEFT JOIN metadata_item pm ON pm.local_id=p.id::text
-        LEFT JOIN metadata_item m ON m.local_id=q.id::text
-        LEFT JOIN metadata_target t ON t.local_id=m.local_id
-        LEFT JOIN metadata_snapshot s ON s.entity_id=t.entity_id AND s.language=t.language
+                   q.error_code, q.refresh_error, q.state, 'missing_lookup_evidence') AS reason,
+               coalesce(CASE WHEN q.state IN ('queued', 'pending', 'failed')
+                             AND q.review_choice_key LIKE 'entity:%' THEN substr(q.review_choice_key, 8) END,
+                   CASE WHEN q.document_key IS NOT NULL AND q.local_title IS NULL THEN q.display_title END,
+                   q.entity_id::text) AS proposed,
+               concat_ws(' · ', p.title, q.title, q.year::text,
+                   CASE WHEN q.number IS NOT NULL THEN '#' || q.number END, ids.evidence) AS evidence,
+               ARRAY(SELECT hint FROM (
+                   SELECT DISTINCT left(string_agg(substr(d.key, 5) || ': ' || d.value,
+                       ' · ' ORDER BY d.key, d.ordinal), 320) AS hint
+                   FROM entity_files link
+                   JOIN library_files n ON n.primary_file_id = link.file_id
+                       AND n.class = 'sidecar' AND n.status <> 'missing'
+                   JOIN library_files_details d ON d.file_id = n.id
+                   WHERE link.entity_id = q.id AND q.issue IS NOT NULL AND d.key IN
+                       ('nfo_kind', 'nfo_title', 'nfo_year', 'nfo_season', 'nfo_tmdb', 'nfo_imdb',
+                        'nfo_tvdb', 'nfo_anidb', 'nfo_musicbrainz_album', 'nfo_musicbrainz_track')
+                   GROUP BY n.id
+               ) hints ORDER BY hint LIMIT 4) AS sidecars,
+               ARRAY(SELECT concat_ws(' · ', d.title, d.year::text, d.id::text)
+                   FROM duplicate_rows d WHERE d.item = q.id AND d.position <= 5
+                   ORDER BY d.position) AS duplicates,
+               a.action AS latest, a.created_at AS occurred_at
+        FROM page q LEFT JOIN entities p ON p.id = q.parent_id AND p.library_id = q.library_id
+        LEFT JOIN entities g ON g.id = p.parent_id AND g.library_id = q.library_id
+        LEFT JOIN entity_metadata pm ON pm.entity_id = p.id
+        LEFT JOIN activity a ON a.object_key = q.id::text
         LEFT JOIN LATERAL (
-            SELECT action,occurred_at FROM admin_event WHERE subject=q.id::text
-            UNION ALL SELECT operation,occurred_at FROM library_review_event WHERE item_id=q.id
-            ORDER BY occurred_at DESC LIMIT 1
-        ) last ON true ORDER BY q.id"#);
-    let rows = page.build_query_as::<ReviewRow>().fetch_all(&mut *tx).await?;
+            SELECT string_agg(d.key || ': ' || d.value, ' · ' ORDER BY d.key) AS evidence
+            FROM (SELECT DISTINCT ON (key) key, value FROM entities_details
+                WHERE entity_id = q.id AND ordinal < 10000 AND key IN ('tmdb', 'imdb', 'tvdb',
+                    'tvmaze', 'anidb', 'musicbrainz', 'musicbrainz_release', 'apple', 'isbn', 'openlibrary', 'asin')
+                ORDER BY key, ordinal) d
+        ) ids ON true ORDER BY q.id"#
+    );
+    let mut rows = sqlx::query_as::<_, ReviewRow>(sqlx::AssertSqlSafe(page))
+        .bind(id)
+        .bind(item)
+        .bind(search)
+        .bind(&conflicts)
+        .bind(limit(filter.limit).min(50))
+        .bind(offset(filter.offset, None)?)
+        .fetch_all(&mut *tx)
+        .await?;
     tx.commit().await?;
-    Ok(Json(ReviewPage { counts: Some(counts), rows }))
+
+    let pool = &pool;
+    stream::iter(
+        rows.iter_mut()
+            .filter(|row| row.enabled && row.state.as_deref() == Some("needs_selection")),
+    )
+    .for_each_concurrent(8, |row| async move {
+        if let Some(first) = candidates(pool, row.id).await.into_iter().next() {
+            row.proposed = Some(first.title);
+        }
+    })
+    .await;
+    Ok(Json(ReviewPage { counts, rows }))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -215,8 +394,15 @@ enum ReviewAction {
     Reopen,
     EditTitle,
     ResetTitle,
+    EditYear,
+    ResetYear,
+    EditOverview,
+    ResetOverview,
+    PinArtwork,
+    ResetArtwork,
     Match,
     Original,
+    Fingerprint,
     Season,
     Absolute,
 }
@@ -227,6 +413,8 @@ struct ReviewDecision {
     library_id: Uuid,
     version: String,
     action: ReviewAction,
+    /// Decimal year, overview text, saved artwork ID to pin or artwork slot to reset.
+    value: Option<String>,
     title: Option<String>,
     entity_id: Option<Uuid>,
 }
@@ -239,20 +427,30 @@ async fn decide(
 ) -> Result<StatusCode> {
     use ReviewAction::*;
     let mut tx = pool.begin().await?;
-    if !review_ready(&mut tx).await? {
-        return Err(conflict("review_unavailable"));
-    }
-    let enabled: bool = sqlx::query_scalar("SELECT enrich FROM library WHERE id=$1 FOR UPDATE")
-        .bind(input.library_id).fetch_one(&mut *tx).await?;
+    let enabled = library_enabled(&mut tx, input.library_id).await?;
     let kind: String = sqlx::query_scalar(
-        "SELECT kind FROM media_item WHERE id=$1 AND library_id=$2 AND available FOR UPDATE",
-    ).bind(id).bind(input.library_id).fetch_one(&mut *tx).await?;
-    let local = id.to_string();
-    sqlx::query("SELECT local_id FROM metadata_item WHERE local_id=$1 FOR UPDATE")
-        .bind(&local).fetch_optional(&mut *tx).await?;
-    let Some((fingerprint, state, replacing, number)) = sqlx::query_as::<_, (String,Option<String>,bool,Option<i32>)>(
-        "SELECT fingerprint,state,replacing,number FROM library_review_queue WHERE id=$1 AND version=$2",
-    ).bind(id).bind(&input.version).fetch_optional(&mut *tx).await? else {
+        "SELECT kind FROM entities WHERE id = $1 AND library_id = $2 AND available FOR UPDATE",
+    )
+    .bind(id)
+    .bind(input.library_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("SELECT entity_id FROM entity_metadata WHERE entity_id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let sql = format!(
+        "{CATALOG}, selected AS (SELECT *,false AS part_conflict FROM catalog){REVIEW_QUEUE}
+        SELECT fingerprint, state, number FROM review_queue WHERE version = $3"
+    );
+    let Some((fingerprint, state, number)) =
+        sqlx::query_as::<_, (String, Option<String>, Option<i32>)>(sqlx::AssertSqlSafe(sql))
+            .bind(input.library_id)
+            .bind(id)
+            .bind(&input.version)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
         return Err(conflict("review_changed"));
     };
     let operation = match &input.action {
@@ -260,91 +458,179 @@ async fn decide(
         Reopen => "metadata.reopened",
         EditTitle => "metadata.title_edited",
         ResetTitle => "metadata.title_reset",
+        EditYear => "metadata.year_edited",
+        ResetYear => "metadata.year_reset",
+        EditOverview => "metadata.overview_edited",
+        ResetOverview => "metadata.overview_reset",
+        PinArtwork => "metadata.artwork_pinned",
+        ResetArtwork => "metadata.artwork_reset",
         Match => "metadata.rematched",
         Original => "metadata.original_requested",
+        Fingerprint => "metadata.fingerprint_requested",
         Season => "metadata.season_order",
         Absolute => "metadata.absolute_order",
     };
-    sqlx::query(
-        "INSERT INTO library_review_event(item_id,operation,evidence,original,choices,previous_edits,previous_entity)
-         SELECT i.id,$2,jsonb_build_object('title',i.title,'year',i.year,'ids',i.ids,'number',i.number,
-                    'state',q.state,'issue',q.issue,'error',q.error_code,'absolute_order',q.absolute_order),
-                m.original,library_review_proposals(m.outcome),m.local_edits,m.entity_id
-         FROM media_item i JOIN library_review_queue q ON q.id=i.id
-         LEFT JOIN metadata_item m ON m.local_id=i.id::text WHERE i.id=$1",
-    ).bind(id).bind(operation).execute(&mut *tx).await?;
     match input.action {
-        Reject | Reopen => {
-            let dismissed = matches!(input.action, Reject).then_some(fingerprint);
-            sqlx::query("INSERT INTO library_review_decision(item_id,dismissed) VALUES ($1,$2)
-                ON CONFLICT(item_id) DO UPDATE SET dismissed=excluded.dismissed")
-                .bind(id).bind(dismissed).execute(&mut *tx).await?;
+        Reject => {
+            sqlx::query(
+                "INSERT INTO entity_metadata (entity_id, match_state, dismissed_fingerprint)
+                 VALUES ($1, 'no_match', $2) ON CONFLICT (entity_id) DO UPDATE
+                 SET dismissed_fingerprint = excluded.dismissed_fingerprint",
+            )
+            .bind(id)
+            .bind(fingerprint)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Reopen => {
+            sqlx::query(
+                "UPDATE entity_metadata SET dismissed_fingerprint = NULL WHERE entity_id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         }
         EditTitle | ResetTitle => {
             let title = if matches!(input.action, EditTitle) {
-                Some(input.title.as_deref().map(str::trim).filter(|title| {
-                    !title.is_empty() && title.chars().count()<=256 && !title.chars().any(char::is_control)
-                }).ok_or_else(invalid)?)
+                Some(
+                    input
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|title| {
+                            !title.is_empty()
+                                && title.chars().count() <= 256
+                                && !title.chars().any(char::is_control)
+                        })
+                        .ok_or_else(invalid)?,
+                )
             } else {
                 None
             };
-            let saved = sqlx::query("UPDATE metadata_item SET local_edits=CASE WHEN $2::text IS NULL
-                    THEN local_edits-'title' ELSE jsonb_set(local_edits,'{title}',to_jsonb($2::text)) END
-                WHERE local_id=$1 AND local_edits->>'title' IS DISTINCT FROM $2")
-                .bind(&local).bind(title).execute(&mut *tx).await?;
-            if saved.rows_affected()!=1 {
+            if !set_title(&mut tx, id, title)
+                .await
+                .map_err(ApiError::unavailable)?
+            {
                 return Err(conflict("title_unchanged"));
             }
         }
+        EditYear | ResetYear | EditOverview | ResetOverview | PinArtwork | ResetArtwork => {
+            if !matches!(
+                kind.as_str(),
+                "series" | "movie" | "season" | "episode" | "artist" | "album" | "track"
+            ) {
+                return Err(invalid());
+            }
+            fields::edit(&mut tx, id, &input).await?;
+        }
+        Fingerprint => {
+            if kind != "track"
+                || !enabled
+                || matches!(state.as_deref(), Some("queued" | "pending" | "ready"))
+            {
+                return Err(conflict("match_busy_or_disabled"));
+            }
+            // Pin this attempt to the current file. The worker rechecks the
+            // association before sending only the compressed fingerprint.
+            let file = sqlx::query_scalar::<_, Uuid>(
+                "SELECT f.id FROM entity_files ef JOIN library_files f ON f.id=ef.file_id
+                 JOIN sonic_analysis a ON a.file_id=f.id JOIN entities e ON e.id=ef.entity_id
+                 WHERE ef.entity_id=$1 AND f.status='ok' AND NOT f.rescan_needed
+                   AND octet_length(a.fingerprint) BETWEEN 64 AND 65536
+                   AND e.duration_ms BETWEEN 1000 AND 86400000
+                 ORDER BY f.id LIMIT 1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| conflict("fingerprint_unavailable"))?;
+            let queued = sqlx::query(
+                "INSERT INTO entity_metadata AS m(entity_id,match_state,review_choice_key,lookup_retry_key,next_retry_at)
+                 VALUES ($1,'queued',$2,$3,now()) ON CONFLICT(entity_id) DO UPDATE SET
+                    match_state='queued',review_choice_key=$2,lookup_retry_key=$3,next_retry_at=now(),
+                    last_error=NULL,attempts=0,lookup_request_key=NULL,refresh_request_key=NULL,dismissed_fingerprint=NULL
+                 WHERE m.provider_entity_key IS NULL AND m.document_key IS NULL",
+            ).bind(id).bind(format!("fingerprint:{file}")).bind(Uuid::now_v7()).execute(&mut *tx).await?;
+            if queued.rows_affected() != 1 {
+                return Err(conflict("review_changed"));
+            }
+        }
         Match | Original => {
-            if !enabled || state.is_none() || matches!(state.as_deref(),Some("queued" | "pending")) || replacing {
+            if !enabled
+                || matches!(state.as_deref(), Some("queued" | "pending"))
+                || (state.is_none()
+                    && (!matches!(input.action, Match)
+                        || !matches!(
+                            kind.as_str(),
+                            "series"
+                                | "movie"
+                                | "season"
+                                | "episode"
+                                | "artist"
+                                | "album"
+                                | "track"
+                        )))
+            {
                 return Err(conflict("match_busy_or_disabled"));
             }
             let entity = if matches!(input.action, Match) {
-                Some(input.entity_id.filter(|v| !v.is_nil()).ok_or_else(invalid)?)
+                Some(
+                    input
+                        .entity_id
+                        .filter(|v| !v.is_nil())
+                        .ok_or_else(invalid)?,
+                )
             } else {
                 None
             };
-            // Mirror select_in. Keep original, local edits, the existing entity
-            // and its language until the recovery worker validates a new edition.
-            let changed = sqlx::query(
-                "UPDATE metadata_item SET intent=$2,payload=jsonb_build_object('key',$2::uuid) ||
-                    CASE WHEN $3::uuid IS NULL THEN original ELSE jsonb_build_object('entity_id',$3,
-                         'evidence',jsonb_build_object('kind',original#>>'{evidence,kind}',
-                         'language',original#>>'{evidence,language}')) END,
-                    state='queued',request_id=NULL,outcome=NULL,error_code=NULL,attempts=0,identity_rechecks=0,due=now()
-                 WHERE local_id=$1 AND original#>>'{evidence,kind}'=ANY($4)
-                   AND original#>>'{evidence,language}' IS NOT NULL",
-            ).bind(&local).bind(Uuid::new_v4()).bind(entity).bind(&heya_metadata_client::api::KINDS[..])
-                .execute(&mut *tx).await?;
-            if changed.rows_affected()!=1 {
+            if state.is_none() {
+                // A child without an automatic match has no lookup row yet.
+                // The normal worker still verifies the requested record kind.
+                sqlx::query(
+                    "INSERT INTO entity_metadata(entity_id,match_state) VALUES($1,'no_match')
+                     ON CONFLICT(entity_id) DO NOTHING",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            if !retry_in(&mut tx, id, entity).await? {
                 return Err(conflict("missing_lookup_evidence"));
             }
         }
         Season | Absolute => {
             let absolute = matches!(input.action, Absolute);
-            if kind!="season" || number.is_none() {
+            if kind != "season" || number.is_none() {
                 return Err(conflict("numbered_season_required"));
             }
-            if absolute && !sqlx::query_scalar::<_, bool>(
-                "SELECT count(*)>0 AND count(*)=count(DISTINCT absolute) AND min(absolute)>0
-                 FROM media_item WHERE parent_id=$1 AND kind='episode' AND available",
-            ).bind(id).fetch_one(&mut *tx).await? {
+            if absolute
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT count(*) > 0 AND count(*) = count(DISTINCT ep.absolute_number)
+                     FROM entities e LEFT JOIN tv_episodes ep ON ep.id = e.id
+                     WHERE e.parent_id = $1 AND e.kind = 'episode' AND e.available",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?
+            {
                 return Err(conflict("absolute_positions_required"));
             }
-            sqlx::query("INSERT INTO library_review_decision(item_id,absolute_order) VALUES ($1,$2)
-                ON CONFLICT(item_id) DO UPDATE SET absolute_order=excluded.absolute_order")
-                .bind(id).bind(absolute).execute(&mut *tx).await?;
-            // Invalidate any in-flight reconciliation, even when the new
-            // parent record is still pending. Leave bound children alone.
-            sqlx::query("UPDATE metadata_hierarchy_job SET generation=gen_random_uuid(),after_id=NULL,
-                links=NULL,due=NULL WHERE scope_id=$1").bind(id).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO entity_metadata (entity_id, match_state, season_order)
+                 VALUES ($1, 'no_match', $2) ON CONFLICT (entity_id) DO UPDATE
+                 SET season_order = excluded.season_order",
+            )
+            .bind(id)
+            .bind(if absolute { "absolute" } else { "season" })
+            .execute(&mut *tx)
+            .await?;
+            // The new metadata row version invalidates in-flight reconciliation.
             if enabled {
-                crate::metadata::queue_hierarchy(&mut tx, vec![id]).await?;
+                queue_hierarchy(&mut tx, vec![id]).await?;
             }
         }
     }
-    audit(&mut tx,&actor,operation,id).await?;
+    audit(&mut tx, &actor, operation, id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -380,7 +666,8 @@ struct Lookup {
     checked_at: Option<crate::Timestamp>,
     refresh_error: Option<String>,
     #[schemars(with = "Vec<Hit>")]
-    candidates: sqlx::types::Json<Vec<Hit>>,
+    #[sqlx(skip)]
+    candidates: Vec<Hit>,
 }
 
 async fn lookups(
@@ -389,14 +676,12 @@ async fn lookups(
     Query(f): Query<Filter>,
 ) -> Result<List<Lookup>> {
     let total = if f.include_total == Some(true) {
+        let sql = format!("{CATALOG}{LOOKUP_ITEMS} SELECT count(*) FROM lookup_items");
         Some(
-            sqlx::QueryBuilder::new("SELECT count(*) FROM (")
-                .push(ITEMS)
-                .push(") AS filtered")
-                .build_query_scalar()
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(f.library_id)
-                .bind(&f.state)
                 .bind(None::<Uuid>)
+                .bind(&f.state)
                 .fetch_one(&pool)
                 .await?,
         )
@@ -417,99 +702,188 @@ async fn lookup(
         .map(Json)
         .ok_or_else(hidden)
 }
-// Include missing bindings without writing synthetic intents. Page the local
-// IDs first so diagnosing ancestors never expands the full library.
-const ITEMS: &str = "
-    SELECT i.id,i.library_id,i.kind,i.title,i.disc,i.number,i.creator,i.parent_id,i.ids,
-           m.local_id,m.entity_id,m.language,m.state,m.error_code,m.request_id,m.attempts,m.due,m.outcome
-    FROM media_item i LEFT JOIN metadata_item m ON m.local_id=i.id::text
-    WHERE i.available AND ($1::uuid IS NULL OR i.library_id=$1)
-      AND ($2::text IS NULL OR coalesce(m.state,'no_match')=$2 OR ($2='blocked' AND m.local_id IS NULL))
-      AND ($3::uuid IS NULL OR i.id=$3)
-      AND (m.local_id IS NOT NULL OR (i.kind IN
-        ('artist','album','track','movie','tv','anime','episode','book','audiobook')
-        OR (i.kind='season' AND i.number IS NOT NULL)))";
+// Page the local IDs before diagnosing ancestor matches or reading candidates.
+const LOOKUP_ITEMS: &str = r#",
+    lookup_items AS (
+        SELECT q.* FROM catalog q
+        WHERE ($3::text IS NULL OR coalesce(q.state, 'no_match') = $3
+               OR ($3 = 'blocked' AND q.state IS NULL))
+          AND (q.state IS NOT NULL OR q.kind <> 'season'
+               OR EXISTS (SELECT FROM tv_seasons s WHERE s.id = q.id))
+    )"#;
 
 async fn read(pool: PgPool, f: Filter, id: Option<Uuid>) -> Result<Vec<Lookup>> {
-    let bindings = if crate::metadata::integrated(&pool).await? {
-        "metadata_target"
-    } else {
-        "metadata_item"
-    };
-    let rows = sqlx::QueryBuilder::new("WITH page AS MATERIALIZED (")
-        .push(ITEMS)
-        .push(
-            " ORDER BY m.due DESC NULLS LAST,i.id LIMIT $4 OFFSET $5)
-         SELECT i.id,i.library_id,i.kind,i.title,l.enrich enabled,
-           coalesce(i.state,'no_match') AS state,coalesce(i.attempts,j.attempts,0) attempts,
-           i.request_id,i.entity_id,
-           CASE
-             WHEN i.error_code IS NOT NULL AND i.error_code<>'parent_required' THEN i.error_code
-             WHEN i.state IN ('queued','pending') AND sync.last_error_at>coalesce(sync.last_sync_at,'-infinity')
-                THEN 'sync_deferred'
-             WHEN i.state='ready' AND b.entity_id IS DISTINCT FROM i.entity_id THEN 'replacement_pending'
-             WHEN i.local_id IS NOT NULL AND i.error_code IS DISTINCT FROM 'parent_required'
-                THEN CASE WHEN i.state='no_match' THEN 'no_match' END
-             WHEN NOT l.enrich THEN 'enrichment_disabled'
-             WHEN NOT (i.kind=ANY($6)) AND i.kind IN ('book','audiobook') THEN 'unsupported_kind'
-             WHEN i.local_id IS NULL AND i.kind IN ('album','track') AND i.ids<>'{}'
-                THEN 'lookup_not_queued'
-             WHEN i.kind='track' AND (coalesce(i.disc,0)<1 OR coalesce(i.number,0)<1)
-                THEN 'missing_track_position'
-             WHEN i.kind IN ('track','album') AND nullif(trim(i.creator),'') IS NULL
-                THEN 'missing_artist_credit'
-             WHEN i.kind NOT IN ('track','album','episode','season') THEN 'missing_lookup_evidence'
-             WHEN p.id IS NULL OR NOT p.available THEN 'parent_missing'
-             WHEN parent.state IS NULL OR parent.state='no_match' THEN 'parent_unmatched'
-             WHEN parent.state IN ('queued','pending') THEN 'parent_pending'
-             WHEN parent.state='needs_selection' THEN 'parent_selection_required'
-             WHEN parent.state<>'ready' THEN 'parent_failed'
-             WHEN ps.edition IS NULL AND ps.error_code IS NOT NULL THEN 'parent_refresh_failed'
-             WHEN ps.edition IS NULL THEN 'parent_refresh_pending'
-             WHEN j.due IS NOT NULL THEN coalesce(j.error_code,'parent_reconciliation_pending')
-             WHEN j.scope_id IS NULL THEN 'parent_reconciliation_required'
-             ELSE coalesce(j.error_code,'no_consistent_match')
-           END error_code,
-           CASE WHEN i.state IN ('queued','pending') THEN i.due
-                WHEN i.local_id IS NULL OR i.error_code='parent_required' THEN j.due
-                WHEN s.wanted THEN s.due END due,
-           coalesce(s.wanted,false) refresh_pending,s.checked_at,s.error_code refresh_error,
-           CASE WHEN i.state='needs_selection' THEN coalesce(i.outcome->'candidates','[]') ELSE '[]' END candidates
-         FROM page i JOIN library l ON l.id=i.library_id CROSS JOIN metadata_sync sync
-         LEFT JOIN ",
+    let sql = format!(
+        r#"{CATALOG}{LOOKUP_ITEMS}, page AS MATERIALIZED (
+            SELECT * FROM lookup_items ORDER BY next_retry_at DESC NULLS LAST, id LIMIT $4 OFFSET $5
         )
-        .push(bindings)
-        .push(
-            " b ON b.local_id=i.local_id
-         LEFT JOIN metadata_snapshot s ON s.entity_id=b.entity_id AND s.language=b.language
-         LEFT JOIN media_item p ON p.id=i.parent_id
-         LEFT JOIN metadata_item parent ON parent.local_id=
-            (CASE WHEN p.kind='season' AND p.number IS NULL THEN p.parent_id ELSE p.id END)::text
-         LEFT JOIN metadata_snapshot ps ON ps.entity_id=parent.entity_id AND ps.language=parent.language
-         LEFT JOIN metadata_hierarchy_job j ON j.scope_id=p.id
-         ORDER BY i.due DESC NULLS LAST,i.id",
-        )
-        .build_query_as()
+        SELECT i.id, i.library_id, i.kind, i.title, i.enabled,
+               coalesce(i.state, 'no_match') AS state,
+               coalesce(i.attempts, pm.attempts, 0) AS attempts,
+               i.lookup_request_key AS request_id, i.entity_id,
+               CASE
+                   WHEN i.state = 'ready' THEN NULL
+                   WHEN i.last_error <> 'parent_required' THEN i.last_error
+                   WHEN i.entity_id IS NOT NULL AND i.state IN ('queued', 'pending') THEN 'replacement_pending'
+                   WHEN i.state IS NOT NULL AND i.last_error IS DISTINCT FROM 'parent_required'
+                       THEN CASE WHEN i.state = 'no_match' THEN 'no_match' END
+                   WHEN NOT i.enabled THEN 'enrichment_disabled'
+                   WHEN i.kind IN ('book', 'audiobook') AND NOT (i.kind = ANY($6)) THEN 'unsupported_kind'
+                   WHEN i.kind IN ('album', 'track') AND EXISTS (SELECT FROM entities_details d
+                       WHERE d.entity_id = i.id AND d.key IN ('musicbrainz', 'musicbrainz_release', 'apple'))
+                       THEN 'lookup_not_queued'
+                   WHEN i.kind = 'track' AND (t.disc_number IS NULL OR t.track_number IS NULL)
+                       THEN 'missing_track_position'
+                   WHEN i.kind NOT IN ('track', 'album', 'episode', 'season') THEN 'missing_lookup_evidence'
+                   WHEN p.id IS NULL OR NOT p.available THEN 'parent_missing'
+                   WHEN pm.match_state IS NULL OR pm.match_state = 'no_match' THEN 'parent_unmatched'
+                   WHEN pm.match_state IN ('queued', 'pending') THEN 'parent_pending'
+                   WHEN pm.match_state = 'needs_review' THEN 'parent_selection_required'
+                   WHEN pm.match_state <> 'ready' THEN 'parent_failed'
+                   WHEN pm.document_key IS NULL AND pm.last_error IS NOT NULL THEN 'parent_refresh_failed'
+                   WHEN pm.document_key IS NULL THEN 'parent_refresh_pending'
+                   WHEN pm.next_retry_at IS NOT NULL THEN coalesce(pm.last_error, 'parent_reconciliation_pending')
+                   ELSE coalesce(pm.last_error, 'parent_reconciliation_required')
+               END AS error_code,
+               CASE WHEN i.state IS NULL OR i.last_error = 'parent_required' THEN pm.next_retry_at
+                    ELSE i.next_retry_at END AS due,
+               coalesce(i.state = 'ready' AND i.next_retry_at IS NOT NULL, false) AS refresh_pending,
+               i.refreshed_at AS checked_at,
+               CASE WHEN i.state = 'ready' THEN i.last_error END AS refresh_error
+        FROM page i LEFT JOIN entities p ON p.id = i.parent_id
+        LEFT JOIN entity_metadata pm ON pm.entity_id = p.id
+        LEFT JOIN music_tracks t ON t.id = i.id
+        ORDER BY i.next_retry_at DESC NULLS LAST, i.id"#
+    );
+    let mut rows = sqlx::query_as::<_, Lookup>(sqlx::AssertSqlSafe(sql))
         .bind(f.library_id)
-        .bind(f.state)
         .bind(id)
+        .bind(f.state)
         .bind(limit(f.limit))
         .bind(offset(f.offset, None)?)
         .bind(&heya_metadata_client::api::KINDS[..])
         .fetch_all(&pool)
         .await?;
+
+    // The chooser opens from either endpoint. Load live candidates only for
+    // accessible rows awaiting a choice, with no transaction held during I/O.
+    let pool = &pool;
+    stream::iter(
+        rows.iter_mut().filter(|row| {
+            row.enabled && row.state == "needs_selection" && row.request_id.is_some()
+        }),
+    )
+    .for_each_concurrent(8, |row| async move {
+        row.candidates = candidates(pool, row.id).await;
+    })
+    .await;
     Ok(rows)
 }
 
-async fn active(tx: &mut PgConnection, id: Uuid) -> Result<()> {
-    let enabled: bool = sqlx::query_scalar(
-        "SELECT l.enrich FROM media_item i JOIN library l ON l.id=i.library_id
-        WHERE i.id=$1 AND i.available FOR SHARE",
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReviewSearch {
+    /// A title, alias or provider ID, up to 256 UTF-8 bytes.
+    q: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ReviewMatch {
+    id: Uuid,
+    title: String,
+    date: Option<String>,
+    /// The provider's season or season/episode, when applicable.
+    slot: Option<String>,
+    already_linked: bool,
+}
+
+async fn matches_for_review(
+    _: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Query(filter): Query<ReviewSearch>,
+) -> Result<Json<Vec<ReviewMatch>>> {
+    let q = filter.q.trim();
+    if q.is_empty() || q.len() > 256 || q.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let (library, current, series): (Uuid, Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT e.library_id,m.provider_entity_key,
+            (SELECT value FROM entities_details WHERE entity_id=CASE e.kind
+                WHEN 'season' THEN e.parent_id WHEN 'episode' THEN p.parent_id END
+              AND key='tmdb' ORDER BY ordinal DESC LIMIT 1)
+         FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+            AND c.key='metadata_lookups' AND c.value='true'
+         LEFT JOIN entities p ON p.id=e.parent_id AND p.library_id=l.id
+         LEFT JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE e.id=$1 AND e.available
+           AND e.kind IN ('movie','series','season','episode','artist','album','track')",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    let hits = crate::metadata::review_search(&pool, id, q.to_owned(), series.as_deref())
+        .await
+        .map_err(ApiError::unavailable)?;
+    let ids: Vec<_> = hits.iter().filter_map(|(hit, _)| hit.id).collect();
+    let linked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT m.provider_entity_key FROM entity_metadata m
+         JOIN entities e ON e.id=m.entity_id AND e.available AND e.library_id=$1
+         WHERE m.provider_entity_key=ANY($2)",
+    )
+    .bind(library)
+    .bind(ids)
+    .fetch_all(&pool)
+    .await?;
+    Ok(Json(
+        hits.into_iter()
+            .filter_map(|(hit, slot)| {
+                let id = hit.id.filter(|id| Some(*id) != current)?;
+                Some(ReviewMatch {
+                    id,
+                    title: hit.title,
+                    date: hit.date,
+                    slot,
+                    already_linked: linked.contains(&id),
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn candidates(pool: &PgPool, id: Uuid) -> Vec<Hit> {
+    match review_candidates(pool, id).await {
+        Ok(hits) => hits,
+        Err(error) => {
+            tracing::warn!(item = %id, %error, "could not read metadata review candidates");
+            Vec::new()
+        }
+    }
+}
+
+async fn library_enabled(tx: &mut PgConnection, id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT coalesce((SELECT value = 'true' FROM libraries_config
+                 WHERE library_id = l.id AND library_path_id IS NULL AND key = 'metadata_lookups'
+                 FOR SHARE), false)
+         FROM libraries l WHERE l.id = $1 AND l.removed_at IS NULL FOR SHARE OF l",
     )
     .bind(id)
     .fetch_one(tx)
+    .await?)
+}
+
+async fn active(tx: &mut PgConnection, id: Uuid) -> Result<()> {
+    let library_id: Uuid = sqlx::query_scalar(
+        "SELECT e.library_id FROM entities e JOIN libraries l ON l.id = e.library_id
+         WHERE e.id = $1 AND e.available AND l.removed_at IS NULL
+         FOR UPDATE OF e FOR SHARE OF l",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
     .await?;
-    if !enabled {
+    if !library_enabled(tx, library_id).await? {
         return Err(conflict("enrichment_disabled"));
     }
     Ok(())
@@ -522,29 +896,41 @@ async fn retry(
 ) -> Result<StatusCode> {
     let mut tx = pool.begin().await?;
     active(&mut tx, id).await?;
-    let changed = sqlx::query(
-        "UPDATE metadata_item SET intent=$2,
-            payload=(CASE WHEN error_code='candidate_not_found'
-                          THEN original ELSE payload END)||jsonb_build_object('key',$2::uuid),
-            state='queued',request_id=NULL,outcome=NULL,error_code=NULL,attempts=0,identity_rechecks=0,due=now()
-         WHERE local_id=$1 AND state IN ('failed','no_match','needs_selection','deleted')
-           AND error_code IS DISTINCT FROM 'parent_required'
-           AND payload#>>'{evidence,kind}'=ANY($3)",
+    let own_lookup: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entity_metadata WHERE entity_id = $1
+           AND last_error IS DISTINCT FROM 'parent_required'
+           AND (match_state IN ('failed', 'needs_review') OR (match_state = 'no_match'
+                AND (language IS NOT NULL OR evidence_fingerprint IS NOT NULL OR last_error IS NOT NULL))))",
     )
-    .bind(id.to_string())
-    .bind(Uuid::new_v4())
-    .bind(&heya_metadata_client::api::KINDS[..])
-    .execute(&mut *tx)
+    .bind(id)
+    .fetch_one(&mut *tx)
     .await?;
-    if changed.rows_affected() != 1 {
+    if own_lookup {
+        if !retry_in(&mut tx, id, None).await? {
+            return Err(conflict("not_retryable"));
+        }
+    } else if !crate::metadata::start_root(&mut tx, id)
+        .await
+        .map_err(ApiError::unavailable)?
+    {
+        // For an unbound child, requeue the matched parent's reconciliation.
         let queued = sqlx::query(
-            "INSERT INTO metadata_hierarchy_job AS j(scope_id)
-             SELECT p.scope_id FROM metadata_hierarchy_child c
-             JOIN metadata_hierarchy_parent p ON p.scope_id=c.parent_id
-             WHERE c.id=$1 AND (c.kind<>'track' OR (c.number>0 AND c.disc>0))
-               AND (c.kind NOT IN ('track','album') OR nullif(trim(c.creator),'') IS NOT NULL)
-             ON CONFLICT(scope_id) DO UPDATE SET generation=excluded.generation,after_id=NULL,
-                links=NULL,due=now(),attempts=0,error_code=NULL WHERE j.due IS NULL",
+            "UPDATE entity_metadata pm SET next_retry_at = now(), attempts = 0, last_error = NULL
+             FROM entities e JOIN entities p ON p.id = e.parent_id AND p.available
+             LEFT JOIN entity_metadata m ON m.entity_id = e.id
+             LEFT JOIN music_tracks t ON t.id = e.id
+             LEFT JOIN tv_episodes ep ON ep.id = e.id
+             LEFT JOIN tv_seasons s ON s.id = e.id
+             WHERE e.id = $1 AND pm.entity_id = p.id AND pm.match_state = 'ready' AND pm.next_retry_at IS NULL
+               AND (m.entity_id IS NULL OR (m.match_state = 'no_match' AND m.provider_entity_key IS NULL
+                    AND m.dismissed_fingerprint IS NULL AND m.review_choice_key IS NULL
+                    AND m.last_error IS DISTINCT FROM 'deleted'))
+               AND CASE e.kind
+                   WHEN 'track' THEN t.track_number IS NOT NULL
+                   WHEN 'episode' THEN ep.episode_number IS NOT NULL
+                       AND (pm.season_order IS DISTINCT FROM 'absolute' OR ep.absolute_number IS NOT NULL)
+                   WHEN 'season' THEN s.season_number IS NOT NULL
+                   ELSE e.kind = 'album' END",
         )
         .bind(id)
         .execute(&mut *tx)
@@ -570,9 +956,35 @@ async fn select(
     Path(Identity { id }): Path<Identity>,
     Json(data): Json<Choice>,
 ) -> Result<StatusCode> {
+    let current = read(pool.clone(), Filter::default(), Some(id))
+        .await?
+        .pop()
+        .ok_or_else(hidden)?;
+    if !current.enabled {
+        return Err(conflict("enrichment_disabled"));
+    }
+    let receipt = current
+        .request_id
+        .filter(|_| {
+            current
+                .candidates
+                .iter()
+                .any(|hit| hit.candidate.or(hit.id) == Some(data.choice))
+        })
+        .ok_or_else(|| conflict("invalid_candidate"))?;
+
     let mut tx = pool.begin().await?;
     active(&mut tx, id).await?;
-    if !crate::metadata::select_in(&mut tx, &id.to_string(), data.choice).await? {
+    let current_receipt = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT lookup_request_key FROM entity_metadata
+         WHERE entity_id = $1 AND match_state = 'needs_review' FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    if current_receipt != Some(receipt) || !select_in(&mut tx, &id.to_string(), data.choice).await?
+    {
         return Err(conflict("invalid_candidate"));
     }
     audit(&mut tx, &actor, "metadata.selected", id).await?;
@@ -582,7 +994,7 @@ async fn select(
 
 #[derive(Serialize, JsonSchema)]
 struct Revalidation {
-    /// Distinct records newly marked for refresh. Pending work is not counted twice.
+    /// Matched items newly marked for refresh. Pending work is not counted twice.
     queued: i64,
 }
 
@@ -593,8 +1005,13 @@ async fn refresh_item(
 ) -> Result<(StatusCode, Json<Revalidation>)> {
     let mut tx = pool.begin().await?;
     active(&mut tx, id).await?;
-    let matched:bool=sqlx::query_scalar("SELECT state='ready' AND entity_id IS NOT NULL FROM metadata_item WHERE local_id=$1 FOR SHARE")
-        .bind(id.to_string()).fetch_one(&mut *tx).await?;
+    let matched: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entity_metadata WHERE entity_id = $1
+                        AND match_state = 'ready' AND provider_entity_key IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
     if !matched {
         return Err(conflict("match_required"));
     }
@@ -612,11 +1029,7 @@ async fn refresh_library(
     Path(Identity { id }): Path<Identity>,
 ) -> Result<(StatusCode, Json<Revalidation>)> {
     let mut tx = pool.begin().await?;
-    let enabled: bool = sqlx::query_scalar("SELECT enrich FROM library WHERE id=$1 FOR SHARE")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !enabled {
+    if !library_enabled(&mut tx, id).await? {
         return Err(conflict("enrichment_disabled"));
     }
     let queued = recheck(&mut tx, Recheck::Library(id)).await?;

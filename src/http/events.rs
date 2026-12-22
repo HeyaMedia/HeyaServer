@@ -1,11 +1,27 @@
-//! Authenticated revision snapshots and bounded catalog additions.
-use std::{collections::HashMap, convert::Infallible, sync::{LazyLock, Mutex}, time::Duration};
+//! Authenticated event streams for catalog, account progress and administration.
+mod activity;
+mod catalog;
+mod live;
+mod watch;
+
+pub(super) use catalog::notify_watch;
+pub(crate) use catalog::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
+
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
 use futures_util::stream;
 use schemars::JsonSchema;
@@ -14,14 +30,27 @@ use sqlx::{PgPool, types::Json};
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
-use super::{ApiError, client::{Session, protected, unauthorized}};
+use super::{
+    ApiError, Problem,
+    client::{Session, unauthorized},
+    openapi::text_media_type,
+};
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new().api_route("/v1/events", get_with(open, |op| {
-        protected(op).id("libraryEvents").tag("Library")
+        op.id("libraryEvents").tag("Library")
+            .security_requirement("session")
             .summary("Stream authenticated revision markers as text/event-stream")
             .description("Use catalog=true for a bounded list of new visible catalog items. Compare revision markers on reconnect and read the resources through their normal endpoints.")
+            .response_with::<200, String, _>(|r| {
+                text_media_type(r, "text/event-stream")
+                    .description("Server-sent revision events with JSON data and keep-alive comments")
+            })
+            .response::<401, axum::Json<Problem>>()
+            .response::<429, axum::Json<Problem>>()
+            .response::<503, axum::Json<Problem>>()
     }))
+    .merge(live::routes())
 }
 
 static OPEN: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -29,7 +58,7 @@ struct Slot(Uuid);
 impl Slot {
     fn take(user: Uuid) -> Result<Self, ApiError> {
         let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-        if open.values().sum::<usize>() >= 64 || open.get(&user).copied().unwrap_or(0) >= 4 {
+        if open.values().sum::<usize>() >= 64 || open.get(&user).copied().unwrap_or(0) >= 8 {
             return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "event_limit"));
         }
         *open.entry(user).or_default() += 1;
@@ -41,7 +70,9 @@ impl Drop for Slot {
         let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = open.get_mut(&self.0) {
             *count -= 1;
-            if *count == 0 { open.remove(&self.0); }
+            if *count == 0 {
+                open.remove(&self.0);
+            }
         }
     }
 }
@@ -85,111 +116,154 @@ struct Revision<'a> {
 async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Snapshot, ApiError> {
     let read = sqlx::query_as::<_, Snapshot>(r#"
         WITH principal AS (
-            SELECT s.id,s.account_id,u.is_admin FROM login_session s JOIN account u ON u.id=s.account_id
-            WHERE s.id=$1 AND s.account_id=$2 AND u.enabled AND s.expires_at>now()
+            SELECT s.id,s.account_id,u.is_admin,u.profile_revision FROM account_sessions s JOIN accounts u ON u.id=s.account_id
+            WHERE s.id=$1 AND s.account_id=$2 AND NOT u.disabled AND s.revoked_at IS NULL AND s.expires_at>now()
         ), grants AS (
-            SELECT l.id,l.name,l.scanned_at,l.visibility_revision FROM library_access a
-            JOIN library l ON l.id=a.library_id JOIN principal p ON p.account_id=a.account_id
+            SELECT l.id,l.name FROM library_access a
+            JOIN libraries l ON l.id=a.library_id JOIN principal p ON p.account_id=a.account_id
+            WHERE l.removed_at IS NULL
         ), scope AS (
             SELECT string_agg(g.id::text,',' ORDER BY g.id) grant_scope,
-                string_agg(concat_ws('|',g.id,g.visibility_revision),',' ORDER BY g.id) visibility,
-                string_agg(concat_ws('|',g.id,g.name,g.scanned_at,
-                    (SELECT changed_at FROM browse_item b WHERE b.library_id=g.id ORDER BY changed_at DESC LIMIT 1)),
+                string_agg(concat_ws('|',g.id,g.name,
+                    (SELECT changed_at FROM entities b WHERE b.library_id=g.id ORDER BY changed_at DESC LIMIT 1)),
                     ',' ORDER BY g.id) content FROM grants g
+        ), user_state AS (
+            SELECT p.*,
+                (SELECT max(shelf_changed_at) FROM entity_progress
+                   WHERE account_id=p.account_id) AS shelf_revision,
+                (SELECT max(updated_at) FROM entity_progress
+                   WHERE account_id=p.account_id) AS progress_revision
+            FROM principal p
         )
-        SELECT md5(concat_ws('/',p.id,p.is_admin,scope.visibility,scope.content,
-            (SELECT max(shelf_changed_at) FROM media_progress WHERE account_id=p.account_id),
-            (SELECT revision FROM profile_revision WHERE account_id=p.account_id AND section='saved'),
-            (SELECT value FROM profile_entry WHERE account_id=p.account_id AND section='preferences' AND key='homeRows'))) library,
-          md5(concat_ws('/',p.id,scope.visibility,
-            (SELECT string_agg(concat_ws('|',id,visibility_revision),',' ORDER BY id)
-                FROM listen_podcast WHERE account_id=p.account_id),
-            (SELECT string_agg(concat_ws('|',section,revision),',' ORDER BY section)
-                FROM profile_revision WHERE account_id=p.account_id))) profile,
+        SELECT md5(concat_ws('/',p.id,p.is_admin,scope.grant_scope,scope.content,
+            p.shelf_revision,p.profile_revision)) library,
+          md5(concat_ws('/',p.id,scope.grant_scope,p.profile_revision,p.progress_revision,
+            (SELECT string_agg(xmin::text,',' ORDER BY id) FROM radio_stations WHERE account_id=p.account_id),
+            (SELECT string_agg(xmin::text,',' ORDER BY feed_url,episode_key)
+                FROM podcast_state WHERE account_id=p.account_id))) profile,
           CASE WHEN p.is_admin THEN md5(concat_ws('/',p.id,
-            (SELECT string_agg(concat_ws('|',r.id,r.stage,r.processed,r.total,r.finished_at),',' ORDER BY r.id)
-                FROM (SELECT s.id,s.stage,s.processed,s.total,s.finished_at FROM scan_run s
-                    JOIN grants g ON g.id=s.library_id ORDER BY s.id DESC LIMIT 64) r),
-            (SELECT string_agg(concat_ws('|',j.id,j.state,j.attempt,j.finalized_at,d.processed,d.failed),',' ORDER BY j.id)
+            (SELECT string_agg(concat_ws('|',r.id,r.version),',' ORDER BY r.id)
+                FROM (SELECT s.id,s.xmin AS version FROM task_runs s
+                      WHERE s.library_id IS NULL OR s.library_id IN (SELECT id FROM grants)
+                      ORDER BY s.id DESC LIMIT 64) r),
+            (SELECT string_agg(concat_ws('|',j.id,j.state,j.attempt,j.finalized_at),',' ORDER BY j.id)
                 FROM (
                     (SELECT id,state,attempt,finalized_at FROM river_job j
-                     WHERE j.kind NOT IN ('library_scan','library_process','library_probe','sonic_analysis','detect_markers')
+                     WHERE j.kind NOT IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
                         OR EXISTS (SELECT FROM grants g WHERE g.id::text=coalesce(j.args->>'library_id',j.args->>'id'))
                      ORDER BY id DESC LIMIT 128)
                     UNION
                     (SELECT id,state,attempt,finalized_at FROM river_job j WHERE j.state='running'
-                        AND (j.kind NOT IN ('library_scan','library_process','library_probe','sonic_analysis','detect_markers')
+                        AND (j.kind NOT IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
                           OR EXISTS (SELECT FROM grants g WHERE g.id::text=coalesce(j.args->>'library_id',j.args->>'id')))
                      ORDER BY id DESC LIMIT 64)
-                ) j LEFT JOIN marker_run d ON d.job_id=j.id),
-            (SELECT string_agg(concat_ws('|',t.job_id,t.started_at,t.finished_at,t.affected),',' ORDER BY t.job_id)
-                FROM (SELECT job_id,started_at,finished_at,affected FROM task_run ORDER BY job_id DESC LIMIT 64) t)
+                ) j)
           )) END jobs,
           CASE WHEN p.is_admin THEN md5(concat_ws('/',p.id,
-            (SELECT max(id) FROM admin_event),
-            (SELECT count(*) FROM playback),
-            (SELECT count(*) FROM login_session WHERE expires_at>now())
+            (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1),
+            (SELECT count(*) FROM playback_sessions WHERE expires_at>now()),
+            (SELECT count(*) FROM account_sessions WHERE revoked_at IS NULL AND expires_at>now())
           )) END admin,
           coalesce(scope.grant_scope,'') grant_scope,
           CASE WHEN $3 THEN (
               WITH recent AS MATERIALIZED (
                   SELECT b.* FROM grants g CROSS JOIN LATERAL (
-                      SELECT id,library_id,parent_id,added_at FROM browse_item
-                      WHERE library_id=g.id ORDER BY added_at DESC,id DESC LIMIT 24
+                      SELECT id,library_id,parent_id,added_at FROM entities
+                      WHERE library_id=g.id AND available ORDER BY added_at DESC,id DESC LIMIT 24
                   ) b ORDER BY b.added_at DESC,b.id DESC LIMIT 24
               ), parents AS (
                   SELECT p.id,p.library_id,p.parent_id FROM recent r
-                  JOIN browse_item p ON p.id=r.parent_id AND p.library_id=r.library_id
+                  JOIN entities p ON p.id=r.parent_id AND p.library_id=r.library_id AND p.available
               ), ids AS (
                   SELECT id,library_id FROM recent
                   UNION SELECT id,library_id FROM parents
                   UNION SELECT b.id,b.library_id FROM parents p
-                      JOIN browse_item b ON b.id=p.parent_id AND b.library_id=p.library_id
+                      JOIN entities b ON b.id=p.parent_id AND b.library_id=p.library_id AND b.available
               )
               SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'library_id',b.library_id,
-                  'parent_id',b.parent_id,'kind',b.kind,'added_at',b.added_at::text)
-                  ORDER BY b.added_at,b.id),'[]'::jsonb) FROM ids i
-              JOIN browse_item b ON b.id=i.id AND b.library_id=i.library_id
+                  'parent_id',b.parent_id,'kind',CASE WHEN b.kind='series' THEN l.kind ELSE b.kind END,
+                  'added_at',b.added_at::text) ORDER BY b.added_at,b.id),'[]'::jsonb) FROM ids i
+              JOIN entities b ON b.id=i.id AND b.library_id=i.library_id AND b.available
+              JOIN libraries l ON l.id=i.library_id
           ) ELSE '[]'::jsonb END recent
-        FROM principal p CROSS JOIN scope
+        FROM user_state p CROSS JOIN scope
     "#).bind(session.id).bind(session.user).bind(catalog).fetch_optional(pool);
-    timeout(Duration::from_secs(3), read).await.map_err(ApiError::unavailable)??.ok_or_else(unauthorized)
+    timeout(Duration::from_secs(3), read)
+        .await
+        .map_err(ApiError::unavailable)??
+        .ok_or_else(unauthorized)
 }
 
-async fn open(session: Session, State(pool): State<PgPool>, Query(options): Query<Options>) -> Result<Response, ApiError> {
+async fn open(
+    session: Session,
+    State(pool): State<PgPool>,
+    Query(options): Query<Options>,
+) -> Result<Response, ApiError> {
     let slot = Slot::take(session.user)?;
     let first = snapshot(&pool, &session, options.catalog).await?;
     let expires = Instant::now() + Duration::from_secs(900);
     let state = (pool, session, slot, first, true);
-    let events = stream::unfold(state, move |(pool, session, slot, last, first)| async move {
-        if first {
-            let event = Event::default().event("revision").json_data(&last).ok()?;
-            return Some((Ok::<_, Infallible>(event), (pool, session, slot, last, false)));
-        }
-        loop {
-            sleep(Duration::from_secs(2)).await;
-            if Instant::now() >= expires { return None; }
-            let next = snapshot(&pool, &session, options.catalog).await.ok()?;
-            if next == last {
-                continue;
-            }
-            // Older rows can enter the recent page after a deletion. Only report
-            // additions at or beyond the last observed publication per library.
-            let latest = last.recent.0.iter().fold(HashMap::new(), |mut latest, item| {
-                latest.insert(item.library_id, item.added_at.as_str());
-                latest
-            });
-            let cutoff = last.recent.0.last().map(|item| item.added_at.as_str());
-            let items_added = next.recent.0.iter().filter(|item| {
-                last.grant_scope == next.grant_scope
-                    && latest.get(&item.library_id).copied().or(cutoff)
-                        .is_none_or(|at| item.added_at.as_str() >= at)
-                    && !last.recent.0.iter().any(|old| old.id == item.id && old.added_at == item.added_at)
-            }).collect();
-            let event = Event::default().event("revision").json_data(Revision { snapshot: &next, items_added }).ok()?;
-            return Some((Ok::<_, Infallible>(event), (pool, session, slot, next, false)));
-        }
-    });
+    let events =
+        stream::unfold(
+            state,
+            move |(pool, session, slot, last, first)| async move {
+                if first {
+                    let event = Event::default().event("revision").json_data(&last).ok()?;
+                    return Some((
+                        Ok::<_, Infallible>(event),
+                        (pool, session, slot, last, false),
+                    ));
+                }
+                loop {
+                    sleep(Duration::from_secs(2)).await;
+                    if Instant::now() >= expires {
+                        return None;
+                    }
+                    let next = snapshot(&pool, &session, options.catalog).await.ok()?;
+                    if next == last {
+                        continue;
+                    }
+                    // Older rows can enter the recent page after a deletion. Only report
+                    // additions at or beyond the last observed publication per library.
+                    let latest = last
+                        .recent
+                        .0
+                        .iter()
+                        .fold(HashMap::new(), |mut latest, item| {
+                            latest.insert(item.library_id, item.added_at.as_str());
+                            latest
+                        });
+                    let cutoff = last.recent.0.last().map(|item| item.added_at.as_str());
+                    let items_added =
+                        next.recent
+                            .0
+                            .iter()
+                            .filter(|item| {
+                                last.grant_scope == next.grant_scope
+                                    && latest
+                                        .get(&item.library_id)
+                                        .copied()
+                                        .or(cutoff)
+                                        .is_none_or(|at| item.added_at.as_str() >= at)
+                                    && !last.recent.0.iter().any(|old| {
+                                        old.id == item.id && old.added_at == item.added_at
+                                    })
+                            })
+                            .collect();
+                    let event = Event::default()
+                        .event("revision")
+                        .json_data(Revision {
+                            snapshot: &next,
+                            items_added,
+                        })
+                        .ok()?;
+                    return Some((
+                        Ok::<_, Infallible>(event),
+                        (pool, session, slot, next, false),
+                    ));
+                }
+            },
+        );
     let sse = Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
     Ok(([("x-accel-buffering", "no")], sse).into_response())
 }

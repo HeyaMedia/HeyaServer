@@ -7,7 +7,7 @@ It sends no tracks, filenames, or fingerprints to the model host.
 
 ## Contract
 
-Run these commands from the Heya project root or `v3/`.
+Run these commands from the Heya project root.
 
 | Command | Result |
 | --- | --- |
@@ -31,8 +31,11 @@ Install FFmpeg on the worker.
 | `GET /v1/admin/jobs?queue=sonic` | View individual attempts and error codes |
 | `GET /v1/items/{id}/sonic` | Return the current track's waveform, estimated features, and tags |
 | `GET /v1/items/{id}/similar` | Return up to 20 similar tracks, albums, or artists of the same kind |
-| `GET /v1/music/mixes` | Return the personal mixes and their availability |
+| `GET /v1/music/mixes` | Return the personal mixes, their availability, and album cover references |
 | `GET /v1/music/queue` | Return an ordered array of track identifiers |
+| `GET /v1/music/stations/queue` | Start a station from granted music libraries |
+| `POST /v1/music/mix` | Build a radio queue from a catalog item or music label |
+| `GET /v1/music/seeds` | Suggest genre, mood, or style labels for a mix |
 | `POST /v1/music/query` | Match a short description against features already in the library |
 | `GET /v1/items/{id}/music-credits` | Return local artists credited on the album or the artist's releases |
 
@@ -51,8 +54,12 @@ Sonic matches require a cosine score of at least 0.25.
 
 ### Mixes and radio
 
-The mixes route returns objects with `id`, `title`, `description`, and `available`.
+The mixes route returns objects with `id`, `title`, `description`, `available`, and `covers`.
 Availability indicates that the account has eligible input for a mix.
+`covers` contains up to four distinct album references in seed rank order.
+Each reference has an `id` and `role` set to `cover` for `GET /v1/items/{id}/artwork/{role}`.
+The server looks for catalog artwork, embedded cover flags, and common cover files beside the seed tracks.
+Use a placeholder when no cover is listed or the artwork request fails.
 
 | `mix` | Queue content |
 | --- | --- |
@@ -73,6 +80,66 @@ A thumbs-down reaction excludes a track from generated queues.
 Queues alternate artists where possible, spread tracks across albums, and use one track per file stamp.
 Queue IDs refer to currently playable tracks in granted libraries.
 Send the array as `ids` to `POST /v1/browse/resolve` to get display and playback details.
+
+### Library stations
+
+Set `station` on `GET /v1/music/stations/queue` to choose a station.
+The response is an ordered array of track identifiers.
+The optional `limit` defaults to 50 and accepts 1 to 100.
+
+| `station` | Queue content |
+| --- | --- |
+| `library` | Shuffled tracks sampled from the granted music libraries |
+| `deep_cuts` | Sampled tracks played at most twice, with never-played tracks first |
+| `time_travel` | Tracks from one decade, using the track's year or the album's year when the track has none |
+| `random_album` | Randomly selected whole albums in disc and track order |
+
+For Time Travel, set `decade` to a decade start such as `1980` or let the server choose among the sampled decades.
+Random Album skips an album if its tracks cannot all play or fit within the requested limit.
+The server returns fewer tracks or an empty array when the sample lacks eligible music.
+It uses bounded samples from the catalog indexes and checks current grants and file availability when it builds each queue.
+
+### Build a Mix
+
+Send `{"seed":{"kind":"artist","id":"<uuid>"},"limit":50}` to `POST /v1/music/mix`.
+The item kinds are `artist`, `album`, and `track`. Find their identifiers through catalog search.
+For `genre`, `mood`, and `style`, send a `value` in place of `id`, for example `{"seed":{"kind":"genre","value":"Jazz"}}`.
+The response is an ordered array of up to 100 track identifiers, with a default limit of 50.
+
+Item seeds use sonic neighbors when embeddings are available. When those leave space in the queue, the server uses tracks that share metadata tags or belong to the seed's artist or album.
+Track-seeded mixes exclude the seed recording.
+Label seeds use matching catalog tags or analyzed mood and style predictions as anchors, then add sonic neighbors when those anchors have embeddings.
+An inaccessible seed item or an item of a different kind returns HTTP 404. A valid seed with no playable matches returns an empty array.
+
+Use `GET /v1/music/seeds?kind=genre&q=jaz` to suggest label values.
+The `kind` is required. `q` matches without regard to case and can be omitted to browse labels.
+The response contains strings suitable for `value`. The `limit` defaults to 20 and accepts 1 to 50.
+Suggestions come from a bounded sample of playable tracks in granted libraries, so uncommon labels can be absent.
+
+### Guest DJs
+
+Send `{"dj":"echo"}` to `PUT /v1/queue/dj` to turn a DJ on, or `{"dj":null}` to turn it off.
+The DJ belongs to the account's queue, so every signed-in client sees it. It stays on for later queues.
+The queue section names it in `dj` and lists the songs it added in `dj_songs`.
+After each queue operation the server adds the DJ's next songs behind the current one, in a new revision.
+A change of DJ removes its upcoming songs. A song the listener queues again no longer belongs to the DJ.
+
+Echo, Spotlight and Timewarp keep two songs ahead. Flow adds two songs and Encore one, then the listener's next song plays.
+Voyage adds three on the way to the listener's next song. After the listener's last song every DJ keeps going.
+
+| `dj` | Picks |
+| --- | --- |
+| `echo` | The closest sound by another artist |
+| `flow` | Similar songs weighted by the listener's reactions and recent plays |
+| `voyage` | Even steps in sound toward the next song, or toward a relaxed song when none follows |
+| `encore` | More from the same artist, favorites and frequent plays first |
+| `spotlight` | The same artist's songs closest in sound |
+| `timewarp` | Songs released within two years of the seed, closest in sound first |
+
+Songs in the queue and songs removed from it are left out.
+Picks last between one and 20 minutes when the length is known. Dislikes and duplicate recordings are left out.
+Echo, Timewarp and Voyage also leave out songs heard within a day, then use Flow for the places they cannot fill.
+Encore and Spotlight can return fewer songs or none.
 
 ### Queue pages
 
@@ -235,15 +302,15 @@ A library scan excludes media with failed probes from the eligible count.
 - [Queue and recovery](../src/sonic/queue.rs)
 - [Authenticated music routes](../src/http/sonic.rs)
 - [Search index schema](../migrations/0001_heya.sql)
-- [Acceptance tests](../tests/sonic.py)
-- [Recommendation tests](../tests/sonic_recommendations.py)
+- [Acceptance tests](../tests/service/sonic.rs)
+- [Recommendation tests](../tests/service/sonic_recommendations.rs)
 
-Run the recommendation tests from `v3/` to check ranking, grants, feedback, and index updates with synthetic data.
+Run the recommendation tests from the Heya project root to check ranking, grants, feedback, and index updates with synthetic data.
 The test starts a disposable PostgreSQL container and a server on loopback.
 
 ```sh
 cargo build --locked -p heya
-HEYA_TEST_BACKEND="$PWD/target/debug/heya" python3 -u backend/tests/sonic_recommendations.py
+cargo test --locked -p heya --test service ranked_music_queues_and_grants -- --ignored
 ```
 
 Add `--scale` to exercise the index with 400,000 additional stamp keys and 3.2 million bucket entries.

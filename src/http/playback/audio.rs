@@ -168,21 +168,25 @@ impl Sequence {
 
     async fn album(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Self> {
         // Use the entire playable album, including discs outside the client's page.
+        let (albums, hidden_tracks) =
+            crate::http::client::album_copies(pool, user, req.item).await?;
         let rows = sqlx::query_as::<_, (Uuid, Option<chrono::DateTime<chrono::Utc>>, bool)>(
-            "SELECT i.id, p.updated_at, coalesce(p.finished,false)
-             FROM media_item root JOIN library_access a ON a.library_id=root.library_id
-             JOIN media_item i ON i.parent_id=root.id AND i.library_id=root.library_id
-             LEFT JOIN media_progress p ON p.account_id=a.account_id AND p.item_id=i.id
-             WHERE root.id=$1 AND a.account_id=$2 AND root.kind='album' AND root.available
-               AND i.available AND i.kind='track' AND EXISTS (
-                 SELECT FROM media_source s JOIN library_file f ON f.id=s.file_id
-                 WHERE s.item_id=i.id AND f.library_id=i.library_id AND f.class='primary'
-                   AND NOT f.retired AND f.missing_since IS NULL AND NOT (f.probe ? 'error')
-                   AND f.probe->>'encrypted' IS DISTINCT FROM 'true')
-             ORDER BY i.disc,i.number,i.title,i.id",
+            "SELECT i.id,p.last_played_at,coalesce(p.finished,false)
+             FROM entities root JOIN libraries l ON l.id=root.library_id AND l.removed_at IS NULL
+             JOIN library_access a ON a.library_id=root.library_id
+             JOIN entities i ON i.parent_id=root.id AND i.library_id=root.library_id
+             JOIN music_tracks t ON t.id=i.id
+             LEFT JOIN entity_progress p ON p.account_id=a.account_id AND p.entity_id=i.id
+             WHERE root.id=ANY($1) AND a.account_id=$2 AND root.kind='album' AND root.available
+               AND i.id<>ALL($3) AND i.available AND i.kind='track' AND EXISTS (
+                 SELECT FROM entity_files link JOIN library_files f ON f.id=link.file_id
+                 JOIN library_paths path ON path.id=f.library_path_id AND path.library_id=i.library_id
+                 WHERE link.entity_id=i.id AND f.class='primary' AND f.status='ok')
+             ORDER BY t.disc_number,t.track_number,i.display_title,i.id",
         )
-        .bind(req.item)
+        .bind(albums)
         .bind(user)
+        .bind(hidden_tracks)
         .fetch_all(pool)
         .await?;
         let mut order = Self::new(
@@ -249,7 +253,10 @@ impl AudioQuality {
             sample_rate,
             bit_depth,
             channels: plan::positive(&stream["channels"]),
-            channel_layout: stream["channel_layout"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+            channel_layout: stream["channel_layout"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             bit_rate: plan::positive(&stream["bit_rate"]),
         };
         let delivered = if plan.copy_audio {
@@ -308,30 +315,29 @@ impl Candidate {
 
 async fn choose(
     pool: &PgPool,
-    user: Uuid,
+    session: &Session,
     item: Uuid,
     file: Option<Uuid>,
     profile: &Profile,
 ) -> Result<Candidate> {
     let ids = sqlx::query_as::<_, (Uuid, bool)>(
-        "SELECT f.id, f.probe @> '{\"pending\":true}'::jsonb
-         FROM media_source s JOIN media_item i ON i.id=s.item_id
+        "SELECT f.id,f.probed_at IS NULL FROM entity_files link JOIN entities i ON i.id=link.entity_id
+         JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=i.library_id
-         JOIN library_file f ON f.id=s.file_id AND f.library_id=i.library_id
+         JOIN library_files f ON f.id=link.file_id
+         JOIN library_paths path ON path.id=f.library_path_id AND path.library_id=i.library_id
          WHERE i.available AND i.id=$1 AND a.account_id=$2 AND ($3::uuid IS NULL OR f.id=$3)
-           AND f.class='primary' AND NOT f.retired AND f.missing_since IS NULL
-           AND NOT (f.probe ? 'error')
-         ORDER BY s.position, f.id",
+           AND f.class='primary' AND f.status='ok' ORDER BY link.part_number,f.id",
     )
     .bind(item)
-    .bind(user)
+    .bind(session.user)
     .bind(file)
     .fetch_all(pool)
     .await?;
     let mut best: Option<Candidate> = None;
     let mut reason = "missing_source";
     for (file_id, pending) in ids {
-        let src = source(pool, user, file_id).await?;
+        let src = source(pool, session, file_id).await?;
         if src.probe["encrypted"] == true {
             reason = "encrypted";
             continue;
@@ -377,8 +383,9 @@ struct Selection {
 
 async fn select(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Selection> {
     let kind: String = sqlx::query_scalar(
-        "SELECT kind FROM media_item JOIN library_access USING(library_id)
-         WHERE id=$1 AND account_id=$2 AND available",
+        "SELECT i.kind FROM entities i JOIN library_access a ON a.library_id=i.library_id
+         JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+         WHERE i.id=$1 AND a.account_id=$2 AND i.available",
     )
     .bind(req.item)
     .bind(user)
@@ -449,8 +456,9 @@ async fn audio_order(
         // The normal refresh after a queue edit needs neither the source
         // probe nor the display data for the current song.
         sqlx::query_scalar::<_, Uuid>(
-            "SELECT i.id FROM media_item i JOIN library_access a USING(library_id)
-            WHERE i.id=$1 AND a.account_id=$2 AND i.kind IN ('track','audiobook') AND i.available",
+            "SELECT i.id FROM entities i JOIN library_access a ON a.library_id=i.library_id
+             JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+             WHERE i.id=$1 AND a.account_id=$2 AND i.kind IN ('track','audiobook') AND i.available",
         )
         .bind(req.item)
         .bind(session.user)
@@ -471,7 +479,7 @@ async fn start_audio(
     let mut selection = select(&pool, session.user, &req.order).await?;
     let candidate = choose(
         &pool,
-        session.user,
+        &session,
         selection.id,
         selection.chapter.as_ref().map(|c| c.file_id),
         &req.profile,
@@ -523,7 +531,12 @@ async fn issue(
         loudness.unity();
     } else if chapter.is_none() {
         loudness
-            .fallback(pool, &candidate.source.file.stamp, &candidate.source.probe)
+            .fallback(
+                pool,
+                candidate.file_id,
+                &candidate.source.file.stamp,
+                &candidate.source.probe,
+            )
             .await?;
     }
     let file_id = candidate.file_id;
@@ -548,9 +561,13 @@ async fn issue(
         .as_ref()
         .map_or(0, |c| c.start_ms)
         .saturating_add(position_ms);
-    let playback = prepared
-        .issue(pool, session, PlayScope::Audio(id), None)
-        .await?;
+    let scope = PlayScope::Audio {
+        item: id,
+        start: chapter.as_ref().map(|chapter| chapter.start_ms),
+        duration: chapter.as_ref().and_then(|chapter| chapter.duration_ms),
+        next: order.neighbors(req.order.repeat).1,
+    };
+    let playback = prepared.issue(pool, session, scope, None).await?;
     Ok((
         StatusCode::CREATED,
         Json(AudioPlay {

@@ -1,0 +1,364 @@
+//! The account's players: what each signed-in client plays, and commands from
+//! one to another. Everything here lives in memory and ends with the process.
+
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use aide::axum::{
+    ApiRouter,
+    routing::{get_with, post_with, put_with},
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use super::{
+    ApiError, Problem,
+    client::{Identity, Session, hidden, protected},
+};
+
+/// Clients report every 15 seconds. A player that misses three is gone.
+const STALE: Duration = Duration::from_secs(45);
+/// A report this far from the expected position is a seek.
+const DRIFT_MS: u64 = 2_000;
+const MAX_POSITION: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Playing {
+    /// The item that plays or is paused. Absent on an idle player.
+    item: Option<Uuid>,
+    #[serde(default)]
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    paused: bool,
+    /// From 0 to 1.
+    volume: f32,
+}
+
+impl Playing {
+    fn sounds(&self) -> bool {
+        self.item.is_some() && !self.paused
+    }
+}
+
+struct Player {
+    name: Option<String>,
+    playing: Playing,
+    at: Instant,
+}
+
+impl Player {
+    fn now(&self) -> Playing {
+        let mut playing = self.playing.clone();
+        if playing.sounds() {
+            playing.position_ms += self.at.elapsed().as_millis() as u64;
+            if let Some(end) = playing.duration_ms {
+                playing.position_ms = playing.position_ms.min(end);
+            }
+        }
+        playing
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Signal {
+    /// The account's players changed.
+    Changed {
+        account: Uuid,
+    },
+    Command {
+        player: Uuid,
+        command: Command,
+    },
+    /// The account's queue has a new revision.
+    Queue {
+        account: Uuid,
+    },
+}
+
+/// One account's players by session.
+type Account = HashMap<Uuid, Player>;
+
+struct Hub {
+    accounts: Mutex<HashMap<Uuid, Account>>,
+    send: broadcast::Sender<Signal>,
+}
+
+static HUB: LazyLock<Hub> = LazyLock::new(|| Hub {
+    accounts: Mutex::default(),
+    send: broadcast::channel(256).0,
+});
+
+fn accounts() -> MutexGuard<'static, HashMap<Uuid, Account>> {
+    HUB.accounts.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn subscribe() -> broadcast::Receiver<Signal> {
+    HUB.send.subscribe()
+}
+
+/// Tell the account's clients to read the queue again.
+pub(super) fn queue_changed(account: Uuid) {
+    let _ = HUB.send.send(Signal::Queue { account });
+}
+
+fn changed(account: Uuid) {
+    let _ = HUB.send.send(Signal::Changed { account });
+}
+
+/// Drop the players that stopped reporting.
+pub(super) fn expire(account: Uuid) {
+    let mut accounts = accounts();
+    let Some(entry) = accounts.get_mut(&account) else {
+        return;
+    };
+    let before = entry.len();
+    entry.retain(|_, player| player.at.elapsed() < STALE);
+    if entry.len() != before {
+        changed(account);
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+struct PlayerView {
+    id: Uuid,
+    /// The device's name from sign-in.
+    name: Option<String>,
+    /// Whether this is the player of the session that asks.
+    this: bool,
+    #[serde(flatten)]
+    playing: Playing,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Players {
+    /// The players that reported within the last 45 seconds, by name.
+    players: Vec<PlayerView>,
+}
+
+pub(super) fn view(account: Uuid, session: Uuid) -> Players {
+    let accounts = accounts();
+    let Some(entry) = accounts.get(&account) else {
+        return Players {
+            players: Vec::new(),
+        };
+    };
+    let mut players: Vec<_> = entry
+        .iter()
+        .filter(|(_, player)| player.at.elapsed() < STALE)
+        .map(|(&id, player)| PlayerView {
+            id,
+            name: player.name.clone(),
+            this: id == session,
+            playing: player.now(),
+        })
+        .collect();
+    players.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    Players { players }
+}
+
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Command {
+    Play {},
+    Pause {},
+    Next {},
+    Previous {},
+    Stop {},
+    Seek {
+        position_ms: u64,
+    },
+    /// From 0 to 1.
+    Volume {
+        level: f32,
+    },
+    /// Play a song of the account's queue.
+    Select {
+        item: Uuid,
+    },
+    /// Play the account's queue on this player.
+    Start {
+        position_ms: Option<u64>,
+    },
+}
+
+impl Command {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Seek { position_ms }
+            | Self::Start {
+                position_ms: Some(position_ms),
+            } => *position_ms <= MAX_POSITION,
+            Self::Volume { level } => (0.0..=1.0).contains(level),
+            _ => true,
+        }
+    }
+}
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route("/v1/players", get_with(list, |op| {
+            protected(op).id("players").tag("Playback")
+                .summary("List the account's players")
+                .response::<200, Json<Players>>()
+        }))
+        .api_route("/v1/players/current", put_with(report, |op| {
+            protected(op).id("reportPlayer").tag("Playback")
+                .summary("Report what this session's player does")
+                .description("Send a report when playback changes and every 15 seconds. The server forgets a player after 45 seconds without one, or when the session's WebSocket closes. A player that starts pauses the others.")
+                .response::<204, ()>()
+                .response::<400, Json<Problem>>()
+        }))
+        .api_route("/v1/players/{id}/commands", post_with(command, |op| {
+            protected(op).id("commandPlayer").tag("Playback")
+                .summary("Control another player of the account")
+                .description("The player receives the command as a `command` event on its WebSocket.")
+                .response::<202, ()>()
+                .response::<400, Json<Problem>>()
+        }))
+}
+
+async fn list(session: Session) -> Json<Players> {
+    Json(view(session.user, session.id))
+}
+
+fn invalid() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
+}
+
+async fn report(
+    session: Session,
+    State(pool): State<PgPool>,
+    Json(playing): Json<Playing>,
+) -> Result<StatusCode, ApiError> {
+    if playing.position_ms > MAX_POSITION
+        || playing.duration_ms.is_some_and(|end| end > MAX_POSITION)
+        || !(0.0..=1.0).contains(&playing.volume)
+    {
+        return Err(invalid());
+    }
+    let known = accounts()
+        .get(&session.user)
+        .is_some_and(|a| a.contains_key(&session.id));
+    let name = if known {
+        None
+    } else {
+        sqlx::query_scalar("SELECT device_name FROM account_sessions WHERE id=$1")
+            .bind(session.id)
+            .fetch_one(&pool)
+            .await?
+    };
+    let mut accounts = accounts();
+    let players = &mut accounts.entry(session.user).or_default();
+    let quiet = players.get(&session.id).is_some_and(|before| {
+        let expected = before.now();
+        expected.position_ms.abs_diff(playing.position_ms) < DRIFT_MS
+            && Playing {
+                position_ms: playing.position_ms,
+                ..expected
+            } == playing
+    });
+    // One player sounds at a time: the one that starts pauses the others.
+    let started = playing.sounds()
+        && !players
+            .get(&session.id)
+            .is_some_and(|before| before.playing.sounds());
+    let others: Vec<_> = players
+        .iter()
+        .filter(|(id, player)| started && **id != session.id && player.playing.sounds())
+        .map(|(id, _)| *id)
+        .collect();
+    let name = players
+        .remove(&session.id)
+        .map_or(name, |before| before.name);
+    players.insert(
+        session.id,
+        Player {
+            name,
+            playing,
+            at: Instant::now(),
+        },
+    );
+    drop(accounts);
+    for player in others {
+        let _ = HUB.send.send(Signal::Command {
+            player,
+            command: Command::Pause {},
+        });
+    }
+    if !quiet {
+        changed(session.user);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A client that closes its event stream can no longer take commands.
+pub(super) fn leave(account: Uuid, session: Uuid) {
+    let gone = accounts()
+        .get_mut(&account)
+        .and_then(|players| players.remove(&session));
+    if gone.is_some() {
+        changed(account);
+    }
+}
+
+async fn command(
+    session: Session,
+    Path(Identity { id }): Path<Identity>,
+    Json(command): Json<Command>,
+) -> Result<StatusCode, ApiError> {
+    if !command.valid() {
+        return Err(invalid());
+    }
+    let live = accounts().get(&session.user).is_some_and(|players| {
+        players
+            .get(&id)
+            .is_some_and(|player| player.at.elapsed() < STALE)
+    });
+    if !live {
+        return Err(hidden());
+    }
+    let _ = HUB.send.send(Signal::Command {
+        player: id,
+        command,
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_playing_position_moves_and_stops_at_the_end() {
+        let at = Instant::now() - Duration::from_secs(10);
+        let mut player = Player {
+            name: None,
+            playing: Playing {
+                item: Some(Uuid::from_u128(1)),
+                position_ms: 5_000,
+                duration_ms: Some(60_000),
+                paused: false,
+                volume: 1.0,
+            },
+            at,
+        };
+        assert!((15_000..16_000).contains(&player.now().position_ms));
+        player.playing.duration_ms = Some(12_000);
+        assert_eq!(player.now().position_ms, 12_000);
+        player.playing.paused = true;
+        assert_eq!(player.now().position_ms, 5_000);
+    }
+}

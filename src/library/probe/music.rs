@@ -2,7 +2,6 @@
 //! dictionary to a provider. The catalog parser selects its own identity hints.
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
@@ -16,14 +15,16 @@ use lofty::{
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::library::volume::{self, Blocking};
+
 // Seek over media payloads. Bound cumulative reads across all tag blocks.
 pub(crate) struct LimitedFile {
-    file: BufReader<File>,
+    file: BufReader<Blocking>,
     left: usize,
 }
 
 impl LimitedFile {
-    pub(crate) fn new(file: File, left: usize) -> Self {
+    pub(crate) fn new(file: Blocking, left: usize) -> Self {
         Self {
             file: BufReader::new(file),
             left,
@@ -103,7 +104,7 @@ impl Music {
             .push(value.to_owned());
     }
 
-    fn read(file: File, path: &Path) -> Self {
+    fn read(file: Blocking, path: &Path) -> Self {
         // The parser still reads through some ID3 picture frames when art
         // decoding is disabled. Several real tags exceed 17 MiB.
         let mut reader = LimitedFile::new(file, 32 << 20);
@@ -231,7 +232,7 @@ fn public_key(key: ItemKey) -> Option<String> {
 pub(crate) const MAX_LYRICS: usize = 256 * 1024;
 
 /// Re-read lyrics only on demand from an authorized, stamp-checked handle.
-pub(crate) fn embedded_lyrics(file: File, path: &Path) -> Option<String> {
+pub(crate) fn embedded_lyrics(file: Blocking, path: &Path) -> Option<String> {
     Music::read(file, path).lyrics
 }
 
@@ -370,15 +371,12 @@ fn lame_gapless(frame: &[u8], mpeg1: bool, mono: bool) -> Option<SourceGapless> 
     })
 }
 
-pub(super) async fn inspect(path: &Path, probe: &mut Value) {
-    let format = probe["format"]["format_name"].as_str().unwrap_or_default();
-    let mp3 = format == "mp3";
-    let mp4 = format
-        .split(',')
-        .any(|name| matches!(name, "mov" | "mp4" | "m4a"));
-    let path = path.to_path_buf();
-    let (mut music, mp3_gapless) = tokio::task::spawn_blocking(move || {
-        let mut file = File::open(&path).ok()?;
+pub(super) async fn inspect(file: &volume::File, probe: &mut Value) {
+    let mp3 = probe["format"]["format_name"] == "mp3";
+    let reader = file.blocking().await.ok();
+    let path = file.target().to_path_buf();
+    let (music, mp3_gapless) = tokio::task::spawn_blocking(move || {
+        let mut file = reader?;
         let gapless = if mp3 {
             let gapless = mp3_gapless(&mut file);
             file.rewind().ok()?;
@@ -392,6 +390,15 @@ pub(super) async fn inspect(path: &Path, probe: &mut Value) {
     .ok()
     .flatten()
     .unwrap_or_default();
+    complete(music, mp3_gapless, probe);
+}
+
+fn complete(mut music: Music, mp3_gapless: Option<SourceGapless>, probe: &mut Value) {
+    let mp4 = probe["format"]["format_name"]
+        .as_str()
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| matches!(name, "mov" | "mp4" | "m4a"));
     let audio_count = probe["streams"].as_array().map_or(0, |streams| {
         streams
             .iter()
@@ -505,8 +512,6 @@ mod tests {
 
     #[tokio::test]
     async fn aac_gapless_uses_valid_tags_and_positive_demuxer_priming() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("synthetic.m4a");
         let mut probe = json!({
             "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2", "tags":{
                 "ITUNSMPB":" 00000000 00000840 000001fc 000000000000ad7c 00000000"
@@ -515,7 +520,7 @@ mod tests {
                 "R128_TRACK_GAIN":"-1536"
             }}]
         });
-        inspect(&path, &mut probe).await;
+        complete(Music::default(), None, &mut probe);
         assert_eq!(
             probe["streams"][0]["gapless"],
             json!({
@@ -535,7 +540,7 @@ mod tests {
                 {"codec_type":"audio", "codec_name":"aac", "initial_padding":0}
             ]
         });
-        inspect(&path, &mut probe).await;
+        complete(Music::default(), None, &mut probe);
         assert_eq!(
             probe["streams"][0]["gapless"],
             json!({

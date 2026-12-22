@@ -15,7 +15,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/resources",
             get_with(resources, |op| {
                 admin(op, "adminResources")
-                    .summary("Read the last hour of live process samples")
+                    .summary("Read the latest resource sample from each live process")
                     .response::<200, Json<Vec<ResourceSample>>>()
             }),
         )
@@ -68,12 +68,10 @@ struct Synchronization {
     connected_before: bool,
     completed_cursor: i64,
     catalog_cursor: i64,
-    next_poll: crate::Timestamp,
+    next_poll: Option<crate::Timestamp>,
     last_sync_at: Option<crate::Timestamp>,
     last_activity_at: Option<crate::Timestamp>,
     last_error_at: Option<crate::Timestamp>,
-    #[schemars(with = "Option<crate::metadata::Report>")]
-    last_activity: Option<Value>,
     pending_snapshots: i64,
     failed_snapshots: i64,
     #[schemars(with = "std::collections::BTreeMap<String,i64>")]
@@ -105,10 +103,12 @@ struct Overview {
 async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>> {
     let observed_at = sqlx::query_scalar("SELECT now()").fetch_one(&pool).await?;
     let processes = sqlx::query_as(
-        "SELECT id,version,http,worker,cron,metadata_configured,started_at,
-        floor(extract(epoch FROM now()-seen_at))::bigint last_seen_seconds,
-        seen_at>=now()-interval '20 seconds' AS online FROM service_instance
-        WHERE seen_at>now()-interval '1 day' ORDER BY seen_at DESC LIMIT 100",
+        "SELECT id,version,'http'=ANY(roles) AS http,'worker'=ANY(roles) AS worker,
+                'cron'=ANY(roles) AS cron,metadata_configured,started_at,
+                floor(extract(epoch FROM now()-last_heartbeat_at))::bigint last_seen_seconds,
+                last_heartbeat_at>=now()-interval '20 seconds' AS online
+         FROM (SELECT *,string_to_array(role,'+') AS roles FROM service_status) p
+         ORDER BY last_heartbeat_at DESC LIMIT 100",
     )
     .fetch_all(&pool)
     .await?;
@@ -121,18 +121,33 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
     .bind(pool.num_idle() as i64)
     .fetch_one(&pool)
     .await?;
-    let counts=sqlx::query_as("SELECT (SELECT count(*) FROM account) users,
-        (SELECT count(*) FROM login_session WHERE expires_at>now()) sessions,
-        (SELECT count(*) FROM scan_run r WHERE finished_at IS NULL
-          AND EXISTS(SELECT FROM pg_stat_activity WHERE pid=r.backend_pid AND backend_start<=r.started_at)) running_scans,
-        (SELECT count(*) FROM scan_run WHERE stage='failed' AND finished_at>now()-interval '1 day') failed_scans_24h")
-        .fetch_one(&pool).await?;
-    let metadata=sqlx::query_as("SELECT origin IS NOT NULL connected_before, private_after completed_cursor,
-        catalog_after catalog_cursor, next_poll,last_sync_at,last_activity_at,last_error_at,last_activity,
-        (SELECT count(*) FROM metadata_snapshot WHERE wanted) pending_snapshots,
-        (SELECT count(*) FROM metadata_snapshot WHERE error_code IS NOT NULL) failed_snapshots,
-        coalesce((SELECT jsonb_object_agg(state,n) FROM (SELECT state,count(*) n FROM metadata_item GROUP BY state) m),'{}') lookup_counts
-        FROM metadata_sync").fetch_one(&pool).await?;
+    let counts = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM accounts) users,
+                (SELECT count(*) FROM account_sessions WHERE revoked_at IS NULL AND expires_at>now()) sessions,
+                (SELECT count(*) FROM river_job WHERE kind='library_scan' AND state='running') running_scans,
+                (SELECT count(*) FROM task_runs WHERE task='library_scan' AND outcome='failed'
+                   AND finished_at>now()-interval '1 day') failed_scans_24h",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let metadata = sqlx::query_as(
+        "WITH states AS (SELECT match_state,count(*) AS n FROM entity_metadata GROUP BY match_state)
+         SELECT max(last_sync_at) IS NOT NULL AS connected_before,
+                coalesce(max(cursor) FILTER (WHERE feed_key='completed'),0) AS completed_cursor,
+                coalesce(max(cursor) FILTER (WHERE feed_key='catalog'),0) AS catalog_cursor,
+                (SELECT min(next_retry_at) FROM entity_metadata) AS next_poll,
+                max(last_sync_at) AS last_sync_at,
+                (SELECT max(refreshed_at) FROM entity_metadata) AS last_activity_at,
+                (SELECT max(finished_at) FROM task_runs
+                 WHERE task='metadata_refresh' AND outcome='failed') AS last_error_at,
+                (SELECT coalesce(sum(n),0)::bigint FROM states
+                 WHERE match_state IN ('queued','pending')) AS pending_snapshots,
+                (SELECT coalesce(sum(n),0)::bigint FROM states WHERE match_state='failed') AS failed_snapshots,
+                (SELECT coalesce(json_object_agg(match_state,n),'{}') FROM states) AS lookup_counts
+         FROM metadata_sync",
+    )
+    .fetch_one(&pool)
+    .await?;
     Ok(Json(Overview {
         observed_at,
         traffic: crate::http::traffic::snapshot(),
@@ -148,21 +163,22 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 struct Event {
-    id: i64,
+    id: Uuid,
     occurred_at: crate::Timestamp,
     actor_id: Option<Uuid>,
     username: Option<String>,
-    #[schemars(extend("enum" = ["scan.started","scan.requested","scan.completed","scan.failed","scan.cancelled","scan.interrupted","task.queued","task.requested","task.completed","task.cancelled","task.interrupted","task.failed","library.created","library.configured","library.relocated","library.deleted","library.markers","user.created","user.deleted","user.password","user.grants","user.status","user.role","session.revoked","sonic.requested","queue.paused","queue.resumed","job.retried","job.cancel_requested","metadata.refreshed","library.refreshed","metadata.retried","metadata.selected","schedule.configured","playback.stopped"]))]
+    #[schemars(extend("enum" = ["scan.started","scan.requested","scan.completed","scan.failed","scan.cancelled","scan.interrupted","task.queued","task.requested","task.completed","task.cancelled","task.interrupted","task.failed","library.created","library.configured","library.relocated","library.path_added","library.path_updated","library.path_deleted","library.deleted","library.markers","probe.requested","user.created","user.deleted","user.password","user.grants","user.status","user.role","session.revoked","sonic.requested","queue.paused","queue.resumed","job.retried","job.cancel_requested","metadata.refreshed","library.refreshed","metadata.retried","metadata.selected","metadata.rejected","metadata.reopened","metadata.title_edited","metadata.title_reset","metadata.rematched","metadata.original_requested","metadata.season_order","metadata.absolute_order","schedule.configured","playback.stopped"]))]
     action: String,
     subject: String,
     subject_name: Option<String>,
 }
 
-async fn recent(pool: &PgPool, before: Option<i64>, size: i64, skip: i64) -> Result<Vec<Event>> {
+async fn recent(pool: &PgPool, before: Option<Uuid>, size: i64, skip: i64) -> Result<Vec<Event>> {
     Ok(sqlx::query_as(
-        "SELECT e.id,e.occurred_at,e.actor_id,a.username,e.action,e.subject,e.subject_name
-        FROM admin_event e LEFT JOIN account a ON a.id=e.actor_id
-        WHERE ($1::bigint IS NULL OR e.id<$1) ORDER BY e.id DESC LIMIT $2 OFFSET $3",
+        "SELECT e.id,e.created_at AS occurred_at,e.account_id AS actor_id,a.username,
+                e.action,e.object_key AS subject,e.summary AS subject_name
+         FROM audit_log e LEFT JOIN accounts a ON a.id=e.account_id
+         WHERE ($1::uuid IS NULL OR e.id<$1) ORDER BY e.id DESC LIMIT $2 OFFSET $3",
     )
     .bind(before)
     .bind(size)
@@ -171,15 +187,27 @@ async fn recent(pool: &PgPool, before: Option<i64>, size: i64, skip: i64) -> Res
     .await?)
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct ActivityPage {
+    /// Return actions older than this audit event.
+    before: Option<Uuid>,
+    offset: Option<i64>,
+    include_total: Option<bool>,
+    limit: Option<i64>,
+}
+
 async fn activity(
     _: Admin,
     State(pool): State<PgPool>,
-    Query(p): Query<Page>,
+    Query(p): Query<ActivityPage>,
 ) -> Result<List<Event>> {
-    let skip = offset(p.offset, p.before)?;
+    let skip = p.offset.unwrap_or_default();
+    if skip < 0 || (skip != 0 && p.before.is_some()) {
+        return Err(invalid());
+    }
     let total = if p.include_total == Some(true) {
         Some(
-            sqlx::query_scalar("SELECT count(*) FROM admin_event")
+            sqlx::query_scalar("SELECT count(*) FROM audit_log")
                 .fetch_one(&pool)
                 .await?,
         )

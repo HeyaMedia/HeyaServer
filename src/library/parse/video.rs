@@ -72,7 +72,7 @@ fn numbers(text: &str) -> Option<Vec<i32>> {
 pub fn episode(path: &Path, anime: bool) -> Option<(Entry, String, Option<i32>)> {
     static SEASON: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
-            r"(?i)(?:^|[ ._-])(?:s([0-9]{1,3})[ ._-]*e|([0-9]{1,2})x)([0-9]{1,4}(?:(?:-[ex]?|[ex])[0-9]{1,4})*)\b",
+            r"(?i)(?:^|[ ._-])(?:s([0-9]{1,3}|(?:19|20)[0-9]{2})[ ._-]*e|([0-9]{1,2})x)([0-9]{1,4}(?:(?:-[ex]?|[ex])[0-9]{1,4})*)\b",
         )
     });
     static ABSOLUTE: LazyLock<Regex> =

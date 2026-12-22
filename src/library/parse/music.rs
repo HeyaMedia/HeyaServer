@@ -115,6 +115,42 @@ pub(super) fn embedded(probe: &Value) -> Option<Entry> {
     })
 }
 
+/// ID3v1 stores 30 bytes of title and has no disc field. A numbered
+/// filename may complete the exact prefix. Never rewrite the probe or file.
+pub(super) fn complete_legacy(entry: &mut Entry, path: &Entry, probe: &Value) {
+    let Some(formats) = probe["music"]["formats"].as_array() else {
+        return;
+    };
+    if !formats.iter().any(|f| f == "id3v1")
+        || formats.iter().any(|f| f == "id3v2")
+        || entry.track.is_none()
+        || entry.track != path.track
+        || entry.album != path.album
+    {
+        return;
+    }
+    if entry.title.is_ascii()
+        && entry.title.len() == 30
+        && path.title.len() > entry.title.len()
+        && path.title.len() <= 256
+        && path.title.starts_with(&entry.title)
+        && !path.title.chars().any(char::is_control)
+    {
+        entry.title.clone_from(&path.title);
+    }
+    if entry.title == path.title
+        && path.disc.is_some_and(|d| d > 1)
+        && entry.disc == Some(1)
+        && ![&probe["music"]["tags"], &probe["format"]["tags"]]
+            .iter()
+            .filter_map(|tags| tags.as_object())
+            .flat_map(|tags| tags.keys())
+            .any(|k| k.eq_ignore_ascii_case("disc") || k.eq_ignore_ascii_case("discnumber"))
+    {
+        entry.disc = path.disc;
+    }
+}
+
 pub fn track(path: &Path) -> Option<Entry> {
     static DISC: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:disc|disk|cd)\s*([0-9]+)$"));
     static ALBUM: LazyLock<Regex> = LazyLock::new(|| {
@@ -131,6 +167,8 @@ pub fn track(path: &Path) -> Option<Entry> {
     static TRACK: LazyLock<Regex> =
         LazyLock::new(|| pattern(r"(?i)^([0-9]{1,4}|[a-z][0-9]{1,2})[ ._-]+(.+)$"));
 
+    static DISC_TRACK: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"^([0-9]{1,2})-([0-9]{2,3}) - (.+)$"));
     let mut parent = path.parent()?;
     let disc = DISC.captures(name(parent)).and_then(|c| c[1].parse().ok());
     if disc.is_some()
@@ -170,7 +208,15 @@ pub fn track(path: &Path) -> Option<Entry> {
     let mut title = file.to_owned();
     let mut track = None;
     let mut disc = disc.unwrap_or(1);
-    if let Some(c) = TRACK.captures(file) {
+    if let Some(c) = DISC_TRACK.captures(file)
+        && let (Ok(d), Ok(n)) = (c[1].parse::<i32>(), c[2].parse::<i32>())
+        && d > 0
+        && n > 0
+    {
+        disc = d;
+        track = Some(n);
+        title = c[3].replace('_', " ");
+    } else if let Some(c) = TRACK.captures(file) {
         title = c[2].replace('_', " ");
         if let Ok(n) = c[1].parse::<i32>() {
             if c[1].len() == 4 && n >= 100 {

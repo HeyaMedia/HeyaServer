@@ -1,0 +1,295 @@
+//! Transactional catalog deltas shared by the library worker and HTTP processes.
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, PgPool, postgres::PgListener};
+use tokio::{sync::broadcast, time::sleep};
+use uuid::Uuid;
+
+use crate::library::progress;
+
+pub(super) const DELTA_LIMIT: usize = 64;
+const CHANNEL: &str = "heya_live_events_v1";
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct CatalogEntity {
+    pub id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub kind: String,
+}
+
+type Delta = (Option<CatalogEntity>, Option<CatalogEntity>);
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum Notice {
+    Catalog {
+        library_id: Uuid,
+        changes: Vec<Delta>,
+    },
+    Reset {
+        library_id: Uuid,
+    },
+    Watch {
+        account_id: Uuid,
+        id: Uuid,
+    },
+    Gap,
+}
+
+async fn notify(conn: &mut PgConnection, notice: &Notice) -> sqlx::Result<()> {
+    let payload = serde_json::to_string(notice).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+    sqlx::query("SELECT pg_notify($1,$2)")
+        .bind(CHANNEL)
+        .bind(payload)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Record committed visible before/after rows in the same transaction as the catalog write.
+pub(crate) async fn notify_catalog_batch(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    changes: Vec<(Option<CatalogEntity>, Option<CatalogEntity>)>,
+) -> sqlx::Result<()> {
+    // Leave room under PostgreSQL's 8000-byte limit even with two complete rows per change.
+    if changes.len() > 32
+        || changes
+            .iter()
+            .flat_map(|(before, after)| before.iter().chain(after))
+            .any(|item| {
+                !matches!(
+                    item.kind.as_str(),
+                    "movie"
+                        | "series"
+                        | "season"
+                        | "episode"
+                        | "artist"
+                        | "album"
+                        | "track"
+                        | "book"
+                        | "audiobook"
+                )
+            })
+    {
+        return notify_catalog_reset(conn, library_id).await;
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    notify(
+        conn,
+        &Notice::Catalog {
+            library_id,
+            changes,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn notify_catalog_reset(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+) -> sqlx::Result<()> {
+    notify(conn, &Notice::Reset { library_id }).await
+}
+
+pub(in crate::http) async fn notify_watch(
+    conn: &mut PgConnection,
+    account_id: Uuid,
+    id: Uuid,
+) -> sqlx::Result<()> {
+    notify(conn, &Notice::Watch { account_id, id }).await
+}
+
+/// Each HTTP router shares one listener and a bounded ring across its sockets.
+#[derive(Clone, Default)]
+pub(super) struct Bus(Arc<OnceLock<broadcast::Sender<Arc<Notice>>>>);
+
+impl Bus {
+    pub(super) fn subscribe(&self, pool: &PgPool) -> broadcast::Receiver<Arc<Notice>> {
+        self.0
+            .get_or_init(|| {
+                let (send, _) = broadcast::channel(256);
+                tokio::spawn(listen(pool.clone(), send.clone()));
+                send
+            })
+            .subscribe()
+    }
+}
+
+async fn listen(pool: PgPool, send: broadcast::Sender<Arc<Notice>>) {
+    while !pool.is_closed() {
+        if let Ok(mut listener) = PgListener::connect_with(&pool).await
+            && listener
+                .listen_all([CHANNEL, progress::CHANNEL])
+                .await
+                .is_ok()
+        {
+            // Covers startup and any change committed while LISTEN was disconnected.
+            let _ = send.send(Arc::new(Notice::Gap));
+            listener.eager_reconnect(false);
+            while let Ok(Some(message)) = listener.try_recv().await {
+                // Worker progress feeds the administrator activity snapshot, not the sockets.
+                if message.channel() == progress::CHANNEL {
+                    progress::record(message.payload());
+                    continue;
+                }
+                let notice = serde_json::from_str(message.payload()).unwrap_or(Notice::Gap);
+                let _ = send.send(Arc::new(notice));
+            }
+        }
+        let _ = send.send(Arc::new(Notice::Gap));
+        sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Change {
+    op: &'static str,
+    id: Uuid,
+    library_id: Uuid,
+    parent_id: Option<Uuid>,
+    previous_parent_id: Option<Uuid>,
+    kind: String,
+    sections: &'static [&'static str],
+}
+
+fn sections(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "movie" => &["home", "movies"],
+        // Metadata changes can shift a series between the TV and Anime shelves.
+        "series" | "season" | "episode" => &["home", "tv", "anime"],
+        "artist" | "album" | "track" => &["home", "music"],
+        "book" => &["home", "books"],
+        "audiobook" => &["home", "audiobooks"],
+        _ => &["home"],
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Changes(BTreeMap<(Uuid, Uuid), Delta>);
+
+impl Changes {
+    pub(super) fn merge(&mut self, library: Uuid, (before, after): Delta) {
+        let Some(id) = after.as_ref().or(before.as_ref()).map(|item| item.id) else {
+            return;
+        };
+        self.0
+            .entry((library, id))
+            .and_modify(|entry| entry.1 = after.clone())
+            .or_insert((before, after));
+    }
+
+    pub(super) fn overflow(&self) -> bool {
+        self.0.len() > DELTA_LIMIT
+    }
+
+    pub(super) fn into_wire(self) -> Vec<Change> {
+        self.0
+            .into_iter()
+            .filter_map(|((library_id, id), (before, after))| {
+                let item = after.as_ref().or(before.as_ref())?;
+                Some(Change {
+                    op: match (before.is_some(), after.is_some()) {
+                        (true, true) => "update",
+                        (true, false) => "remove",
+                        (false, true) => "add",
+                        (false, false) => return None,
+                    },
+                    id,
+                    library_id,
+                    parent_id: item.parent_id,
+                    previous_parent_id: before.as_ref().and_then(|item| item.parent_id),
+                    kind: item.kind.clone(),
+                    sections: sections(&item.kind),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn fallback(
+        &mut self,
+        conn: &mut PgConnection,
+        libraries: &[Uuid],
+        since: DateTime<Utc>,
+        seen: &mut HashMap<(Uuid, Uuid), String>,
+    ) -> sqlx::Result<bool> {
+        // The per-library index starts with (library_id, changed_at). Limit before combining libraries.
+        let rows: Vec<ChangedRow> = sqlx::query_as(
+            "SELECT i.* FROM unnest($1::uuid[]) AS scope(id) CROSS JOIN LATERAL (
+                 SELECT e.id,e.library_id,e.parent_id,e.kind,e.available,e.xmin::text AS version,
+                        e.added_at,e.changed_at
+                 FROM entities e WHERE e.library_id=scope.id AND e.changed_at >= $2
+                 ORDER BY e.changed_at DESC,e.id LIMIT $3
+             ) i ORDER BY i.changed_at DESC,i.id LIMIT $3",
+        )
+        .bind(libraries)
+        .bind(since)
+        .bind(DELTA_LIMIT as i64 + 1)
+        .fetch_all(conn)
+        .await?;
+        let overflow = rows.len() > DELTA_LIMIT;
+        let mut current = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let key = (row.library_id, row.id);
+            let new_version = seen.get(&key) != Some(&row.version);
+            current.insert(key, row.version);
+            if overflow || !new_version || self.0.contains_key(&key) {
+                continue;
+            }
+            let item = CatalogEntity {
+                id: row.id,
+                parent_id: row.parent_id,
+                kind: row.kind,
+            };
+            let before = (row.added_at < since).then(|| item.clone());
+            let after = row.available.then_some(item);
+            self.merge(row.library_id, (before, after));
+        }
+        // Saturated polls trigger a resync; keep the observed versions for the small overlap.
+        *seen = current;
+        Ok(overflow || self.overflow())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ChangedRow {
+    id: Uuid,
+    library_id: Uuid,
+    parent_id: Option<Uuid>,
+    kind: String,
+    available: bool,
+    version: String,
+    added_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reparenting_retains_the_original_parent_and_final_destination() {
+        let id = Uuid::from_u128(1);
+        let library = Uuid::from_u128(2);
+        let item = |parent| CatalogEntity {
+            id,
+            parent_id: Some(Uuid::from_u128(parent)),
+            kind: "episode".into(),
+        };
+        let mut changes = Changes::default();
+        changes.merge(library, (Some(item(3)), Some(item(4))));
+        changes.merge(library, (Some(item(4)), Some(item(5))));
+        let changes = changes.into_wire();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].op, "update");
+        assert_eq!(changes[0].previous_parent_id, Some(Uuid::from_u128(3)));
+        assert_eq!(changes[0].parent_id, Some(Uuid::from_u128(5)));
+    }
+}

@@ -1,4 +1,4 @@
-use std::{fs::File, io::Read};
+use std::io::Read;
 
 use lofty::{
     config::ParseOptions,
@@ -11,11 +11,11 @@ use roxmltree::Document;
 use zip::ZipArchive;
 
 use super::{MAX_SOURCE_BYTES, Original, Role};
-use crate::library::probe::LimitedFile;
+use crate::library::{probe::LimitedFile, volume::Blocking};
 
 const XML_LIMIT: usize = 4 << 20;
 
-pub(super) fn render(file: File, extension: &str, role: Role, width: u32) -> Option<Original> {
+pub(super) fn render(file: Blocking, extension: &str, role: Role, width: u32) -> Option<Original> {
     let file = LimitedFile::new(file, 3 * MAX_SOURCE_BYTES);
     match extension {
         "opus" => audio(file, FileType::Opus, role, width),

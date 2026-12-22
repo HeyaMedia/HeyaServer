@@ -1,5 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -8,14 +10,18 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use futures_util::TryStreamExt;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgConnection, PgPool, types::Json};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Library, bootstrap, companions, deferred, inventory};
+use super::{
+    Library, bootstrap, catalog, companions, deferred, inventory,
+    progress::{self, Phase, Progress, Task, Unit},
+    volume::{self, Root, Volume},
+};
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "ScanReport")]
@@ -45,45 +51,6 @@ pub struct Report {
     processing_ms: Option<u64>,
 }
 
-#[derive(sqlx::FromRow)]
-struct PreviousPath {
-    path: String,
-    media: bool,
-    class: Option<String>,
-    asset: Option<String>,
-    stamp: Option<String>,
-    #[sqlx(flatten)]
-    file: Previous,
-}
-
-#[derive(sqlx::FromRow)]
-struct Previous {
-    id: Uuid,
-    revision: Vec<u8>,
-    needs_verify: bool,
-    rescan_required: bool,
-    missing: bool,
-    object_key: Option<String>,
-    size_bytes: i64,
-    modified_ns: i64,
-}
-
-#[derive(Serialize)]
-struct Change<'a> {
-    id: Uuid,
-    path: &'a str,
-    class: &'static str,
-    asset: Option<&'static str>,
-    size_bytes: i64,
-    modified_ns: i64,
-    stamp: &'a str,
-    object_key: Option<&'a str>,
-    revision: String,
-    companions: Vec<&'a companions::Companion<'a>>,
-    force_probe: bool,
-    verify: bool,
-}
-
 #[derive(Debug)]
 pub(super) struct Busy;
 
@@ -96,231 +63,328 @@ impl std::fmt::Display for Busy {
 impl std::error::Error for Busy {}
 
 struct InventoryRun<'a> {
-    id: i64,
+    id: Uuid,
     cancelled: &'a CancellationToken,
     bootstrap: Option<bootstrap::Options>,
-    started: Instant,
     local: bool,
 }
 
 pub async fn run(
     pool: &PgPool,
     args: &super::Scan,
-    job: Option<(i64, &tokio_util::sync::CancellationToken)>,
+    job: Option<(i64, &CancellationToken)>,
     bootstrap: Option<bootstrap::Options>,
 ) -> Result<Option<Report>> {
     let started = Instant::now();
-    // The local caller drains this library while retaining the scan lock.
-    // The processor can otherwise run concurrently with a later inventory.
-    let processor = deferred::lock(args.id);
-    let mut local = if job.is_none() {
-        Some(
-            processor
-                .try_acquire(pool.acquire().await?)
-                .await?
-                .left()
-                .context("library already scanning or processing")?,
-        )
+    let drain_after_inventory = job.is_none() || args.probe_limit.is_some();
+    let mut processor = if drain_after_inventory {
+        let guard = deferred::lock(args.id)
+            .try_acquire(pool.acquire().await?)
+            .await?
+            .left();
+        Some(guard.ok_or(Busy)?)
     } else {
         None
     };
-    let lock = super::scan_lock(args.id);
-    let mut conn = lock
+    let mut conn = super::scan_lock(args.id)
         .try_acquire(pool.acquire().await?)
         .await?
         .left()
         .ok_or(Busy)?;
-    // Read the current root only after taking the lock shared with relocation and deletion.
-    let Some(library) = sqlx::query_as::<_, Library>(
-        "SELECT id,name,kind,root_path,link_root,smb_url FROM library WHERE id=$1",
-    )
-    .bind(args.id)
-    .fetch_optional(&mut *conn)
-    .await?
-    else {
+    let Some(library) = deferred::library(&mut conn, args.id).await? else {
         return Ok(None);
     };
-    // Holding the same session lock proves that any previous owner has gone.
-    sqlx::query(
-        "UPDATE scan_run SET stage='interrupted',finished_at=now()
-        WHERE library_id=$1 AND finished_at IS NULL",
+    let job_key = job.map(|(key, _)| key);
+    // River reuses the same job ID after an interruption or a retry. Preserve
+    // earlier attempts but never let redelivery repeat a completed scan.
+    if let Some(key) = job_key {
+        sqlx::query(
+            "UPDATE task_runs SET job_key=NULL
+             WHERE library_id=$1 AND job_key=$2 AND task='library_scan'
+               AND outcome IN ('failed','interrupted')",
+        )
+        .bind(library.id)
+        .bind(key)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let run_id: Option<Uuid> = sqlx::query_scalar(
+        "WITH previous AS (
+            UPDATE task_runs SET outcome='interrupted',finished_at=clock_timestamp()
+            WHERE library_id=$1 AND task='library_scan' AND started_at IS NOT NULL AND finished_at IS NULL
+              AND ($2 IS NULL OR job_key IS DISTINCT FROM $2)
+        ) INSERT INTO task_runs (library_id,task,job_key,queued_at,manual)
+          VALUES ($1,'library_scan',$2,coalesce((SELECT created_at FROM river_job WHERE id=$2),now()),$2 IS NULL)
+          ON CONFLICT (job_key) DO UPDATE SET started_at=coalesce(task_runs.started_at,excluded.started_at)
+          WHERE task_runs.finished_at IS NULL AND task_runs.task=excluded.task
+            AND task_runs.library_id=excluded.library_id
+          RETURNING id",
     )
     .bind(library.id)
-    .execute(&mut *conn)
+    .bind(job_key)
+    .fetch_optional(&mut *conn)
     .await?;
-    let run_id: i64 =
-        sqlx::query_scalar("INSERT INTO scan_run(library_id,job_id) VALUES($1,$2) RETURNING id")
-            .bind(library.id)
-            .bind(job.map(|j| j.0))
-            .fetch_one(&mut *conn)
-            .await?;
-    let cancelled = async {
-        match job {
-            Some((_, token)) => token.cancelled().await,
-            None => std::future::pending().await,
-        }
+    let Some(run_id) = run_id else {
+        return Ok(None);
     };
-    let walking = CancellationToken::new();
+    let walking = job
+        .map(|(_, token)| token.child_token())
+        .unwrap_or_default();
     let _stop_walking = walking.clone().drop_guard();
     let run = InventoryRun {
         id: run_id,
         cancelled: &walking,
         bootstrap,
-        started,
-        local: job.is_none(),
+        local: drain_after_inventory,
     };
-    let result = tokio::select! {
-        result=inventory(pool,&mut conn,&library,args,run)=>result.map(Some),
-        _=cancelled=>Ok(None),
+    let mut report = Report {
+        library: library.name.clone(),
+        ..Default::default()
     };
-    if !matches!(result, Ok(Some(_))) {
-        let code = result.as_ref().err().map(failure_code);
-        sqlx::query("UPDATE scan_run SET stage=$2,finished_at=now(),error_code=$3 WHERE id=$1 AND finished_at IS NULL")
-            .bind(run_id).bind(if code.is_some() {"failed"}else{"cancelled"}).bind(code).execute(&mut *conn).await?;
+    let result: Result<()> = tokio::select! {
+        biased;
+        _ = walking.cancelled() => {
+            finish_task(&mut conn, run_id, "cancelled", None).await?;
+            return Ok(None);
+        }
+        result = async {
+            inventory(pool, &mut conn, &library, args, run, &mut report).await?;
+            report.inventory_ms = started.elapsed().as_millis() as u64;
+            if let Some(processor) = processor.as_mut() {
+                let start = Instant::now();
+                let stats = deferred::drain(processor, &library, args.probe_limit).await?;
+                report.probes = stats.inspected;
+                report.decode_checks = stats.verified;
+                report.processing_ms = Some(start.elapsed().as_millis() as u64);
+            }
+            report.refresh(&mut conn, library.id).await?;
+            Ok(())
+        } => result,
+    };
+    if let Err(error) = &result {
+        if walking.is_cancelled() {
+            finish_task(&mut conn, run_id, "cancelled", None).await?;
+            return Ok(None);
+        }
+        finish_task(&mut conn, run_id, "failed", Some(failure_code(error))).await?;
+    } else {
+        let summary = format!(
+            "{} files observed, {} awaiting processing",
+            report.files, report.processing_pending
+        );
+        sqlx::query("UPDATE task_runs SET failed_count=$2 WHERE id=$1")
+            .bind(run_id)
+            .bind(report.processing_failed as i64)
+            .execute(&mut *conn)
+            .await?;
+        finish_task(&mut conn, run_id, "completed", Some(&summary)).await?;
     }
-    let Some(mut report) = result? else {
-        return Ok(None);
-    };
-    if let Some(ref mut processor) = local {
-        let start = Instant::now();
-        let stats = deferred::drain(processor, &library, args.probe_limit.map(|_| run_id)).await?;
-        report.probes = stats.inspected;
-        report.decode_checks = stats.verified;
-        report.processing_ms = Some(start.elapsed().as_millis() as u64);
-        report.refresh(processor, library.id).await?;
-        let mut tx = conn.begin().await?;
-        save_report(&mut tx, library.id, run_id, &report).await?;
-        tx.commit().await?;
-    }
+    result?;
     Ok(Some(report))
 }
 
-// Keep raw I/O errors, file paths and database messages out of API responses.
 fn failure_code(err: &anyhow::Error) -> &'static str {
     let msg = err.to_string();
     if msg.starts_with("no primary") {
         "empty_library"
     } else if msg.starts_with("library changed") {
         "changed_during_scan"
-    } else if msg.starts_with("library root") {
+    } else if msg.starts_with("library root") || volume::unreachable(err) {
         "root_offline"
     } else if msg.starts_with("probe ") {
         "inspection_failed"
     } else if err.is::<sqlx::Error>() {
         "database_error"
-    } else if err.is::<std::io::Error>() || err.is::<walkdir::Error>() {
+    } else if err.is::<std::io::Error>() || err.is::<walkdir::Error>() || err.is::<volume::Error>()
+    {
         "io_error"
     } else {
         "scan_failed"
     }
 }
 
-async fn initial_walk(
+async fn finish_task(
+    conn: &mut PgConnection,
+    id: Uuid,
+    outcome: &str,
+    summary: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE task_runs t SET finished_at=clock_timestamp(),summary=$3,
+            outcome=CASE WHEN $2='cancelled' AND t.job_key IS NOT NULL AND NOT EXISTS (
+                SELECT FROM river_job j WHERE j.id=t.job_key AND j.metadata ? 'cancel_attempted_at'
+            ) THEN 'interrupted' ELSE $2 END
+         WHERE t.id=$1 AND t.finished_at IS NULL",
+    )
+    .bind(id)
+    .bind(outcome)
+    .bind(summary)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn add_counts(
+    conn: &mut PgConnection,
+    id: Uuid,
+    added: usize,
+    changed: usize,
+    missing: usize,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE task_runs SET added_count=added_count+$2,
+                 changed_count=changed_count+$3,missing_count=missing_count+$4 WHERE id=$1",
+    )
+    .bind(id)
+    .bind(added as i64)
+    .bind(changed as i64)
+    .bind(missing as i64)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn inventory(
+    pool: &PgPool,
     conn: &mut PgConnection,
     library: &Library,
-    run_id: i64,
-    cancelled: &CancellationToken,
-) -> Result<inventory::Snapshot> {
-    let visited = Arc::new(AtomicUsize::new(0));
-    let walking = inventory::read(library, cancelled, Arc::clone(&visited));
-    tokio::pin!(walking);
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
-    let mut last_visited = 0;
-    let mut last_log = Instant::now();
+    args: &super::Scan,
+    run: InventoryRun<'_>,
+    report: &mut Report,
+) -> Result<()> {
+    let roots = Root::for_library(&mut *conn, library.id).await?;
+    ensure!(!roots.is_empty(), "library has no configured paths");
+    if run.bootstrap.is_some()
+        && roots
+            .iter()
+            .all(|root| root.storage == volume::Storage::Local)
+    {
+        let first = Volume::open(&mut *conn, &roots[0], volume::Purpose::Scan).await?;
+        ensure!(
+            first.native().is_none(),
+            "batched inventory requires network storage"
+        );
+    }
+    let mut failed = None;
+    for root in &roots {
+        ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
+        let result = async {
+            let volume = Volume::open(&mut *conn, root, volume::Purpose::Scan).await?;
+            let options = volume.native().is_none().then(|| {
+                run.bootstrap.as_ref().map_or(
+                    bootstrap::Options {
+                        batch_size: 64,
+                        restart: false,
+                    },
+                    |options| bootstrap::Options {
+                        batch_size: options.batch_size,
+                        restart: options.restart,
+                    },
+                )
+            });
+            scan_path(
+                pool, conn, library, root, &volume, options, args, &run, report,
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = result {
+            if error.is::<sqlx::Error>() {
+                return Err(error);
+            }
+            tracing::warn!(library_id=%library.id,path_id=%root.id,reason=failure_code(&error),"library path scan failed");
+            failed.get_or_insert(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+#[derive(sqlx::FromRow)]
+struct Previous {
+    id: Uuid,
+    path: String,
+    class: String,
+    stamp: String,
+    object_key: Option<String>,
+    status: String,
+    size_bytes: i64,
+    modified_at: DateTime<Utc>,
+    rescan_needed: bool,
+    inspection_pending: bool,
+    probed: bool,
+    retry_count: i32,
+}
+
+impl Previous {
+    fn current(&self) -> bool {
+        self.status != "missing"
+    }
+}
+
+async fn previous(conn: &mut PgConnection, path_id: Uuid) -> Result<HashMap<String, Previous>> {
+    // A single snapshot keeps moves and replacements consistent across batches.
+    // Let other Tokio tasks run between batches even on a saturated connection.
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET LOCAL cursor_tuple_fraction = 1")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "DECLARE heya_inventory NO SCROLL CURSOR FOR
+         SELECT f.id,f.path,f.class,f.content_stamp stamp,d.value object_key,
+                f.status,f.size_bytes,f.modified_at,f.rescan_needed,f.inspection_pending,
+                f.probed_at IS NOT NULL probed,f.retry_count
+         FROM library_files f LEFT JOIN library_files_details d
+           ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
+         WHERE f.library_path_id=$1",
+    )
+    .bind(path_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let mut previous = HashMap::<String, Previous>::new();
     loop {
-        tokio::select! {
-            snapshot = &mut walking => return snapshot,
-            _ = tick.tick() => {
-                let count = visited.load(Ordering::Relaxed);
-                if count != last_visited {
-                    sqlx::query("UPDATE scan_run SET processed=$2 WHERE id=$1")
-                        .bind(run_id).bind(count as i64).execute(&mut *conn).await?;
-                    last_visited = count;
+        let batch = sqlx::query_as::<_, Previous>("FETCH FORWARD 4096 FROM heya_inventory")
+            .fetch_all(&mut *tx)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        previous.reserve(batch.len());
+        for row in batch {
+            use std::collections::hash_map::Entry;
+            match previous.entry(row.path.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(row);
                 }
-                if library.smb_url.is_some() && last_log.elapsed() >= Duration::from_secs(15) {
-                    tracing::info!(library_id=%library.id, entries=count, "walking SMB library");
-                    last_log = Instant::now();
+                Entry::Occupied(mut slot) => {
+                    let saved = slot.get();
+                    if (row.current(), row.modified_at, row.id)
+                        > (saved.current(), saved.modified_at, saved.id)
+                    {
+                        slot.insert(row);
+                    }
                 }
             }
         }
+        tokio::task::yield_now().await;
     }
+    tx.commit().await?;
+    Ok(previous)
 }
 
-fn find_moves(
-    files: &[inventory::File],
-    previous: &mut HashMap<String, Previous>,
-    skipped: &HashMap<String, inventory::SkipReason>,
-) -> HashMap<String, Uuid> {
-    // Most scans have no new location for an observed object. Only keep
-    // reverse identities for possible moves and reject ambiguous hard links.
-    let mut candidates: HashMap<&str, Option<&str>> = files
-        .iter()
-        .filter_map(|file| {
-            let key = file.object_key.as_deref()?;
-            let same = previous
-                .get(&file.path)
-                .and_then(|row| row.object_key.as_deref())
-                == Some(key);
-            (!same).then_some((key, None))
-        })
-        .collect();
-    if candidates.is_empty() {
-        return HashMap::new();
-    }
-    let mut counts = HashMap::new();
-    for file in files {
-        if let Some(key) = file.object_key.as_deref()
-            && candidates.contains_key(key)
-        {
-            *counts.entry(key).or_insert(0_u32) += 1;
-        }
-    }
-    for (path, row) in previous.iter() {
-        if let Some(key) = row.object_key.as_deref()
-            && counts.get(key) == Some(&1)
-            && let Some(candidate) = candidates.get_mut(key)
-        {
-            if candidate.is_some() {
-                counts.remove(key);
-            } else {
-                *candidate = Some(path);
-            }
-        }
-    }
-    let mut moves = HashMap::new();
-    let mut moved_from = Vec::new();
-    for file in files {
-        let Some(key) = file.object_key.as_deref() else {
-            continue;
-        };
-        let Some(Some(from)) = candidates.get(key) else {
-            continue;
-        };
-        if *from == file.path
-            || counts.get(key) != Some(&1)
-            || inventory::under_skipped(from, skipped)
-        {
-            continue;
-        }
-        let row = &previous[*from];
-        if row.size_bytes == file.size_bytes && row.modified_ns == file.modified_ns {
-            moves.insert(file.path.clone(), row.id);
-            moved_from.push((*from).to_owned());
-        }
-    }
-    for from in moved_from {
-        previous.remove(&from);
-    }
-    moves
-}
-
-/// Stage only observations which do not need a full inventory to resolve identity.
+/// Publish fully observed new paths while the rest of the walk is outstanding.
+/// Moves, replacements and absences are resolved only from a complete snapshot.
 pub(super) struct Progressive<'a> {
     pool: &'a PgPool,
-    run: i64,
     cancelled: &'a CancellationToken,
-    known_objects: std::collections::HashSet<String>,
-    published: HashMap<Uuid, bool>,
+    path_id: Uuid,
+    run_id: Uuid,
+    prior: &'a HashMap<String, Previous>,
+    ready: HashMap<String, String>,
+    stamps: HashSet<Cow<'a, str>>,
+    objects: HashSet<Cow<'a, str>>,
+    published: HashSet<Uuid>,
+    local_root: Option<(Volume, String)>,
 }
 
 impl Progressive<'_> {
@@ -330,174 +394,200 @@ impl Progressive<'_> {
         library: &Library,
         files: &[inventory::File],
         companions: &companions::Index<'_>,
-        smb_root: Option<&Arc<inventory::BootstrapRoot>>,
+        root: Option<&Arc<inventory::BootstrapRoot>>,
     ) -> Result<()> {
-        let mut ordered: Vec<_> = files.iter().collect();
+        let mut ordered: Vec<_> = files
+            .iter()
+            .filter(|file| {
+                !self.prior.contains_key(&file.path)
+                    && !self.ready.contains_key(&file.path)
+                    && !self.stamps.contains(file.stamp.as_str())
+                    && file
+                        .object_key
+                        .as_ref()
+                        .is_none_or(|key| !self.objects.contains(key.as_str()))
+            })
+            .collect();
         ordered.sort_by_key(|file| matches!(file.class, "primary" | "extra"));
-        let mut hints = std::collections::HashSet::new();
-        for files in ordered.chunks(512) {
-            ensure!(!self.cancelled.is_cancelled(), "library scan cancelled");
-            let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
-            let mut tx = conn.begin().await?;
-            sqlx::query("SELECT id FROM library WHERE id=$1 FOR UPDATE")
-                .bind(library.id)
-                .fetch_one(&mut *tx)
-                .await?;
-            let existing = sqlx::query_as::<_, (String, Uuid, String, String, Option<String>, bool)>(
-                "SELECT path,id,class,stamp,object_key,missing_since IS NOT NULL
-                 FROM library_file WHERE library_id=$1 AND path=ANY($2) AND NOT retired",
-            )
-            .bind(library.id)
-            .bind(&paths)
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(|(path, id, class, stamp, key, missing)| (path, (id, class, stamp, key, missing)))
-            .collect::<HashMap<_, _>>();
+        for chunk in ordered.chunks(512) {
             let mut changes = Vec::new();
-            let mut staged = Vec::new();
-            for &file in files {
-                let hint = matches!(file.class, "nfo" | "plexmatch");
-                let (id, added) = match existing.get(&file.path) {
-                    Some((_, class, stamp, _, false)) if hint && class == file.class && stamp == &file.stamp => {
-                        hints.insert((file.path.as_str(), file.stamp.as_str()));
-                        continue;
-                    }
-                    Some((id, class, stamp, key, false))
-                        if class == file.class && key.is_some() && key == &file.object_key
-                            && stamp != &file.stamp => (*id, false),
-                    // Replacements, moves and restorations use the complete snapshot.
-                    Some(_) => continue,
-                    None if file.object_key.as_ref().is_some_and(|key| self.known_objects.contains(key)) => continue,
-                    None => (Uuid::new_v4(), true),
-                };
-                let (revision, assets) = observation(library.kind, file, companions);
-                // The worker must see matching identity hints before parsing a title.
-                // A local verification batch can split a file from its hint.
-                if assets.iter().any(|asset| {
-                    let path = asset.path.to_ascii_lowercase();
-                    (path.ends_with(".nfo") || path.ends_with(".plexmatch"))
-                        && !hints.contains(&(asset.path, asset.stamp))
-                }) {
+            let mut ready = HashMap::new();
+            for file in chunk {
+                if matches!(file.class, "primary" | "extra")
+                    && companions
+                        .for_media(library.kind, file, &mut Sha256::new())
+                        .iter()
+                        .any(|asset| {
+                            ready
+                                .get(asset.path)
+                                .copied()
+                                .or_else(|| self.ready.get(asset.path).map(String::as_str))
+                                .or_else(|| {
+                                    self.prior
+                                        .get(asset.path)
+                                        .filter(|row| row.current())
+                                        .map(|row| row.stamp.as_str())
+                                })
+                                != Some(asset.stamp)
+                        })
+                {
                     continue;
                 }
-                if hint {
-                    hints.insert((file.path.as_str(), file.stamp.as_str()));
-                }
+                ready.insert(file.path.as_str(), file.stamp.as_str());
                 changes.push(Change {
-                    id,
-                    path: &file.path,
-                    class: file.class,
-                    asset: file.asset,
-                    size_bytes: file.size_bytes,
-                    modified_ns: file.modified_ns,
-                    stamp: &file.stamp,
-                    object_key: file.object_key.as_deref(),
-                    revision: hex::encode(revision),
-                    companions: assets,
-                    force_probe: false,
+                    id: Uuid::new_v4(),
+                    file,
+                    reset: false,
+                    reprobe: false,
                     verify: false,
                 });
-                staged.push((id, added));
             }
             if changes.is_empty() {
                 continue;
             }
-            write_changes(&mut tx, library.id, self.run, &changes, true).await?;
+            let mut tx = conn.begin().await?;
+            lock_library(&mut tx, library.id).await?;
+            write_changes(&mut tx, library.id, self.path_id, &changes).await?;
+            write_companions(&mut tx, library, self.path_id, &changes, companions).await?;
+            add_counts(&mut tx, self.run_id, changes.len(), 0, 0).await?;
             deferred::schedule(self.pool, &mut tx, library.id).await?;
-            if let Some(root) = smb_root {
-                tokio::time::timeout(Duration::from_secs(3), root.clone().check_mount())
-                    .await.map_err(|_| anyhow::anyhow!("library root unavailable"))??;
+            if let Some(root) = root {
+                tokio::time::timeout(Duration::from_secs(3), root.clone().confirm())
+                    .await
+                    .context("library root unavailable")??;
+                inventory::save_root_identity(&mut tx, library.id, self.path_id, &root.identity)
+                    .await?;
+            } else if let Some((volume, identity)) = &self.local_root {
+                confirm_local(volume, identity).await?;
+                inventory::save_root_identity(&mut tx, library.id, self.path_id, identity).await?;
             }
             ensure!(!self.cancelled.is_cancelled(), "library scan cancelled");
             tx.commit().await?;
-            self.known_objects.extend(changes.iter().filter_map(|file| file.object_key.map(str::to_owned)));
-            for (id, added) in staged {
-                self.published.entry(id).or_insert(added);
+            for change in changes {
+                self.ready
+                    .insert(change.file.path.clone(), change.file.stamp.clone());
+                self.stamps.insert(Cow::Owned(change.file.stamp.clone()));
+                self.objects
+                    .extend(change.file.object_key.clone().map(Cow::Owned));
+                self.published.insert(change.id);
             }
         }
         Ok(())
     }
 }
 
-fn observation<'a>(
-    kind: super::Kind,
-    file: &inventory::File,
-    companions: &'a companions::Index<'a>,
-) -> (impl AsRef<[u8]>, Vec<&'a companions::Companion<'a>>) {
-    let mut digest = Sha256::new();
-    for field in [file.class, file.asset.unwrap_or(""), &file.stamp] {
-        digest.update(field);
-        digest.update([0]);
-    }
-    let assets = if matches!(file.class, "primary" | "extra") {
-        companions.for_media(kind, file, &mut digest)
-    } else {
-        Vec::new()
-    };
-    (digest.finalize(), assets)
-}
-
-async fn inventory(
+async fn scan_path(
     pool: &PgPool,
     conn: &mut PgConnection,
     library: &Library,
+    root: &Root,
+    volume: &Volume,
+    options: Option<bootstrap::Options>,
     args: &super::Scan,
-    run: InventoryRun<'_>,
-) -> Result<Report> {
-    let InventoryRun {
-        id: run_id,
-        cancelled,
-        bootstrap,
-        started,
-        local,
-    } = run;
-    // A resumed branch is evidence for its own files only. Before inferring a
-    // removal from an indexed root, require an independent full observation.
-    let incremental: bool = if library.smb_url.is_some() {
-        sqlx::query_scalar("SELECT scanned_at IS NOT NULL OR EXISTS (SELECT FROM library_file WHERE library_id=$1) FROM library WHERE id=$1")
-            .bind(library.id).fetch_one(&mut *conn).await?
-    } else {
-        false
-    };
-    let bootstrap = bootstrap.or_else(|| library.smb_url.as_ref().map(|_| bootstrap::Options {
-        batch_size: 64,
-        restart: false,
-    }));
-    let mut progressive = if !local && args.probe_limit.is_none() && !args.reprobe && !args.verify {
-        let objects = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT object_key FROM library_file WHERE library_id=$1 AND NOT retired AND object_key IS NOT NULL",
-        )
-        .bind(library.id)
-        .fetch_all(&mut *conn)
-        .await?;
-        Some(Progressive {
-            pool,
-            run: run_id,
-            cancelled,
-            known_objects: objects.into_iter().collect(),
-            published: HashMap::new(),
-        })
+    run: &InventoryRun<'_>,
+    report: &mut Report,
+) -> Result<()> {
+    let identity = if volume.native().is_some() {
+        let identity = volume
+            .identity()
+            .await
+            .context("library root unavailable")?
+            .stable;
+        inventory::check_root_identity(conn, root.id, &identity).await?;
+        Some(identity)
     } else {
         None
     };
-    let (bootstrap_root, snapshot) = if let Some(options) = bootstrap {
-        let (root, snapshot) = bootstrap::stage(conn, library, run_id, options, cancelled, progressive.as_mut()).await?;
-        (Some(root), snapshot)
+    let prior = previous(conn, root.id).await?;
+    let existing = prior
+        .values()
+        .any(|f| f.current() && matches!(f.class.as_str(), "primary" | "extra"));
+    let mut progressive =
+        (!run.local && !args.reprobe && !args.verify && args.probe_limit.is_none()).then(|| {
+            Progressive {
+                pool,
+                cancelled: run.cancelled,
+                path_id: root.id,
+                run_id: run.id,
+                prior: &prior,
+                ready: HashMap::new(),
+                stamps: prior
+                    .values()
+                    .map(|file| Cow::Borrowed(file.stamp.as_str()))
+                    .collect(),
+                objects: prior
+                    .values()
+                    .filter_map(|file| file.object_key.as_deref().map(Cow::Borrowed))
+                    .collect(),
+                published: HashSet::new(),
+                local_root: identity
+                    .as_ref()
+                    .map(|identity| (volume.clone(), identity.clone())),
+            }
+        });
+    let (publication, snapshot) = if let Some(options) = options {
+        let (publication, snapshot) = bootstrap::stage(
+            conn,
+            library,
+            root.id,
+            volume,
+            options,
+            run.cancelled,
+            progressive.as_mut(),
+        )
+        .await?;
+        (Some(publication), snapshot)
     } else {
-        (None, initial_walk(conn, library, run_id, cancelled).await?)
+        let snapshot = inventory::read(
+            volume,
+            library.kind,
+            run.cancelled,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await?;
+        (None, snapshot)
     };
-    let bootstrapping = bootstrap_root.is_some() && !incremental;
+    ensure!(
+        args.allow_empty || !existing || snapshot.files.iter().any(|f| f.class == "primary"),
+        "no primary media found, previous scan preserved. Check the library root or use --allow-empty"
+    );
     let snapshot = Arc::new(snapshot);
-    let mut companions = companions::Index::default();
+    let mut index = companions::Index::default();
     for file in &snapshot.files {
-        companions.insert(&file.path, &file.stamp, file.class, file.asset);
+        index.insert(&file.path, &file.stamp, file.class, file.asset);
     }
-    if !bootstrapping {
-        sqlx::query("UPDATE scan_run SET stage='inspecting',total=$2,processed=0 WHERE id=$1")
-            .bind(run_id).bind(snapshot.files.len() as i64).execute(&mut *conn).await?;
+    let mut old_assets = companions::Index::default();
+    let mut old: Vec<_> = prior.values().filter(|row| row.current()).collect();
+    old.sort_unstable_by_key(|row| &row.path);
+    for row in old {
+        if let Some((class, asset)) = inventory::classify(library.kind, Path::new(&row.path)) {
+            old_assets.insert(&row.path, &row.stamp, class, asset);
+            if inventory::under_skipped(&row.path, &snapshot.skipped) {
+                index.insert(&row.path, &row.stamp, class, asset);
+            }
+        }
+    }
+    if let Some(publication) = &publication {
+        publication.finish(run.cancelled).await?;
+        if existing {
+            inventory::verify(
+                volume,
+                library.kind,
+                snapshot.clone(),
+                run.cancelled,
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .await?;
+        }
+    } else {
         let processed = Arc::new(AtomicUsize::new(0));
-        let verify = inventory::verify(library, snapshot.clone(), cancelled, processed.clone());
+        let verify = inventory::verify(
+            volume,
+            library.kind,
+            snapshot.clone(),
+            run.cancelled,
+            processed.clone(),
+        );
         tokio::pin!(verify);
         let mut staged = 0;
         loop {
@@ -505,344 +595,573 @@ async fn inventory(
                 result = &mut verify => break result?,
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {
                     let count = processed.load(Ordering::Relaxed);
-                    sqlx::query("UPDATE scan_run SET processed=$2 WHERE id=$1 AND processed<>$2")
-                        .bind(run_id).bind(count as i64).execute(&mut *conn).await?;
-                    if bootstrap_root.is_none()
-                        && let Some(progressive) = &mut progressive
-                        && count > staged
-                    {
-                        progressive.write(conn, library, &snapshot.files[staged..count], &companions, None).await?;
+                    if let Some(progressive) = &mut progressive && count > staged {
+                        progressive.write(conn, library, &snapshot.files[staged..count], &index, None).await?;
                         staged = count;
                     }
+                    let current = count.checked_sub(1).and_then(|at| snapshot.files.get(at));
+                    let mut update = Progress::new(Task::LibraryScan, Some(library.id), Phase::Verifying)
+                        .count(count, snapshot.files.len(), Unit::Files);
+                    if let Some(file) = current {
+                        update = update.at(&file.path);
+                    }
+                    progress::report(&mut *conn, update).await;
                 }
             }
         }
     }
-    let early = progressive.as_ref().map(|progress| &progress.published);
-    let mut previous = HashMap::new();
-    let mut previous_has_media = false;
-    let mut skipped_sidecars = Vec::new();
+    let staged = if progressive
+        .as_ref()
+        .is_some_and(|p| !p.published.is_empty())
     {
-        let mut rows = sqlx::query_as::<_, PreviousPath>(
-            "SELECT id,path,revision,class IN ('primary','extra') media,
-                    CASE WHEN $2 AND class NOT IN ('primary','extra') THEN class END class,
-                    CASE WHEN $2 AND class NOT IN ('primary','extra') THEN asset END asset,
-                    CASE WHEN $2 AND class NOT IN ('primary','extra') THEN stamp END stamp,
-                    probe->'sample_decoded' IS NULL AND NOT coalesce(probe ? 'error',false) needs_verify,
-                    (coalesce(probe @> '{\"rescan_required\":true}',false) OR EXISTS (
-                        SELECT FROM library_file_work w WHERE w.file_id=library_file.id
-                        AND w.due IS NULL AND w.error_code IS NOT NULL)) rescan_required,
-                    missing_since IS NOT NULL missing,object_key,size_bytes,modified_ns
-             FROM library_file WHERE library_id=$1 AND NOT retired",
-        )
-        .bind(library.id)
-        .bind(!snapshot.skipped.is_empty())
-        .fetch(&mut *conn);
-        while let Some(row) = rows.try_next().await? {
-            previous_has_media |= row.media && !row.file.missing;
-            // Keep the last confirmed sidecars under unobservable names.
-            if let (Some(stamp), Some(class)) = (row.stamp, row.class)
-                && !row.file.missing
-                && inventory::under_skipped(&row.path, &snapshot.skipped)
-            {
-                skipped_sidecars.push((row.path.clone(), stamp, class, row.asset));
-            }
-            previous.insert(row.path, row.file);
-        }
-    }
-    ensure!(
-        args.allow_empty
-            || snapshot.files.iter().any(|f| f.class == "primary")
-            || !previous_has_media,
-        "no primary media found, previous scan preserved. Check the mount or use --allow-empty"
-    );
-    let mut moves = if previous.is_empty() {
-        HashMap::new()
+        Some(previous(conn, root.id).await?)
     } else {
-        find_moves(&snapshot.files, &mut previous, &snapshot.skipped)
+        None
     };
-    skipped_sidecars.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (path, stamp, class, asset) in &skipped_sidecars {
-        companions.insert(path, stamp, class, asset.as_deref());
-    }
-
-    if let Some(publication) = &bootstrap_root {
-        publication.finish(cancelled).await?;
-    }
-    sqlx::query("UPDATE scan_run SET stage='publishing',total=$2,processed=$2 WHERE id=$1")
-        .bind(run_id)
-        .bind(snapshot.files.len() as i64)
-        .execute(&mut *conn)
-        .await?;
-    let mut tx = conn.begin().await?;
-    sqlx::query("SELECT id FROM library WHERE id=$1 FOR UPDATE")
-        .bind(library.id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if bootstrapping && early.is_none_or(HashMap::is_empty) {
-        bootstrap::require_empty(&mut tx, library.id).await?;
-    }
-
-    let mut retire: Vec<_> = moves.values().copied().collect();
-    retire.extend(snapshot.files.iter().filter_map(|file| {
-        let old = previous.get(&file.path)?;
-        (moves.contains_key(&file.path)
-            || (old.object_key.is_some() && old.object_key != file.object_key))
-            .then_some(old.id)
-    }));
-    for retire in retire.chunks(512) {
-        // Vacate both names of a swap before updating either one.
-        sqlx::query("UPDATE library_file SET retired=true,missing_since=now() WHERE id=ANY($1)")
-            .bind(retire)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM library_file_work WHERE file_id=ANY($1)")
-            .bind(retire)
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    let mut report = Report {
-        library: library.name.clone(),
-        files: snapshot.files.len(),
-        skipped_names: snapshot.skipped.len(),
-        ambiguous_names: snapshot
-            .skipped
-            .values()
-            .filter(|&&reason| reason == inventory::SkipReason::CaseCollision)
-            .count(),
-        ..Default::default()
-    };
-    if let Some(early) = early {
-        report.added = early.values().filter(|&&added| added).count();
-        report.updated = early.len() - report.added;
-    }
+    let previous = staged.as_ref().unwrap_or(&prior);
+    let moves = find_moves(&snapshot, previous);
+    let moved_ids: HashSet<_> = moves.values().map(|(_, id)| *id).collect();
+    let mut retire = moved_ids.clone();
     let mut changes = Vec::new();
+    let mut detach = Vec::new();
+    let mut observed = HashSet::new();
+    let staged_count = progressive.as_ref().map_or(0, |p| p.published.len());
+    report.added += staged_count;
+    let added_before = report.added;
+    let changed_before = report.changed();
+    report.files += snapshot.files.len();
+    report.skipped_names += snapshot.skipped.len();
+    report.ambiguous_names += snapshot
+        .skipped
+        .values()
+        .filter(|&&reason| reason == inventory::SkipReason::CaseCollision)
+        .count();
     for file in &snapshot.files {
         *report.classes.entry(file.class).or_default() += 1;
         let media = matches!(file.class, "primary" | "extra");
-        let (revision, assets) = observation(library.kind, file, &companions);
-        let old = previous.remove(&file.path);
-        let force_probe = media && args.reprobe;
-        let verify = media && args.verify;
-        let id = if let Some(id) = moves.remove(&file.path) {
-            report.moved += 1;
-            id
-        } else {
-            match old {
-                Some(row) if row.missing && (row.object_key.is_none() || row.object_key == file.object_key) => {
-                    report.restored += 1;
-                    row.id
-                }
-                Some(row) if row.object_key.is_some() && row.object_key != file.object_key => {
-                    report.replaced += 1;
-                    Uuid::new_v4()
-                }
-                Some(row)
-                    if !row.rescan_required
-                        && !force_probe
-                        && !(verify && row.needs_verify)
-                        && row.revision.as_slice() == revision.as_ref() =>
-                {
-                    report.unchanged += usize::from(!early.is_some_and(|ids| ids.contains_key(&row.id)));
-                    continue;
-                }
-                Some(row) => {
-                    report.updated += usize::from(!early.is_some_and(|ids| ids.contains_key(&row.id)));
-                    row.id
-                }
-                None => {
-                    report.added += 1;
-                    Uuid::new_v4()
-                }
+        observed.insert(file.path.as_str());
+        let old = previous.get(&file.path);
+        let (id, reset, reprobe, verify) = if let Some((from, id)) = moves.get(&file.path) {
+            if let Some(row) = old {
+                retire.insert(row.id);
             }
+            report.moved += 1;
+            let needs_probe =
+                args.reprobe || previous.get(from).is_some_and(|row| row.status != "ok");
+            (*id, false, needs_probe && media, args.verify && media)
+        } else if let Some(row) = old.filter(|row| {
+            moved_ids.contains(&row.id)
+                || row
+                    .object_key
+                    .as_ref()
+                    .zip(file.object_key.as_ref())
+                    .is_some_and(|(before, after)| before != after)
+        }) {
+            if row.current() {
+                retire.insert(row.id);
+            }
+            report.replaced += 1;
+            (Uuid::new_v4(), false, false, args.verify && media)
+        } else if let Some(row) = old {
+            let already = progressive
+                .as_ref()
+                .is_some_and(|p| p.published.contains(&row.id));
+            let reset = row.stamp != file.stamp || row.class != storage_class(file.class);
+            let identity_changed = row.object_key != file.object_key;
+            let reprobe = media && (args.reprobe || row.rescan_needed || !row.current());
+            let verify = media && args.verify && row.status != "error";
+            let assets_changed =
+                media && revision(library, file, &index) != revision(library, file, &old_assets);
+            if row.class == "primary" && file.class != "primary" {
+                detach.push((row.id, None));
+            }
+            // An unchanged queued observation already has an owner. Rewriting
+            // it would invalidate the inspector's xmin and reset its retries.
+            let resume_probe =
+                media && !row.probed && !row.inspection_pending && args.probe_limit != Some(0);
+            if row.current()
+                && !reset
+                && !reprobe
+                && !verify
+                && !assets_changed
+                && !identity_changed
+                && !resume_probe
+                && (row.inspection_pending || row.retry_count == 0)
+            {
+                report.unchanged += usize::from(!already);
+                continue;
+            }
+            if !row.current() {
+                report.restored += 1;
+            } else {
+                report.updated += usize::from(!already);
+            }
+            (row.id, reset, reprobe, verify)
+        } else {
+            report.added += 1;
+            (Uuid::new_v4(), false, false, args.verify && media)
         };
         changes.push(Change {
             id,
-            path: &file.path,
-            class: file.class,
-            asset: file.asset,
-            size_bytes: file.size_bytes,
-            modified_ns: file.modified_ns,
-            stamp: &file.stamp,
-            object_key: file.object_key.as_deref(),
-            revision: hex::encode(revision),
-            companions: assets,
-            force_probe,
+            file,
+            reset,
+            reprobe,
             verify,
         });
-        if changes.len() == 512 {
-            write_changes(
-                &mut tx,
-                library.id,
-                run_id,
-                &changes,
-                args.probe_limit.is_none(),
-            )
-            .await?;
-            changes.clear();
-        }
-    }
-    if !changes.is_empty() {
-        write_changes(
-            &mut tx,
-            library.id,
-            run_id,
-            &changes,
-            args.probe_limit.is_none(),
-        )
-        .await?;
     }
     let missing: Vec<_> = previous
-        .into_iter()
-        .filter(|(path, r)| !r.missing && !inventory::under_skipped(path, &snapshot.skipped))
-        .map(|(_, r)| r.id)
+        .values()
+        .filter(|row| {
+            row.current()
+                && !observed.contains(row.path.as_str())
+                && !moved_ids.contains(&row.id)
+                && !inventory::under_skipped(&row.path, &snapshot.skipped)
+        })
+        .map(|row| row.id)
         .collect();
-    report.missing = missing.len();
-    for missing in missing.chunks(512) {
-        sqlx::query("UPDATE library_file SET missing_since=now() WHERE id=ANY($1)")
-            .bind(missing)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM library_file_work WHERE file_id=ANY($1)")
-            .bind(missing)
-            .execute(&mut *tx)
-            .await?;
-    }
-    if !retire.is_empty() || !missing.is_empty() || report.restored != 0 {
-        sqlx::query("UPDATE library SET scan_catalog_dirty=true WHERE id=$1")
-            .bind(library.id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    // Persist the need to publish even for an empty initial inventory, so
-    // dispatch recovery can distinguish a lost delivery from a settings edit.
-    sqlx::query("UPDATE library SET scan_catalog_dirty=true WHERE id=$1 AND NOT indexed AND NOT scan_catalog_dirty")
-        .bind(library.id).execute(&mut *tx).await?;
-    let woke =
-        deferred::release_probes(&mut tx, library.id, args.probe_limit, run_id, local).await?;
-    report.updated += woke;
-    report.unchanged = report.unchanged.saturating_sub(woke);
-    deferred::schedule(pool, &mut tx, library.id).await?;
-    sqlx::query("DELETE FROM library_bootstrap WHERE library_id=$1")
-        .bind(library.id)
+    report.missing += missing.len();
+    retire.extend(missing.iter().copied());
+    let mut tx = conn.begin().await?;
+    lock_library(&mut tx, library.id).await?;
+    let retire: Vec<_> = retire.into_iter().collect();
+    for ids in retire.chunks(512) {
+        sqlx::query(
+            "UPDATE library_files SET status='missing',inspection_pending=false,
+                     verification_needed=false WHERE id=ANY($1)",
+        )
+        .bind(ids)
         .execute(&mut *tx)
         .await?;
-    report.refresh(&mut tx, library.id).await?;
-    report.inventory_ms = started.elapsed().as_millis() as u64;
-    save_report(&mut tx, library.id, run_id, &report).await?;
-    if let Some(publication) = &bootstrap_root {
-        publication.save_identity(&mut tx, library.id).await?;
-        publication.commit_guard().await?;
     }
-    ensure!(!cancelled.is_cancelled(), "library scan cancelled");
+    for batch in changes.chunks(512) {
+        write_changes(&mut tx, library.id, root.id, batch).await?;
+    }
+    for batch in changes.chunks(512) {
+        write_companions(&mut tx, library, root.id, batch, &index).await?;
+    }
+    for batch in detach.chunks(512) {
+        catalog::apply_entries(&mut tx, library.id, batch).await?;
+    }
+    if !retire.is_empty() || !detach.is_empty() {
+        sqlx::query(
+            "UPDATE library_files a SET primary_file_id=NULL FROM library_files p
+             WHERE a.library_path_id=$1 AND a.primary_file_id=p.id
+               AND (p.status='missing' OR p.class<>'primary')",
+        )
+        .bind(root.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !retire.is_empty() {
+        catalog::reconcile_availability(&mut tx, library.id).await?;
+    }
+    if !run.local {
+        deferred::schedule(pool, &mut tx, library.id).await?;
+    }
+    sqlx::query("DELETE FROM scan_checkpoints WHERE library_path_id=$1")
+        .bind(root.id)
+        .execute(&mut *tx)
+        .await?;
+    add_counts(
+        &mut tx,
+        run.id,
+        report.added - added_before,
+        report.changed() - changed_before,
+        missing.len(),
+    )
+    .await?;
+    if let Some(publication) = &publication {
+        publication.commit_guard().await?;
+        inventory::save_root_identity(&mut tx, library.id, root.id, publication.identity()).await?;
+    } else if let Some(identity) = &identity {
+        confirm_local(volume, identity).await?;
+        inventory::save_root_identity(&mut tx, library.id, root.id, identity).await?;
+    }
+    ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
     tx.commit().await?;
-    Ok(report)
+    Ok(())
+}
+
+async fn confirm_local(volume: &Volume, expected: &str) -> Result<()> {
+    let current = tokio::time::timeout(Duration::from_secs(3), volume.identity())
+        .await
+        .context("library root unavailable")??;
+    ensure!(
+        current.stable == expected,
+        "library changed during scan. Root identity changed"
+    );
+    Ok(())
+}
+
+pub(super) async fn lock_library(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?;
+    Ok(())
+}
+
+fn revision(
+    library: &Library,
+    file: &inventory::File,
+    index: &companions::Index<'_>,
+) -> sha2::digest::Output<Sha256> {
+    let mut revision = Sha256::new();
+    index.for_media(library.kind, file, &mut revision);
+    revision.finalize()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MoveIdentity<'a> {
+    Object(&'a str),
+    Stamp(&'a str),
+}
+
+fn find_moves(
+    snapshot: &inventory::Snapshot,
+    previous: &HashMap<String, Previous>,
+) -> HashMap<String, (String, Uuid)> {
+    let mut old = HashMap::new();
+    for row in previous.values() {
+        let identity = row
+            .object_key
+            .as_deref()
+            .map_or(MoveIdentity::Stamp(&row.stamp), MoveIdentity::Object);
+        old.entry(identity)
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(Some(row));
+    }
+    let mut counts = HashMap::new();
+    for file in &snapshot.files {
+        let identity = file
+            .object_key
+            .as_deref()
+            .map_or(MoveIdentity::Stamp(&file.stamp), MoveIdentity::Object);
+        *counts.entry(identity).or_insert(0_u32) += 1;
+    }
+    snapshot
+        .files
+        .iter()
+        .filter_map(|file| {
+            let identity = file
+                .object_key
+                .as_deref()
+                .map_or(MoveIdentity::Stamp(&file.stamp), MoveIdentity::Object);
+            let before = old.get(&identity).copied().flatten()?;
+            // An ambiguous hard link or incomplete branch is not evidence of a move.
+            if counts[&identity] != 1
+                || before.path == file.path
+                || before.class != storage_class(file.class)
+                || before.size_bytes != file.size_bytes
+                || before.modified_at != inventory::modified_at(file.modified_ns)
+                || inventory::under_skipped(&before.path, &snapshot.skipped)
+            {
+                return None;
+            }
+            Some((file.path.clone(), (before.path.clone(), before.id)))
+        })
+        .collect()
+}
+
+struct Change<'a> {
+    id: Uuid,
+    file: &'a inventory::File,
+    reset: bool,
+    reprobe: bool,
+    verify: bool,
+}
+
+fn storage_class(class: &str) -> &'static str {
+    match class {
+        "primary" => "primary",
+        "extra" => "extra",
+        "artwork" => "artwork",
+        _ => "sidecar",
+    }
 }
 
 async fn write_changes(
     conn: &mut PgConnection,
-    id: Uuid,
-    generation: i64,
+    library_id: Uuid,
+    path_id: Uuid,
     changes: &[Change<'_>],
-    probe_all: bool,
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO library_file AS old (id,library_id,path,class,asset,size_bytes,modified_ns,
-                stamp,revision,probe,object_key,companions)
-         SELECT id,$1,path,class,asset,size_bytes,modified_ns,stamp,decode(revision,'hex'),
-                CASE WHEN class IN ('primary','extra') THEN '{\"pending\":true}'::jsonb END,
-                object_key,companions
-         FROM jsonb_to_recordset($2) AS x(id uuid,path text,class text,asset text,size_bytes bigint,
-            modified_ns bigint,stamp text,revision text,object_key text,companions jsonb)
-         ON CONFLICT(id) DO UPDATE SET path=excluded.path,class=excluded.class,asset=excluded.asset,
-            size_bytes=excluded.size_bytes,modified_ns=excluded.modified_ns,stamp=excluded.stamp,
-            revision=excluded.revision,object_key=excluded.object_key,companions=excluded.companions,
-            probe=CASE WHEN old.stamp=excluded.stamp AND excluded.probe IS NOT NULL
-                           AND NOT coalesce(old.probe ? 'rescan_required',false)
-                       THEN coalesce(old.probe,excluded.probe) ELSE excluded.probe END,
-            sidecar=CASE WHEN old.stamp=excluded.stamp AND old.class=excluded.class THEN old.sidecar END,
-            issue=CASE WHEN old.class=excluded.class THEN old.issue END,
-            retired=false,missing_since=NULL"
-    ).bind(id).bind(Json(changes)).execute(&mut *conn).await?;
-    sqlx::query(
-        "WITH candidates AS (
-             SELECT f.id,f.path,f.class,x.force_probe,
-                 x.verify AND f.probe->'sample_decoded' IS NULL AND NOT coalesce(f.probe ? 'error',false) verify,
-                 coalesce(f.probe @> '{\"inspector\":2}',false) has_probe
-             FROM jsonb_to_recordset($3) AS x(id uuid,force_probe bool,verify bool)
-             JOIN library_file f ON f.id=x.id
-             WHERE f.class IN ('primary','extra','nfo','plexmatch')
-         ), work AS (
-             SELECT *, class IN ('primary','extra') AND (force_probe OR verify OR NOT has_probe) needs_probe
-             FROM candidates
-         )
-         INSERT INTO library_file_work AS old (file_id,library_id,generation,path,sidecar,parse_entry,
-                probe_required,probe,force_probe,verify,due)
-         SELECT id,$1,$2,path,class IN ('nfo','plexmatch'),class='primary',
-                needs_probe,needs_probe AND $4,force_probe,verify,
-                CASE WHEN class <> 'extra' OR (needs_probe AND $4) THEN now() END
-         FROM work
-         ON CONFLICT(file_id) DO UPDATE SET generation=excluded.generation,path=excluded.path,
-            sidecar=excluded.sidecar,parse_entry=excluded.parse_entry,
-            probe_required=excluded.probe_required OR old.probe_required,
-            probe=excluded.probe OR (old.probe AND old.due IS NOT NULL),
-            force_probe=excluded.force_probe OR old.force_probe,verify=excluded.verify OR old.verify,
-            due=coalesce(excluded.due,CASE WHEN old.probe THEN old.due END),attempts=0,error_code=NULL"
-    ).bind(id).bind(generation).bind(Json(changes)).bind(probe_all).execute(&mut *conn).await?;
-    if changes.iter().any(|file| file.class != "primary") {
-        let removed = sqlx::query(
-            "DELETE FROM library_entry e USING jsonb_to_recordset($1) AS x(id uuid,class text)
-             WHERE e.file_id=x.id AND x.class<>'primary'",
-        )
-        .bind(Json(changes))
-        .execute(&mut *conn)
-        .await?;
-        if removed.rows_affected() != 0 {
-            sqlx::query("UPDATE library SET scan_catalog_dirty=true WHERE id=$1")
-                .bind(id)
-                .execute(conn)
-                .await?;
+    // A row changing away from primary stops being a valid companion FK target.
+    let nonprimary: Vec<_> = changes
+        .iter()
+        .filter(|change| change.file.class != "primary")
+        .map(|change| change.id)
+        .collect();
+    if !nonprimary.is_empty() {
+        sqlx::query("UPDATE library_files SET primary_file_id=NULL WHERE primary_file_id=ANY($1)")
+            .bind(nonprimary)
+            .execute(&mut *conn)
+            .await?;
+    }
+    let reset: Vec<_> = changes
+        .iter()
+        .filter(|change| change.reset)
+        .map(|change| change.id)
+        .collect();
+    let reprobe: Vec<_> = changes
+        .iter()
+        .filter(|change| change.reprobe)
+        .map(|change| change.id)
+        .collect();
+    let mut query = QueryBuilder::<Postgres>::new("INSERT INTO library_files AS old
+        (id,library_id,library_path_id,path,size_bytes,modified_at,class,content_stamp,inspection_pending,verification_needed) ");
+    query.push_values(changes, |mut row, change| {
+        let f = change.file;
+        row.push_bind(change.id)
+            .push_bind(library_id)
+            .push_bind(path_id)
+            .push_bind(&f.path)
+            .push_bind(f.size_bytes)
+            .push_bind(inventory::modified_at(f.modified_ns))
+            .push_bind(storage_class(f.class))
+            .push_bind(&f.stamp)
+            .push_bind(matches!(f.class, "primary" | "extra" | "nfo" | "plexmatch"))
+            .push_bind(change.verify);
+    });
+    query.push(" ON CONFLICT(id) DO UPDATE SET path=excluded.path,size_bytes=excluded.size_bytes,
+        modified_at=excluded.modified_at,class=excluded.class,content_stamp=excluded.content_stamp,
+        status=CASE WHEN old.status='missing' OR old.content_stamp<>excluded.content_stamp THEN 'ok' ELSE old.status END,
+        inspection_pending=excluded.inspection_pending,
+        verification_needed=excluded.verification_needed OR (excluded.class IN ('primary','extra') AND old.verification_needed),
+        retry_count=0,rescan_needed=false,last_error=NULL,
+        primary_file_id=CASE WHEN excluded.class='primary' THEN NULL ELSE old.primary_file_id END");
+    query.build().execute(&mut *conn).await?;
+    if !reset.is_empty() {
+        sqlx::query("UPDATE library_files SET probed_at=NULL,container=NULL,duration_ms=NULL,status='ok' WHERE id=ANY($1)")
+            .bind(&reset).execute(&mut *conn).await?;
+        // A replacement can keep the file ID. Invalidate its analysis while the
+        // upsert still holds the same row lock as the Sonic result writer.
+        sqlx::query("DELETE FROM sonic_analysis WHERE file_id=ANY($1)")
+            .bind(&reset)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1)")
+            .bind(&reset)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM file_streams WHERE file_id=ANY($1)")
+            .bind(&reset)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM file_segments WHERE file_id=ANY($1)")
+            .bind(&reset)
+            .execute(&mut *conn)
+            .await?;
+    }
+    if !reprobe.is_empty() {
+        sqlx::query("UPDATE library_files SET probed_at=NULL WHERE id=ANY($1)")
+            .bind(reprobe)
+            .execute(&mut *conn)
+            .await?;
+    }
+    write_object_keys(conn, changes).await
+}
+
+async fn write_object_keys(conn: &mut PgConnection, changes: &[Change<'_>]) -> Result<()> {
+    use crate::keys::{Key, Scope};
+
+    let key = Key::lookup(Scope::File, "object_key")?;
+    let mut files = Vec::new();
+    let mut identities = Vec::new();
+    let mut clear = Vec::new();
+    for change in changes {
+        if let Some(identity) = &change.file.object_key {
+            key.parse(identity)?;
+            files.push(change.id);
+            identities.push(identity.as_str());
+        } else {
+            clear.push(change.id);
         }
     }
+    if !clear.is_empty() {
+        sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key=$2")
+            .bind(clear)
+            .bind(key.name())
+            .execute(&mut *conn)
+            .await?;
+    }
+    if !files.is_empty() {
+        sqlx::query(
+            "INSERT INTO library_files_details (file_id,key,value)
+            SELECT id,$3,value FROM unnest($1::uuid[],$2::text[]) AS data(id,value)
+            ON CONFLICT (file_id,key,ordinal) DO UPDATE SET value=excluded.value",
+        )
+        .bind(files)
+        .bind(identities)
+        .bind(key.name())
+        .execute(conn)
+        .await?;
+    }
     Ok(())
+}
+
+async fn write_companions(
+    conn: &mut PgConnection,
+    library: &Library,
+    path_id: Uuid,
+    changes: &[Change<'_>],
+    index: &companions::Index<'_>,
+) -> Result<()> {
+    use crate::keys::{Key, Scope};
+
+    let mut parents = Vec::new();
+    let mut paths = Vec::new();
+    let mut stamps = Vec::new();
+    let mut ordinals = Vec::new();
+    let mut languages = Vec::new();
+    let mut forced = Vec::new();
+    let mut defaults = Vec::new();
+    let mut codecs = Vec::new();
+    let mut subtitles = Vec::new();
+    let mut media = Vec::new();
+    for change in changes
+        .iter()
+        .filter(|c| matches!(c.file.class, "primary" | "extra"))
+    {
+        media.push(change.id);
+        for (ordinal, asset) in index
+            .for_media(library.kind, change.file, &mut Sha256::new())
+            .into_iter()
+            .enumerate()
+        {
+            let Some((class, _)) = inventory::classify(library.kind, Path::new(asset.path)) else {
+                continue;
+            };
+            parents.push(change.id);
+            paths.push(asset.path);
+            stamps.push(asset.stamp);
+            ordinals.push(ordinal as i32);
+            languages.push(asset.language());
+            forced.push(asset.forced());
+            defaults.push(asset.is_default());
+            subtitles.push(class == "subtitle");
+            codecs.push(
+                (class == "subtitle")
+                    .then(|| subtitle_codec(asset.path))
+                    .flatten(),
+            );
+        }
+    }
+    if media.is_empty() {
+        return Ok(());
+    }
+    let path_key = Key::lookup(Scope::File, "companion_path")?;
+    let stamp_key = Key::lookup(Scope::File, "companion_stamp")?;
+    for (path, stamp) in paths.iter().zip(&stamps) {
+        path_key.parse(path)?;
+        stamp_key.parse(stamp)?;
+    }
+    sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key IN ($2,$3)")
+        .bind(&media)
+        .bind(path_key.name())
+        .bind(stamp_key.name())
+        .execute(&mut *conn)
+        .await?;
+    if !parents.is_empty() {
+        sqlx::query(
+            "INSERT INTO library_files_details (file_id,key,ordinal,value)
+             SELECT a.id,detail.key,a.ordinal,detail.value
+             FROM unnest($2::uuid[],$3::text[],$4::text[],$5::integer[]) AS a(id,path,stamp,ordinal)
+             JOIN library_files f ON f.library_path_id=$1 AND f.path=a.path AND f.content_stamp=a.stamp
+                AND f.class IN ('sidecar','artwork') AND f.status<>'missing'
+             CROSS JOIN LATERAL (VALUES ($6::text,a.path),($7::text,a.stamp)) AS detail(key,value)",
+        )
+        .bind(path_id)
+        .bind(&parents)
+        .bind(&paths)
+        .bind(&stamps)
+        .bind(&ordinals)
+        .bind(path_key.name())
+        .bind(stamp_key.name())
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE library_files f SET primary_file_id=NULL
+         WHERE f.library_path_id=$1 AND f.primary_file_id=ANY($2)
+           AND NOT EXISTS (SELECT FROM library_files_details d
+                           WHERE d.file_id=f.primary_file_id AND d.key='companion_path' AND d.value=f.path)",
+    )
+    .bind(path_id)
+    .bind(&media)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("WITH selected AS (
+        SELECT DISTINCT ON (d.value) d.value path,d.file_id FROM library_files_details d
+        JOIN library_files p ON p.id=d.file_id AND p.class='primary' AND p.status<>'missing'
+        WHERE d.file_id=ANY($2) AND d.key='companion_path' ORDER BY d.value,d.file_id
+        ) UPDATE library_files f SET primary_file_id=selected.file_id FROM selected
+        WHERE f.library_path_id=$1 AND f.path=selected.path AND f.status<>'missing'
+          AND f.class IN ('sidecar','artwork') AND (f.primary_file_id IS NULL OR f.primary_file_id=ANY($2)
+             OR EXISTS(SELECT FROM library_files p WHERE p.id=f.primary_file_id AND p.status='missing'))")
+        .bind(path_id).bind(&media).execute(&mut *conn).await?;
+    sqlx::query("WITH assets AS (SELECT * FROM unnest($2::uuid[],$3::text[],$4::bool[]) AS a(id,path,subtitle))
+        DELETE FROM file_streams s WHERE s.file_id=ANY($1) AND s.source='sidecar'
+           AND NOT EXISTS (SELECT FROM assets a JOIN library_files_details d
+               ON d.file_id=a.id AND d.key='companion_path' AND d.value=a.path
+               WHERE a.id=s.file_id AND a.path=s.external_path AND a.subtitle)")
+        .bind(&media).bind(&parents).bind(&paths).bind(&subtitles).execute(&mut *conn).await?;
+    sqlx::query("INSERT INTO file_streams (file_id,kind,source,external_path,language,is_forced,is_default,codec)
+        SELECT DISTINCT a.id,'subtitle','sidecar',a.path,a.language,a.forced,a.is_default,a.codec
+        FROM unnest($2::uuid[],$3::text[],$4::text[],$5::bool[],$6::bool[],$7::bool[],$8::text[],$9::text[])
+            AS a(id,path,language,forced,subtitle,is_default,codec,stamp)
+        JOIN library_files f ON f.library_path_id=$1 AND f.path=a.path AND f.content_stamp=a.stamp
+            AND f.status<>'missing' AND f.class='sidecar'
+        WHERE a.subtitle ON CONFLICT (file_id,source,stream_index,external_path) DO UPDATE SET
+            language=excluded.language,is_forced=excluded.is_forced,is_default=excluded.is_default,codec=excluded.codec")
+        .bind(path_id).bind(parents).bind(paths).bind(languages).bind(forced).bind(subtitles)
+        .bind(defaults).bind(codecs).bind(stamps).execute(conn).await?;
+    Ok(())
+}
+
+fn subtitle_codec(path: &str) -> Option<&'static str> {
+    match Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "srt" => Some("subrip"),
+        "vtt" => Some("webvtt"),
+        "ass" | "ssa" => Some("ass"),
+        "idx" => Some("dvd_subtitle"),
+        "sup" => Some("hdmv_pgs_subtitle"),
+        "smi" => Some("sami"),
+        "ttml" => Some("ttml"),
+        _ => None,
+    }
 }
 
 impl Report {
+    fn changed(&self) -> usize {
+        self.updated + self.restored + self.moved + self.replaced
+    }
+
     async fn refresh(&mut self, conn: &mut PgConnection, id: Uuid) -> Result<()> {
-        (
-            self.identified, self.needs_review, self.invalid_media, self.invalid_sidecars, self.pending_probes,
-        ) = sqlx::query_as::<_, (i64,i64,i64,i64,i64)>(
-            "SELECT count(e.file_id), count(*) FILTER(WHERE f.class='primary' AND e.file_id IS NULL AND f.issue IS NOT NULL),
-                    count(*) FILTER(WHERE f.probe ? 'error'),
-                    count(*) FILTER(WHERE f.issue='invalid_sidecar'),
-                    count(*) FILTER(WHERE f.probe @> '{\"pending\":true}')
-             FROM library_file f LEFT JOIN library_entry e ON e.file_id=f.id
-             WHERE f.library_id=$1 AND NOT f.retired AND f.missing_since IS NULL"
-        ).bind(id).fetch_one(&mut *conn).await.map(|(a,b,c,d,e)| (a as usize,b as usize,c as usize,d as usize,e as usize))?;
-        let (pending, failed): (i64, i64) = sqlx::query_as(
-            "SELECT count(*) FILTER(WHERE due IS NOT NULL),
-                    count(*) FILTER(WHERE due IS NULL AND error_code IS NOT NULL)
-             FROM library_file_work WHERE library_id=$1",
-        )
-        .bind(id)
-        .fetch_one(conn)
-        .await?;
-        self.processing_pending = pending as usize;
+        let (identified,needs_review,invalid_media,invalid_sidecars,pending,failed,queued): (i64,i64,i64,i64,i64,i64,i64) = sqlx::query_as(
+            "SELECT count(*) FILTER(WHERE f.class='primary' AND EXISTS(SELECT FROM entity_files e WHERE e.file_id=f.id)),
+                count(*) FILTER(WHERE f.class='primary' AND f.last_error IS NOT NULL AND NOT EXISTS(SELECT FROM entity_files e WHERE e.file_id=f.id)),
+                count(*) FILTER(WHERE f.class IN ('primary','extra') AND f.status='error' AND f.probed_at IS NOT NULL),
+                count(*) FILTER(WHERE f.last_error='invalid_sidecar'),
+                count(*) FILTER(WHERE f.class IN ('primary','extra') AND f.probed_at IS NULL AND NOT f.rescan_needed),
+                count(*) FILTER(WHERE f.rescan_needed OR (f.status='error' AND NOT f.inspection_pending)),
+                count(*) FILTER(WHERE f.inspection_pending OR f.verification_needed)
+            FROM library_files f JOIN library_paths p ON p.id=f.library_path_id WHERE p.library_id=$1 AND f.status<>'missing'",
+        ).bind(id).fetch_one(conn).await?;
+        self.identified = identified as usize;
+        self.needs_review = needs_review as usize;
+        self.invalid_media = invalid_media as usize;
+        self.invalid_sidecars = invalid_sidecars as usize;
+        self.pending_probes = pending as usize;
         self.processing_failed = failed as usize;
+        self.processing_pending = queued as usize;
         Ok(())
     }
-}
-
-async fn save_report(
-    conn: &mut PgConnection,
-    id: Uuid,
-    run_id: i64,
-    report: &Report,
-) -> Result<()> {
-    sqlx::query("UPDATE scan_run SET stage='completed',finished_at=coalesce(finished_at,clock_timestamp()),report=$2 WHERE id=$1")
-        .bind(run_id).bind(Json(report)).execute(&mut *conn).await?;
-    sqlx::query("UPDATE library SET scanned_at=(SELECT finished_at FROM scan_run WHERE id=$3),last_report=$2 WHERE id=$1")
-        .bind(id).bind(Json(report)).bind(run_id).execute(conn).await?;
-    Ok(())
 }
