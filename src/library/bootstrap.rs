@@ -442,14 +442,15 @@ mod tests {
 
     #[tokio::test]
     async fn only_retry_temporary_outages_and_allow_cancellation() {
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
         for kind in [
             ErrorKind::WouldBlock,
             ErrorKind::PermissionDenied,
             ErrorKind::NotFound,
         ] {
+            // Cancel during the read, so only a retry can notice it.
+            let cancelled = CancellationToken::new();
             let result = reconnect(&cancelled, || async {
+                cancelled.cancel();
                 Err::<(), _>(Error::from(kind)).context("read remote directory")
             })
             .await;

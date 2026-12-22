@@ -229,6 +229,7 @@ mod tests {
             to_value(album).unwrap(),
             json!({
                 "mode": "album", "gain_db": -20.0 * 2.0_f64.log10(),
+                "gain_source": "replay_gain", "peak_limited": true,
                 "track": {"replay_gain_db": 4.5, "r128_gain_db": -6.0, "peak": 1.25},
                 "album": {"replay_gain_db": 8.0, "r128_gain_db": -8.0, "peak": 2.0}
             })

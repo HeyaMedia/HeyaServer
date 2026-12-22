@@ -185,7 +185,7 @@ async fn removed_mounts(service: &Service, db: &PgPool, folder: &Path, movie: &P
             .as_array()
             .unwrap()
             .iter()
-            .all(|file| file["probe"] == json!({"pending": true}))
+            .all(|file| file["probed_at"].is_null())
     );
     assert_eq!(
         library(service, &["items", "foreign"])
@@ -205,7 +205,8 @@ async fn removed_mounts(service: &Service, db: &PgPool, folder: &Path, movie: &P
     );
 
     for (probes, pending, changed, field) in [
-        (1, 1, 1, "updated"),
+        // A file that still waits for its probe is checked again too.
+        (1, 1, 2, "updated"),
         (1, 0, 1, "updated"),
         (0, 0, 2, "unchanged"),
     ] {
