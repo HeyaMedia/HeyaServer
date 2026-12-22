@@ -1,3 +1,5 @@
+use regex::Captures;
+
 use super::{Entry, Ids, LazyLock, Path, Regex, dated, name, pattern, stem};
 
 static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
@@ -69,6 +71,207 @@ fn numbers(text: &str) -> Option<Vec<i32>> {
     (!result.is_empty()).then_some(result)
 }
 
+static ALSO_ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^ - ([0-9]{3,4})\b"));
+
+// Read the season and episode numbers of an SxxEyy or NxNN token.
+fn seasoned(c: &Captures<'_>, file: &str, anime: bool, entry: &mut Entry) -> Option<usize> {
+    let token = c.get(0)?;
+    entry.season = Some(c.get(1).or_else(|| c.get(2))?.as_str().parse().ok()?);
+    entry.episodes = numbers(&c[3])?;
+    if anime {
+        entry.absolute = ALSO_ABSOLUTE
+            .captures(&file[token.end()..])
+            .and_then(|n| n[1].parse().ok());
+    }
+    Some(token.start())
+}
+
+/// The number of a `Season N` directory.
+pub(super) fn season_folder(path: &Path) -> Option<i32> {
+    static FOLDER: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"(?i)^season[ ._-]*([0-9]{1,2})(?: *\((?:19|20)[0-9]{2}\))?$"));
+    FOLDER.captures(name(path))?[1].parse().ok()
+}
+
+// Words that mark a file as something other than a regular episode.
+fn special(text: &str) -> bool {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?i)\b(?:ova|oad|ona|specials?|ncop|nced|trailer|teaser|preview|movie|film|extra|sample|part|vol|volume|disc|cd|chapter|recap)\b",
+        )
+    });
+    static CODE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\b(?:OP|ED|SP|PV|CM)[0-9]*\b"));
+    WORD.is_match(text) || CODE.is_match(text)
+}
+
+// Names without a plain SxxEyy, NxNN or anime `Title - 05` form. A wrong
+// episode is worse than an unrecognized file, so each rule matches the whole
+// name. Returns the part of the name that can hold the series title.
+fn loose(path: &Path, anime: bool, entry: &mut Entry) -> Option<String> {
+    // What may follow an episode number: an episode title or release tags.
+    const TAIL: &str = r"(?: - (?P<title>[^0-9].*)| (?:[0-9]{3,4}p|web|webrip|bluray|bdrip|hdtv|dvdrip|remux|x26[45]|h26[45]|hevc|aac|flac|10bit|8bit|multi|proper|repack)\b.*)?$";
+    static VERSIONED: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?i)(?:^|[ ._-])(?:s([0-9]{1,3}|(?:19|20)[0-9]{2})[ ._-]*e|([0-9]{1,2})x)([0-9]{1,4}(?:(?:-[ex]?|[ex])[0-9]{1,4})*)(?:v[0-9]{1,2})?\b",
+        )
+    });
+    static TOKEN: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"(?i)s[0-9]{1,4}[ ._-]*e[0-9]|(?:^|[ ._-])[0-9]{1,2}x[0-9]"));
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?:19|20)[0-9]{2}[ ._-][0-9]{1,2}[ ._-][0-9]{1,2}|[0-9]{1,2}[ ._-][0-9]{1,2}[ ._-](?:19|20)[0-9]{2}",
+        )
+    });
+    static TAG: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s*(?:\[[^\]]*\]|\([^)]*\))\s*$"));
+    static SPELLED: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?i)^(?:(?P<series>.+?)(?: -)? )?season (?P<season>[0-9]{1,2}),?(?: -)? episode (?P<number>[0-9]{1,3})(?:v[0-9]{1,2})?(?P<rest> .*)?$",
+        )
+    });
+    static MARKED: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(&format!(
+            r"(?i)^(?:(?P<series>.+?)(?: -)? )?(?:(?:episode|ep)\.? ?(?P<number>[0-9]{{1,3}})|e(?P<short>[0-9]{{2,3}}))(?:v[0-9]{{1,2}})?{TAIL}"
+        ))
+    });
+    static LEADING: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"^(?P<number>[0-9]{1,2})(?:v[0-9]{1,2})?(?:(?: - |\. )(?P<title>[^0-9].*))?$")
+    });
+    static DASHED: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(&format!(
+            r"(?i)^(?P<series>.+?) - (?P<number>[0-9]{{1,3}})(?:v[0-9]{{1,2}})?{TAIL}"
+        ))
+    });
+    static SPACED: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(&format!(
+            r"(?i)^(?P<series>.+?) (?P<number>[0-9]{{1,3}})(?:v[0-9]{{1,2}})?{TAIL}"
+        ))
+    });
+    static EXTRA_TITLE: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r"(?i)^(?:ova|oad|ona|special|ncop|nced|trailer|teaser|preview|sample|extra|recap)$",
+        )
+    });
+    static SEASON_HINT: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"(?i)\bs[0-9]{1,2}\b|\bseason\b|\b[0-9]+(?:st|nd|rd|th)\b"));
+    static DASHED_END: LazyLock<Regex> = LazyLock::new(|| pattern(r" -(?: [0-9]+)?$"));
+
+    let mut file = GROUP.replace(stem(path), "").into_owned();
+    if !file.contains(' ') {
+        file = file.replace('_', " ");
+    }
+    let mut file = file.trim();
+    if let Some(c) = VERSIONED.captures(file) {
+        let start = seasoned(&c, file, anime, entry)?;
+        return Some(file[..start].to_owned());
+    }
+    if TOKEN.is_match(file) || DATE.is_match(file) {
+        return None;
+    }
+    let mut tags = String::new();
+    while let Some(tag) = TAG.find(file) {
+        tags.push_str(tag.as_str());
+        file = &file[..tag.start()];
+    }
+    let folder = path.parent().and_then(season_folder);
+    // Dots separate words only in a name without spaces. They stay in place
+    // for bare numbers, where they can belong to a channel count or codec.
+    let words = if file.contains(' ') {
+        file.to_owned()
+    } else {
+        file.replace('.', " ")
+    };
+
+    if let Some(c) = SPELLED.captures(&words) {
+        let series = c.name("series").map_or("", |m| m.as_str());
+        let season = c["season"].parse().ok()?;
+        let rest = c.name("rest").map_or("", |m| m.as_str()).trim_start();
+        let lower = rest.to_ascii_lowercase();
+        let more = lower
+            .trim_start_matches(['-', ' '])
+            .starts_with(|c: char| c.is_ascii_digit())
+            || ["&", "+", "and ", "to "]
+                .iter()
+                .any(|word| lower.starts_with(word));
+        if more || folder.is_some_and(|n| n != season) || special(series) || special(&tags) {
+            return None;
+        }
+        entry.season = Some(season);
+        entry.episodes = vec![c["number"].parse().ok()?];
+        return Some(series.to_owned());
+    }
+
+    let marked = MARKED.captures(&words);
+    let (c, explicit) = if let Some(c) = marked {
+        (c, true)
+    } else if let Some(c) = LEADING.captures(file) {
+        folder?;
+        (c, false)
+    } else {
+        (
+            DASHED.captures(file).or_else(|| SPACED.captures(file))?,
+            false,
+        )
+    };
+    let digits = c.name("number").or_else(|| c.name("short"))?.as_str();
+    let number: i32 = digits.parse().ok()?;
+    let series = c.name("series").map_or("", |m| m.as_str());
+    let title = c.name("title").map_or("", |m| m.as_str());
+    let show = super::series_folder(path).map(|folder| dated(folder).0);
+    if number == 0
+        || matches!(number, 264 | 265 | 266 | 480 | 576 | 720)
+        || special(series)
+        || special(&tags)
+        || EXTRA_TITLE.is_match(title)
+        || SEASON_HINT.is_match(series)
+        || DASHED_END.is_match(series)
+    {
+        return None;
+    }
+    let confirmed = show.is_some_and(|show| super::equal_title(show, series));
+    let leading = c.name("series").is_none() && !explicit;
+    if leading {
+        // `24 - Pilot` under the series `24` starts with the title.
+        let above = path.parent().and_then(Path::parent).map(name)?;
+        let prefix: String = above.chars().take_while(char::is_ascii_digit).collect();
+        if prefix.parse() == Ok(number) {
+            return None;
+        }
+    }
+    // A number after only a space can belong to the title, such as `Ben 10`.
+    let dashed = file[..c.name("number").map_or(0, |m| m.start())].ends_with(" - ");
+    if !explicit && !leading && !dashed {
+        let padded = digits.len() == 2 && digits.starts_with('0');
+        let whole = format!("{series} {digits}");
+        if !(padded || digits.len() > 1 && confirmed)
+            || show.is_some_and(|show| super::equal_title(show, &whole))
+        {
+            return None;
+        }
+    }
+    if !leading && !dashed && series.ends_with(|c: char| c.is_ascii_digit()) && !confirmed {
+        return None;
+    }
+    match folder {
+        Some(season) if explicit || leading || !anime => {
+            if !explicit && digits.len() > 2 {
+                return None;
+            }
+            entry.season = Some(season);
+            entry.episodes = vec![number];
+        }
+        // In a later season of an anime, a trailing number can count from the
+        // start of the season or of the series.
+        None | Some(1) if anime => {
+            if show.is_some_and(|show| SEASON_HINT.is_match(show)) {
+                return None;
+            }
+            entry.absolute = Some(number);
+        }
+        _ => return None,
+    }
+    Some(series.to_owned())
+}
+
 pub fn episode(path: &Path, anime: bool) -> Option<(Entry, String, Option<i32>)> {
     static SEASON: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
@@ -77,30 +280,21 @@ pub fn episode(path: &Path, anime: bool) -> Option<(Entry, String, Option<i32>)>
     });
     static ABSOLUTE: LazyLock<Regex> =
         LazyLock::new(|| pattern(r"(?i)^(.+?)\s+-\s+([0-9]{1,4})(?:v[0-9]+)?\b"));
-    static ALSO_ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^ - ([0-9]{3,4})\b"));
     let file = stem(path);
     let mut entry = Entry {
         ids: path_ids(path),
         ..Default::default()
     };
     let raw = if let Some(c) = SEASON.captures(file) {
-        let token = c.get(0)?;
-        entry.season = Some(c.get(1).or_else(|| c.get(2))?.as_str().parse().ok()?);
-        entry.episodes = numbers(&c[3])?;
-        if anime {
-            entry.absolute = ALSO_ABSOLUTE
-                .captures(&file[token.end()..])
-                .and_then(|n| n[1].parse().ok());
-        }
-        &file[..token.start()]
-    } else if anime {
-        let c = ABSOLUTE.captures(file)?;
+        let start = seasoned(&c, file, anime, &mut entry)?;
+        file[..start].to_owned()
+    } else if let Some(c) = anime.then(|| ABSOLUTE.captures(file)).flatten() {
         entry.absolute = Some(c[2].parse().ok()?);
-        c.get(1)?.as_str()
+        c.get(1)?.as_str().to_owned()
     } else {
-        return None;
+        loose(path, anime, &mut entry)?
     };
-    let (series, year) = dated(raw);
+    let (series, year) = dated(&raw);
     let file_title = clean(series);
     entry.title = file_title.clone();
     entry.year = year;

@@ -340,6 +340,27 @@ fn episode_hints(entry: &Entry, hints: &Hints) -> Result<(), &'static str> {
     Ok(())
 }
 
+// A valid episode sidecar can identify a file whose name carries no episode
+// number. The series title still comes from the folder.
+fn sidecar_episode(path: &Path, sidecars: &Sidecars) -> Option<Entry> {
+    let hints = lookup(sidecars, &path.with_extension("nfo"))?;
+    let season = hints.season.filter(|n| *n >= 0)?;
+    let (title, year) = dated(series_folder(path)?);
+    let entry = Entry {
+        title: video::clean(title),
+        year,
+        season: Some(season),
+        episodes: hints.episodes.clone(),
+        ids: video::path_ids(path),
+        ..Default::default()
+    };
+    let folder = path.parent().and_then(video::season_folder);
+    (folder.is_none_or(|n| n == season)
+        && entry.episodes.iter().all(|n| *n >= 0)
+        && episode_hints(&entry, hints).is_ok())
+    .then_some(entry)
+}
+
 fn apply_music(
     entry: &mut Entry,
     path_entry: Option<&Entry>,
@@ -435,12 +456,12 @@ pub fn identify(
     let mut file_series = None;
     let mut entry = match kind {
         Kind::Movies => video::movie(path),
-        Kind::Anime | Kind::Tv => {
-            video::episode(path, kind == Kind::Anime).map(|(entry, title, year)| {
+        Kind::Anime | Kind::Tv => video::episode(path, kind == Kind::Anime)
+            .map(|(entry, title, year)| {
                 file_series = Some((title, year));
                 entry
             })
-        }
+            .or_else(|| sidecar_episode(path, sidecars)),
         Kind::Music => probe
             .and_then(music::embedded)
             .or_else(|| music::track(path))

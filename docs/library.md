@@ -266,6 +266,35 @@ The hourly cleanup removes any folder that a request recreated.
 Item IDs inside playlists, named lists and the play queue stay. Reads hide members that no longer resolve.
 The command prints the counts as JSON. The audit log records the removal without an actor.
 
+### Episode names
+
+The scanner reads episode numbers from TV and anime filenames. A name that matches no rule stays `unrecognized_name`.
+
+| Name | Where it counts | Result |
+| --- | --- | --- |
+| `S01E05`, `S01 E05`, `1x05`, `S01E05v2` | Any TV or anime library | Season and episode |
+| `Show Season 1 Episode 3` | Any TV or anime library | Season and episode |
+| `Title - 05` | Anime library | Absolute number |
+| `Title - 05` | `Season N` folder in a TV library | Season and episode |
+| `Show E05`, `Episode 5` | `Season N` folder | Season and episode |
+| `Show E05`, `Episode 5` | Anime library without a season folder | Absolute number |
+| `Show 05` | `Season N` folder in a TV library | Season and episode |
+| `05`, `05 - Title`, `05. Title` | `Season N` folder | Season and episode |
+| `[Group] Title 05`, `[Group]_Title_-_05` | Anime library without a season folder, or in `Season 1` | Absolute number |
+
+Bare numbers follow stricter rules than marked numbers:
+
+- A number after only a space needs a leading zero, such as `05`. Otherwise the series folder must match the preceding words.
+- In a `Season N` folder of a TV library, a bare number has at most two digits.
+- The scanner rejects `264`, `265`, `266`, `480`, `576`, `720`, years, and dates.
+- It rejects names that mark specials, trailers, samples, parts, or volumes.
+
+The scanner does not read `103` as season 1, episode 3. It does not match daily episodes by air date.
+An anime name such as `Title - 2026.12.20` still reads as absolute number 2026.
+
+An episode NFO can identify a file that matches no rule. It needs a season, an episode number, and a series folder.
+Its season must agree with a `Season N` folder. Its show title must agree with the series folder.
+
 ### Adjacent files
 
 The inventory includes lyrics, images, NFO documents, Plex match files, subtitles, and video indexes.
