@@ -747,7 +747,7 @@ impl Source {
     fn compact(&self) -> Value {
         let streams:Vec<_>=self.probe["streams"].as_array().into_iter().flatten().filter_map(|s|{
             if !matches!(s["codec_type"].as_str(),Some("video"|"audio"|"subtitle")) {return None;}
-            Some(json!({"codec_type":s["codec_type"],"codec_name":s["codec_name"],"height":s["height"],
+            Some(json!({"codec_type":s["codec_type"],"codec_name":s["codec_name"],"width":s["width"],"height":s["height"],
               "channels":s["channels"],"channel_layout":s["channel_layout"],"tags":{"language":s["tags"]["language"],"title":s["tags"]["title"]},
               "disposition":{"attached_pic":s["disposition"]["attached_pic"]}}))
         }).collect();
