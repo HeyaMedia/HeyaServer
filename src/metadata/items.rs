@@ -464,14 +464,15 @@ pub(super) async fn submit(
 ) -> Result<(usize, usize)> {
     let mut submitted = 0;
     let mut finished = 0;
-    let mut due = Job::due(pool, &["pending"], 16).await?;
+    let mut due = Job::due(pool, &["pending"], 32).await?;
     let in_flight: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM (
-        SELECT FROM entity_metadata WHERE match_state='pending' LIMIT 48) active",
+        SELECT FROM entity_metadata WHERE match_state='pending' LIMIT 90) active",
     )
     .fetch_one(pool)
     .await?;
-    let budget = (16 - due.len() as i64).min(48 - in_flight);
+    // The service holds at most 100 open requests for one client.
+    let budget = (32 - due.len() as i64).min(90 - in_flight);
     if budget > 0 {
         due.extend(Job::due(pool, &["queued"], budget).await?);
     }
