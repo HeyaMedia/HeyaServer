@@ -77,11 +77,7 @@ pub(super) async fn read(
     if let Some(stored) = song.stored {
         return Ok(ready(scale(&stored)));
     }
-    let path = storage::dir("waveforms/v1").join(format!(
-        "{}-{}",
-        song.file_id,
-        hex::encode(&crate::account::digest(&song.stamp)[..8])
-    ));
+    let path = cache(song.file_id, &song.stamp);
     if let Ok(peaks) = tokio::fs::read(&path).await {
         return Ok(ready(peaks));
     }
@@ -103,6 +99,92 @@ pub(super) async fn read(
         }),
     )
         .into_response())
+}
+
+/// Where a song is audible, for a player that overlaps songs. A missing value
+/// means that nothing has read that part of the song.
+#[derive(Default, Serialize, JsonSchema)]
+pub(in crate::http) struct Audible {
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+}
+
+/// The most silence or fade a player may leave out at either end.
+const TRIM: i64 = 15_000;
+/// A song has ended when it stays this far under its loudest part, -34 dB.
+const ENDED: f32 = 0.02;
+
+/// The audible part of a song, from the shape that the seek bar shows. Sonic
+/// analysis also states where the sound starts and stops, at -60 dBFS.
+pub(in crate::http) async fn audible(
+    pool: &PgPool,
+    file_id: Uuid,
+    stamp: &str,
+    duration_ms: i64,
+) -> sqlx::Result<Audible> {
+    if duration_ms <= 0 {
+        return Ok(Audible::default());
+    }
+    let analyzed: Option<(i64, i64, i64, Vec<f32>)> = sqlx::query_as(
+        "SELECT analyzed_ms,active_start_ms,active_end_ms,waveform_summary FROM sonic_analysis
+         WHERE file_id=$1 AND analyzed_ms IS NOT NULL AND active_start_ms IS NOT NULL
+           AND active_end_ms IS NOT NULL AND cardinality(waveform_summary)>0",
+    )
+    .bind(file_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((analyzed, start, stop, shape)) = analyzed {
+        // Analysis keeps the loudest 10 ms of equal parts, and reads at most
+        // ten minutes.
+        let part = analyzed.div_euclid(10).max(1).unsigned_abs().div_ceil(256) * 10;
+        let whole = analyzed >= duration_ms - 2000;
+        return Ok(Audible {
+            start_ms: Some(start.min(TRIM)),
+            end_ms: whole
+                .then(|| last_loud(&shape, part as i64))
+                .flatten()
+                .map(|end| {
+                    end.min(stop)
+                        .clamp((duration_ms - TRIM).max(0), duration_ms)
+                }),
+        });
+    }
+    // A song without analysis has a shape once its seek bar was shown.
+    let Ok(peaks) = tokio::fs::read(cache(file_id, stamp)).await else {
+        return Ok(Audible::default());
+    };
+    if peaks.is_empty() || duration_ms > LONGEST as i64 * 1000 {
+        return Ok(Audible::default());
+    }
+    let shape: Vec<f32> = peaks.iter().map(|&peak| f32::from(peak)).collect();
+    let at = |index: usize| index as i64 * duration_ms / shape.len() as i64;
+    Ok(Audible {
+        start_ms: peaks
+            .iter()
+            .position(|&peak| peak > 0)
+            .map(|first| at(first).min(TRIM)),
+        end_ms: shape
+            .iter()
+            .rposition(|&peak| peak >= ENDED * 255.0)
+            .map(|last| at(last + 1).max((duration_ms - TRIM).max(0))),
+    })
+}
+
+/// The end of the last part that reaches [`ENDED`].
+fn last_loud(shape: &[f32], part_ms: i64) -> Option<i64> {
+    let loudest = shape.iter().copied().fold(0., f32::max);
+    shape
+        .iter()
+        .rposition(|&level| loudest > 0. && level >= loudest * ENDED)
+        .map(|last| (last as i64 + 1) * part_ms)
+}
+
+fn cache(file_id: Uuid, stamp: &str) -> PathBuf {
+    storage::dir("waveforms/v1").join(format!(
+        "{}-{}",
+        file_id,
+        hex::encode(&crate::account::digest(stamp)[..8])
+    ))
 }
 
 fn ready(peaks: Vec<u8>) -> axum::response::Response {

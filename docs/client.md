@@ -130,6 +130,12 @@ Treat that URL as a secret.
 
 ### Waveform for the seek bar
 
+`POST /v1/play/audio` states where a track is audible in `audible.start_ms` and
+`audible.end_ms`, for a player that crossfades. The end is the last part within
+34 dB of the loudest part. Neither value leaves out more than 15 seconds. The
+values come from sonic analysis, or else from a stored waveform. A value is null
+when neither has read that part, and for audiobook chapters.
+
 `GET /v1/items/{id}/waveform` returns the loudness shape of a track.
 
 | Field | Content |

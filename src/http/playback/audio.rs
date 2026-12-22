@@ -4,7 +4,8 @@ use super::encoded;
 use super::*;
 use crate::http::{
     client::{
-        Item, audio_item, audio_label, copy_files, picked_file, preferred_file, reading::Chapter,
+        Audible, Item, audible, audio_item, audio_label, copy_files, picked_file, preferred_file,
+        reading::Chapter,
     },
     profile::playback_queue,
 };
@@ -103,6 +104,8 @@ struct AudioPlay {
     quality: AudioQuality,
     loudness: loudness::Loudness,
     gapless: loudness::Gapless,
+    /// Where a track is audible. Chapters have no values.
+    audible: Audible,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -732,7 +735,18 @@ async fn issue(
     }
     let file_id = candidate.file_id;
     let owner = candidate.owner;
+    let stamp = candidate.source.file.stamp.clone();
+    // Analysis reads the first audio stream. Its times do not fit another mix.
+    let one_mix = candidate.source.probe["streams"]
+        .as_array()
+        .is_some_and(|s| s.iter().filter(|s| s["codec_type"] == "audio").count() == 1);
     let prepared = prepare(pool, file_id, candidate.source, &req.profile).await?;
+    let audible = if chapter.is_none() && one_mix {
+        let length = i64::try_from(prepared.plan.duration_ms).unwrap_or_default();
+        audible(pool, file_id, &stamp, length).await?
+    } else {
+        Audible::default()
+    };
     let duration = chapter
         .as_ref()
         .and_then(|c| c.duration_ms)
@@ -785,6 +799,7 @@ async fn issue(
             quality,
             loudness,
             gapless,
+            audible,
         }),
     ))
 }
