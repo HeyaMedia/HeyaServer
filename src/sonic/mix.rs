@@ -74,9 +74,7 @@ fn complete(log: &[u8], duration: f64) -> bool {
             .parse::<u64>()
             .ok()
     });
-    duration.is_finite()
-        && duration > 0.0
-        && microseconds.is_some_and(|us| (duration - us as f64 / 1_000_000.0).abs() <= 0.1)
+    microseconds.is_some_and(|us| super::reached(us as f64 / 1_000_000.0, duration))
 }
 
 /// Only publish a complete measurement from a successful decoder. A missing
@@ -96,7 +94,7 @@ pub(super) async fn measure(
         // full duration here, even for works longer than its ten-minute sample.
         meter.args([
             "-max_error_rate",
-            "0.001",
+            super::DAMAGED,
             "-progress",
             "pipe:2",
             "-stats_period",

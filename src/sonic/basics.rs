@@ -80,7 +80,7 @@ pub(crate) async fn prepare(
         }
     }
     if !levels && result.fingerprint.is_none() {
-        result.fingerprint = Some(fingerprint(&input).await?);
+        result.fingerprint = Some(fingerprint(&input, row.duration_ms).await?);
     }
     let current = source.checked(&mut *conn, Purpose::Playback).await?;
     ensure!(current.target() == file.target(), "source changed");
@@ -115,8 +115,8 @@ pub(crate) struct Measurement {
     pub(super) fingerprint: Option<Vec<u8>>,
 }
 
-/// As in the full Sonic pass, tolerate a damaged trailing packet only if
-/// FFmpeg reaches the expected duration with a low decode error rate.
+/// As in the full Sonic pass, tolerate damaged packets only if FFmpeg reaches
+/// the expected duration with a low decode error rate.
 async fn recover(input: &MediaInput, duration_ms: Option<i64>) -> Result<mix::Meter> {
     let ms = duration_ms
         .filter(|ms| *ms > 0)
@@ -126,14 +126,35 @@ async fn recover(input: &MediaInput, duration_ms: Option<i64>) -> Result<mix::Me
         .context("loudness measurement failed")
 }
 
-async fn fingerprint(input: &MediaInput) -> Result<Vec<u8>> {
+const PRINTED: f64 = 120.0;
+
+/// Damaged packets are skipped only if the rest has about the whole length.
+async fn fingerprint(input: &MediaInput, duration_ms: Option<i64>) -> Result<Vec<u8>> {
+    let mut bytes = opening(input, false).await?;
+    if bytes.is_none()
+        && let Some(ms) = duration_ms
+    {
+        let wanted = (ms as f64 / 1000.0).min(PRINTED);
+        bytes = opening(input, true)
+            .await?
+            .filter(|pcm| super::reached(pcm.len() as f64 / 32_000.0, wanted));
+    }
+    print(bytes.context("audio decode failed")?).await
+}
+
+/// The first two minutes as 16 kHz mono samples.
+async fn opening(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
     let mut ffmpeg = Command::new("ffmpeg");
+    if recover {
+        ffmpeg.args(["-max_error_rate", super::DAMAGED]);
+    } else {
+        ffmpeg.arg("-xerror");
+    }
     ffmpeg
         .args([
             "-nostdin",
             "-v",
             "error",
-            "-xerror",
             "-protocol_whitelist",
             input.protocols(),
             "-format_whitelist",
@@ -147,10 +168,7 @@ async fn fingerprint(input: &MediaInput) -> Result<Vec<u8>> {
             "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-t", "120", "-f", "s16le",
             "pipe:1",
         ]);
-    let bytes = probe::output(ffmpeg, 4 << 20)
-        .await?
-        .context("audio decode failed")?;
-    print(bytes).await
+    probe::output(ffmpeg, 4 << 20).await
 }
 
 async fn print(bytes: Vec<u8>) -> Result<Vec<u8>> {

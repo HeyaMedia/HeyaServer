@@ -112,10 +112,20 @@ struct Profile {
     meter: Option<mix::Meter>,
 }
 
+/// The share of damaged packets that a song may lose. A player skips them too.
+const DAMAGED: &str = "0.01";
+
+/// Whether a decode that skipped damaged packets reached about the whole length.
+fn reached(seconds: f64, duration: f64) -> bool {
+    duration.is_finite()
+        && duration > 0.0
+        && (seconds - duration).abs() <= (duration * 0.005).max(0.5)
+}
+
 async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
     let mut ffmpeg = Process::new("ffmpeg");
     if recover {
-        ffmpeg.args(["-max_error_rate", "0.001"]);
+        ffmpeg.args(["-max_error_rate", DAMAGED]);
     } else {
         ffmpeg.arg("-xerror");
     }
@@ -141,11 +151,8 @@ async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
 }
 
 fn complete_audio(duration: f64, bytes: usize) -> bool {
-    // At 16 kHz, mono s16le has 32,000 bytes per second. Allow for
-    // encoder padding and the resampler's final partial buffer.
-    duration.is_finite()
-        && duration > 0.0
-        && (bytes as f64 / 32_000.0 - duration.min(600.0)).abs() <= 0.1
+    // At 16 kHz, mono s16le has 32,000 bytes per second.
+    reached(bytes as f64 / 32_000.0, duration.min(600.0))
 }
 
 /// `metered` skips the full-mix loudness pass when the song already has one.
@@ -154,8 +161,8 @@ async fn analyze(file: &File, metered: bool) -> Result<Profile> {
     let (bytes, recovered) = match decode(&input, false).await? {
         Some(bytes) => (bytes, None),
         None => {
-            // Some files have a malformed packet after their final audio
-            // frame. Require both a low error rate and the expected length.
+            // Many files have a few damaged packets. Require both a low
+            // error rate and the expected length.
             let info = probe::read(file).await?;
             let duration = info["format"]["duration"]
                 .as_str()

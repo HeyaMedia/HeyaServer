@@ -56,7 +56,7 @@ async fn window(input: &MediaInput, start: usize, expected: usize) -> Result<Vec
         "-threads",
         "2",
         "-max_error_rate",
-        "0.001",
+        super::DAMAGED,
     ]);
     if seek > 0 {
         ffmpeg.arg("-ss").arg(seek.to_string());
