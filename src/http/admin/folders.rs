@@ -287,12 +287,21 @@ async fn starting_points(pool: &PgPool, limit: usize) -> Result<Listing> {
     )
     .fetch_all(pool)
     .await?;
+    let holders: Vec<&Path> = libraries
+        .iter()
+        .filter_map(|path| Path::new(path).parent())
+        .collect();
     candidates.extend(
-        libraries
+        holders
             .iter()
-            .filter_map(|path| Path::new(path).parent())
             .filter(|parent| inside(&allowed, parent))
-            .map(|parent| (parent.to_owned(), "library")),
+            // A folder inside another starting point is one step away from it.
+            .filter(|parent| {
+                !holders
+                    .iter()
+                    .any(|h| h != *parent && parent.starts_with(h))
+            })
+            .map(|parent| (parent.to_path_buf(), "library")),
     );
     let mut seen = std::collections::HashSet::new();
     candidates.retain(|(path, _)| seen.insert(path.clone()));
