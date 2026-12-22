@@ -1,0 +1,937 @@
+//! Move the files of a season to the episodes that a person chose, and take
+//! what each account did with them along. A move is a hand assignment of each
+//! file, so rescans keep it. The assignment also records the move, so that it
+//! can be undone.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
+
+use super::{
+    assigned::{self, Anchor, Choice},
+    catalog, scan,
+};
+use crate::metadata::{set_edit, set_title};
+
+const ASSIGNED: &str = "assigned";
+/// The field of an assignment that records a move.
+const MOVED: &str = "moved";
+
+#[derive(Debug)]
+pub(crate) enum Error {
+    /// The request cannot be applied as it stands. The code says why.
+    Refused(&'static str),
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Error {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct Season {
+    pub id: Uuid,
+    pub number: i32,
+    pub library_id: Uuid,
+    pub series_id: Uuid,
+    pub series_key: String,
+    pub series_title: String,
+    pub series_year: Option<i32>,
+}
+
+pub(crate) async fn season(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Season>> {
+    sqlx::query_as(
+        "SELECT s.id,n.season_number AS number,s.library_id,p.id AS series_id,
+                p.entity_key AS series_key,p.title AS series_title,p.year AS series_year
+         FROM entities s JOIN tv_seasons n ON n.id=s.id
+         JOIN entities p ON p.id=s.parent_id JOIN tv_series t ON t.id=p.id
+         JOIN libraries l ON l.id=s.library_id AND l.removed_at IS NULL
+         WHERE s.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub(crate) struct Slot {
+    pub season: i32,
+    pub episodes: Vec<i32>,
+}
+
+pub(crate) struct Move {
+    pub file_id: Uuid,
+    pub to: Slot,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct FileRecord {
+    file: Uuid,
+    /// The assignment that the file had before.
+    previous: Option<String>,
+    from: Slot,
+    to: Slot,
+}
+
+/// State that joined an episode which kept state of its own. Undo moves back
+/// exactly these rows.
+#[derive(Clone, Serialize, Deserialize)]
+struct Joined {
+    from: Uuid,
+    to: Uuid,
+    plays: Vec<Uuid>,
+    items: Vec<Uuid>,
+    edits: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    batch: Uuid,
+    season: Uuid,
+    files: Vec<FileRecord>,
+    /// Episodes whose whole state went to another episode. Undo sends the
+    /// state of the second back to the first.
+    whole: Vec<(Uuid, Uuid)>,
+    joined: Vec<Joined>,
+    /// Progress rows as they were, for the accounts and episodes of a join.
+    progress: Vec<Value>,
+    /// The account and episode of every progress row that took part in a join,
+    /// also where the episode had no row before.
+    joins: Vec<(Uuid, Uuid)>,
+}
+
+/// What a move or its undo carried along.
+#[derive(Default, Serialize, schemars::JsonSchema)]
+pub(crate) struct Carried {
+    /// Watched state and positions, one per account and episode.
+    pub progress: usize,
+    pub plays: usize,
+    pub list_items: usize,
+    /// Episodes whose hand edits moved.
+    pub edits: usize,
+}
+
+pub(crate) struct Moved {
+    pub file_id: Uuid,
+    pub from: Slot,
+    pub to: Slot,
+}
+
+pub(crate) struct Outcome {
+    pub files: Vec<Moved>,
+    pub carried: Carried,
+}
+
+#[derive(Clone, sqlx::FromRow)]
+struct Placement {
+    entity_id: Uuid,
+    season_key: String,
+    entity_key: String,
+    title: String,
+    season: i32,
+    number: i32,
+    available: bool,
+    file_id: Option<Uuid>,
+}
+
+/// Every episode of a series with its primary files.
+async fn layout(conn: &mut PgConnection, series: Uuid) -> sqlx::Result<Vec<Placement>> {
+    sqlx::query_as(
+        "SELECT e.id AS entity_id,s.entity_key AS season_key,e.entity_key,e.title,
+                n.season_number AS season,t.episode_number AS number,e.available,f.id AS file_id
+         FROM entities s JOIN tv_seasons n ON n.id=s.id
+         JOIN entities e ON e.parent_id=s.id AND e.kind='episode'
+         JOIN tv_episodes t ON t.id=e.id
+         LEFT JOIN (entity_files ef JOIN library_files f ON f.id=ef.file_id
+                    AND f.class='primary' AND f.status<>'missing') ON ef.entity_id=e.id
+         WHERE s.parent_id=$1 AND s.kind='season'
+         ORDER BY n.season_number,t.episode_number,e.available DESC,e.id",
+    )
+    .bind(series)
+    .fetch_all(conn)
+    .await
+}
+
+fn files_by_entity(rows: &[Placement]) -> HashMap<Uuid, BTreeSet<Uuid>> {
+    let mut found: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
+    for row in rows {
+        if let Some(file) = row.file_id {
+            found.entry(row.entity_id).or_default().insert(file);
+        }
+    }
+    found
+}
+
+/// The episodes of one file, in number order.
+fn entities_of(rows: &[Placement], file: Uuid) -> Vec<&Placement> {
+    rows.iter()
+        .filter(|row| row.file_id == Some(file))
+        .collect()
+}
+
+fn slot_of(rows: &[Placement], file: Uuid) -> Option<Slot> {
+    let linked = entities_of(rows, file);
+    let season = linked.first()?.season;
+    Some(Slot {
+        season,
+        episodes: linked.iter().map(|row| row.number).collect(),
+    })
+}
+
+/// The assignment that puts a file in a slot, on the episode items that the
+/// series already has there.
+fn choice(season: &Season, rows: &[Placement], to: &Slot) -> Choice {
+    let existing = match to.episodes[..] {
+        [number] => rows
+            .iter()
+            .find(|row| row.season == to.season && row.number == number),
+        _ => None,
+    };
+    Choice {
+        title: season.series_title.clone(),
+        year: season.series_year,
+        season: Some(to.season),
+        episodes: to.episodes.clone(),
+        episode_title: existing.map(|row| row.title.clone()),
+        anchor: Anchor {
+            top: Some(season.series_key.clone()),
+            season: rows
+                .iter()
+                .find(|row| row.season == to.season)
+                .map(|row| row.season_key.clone()),
+            leaf: existing.map(|row| row.entity_key.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Each file must now be exactly where it was sent, and no episode item may
+/// have changed its own number on the way.
+fn verify(before: &[Placement], after: &[Placement], wanted: &[(Uuid, Slot)]) -> Result<()> {
+    for (file, slot) in wanted {
+        if slot_of(after, *file).as_ref() != Some(slot) {
+            return Err(Error::Refused("destination_unsupported"));
+        }
+        for number in &slot.episodes {
+            let items: BTreeSet<_> = after
+                .iter()
+                .filter(|row| row.season == slot.season && row.number == *number && row.available)
+                .map(|row| row.entity_id)
+                .collect();
+            if items.len() > 1 {
+                return Err(Error::Refused("slot_conflict"));
+            }
+        }
+    }
+    let numbers: HashMap<_, _> = before
+        .iter()
+        .map(|row| (row.entity_id, (row.season, row.number)))
+        .collect();
+    let renumbered = after.iter().any(|row| {
+        numbers
+            .get(&row.entity_id)
+            .is_some_and(|&old| old != (row.season, row.number))
+    });
+    if renumbered {
+        return Err(Error::Refused("destination_unsupported"));
+    }
+    Ok(())
+}
+
+async fn progress_rows(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<Vec<Value>> {
+    sqlx::query_scalar("SELECT to_jsonb(p) FROM entity_progress p WHERE entity_id=ANY($1)")
+        .bind(ids)
+        .fetch_all(conn)
+        .await
+}
+
+fn uuid(row: &Value, key: &str) -> Option<Uuid> {
+    row.get(key)?.as_str()?.parse().ok()
+}
+
+/// Two rows of one account that now mean the same episode. The one played
+/// last keeps its position.
+fn combine(a: Value, b: Value) -> Value {
+    let played = |row: &Value| {
+        row["last_played_at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+    };
+    let (mut base, other) = if played(&b) > played(&a) {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    let finished = base["finished"] == json!(true) || other["finished"] == json!(true);
+    let plays =
+        base["play_count"].as_i64().unwrap_or(0) + other["play_count"].as_i64().unwrap_or(0);
+    base["finished"] = json!(finished);
+    base["play_count"] = json!(plays);
+    base
+}
+
+/// Replace the progress rows of these episodes. A file reference stays only
+/// where the episode still has the file.
+async fn write_progress(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+    rows: impl IntoIterator<Item = Value>,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM entity_progress WHERE entity_id=ANY($1)")
+        .bind(ids)
+        .execute(&mut *conn)
+        .await?;
+    let links: BTreeSet<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT entity_id,file_id FROM entity_files WHERE entity_id=ANY($1)")
+            .bind(ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+    let mut merged: BTreeMap<(Uuid, Uuid), Value> = BTreeMap::new();
+    for row in rows {
+        let (Some(account), Some(entity)) = (uuid(&row, "account_id"), uuid(&row, "entity_id"))
+        else {
+            continue;
+        };
+        let key = (account, entity);
+        let row = match merged.remove(&key) {
+            Some(other) => combine(other, row),
+            None => row,
+        };
+        merged.insert(key, row);
+    }
+    let rows: Vec<Value> = merged
+        .into_iter()
+        .map(|((_, entity), mut row)| {
+            for key in [
+                "preferred_file_id",
+                "previous_preferred_file_id",
+                "reading_file_id",
+                "previous_reading_file_id",
+            ] {
+                if uuid(&row, key).is_some_and(|file| !links.contains(&(entity, file))) {
+                    row[key] = Value::Null;
+                }
+            }
+            row
+        })
+        .collect();
+    sqlx::query(
+        "INSERT INTO entity_progress SELECT * FROM jsonb_populate_recordset(NULL::entity_progress,$1)",
+    )
+    .bind(Value::Array(rows))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Repoint the rows of `table`: named rows to their target, and every other
+/// row of a source episode to the episode it maps to. All move at once, so
+/// swaps and chains are safe. Returns each moved row with its old episode.
+async fn repoint(
+    conn: &mut PgConnection,
+    table: &'static str,
+    whole: &[(Uuid, Uuid)],
+    named: &[(Uuid, Uuid)],
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    let (from, to): (Vec<_>, Vec<_>) = whole.iter().copied().unzip();
+    let (rows, targets): (Vec<_>, Vec<_>) = named.iter().copied().unzip();
+    let sql = format!(
+        "WITH named AS (SELECT * FROM unnest($3::uuid[],$4::uuid[]) v(id,target)),
+         moves AS MATERIALIZED (
+             SELECT t.id,t.entity_id AS source,coalesce(n.target,w.target) AS target
+             FROM {table} t
+             LEFT JOIN named n ON n.id=t.id
+             LEFT JOIN unnest($1::uuid[],$2::uuid[]) w(source,target) ON w.source=t.entity_id
+             WHERE t.entity_id=ANY($1) OR t.id=ANY($3)
+         )
+         UPDATE {table} t SET entity_id=m.target FROM moves m
+         WHERE t.id=m.id AND m.target IS NOT NULL RETURNING t.id,m.source"
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(from)
+        .bind(to)
+        .bind(rows)
+        .bind(targets)
+        .fetch_all(conn)
+        .await
+}
+
+type Edits = HashMap<Uuid, BTreeMap<String, String>>;
+
+async fn edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<Edits> {
+    let rows: Vec<(Uuid, String, String)> =
+        sqlx::query_as("SELECT entity_id,key,value FROM entity_overrides WHERE entity_id=ANY($1)")
+            .bind(ids)
+            .fetch_all(conn)
+            .await?;
+    let mut found = Edits::new();
+    for (id, key, value) in rows {
+        found.entry(id).or_default().insert(key, value);
+    }
+    Ok(found)
+}
+
+async fn write_edit(
+    conn: &mut PgConnection,
+    id: Uuid,
+    key: &str,
+    value: Option<&str>,
+) -> Result<()> {
+    if key != "title" {
+        set_edit(conn, id, key, value).await?;
+        return Ok(());
+    }
+    if set_title(conn, id, value).await? {
+        return Ok(());
+    }
+    // An episode without a file shows nothing. Save the row alone; the title
+    // is computed again when a file arrives.
+    let sql = match value {
+        Some(_) => {
+            "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title',$2)
+             ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value"
+        }
+        None => {
+            "DELETE FROM entity_overrides WHERE entity_id=$1 AND key='title' AND $2::text IS NULL"
+        }
+    };
+    sqlx::query(sql).bind(id).bind(value).execute(conn).await?;
+    Ok(())
+}
+
+/// Make the edits of these episodes equal to `wanted`. Returns how many
+/// episodes changed.
+async fn write_edits(conn: &mut PgConnection, ids: &[Uuid], wanted: &Edits) -> Result<usize> {
+    let current = edits(conn, ids).await?;
+    let none = BTreeMap::new();
+    let mut changed = Vec::new();
+    for &id in ids {
+        let old = current.get(&id).unwrap_or(&none);
+        let new = wanted.get(&id).unwrap_or(&none);
+        if old == new {
+            continue;
+        }
+        for key in old.keys().filter(|key| !new.contains_key(*key)) {
+            write_edit(conn, id, key, None).await?;
+        }
+        for (key, value) in new
+            .iter()
+            .filter(|(key, value)| old.get(*key) != Some(value))
+        {
+            write_edit(conn, id, key, Some(value)).await?;
+        }
+        changed.push(id);
+    }
+    crate::metadata::apply_edits(conn, &changed).await?;
+    Ok(changed.len())
+}
+
+async fn saved(conn: &mut PgConnection, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid, String>> {
+    Ok(sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT file_id,value FROM library_files_details
+         WHERE file_id=ANY($1) AND key=$2 AND ordinal=0",
+    )
+    .bind(files)
+    .bind(ASSIGNED)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .collect())
+}
+
+/// Move the files in the caller's transaction. Roll it back for a dry run.
+pub(crate) async fn apply(
+    conn: &mut PgConnection,
+    season: &Season,
+    moves: &[Move],
+) -> Result<Outcome> {
+    let mut tx = conn.begin().await?;
+    scan::lock_library(&mut tx, season.library_id).await?;
+    let before = layout(&mut tx, season.series_id).await?;
+
+    let mut wanted = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in moves {
+        let mut to = item.to.clone();
+        to.episodes.sort_unstable();
+        to.episodes.dedup();
+        if !seen.insert(item.file_id)
+            || !(0..=9999).contains(&to.season)
+            || to.episodes.is_empty()
+            || to.episodes.len() > 100
+            || to.episodes.iter().any(|n| !(0..=99999).contains(n))
+        {
+            return Err(Error::Refused("invalid_input"));
+        }
+        let from = slot_of(&before, item.file_id)
+            .filter(|from| from.season == season.number)
+            .ok_or(Error::Refused("file_not_in_season"))?;
+        if from != to {
+            wanted.push((item.file_id, from, to));
+        }
+    }
+    if wanted.is_empty() {
+        return Err(Error::Refused("nothing_to_move"));
+    }
+    let files: Vec<Uuid> = wanted.iter().map(|item| item.0).collect();
+    let moving: BTreeSet<Uuid> = files.iter().copied().collect();
+    let previous = saved(&mut tx, &files).await?;
+    let episodes: Vec<Uuid> = before.iter().map(|row| row.entity_id).collect();
+    let old_progress = progress_rows(&mut tx, &episodes).await?;
+    let old_edits = edits(&mut tx, &episodes).await?;
+
+    let choices: Vec<_> = wanted
+        .iter()
+        .map(|(file, _, to)| (*file, choice(season, &before, to)))
+        .collect();
+    assigned::assign(&mut tx, season.library_id, &choices).await?;
+    let after = layout(&mut tx, season.series_id).await?;
+    let slots: Vec<_> = wanted
+        .iter()
+        .map(|(file, _, to)| (*file, to.clone()))
+        .collect();
+    verify(&before, &after, &slots)?;
+
+    // Which episode takes the state of which.
+    let had = files_by_entity(&before);
+    let has = files_by_entity(&after);
+    let mut sends: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+    // Episodes that keep other files: only what names the moved file leaves.
+    let mut versions: Vec<(Uuid, Uuid, Uuid)> = Vec::new();
+    for &file in &files {
+        let old = entities_of(&before, file);
+        let new = entities_of(&after, file);
+        for (index, source) in old.iter().enumerate() {
+            let Some(target) = new.get(index.min(new.len().saturating_sub(1))) else {
+                continue;
+            };
+            let (source, target) = (source.entity_id, target.entity_id);
+            if source == target {
+                continue;
+            }
+            if had[&source].is_subset(&moving) {
+                sends.entry(source).or_insert(target);
+            } else {
+                versions.push((source, target, file));
+            }
+        }
+    }
+    // Close each chain: what the last, empty episode held goes to the episode
+    // that the chain left empty. Then nothing is merged and undo is exact.
+    let targets: BTreeSet<Uuid> = sends.values().copied().collect();
+    let starts: Vec<Uuid> = sends
+        .keys()
+        .copied()
+        .filter(|id| !targets.contains(id) && !has.contains_key(id))
+        .collect();
+    for start in starts {
+        let mut end = start;
+        let mut visited = BTreeSet::new();
+        while let Some(&next) = sends.get(&end) {
+            if !visited.insert(end) {
+                break;
+            }
+            end = next;
+        }
+        if end != start && !had.contains_key(&end) && !sends.contains_key(&end) {
+            sends.insert(end, start);
+        }
+    }
+    let mut incoming: HashMap<Uuid, usize> = HashMap::new();
+    for &target in sends.values() {
+        *incoming.entry(target).or_default() += 1;
+    }
+    let (whole, shared): (Vec<(Uuid, Uuid)>, Vec<(Uuid, Uuid)>) = sends
+        .iter()
+        .map(|(a, b)| (*a, *b))
+        .partition(|(_, target)| {
+            incoming[target] == 1 && (sends.contains_key(target) || !had.contains_key(target))
+        });
+    let mut carried = Carried::default();
+
+    // Watched state.
+    let whole_map: HashMap<Uuid, Uuid> = whole.iter().copied().collect();
+    let shared_map: HashMap<Uuid, Uuid> = shared.iter().copied().collect();
+    let mut touched: BTreeSet<Uuid> = sends.keys().chain(sends.values()).copied().collect();
+    touched.extend(versions.iter().flat_map(|(a, b, _)| [*a, *b]));
+    let touched: Vec<Uuid> = touched.into_iter().collect();
+    let mut joins: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+    let mut rows = Vec::new();
+    for row in old_progress
+        .iter()
+        .filter(|row| uuid(row, "entity_id").is_some_and(|id| touched.contains(&id)))
+    {
+        let (Some(account), Some(source)) = (uuid(row, "account_id"), uuid(row, "entity_id"))
+        else {
+            continue;
+        };
+        let version = versions.iter().find(|(entity, _, file)| {
+            *entity == source && uuid(row, "preferred_file_id") == Some(*file)
+        });
+        let target = whole_map
+            .get(&source)
+            .or_else(|| shared_map.get(&source))
+            .copied()
+            .or(version.map(|v| v.1));
+        let mut row = row.clone();
+        if let Some(target) = target {
+            row["entity_id"] = json!(target);
+            carried.progress += 1;
+            if !whole_map.contains_key(&source) {
+                joins.insert((account, source));
+                joins.insert((account, target));
+            }
+        }
+        rows.push(row);
+    }
+    let snapshot: Vec<Value> = old_progress
+        .iter()
+        .filter(|row| {
+            uuid(row, "account_id")
+                .zip(uuid(row, "entity_id"))
+                .is_some_and(|key| joins.contains(&key))
+        })
+        .cloned()
+        .collect();
+    write_progress(&mut tx, &touched, rows).await?;
+
+    // Plays and list entries.
+    let mut joined: Vec<Joined> = shared
+        .iter()
+        .copied()
+        .chain(versions.iter().map(|(a, b, _)| (*a, *b)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(from, to)| Joined {
+            from,
+            to,
+            plays: Vec::new(),
+            items: Vec::new(),
+            edits: Vec::new(),
+        })
+        .collect();
+    // A bookmark or a chosen song file follows its file.
+    let bookmarks: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id,entity_id,bookmark_file_id FROM list_items WHERE bookmark_file_id=ANY($1)",
+    )
+    .bind(&files)
+    .fetch_all(&mut *tx)
+    .await?;
+    let named: Vec<(Uuid, Uuid)> = bookmarks
+        .iter()
+        .filter_map(|&(item, entity, file)| {
+            versions
+                .iter()
+                .find(|v| v.0 == entity && v.2 == file)
+                .map(|v| (item, v.1))
+        })
+        .collect();
+    let all: Vec<(Uuid, Uuid)> = sends.iter().map(|(a, b)| (*a, *b)).collect();
+    let plays = repoint(&mut tx, "play_events", &all, &[]).await?;
+    let items = repoint(&mut tx, "list_items", &all, &named).await?;
+    carried.plays = plays.len();
+    carried.list_items = items.len();
+    for record in &mut joined {
+        record.plays = plays
+            .iter()
+            .filter(|(_, source)| *source == record.from)
+            .map(|(id, _)| *id)
+            .collect();
+        record.items = items
+            .iter()
+            .filter(|(_, source)| *source == record.from)
+            .map(|(id, _)| *id)
+            .collect();
+    }
+
+    // Hand edits.
+    let mut new_edits = old_edits.clone();
+    for source in sends.keys() {
+        new_edits.remove(source);
+    }
+    for (source, target) in &whole {
+        new_edits.remove(target);
+        if let Some(values) = old_edits.get(source) {
+            new_edits.insert(*target, values.clone());
+        }
+    }
+    for (source, target) in &shared {
+        let Some(values) = old_edits.get(source) else {
+            continue;
+        };
+        let held = new_edits.entry(*target).or_default();
+        let mut kept = BTreeMap::new();
+        let mut taken = Vec::new();
+        for (key, value) in values {
+            if held.contains_key(key) {
+                kept.insert(key.clone(), value.clone());
+            } else {
+                held.insert(key.clone(), value.clone());
+                taken.push(key.clone());
+            }
+        }
+        // An edit that the destination already has stays where it was.
+        new_edits.entry(*source).or_default().extend(kept);
+        for record in joined.iter_mut().filter(|r| r.from == *source) {
+            record.edits.clone_from(&taken);
+        }
+    }
+    carried.edits = write_edits(&mut tx, &touched, &new_edits).await?;
+
+    let record = Record {
+        batch: Uuid::now_v7(),
+        season: season.id,
+        files: wanted
+            .iter()
+            .map(|(file, from, to)| FileRecord {
+                file: *file,
+                previous: previous.get(file).cloned(),
+                from: from.clone(),
+                to: to.clone(),
+            })
+            .collect(),
+        whole,
+        joined,
+        progress: snapshot,
+        joins: joins.into_iter().collect(),
+    };
+    sqlx::query(
+        "UPDATE library_files_details SET value=(value::jsonb || $3::jsonb)::text
+         WHERE file_id=ANY($1) AND key=$2 AND ordinal=0",
+    )
+    .bind(&files)
+    .bind(ASSIGNED)
+    .bind(Value::Object(Map::from_iter([(
+        MOVED.to_owned(),
+        serde_json::to_value(&record)?,
+    )])))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Outcome {
+        files: wanted
+            .into_iter()
+            .map(|(file_id, from, to)| Moved { file_id, from, to })
+            .collect(),
+        carried,
+    })
+}
+
+/// The latest move made from this season that is still recorded, with the
+/// number of its files.
+async fn latest(conn: &mut PgConnection, season: &Season) -> Result<Option<Record>> {
+    // The key is a literal so that the partial index on assigned rows serves it.
+    let values: Vec<Value> = sqlx::query_scalar(
+        "SELECT d.value::jsonb->'moved' FROM library_files_details d
+         JOIN library_files f ON f.id=d.file_id
+         WHERE d.key='assigned' AND d.ordinal=0 AND f.library_id=$1
+           AND d.value::jsonb->'moved'->>'season'=$2",
+    )
+    .bind(season.library_id)
+    .bind(season.id.to_string())
+    .fetch_all(conn)
+    .await?;
+    let mut found: Option<Record> = None;
+    for value in values {
+        let record: Record = serde_json::from_value(value)?;
+        if found.as_ref().is_none_or(|old| record.batch > old.batch) {
+            found = Some(record);
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) async fn undoable(conn: &mut PgConnection, season: &Season) -> Result<Option<usize>> {
+    Ok(latest(conn, season).await?.map(|record| record.files.len()))
+}
+
+/// Undo the latest move made from this season, in the caller's transaction.
+pub(crate) async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Outcome> {
+    let mut tx = conn.begin().await?;
+    scan::lock_library(&mut tx, season.library_id).await?;
+    let record = latest(&mut tx, season)
+        .await?
+        .ok_or(Error::Refused("nothing_to_undo"))?;
+    let files: Vec<Uuid> = record.files.iter().map(|file| file.file).collect();
+    let current = saved(&mut tx, &files).await?;
+    let before = layout(&mut tx, season.series_id).await?;
+    let unchanged = record.files.iter().all(|file| {
+        current
+            .get(&file.file)
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .is_some_and(|value| value[MOVED]["batch"] == json!(record.batch))
+            && slot_of(&before, file.file).as_ref() == Some(&file.to)
+    });
+    if !unchanged {
+        return Err(Error::Refused("changed_since"));
+    }
+    let episodes: Vec<Uuid> = before.iter().map(|row| row.entity_id).collect();
+    let old_progress = progress_rows(&mut tx, &episodes).await?;
+    let old_edits = edits(&mut tx, &episodes).await?;
+
+    // Put back the earlier assignments, then read the other files by name.
+    let mut restored = Vec::new();
+    for file in &record.files {
+        let Some(previous) = &file.previous else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE library_files_details SET value=$3 WHERE file_id=$1 AND key=$2 AND ordinal=0",
+        )
+        .bind(file.file)
+        .bind(ASSIGNED)
+        .bind(previous)
+        .execute(&mut *tx)
+        .await?;
+        restored.push((file.file, None));
+    }
+    catalog::apply_entries(&mut tx, season.library_id, &restored).await?;
+    let unassigned: Vec<Uuid> = record
+        .files
+        .iter()
+        .filter(|file| file.previous.is_none())
+        .map(|file| file.file)
+        .collect();
+    assigned::unassign(&mut tx, season.library_id, &unassigned).await?;
+    let mut after = layout(&mut tx, season.series_id).await?;
+    // A name alone can read differently from where the file was.
+    let astray: Vec<_> = record
+        .files
+        .iter()
+        .filter(|file| slot_of(&after, file.file).as_ref() != Some(&file.from))
+        .map(|file| (file.file, choice(season, &after, &file.from)))
+        .collect();
+    if !astray.is_empty() {
+        assigned::assign(&mut tx, season.library_id, &astray).await?;
+        after = layout(&mut tx, season.series_id).await?;
+    }
+    let slots: Vec<_> = record
+        .files
+        .iter()
+        .map(|file| (file.file, file.from.clone()))
+        .collect();
+    verify(&before, &after, &slots)?;
+
+    let back: Vec<(Uuid, Uuid)> = record.whole.iter().map(|&(a, b)| (b, a)).collect();
+    let back_map: HashMap<Uuid, Uuid> = back.iter().copied().collect();
+    let mut carried = Carried::default();
+
+    // The snapshot replaces these rows, or their absence.
+    let held: BTreeSet<(Uuid, Uuid)> = record.joins.iter().copied().collect();
+    let joined_ids: BTreeSet<Uuid> = record.joined.iter().flat_map(|j| [j.from, j.to]).collect();
+    let mut touched: BTreeSet<Uuid> = back.iter().flat_map(|&(a, b)| [a, b]).collect();
+    touched.extend(&joined_ids);
+    let touched: Vec<Uuid> = touched.into_iter().collect();
+    let mut rows = record.progress.clone();
+    carried.progress = rows.len();
+    for row in old_progress
+        .iter()
+        .filter(|row| uuid(row, "entity_id").is_some_and(|id| touched.contains(&id)))
+    {
+        let (Some(account), Some(source)) = (uuid(row, "account_id"), uuid(row, "entity_id"))
+        else {
+            continue;
+        };
+        if held.contains(&(account, source)) {
+            continue;
+        }
+        let mut row = row.clone();
+        if let Some(&target) = back_map.get(&source) {
+            if held.contains(&(account, target)) {
+                continue;
+            }
+            row["entity_id"] = json!(target);
+            carried.progress += 1;
+        }
+        rows.push(row);
+    }
+    write_progress(&mut tx, &touched, rows).await?;
+
+    let plays: Vec<(Uuid, Uuid)> = record
+        .joined
+        .iter()
+        .flat_map(|j| j.plays.iter().map(|&id| (id, j.from)))
+        .collect();
+    let items: Vec<(Uuid, Uuid)> = record
+        .joined
+        .iter()
+        .flat_map(|j| j.items.iter().map(|&id| (id, j.from)))
+        .collect();
+    carried.plays = repoint(&mut tx, "play_events", &back, &plays).await?.len();
+    carried.list_items = repoint(&mut tx, "list_items", &back, &items).await?.len();
+
+    let mut new_edits = old_edits.clone();
+    for (source, _) in &back {
+        new_edits.remove(source);
+    }
+    for (source, target) in &back {
+        new_edits.remove(target);
+        if let Some(values) = old_edits.get(source) {
+            new_edits.insert(*target, values.clone());
+        }
+    }
+    for join in &record.joined {
+        for key in &join.edits {
+            if let Some(value) = new_edits
+                .get_mut(&join.to)
+                .and_then(|values| values.remove(key))
+            {
+                new_edits
+                    .entry(join.from)
+                    .or_default()
+                    .insert(key.clone(), value);
+            }
+        }
+    }
+    carried.edits = write_edits(&mut tx, &touched, &new_edits).await?;
+    tx.commit().await?;
+    Ok(Outcome {
+        files: record
+            .files
+            .into_iter()
+            .map(|file| Moved {
+                file_id: file.file,
+                from: file.to,
+                to: file.from,
+            })
+            .collect(),
+        carried,
+    })
+}
+
+/// Record that the numbers of the files of this season are right. The rows go
+/// when a file's content changes, and a new file has none.
+pub(crate) async fn keep(conn: &mut PgConnection, season: &Season) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "INSERT INTO library_files_details(file_id,key,ordinal,value)
+         SELECT DISTINCT f.id,'numbering_kept',0,$1::text FROM entities e
+         JOIN entity_files ef ON ef.entity_id=e.id
+         JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status<>'missing'
+         WHERE e.parent_id=$1 AND e.kind='episode'
+         ON CONFLICT(file_id,key,ordinal) DO UPDATE SET value=excluded.value",
+    )
+    .bind(season.id)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}

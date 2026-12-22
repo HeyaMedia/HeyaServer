@@ -461,6 +461,93 @@ The request returns `409` with `file_unavailable`, `wrong_record_kind` or `recor
 Unassign takes `{"file_ids":["…"]}` and returns the files that had an assignment in the same form.
 Watch state follows the catalog rules for files that move between items.
 
+### Season numbering
+
+A file can sit on the wrong episode although its name has an episode number. These routes show such seasons and move the files. Nothing moves until you send a move.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /v1/admin/libraries/{id}/seasons/review?offset=&limit=` | List the seasons with doubtful files, in TV and anime libraries |
+| `GET /v1/admin/seasons/{season_id}/numbering` | Compare each file of a season with the evidence |
+| `POST /v1/admin/seasons/{season_id}/numbering` | Move files to other episodes |
+| `POST /v1/admin/seasons/{season_id}/numbering/undo` | Undo the latest move made from the season |
+| `POST /v1/admin/seasons/{season_id}/numbering/keep` | Keep the numbering until the files change |
+
+#### Evidence
+
+A title inside the video that names the current episode clears the file. The title in the NFO file is information only. It can be a copy of our own record.
+
+| `evidence` | Meaning |
+| --- | --- |
+| `both` | The title inside the video and an NFO ID name the same other episode |
+| `video_title` | Only the title inside the video names another episode |
+| `id` | Only an NFO ID names another episode |
+
+Only `both` is certain enough to select in advance.
+Files that a person assigned are not doubted.
+
+#### Review list
+
+The list orders seasons by their number of `both` files, then `video_title`, then `id`.
+The server compares a library only when an administrator opens its list, one library at a time.
+It keeps the answer in memory until the files or episodes of the library change, and reads at most every 30 seconds.
+`pending` means that the comparison still runs. The counts can be empty, old or incomplete. Ask again after a few seconds.
+The list and the season views count the same files.
+
+An NFO TVDB ID that no stored episode holds is read from the TVDB list of the provider, by its title.
+The list reads these only for the seasons that stored data doubts.
+
+```json
+{"pending":false,"total":80,"seasons":[{"series_id":"…","series_title":"The Ren & Stimpy Show","season_id":"…",
+  "season_number":1,"season_title":"Season 1","poster":"…","disagreeing":10,"both_files":9,
+  "video_title_files":0,"id_files":1,"files":12,
+  "reason":"10 of 12 files disagree. For example: The title in the video and the ID both say that …"}]}
+```
+
+#### One season
+
+Each file has its current episodes, the proposed episodes, and the titles from the video and the NFO file.
+`proposed` is empty when the evidence does not point to one place.
+A proposed episode without `id` has no entry in the library yet.
+`pending` means that the metadata service had not answered everything. Ask again.
+
+```json
+{"season_id":"…","series_title":"The Grand Tour","season_number":3,"pending":false,"kept":false,
+ "undo_files":null,
+ "files":[{"file_id":"…","file_name":"….mkv","duration_ms":4903968,"assigned":false,"disagrees":true,
+   "reason":"The title in the video says that episode 8 is episode 7, \"Well Aged Scotch\". The ID does not confirm it.",
+   "evidence":"video_title","video_title":"The Grand Tour (2016) S03E08 Well-Aged Scotch","nfo_title":"…",
+   "ids":{"tvdb":"…"},
+   "current":[{"id":"…","season":3,"number":8,"title":"International Buffoons' Vacation","overview":"…",
+               "still":"…","duration_ms":4903968,"numbering":null}],
+   "proposed":[{"id":"…","season":3,"number":7,"title":"Well Aged Scotch"}]}],
+ "episodes":[]}
+```
+
+#### Move
+
+Send every file that moves in one request. Swaps and chains are safe. Two files on one episode become versions.
+
+```json
+{"dry_run":true,"files":[{"file_id":"…","season":3,"episodes":[9]},{"file_id":"…","season":3,"episodes":[7]}]}
+```
+
+```json
+{"dry_run":true,
+ "files":[{"file_id":"…","from":{"season":3,"episodes":[7]},"to":{"season":3,"episodes":[9]}}],
+ "carried":{"progress":1,"plays":0,"list_items":2,"edits":2}}
+```
+
+A move is a manual assignment, so a scan keeps it.
+Watched state, progress, play history, list entries and hand edits follow the file.
+When an episode receives a file but also keeps one, both keep their state together.
+A move ends the playback sessions of the moved files.
+
+The request returns `409` with `file_not_in_season`, `nothing_to_move`, `destination_unsupported` or `slot_conflict`.
+Undo returns the same form. It returns `409` with `nothing_to_undo`, or `changed_since` when a file has moved again.
+Undo of a shared episode restores the progress from before the move.
+Keep returns `{"files":14}`.
+
 ## Defaults
 
 Activity, jobs, runs, scans, metadata, and issues accept `offset` and `limit`.

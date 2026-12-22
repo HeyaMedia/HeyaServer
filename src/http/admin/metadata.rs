@@ -4,6 +4,7 @@ mod cache;
 mod editor;
 mod fields;
 mod files;
+mod numbering;
 mod review;
 
 use super::*;
@@ -18,6 +19,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(editor::routes())
         .merge(files::routes())
+        .merge(numbering::routes())
         .merge(review::routes())
         .api_route(
             "/v1/admin/libraries/{id}/review",
