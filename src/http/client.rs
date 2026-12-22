@@ -29,7 +29,7 @@ mod music_detail;
 mod music_files;
 mod waveform;
 pub(in crate::http) use music_detail::preferred_file;
-pub(in crate::http) use music_files::{picked_file, same_recording};
+pub(in crate::http) use music_files::{copy_files, picked_file, same_recording};
 mod music_people;
 mod recording;
 use aide::{

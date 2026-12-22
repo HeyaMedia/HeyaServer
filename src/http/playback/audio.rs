@@ -3,7 +3,9 @@
 use super::encoded;
 use super::*;
 use crate::http::{
-    client::{Item, audio_item, audio_label, picked_file, preferred_file, reading::Chapter},
+    client::{
+        Item, audio_item, audio_label, copy_files, picked_file, preferred_file, reading::Chapter,
+    },
     profile::playback_queue,
 };
 
@@ -344,16 +346,17 @@ impl Candidate {
         stream
     }
 
-    fn rank(&self) -> (bool, bool, bool, u32, u32, u32, bool) {
+    fn rank(&self, item: Uuid) -> (bool, bool, u32, u32, u32, bool, bool, bool) {
         let stream = self.stream();
         let codec = self.plan.audio_codec.as_str();
         (
             self.plan.copy_audio,
-            self.preferred,
             matches!(codec, "flac" | "alac" | "wavpack" | "ape") || codec.starts_with("pcm_"),
             plan::bit_depth(stream).unwrap_or_default(),
             plan::positive(&stream["sample_rate"]).unwrap_or_default(),
             plan::positive(&stream["bit_rate"]).unwrap_or_default(),
+            self.preferred,
+            self.owner == item,
             self.plan.action == Action::Direct,
         )
     }
@@ -406,8 +409,8 @@ async fn asked(
 
 /// The file to play. A track takes the file chosen for the queued song, then the
 /// file the account picked for the song, while that file plays. Otherwise it
-/// takes its best own file, with the preferred edition first among the files
-/// that need the same conversion.
+/// takes the best quality among its own files and those of its copies, with the
+/// preferred edition first among equal files.
 async fn choose(
     pool: &PgPool,
     session: &Session,
@@ -433,10 +436,9 @@ async fn choose(
     // A file that fails is left out below, so that it cannot fail the request
     // while another file can play.
     let several = ids.len() > 1;
-    if several
-        && let Some(at) = ids
-            .iter()
-            .position(|row| Some(row.0) == selection.order.chosen)
+    if let Some(at) = ids
+        .iter()
+        .position(|row| Some(row.0) == selection.order.chosen)
     {
         let (file_id, pending) = ids.remove(at);
         if let Some(mut found) = asked(pool, session, file_id, pending, profile).await {
@@ -461,26 +463,36 @@ async fn choose(
         let album = album.or(selection.item.parent());
         preferred = preferred_file(pool, session.user, item, album).await?;
     }
-    let mut best: Option<Candidate> = None;
+    let mut found = Vec::new();
     let mut reason = "missing_source";
     for (file_id, pending) in ids {
-        let mut candidate = match consider(pool, session, file_id, pending, profile).await? {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                reason = error;
-                continue;
+        match consider(pool, session, file_id, pending, profile).await? {
+            Ok(mut candidate) => {
+                candidate.owner = item;
+                candidate.preferred = preferred == Some(file_id);
+                found.push(candidate);
             }
-        };
-        candidate.owner = item;
-        candidate.preferred = preferred == Some(file_id);
-        if best
-            .as_ref()
-            .is_none_or(|old| candidate.rank() > old.rank())
-        {
-            best = Some(candidate);
+            Err(error) => reason = error,
         }
     }
-    best.ok_or_else(|| bad(reason))
+    if selection.item.is_track() {
+        for copy in copy_files(pool, session.user, item).await? {
+            // A copy that fails must not fail the song.
+            if let Ok(Ok(mut candidate)) =
+                consider(pool, session, copy.file_id, copy.pending, profile).await
+            {
+                candidate.owner = copy.track_id;
+                found.push(candidate);
+            }
+        }
+    }
+    found.sort_by_key(|candidate| std::cmp::Reverse(candidate.rank(item)));
+    for candidate in found {
+        if candidate.owner == item || files::open(pool, &candidate.source.file).await.is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(bad(reason))
 }
 
 struct Selection {

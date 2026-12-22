@@ -214,9 +214,8 @@ The server plays a queued track from its chosen file.
 If that file is missing or cannot play, the server picks a file as if the queue had chosen none.
 A chosen file in the queue wins over the [file picked for the song](#song-files).
 
-Without a chosen or picked file, a track uses the edition with `preferred` set to true.
-A file that needs no audio conversion still wins over a preferred file that needs one.
-A track that the preferred edition lacks uses the best file.
+Without a chosen or picked file, the [best quality](#song-files) plays, whichever edition it is in.
+Between equal files, the edition with `preferred` set to true wins.
 
 Loudness and gapless data describe the file in `file_id`.
 
@@ -235,8 +234,9 @@ The list holds the track's own files and the files of tracks with the same metad
 It includes only libraries that the account can see.
 A track without a match lists only its own files.
 
-`default_file_id` is the file that plays without a pick. It is always one of the track's own files.
-`default_reason` is `only_file`, `preferred_edition` or `best_quality`.
+`default_file_id` is the file that plays without a pick: lossless first, then bit depth, sample rate and bitrate.
+A copy can be the default only if its length is within three seconds of the track's own file. Other copies play only when picked.
+`default_reason` is `only_file` or `best_quality`.
 The default assumes a player that needs no audio conversion. A player with fewer formats can get another file.
 `chosen_file_id` is the pick, or null when there is none or its file is gone.
 

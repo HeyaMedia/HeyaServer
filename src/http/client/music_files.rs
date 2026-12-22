@@ -100,6 +100,31 @@ pub(in crate::http) async fn picked_file(
     .await
 }
 
+/// A copy that differs more than this from the song's own files can be another
+/// version under the same match. It plays only when picked.
+const SAME_LENGTH_MS: i64 = 3000;
+
+/// The files of a song's copies that can stand in for its own, largest bitrate first.
+pub(in crate::http) async fn copy_files(
+    pool: &PgPool,
+    account: Uuid,
+    track: Uuid,
+) -> sqlx::Result<Vec<Picked>> {
+    sqlx::query_as(song_files!(
+        "SELECT f.id AS file_id,t.id AS track_id,f.probed_at IS NULL AS pending",
+        "WHERE t.id<>$2 AND EXISTS (SELECT FROM entity_files mine JOIN library_files o ON o.id=mine.file_id
+             WHERE mine.entity_id=$2 AND o.class='primary' AND o.id<>f.id
+               AND abs(o.duration_ms-f.duration_ms)<=$3)
+           AND NOT EXISTS (SELECT FROM entity_files mine WHERE mine.entity_id=$2 AND mine.file_id=f.id)
+         ORDER BY f.size_bytes::float8/nullif(f.duration_ms,0) DESC NULLS LAST,f.id LIMIT 6"
+    ))
+    .bind(account)
+    .bind(track)
+    .bind(SAME_LENGTH_MS)
+    .fetch_all(pool)
+    .await
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     file_id: Uuid,
@@ -150,11 +175,10 @@ pub(super) struct TrackFile {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum DefaultReason {
-    /// The track has one file of its own. Copies play only when picked.
+    /// The song has one file.
     OnlyFile,
-    /// The file is in the edition that the album page lists first.
-    PreferredEdition,
-    /// Lossless first, then bit depth, sample rate and bitrate.
+    /// Lossless first, then bit depth, sample rate and bitrate. Only copies of
+    /// about the same length are compared.
     BestQuality,
 }
 
@@ -247,6 +271,11 @@ async fn list(
     let ids: Vec<_> = rows.iter().map(|row| row.file_id).collect();
     let mut facts = display::load_facts(&pool, &ids).await?;
     let mut best = None;
+    let lengths: Vec<_> = rows
+        .iter()
+        .filter(|row| row.track_id == id)
+        .filter_map(|row| row.duration_ms)
+        .collect();
     let mut files = Vec::with_capacity(rows.len());
     for row in rows {
         let probe = facts
@@ -265,13 +294,17 @@ async fn list(
         let sample_rate = number("sample_rate");
         let stream_rate = number("bit_rate");
         let bit_rate = stream_rate.or_else(|| display::positive(&probe["format"]["bit_rate"]));
-        if row.track_id == id && probe["encrypted"] != true {
+        let same_length = row
+            .duration_ms
+            .is_some_and(|ms| lengths.iter().any(|own| (own - ms).abs() <= SAME_LENGTH_MS));
+        if (row.track_id == id || same_length) && probe["encrypted"] != true {
             let rank = (
-                preferred == Some(row.file_id),
                 lossless,
                 bit_depth.unwrap_or_default(),
                 sample_rate.unwrap_or_default(),
                 stream_rate.unwrap_or_default(),
+                preferred == Some(row.file_id),
+                row.track_id == id,
             );
             if best.is_none_or(|(old, _)| rank > old) {
                 best = Some((rank, row.file_id));
@@ -315,11 +348,9 @@ async fn list(
             .then_with(|| a.file_id.cmp(&b.file_id))
     });
     let default_file_id = best.map(|(_, file)| file);
-    let default_reason = default_file_id.map(|file| {
-        if own == 1 {
+    let default_reason = default_file_id.map(|_| {
+        if files.len() == 1 {
             DefaultReason::OnlyFile
-        } else if preferred == Some(file) {
-            DefaultReason::PreferredEdition
         } else {
             DefaultReason::BestQuality
         }
