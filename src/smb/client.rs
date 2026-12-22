@@ -334,6 +334,13 @@ impl File {
     }
 }
 
+/// The disk shares of a server, without the administrative ones, using a temporary client.
+pub(crate) async fn shares(server: &Server) -> Result<Vec<String>, Error> {
+    let mut client = SmbClient::connect(config(server)).await?;
+    let shares = client.list_shares().await?;
+    Ok(shares.into_iter().map(|share| share.name).collect())
+}
+
 /// Validate a directory using a temporary client, before the path is committed.
 pub(super) async fn probe_directory(server: Server, path: &str) -> Result<Entry, Error> {
     let client = Arc::new(Client::new(server, Purpose::Scan));

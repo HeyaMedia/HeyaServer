@@ -90,6 +90,7 @@ Use the overview for live activity.
 | Request | Behavior |
 | --- | --- |
 | `GET /roots` | Returns the directories approved for remote registration |
+| `GET /folders` | Lists folders to [choose a library path](#folder-picker) |
 | `GET /libraries` | Lists registered paths, `storage`, `smb_server_id`, settings, last successful reports, latest attempts, item counts, missing files, and indexed bytes |
 | `POST /libraries` | Registers a directory using `name`, `kind`, and `root_path`. The root is an absolute directory or an SMB URL. |
 | `PATCH /libraries/{id}` | Changes the supplied `name`, `scheduled`, `enrich`, `metadata_refresh_days`, and `detect_markers` fields |
@@ -141,6 +142,53 @@ Use `progress_unit` with `processed` and `total`. During a batched network stora
 Inspection and publication count individual files.
 A failed or cancelled scan preserves the last good library report.
 The [scanner reference](library.md) covers file inspection and the effects of each setting.
+
+### Folder picker
+
+`GET /folders` lists folder names on the server or in an SMB share. It never returns file names or contents.
+
+| Query | Result |
+| --- | --- |
+| None | Starting points: the home folder, `/`, mounted volumes and the parents of local library paths |
+| `path=/srv/media` | The folders in an absolute local path |
+| `connection=ID` | The disk shares on the server of a library's SMB path |
+| `connection=ID&share=media` | The folders at the share root |
+| `connection=ID&share=media&path=TV` | The folders in `TV` |
+
+`connection` is the `id` of an SMB path from `GET /libraries`. Heya uses its host, port and saved login.
+The response never contains the login.
+
+```json
+{"path":"/srv/media","parent":"/srv","share":null,"truncated":false,
+ "folders":[{"name":"Movies","path":"/srv/media/Movies","readable":true,"source":null}]}
+```
+
+Send `path` and `share` from the response in the next request.
+In a share list, each `name` is a share. Send it as `share` without a `path`.
+`parent` is null at `/`, at a share root and at an allowed root. An empty `parent` is the share root.
+
+Folders are sorted by name without case. Add `hidden=true` to include names that start with a dot.
+The default `limit` is 500 and the maximum is 2000. `truncated` is true when more folders exist.
+
+For local folders, `readable` tells whether the server can open the folder. It is null for SMB folders, and for a starting point that does not answer.
+Starting points carry a `source`: `home`, `filesystem`, `volume`, `library` or `allowed`.
+When `HEYA_LIBRARY_ROOTS` is set, local listings stay within those folders.
+Symbolic links to folders are listed. Links within SMB shares are not.
+
+A local listing stops after 15 seconds and a starting point check after three.
+A call to a sleeping network mount can stay blocked after the response. Heya allows 16 such calls at a time.
+
+| Problem code | Status | Cause |
+| --- | --- | --- |
+| `invalid_input` | 400 | The path is relative, or the query values do not fit together. |
+| `root_not_allowed` | 403 | The path is outside `HEYA_LIBRARY_ROOTS`. |
+| `folder_denied` | 403 | The server has no permission to open the folder. |
+| `folder_not_found` | 404 | No folder exists at this path. |
+| `not_found` | 404 | No SMB library path has this `connection` ID. |
+| `busy` | 429 | Too many filesystem calls are still blocked. Try again later. |
+| `folder_failed` | 502 | Another filesystem error. |
+| `smb_unreachable`, `smb_denied`, `smb_not_found`, `smb_failed` | 502 | The SMB server did not answer or refused. |
+| `folder_timeout` | 504 | The folder or share did not answer in time. |
 
 ### Automatic skip markers
 

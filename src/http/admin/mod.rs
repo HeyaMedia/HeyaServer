@@ -4,6 +4,7 @@ mod accounts;
 mod dashboard;
 mod database;
 mod engine;
+mod folders;
 mod libraries;
 mod metadata;
 mod operations;
@@ -249,6 +250,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(dashboard::routes())
         .merge(database::routes())
         .merge(engine::routes())
+        .merge(folders::routes())
         .merge(accounts::routes())
         .merge(libraries::routes())
         .merge(operations::routes())

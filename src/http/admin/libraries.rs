@@ -290,7 +290,7 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
     Ok(Json(libraries))
 }
 
-fn allowed() -> Vec<PathBuf> {
+pub(super) fn allowed() -> Vec<PathBuf> {
     std::env::var_os("HEYA_LIBRARY_ROOTS")
         .map(|paths| {
             std::env::split_paths(&paths)
