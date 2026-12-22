@@ -57,6 +57,9 @@ pub struct Profile {
     hls: Option<bool>,
     /// Accept a stream of fragmented MP4, with seeks performed through renew.
     fragmented_mp4: bool,
+    /// Accept a restarted MP4 stream that begins at the keyframe before the
+    /// position. `plan.stream_start_ms` then reports the real start.
+    keyframe_start: bool,
     /// Compatible container/video/audio combinations reported by a browser.
     direct_formats: Option<Vec<String>>,
     /// Decoder limits by video codec. A listed codec plays only within its limits.
@@ -353,16 +356,20 @@ impl Plan {
         self.output.as_ref().is_some_and(|o| o.container == "fmp4")
     }
 
-    /// Copied video in fragmented MP4 HLS segments. TS carries only H.264.
+    /// Copied video in fragmented MP4 HLS segments. libmpv receives all copies
+    /// this way. Other players receive H.264 in TS.
     pub fn segmented_mp4(&self) -> bool {
         self.action != Action::Direct && self.output.as_ref().is_some_and(|o| o.container == "mp4")
     }
 
-    /// Whether the player decodes HEVC, AV1 or VP9 from a repackaged stream.
-    pub fn copies_modern_video(&self) -> bool {
-        matches!(self.action, Action::Remux | Action::ConvertAudio)
-            && self.video.is_some()
-            && modern_codec(&self.video_codec)
+    /// Whether the player decodes the source video from a repackaged stream.
+    pub fn copies_video(&self) -> bool {
+        matches!(self.action, Action::Remux | Action::ConvertAudio) && self.video.is_some()
+    }
+
+    /// Whether copied segments are cut from MP4 fragments, in decode order.
+    pub fn cuts_fragments(&self) -> bool {
+        self.copies_video() && !self.fragmented() && fragment_source(&self.container)
     }
 
     pub fn keyframe_fallback(&mut self, profile: &Profile) -> Result<(), &'static str> {
@@ -486,6 +493,10 @@ fn supports(list: &Option<Vec<String>>, defaults: &[&str], value: &str) -> bool 
 }
 fn modern_codec(codec: &str) -> bool {
     matches!(codec, "hevc" | "av1" | "vp9")
+}
+/// Source containers whose timestamps survive a copy into MP4.
+fn fragment_source(container: &str) -> bool {
+    matches!(container, "mp4" | "mkv" | "webm" | "mpegts")
 }
 fn number(v: &Value) -> u32 {
     v.as_u64().unwrap_or_default().min(u32::MAX as u64) as u32
@@ -740,11 +751,17 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         ) => DynamicRange::Sdr,
         _ => DynamicRange::Unknown,
     });
+    // Profile 7 and profile 8.1 carry an HDR10 picture under the Dolby Vision
+    // data.
+    let hdr10_under_dolby = text(&v["codec_name"]) == "hevc"
+        && transfer == "smpte2084"
+        && matches!(dolby, Some(7 | 8))
+        && matches!(text(&v["color_primaries"]), "" | "bt2020");
     let local_map = matches!(p.preset, Preset::Native)
         && p.client_tone_mapping
         && !p.hdr
         && pq_or_hlg
-        && dolby.is_none();
+        && (dolby.is_none() || hdr10_under_dolby);
     let high = text(&v["bits_per_raw_sample"])
         .parse::<u32>()
         .is_ok_and(|n| n > 8)
@@ -819,14 +836,10 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
             level > limit.max_level
         }
     });
-    // Profile 7 and profile 8.1 carry an HDR10 picture under the Dolby Vision
-    // data. The desktop player keeps the original rules.
-    let base_layer = vc == "hevc"
-        && matches!(p.preset, Preset::Portable)
-        && p.hdr
-        && transfer == "smpte2084"
-        && matches!(dolby, Some(7 | 8))
-        && matches!(text(&v["color_primaries"]), "" | "bt2020");
+    // The player shows the HDR10 picture on an HDR display, or maps it to SDR.
+    // libmpv ignores the Dolby Vision data, so it can play the original file.
+    // Browsers receive a copy without that data.
+    let base_layer = hdr10_under_dolby && (p.hdr || local_map);
 
     let mut reasons = Vec::new();
     let mut transcode = false;
@@ -897,7 +910,10 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         ),
         (alternate_audio, "audio_track"),
         (format_mismatch, "browser_format"),
-        (base_layer && !p.dolby_vision, "dolby_vision_removed"),
+        (
+            base_layer && !p.dolby_vision && matches!(p.preset, Preset::Portable),
+            "dolby_vision_removed",
+        ),
         // Safari plays HEVC in MP4 only under the hvc1 tag.
         (
             vc == "hevc"
@@ -957,7 +973,7 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
     }
     // A copy from an arbitrary input offset can expose frames from the
     // preceding keyframe. Decode pre-roll and start a fresh GOP on a seek.
-    if fragmented && p.stream_start_ms > 0 && !transcode {
+    if fragmented && p.stream_start_ms > 0 && !p.keyframe_start && !transcode {
         transcode = true;
         reasons.push("precise_seek".into());
     }
@@ -969,7 +985,7 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         && matches!(pixel, "yuv420p" | "yuvj420p" | "yuv420p10le")
         && !deinterlace
         && (dolby.is_none() || base_layer)
-        && matches!(container, "mp4" | "mkv" | "webm" | "mpegts")
+        && fragment_source(container)
         && (matches!(p.preset, Preset::Native) || decoder.is_some())
         && (!fragmented
             || p.direct_formats.as_ref().is_none_or(|formats| {
@@ -1135,7 +1151,7 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         output: Some(PlaybackOutput {
             dynamic_range: if hdr && transcode {
                 Some(DynamicRange::Sdr)
-            } else if dolby_strip {
+            } else if base_layer && !p.dolby_vision {
                 Some(DynamicRange::Hdr10)
             } else {
                 source_dynamic_range
@@ -1144,7 +1160,10 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
                 container
             } else if fragmented {
                 "fmp4"
-            } else if copied && modern_codec(vc) {
+            } else if copied
+                && (modern_codec(vc)
+                    || matches!(p.preset, Preset::Native) && fragment_source(container))
+            {
                 "mp4"
             } else {
                 "mpegts"

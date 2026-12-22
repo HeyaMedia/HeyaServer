@@ -40,6 +40,10 @@ Set `video_limits` to state the highest level and bit depth that each video code
 The server applies an entry to direct play and copies. The entry replaces `ten_bit` for that codec.
 Levels use FFprobe numbers: 153 is HEVC 5.1, 13 is AV1 5.1, and 51 is VP9 5.1.
 
+Set `keyframe_start` to accept a restarted MP4 stream that starts before the requested position.
+The stream then starts at the previous keyframe, so the server can copy the video.
+`plan.stream_start_ms` reports that keyframe. Seek forward inside the stream by the difference.
+
 ```json
 {"video_limits": [{"codec": "hevc", "max_level": 153, "bit_depth": 10}]}
 ```
@@ -52,6 +56,8 @@ Leave this capability off for renderers without verified tone mapping.
 Set `dolby_vision` with `hdr` only if the player and display also accept the source's Dolby Vision format.
 Transcoded HDR10 and HLG use tone mapping to SDR in BT.709. Copied HEVC, AV1 and VP9 keep their range.
 The same conversion applies to Dolby Vision profiles 7 and 8 with a usable PQ or HLG base layer.
+Profiles 7 and 8.1 with an HDR10 base layer also play directly in the `native` preset, without `dolby_vision`.
+libmpv ignores the Dolby Vision data and draws the HDR10 picture. The plan reports an `hdr10` output.
 Read `plan.source_dynamic_range` for the source and `plan.output.dynamic_range` for the delivered stream.
 Video range values are `sdr`, `hdr10`, `hlg`, `dolby_vision`, and `unknown`. Audio-only plans use `null`.
 A direct HDR stream keeps its source range when `plan.client_tone_mapping` is true. The native player maps those frames for the display.
@@ -81,7 +87,8 @@ Keep tickets out of logs, diagnostics, and persistent state.
 ### Copied video
 
 The server copies video when the player decodes it and no other rule requires conversion.
-H.264 copies use MPEG transport stream segments. HEVC, AV1 and VP9 copies use fragmented MP4.
+The `native` preset receives copies in fragmented MP4. Other players receive H.264 in MPEG transport stream segments.
+HEVC, AV1 and VP9 copies always use fragmented MP4.
 
 | Source and player | Video result |
 | --- | --- |
@@ -91,19 +98,22 @@ H.264 copies use MPEG transport stream segments. HEVC, AV1 and VP9 copies use fr
 | Codec, level, bit depth or resolution outside the profile | Convert |
 | HDR10 or HLG with `hdr` false | Convert with tone mapping |
 | Quality preset, rate limit, bitmap subtitle burn or deinterlacing | Convert |
-| Restarted MP4 stream at a nonzero offset | Convert |
+| Restarted MP4 stream at a nonzero offset, with `keyframe_start` | Copy from the previous keyframe |
+| The same stream without `keyframe_start`, or without a keyframe in 12 seconds | Convert |
 | Dolby Vision profile 7 or 8.1, `portable` preset with `hdr` | Copy the HDR10 base layer |
-| Other Dolby Vision in a plan that is not direct | Convert, or reject profile 5 |
+| Dolby Vision profile 7 or 8.1, `native` preset with `hdr` or `client_tone_mapping` | Play the original file |
+| Other Dolby Vision, without `dolby_vision` | Convert, or reject profile 5 |
 
-A copy also requires an MP4, Matroska, WebM or MPEG transport stream source.
+A copy in fragmented MP4 also requires an MP4, Matroska, WebM or MPEG transport stream source.
+H.264 transport stream segments from these sources come from the same MP4 cut, so no frame repeats.
 Copied HEVC has the `hvc1` tag. A `portable` player receives a remux for MP4 sources with another HEVC tag.
 
 The server removes Dolby Vision data with the FFmpeg `dovi_rpu` and `filter_units` filters.
 The plan reports `dolby_vision_removed` and an `hdr10` output. Without these filters, the server converts the video.
-The `native` preset keeps its earlier Dolby Vision rules.
+The `native` preset uses the same filters when it receives a copy of profile 7 or 8.1.
 
 For fragmented MP4 HLS, `plan.output.container` is `mp4`. The master playlist declares `CODECS`, `VIDEO-RANGE` and `RESOLUTION`.
-Its media playlist refers to `init.mp4` and numbered `.m4s` segments. Each segment starts at a source keyframe.
+Its media playlist refers to `init.mp4` and numbered `.m4s` segments. Each copied segment starts at a source keyframe.
 One copied segment can use up to 128 MiB. The server converts a file whose segments can exceed this size.
 The plan then reports `segment_size`.
 
@@ -174,10 +184,13 @@ For conversion, `plan.output.container` is `fmp4`. The response has one ticketed
 HTTP 200 and `Accept-Ranges: none`. `HEAD` checks the ticket without starting a converter.
 The stream uses bounded memory and creates no temporary movie file.
 
-The browser starts its clock at zero for each new stream. A seek or renewal at a nonzero offset starts
-a fresh encode so a preceding keyframe cannot change the requested start. Send that offset in milliseconds
-relative to the current file. The same offset applies to the player's displayed time and progress reports.
-For WebVTT the server trims cues before the offset and retains the visible portion of a cue crossing the seek.
+The browser starts its clock at zero for each new stream. For a seek or renewal, send the offset in
+milliseconds relative to the current file. `plan.stream_start_ms` reports the start of the stream.
+Add it to the player's clock for displayed time and progress reports.
+A client with `keyframe_start` can receive a copy that starts at the previous keyframe. It then seeks forward inside the stream.
+If the browser refuses that seek, playback starts a few seconds early with correct times.
+Without `keyframe_start`, the server encodes from the exact offset.
+For WebVTT the server trims cues before the stream start and retains the visible portion of a cue crossing it.
 Bitmap subtitles can be burned into video. The server stops the stream when the ticket expires,
 the session ends, access changes or the client disconnects.
 
@@ -281,7 +294,7 @@ An increase requires eight buffered seconds, three samples with headroom and 20 
 After an interruption the client requests renewal at the last file position.
 It limits automatic recovery to two attempts until playback advances 30 seconds or the file changes.
 For a repeated direct playback failure, `decoder_failed: true` on `/renew` requests compatible server conversion for that file.
-The server also accepts it for a copied HEVC, AV1 or VP9 plan.
+The server also accepts it for any plan that copies video.
 An early end preserves the position and does not advance to the next part.
 
 ### Skip markers
@@ -371,6 +384,7 @@ A missing grant or expired ticket prevents new reads.
 If the file changed, rescan the library and request a new plan.
 HTTP 422 indicates an invalid profile, invalid stream, unknown duration, unsupported subtitle, or incompatible output.
 Dolby Vision profile 5 requires a compatible direct player.
+The `native` preset does not qualify, because libmpv draws profile 5 with wrong colors in the app.
 Video conversion uses FFmpeg with `libx264` or a working hardware encoder.
 Tone mapping requires FFmpeg with `tonemap` and either `zscale` or color transfer conversion in `scale`.
 DVD and DVB overlays use reference scaling where FFmpeg supports it.
@@ -383,7 +397,7 @@ Check the measured routes, installed FFmpeg codecs, device access, and source fi
 Driver discovery cannot confirm sustained throughput, HDR color accuracy or recovery from device loss.
 Those results remain unverified on Apple, Intel, AMD and NVIDIA hardware.
 Copied HEVC, AV1, VP9 and HDR playback remain unverified in browsers and the native player.
-Dolby Vision removal remains unverified with a Dolby Vision source.
+Dolby Vision removal and native direct play remain unverified with a Dolby Vision source.
 DVD and DVB timing after a seek also depends on the source's bitmap events and FFmpeg build.
 Preparation reduces server startup work. The native player still opens the next decoder after the switch, so a short gap can remain.
 

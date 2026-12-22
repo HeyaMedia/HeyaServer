@@ -155,7 +155,15 @@ pub(super) fn video_codec(init: &[u8]) -> Option<String> {
         let at = init.windows(4).position(|w| w == name)?;
         init.get(at + 4..)
     };
-    if let Some(c) = config(b"hvcC") {
+    if let Some(c) = config(b"avcC") {
+        // Profile, compatibility and level.
+        Some(format!(
+            "avc1.{:02X}{:02X}{:02X}",
+            c.get(1)?,
+            c.get(2)?,
+            c.get(3)?
+        ))
+    } else if let Some(c) = config(b"hvcC") {
         let profile = *c.get(1)?;
         let space = ["", "A", "B", "C"][usize::from(profile >> 6)];
         let tier = if profile & 0x20 != 0 { 'H' } else { 'L' };

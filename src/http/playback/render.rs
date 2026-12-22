@@ -145,6 +145,8 @@ struct Segment<'a> {
     preroll: u64,
     /// The segment reaches the end of the file.
     last: bool,
+    /// Write MP4 fragments with source times, for `mp4::fragments` to cut.
+    cut: bool,
     filters: Filters,
 }
 
@@ -180,9 +182,11 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
         end,
         preroll,
         last,
+        cut,
         filters: available,
     } = work;
-    let segmented = plan.segmented_mp4();
+    // A restarted MP4 stream that copies video starts on the keyframe at `start`.
+    let resumed = plan.fragmented() && plan.action != Action::Transcode && start > 0;
     let audio_rate = if plan.video.is_some() && !plan.copy_audio {
         (rendition.kbps / 4).clamp(48, 160)
     } else {
@@ -205,7 +209,7 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
         });
     // Bitmap events can begin before this segment. Decode a bounded pre-roll to
     // retain events that overlap the cut and trim the filtered output afterward.
-    let seek = if segmented {
+    let seek = if cut || resumed {
         preroll
     } else if plan.burn_subtitle {
         start.saturating_sub(12_000)
@@ -213,15 +217,15 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
         start
     };
     let mut cmd = input(path, seek, route, native, plan.tone_map);
-    if segmented {
+    if cut || resumed {
         // Keep source times, so separate processes share one timeline.
         cmd.args(["-copyts", "-start_at_zero"]);
     }
     // Input seeking rewinds to the preceding video keyframe. The decoder
     // discards pre-roll, but copied AAC packets otherwise start too early.
-    if seek < start && !segmented {
+    if seek < start && !cut && !resumed {
         cmd.args(["-ss", &format!("{:.3}", (start - seek) as f64 / 1000.)]);
-    } else if start > 0 && route.is_some() && plan.audio.is_some() && plan.copy_audio {
+    } else if start > 0 && route.is_some() && plan.audio.is_some() && plan.copy_audio && !cut {
         cmd.args(["-ss", "0"]);
     }
     if let Some(video) = plan.video {
@@ -336,9 +340,16 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
             if plan.video_codec == "hevc" {
                 cmd.args(["-tag:v", "hvc1"]);
             }
+            let mut bitstream = Vec::new();
+            if resumed {
+                bitstream.push(drop_before(start));
+            }
             if plan.copy.dolby_strip {
                 // Type 63 holds the profile 7 enhancement layer.
-                cmd.args(["-bsf:v", "filter_units=remove_types=63,dovi_rpu=strip=1"]);
+                bitstream.push("filter_units=remove_types=63,dovi_rpu=strip=1".into());
+            }
+            if !bitstream.is_empty() {
+                cmd.args(["-bsf:v", &bitstream.join(",")]);
             }
         }
     }
@@ -346,7 +357,20 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
         cmd.args(["-map", &format!("0:{audio}")]);
         if plan.copy_audio {
             cmd.args(["-c:a", "copy"]);
+            if resumed {
+                // A custom filter stops FFmpeg from adding the AAC one that
+                // transport stream sources need.
+                let adts = if plan.audio_codec == "aac" {
+                    ",aac_adtstoasc"
+                } else {
+                    ""
+                };
+                cmd.args(["-bsf:a", &format!("{}{adts}", drop_before(start))]);
+            }
         } else {
+            if resumed {
+                cmd.args(["-af", &format!("atrim=start={:.3}", start as f64 / 1000.)]);
+            }
             cmd.args([
                 "-c:a",
                 "aac",
@@ -355,7 +379,7 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 "-b:a",
                 &format!("{audio_rate}k"),
             ]);
-            if plan.video.is_some() && !segmented && (start > 0 || plan.burn_subtitle) {
+            if plan.video.is_some() && !cut && !resumed && (start > 0 || plan.burn_subtitle) {
                 cmd.args(["-af", "aresample=async=1:first_pts=0"]);
             }
             if let Some(rate) = plan.audio_sample_rate {
@@ -367,7 +391,7 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     if sample {
         let duration = if plan.tone_map { "0.5" } else { "2" };
         cmd.args(["-t", duration, "-f", "null", "-"]);
-    } else if segmented {
+    } else if cut {
         // Read past the next boundary so the last fragment here is complete.
         if !last {
             cmd.args([
@@ -396,6 +420,12 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
             "pipe:1",
         ]);
     } else if plan.fragmented() {
+        if resumed {
+            cmd.args([
+                "-output_ts_offset",
+                &format!("-{:.3}", start as f64 / 1000.),
+            ]);
+        }
         cmd.args([
             "-movflags",
             "+empty_moov+default_base_moof+frag_keyframe+skip_trailer",
@@ -488,7 +518,20 @@ pub async fn boundaries(
     if plan.copy.dolby_strip && !can_strip_dolby_vision().await {
         plan.convert_video(profile, "dolby_vision")?;
     }
-    if plan.action == Action::Direct || plan.fragmented() {
+    if plan.fragmented() {
+        // A copy can only start on a keyframe. Report the one that is used.
+        if let Some(video) = plan.video
+            && plan.action != Action::Transcode
+            && plan.stream_start_ms > 0
+        {
+            match keyframe_before(path, video, plan.stream_start_ms).await {
+                Some(start) => plan.stream_start_ms = start,
+                None => plan.convert_video(profile, "precise_seek")?,
+            }
+        }
+        return Ok(vec![]);
+    }
+    if plan.action == Action::Direct {
         return Ok(vec![]);
     }
     if let Some(video) = plan.video
@@ -501,7 +544,7 @@ pub async fn boundaries(
         if let Ok(Ok(v)) = tokio::time::timeout(budget, index.boundaries(path, budget)).await
             && v.windows(2).all(|p| p[1] - p[0] <= 12_000)
         {
-            if !plan.segmented_mp4() {
+            if !plan.cuts_fragments() {
                 return Ok(v);
             }
             // Allow a quarter above the average rate for the longest segment.
@@ -572,6 +615,138 @@ async fn keyframe_origin(path: &MediaInput, video: u32) -> Option<u64> {
     })?;
     let start = seconds(&value["format"]["start_time"]).unwrap_or(0.);
     Some(((first - start).max(0.) * 1e6).round() as u64)
+}
+
+// Video before the keyframe would not decode, so a restarted copy drops it.
+fn drop_before(start: u64) -> String {
+    format!(
+        "noise=drop=lt(pts*tb\\,{:.3})",
+        start as f64 / 1000. - 0.002
+    )
+}
+
+/// The last keyframe at or before `at_ms`, found with a few one-packet reads.
+/// `None` leaves the restart to conversion.
+async fn keyframe_before(path: &MediaInput, video: u32, at_ms: u64) -> Option<u64> {
+    let _slot = COPIES.acquire().await.ok()?;
+    let read = async |interval: Option<String>| -> Option<serde_json::Value> {
+        let mut command = Command::new("ffprobe");
+        command.args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            path.protocols(),
+            "-format_whitelist",
+            probe::FORMATS,
+            "-select_streams",
+            &video.to_string(),
+            "-of",
+            "json",
+        ]);
+        match interval {
+            Some(interval) => command.args([
+                "-read_intervals",
+                &interval,
+                "-show_entries",
+                "packet=pts_time,flags",
+            ]),
+            None => command.args(["-show_entries", "format=start_time"]),
+        };
+        command.arg("-i").arg(path);
+        let bytes = probe::output_with_timeout(command, 1 << 20, Duration::from_secs(5))
+            .await
+            .ok()??;
+        serde_json::from_slice(&bytes).ok()
+    };
+    let seconds = |v: &serde_json::Value| v.as_str()?.parse::<f64>().ok();
+    let start = seconds(&read(None).await?["format"]["start_time"]).unwrap_or(0.);
+    let at = start + at_ms as f64 / 1000.;
+    // A seek can land after the position when decode and display order differ.
+    for back in [0., 3., 10.] {
+        let value = read(Some(format!("{:.3}%+#1", (at - back).max(0.)))).await?;
+        let packet = &value["packets"][0];
+        let Some(time) = seconds(&packet["pts_time"]) else {
+            continue;
+        };
+        let key = packet["flags"].as_str().is_some_and(|f| f.starts_with('K'));
+        // Longer gaps would replay too much.
+        if key && time <= at + 0.001 && at - time <= 12. {
+            return Some(((time - start).max(0.) * 1000.).round() as u64);
+        }
+    }
+    None
+}
+
+/// Put one segment's MP4 fragments into MPEG-TS, on the playlist's timeline.
+async fn transport_stream(mut input: Vec<u8>, media: Vec<u8>, offset: f64) -> Result<Vec<u8>> {
+    input.extend(media);
+    let mut command = Command::new("ffmpeg");
+    command.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "pipe",
+        "-copyts",
+        "-f",
+        "mp4",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        // A segment can open on a keyframe that is not an IDR picture, so
+        // repeat the decoder parameters on every keyframe.
+        "-bsf:v",
+        "h264_mp4toannexb,dump_extra=freq=keyframe",
+        "-output_ts_offset",
+        &format!("{:.3}", -offset),
+        "-muxdelay",
+        "0",
+        "-muxpreload",
+        "0",
+        // A shift of one segment alone would make it overlap the next.
+        "-avoid_negative_ts",
+        "disabled",
+        "-mpegts_flags",
+        "+resend_headers",
+        "-f",
+        "mpegts",
+        "pipe:1",
+    ]);
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start segment muxer")?;
+    let mut stdin = child.stdin.take().context("missing muxer input")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("missing muxer output")?
+        .take(MAX_COPY_CHUNK + 1);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let write = async move {
+            stdin.write_all(&input).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let read = async {
+            let mut output = Vec::new();
+            stdout.read_to_end(&mut output).await?;
+            ensure!(
+                output.len() as u64 <= MAX_COPY_CHUNK,
+                "segment exceeds size limit"
+            );
+            Ok::<_, anyhow::Error>(output)
+        };
+        let ((), output) = tokio::try_join!(write, read)?;
+        ensure!(child.wait().await?.success(), "segment failed");
+        Ok(output)
+    })
+    .await
+    .context("segment muxer timed out")?
 }
 
 /// The media playlist for copied video in MP4. Times continue across segments.
@@ -732,9 +907,10 @@ pub async fn chunk(
         end: times[index + 1] as u64,
         preroll: (back as u64).saturating_sub(1000),
         last: index + 2 == times.len(),
+        cut: plan.cuts_fragments(),
         filters: filters(plan).await,
     };
-    let chunk = if plan.segmented_mp4() {
+    let chunk = if work.cut {
         let _slot = COPIES.acquire().await?;
         // Boundaries are rounded to milliseconds.
         let at = |ms: u64| ms as f64 / 1000. + plan.copy.origin_us as f64 / 1e6 - 0.02;
@@ -755,6 +931,13 @@ pub async fn chunk(
             MAX_COPY_CHUNK,
         )
         .await?;
+        let (init, data) = if plan.segmented_mp4() {
+            (init, data)
+        } else {
+            // Keep half a second, so early decode times stay positive.
+            let offset = MP4_OFFSET - 0.5 + plan.copy.origin_us as f64 / 1e6;
+            (vec![], transport_stream(init, data, offset).await?)
+        };
         Chunk {
             data: data.into(),
             init: init.into(),
@@ -875,8 +1058,16 @@ pub(super) async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
         rendition: plan.rendition(),
         start: plan.stream_start_ms,
         end: plan.duration_ms,
-        preroll: plan.stream_start_ms,
+        // Transport streams seek less exactly, so read further back.
+        preroll: plan
+            .stream_start_ms
+            .saturating_sub(if plan.container == "mpegts" {
+                12_000
+            } else {
+                1000
+            }),
         last: true,
+        cut: false,
         filters: filters(plan).await,
     };
     if plan.action == Action::Transcode {
