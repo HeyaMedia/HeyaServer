@@ -679,6 +679,8 @@ async fn scan_path(
             let identity_changed = row.object_key != file.object_key;
             let reprobe = media && (args.reprobe || row.rescan_needed || !row.current());
             let verify = media && args.verify && row.status != "error";
+            // A requested reprobe also reads the NFO and match files again.
+            let reread = args.reprobe && matches!(file.class, "nfo" | "plexmatch");
             let assets_changed =
                 media && revision(library, file, &index) != revision(library, file, &old_assets);
             if row.class == "primary" && file.class != "primary" {
@@ -691,6 +693,7 @@ async fn scan_path(
             if row.current()
                 && !reset
                 && !reprobe
+                && !reread
                 && !verify
                 && !assets_changed
                 && !identity_changed

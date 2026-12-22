@@ -5,6 +5,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::plan::{Layout, Plan, sort_title};
+use crate::metadata::{NFO_ORDINAL, PROVIDER_ORDINAL};
 
 pub(super) async fn publish(
     conn: &mut PgConnection,
@@ -245,9 +246,82 @@ async fn save_details(
         .bind(items)
         .bind(keys)
         .bind(values)
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
     }
+    save_nfo(conn, plan, ids).await
+}
+
+/// Replace the NFO fallback rows of video items. A key that already has a
+/// downloaded value gets none. Metadata writes remove the rows that they
+/// supersede later.
+async fn save_nfo(conn: &mut PgConnection, plan: &Plan, ids: &HashMap<String, Uuid>) -> Result<()> {
+    let mut replaced = Vec::new();
+    let (mut items, mut keys, mut ordinals, mut values) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (item_key, item) in &plan.0 {
+        // A movie or episode comes with all its files. A series or season can
+        // be in a batch that read no NFO for it, and then keeps its rows.
+        let complete = matches!(item.layout, Layout::Movie | Layout::Episode { .. });
+        let video =
+            complete || matches!(item.layout, Layout::Series { .. } | Layout::Season { .. });
+        if !video || (!complete && item.local.is_none()) {
+            continue;
+        }
+        let id = ids[item_key];
+        replaced.push(id);
+        let Some(local) = &item.local else { continue };
+        let single = [
+            ("overview", &local.overview),
+            ("rating_imdb", &local.rating_imdb),
+        ];
+        let rows = single
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, 0, value.as_ref()?)))
+            .chain(
+                (0..)
+                    .zip(&local.genres)
+                    .map(|(n, genre)| ("genre", n, genre)),
+            );
+        for (key, ordinal, value) in rows {
+            items.push(id);
+            keys.push(key);
+            ordinals.push(NFO_ORDINAL + ordinal);
+            values.push(value.clone());
+        }
+    }
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "DELETE FROM entities_details d WHERE d.entity_id=ANY($1) AND d.ordinal>=$2 AND d.ordinal<$3
+           AND NOT EXISTS (SELECT FROM unnest($4::uuid[],$5::text[],$6::int[],$7::text[])
+             v(entity_id,key,ordinal,value) WHERE v.entity_id=d.entity_id AND v.key=d.key
+             AND v.ordinal=d.ordinal AND v.value=d.value)",
+    )
+    .bind(replaced)
+    .bind(NFO_ORDINAL)
+    .bind(PROVIDER_ORDINAL)
+    .bind(&items)
+    .bind(&keys)
+    .bind(&ordinals)
+    .bind(&values)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT * FROM unnest($1::uuid[],$2::text[],$3::int[],$4::text[]) v(entity_id,key,ordinal,value)
+         WHERE NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=v.entity_id
+                           AND d.key=v.key AND d.ordinal>=$5)
+         ON CONFLICT(entity_id,key,ordinal) DO NOTHING",
+    )
+    .bind(items)
+    .bind(keys)
+    .bind(ordinals)
+    .bind(values)
+    .bind(PROVIDER_ORDINAL)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

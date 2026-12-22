@@ -6,6 +6,58 @@ static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
     pattern(r"(?i)[{\[](tmdb|imdb|anidb|tvdb|tvmaze)[-:= ](tt[0-9]+|[0-9]+)[}\]]")
 });
 static GROUP: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:\[[^\]]+\]\s*)+"));
+static AIRED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?:^|[ ._(\[-])(?P<date>(?P<year>(?:19|20)[0-9]{2})(?P<first>[ ._-])(?P<month>[0-9]{2})(?P<second>[ ._-])(?P<day>[0-9]{2}))(?:[ ._)\]-]|$)",
+    )
+});
+
+// Only a year-month-day date with one separator. Other orders are ambiguous.
+fn air_date(c: &Captures<'_>) -> Option<chrono::NaiveDate> {
+    if c["first"] != c["second"] {
+        return None;
+    }
+    chrono::NaiveDate::from_ymd_opt(
+        c["year"].parse().ok()?,
+        c["month"].parse().ok()?,
+        c["day"].parse().ok()?,
+    )
+}
+
+/// An episode named by its air date, such as `Show - 2024-03-15 - Title`. The
+/// words before the date must be the name of the series folder. The catalog
+/// finds the season and episode in the saved episode lists. Anime series have
+/// no lists, so their dated names stay unrecognized.
+pub(super) fn aired(path: &Path, anime: bool) -> Option<(Entry, String, Option<i32>)> {
+    if anime {
+        return None;
+    }
+    let file = GROUP.replace(stem(path), "");
+    let mut dates = AIRED.captures_iter(&file);
+    let found = dates.next()?;
+    if dates.next().is_some() {
+        return None;
+    }
+    let date = air_date(&found)?;
+    let before =
+        file[..found.name("date")?.start()].trim_end_matches([' ', '.', '_', '-', '(', '[']);
+    let (series, year) = dated(before);
+    let file_title = clean(series);
+    let (folder, folder_year) = dated(super::series_folder(path)?);
+    let title = clean(folder);
+    if !file_title.is_empty() && !super::equal_title(&file_title, &title) {
+        return None;
+    }
+    let entry = Entry {
+        title,
+        year: folder_year.or(year),
+        season: path.parent().and_then(season_folder),
+        aired: Some(date),
+        ids: path_ids(path),
+        ..Default::default()
+    };
+    Some((entry, file_title, year))
+}
 
 pub(super) fn path_ids(path: &Path) -> Ids {
     IDENTIFIER
@@ -288,7 +340,17 @@ pub fn episode(path: &Path, anime: bool) -> Option<(Entry, String, Option<i32>)>
     let raw = if let Some(c) = SEASON.captures(file) {
         let start = seasoned(&c, file, anime, &mut entry)?;
         file[..start].to_owned()
-    } else if let Some(c) = anime.then(|| ABSOLUTE.captures(file)).flatten() {
+    } else if let Some(c) = anime
+        .then(|| ABSOLUTE.captures(file))
+        .flatten()
+        // `Title - 2026.12.20` is a date, not episode 2026.
+        .filter(|c| {
+            let number = c.get(2).map_or(0, |m| m.start());
+            !AIRED.captures_iter(file).any(|date| {
+                date.name("date").is_some_and(|m| m.start() == number) && air_date(&date).is_some()
+            })
+        })
+    {
         entry.absolute = Some(c[2].parse().ok()?);
         c.get(1)?.as_str().to_owned()
     } else {

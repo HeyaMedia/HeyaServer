@@ -240,13 +240,19 @@ async fn image_for(
     let Some(place) = item.place(role) else {
         return Ok(None);
     };
-    if let Some(identity) = item.provider(role)
-        && let Some(bytes) = cache::get_or_render(&place, &identity, role, width, || {
-            provider::original(&identity, role, width)
-        })
-        .await
-    {
-        return Ok(Some((bytes, identity)));
+    // A choice made in Heya comes first. For movies and series, the files
+    // beside the media come next, and downloaded artwork follows them.
+    let stored = item.provider(role);
+    let after_sidecars =
+        item.sidecars_first() && stored.as_ref().is_some_and(|(_, chosen)| !chosen);
+    let download = || async {
+        let (identity, _) = stored.as_ref()?;
+        let render = || provider::original(identity, role, width);
+        let bytes = cache::get_or_render(&place, identity, role, width, render).await?;
+        Some((bytes, identity.clone()))
+    };
+    if !after_sidecars && let Some(found) = download().await {
+        return Ok(Some(found));
     }
     for source in item.local_sources(pool, id, role).await? {
         let identity = source.identity();
@@ -254,6 +260,9 @@ async fn image_for(
         if let Some(bytes) = cache::get_or_render(&place, &identity, role, width, render).await {
             return Ok(Some((bytes, identity)));
         }
+    }
+    if after_sidecars {
+        return Ok(download().await);
     }
     Ok(None)
 }

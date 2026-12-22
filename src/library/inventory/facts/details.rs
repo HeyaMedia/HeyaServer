@@ -19,6 +19,8 @@ const NFO_FIELDS: &[&str] = &[
     "artist",
     "album_artist",
     "season",
+    "plot",
+    "rating_imdb",
 ];
 const NFO_IDS: &[&str] = &[
     "tmdb",
@@ -170,6 +172,7 @@ pub(in crate::library) async fn save_hints(
         let fields = serde_json::to_value(hints)?;
         rows.fields("nfo_", 0, &fields, NFO_FIELDS);
         rows.list("nfo_episode", &fields["episodes"]);
+        rows.list("nfo_genre", &fields["genres"]);
         for name in NFO_IDS {
             rows.add(format!("nfo_{name}"), 0, &fields["ids"][*name]);
         }
@@ -307,6 +310,9 @@ fn restore(facts: &mut FileFacts, key: &str, ordinal: i32, raw: String) {
             "year" => hints.year = raw.parse().ok(),
             "season" => hints.season = raw.parse().ok(),
             "episode" => hints.episodes.extend(raw.parse::<i32>().ok()),
+            "plot" => hints.plot = Some(raw),
+            "genre" => hints.genres.push(raw),
+            "rating_imdb" => hints.rating_imdb = Some(raw),
             id if NFO_IDS.contains(&id) => {
                 hints.ids.insert(id.to_owned(), raw);
             }

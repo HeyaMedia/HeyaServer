@@ -23,7 +23,8 @@ pub(super) struct Item {
     library_kind: Kind,
     pub(super) kind: String,
     number: Option<i32>,
-    artwork: Vec<(String, String)>,
+    /// Stored image keys and values. The flag marks a choice made in Heya.
+    artwork: Vec<(String, String, bool)>,
     chain: Vec<Node>,
 }
 
@@ -114,7 +115,7 @@ impl Item {
             return Ok(None);
         };
         let artwork = sqlx::query_as(
-            "SELECT key,value FROM (
+            "SELECT key,value,ordinal<0 FROM (
                 SELECT key,value,-1 AS ordinal FROM entity_overrides WHERE entity_id=$1
                 UNION ALL SELECT key,value,ordinal FROM entities_details WHERE entity_id=$1
              ) images WHERE key IN ('artwork_poster','artwork_cover','artwork_portrait',
@@ -138,9 +139,19 @@ impl Item {
         Place::new(&self.chain, role.name())
     }
 
-    pub(super) fn provider(&self, role: Role) -> Option<String> {
+    /// Movies and series prefer the files that the owner put beside them to
+    /// downloaded artwork.
+    pub(super) fn sidecars_first(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "movie" | "tv" | "anime" | "season" | "episode"
+        )
+    }
+
+    /// The stored image of a role, and whether someone chose it in Heya.
+    pub(super) fn provider(&self, role: Role) -> Option<(String, bool)> {
         let slot = role.slot();
-        self.artwork.iter().find_map(|(name, raw)| {
+        self.artwork.iter().find_map(|(name, raw, chosen)| {
             let stored_slot = match name.strip_prefix("artwork_")? {
                 "cover" | "portrait" => "poster",
                 other => other,
@@ -151,7 +162,8 @@ impl Item {
             let value = Key::lookup(Scope::Entity, name).ok()?.parse(raw).ok()?;
             let path = value.public_text()?;
             let source = if path.starts_with('/') { "tmdb" } else { "" };
-            display::image_url(&serde_json::json!({"path":path,"source":source}), slot)
+            let url = display::image_url(&serde_json::json!({"path":path,"source":source}), slot)?;
+            Some((url, *chosen))
         })
     }
 
@@ -292,9 +304,9 @@ impl Item {
         }
         match (self.kind.as_str(), role.slot(), candidate.asset) {
             ("episode", "still", Some("thumb")) => own,
-            ("season", "poster", Some("season_poster")) => self
-                .number
-                .is_some_and(|n| name == format!("season{n:02}-poster")),
+            ("season", "poster", Some("season_poster")) => self.number.is_some_and(|n| {
+                name == format!("season{n:02}-poster") || n == 0 && name == "season-specials-poster"
+            }),
             ("episode" | "season", _, _) => false,
             ("track", "poster", Some("poster")) => own,
             ("track", _, _) => false,

@@ -36,7 +36,7 @@ pub(crate) use items::{retry_in, review_candidates, review_search, select_in, st
 pub(crate) use snapshots::{Recheck, recheck};
 pub(crate) use storefront::queue as queue_store_tags;
 pub use sync::consume;
-pub(crate) use writer::set_title;
+pub(crate) use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};
 
 #[derive(Args)]
 pub struct Metadata {

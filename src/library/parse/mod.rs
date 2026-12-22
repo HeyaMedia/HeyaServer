@@ -14,7 +14,7 @@ use super::{
 
 pub type Sidecars = HashMap<String, Hints>;
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct Entry {
     pub title: String,
     pub(in crate::library) year: Option<i32>,
@@ -28,7 +28,31 @@ pub struct Entry {
     pub(in crate::library) episodes: Vec<i32>,
     pub(in crate::library) absolute: Option<i32>,
     pub(in crate::library) episode_title: Option<String>,
+    /// The air date of an episode that the name gives no number for.
+    pub(in crate::library) aired: Option<chrono::NaiveDate>,
     pub(in crate::library) ids: Ids,
+    /// NFO text of the movie or series, of its season and of the episode.
+    pub(in crate::library) local: Option<Local>,
+    pub(in crate::library) season_local: Option<Local>,
+    pub(in crate::library) episode_local: Option<Local>,
+}
+
+/// What a verified NFO says about a title, beyond its identity.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Local {
+    pub(in crate::library) overview: Option<String>,
+    pub(in crate::library) genres: Vec<String>,
+    pub(in crate::library) rating_imdb: Option<String>,
+}
+
+impl Local {
+    // Seasons and episodes take the plot only.
+    fn plot(hints: &Hints) -> Self {
+        Self {
+            overview: hints.plot.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 fn pattern(value: &str) -> Regex {
@@ -308,6 +332,13 @@ fn apply_video(entry: &mut Entry, hints: &Hints) {
     }
     entry.year = entry.year.or(hints.year);
     entry.ids.extend(hints.ids.clone());
+    if hints.plot.is_some() || hints.rating_imdb.is_some() || !hints.genres.is_empty() {
+        entry.local = Some(Local {
+            overview: hints.plot.clone(),
+            genres: hints.genres.clone(),
+            rating_imdb: hints.rating_imdb.clone(),
+        });
+    }
 }
 
 fn episodes_in_file(entry: &Entry) -> usize {
@@ -461,7 +492,12 @@ pub fn identify(
                 file_series = Some((title, year));
                 entry
             })
-            .or_else(|| sidecar_episode(path, sidecars)),
+            .or_else(|| sidecar_episode(path, sidecars))
+            .or_else(|| {
+                let (entry, title, year) = video::aired(path, kind == Kind::Anime)?;
+                file_series = Some((title, year));
+                Some(entry)
+            }),
         Kind::Music => probe
             .and_then(music::embedded)
             .or_else(|| music::track(path))
@@ -573,17 +609,28 @@ pub fn identify(
                     review(allowed.and(Err(CONFLICT)));
                 }
             }
-            if let Some(hints) = own {
+            // A dated name has no number to compare an NFO against.
+            if let Some(hints) = own.filter(|_| entry.aired.is_none()) {
                 let allowed = episode_hints(entry, hints);
-                if allowed.is_ok() && episodes_in_file(entry) == 1 && hints.title.is_some() {
-                    entry.episode_title.clone_from(&hints.title);
+                if allowed.is_ok() && episodes_in_file(entry) == 1 {
+                    if hints.title.is_some() {
+                        entry.episode_title.clone_from(&hints.title);
+                    }
+                    entry.episode_local = Some(Local::plot(hints));
                 }
                 review(allowed);
             }
-            if let Some(hints) = nearby(sidecars, path, "season.nfo")
-                && (hints.kind != "season" || dates_disagree(entry.season, hints.season))
-            {
-                review(Err(CONFLICT));
+            if let Some(hints) = nearby(sidecars, path, "season.nfo") {
+                if hints.kind != "season" || dates_disagree(entry.season, hints.season) {
+                    review(Err(CONFLICT));
+                } else if let Some(folder) = path.parent()
+                    // Jellyfin names the number <seasonnumber>, so take the
+                    // text only from the folder of this season.
+                    && video::season_folder(folder).is_some_and(|n| Some(n) == entry.season)
+                    && lookup(sidecars, &folder.join("season.nfo")).is_some()
+                {
+                    entry.season_local = Some(Local::plot(hints));
+                }
             }
         }
         Kind::Music => {

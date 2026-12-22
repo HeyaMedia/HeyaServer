@@ -12,11 +12,15 @@ Use the path from browsing when available. Change `w` for the display size and k
 
 `preview_url` builds the path with the first 12 hexadecimal digits of SHA-256 over `role + "\n" + source identity`. Use the selected provider URL as the provider identity. For a scanned file, use `file:{file_id}:{size}:{mtime}` with decimal bytes and nanoseconds.
 
-The server checks sources in this order.
+For movies, series, seasons and episodes, the server checks sources in this order.
 
-1. Choose artwork from the stored metadata snapshot. Use its stored original, or download the original once.
+1. Use the artwork that an administrator chose in Heya.
 2. Read matching sidecars from the scanned inventory.
-3. Extract a cover from eligible audio, CBZ, or EPUB sources.
+3. Choose artwork from the stored metadata snapshot. Use its stored original, or download the original once.
+
+For music and books, a chosen or downloaded image comes before the sidecars. The server then extracts a cover from eligible audio, CBZ, or EPUB sources.
+
+A season poster is `season01-poster` in the series folder. The specials season also accepts `season-specials-poster`. An episode still is the file name with `-thumb`.
 
 Audio covers include ID3 APIC, FLAC PICTURE, and MP4 `covr`. A CBZ uses its ComicInfo front cover or first image. An EPUB uses its package manifest's `cover-image` property or `meta name="cover"` entry.
 

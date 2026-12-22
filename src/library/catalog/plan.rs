@@ -7,7 +7,12 @@ use uuid::Uuid;
 
 use crate::keys::{Key, Scope};
 
-use super::super::{Kind, books::Evidence, parse::Entry, sidecar::Ids};
+use super::super::{
+    Kind,
+    books::Evidence,
+    parse::{Entry, Local},
+    sidecar::Ids,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Layout {
@@ -69,6 +74,9 @@ pub(super) struct Item {
     pub authors: Vec<String>,
     pub narrators: Vec<String>,
     pub details: BTreeMap<String, String>,
+    /// NFO text to show while nothing is downloaded. `None` means that this
+    /// batch read none.
+    pub local: Option<Local>,
     pub absolute: Option<i32>,
     pub sources: BTreeSet<Uuid>,
     pub links: Vec<Link>,
@@ -267,6 +275,19 @@ fn identity(
     key(layout, parent, fallback)
 }
 
+/// The catalog key of the series that a parsed episode belongs to.
+pub(super) fn series_key(anime: bool, entry: &Entry) -> String {
+    let title = entry.title.trim().to_lowercase();
+    let year = entry.year.map(|year| year.to_string()).unwrap_or_default();
+    identity(
+        Layout::Series { anime },
+        None,
+        &video_details(entry),
+        &["tmdb", "tvdb", "imdb", "tvmaze", "anidb"],
+        &[&title, &year],
+    )
+}
+
 fn edition_label(path: &str) -> Option<String> {
     let file_name = path.rsplit('/').next()?;
     let (_, tag) = file_name
@@ -288,6 +309,7 @@ impl Item {
             authors: Vec::new(),
             narrators: Vec::new(),
             details: BTreeMap::new(),
+            local: None,
             absolute: None,
             sources: BTreeSet::new(),
             links: Vec::new(),
@@ -415,6 +437,7 @@ impl Plan {
                     .map_or(number, |old| if old == number { old } else { 0 }),
             );
         }
+        item.local = item.local.take().or(candidate.local);
         for (key, value) in candidate.details {
             item.details.entry(key).or_insert(value);
         }
@@ -476,6 +499,9 @@ impl Plan {
                     &["tmdb", "imdb"],
                     &[&title_key, &year, &namespace],
                 );
+                if layout == Layout::Movie {
+                    item.local.clone_from(&entry.local);
+                }
                 item.links.push(link);
                 self.add(item_key, item, file);
             }
@@ -570,13 +596,8 @@ impl Plan {
                 let mut series = Item::new(layout, None, title);
                 series.year = entry.year;
                 series.details = video_details(entry);
-                let series_key = identity(
-                    layout,
-                    None,
-                    &series.details,
-                    &["tmdb", "tvdb", "imdb", "tvmaze", "anidb"],
-                    &[&title_key, &year],
-                );
+                series.local.clone_from(&entry.local);
+                let series_key = series_key(kind == Kind::Anime, entry);
                 self.add(series_key.clone(), series, file);
 
                 let layout = Layout::Season {
@@ -590,6 +611,7 @@ impl Plan {
                 let season_key = season_key(&series_key, entry.season);
                 let mut season = Item::new(layout, Some(series_key), &label);
                 season.context = title.to_owned();
+                season.local.clone_from(&entry.season_local);
                 self.add(season_key.clone(), season, file);
 
                 for &number in numbers.iter().filter(|n| **n >= 0) {
@@ -605,6 +627,7 @@ impl Plan {
                     let mut episode = Item::new(layout, Some(season_key.clone()), label);
                     episode.context = format!("{title} {} {number}", entry.season.unwrap_or(0));
                     episode.absolute = entry.absolute.filter(|n| numbers.len() == 1 && *n > 0);
+                    episode.local.clone_from(&entry.episode_local);
                     episode.links.push(link.clone());
                     self.add(episode_key, episode, file);
                 }

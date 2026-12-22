@@ -238,7 +238,8 @@ fn file_kind(name: &str) -> Option<ValueKind> {
     Some(match name {
         "object_key" | "companion_path" | "companion_stamp" => Text,
         "nfo_kind" | "nfo_title" | "nfo_original_title" | "nfo_show_title" | "nfo_artist"
-        | "nfo_album_artist" => Text,
+        | "nfo_album_artist" | "nfo_plot" | "nfo_genre" => Text,
+        "nfo_rating_imdb" => ImdbRating,
         "nfo_year" => Year,
         "nfo_season" | "nfo_episode" => NfoNumber,
         "nfo_tmdb" | "nfo_tvdb" | "nfo_tvmaze" | "nfo_anidb" | "nfo_itunes_album"

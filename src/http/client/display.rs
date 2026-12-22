@@ -451,7 +451,12 @@ struct CatalogDetails {
     overview: Option<String>,
 }
 
-async fn catalog_details(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> sqlx::Result<()> {
+/// Return the downloaded artwork of movies and series. The files beside the
+/// media come first, so the caller adds these images after them.
+async fn catalog_details(
+    pool: &PgPool,
+    items: &mut HashMap<Uuid, &mut Item>,
+) -> sqlx::Result<Vec<(Uuid, &'static str, String)>> {
     let ids: Vec<_> = items.keys().copied().collect();
     let fields = sqlx::query_as::<_, CatalogDetails>(
         "SELECT e.id,to_char(e.release_date,'YYYY-MM-DD') AS release_date,e.duration_ms,e.rating,
@@ -497,8 +502,8 @@ async fn catalog_details(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) ->
             display.details["status"] = json!(status);
         }
     }
-    let details = sqlx::query_as::<_, (Uuid, String, String)>(
-        "SELECT entity_id,key,value FROM (
+    let details = sqlx::query_as::<_, (Uuid, String, String, bool)>(
+        "SELECT entity_id,key,value,ordinal<0 FROM (
             SELECT entity_id,key,value,ordinal FROM entities_details WHERE entity_id=ANY($1)
             UNION ALL
             SELECT entity_id,key,value,-1 FROM entity_overrides WHERE entity_id=ANY($1)
@@ -512,7 +517,8 @@ async fn catalog_details(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) ->
     .bind(&ids)
     .fetch_all(pool)
     .await?;
-    for (id, key, value) in details {
+    let mut downloaded = Vec::new();
+    for (id, key, value, chosen) in details {
         let Some(item) = items.get_mut(&id) else {
             continue;
         };
@@ -561,30 +567,33 @@ async fn catalog_details(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) ->
             {
                 display.details[key.as_str()] = json!(value);
             }
-            "artwork_poster" | "artwork_cover" | "artwork_portrait" => {
-                if display.poster.is_none() {
-                    display.poster = stored_art(value, "poster");
-                }
-            }
-            "artwork_backdrop" if item.kind != "episode" => {
-                if display.backdrop.is_none() {
-                    display.backdrop = stored_art(value, "backdrop");
-                }
-            }
-            "artwork_still" if item.kind == "episode" => {
-                if display.backdrop.is_none() {
-                    display.backdrop = stored_art(value, "still");
-                }
-            }
-            "artwork_logo" => {
-                if display.logo.is_none() {
-                    display.logo = stored_art(value, "logo");
+            "artwork_poster" | "artwork_cover" | "artwork_portrait" | "artwork_backdrop"
+            | "artwork_still" | "artwork_logo" => {
+                let (slot, place) = match key.as_str() {
+                    "artwork_backdrop" if item.kind != "episode" => {
+                        ("backdrop", &mut display.backdrop)
+                    }
+                    "artwork_still" if item.kind == "episode" => ("still", &mut display.backdrop),
+                    "artwork_logo" => ("logo", &mut display.logo),
+                    "artwork_backdrop" | "artwork_still" => continue,
+                    _ => ("poster", &mut display.poster),
+                };
+                let video = matches!(
+                    item.kind.as_str(),
+                    "movie" | "tv" | "anime" | "season" | "episode"
+                );
+                if video && !chosen {
+                    if let Some(url) = stored_art(value, slot) {
+                        downloaded.push((id, slot, url));
+                    }
+                } else if place.is_none() {
+                    *place = stored_art(value, slot);
                 }
             }
             _ => {}
         }
     }
-    Ok(())
+    Ok(downloaded)
 }
 
 fn stored_art(path: &str, slot: &str) -> Option<String> {
@@ -785,9 +794,11 @@ fn local(item: &mut Item, source: &Source, art: &Artwork) {
             }
             ("episode", _) | ("track", _) => (),
             ("season", "season_poster")
-                if item
-                    .number
-                    .is_some_and(|n| name.to_lowercase() == format!("season{n:02}-poster")) =>
+                if item.number.is_some_and(|n| {
+                    let name = name.to_lowercase();
+                    name == format!("season{n:02}-poster")
+                        || n == 0 && name == "season-specials-poster"
+                }) =>
             {
                 d.poster.get_or_insert_with(|| url.clone());
             }
@@ -1154,7 +1165,7 @@ pub(super) async fn decorate_selection(
             }
         }
     }
-    catalog_details(pool, &mut index).await?;
+    let downloaded = catalog_details(pool, &mut index).await?;
     book_credits(pool, &mut index).await?;
     music_creators(pool, &mut index).await?;
     let tracks: Vec<_> = index
@@ -1257,6 +1268,17 @@ pub(super) async fn decorate_selection(
                 src.probe = probe.clone();
                 i.display.files.push(src.compact());
             }
+        }
+    }
+    for (id, slot, url) in downloaded {
+        if let Some(item) = index.get_mut(&id) {
+            let display = &mut item.display;
+            let place = match slot {
+                "poster" => &mut display.poster,
+                "logo" => &mut display.logo,
+                _ => &mut display.backdrop,
+            };
+            place.get_or_insert(url);
         }
     }
     for (id, best) in best_audio {

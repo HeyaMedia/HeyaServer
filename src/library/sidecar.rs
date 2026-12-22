@@ -20,6 +20,12 @@ pub struct Hints {
     pub season: Option<i32>,
     pub episodes: Vec<i32>,
     pub ids: Ids,
+    #[serde(default)]
+    pub plot: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub rating_imdb: Option<String>,
 }
 
 fn id_key(key: &str) -> Option<&'static str> {
@@ -58,11 +64,18 @@ fn validated_id(key: &str, value: &str) -> Option<String> {
 impl Hints {
     pub fn field(&mut self, name: &str, value: &str) {
         let value = value.trim();
-        if value.is_empty() || value.len() > 4096 || value.contains('\0') {
+        let key = name.to_ascii_lowercase().replace(['_', ' '], "");
+        let limit = if key == "plot" { 16_384 } else { 4096 };
+        if value.is_empty() || value.len() > limit || value.contains('\0') {
             return;
         }
-        let key = name.to_ascii_lowercase().replace(['_', ' '], "");
         match key.as_str() {
+            "plot" => self.plot = Some(value.to_owned()),
+            "genre" => {
+                if self.genres.len() < 32 && !self.genres.iter().any(|genre| genre == value) {
+                    self.genres.push(value.to_owned());
+                }
+            }
             "title" => self.title = Some(value.to_owned()),
             "name" if self.kind == "artist" && self.title.is_none() => {
                 self.title = Some(value.to_owned());
@@ -123,7 +136,33 @@ fn xml_hints(root: roxmltree::Node<'_, '_>) -> Hints {
         };
         hints.field(name, node.text().unwrap_or(""));
     }
+    hints.rating_imdb = imdb_rating(root);
     hints
+}
+
+// Only a rating that names IMDb. A bare <rating> can come from any source.
+fn imdb_rating(root: roxmltree::Node<'_, '_>) -> Option<String> {
+    let rating = root
+        .children()
+        .find(|node| node.has_tag_name("ratings"))?
+        .children()
+        .find(|node| {
+            node.has_tag_name("rating")
+                && node
+                    .attribute("name")
+                    .is_some_and(|name| name.eq_ignore_ascii_case("imdb"))
+        })?;
+    if rating.attribute("max").is_some_and(|max| max != "10") {
+        return None;
+    }
+    let value: f64 = rating
+        .children()
+        .find(|node| node.has_tag_name("value"))?
+        .text()?
+        .trim()
+        .parse()
+        .ok()?;
+    (value > 0.0 && value <= 10.0).then(|| value.to_string())
 }
 
 // A multi-episode NFO can have sibling roots under one XML declaration.

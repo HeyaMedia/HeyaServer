@@ -5,7 +5,10 @@ mod read;
 mod resolve;
 mod sequence;
 
-use super::{Tx, documents, evidence, snapshots, writer::PROVIDER_ORDINAL};
+use super::{
+    Tx, documents, evidence, snapshots,
+    writer::{NFO_ORDINAL, PROVIDER_ORDINAL, drop_superseded_nfo},
+};
 use anyhow::{Result, bail};
 use heya_metadata_client::{
     Client,
@@ -752,12 +755,13 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
             INSERT INTO entities_details(entity_id,key,ordinal,value)
             SELECT p.id,p.key,$4,p.value FROM unnest($1::uuid[],$2::text[],$3::text[]) p(id,key,value)
             WHERE p.id=ANY($5) AND NOT EXISTS (SELECT FROM entities_details d
-                WHERE d.entity_id=p.id AND d.key=p.key)
+                WHERE d.entity_id=p.id AND d.key=p.key AND (d.ordinal<$6 OR d.ordinal>=$4))
               AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=p.id AND o.key=p.key)
             ON CONFLICT DO NOTHING RETURNING entity_id)
             UPDATE entities SET changed_at=clock_timestamp() WHERE id IN (SELECT entity_id FROM added)")
-            .bind(preview_ids).bind(keys).bind(values).bind(PROVIDER_ORDINAL).bind(&bound)
+            .bind(preview_ids).bind(keys).bind(values).bind(PROVIDER_ORDINAL).bind(&bound).bind(NFO_ORDINAL)
             .execute(&mut **tx).await?;
+        drop_superseded_nfo(tx, &bound).await?;
     }
     Ok(bound.len() as u64)
 }

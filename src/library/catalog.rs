@@ -1,10 +1,12 @@
 //! Publish parsed inventory facts as the library's local catalog.
 
+mod aired;
 mod order;
 mod plan;
 mod project;
 mod store;
 
+pub(crate) use aired::{UNMATCHED, retry as retry_aired};
 pub(crate) use order::place_episodes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -68,13 +70,24 @@ pub(super) async fn apply_entries(
     let mut tx = conn.begin().await?;
     let kind = lock_library(&mut tx, library_id).await?;
     let enrich = metadata_enabled(&mut tx, library_id).await?;
+    let (placed, unmatched) = aired::place(&mut tx, library_id, entries).await?;
     let entries: BTreeMap<_, _> = entries
         .iter()
-        .map(|(id, entry)| (*id, entry.as_ref()))
+        .map(|(id, entry)| match placed.get(id) {
+            Some(placed) => (*id, placed.as_ref()),
+            None => (*id, entry.as_ref()),
+        })
         .collect();
     let entries: Vec<_> = entries.into_iter().collect();
     for batch in entries.chunks(BATCH_SIZE) {
         apply_batch(&mut tx, library_id, kind, batch, enrich).await?;
+    }
+    if !unmatched.is_empty() {
+        sqlx::query("UPDATE library_files SET last_error=$2 WHERE id=ANY($1)")
+            .bind(&unmatched)
+            .bind(UNMATCHED)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(())

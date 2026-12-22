@@ -10,7 +10,25 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 // Catalog publication writes scanner evidence below this range.
-pub(super) const PROVIDER_ORDINAL: i32 = 10_000;
+pub(crate) const PROVIDER_ORDINAL: i32 = 10_000;
+// NFO plots, genres and ratings start here. They are a fallback, shown only
+// while the item has no downloaded value of the same key.
+pub(crate) const NFO_ORDINAL: i32 = 5_000;
+
+/// Call in the transaction that writes downloaded details.
+pub(super) async fn drop_superseded_nfo(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM entities_details n WHERE n.entity_id=ANY($1) AND n.ordinal>=$2 AND n.ordinal<$3
+           AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=n.entity_id AND d.key=n.key
+                       AND d.ordinal>=$3)",
+    )
+    .bind(ids)
+    .bind(NFO_ORDINAL)
+    .bind(PROVIDER_ORDINAL)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
 
 pub(super) fn clean(value: &str) -> Option<&str> {
     let value = value.trim();
@@ -88,9 +106,10 @@ async fn details(tx: &mut Tx<'_>, id: Uuid, values: Vec<(&str, String)>) -> Resu
     sqlx::query("INSERT INTO entities_details(entity_id,key,ordinal,value)
         SELECT $1,d.key,d.ordinal,d.value FROM unnest($2::text[],$3::int[],$4::text[]) d(key,ordinal,value)
         WHERE NOT EXISTS (SELECT FROM entities_details local WHERE local.entity_id=$1 AND local.key=d.key
-            AND ((d.key IN ('genre','country','studio') AND local.value=d.value)
+            AND local.ordinal<$5 AND ((d.key IN ('genre','country','studio') AND local.value=d.value)
               OR d.key IN ('publisher','language','rating_imdb','overview','original_title')))")
-        .bind(id).bind(keys).bind(positions).bind(rows).execute(&mut **tx).await?;
+        .bind(id).bind(keys).bind(positions).bind(rows).bind(NFO_ORDINAL).execute(&mut **tx).await?;
+    drop_superseded_nfo(tx, &[id]).await?;
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Reconstruct matching input from local catalog evidence.
 mod attached;
-use super::writer::{PROVIDER_ORDINAL, clean};
+use super::writer::{NFO_ORDINAL, clean};
 pub(crate) use attached::performer;
 use heya_metadata_client::api::{
     BookDetails, BookFormat, BookIdentifiers, Claims, Detail, Discovery, Hints, Hit,
@@ -80,7 +80,8 @@ pub(super) async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Re
          WHERE entity_id=$1 AND ordinal<$2 ORDER BY key,ordinal",
     )
     .bind(id)
-    .bind(PROVIDER_ORDINAL)
+    // NFO text is a display fallback, not evidence about identity.
+    .bind(NFO_ORDINAL)
     .fetch_all(conn)
     .await?;
     Ok(rows

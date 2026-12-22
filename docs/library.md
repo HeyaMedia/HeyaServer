@@ -281,6 +281,7 @@ The scanner reads episode numbers from TV and anime filenames. A name that match
 | `Show 05` | `Season N` folder in a TV library | Season and episode |
 | `05`, `05 - Title`, `05. Title` | `Season N` folder | Season and episode |
 | `[Group] Title 05`, `[Group]_Title_-_05` | Anime library without a season folder, or in `Season 1` | Absolute number |
+| `Show - 2024-03-15 - Title`, `show.2024.03.15` | TV library, in the series folder | [Air date](#episodes-named-by-date) |
 
 Bare numbers follow stricter rules than marked numbers:
 
@@ -289,11 +290,27 @@ Bare numbers follow stricter rules than marked numbers:
 - The scanner rejects `264`, `265`, `266`, `480`, `576`, `720`, years, and dates.
 - It rejects names that mark specials, trailers, samples, parts, or volumes.
 
-The scanner does not read `103` as season 1, episode 3. It does not match daily episodes by air date.
-An anime name such as `Title - 2026.12.20` still reads as absolute number 2026.
+The scanner does not read `103` as season 1, episode 3.
 
 An episode NFO can identify a file that matches no rule. It needs a season, an episode number, and a series folder.
 Its season must agree with a `Season N` folder. Its show title must agree with the series folder.
+
+#### Episodes named by date
+
+A talk show or news file can name its air date in place of a number. The date has the order year, month, day.
+The words before the date must be empty or match the series folder. Movie and anime libraries do not use air dates.
+
+Heya looks up the date in the saved episode lists of the matched series. A `Season N` folder limits the search to that season.
+A regular episode wins over a special of the same day.
+
+The file stays in review with `unmatched_air_date` in these conditions:
+
+- The series is not in the catalog, has no confirmed match, or has no saved episode lists.
+- No episode has the date.
+- Several episodes have the date.
+
+Heya tries these files again when the episode lists of a series in the library change.
+A series needs one numbered episode, or an episode NFO, before its dated files can resolve.
 
 ### Adjacent files
 
@@ -309,6 +326,16 @@ A title or provider ID needs corroboration from the filename, folder, and releva
 An original title can corroborate a localized display title.
 An episode NFO needs matching episode numbers and cannot assign a series provider identity.
 An album NFO is checked against the album and artist evidence.
+A verified movie, series, season or episode NFO also supplies its plot as a description.
+Movie and series NFOs supply their genres. A rating counts only when the NFO names it as IMDb.
+These NFO values are a fallback, because a media manager can write them and they age.
+For each of description, genres and rating, an item shows the NFO value only while no downloaded value exists.
+An edit in Heya wins over both. Heya reads a season plot only from the folder of that season.
+Heya stores NFO values from ordinal 5000 in `entities_details`, below the downloaded values from 10000.
+A metadata write removes the NFO rows of each key that it supplies.
+If a refresh later drops a downloaded value, the NFO value returns at the next reprobe.
+Run `library scan NAME --reprobe` to read these fields from unchanged NFO files.
+It also inspects every media file again.
 Conflicts and weak evidence produce `sidecar_conflict` or `sidecar_unverified` in the file report.
 
 The `library_entry` table holds local observations for each identified primary file.

@@ -269,6 +269,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         .await?;
     let mut examined = 0;
     let mut reads = 0;
+    let mut changed = Vec::new();
     for series in &rows {
         let age = match series.status.as_deref() {
             Some("Ended" | "Canceled") => ENDED,
@@ -296,10 +297,22 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                     (series.document_key.clone(), RETRY)
                 }
             };
+            if key != series.document_key {
+                changed.push(series.id);
+            }
             state.read.insert(series.id, (key, now + wait));
         }
         state.after = series.id;
         examined += 1;
+    }
+    // Files named by an air date can find their episode in a new list.
+    if !changed.is_empty() {
+        let libraries: Vec<Uuid> =
+            sqlx::query_scalar("SELECT DISTINCT library_id FROM entities WHERE id=ANY($1)")
+                .bind(&changed)
+                .fetch_all(pool)
+                .await?;
+        crate::library::retry_aired(pool, &libraries).await?;
     }
     if examined == rows.len() && rows.len() < SCANNED as usize {
         state.after = Uuid::nil();
