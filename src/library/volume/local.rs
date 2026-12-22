@@ -36,6 +36,13 @@ pub(crate) struct Local {
     recorded: Option<Arc<Recorded>>,
 }
 
+/// What the native walk found, in walk order.
+pub(crate) enum Walked<T> {
+    File(T, Linked),
+    /// A name that a network mount lists but cannot open.
+    Unopenable(PathBuf),
+}
+
 /// A file from the native walk. `entry` describes the name and `stat` its target.
 pub(crate) struct Linked {
     pub(crate) target: PathBuf,
@@ -291,7 +298,7 @@ impl Local {
         visited: &AtomicUsize,
         visible: impl Fn(&OsStr) -> bool,
         mut wanted: impl FnMut(&Path) -> Result<Option<T>>,
-        mut observe: impl FnMut(T, Linked) -> Result<()>,
+        mut observe: impl FnMut(Walked<T>) -> Result<()>,
     ) -> Result<Vec<PathBuf>> {
         let root = &self.root;
         ensure!(
@@ -301,7 +308,15 @@ impl Local {
         // A mount that ignores case, such as a macOS SMB mount of a server
         // that does not, lists both "Album" and "ALBUM" and opens one folder
         // for both. Take the first spelling; the other would change under us.
-        let folds = self.mount().folds;
+        let Mount { network, folds } = self.mount();
+        // Names to report before the walk goes on.
+        let unopened = RefCell::new(Vec::<PathBuf>::new());
+        let report = |observe: &mut dyn FnMut(Walked<T>) -> Result<()>| -> Result<()> {
+            for path in unopened.take() {
+                observe(Walked::Unopenable(path.strip_prefix(root)?.to_owned()))?;
+            }
+            Ok(())
+        };
         let mut spellings = HashMap::new();
         let mut listings = HashMap::<PathBuf, HashSet<String>>::new();
         let found = RefCell::new(HashSet::<PathBuf>::new());
@@ -330,12 +345,33 @@ impl Local {
                         found.borrow_mut().insert(e.path().to_owned());
                     }
                 }
-                !alias(&mut spellings, e.path(), folds)
+                if alias(&mut spellings, e.path(), folds) {
+                    return false;
+                }
+                if network && e.file_type().is_dir() && hollow(e.path()) && listed(e.path()) {
+                    unopened.borrow_mut().push(e.path().to_owned());
+                    return false;
+                }
+                true
             })
         {
             ensure!(!cancelled.is_cancelled(), "library scan cancelled");
+            report(&mut observe)?;
             let item = match item {
                 Err(error) if error.path().is_some_and(under_twin) => continue,
+                // A folder that really went away leaves its parent's listing.
+                Err(error)
+                    if network
+                        && error.depth() > 0
+                        && error
+                            .io_error()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        && error.path().is_some_and(listed) =>
+                {
+                    let path = error.path().context("incomplete directory walk")?;
+                    unopened.borrow_mut().push(path.to_owned());
+                    continue;
+                }
                 item => item.context("incomplete directory walk")?,
             };
             visited.fetch_add(1, Ordering::Relaxed);
@@ -354,6 +390,14 @@ impl Local {
             });
             let (entry_meta, target, followed) = match resolved {
                 Err(error) if twinned && error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error)
+                    if network
+                        && error.kind() == io::ErrorKind::NotFound
+                        && listed(item.path()) =>
+                {
+                    unopened.borrow_mut().push(item.path().to_owned());
+                    continue;
+                }
                 resolved => resolved.with_context(|| format!("resolve {}", relative.display()))?,
             };
             ensure!(
@@ -370,7 +414,7 @@ impl Local {
                 Some(meta) => stat(&meta)?,
                 None => entry,
             };
-            observe(
+            observe(Walked::File(
                 value,
                 Linked {
                     target,
@@ -378,8 +422,9 @@ impl Local {
                     stat,
                     twinned,
                 },
-            )?;
+            ))?;
         }
+        report(&mut observe)?;
         found
             .into_inner()
             .into_iter()
@@ -421,6 +466,27 @@ fn entry_key(stat: &Stat) -> Option<String> {
 #[cfg(not(unix))]
 fn entry_key(_: &Stat) -> Option<String> {
     None
+}
+
+// Whether the parent still lists this name.
+fn listed(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    retry(|| fs::read_dir(parent)).is_ok_and(|mut entries| {
+        entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() == name))
+    })
+}
+
+// An SMB mount asks the server for another name when a folder's name ends in a
+// dot or a space. The first try reports NotFound and later ones list nothing.
+fn hollow(path: &Path) -> bool {
+    let name = path.file_name().map_or(&b""[..], OsStr::as_encoded_bytes);
+    matches!(name.last(), Some(b'.' | b' '))
+        && match fs::read_dir(path) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
 }
 
 fn folded(name: &OsStr) -> String {

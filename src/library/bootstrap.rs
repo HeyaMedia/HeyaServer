@@ -416,6 +416,7 @@ async fn save_branch(
             let code = match reason {
                 SkipReason::MissingName => "missing_name",
                 SkipReason::CaseCollision => "case_collision",
+                SkipReason::Unopenable => "unopenable",
             };
             row.push_bind(path_id)
                 .push_bind(name)

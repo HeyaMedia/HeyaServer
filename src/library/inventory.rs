@@ -320,7 +320,7 @@ fn walk_local(
     kind: Kind,
     cancelled: &CancellationToken,
     visited: &AtomicUsize,
-    mut observe: impl FnMut(File, bool) -> Result<()>,
+    mut observe: impl FnMut(Observation, bool) -> Result<()>,
 ) -> Result<HashMap<String, SkipReason>> {
     let local = volume.native().context("expected local storage")?;
     let twins = local.walk(
@@ -332,7 +332,16 @@ fn walk_local(
                 .map(|class| Ok((relative_path(relative)?, class)))
                 .transpose()
         },
-        |(path, class), linked| {
+        |walked| {
+            let ((path, class), linked) = match walked {
+                volume::Walked::File(value, linked) => (value, linked),
+                volume::Walked::Unopenable(path) => {
+                    return observe(
+                        Observation::Skipped(relative_path(&path)?, SkipReason::Unopenable),
+                        false,
+                    );
+                }
+            };
             let mut file = observe_file(
                 volume,
                 path,
@@ -344,7 +353,7 @@ fn walk_local(
             if let Some(recorded) = local.recorded() {
                 recorded.apply(&mut file, linked.twinned);
             }
-            observe(file, linked.twinned)
+            observe(Observation::File(file), linked.twinned)
         },
     )?;
     twins
@@ -363,6 +372,8 @@ enum Observation {
 pub(super) enum SkipReason {
     MissingName,
     CaseCollision,
+    /// A network mount lists the name but cannot open it.
+    Unopenable,
 }
 
 #[derive(Clone)]
@@ -928,6 +939,7 @@ impl BranchDigest {
             digest.update([match reason {
                 SkipReason::MissingName => 0,
                 SkipReason::CaseCollision => 1,
+                SkipReason::Unopenable => 2,
             }]);
         }
         hex::encode(digest.finalize())
@@ -1007,8 +1019,8 @@ pub(super) async fn read(
         let (volume, cancelled) = (volume.clone(), cancelled.clone());
         return tokio::task::spawn_blocking(move || {
             let mut snapshot = Snapshot::default();
-            let unstable = walk_local(&volume, kind, &cancelled, &visited, |file, _| {
-                snapshot.observe(Observation::File(file))
+            let unstable = walk_local(&volume, kind, &cancelled, &visited, |item, _| {
+                snapshot.observe(item)
             })?;
             snapshot.unstable = unstable;
             Ok(snapshot)
@@ -1039,9 +1051,9 @@ pub(super) async fn verify(
                 kind,
                 &cancelled,
                 &AtomicUsize::new(0),
-                |file, twinned| {
+                |item, twinned| {
                     if !twinned {
-                        check.check(Observation::File(file))?;
+                        check.check(item)?;
                         let done = snapshot.files.len() - check.previous.len();
                         processed.store(done, Ordering::Relaxed);
                     }
@@ -1071,6 +1083,8 @@ struct Verifier<'a> {
     previous: std::slice::Iter<'a, File>,
     directories: std::slice::Iter<'a, DirectoryProof>,
     skipped: usize,
+    /// Names that either walk could not open. Nothing under them is compared.
+    unopened: HashMap<String, SkipReason>,
 }
 
 impl<'a> Verifier<'a> {
@@ -1080,6 +1094,12 @@ impl<'a> Verifier<'a> {
             previous: snapshot.files.iter(),
             directories: snapshot.directories.iter(),
             skipped: 0,
+            unopened: snapshot
+                .skipped
+                .iter()
+                .filter(|&(_, &reason)| reason == SkipReason::Unopenable)
+                .map(|(path, &reason)| (path.clone(), reason))
+                .collect(),
         }
     }
 
@@ -1087,10 +1107,17 @@ impl<'a> Verifier<'a> {
         const CHANGED: &str = WALK_CHANGED;
         match item {
             Observation::File(file) => {
-                let unstable = &self.snapshot.unstable;
+                // The first walk could not open it, so it is not in the snapshot.
+                if under_skipped(&file.path, &self.unopened) {
+                    return Ok(());
+                }
+                let (unstable, unopened) = (&self.snapshot.unstable, &self.unopened);
                 let before = self
                     .previous
-                    .find(|before| !under_skipped(&before.path, unstable))
+                    .find(|before| {
+                        !under_skipped(&before.path, unstable)
+                            && !under_skipped(&before.path, unopened)
+                    })
                     .with_context(|| format!("{CHANGED} (added {})", file.path))?;
                 if before != &file {
                     if before.path != file.path {
@@ -1117,6 +1144,9 @@ impl<'a> Verifier<'a> {
                     anyhow::bail!("{CHANGED} ({}: file record changed)", file.path);
                 }
             }
+            Observation::Skipped(path, reason @ SkipReason::Unopenable) => {
+                self.unopened.insert(path, reason);
+            }
             Observation::Skipped(path, reason) => {
                 ensure!(
                     self.snapshot.skipped.get(&path) == Some(&reason),
@@ -1137,11 +1167,17 @@ impl<'a> Verifier<'a> {
 
     fn finish(mut self) -> Result<()> {
         ensure!(
-            !self
-                .previous
-                .any(|before| !under_skipped(&before.path, &self.snapshot.unstable))
-                && self.directories.next().is_none()
-                && self.skipped == self.snapshot.skipped.len(),
+            !self.previous.any(|before| {
+                !under_skipped(&before.path, &self.snapshot.unstable)
+                    && !under_skipped(&before.path, &self.unopened)
+            }) && self.directories.next().is_none()
+                && self.skipped
+                    == self
+                        .snapshot
+                        .skipped
+                        .values()
+                        .filter(|&&reason| reason != SkipReason::Unopenable)
+                        .count(),
             "{WALK_CHANGED}"
         );
         Ok(())

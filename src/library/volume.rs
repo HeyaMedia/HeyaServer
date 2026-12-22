@@ -28,7 +28,7 @@ use tokio_util::sync::ReusableBoxFuture;
 use uuid::Uuid;
 
 pub(crate) use crate::smb::Purpose;
-pub(crate) use local::Local;
+pub(crate) use local::{Local, Walked};
 pub(crate) use mount::{portable_key, portable_stamp};
 
 /// Where a library keeps its files.

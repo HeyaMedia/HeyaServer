@@ -37,6 +37,8 @@ pub struct Report {
     pending_probes: usize,
     skipped_names: usize,
     ambiguous_names: usize,
+    /// Names that a network mount lists but cannot open.
+    unopenable_names: usize,
     decode_checks: usize,
     added: usize,
     updated: usize,
@@ -571,8 +573,26 @@ async fn scan_path(
         .await?;
         (None, snapshot)
     };
+    let mut unopenable = 0;
+    for (path, _) in snapshot
+        .skipped
+        .iter()
+        .filter(|&(_, &reason)| reason == inventory::SkipReason::Unopenable)
+    {
+        unopenable += 1;
+        tracing::warn!(library_id=%library.id,path_id=%root.id,root=%root.root_path,%path,"the mount lists this name but cannot open it, skipped");
+    }
+    // Every saved primary file can sit under a name that no longer opens.
+    let hidden = unopenable > 0
+        && prior
+            .values()
+            .filter(|f| f.current() && f.class == "primary")
+            .all(|f| inventory::under_skipped(&f.path, &snapshot.skipped));
     ensure!(
-        args.allow_empty || !existing || snapshot.files.iter().any(|f| f.class == "primary"),
+        args.allow_empty
+            || !existing
+            || hidden
+            || snapshot.files.iter().any(|f| f.class == "primary"),
         "no primary media found, previous scan preserved. Check the library root or use --allow-empty"
     );
     let snapshot = Arc::new(snapshot);
@@ -660,6 +680,7 @@ async fn scan_path(
     let changed_before = report.changed();
     report.files += snapshot.files.len();
     report.skipped_names += snapshot.skipped.len();
+    report.unopenable_names += unopenable;
     report.ambiguous_names += snapshot.unstable.len();
     report.ambiguous_names += snapshot
         .skipped
