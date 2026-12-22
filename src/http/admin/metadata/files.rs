@@ -1,6 +1,9 @@
 //! Assigning files to a movie, episode or song by hand.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    time::Duration,
+};
 
 use heya_metadata_client::{
     Client, Read, Submission,
@@ -17,7 +20,7 @@ use super::{
 };
 use crate::library::{
     Kind,
-    assigned::{self, Choice as Assignment, Parsed, reason_text},
+    assigned::{self, Artist, Choice as Assignment, Parsed, reason_text},
 };
 use crate::metadata::{pin, review_client};
 use tokio::time::Instant;
@@ -124,6 +127,10 @@ struct FileRow {
     #[sqlx(skip)]
     reason_text: Option<String>,
     assigned: bool,
+    /// The album artist, in a music library: of the file's album, or from its tags.
+    album_artist: Option<String>,
+    /// The album, in a music library: the file's album, or from its tags.
+    album: Option<String>,
     #[sqlx(skip)]
     parsed: Parsed,
     #[sqlx(skip)]
@@ -164,11 +171,25 @@ async fn files(
                AND ($4::uuid IS NULL OR EXISTS (SELECT FROM entity_files ef JOIN tree t ON t.id=ef.entity_id
                                                 WHERE ef.file_id=f.id))
          )
-         SELECT file_id,path,size_bytes,duration_ms,reason,assigned,count(*) OVER() AS total
-         FROM listed WHERE CASE $2
-             WHEN 'unrecognized' THEN NOT linked AND (reason IS NOT NULL OR NOT inspection_pending)
-             WHEN 'assigned' THEN assigned ELSE true END
-         ORDER BY path,file_id LIMIT $5 OFFSET $6",
+         , page AS (
+             SELECT file_id,path,size_bytes,duration_ms,reason,assigned,count(*) OVER() AS total
+             FROM listed WHERE CASE $2
+                 WHEN 'unrecognized' THEN NOT linked AND (reason IS NOT NULL OR NOT inspection_pending)
+                 WHEN 'assigned' THEN assigned ELSE true END
+             ORDER BY path,file_id LIMIT $5 OFFSET $6
+         )
+         SELECT p.*,
+             coalesce(item.artist,(SELECT d.value FROM library_files_details d WHERE d.file_id=p.file_id
+                 AND d.key IN ('probe_music_tag_albumartist','probe_music_tag_artist') AND btrim(d.value)<>''
+                 ORDER BY d.key,d.ordinal LIMIT 1)) AS album_artist,
+             coalesce(item.album,(SELECT d.value FROM library_files_details d WHERE d.file_id=p.file_id
+                 AND d.key='probe_music_tag_album' AND btrim(d.value)<>'' ORDER BY d.ordinal LIMIT 1)) AS album
+         FROM page p LEFT JOIN LATERAL (
+             SELECT ar.display_title AS artist,a.display_title AS album FROM entity_files ef
+             JOIN music_tracks t ON t.id=ef.entity_id JOIN entities e ON e.id=t.id
+             JOIN entities a ON a.id=e.parent_id JOIN entities ar ON ar.id=a.parent_id
+             WHERE ef.file_id=p.file_id ORDER BY e.id LIMIT 1
+         ) item ON true ORDER BY p.path,p.file_id",
     )
     .bind(id)
     .bind(state)
@@ -350,6 +371,31 @@ async fn search(
             Err(_) => {}
         }
     }
+    // A store release can be what an album here is matched to, and the
+    // searches above do not list one. Offer the albums of this library first.
+    if item_kind == "album" {
+        let own: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT m.provider_entity_key,a.display_title FROM entities a
+             JOIN entities ar ON ar.id=a.parent_id JOIN entity_metadata m ON m.entity_id=a.id
+             WHERE a.library_id=$1 AND a.kind='album' AND a.available
+               AND m.provider_entity_key IS NOT NULL
+               AND (lower(a.title)=lower($2) OR lower(a.display_title)=lower($2)
+                    OR lower(ar.title||' '||a.title)=lower($2)
+                    OR lower(ar.display_title||' '||a.display_title)=lower($2))
+             ORDER BY a.id LIMIT 5",
+        )
+        .bind(id)
+        .bind(q)
+        .fetch_all(&pool)
+        .await?;
+        let own = own.into_iter().map(|(record, title)| Hit {
+            id: Some(record),
+            title,
+            kind: record_kind.to_owned(),
+            ..Default::default()
+        });
+        hits.splice(0..0, own);
+    }
     let mut seen = std::collections::BTreeSet::new();
     hits.retain(|hit| hit.id.is_some_and(|id| !id.is_nil() && seen.insert(id)));
     hits.truncate(20);
@@ -489,12 +535,19 @@ async fn parts(
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Target {
-    /// A movie, series or album that the library already has.
+    /// A movie, series or album that the library already has. In a music
+    /// library it can be an artist: each file then keeps its album title, and
+    /// its album moves to that artist.
     item_id: Option<Uuid>,
     /// A movie, series or album record from the file match search.
     provider_id: Option<Uuid>,
     /// The album artist of a record that the library does not have.
     artist: Option<String>,
+    /// Put the album under this artist of the library.
+    artist_id: Option<Uuid>,
+    /// Put the album under the artist with this artist record. A new local
+    /// artist is made if none has it.
+    artist_record_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -558,15 +611,6 @@ const EXISTING: &str = "SELECT e.id,e.title,e.year,e.entity_key,m.provider_entit
     FROM entities e LEFT JOIN entities p ON p.id=e.parent_id
     LEFT JOIN entity_metadata m ON m.entity_id=e.id
     WHERE e.library_id=$1 AND e.kind=$2";
-
-async fn album_artist(client: &Client, id: Uuid) -> Result<Option<String>> {
-    let query = LinkQuery {
-        relation: Some("artist_credit".into()),
-        ..Default::default()
-    };
-    let page = client.links(id, &query).await.map_err(upstream)?;
-    Ok(page.links.into_iter().next().map(|link| link.title))
-}
 
 /// The part of a choice that all files share.
 async fn top(
@@ -649,14 +693,159 @@ async fn top(
         ..Default::default()
     };
     if item_kind == "album" {
-        let artist = match text(target.artist.as_deref())? {
-            Some(artist) => artist,
-            None => album_artist(&client, provider).await?.ok_or_else(invalid)?,
-        };
         choice.album = Some(found.title);
-        choice.album_artist = Some(artist);
     }
     Ok((choice, None))
+}
+
+/// Put an album under its artist. A person can name one. Otherwise the
+/// credit of the record decides, unless the album holds other files too.
+async fn album_owner(
+    pool: &PgPool,
+    library: Uuid,
+    target: &Target,
+    files: &[Uuid],
+    item: Option<Uuid>,
+    choice: &mut Assignment,
+) -> Result<Option<Artist>> {
+    let explicit = match (target.artist_id, target.artist_record_id) {
+        (Some(artist), None) => Some(assigned::local(pool, library, artist).await?),
+        (None, Some(artist)) => {
+            let name = record(&client()?, artist).await?.title;
+            Some(assigned::of_record(pool, library, artist, name).await?)
+        }
+        (None, None) => None,
+        _ => return Err(invalid()),
+    };
+    if let Some(album) = item {
+        // An album that the library has moves only on request, or when the
+        // assigned files are all that it holds.
+        if explicit.is_none() {
+            let others: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM entities t
+                     JOIN entity_files ef ON ef.entity_id=t.id
+                     WHERE t.parent_id=$1 AND NOT ef.file_id=ANY($2))",
+            )
+            .bind(album)
+            .bind(files)
+            .fetch_one(pool)
+            .await?;
+            if target.item_id.is_some() || others {
+                return Ok(None);
+            }
+        }
+    }
+    let artist = match explicit {
+        Some(artist) => artist,
+        None => match text(target.artist.as_deref())? {
+            Some(name) if item.is_none() => Artist::named(name),
+            _ => {
+                let Some(provider) = choice.provider else {
+                    return Ok(None);
+                };
+                match assigned::credit(&client()?, provider)
+                    .await
+                    .map_err(upstream)?
+                {
+                    Some((Some(artist), name)) => {
+                        assigned::of_record(pool, library, artist, name).await?
+                    }
+                    Some((None, name)) if item.is_none() => Artist::named(name),
+                    _ if item.is_none() => return Err(invalid()),
+                    _ => return Ok(None),
+                }
+            }
+        },
+    };
+    if item.is_some() {
+        if artist.key == choice.anchor.artist {
+            return Ok(Some(artist));
+        }
+        // The album gets a key under its new artist and keeps its ID.
+        choice.anchor.top = None;
+        choice.album = Some(choice.title.clone());
+    }
+    artist.apply(choice);
+    Ok(Some(artist))
+}
+
+/// Choices that move the albums of these files to an artist of the library.
+/// Each file keeps its album title, its numbers and its song.
+async fn keep_albums(
+    pool: &PgPool,
+    artist: &Artist,
+    files: &[FileChoice],
+    paths: &HashMap<Uuid, String>,
+) -> Result<Vec<(Uuid, Assignment)>> {
+    #[derive(sqlx::FromRow)]
+    struct Current {
+        file_id: Uuid,
+        song_key: Option<String>,
+        song: Option<String>,
+        disc: Option<i32>,
+        track: Option<i32>,
+        album_key: Option<String>,
+        album: Option<String>,
+        year: Option<i32>,
+        provider: Option<Uuid>,
+        artist_key: Option<String>,
+        track_artist: Option<String>,
+    }
+    let ids: Vec<_> = files.iter().map(|file| file.file_id).collect();
+    let rows: Vec<Current> = sqlx::query_as(
+        "SELECT DISTINCT ON (f.id) f.id AS file_id,t.entity_key AS song_key,
+             coalesce(t.title,(SELECT value FROM library_files_details d WHERE d.file_id=f.id
+                 AND d.key='probe_music_tag_title' AND d.ordinal=0)) AS song,
+             mt.disc_number AS disc,mt.track_number AS track,a.entity_key AS album_key,
+             coalesce(a.title,(SELECT value FROM library_files_details d WHERE d.file_id=f.id
+                 AND d.key='probe_music_tag_album' AND d.ordinal=0)) AS album,
+             a.year,m.provider_entity_key AS provider,ar.entity_key AS artist_key,
+             (SELECT value FROM library_files_details d WHERE d.file_id=f.id
+                 AND d.key='probe_music_tag_artist' AND d.ordinal=0) AS track_artist
+         FROM library_files f
+         LEFT JOIN (entity_files ef JOIN entities t ON t.id=ef.entity_id AND t.kind='track'
+             JOIN music_tracks mt ON mt.id=t.id JOIN entities a ON a.id=t.parent_id
+             JOIN entities ar ON ar.id=a.parent_id) ON ef.file_id=f.id
+         LEFT JOIN entity_metadata m ON m.entity_id=a.id
+         WHERE f.id=ANY($1) ORDER BY f.id,t.id",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let mut current: HashMap<_, _> = rows.into_iter().map(|row| (row.file_id, row)).collect();
+    let mut choices = Vec::with_capacity(files.len());
+    for file in files {
+        let row = current.remove(&file.file_id).ok_or_else(invalid)?;
+        let path = &paths[&file.file_id];
+        let mut names = path.rsplit('/');
+        let name = names.next().unwrap_or(path);
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        let parsed = assigned::parsed(Kind::Music, path);
+        let album = row
+            .album
+            .or_else(|| names.next().map(str::to_owned))
+            .unwrap_or_else(|| stem.to_owned());
+        let mut choice = Assignment {
+            title: text(file.title.as_deref())?
+                .or(row.song)
+                .unwrap_or_else(|| stem.to_owned()),
+            year: row.year,
+            album: Some(album),
+            disc: file.disc.or(row.disc).or(parsed.disc),
+            track: file.track.or(row.track).or(parsed.track),
+            track_artist: text(file.track_artist.as_deref())?.or(row.track_artist),
+            provider: row.provider,
+            ..Default::default()
+        };
+        choice.anchor.leaf = row.song_key;
+        artist.apply(&mut choice);
+        // An album that is already there stays as it is.
+        if row.artist_key == artist.key {
+            choice.anchor.top = row.album_key;
+        }
+        choices.push((file.file_id, choice));
+    }
+    Ok(choices)
 }
 
 /// The part of a choice that differs between files.
@@ -778,23 +967,66 @@ async fn assign(
     if paths.len() != ids.len() || !paths.values().all(|path| assigned::assignable(kind, path)) {
         return Err(conflict("file_unavailable"));
     }
-    let (shared, item) = top(&pool, id, kind, &input.target).await?;
-    let provider = shared.provider;
-    let mut choices = Vec::with_capacity(ids.len());
-    for file in &input.files {
-        let choice = leaf(
-            &pool,
-            kind,
-            item,
-            shared.clone(),
-            file,
-            &paths[&file.file_id],
-        )
-        .await?;
-        choices.push((file.file_id, choice));
+    let target = &input.target;
+    let music = !matches!(kind, Kind::Movies | Kind::Tv | Kind::Anime);
+    if !music && (target.artist_id.is_some() || target.artist_record_id.is_some()) {
+        return Err(invalid());
     }
+    let own_albums: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM entities WHERE id=$1 AND library_id=$2 AND kind='artist'",
+    )
+    .bind(target.item_id.filter(|_| music))
+    .bind(id)
+    .fetch_optional(&pool)
+    .await?;
+    let artist;
+    let choices = if let Some(own) = own_albums {
+        if target.provider_id.is_some()
+            || target.artist.is_some()
+            || target.artist_id.is_some()
+            || target.artist_record_id.is_some()
+        {
+            return Err(invalid());
+        }
+        let own = assigned::local(&pool, id, own).await?;
+        let choices = keep_albums(&pool, &own, &input.files, &paths).await?;
+        artist = Some(own);
+        choices
+    } else {
+        let (mut shared, item) = top(&pool, id, kind, target).await?;
+        artist = if music {
+            album_owner(&pool, id, target, &ids, item, &mut shared).await?
+        } else {
+            None
+        };
+        let mut choices = Vec::with_capacity(ids.len());
+        for file in &input.files {
+            let path = &paths[&file.file_id];
+            let choice = leaf(&pool, kind, item, shared.clone(), file, path).await?;
+            choices.push((file.file_id, choice));
+        }
+        choices
+    };
 
     let mut tx = pool.begin().await?;
+    if artist.is_some() {
+        // An album that already has the picked record keeps its match when
+        // it moves to another artist.
+        for (file, choice) in &choices {
+            if let Some(provider) = choice.provider {
+                sqlx::query(
+                    "UPDATE entity_metadata m SET review_choice_key='kept:'||$2::text
+                     WHERE m.provider_entity_key=$2 AND m.review_choice_key IS NULL
+                       AND m.entity_id IN (SELECT t.parent_id FROM entity_files ef
+                           JOIN entities t ON t.id=ef.entity_id WHERE ef.file_id=$1)",
+                )
+                .bind(file)
+                .bind(provider)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
     assigned::assign(&mut tx, id, &choices)
         .await
         .map_err(ApiError::unavailable)?;
@@ -806,24 +1038,45 @@ async fn assign(
     .fetch_all(&mut *tx)
     .await?;
     let mut match_queued = false;
-    if let Some(provider) = provider
-        && library_enabled(&mut tx, id).await?
-    {
-        let tops: Vec<Uuid> = sqlx::query_scalar(
-            "WITH RECURSIVE lineage(id) AS (
-                 SELECT entity_id FROM entity_files WHERE file_id=ANY($1)
+    if library_enabled(&mut tx, id).await? {
+        // The movie, series or album above each file.
+        let tops: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "WITH RECURSIVE lineage(file_id,id) AS (
+                 SELECT file_id,entity_id FROM entity_files WHERE file_id=ANY($1)
                  UNION
-                 SELECT e.parent_id FROM lineage l JOIN entities e ON e.id=l.id
+                 SELECT l.file_id,e.parent_id FROM lineage l JOIN entities e ON e.id=l.id
                  WHERE e.parent_id IS NOT NULL
              )
-             SELECT e.id FROM lineage l JOIN entities e ON e.id=l.id WHERE e.kind=$2",
+             SELECT e.id,l.file_id FROM lineage l JOIN entities e ON e.id=l.id WHERE e.kind=$2",
         )
         .bind(&ids)
         .bind(kinds(kind).1)
         .fetch_all(&mut *tx)
         .await?;
-        if let [top] = tops[..] {
-            match_queued = pin(&mut tx, top, provider).await?;
+        let mut picked: BTreeMap<Uuid, BTreeSet<Option<Uuid>>> = BTreeMap::new();
+        for (top, file) in &tops {
+            let provider = choices
+                .iter()
+                .find(|choice| choice.0 == *file)
+                .and_then(|choice| choice.1.provider);
+            picked.entry(*top).or_default().insert(provider);
+        }
+        for (top, providers) in &picked {
+            if let [Some(provider)] = providers.iter().copied().collect::<Vec<_>>()[..] {
+                match_queued |= pin(&mut tx, *top, provider).await?;
+            }
+        }
+        if let Some(record) = artist.and_then(|artist| artist.record) {
+            let owners: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT DISTINCT parent_id FROM entities
+                 WHERE id=ANY($1) AND kind='album'",
+            )
+            .bind(picked.keys().copied().collect::<Vec<_>>())
+            .fetch_all(&mut *tx)
+            .await?;
+            if let [owner] = owners[..] {
+                pin(&mut tx, owner, record).await?;
+            }
         }
     }
     for file in &ids {

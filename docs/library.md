@@ -214,6 +214,22 @@ An album that names only another ID goes to its own artist with the same name.
 Albums without an ID, and albums whose tags name several IDs, stay with the first artist.
 If no ID leads, Heya keeps one artist and gives it no ID from the tags.
 Placeholder IDs, Various Artists and files that list several album artist IDs do not count.
+An album stays with the first artist if only its album artist tag names the other ID: its track artist tags name the first one, and no file gives the other ID as track artist.
+A part of a joint credit without an ID goes to the artist that keeps the name. With an ID it goes to the artist that has it.
+An `artist.nfo` does not apply to a joint album credit in its folder.
+
+#### Choose the artist when you assign
+
+The credit of the picked record decides the artist. The first credited artist counts, not a featured one.
+An artist that already has that artist record takes the album. An artist of that name without a match takes it and gets the match. Otherwise a new artist with the same name is made.
+An album that the library has moves only if the assigned files are all that it holds, or if you choose the artist.
+To choose the artist in `POST /v1/admin/libraries/{id}/files/assign`, send one of these in `target`:
+
+- `item_id` of an artist: each file keeps its album title and numbers, and its album moves to that artist.
+- `provider_id` with `artist_id`, an artist of the library.
+- `provider_id` with `artist_record_id`, an artist record.
+
+A move keeps the album and song IDs, so plays, ratings, playlists and lyric edits stay with them. Unassign returns the files to their own artist.
 
 ### Review matches
 

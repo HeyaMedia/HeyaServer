@@ -131,6 +131,7 @@ fn stored(name: &str) -> &str {
 #[derive(Serialize, JsonSchema)]
 struct ItemFields {
     id: Uuid,
+    library_id: Uuid,
     kind: String,
     /// Changes whenever the item changes.
     revision: crate::Timestamp,
@@ -153,6 +154,7 @@ struct Field {
 
 #[derive(sqlx::FromRow)]
 struct ItemRow {
+    library_id: Uuid,
     kind: String,
     title: String,
     display_title: String,
@@ -197,7 +199,7 @@ fn source(ordinal: i32) -> &'static str {
 async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
     let mut conn = pool.acquire().await?;
     let item: ItemRow = sqlx::query_as(
-        "SELECT e.kind,e.title,e.display_title,e.sort_title,
+        "SELECT e.library_id,e.kind,e.title,e.display_title,e.sort_title,
                 heya_search_fold(e.display_title) AS default_sort,e.year,e.release_date,
                 a.release_type,e.changed_at AS revision
          FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
@@ -331,6 +333,7 @@ async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
         .collect();
     Ok(ItemFields {
         id,
+        library_id: item.library_id,
         kind: item.kind,
         revision: item.revision,
         fields,

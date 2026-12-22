@@ -6,8 +6,8 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use heya_metadata_client::{
-    Client, Error, Submission,
-    api::{Discovery, Hit, Lookup, LookupResult, LookupState},
+    Client, Error, Read, Submission,
+    api::{Detail, Discovery, Hit, Lookup, LookupResult, LookupState},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -604,14 +604,33 @@ pub(super) async fn submit(
             }
             continue;
         }
-        let Some(evidence) =
+        let Some(mut evidence) =
             evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
         else {
             terminal(pool, &job, "no_match", Some("missing_lookup_evidence")).await?;
             continue;
         };
         let selection = match choice(&job) {
-            Some(("entity", id)) => Some((id, false)),
+            Some(("entity", id)) => {
+                // A record that is only named by another one, such as a
+                // credited artist, can be selected once it has been read.
+                match client.record(id, None, None).await {
+                    Ok(Read::Pending(_)) => {
+                        work::failure(pool, &job, "record_pending", true).await?;
+                        continue;
+                    }
+                    Ok(Read::Found { value, .. }) => {
+                        // A store release can be the record of an album.
+                        if evidence.kind == "release_group"
+                            && matches!(value.record.detail, Detail::Release(_))
+                        {
+                            evidence.kind = "release".into();
+                        }
+                    }
+                    _ => {}
+                }
+                Some((id, false))
+            }
             Some(("select", id)) => {
                 let Some(receipt) = job.lookup_request_key else {
                     terminal(pool, &job, "needs_review", Some("request_expired")).await?;

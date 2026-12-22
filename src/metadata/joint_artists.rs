@@ -4,7 +4,7 @@
 //! every part is a known artist. A known combined name always stays whole.
 
 use super::work::ACTIVE_LIBRARIES;
-use crate::library::{Credited, arrange, pieces};
+use crate::library::{Credited, arrange, artist_key, pieces};
 use anyhow::Result;
 use heya_metadata_client::{
     Client, Uuid,
@@ -60,21 +60,26 @@ async fn named(client: &Client, name: &str) -> Result<Vec<Option<Uuid>>> {
 
 /// One artist of a matched library has this name. The ID is its MusicBrainz ID.
 async fn in_library(pool: &PgPool, library: Uuid, name: &str) -> Result<Option<Option<Uuid>>> {
-    let found: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+    let found: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
         "SELECT DISTINCT m.provider_entity_key,
                 (SELECT lower(d.value) FROM entities_details d
-                 WHERE d.entity_id=e.id AND d.key='musicbrainz' ORDER BY d.ordinal DESC LIMIT 1)
+                 WHERE d.entity_id=e.id AND d.key='musicbrainz' ORDER BY d.ordinal DESC LIMIT 1),
+                e.entity_key=$3
          FROM entities e JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
          WHERE e.library_id=$1 AND e.kind='artist' AND lower(btrim(e.title))=$2",
     )
     .bind(library)
     .bind(fold(name))
+    .bind(artist_key(name))
     .fetch_all(pool)
     .await?;
+    // Of artists that share a name, the one that keeps it is meant.
+    let main = found.iter().find(|row| row.2);
     Ok(match found.as_slice() {
-        [(_, mbid)] => Some(mbid.as_deref().and_then(super::tag_mbid)),
-        _ => None,
-    })
+        [only] => Some(only),
+        _ => main,
+    }
+    .map(|(_, mbid, _)| mbid.as_deref().and_then(super::tag_mbid)))
 }
 
 /// Separate MusicBrainz artist IDs in the tags of the files.

@@ -46,6 +46,8 @@ pub(super) struct Part {
     /// The catalog key and title of the artist, which can exist already.
     pub key: String,
     pub title: String,
+    /// The artist exists and has a MusicBrainz ID.
+    pub identified: bool,
 }
 
 /// Recorded splits by folded credit.
@@ -180,17 +182,28 @@ pub(super) async fn load(
         }
         let mut parts = Vec::new();
         for row in group {
-            let existing: Option<(String, String)> = sqlx::query_as(
-                "SELECT entity_key,title FROM entities
-                 WHERE library_id=$1 AND kind='artist' AND lower(btrim(title))=$2
-                 ORDER BY available DESC,id LIMIT 1",
+            // A part goes to the artist with its ID. Without one it goes to
+            // the artist that keeps the name, never to one split off it.
+            let named = artist_key(&row.2);
+            let existing: Option<(String, String, bool)> = sqlx::query_as(
+                "SELECT e.entity_key,e.title,EXISTS (SELECT FROM entities_details d
+                         WHERE d.entity_id=e.id AND d.key='musicbrainz')
+                 FROM entities e
+                 WHERE e.library_id=$1 AND e.kind='artist' AND (e.entity_key=$2
+                     OR lower(btrim(e.title))=$3 AND EXISTS (SELECT FROM entities_details d
+                         WHERE d.entity_id=e.id AND d.key='musicbrainz' AND lower(d.value)=$4))
+                 ORDER BY EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id
+                         AND d.key='musicbrainz' AND lower(d.value)=$4) DESC,
+                     e.available DESC,e.id LIMIT 1",
             )
             .bind(library)
+            .bind(&named)
             .bind(fold(&row.2))
+            .bind(row.4.map(|id| id.to_string()))
             .fetch_optional(&mut *conn)
             .await?;
-            let (key, title) =
-                existing.unwrap_or_else(|| (artist_key(&row.2), row.2.trim().to_owned()));
+            let (key, title, identified) =
+                existing.unwrap_or_else(|| (named, row.2.trim().to_owned(), false));
             parts.push(Part {
                 credited: Credited {
                     name: row.2.clone(),
@@ -199,6 +212,7 @@ pub(super) async fn load(
                 },
                 key,
                 title,
+                identified,
             });
         }
         splits.insert(credit, parts);

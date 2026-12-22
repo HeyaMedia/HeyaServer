@@ -5,12 +5,15 @@
 use std::{collections::HashMap, path::Path};
 
 use anyhow::Result;
+use heya_metadata_client::{Client, api::LinkQuery};
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{
-    Kind, catalog, deferred, inventory,
+    Kind,
+    catalog::{self, artist_key, namesake_key},
+    deferred, inventory,
     parse::{self, Entry},
     scan,
     sidecar::Ids,
@@ -257,6 +260,20 @@ pub(crate) async fn unassign(
     .bind(picked)
     .execute(&mut *tx)
     .await?;
+    // A match that only stayed through a move stays on the way back too.
+    sqlx::query(
+        "WITH RECURSIVE lineage(id) AS (
+             SELECT entity_id FROM entity_files WHERE file_id=ANY($1)
+             UNION
+             SELECT e.parent_id FROM lineage l JOIN entities e ON e.id=l.id
+             WHERE e.parent_id IS NOT NULL
+         )
+         UPDATE entity_metadata m SET review_choice_key=NULL
+         WHERE m.review_choice_key LIKE 'kept:%' AND m.entity_id IN (SELECT id FROM lineage)",
+    )
+    .bind(&found)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM library_files_details WHERE file_id=ANY($1) AND key=$2")
         .bind(&found)
         .bind(KEY)
@@ -296,6 +313,122 @@ pub(crate) async fn unassign(
     }
     tx.commit().await?;
     Ok(found)
+}
+
+/// The artist of a choice. Without a `key` the name decides, as for a file
+/// that nobody assigned.
+pub(crate) struct Artist {
+    pub key: Option<String>,
+    pub name: String,
+    /// The artist record to match the artist to.
+    pub record: Option<Uuid>,
+}
+
+impl Artist {
+    pub(crate) fn named(name: String) -> Self {
+        Self {
+            key: None,
+            name,
+            record: None,
+        }
+    }
+
+    pub(crate) fn apply(&self, choice: &mut Choice) {
+        choice.album_artist = Some(self.name.clone());
+        choice.anchor.artist.clone_from(&self.key);
+    }
+}
+
+/// The first artist that a record credits, other than a featured one, with its
+/// artist record.
+pub(crate) async fn credit(
+    client: &Client,
+    record: Uuid,
+) -> heya_metadata_client::Result<Option<(Option<Uuid>, String)>> {
+    let query = LinkQuery {
+        relation: Some("artist_credit".into()),
+        ..Default::default()
+    };
+    let page = client.links(record, &query).await?;
+    Ok(page
+        .links
+        .into_iter()
+        .find(|link| {
+            !link
+                .role
+                .as_deref()
+                .is_some_and(|role| role.eq_ignore_ascii_case("featured"))
+        })
+        .map(|link| (link.entity_id, link.title)))
+}
+
+/// An artist of this library that a person picked.
+pub(crate) async fn local(pool: &PgPool, library: Uuid, id: Uuid) -> sqlx::Result<Artist> {
+    let (name, key): (String, String) = sqlx::query_as(
+        "SELECT title,entity_key FROM entities WHERE id=$1 AND library_id=$2 AND kind='artist'",
+    )
+    .bind(id)
+    .bind(library)
+    .fetch_one(pool)
+    .await?;
+    Ok(Artist {
+        key: Some(key),
+        name,
+        record: None,
+    })
+}
+
+/// The artist for an artist record: the one that already has it, else the one
+/// of that name without a match, else a new one.
+pub(crate) async fn of_record(
+    pool: &PgPool,
+    library: Uuid,
+    record: Uuid,
+    name: String,
+) -> sqlx::Result<Artist> {
+    let matched: Option<(String, String)> = sqlx::query_as(
+        "SELECT e.title,e.entity_key FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE e.library_id=$1 AND e.kind='artist'
+           AND (m.provider_entity_key=$2 OR m.review_choice_key=$3)
+         ORDER BY e.available DESC,e.id LIMIT 1",
+    )
+    .bind(library)
+    .bind(record)
+    .bind(format!("entity:{record}"))
+    .fetch_optional(pool)
+    .await?;
+    if let Some((title, key)) = matched {
+        return Ok(Artist {
+            key: Some(key),
+            name: title,
+            record: Some(record),
+        });
+    }
+    // An artist without a match comes first, then the one the name alone
+    // leads to.
+    let namesake: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT e.title,e.entity_key,
+             m.provider_entity_key IS NOT NULL OR m.review_choice_key IS NOT NULL AS matched
+         FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE e.library_id=$1 AND e.kind='artist' AND e.available
+           AND lower(btrim(e.title))=lower(btrim($2))
+         ORDER BY matched,e.entity_key<>$3,e.id LIMIT 1",
+    )
+    .bind(library)
+    .bind(&name)
+    .bind(artist_key(&name))
+    .fetch_optional(pool)
+    .await?;
+    let (key, name) = match namesake {
+        None => (None, name),
+        Some((title, key, false)) => (Some(key), title),
+        Some((_, _, true)) => (Some(namesake_key(&name, record)), name),
+    };
+    Ok(Artist {
+        key,
+        name,
+        record: Some(record),
+    })
 }
 
 /// Whether this library file can be assigned: a video in a video library or a

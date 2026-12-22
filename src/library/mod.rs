@@ -11,7 +11,9 @@ mod parse;
 pub(crate) mod probe;
 pub(crate) mod progress;
 mod scan;
-pub(crate) use catalog::{Credited, absolute_only, arrange, pieces, place_episodes, retry_aired};
+pub(crate) use catalog::{
+    Credited, absolute_only, arrange, artist_key, pieces, place_episodes, retry_aired,
+};
 mod joint_split;
 pub(crate) use joint_split::split_joint_artist;
 

@@ -91,6 +91,8 @@ pub(super) struct Item {
     /// An artist that only a split credit names. An existing one keeps its
     /// lookup, because the files hold no name or ID of its own.
     pub derived: bool,
+    /// An artist that an assignment names by its key.
+    pub chosen: bool,
     artist_hint: Option<String>,
     book_evidence: Option<Box<Discovery>>,
 }
@@ -123,8 +125,28 @@ fn key(kind: Layout, parent: Option<&str>, fields: &[&str]) -> String {
     hex::encode(digest.finalize())
 }
 
-pub(super) fn artist_key(name: &str) -> String {
+pub(crate) fn artist_key(name: &str) -> String {
     key(Layout::Artist, None, &[&name.trim().to_lowercase()])
+}
+
+/// The key of an artist that shares its name, told apart by its ID.
+pub(super) fn mbid_key(name: &str, id: Uuid) -> String {
+    let name = name.trim().to_lowercase();
+    key(
+        Layout::Artist,
+        None,
+        &[&name, "musicbrainz", &id.to_string()],
+    )
+}
+
+/// The key of an artist that shares its name, told apart by its artist record.
+pub(crate) fn namesake_key(name: &str, record: Uuid) -> String {
+    let name = name.trim().to_lowercase();
+    key(
+        Layout::Artist,
+        None,
+        &[&name, "record", &record.to_string()],
+    )
 }
 
 pub(super) fn season_key(series: &str, season: Option<i32>) -> String {
@@ -339,6 +361,7 @@ impl Item {
             album_credit: None,
             track_credit: None,
             derived: false,
+            chosen: false,
             artist_hint: None,
             book_evidence: None,
         }
@@ -413,7 +436,8 @@ impl Plan {
             .map(|part| {
                 let mut artist = Item::new(Layout::Artist, None, &part.title);
                 artist.derived = true;
-                if let Some(mbid) = part.credited.mbid {
+                // An ID that the artist already has stays.
+                if let Some(mbid) = part.credited.mbid.filter(|_| !part.identified) {
                     artist
                         .details
                         .insert("musicbrainz".into(), mbid.to_string());
@@ -432,7 +456,8 @@ impl Plan {
             item
         });
         // The tags of the artist itself win over its name in a split credit.
-        if item.derived && !candidate.derived {
+        let own = item.derived && !candidate.derived;
+        if own {
             item.derived = false;
             item.title.clone_from(&candidate.title);
         }
@@ -495,7 +520,11 @@ impl Plan {
         }
         item.local = item.local.take().or(candidate.local);
         for (key, value) in candidate.details {
-            item.details.entry(key).or_insert(value);
+            if own {
+                item.details.insert(key, value);
+            } else {
+                item.details.entry(key).or_insert(value);
+            }
         }
         item.links.extend(candidate.links);
     }
@@ -588,11 +617,7 @@ impl Plan {
                         Some(Namesake {
                             id: Some(id),
                             split: true,
-                        }) => key(
-                            Layout::Artist,
-                            None,
-                            &[&album_credit, "musicbrainz", &id.to_string()],
-                        ),
+                        }) => mbid_key(creator, id),
                         _ => artist_key(creator),
                     });
                 let album_artists = if entry.anchor.artist.is_some() {
@@ -603,6 +628,7 @@ impl Plan {
                 if album_artists.is_empty() {
                     let mut artist = Item::new(Layout::Artist, None, creator);
                     artist.derived = entry.anchor.artist.is_some();
+                    artist.chosen = artist.derived;
                     artist.details = details(
                         &entry.ids,
                         &[

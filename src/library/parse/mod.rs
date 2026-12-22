@@ -476,6 +476,15 @@ fn apply_music(
                 WEAK
             });
         }
+        // The folder is one artist's, but the tags can credit several, such
+        // as a collaboration or two remixers.
+        let credit = entry.creator.as_deref().unwrap_or_default();
+        if !equal_title(credit, creator)
+            && !title_matches(hints, credit)
+            && crate::library::pieces(credit).len() > 1
+        {
+            return Ok(());
+        }
         entry.ids.extend(
             hints
                 .ids

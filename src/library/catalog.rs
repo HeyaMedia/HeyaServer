@@ -12,6 +12,7 @@ mod store;
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
 pub(crate) use joint::{Credited, arrange, pieces};
 pub(crate) use order::{absolute_only, place_episodes};
+pub(crate) use plan::{artist_key, namesake_key};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -243,6 +244,7 @@ async fn apply_batch(
         plan.2.clone_from(shared);
         plan.2.retain(|id, _| !assigned.contains_key(id));
         plan.3.clone_from(namesakes);
+        plan.3.retain(|id, _| !assigned.contains_key(id));
     }
     for &(id, entry) in batch {
         let (path, primary, current) = &paths[&id];
@@ -471,7 +473,11 @@ async fn identities(
             .or_insert(Some(id));
     }
     let mut replacements = BTreeMap::new();
-    for (key, item) in plan.0.iter().filter(|(key, _)| !ids.contains_key(*key)) {
+    for (key, item) in plan
+        .0
+        .iter()
+        .filter(|(key, item)| !item.chosen && !ids.contains_key(*key))
+    {
         let item_match = (
             item.layout.kind(),
             item.layout.hierarchy_number(),
