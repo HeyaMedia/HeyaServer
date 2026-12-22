@@ -810,8 +810,9 @@ fn options() -> InsertOpts {
             JobState::Retryable,
             JobState::Running,
         ]))
-        // Leave room for River to rescue a crashed worker or retry an outage.
-        .with_max_attempts(3)
+        // Leave room for River to rescue a crashed worker or retry a database
+        // error. A long scan meets several of them.
+        .with_max_attempts(25)
 }
 
 pub async fn scheduled(pool: &PgPool, requested: bool) -> Result<i64> {
@@ -852,7 +853,7 @@ impl Worker<Scan> for Scanner {
     type Error = anyhow::Error;
 
     fn timeout(&self, _: &Job<Scan>) -> WorkerTimeout {
-        WorkerTimeout::After(Duration::from_secs(6 * 3600))
+        WorkerTimeout::After(Duration::from_secs(24 * 3600))
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<Scan>) -> Result<WorkOutcome> {
@@ -873,7 +874,13 @@ impl Worker<Scan> for Scanner {
             Err(error) if error.is::<scan::Busy>() => {
                 return Ok(WorkOutcome::Snooze(Duration::from_secs(3)));
             }
-            Err(error) if !volume::unreachable(&error) && !error.is::<sqlx::Error>() => {
+            // A server that restarts, or a disk that is away, comes back. Saved
+            // folders are not listed again.
+            Err(error) if volume::unreachable(&error) => {
+                tracing::warn!(library_id=%args.id, job_id=job.id(), "library storage is away, the scan continues later");
+                return Ok(WorkOutcome::Snooze(Duration::from_secs(600)));
+            }
+            Err(error) if !error.is::<sqlx::Error>() => {
                 // A failed identity check or invalid configuration needs attention.
                 // Repeating the same walk cannot fix it.
                 tracing::warn!(library_id=%args.id, job_id=job.id(), "library scan stopped, see scan history");

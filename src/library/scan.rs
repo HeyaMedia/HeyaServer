@@ -469,10 +469,22 @@ impl Progressive<'_> {
             }
             // The matcher can meet this write. A collision undoes all of it.
             let mut tries = 1;
+            let mut waits = bootstrap::reconnect_delays();
             while let Err(error) = self
                 .write_chunk(conn, library, &changes, companions, root)
                 .await
             {
+                // The storage did not answer. Nothing was written, so wait for it.
+                if volume::unreachable(&error)
+                    && let Some(seconds) = waits.next()
+                {
+                    tracing::info!(%error, seconds, "scan write waits for the library storage");
+                    tokio::select! {
+                        _ = self.cancelled.cancelled() => anyhow::bail!("library scan cancelled"),
+                        _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+                    }
+                    continue;
+                }
                 if tries == WRITE_TRIES || !collided(&error) {
                     return Err(error);
                 }
@@ -507,9 +519,7 @@ impl Progressive<'_> {
         add_counts(&mut tx, self.run_id, changes.len(), 0, 0).await?;
         deferred::schedule(self.pool, &mut tx, library.id).await?;
         if let Some(root) = root {
-            tokio::time::timeout(Duration::from_secs(3), root.clone().confirm())
-                .await
-                .context("library root unavailable")??;
+            volume::answered(root.clone().confirm()).await??;
             inventory::save_root_identity(&mut tx, library.id, self.path_id, &root.identity)
                 .await?;
         } else if let Some((volume, identity)) = &self.local_root {
@@ -871,9 +881,7 @@ async fn scan_path(
 }
 
 async fn confirm_local(volume: &Volume, expected: &str) -> Result<()> {
-    let current = tokio::time::timeout(Duration::from_secs(3), volume.identity())
-        .await
-        .context("library root unavailable")??;
+    let current = volume::answered(volume.identity()).await??;
     ensure!(
         current.stable == expected,
         "library changed during scan. Root identity changed"

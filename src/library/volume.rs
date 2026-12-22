@@ -167,6 +167,14 @@ pub(crate) fn changed(error: &anyhow::Error) -> bool {
 }
 
 /// Storage is temporarily unavailable and the same read can succeed later.
+/// Wait a short time for an answer that a transaction needs. A busy server
+/// that gives none in time counts as unreachable, so the caller tries again.
+pub(crate) async fn answered<T>(read: impl Future<Output = T>) -> Result<T, Error> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .map_err(|_| Error::Unreachable(io::ErrorKind::TimedOut.into()))
+}
+
 pub(crate) fn unreachable(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         matches!(cause.downcast_ref::<Error>(), Some(Error::Unreachable(_)))

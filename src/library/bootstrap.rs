@@ -22,7 +22,7 @@ pub(super) struct Options {
     pub(super) restart: bool,
 }
 
-fn reconnect_delays() -> impl Iterator<Item = u64> {
+pub(super) fn reconnect_delays() -> impl Iterator<Item = u64> {
     [2, 8, 10].into_iter().chain(std::iter::repeat_n(20, 179))
 }
 
@@ -78,9 +78,7 @@ impl Publication {
     }
 
     pub(super) async fn commit_guard(&self) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(3), self.root.clone().guard_generation())
-            .await
-            .map_err(|_| anyhow::anyhow!("library root unavailable"))?
+        volume::answered(self.root.clone().guard_generation()).await?
     }
 
     pub(super) async fn finish(&self, cancelled: &CancellationToken) -> Result<()> {
