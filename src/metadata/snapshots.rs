@@ -778,7 +778,7 @@ pub(super) async fn confirm_title(
         || !wanted.query.as_deref().is_some_and(|title| {
             names
                 .into_iter()
-                .any(|name| evidence::name_key(name) == evidence::name_key(title))
+                .any(|name| evidence::same_name(&wanted.kind, name, title))
         })
     {
         return Ok(Proof::No);

@@ -97,8 +97,44 @@ pub(super) fn name_key(title: &str) -> String {
         .collect()
 }
 
+/// An album title without its guest. Sources name guests in the credit.
+fn album_key(title: &str) -> String {
+    let lower = title.to_lowercase();
+    let guest = [
+        "(feat", "[feat", "(ft.", "[ft.", "(with ", " feat. ", " ft. ",
+    ]
+    .iter()
+    .filter_map(|marker| lower.find(marker))
+    .min();
+    name_key(guest.map_or(lower.as_str(), |at| &lower[..at]))
+}
+
 pub(super) fn year(date: Option<&str>) -> Option<i32> {
     date?.get(..4)?.parse().ok()
+}
+
+// Our artist is the whole credit or one of its names. A folder names one
+// artist, and a joint album names its other artists too.
+fn credited(ours: &str, credit: &str) -> bool {
+    let ours = name_key(ours);
+    if ours.is_empty() {
+        return false;
+    }
+    let mut names = credit.to_lowercase();
+    for separator in [
+        ";", " & ", " and ", " x ", " vs. ", " vs ", " feat. ", " ft. ", " / ",
+    ] {
+        names = names.replace(separator, ",");
+    }
+    name_key(credit) == ours || names.split(',').any(|name| name_key(name) == ours)
+}
+
+pub(super) fn same_name(kind: &str, a: &str, b: &str) -> bool {
+    if matches!(kind, "release_group" | "release") {
+        album_key(a) == album_key(b)
+    } else {
+        name_key(a) == name_key(b)
+    }
 }
 
 /// The only candidate with our title and year, and for an album our artist.
@@ -109,7 +145,8 @@ pub(super) fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid>
         return None;
     }
     // Local IDs already had their chance. A different record would contradict them.
-    let title = name_key(wanted.query.as_deref().filter(|_| wanted.ids.is_empty())?);
+    let key = if album { album_key } else { name_key };
+    let title = key(wanted.query.as_deref().filter(|_| wanted.ids.is_empty())?);
     let released = wanted.year?;
     let artist = wanted.hints.as_ref().and_then(|h| h.artist.as_deref());
     if title.is_empty() || (album && artist.is_none()) {
@@ -117,9 +154,12 @@ pub(super) fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid>
     }
     let mut same = candidates.iter().filter(|hit| {
         hit.kind == wanted.kind
-            && name_key(&hit.title) == title
+            && key(&hit.title) == title
             && year(hit.date.as_deref()) == Some(released)
-            && (!album || hit.artist.as_deref().map(name_key) == artist.map(name_key))
+            && (!album
+                || artist
+                    .zip(hit.artist.as_deref())
+                    .is_some_and(|(ours, credit)| credited(ours, credit)))
     });
     let hit = same.next()?;
     same.next().is_none().then_some(hit.id).flatten()
