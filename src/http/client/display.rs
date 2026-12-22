@@ -330,7 +330,8 @@ pub(super) fn apply(item: &mut Item, record: &Value, edits: &Value) {
         .runtime_minutes
         .or_else(|| info["runtime"].as_i64())
         .or_else(|| info["runtimes"][0].as_i64());
-    if d.genres.is_empty() {
+    // An edited list wins, also when it is empty.
+    if d.genres.is_empty() && edits["genre"].is_null() {
         d.genres = record["genres"]
             .as_array()
             .into_iter()
@@ -597,6 +598,10 @@ async fn catalog_details(
 }
 
 fn stored_art(path: &str, slot: &str) -> Option<String> {
+    // An uploaded picture has a server identity instead of a provider address.
+    if path.starts_with("upload:") {
+        return Some(path.to_owned());
+    }
     let source = if path.starts_with('/') { "tmdb" } else { "" };
     image_url(&json!({"path":path,"source":source}), slot)
 }

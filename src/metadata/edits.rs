@@ -1,0 +1,211 @@
+//! Keep hand edits in front of the values that scans and refreshes write.
+//!
+//! `entity_overrides` holds each edit. Readers of `entities`, `music_albums`
+//! and `entities_details` need no knowledge of it: this module writes the edit
+//! into the place that they read. Detail rows of an edited key move to
+//! `<key>_source`, so a reset returns them without a new scan or download.
+use anyhow::Result;
+use chrono::NaiveDate;
+use serde_json::Value;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::{documents, writer};
+
+/// Edited detail rows start here, above scanner, NFO and provider rows.
+pub(crate) const EDIT_ORDINAL: i32 = 20_000;
+/// Override keys that are also `entities_details` keys. `genre` holds a JSON array.
+pub(crate) const DETAIL_KEYS: [&str; 5] = [
+    "genre",
+    "tagline",
+    "original_title",
+    "language",
+    "content_rating",
+];
+/// The record label is a detail key that only albums use.
+const LABEL: &str = "label";
+
+fn detail_keys() -> Vec<String> {
+    DETAIL_KEYS
+        .iter()
+        .chain([&LABEL])
+        .map(|key| (*key).to_owned())
+        .collect()
+}
+
+/// Apply every edit of these items again. Call this in the transaction that
+/// wrote their rows. Items without edits do not change.
+pub(crate) async fn apply_edits(conn: &mut PgConnection, ids: &[Uuid]) -> sqlx::Result<()> {
+    let edited: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT entity_id FROM entity_overrides WHERE entity_id=ANY($1)
+         AND (key=ANY($2) OR key IN ('sort_title','release_date','release_type'))",
+    )
+    .bind(ids)
+    .bind(detail_keys())
+    .fetch_all(&mut *conn)
+    .await?;
+    if edited.is_empty() {
+        return Ok(());
+    }
+    let keys = detail_keys();
+    // A new source row replaces the saved row at the same position.
+    sqlx::query(
+        "DELETE FROM entities_details s USING entities_details d, entity_overrides o
+         WHERE o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
+           AND d.ordinal<$3 AND s.entity_id=d.entity_id AND s.key=d.key||'_source'
+           AND s.ordinal=d.ordinal",
+    )
+    .bind(&edited)
+    .bind(&keys)
+    .bind(EDIT_ORDINAL)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE entities_details d SET key=d.key||'_source' FROM entity_overrides o
+         WHERE o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
+           AND d.ordinal<$3",
+    )
+    .bind(&edited)
+    .bind(&keys)
+    .bind(EDIT_ORDINAL)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM entities_details d USING entity_overrides o
+         WHERE o.entity_id=ANY($1) AND o.key=ANY($2) AND d.entity_id=o.entity_id AND d.key=o.key
+           AND d.ordinal>=$3",
+    )
+    .bind(&edited)
+    .bind(&keys)
+    .bind(EDIT_ORDINAL)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT o.entity_id,o.key,$3+v.n::integer-1,v.value FROM entity_overrides o
+         CROSS JOIN LATERAL jsonb_array_elements_text(
+             CASE WHEN o.key='genre' THEN o.value::jsonb ELSE jsonb_build_array(o.value) END
+         ) WITH ORDINALITY v(value,n)
+         WHERE o.entity_id=ANY($1) AND o.key=ANY($2)",
+    )
+    .bind(&edited)
+    .bind(&keys)
+    .bind(EDIT_ORDINAL)
+    .execute(&mut *conn)
+    .await?;
+    writer::drop_superseded_nfo(conn, &edited).await?;
+    sqlx::query(
+        "UPDATE entities e SET sort_title=heya_search_fold(o.value),changed_at=now()
+         FROM entity_overrides o WHERE o.entity_id=e.id AND o.key='sort_title' AND e.id=ANY($1)
+           AND heya_search_fold(o.value)<>'' AND e.sort_title<>heya_search_fold(o.value)",
+    )
+    .bind(&edited)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE entities e SET release_date=o.value::date,changed_at=now() FROM entity_overrides o
+         WHERE o.entity_id=e.id AND o.key='release_date' AND e.id=ANY($1)
+           AND e.release_date IS DISTINCT FROM o.value::date",
+    )
+    .bind(&edited)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE music_albums a SET release_type=o.value FROM entity_overrides o
+         WHERE o.entity_id=a.id AND o.key='release_type' AND a.id=ANY($1)
+           AND a.release_type IS DISTINCT FROM o.value",
+    )
+    .bind(&edited)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The downloaded record of an item, or null when it has none.
+pub(crate) async fn record(conn: &mut PgConnection, id: Uuid) -> Result<Value> {
+    let key = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT document_key FROM entity_metadata WHERE entity_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?
+    .flatten();
+    Ok(match key {
+        Some(key) => documents::document(&key).await?["record"].take(),
+        None => Value::Null,
+    })
+}
+
+pub(crate) fn record_date(record: &Value) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(record["date"].as_str()?, "%Y-%m-%d").ok()
+}
+
+/// Save one edit, or remove it with `None`. `name` is the override key. Call
+/// `apply_edits` after the last change. Titles use `set_title`.
+pub(crate) async fn set_edit(
+    conn: &mut PgConnection,
+    id: Uuid,
+    name: &str,
+    value: Option<&str>,
+) -> Result<()> {
+    if let Some(value) = value {
+        sqlx::query(
+            "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,$2,$3)
+             ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(value)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        let removed = sqlx::query("DELETE FROM entity_overrides WHERE entity_id=$1 AND key=$2")
+            .bind(id)
+            .bind(name)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            != 0;
+        if !removed {
+            return Ok(());
+        }
+        if name == LABEL || DETAIL_KEYS.contains(&name) {
+            sqlx::query(
+                "DELETE FROM entities_details WHERE entity_id=$1 AND key=$2 AND ordinal>=$3",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(EDIT_ORDINAL)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "UPDATE entities_details SET key=$2 WHERE entity_id=$1 AND key=$2||'_source'",
+            )
+            .bind(id)
+            .bind(name)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    match name {
+        "sort_title" | "original_title" => writer::refresh_title(conn, id).await?,
+        "release_date" if value.is_none() => {
+            let date = record_date(&record(conn, id).await?);
+            sqlx::query("UPDATE entities SET release_date=$2 WHERE id=$1")
+                .bind(id)
+                .bind(date)
+                .execute(conn)
+                .await?;
+        }
+        "release_type" if value.is_none() => {
+            let record = record(conn, id).await?;
+            sqlx::query("UPDATE music_albums SET release_type=$2 WHERE id=$1")
+                .bind(id)
+                .bind(record["detail"]["data"]["primary_type"].as_str())
+                .execute(conn)
+                .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}

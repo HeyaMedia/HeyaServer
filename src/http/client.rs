@@ -16,7 +16,8 @@ macro_rules! available_source {
 
 mod artwork;
 pub(in crate::http) use artwork::{
-    PreviewQuery, remote_poster, remote_poster_query, remote_poster_source,
+    PreviewQuery, preview_url, prune_uploads, remote_poster, remote_poster_query,
+    remote_poster_source, save_upload,
 };
 pub(crate) use artwork::{sweep as sweep_artwork, warm as warm_artwork};
 mod display;
@@ -24,6 +25,7 @@ pub(in crate::http) use display::audio_label;
 mod lyrics;
 mod music_artist;
 mod music_detail;
+mod waveform;
 pub(in crate::http) use music_detail::preferred_file;
 mod music_people;
 mod recording;
@@ -191,6 +193,9 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/items/{id}/lyrics",get_with(lyrics::read,|op|protected(op).id("trackLyrics").tag("Playback")
             .summary("Read lyrics for a granted track: its own, else found online")
             .response::<200,Json<Vec<lyrics::LyricLine>>>().response::<409,Json<Problem>>().response::<422,Json<Problem>>()))
+        .api_route("/v1/items/{id}/waveform",get_with(waveform::read,|op|protected(op).id("trackWaveform").tag("Playback")
+            .summary("Read the loudness shape of a granted track; 202 while the server reads it")
+            .response::<200,Json<waveform::Waveform>>().response::<202,Json<waveform::Waveform>>().response::<404,Json<Problem>>()))
         .api_route("/v1/music/artists/{id}/catalog",get_with(music_artist::read,|op|protected(op).id("musicArtistCatalog").tag("Library")
             .summary("Match an artist's popular songs and releases to the library")
             .response::<200,Json<music_artist::ArtistCatalog>>()))

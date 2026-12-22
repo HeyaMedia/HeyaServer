@@ -19,18 +19,21 @@ pub(super) struct ReviewFields {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct ReviewArtwork {
-    id: String,
-    slot: String,
+pub(super) struct ReviewArtwork {
+    pub(super) id: String,
+    pub(super) slot: String,
+    /// The provider of the picture.
     source: String,
     language: Option<String>,
-    preview: String,
+    width: Option<u64>,
+    height: Option<u64>,
+    pub(super) preview: String,
     selected: bool,
 }
 
 const SLOTS: [&str; 4] = ["poster", "backdrop", "still", "logo"];
 
-fn artwork(record: &Value, edits: &BTreeMap<String, String>) -> Vec<ReviewArtwork> {
+pub(super) fn artwork(record: &Value, edits: &BTreeMap<String, String>) -> Vec<ReviewArtwork> {
     let mut seen = BTreeSet::new();
     let mut images = Vec::new();
     for image in record["artwork"].as_array().into_iter().flatten() {
@@ -51,6 +54,8 @@ fn artwork(record: &Value, edits: &BTreeMap<String, String>) -> Vec<ReviewArtwor
             slot: slot.into(),
             source: image["source"].as_str().unwrap_or("catalog").into(),
             language: image["language"].as_str().map(str::to_owned),
+            width: image["width"].as_u64(),
+            height: image["height"].as_u64(),
             selected: edits.get(&format!("artwork_{slot}")) == Some(&preview),
             preview,
         });

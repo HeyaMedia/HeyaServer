@@ -1,0 +1,51 @@
+//! Publish the files of a combined artist again from their saved facts.
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{Credited, Kind, catalog, deferred, inventory::facts, parse};
+
+pub(crate) async fn split_joint_artist(
+    pool: &PgPool,
+    library: Uuid,
+    artist: Uuid,
+    parts: &[Credited],
+) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "WITH songs AS (
+             SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
+             WHERE a.primary_artist_id=$1
+             UNION SELECT entity_id FROM music_credits WHERE artist_id=$1
+         )
+         SELECT DISTINCT f.id,f.library_path_id,f.path FROM songs s
+         JOIN entity_files x ON x.entity_id=s.id
+         JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
+           AND NOT f.inspection_pending AND NOT f.rescan_needed
+         ORDER BY f.library_path_id,f.path",
+    )
+    .bind(artist)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ids: Vec<Uuid> = files.iter().map(|file| file.0).collect();
+    let mut saved = facts::load(&mut conn, &ids).await?;
+    let mut roots: BTreeMap<Uuid, Vec<(Uuid, String)>> = BTreeMap::new();
+    for (id, root, path) in files {
+        roots.entry(root).or_default().push((id, path));
+    }
+    let mut entries = Vec::new();
+    for files in roots.values() {
+        let ids: Vec<Uuid> = files.iter().map(|file| file.0).collect();
+        let hints = deferred::sidecars(&mut conn, &ids).await?;
+        for (id, path) in files {
+            let probe = saved.remove(id).map(|facts| facts.probe);
+            // A file that no longer parses keeps its links.
+            if let (Some(entry), _) = parse::identify(Kind::Music, path, &hints, probe.as_ref()) {
+                entries.push((*id, Some(entry)));
+            }
+        }
+    }
+    catalog::split_artist(&mut conn, library, artist, parts, &entries).await
+}

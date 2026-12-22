@@ -64,13 +64,17 @@ async fn title(
                    CASE WHEN e.kind='episode' AND $2::text ~* '^(episode|épisode|folge|episodio|エピソード|第)[[:space:]]*[0-9０-９]+[話集]?$'
                           AND e.title !~* '^episode [0-9]+$' AND btrim(e.title)<>''
                         THEN e.title ELSE $2 END, e.title) AS display,
-                   coalesce(creator.display_title,parent.display_title) AS creator
+                   coalesce(creator.display_title,parent.display_title) AS creator,
+                   ordering.value AS ordering, original.value AS original
             FROM entities e LEFT JOIN entity_overrides o ON o.entity_id=e.id AND o.key='title'
+            LEFT JOIN entity_overrides ordering ON ordering.entity_id=e.id AND ordering.key='sort_title'
+            LEFT JOIN entity_overrides original ON original.entity_id=e.id AND original.key='original_title'
             LEFT JOIN entities parent ON parent.id=e.parent_id
             LEFT JOIN entities creator ON creator.id=parent.parent_id WHERE e.id=$1
          ), projection AS (
-            SELECT id,display,heya_search_fold(display) AS sort,
-                   heya_search_fold(concat_ws(' ',display,title,creator,$3::text)) AS search
+            SELECT id,display,
+                   coalesce(nullif(heya_search_fold(ordering),''),heya_search_fold(display)) AS sort,
+                   heya_search_fold(concat_ws(' ',display,title,creator,original,$3::text)) AS search
             FROM chosen
          ) UPDATE entities e SET display_title=p.display,sort_title=p.sort,search_terms=p.search,changed_at=now()
          FROM projection p WHERE e.id=p.id AND (e.display_title,e.sort_title,e.search_terms)
@@ -110,6 +114,8 @@ async fn details(tx: &mut Tx<'_>, id: Uuid, values: Vec<(&str, String)>) -> Resu
               OR d.key IN ('publisher','language','rating_imdb','overview','original_title')))")
         .bind(id).bind(keys).bind(positions).bind(rows).bind(NFO_ORDINAL).execute(&mut **tx).await?;
     drop_superseded_nfo(tx, &[id]).await?;
+    // Hand edits stay in front of what was written.
+    super::apply_edits(tx, &[id]).await?;
     Ok(())
 }
 
@@ -313,26 +319,32 @@ pub(crate) async fn set_title(
             != 0
     };
     if changed {
-        let key = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT document_key FROM entity_metadata WHERE entity_id=$1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .flatten();
-        let document = match key {
-            Some(key) => documents::document(&key).await?,
-            None => Value::Null,
-        };
-        let record = &document["record"];
-        let aliases: Vec<_> = std::iter::once(&record["original_title"])
-            .chain(record["aliases"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        title(conn, id, record["title"].as_str(), &aliases).await?;
+        refresh_title(conn, id).await?;
     }
     Ok(changed)
+}
+
+/// Compute the display title, sort title and search terms again.
+pub(super) async fn refresh_title(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    let key = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT document_key FROM entity_metadata WHERE entity_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let document = match key {
+        Some(key) => documents::document(&key).await?,
+        None => Value::Null,
+    };
+    let record = &document["record"];
+    let aliases: Vec<_> = std::iter::once(&record["original_title"])
+        .chain(record["aliases"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    title(conn, id, record["title"].as_str(), &aliases).await?;
+    Ok(())
 }
 
 async fn lock_entity(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<bool> {

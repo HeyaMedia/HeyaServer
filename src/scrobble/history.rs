@@ -1,0 +1,443 @@
+//! Import of the account's past listens from ListenBrainz. An imported play has
+//! no playback ticket and the device name `ListenBrainz`, and it counts as
+//! already sent. Running the import again adds only what is new.
+use super::*;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
+
+/// How an imported play names its source in `play_events`.
+const DEVICE: &str = "ListenBrainz";
+const PAGE: usize = 500;
+const MAX_PAGE: usize = 8 << 20;
+/// A listen without a length is taken to be this long.
+const USUAL_MS: i64 = 240_000;
+/// How far the lengths of a listen and a song with the same name may differ.
+const SAME_LENGTH_MS: i64 = 5_000;
+
+#[derive(Clone, Copy, Default, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum State {
+    #[default]
+    Running,
+    Done,
+    Failed,
+}
+
+/// Counts of the last import since the server started.
+#[derive(Clone, Default, Serialize, JsonSchema)]
+#[schemars(rename = "ListenBrainzImport")]
+pub(crate) struct Import {
+    state: State,
+    /// Listens that ListenBrainz reports for the user. Null until it answers.
+    total: Option<u64>,
+    read: u64,
+    /// Plays added to this server.
+    added: u64,
+    /// Listens of songs here whose play this server already had.
+    already_here: u64,
+    /// Listens of songs that are not in the account's libraries.
+    unmatched: u64,
+    /// `token_refused`, `not_connected` or `service_unavailable`.
+    error: Option<&'static str>,
+}
+
+static IMPORTS: LazyLock<Mutex<HashMap<Uuid, Import>>> = LazyLock::new(Default::default);
+
+fn update(account: Uuid, change: impl FnOnce(&mut Import)) {
+    change(
+        IMPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(account)
+            .or_default(),
+    );
+}
+
+pub(crate) fn progress(account: Uuid) -> Option<Import> {
+    IMPORTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&account)
+        .cloned()
+}
+
+/// Start an import, or report the one that runs. `None` without a connection.
+pub(crate) async fn start(pool: &PgPool, account: Uuid) -> Result<Option<Import>> {
+    let Some((token, user)) = connection(pool, account).await? else {
+        return Ok(None);
+    };
+    {
+        let mut imports = IMPORTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(import) = imports.get(&account)
+            && matches!(import.state, State::Running)
+        {
+            return Ok(Some(import.clone()));
+        }
+        imports.insert(account, Import::default());
+    }
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        // A task of its own, so that a panic still ends the import.
+        let run = tokio::spawn(async move { run(&pool, account, &token, &user).await });
+        let error = match run.await {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "ListenBrainz import stopped");
+                Some(match error.downcast_ref::<Stop>() {
+                    Some(stop) => stop.0,
+                    None => "service_unavailable",
+                })
+            }
+            Err(_) => Some("service_unavailable"),
+        };
+        update(account, |import| {
+            import.state = if error.is_some() {
+                State::Failed
+            } else {
+                State::Done
+            };
+            import.error = error;
+        });
+    });
+    Ok(progress(account))
+}
+
+/// Why an import ended early, as the client reads it.
+#[derive(Debug)]
+struct Stop(&'static str);
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Stop {}
+
+async fn connection(pool: &PgPool, account: Uuid) -> Result<Option<(Token, String)>> {
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("SELECT key,value FROM config WHERE account_id=$1 AND key=ANY($2)")
+            .bind(account)
+            .bind([TOKEN, USER])
+            .fetch_all(pool)
+            .await?;
+    let value = |name| {
+        stored
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let (Some(sealed), Some(user)) = (value(TOKEN), value(USER)) else {
+        return Ok(None);
+    };
+    let plain = smb::open(&scope(account), sealed, "ListenBrainz token")?;
+    let token = Token(Zeroizing::new(String::from_utf8(plain.to_vec())?));
+    Ok(Some((token, user.to_owned())))
+}
+
+/// One read of the service, repeated while it asks for a pause.
+async fn get(token: &Token, path: &str) -> Result<Value> {
+    for _ in 0..5 {
+        let mut response = request(reqwest::Method::GET, path, token)
+            .map_err(|_| Stop("service_unavailable"))?
+            .send()
+            .await?;
+        let pause = reset_in(&response);
+        match response.status().as_u16() {
+            200 => {}
+            401 => return Err(Stop("token_refused").into()),
+            429 => {
+                tokio::time::sleep(pause.unwrap_or(Duration::from_secs(10))).await;
+                continue;
+            }
+            _ => return Err(Stop("service_unavailable").into()),
+        }
+        let used_up = response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|left| left.as_bytes() == b"0");
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > MAX_PAGE {
+                return Err(Stop("service_unavailable").into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if used_up && let Some(pause) = pause {
+            tokio::time::sleep(pause).await;
+        }
+        return Ok(serde_json::from_slice(&body)?);
+    }
+    Err(Stop("service_unavailable").into())
+}
+
+/// A name as it is compared: letters and digits only, without a guest credit.
+fn plain(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let end = [
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " featuring ",
+        " (feat",
+        " [feat",
+    ]
+    .iter()
+    .filter_map(|mark| lower.find(mark))
+    .min()
+    .unwrap_or(lower.len());
+    let kept: String = lower[..end]
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if kept.is_empty() {
+        lower.trim().to_owned()
+    } else {
+        kept
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct Song {
+    id: Uuid,
+    title: String,
+    artists: Vec<String>,
+    recording: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+/// The songs of the account's libraries, ready to look up.
+#[derive(Default)]
+struct Catalog {
+    recordings: HashMap<Uuid, Vec<(Uuid, Option<i64>)>>,
+    names: HashMap<(String, String), Vec<(Uuid, Option<i64>)>>,
+}
+
+impl Catalog {
+    async fn read(pool: &PgPool, account: Uuid) -> sqlx::Result<Self> {
+        let mut catalog = Self::default();
+        let mut after = Uuid::nil();
+        loop {
+            let songs: Vec<Song> = sqlx::query_as(
+                "SELECT t.id,t.display_title AS title,t.duration_ms,
+                    array_remove(ARRAY[ar.display_title]||ARRAY(SELECT a.display_title
+                        FROM music_credits c JOIN entities a ON a.id=c.artist_id
+                        WHERE c.entity_id=t.id AND c.role='performer'),NULL) AS artists,
+                    (SELECT value FROM entities_details WHERE entity_id=t.id AND key='musicbrainz'
+                     ORDER BY ordinal LIMIT 1) AS recording
+                 FROM entities t
+                 JOIN library_access g ON g.library_id=t.library_id AND g.account_id=$1
+                 JOIN libraries l ON l.id=t.library_id AND l.kind='music' AND l.removed_at IS NULL
+                 LEFT JOIN entities al ON al.id=t.parent_id
+                 LEFT JOIN entities ar ON ar.id=al.parent_id
+                 WHERE t.kind='track' AND t.available AND t.id>$2
+                 ORDER BY t.id LIMIT 5000",
+            )
+            .bind(account)
+            .bind(after)
+            .fetch_all(pool)
+            .await?;
+            let Some(last) = songs.last() else {
+                return Ok(catalog);
+            };
+            after = last.id;
+            for song in songs {
+                let entry = (song.id, song.duration_ms);
+                if let Some(id) = song.recording.as_deref().and_then(tag_mbid) {
+                    catalog.recordings.entry(id).or_default().push(entry);
+                }
+                let title = plain(&song.title);
+                let mut seen = HashSet::new();
+                for artist in &song.artists {
+                    let artist = plain(artist);
+                    if seen.insert(artist.clone()) {
+                        catalog
+                            .names
+                            .entry((artist, title.clone()))
+                            .or_default()
+                            .push(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every copy of the listened song, the closest in length first.
+    fn find(&self, listen: &Heard) -> Vec<(Uuid, Option<i64>)> {
+        let mut found = listen
+            .recording
+            .and_then(|id| self.recordings.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        if found.is_empty()
+            && let Some(songs) = self
+                .names
+                .get(&(plain(&listen.artist), plain(&listen.title)))
+        {
+            found = songs
+                .iter()
+                .filter(|(_, length)| match (listen.duration_ms, length) {
+                    (Some(heard), Some(length)) => (heard - length).abs() <= SAME_LENGTH_MS,
+                    _ => true,
+                })
+                .copied()
+                .collect();
+        }
+        found.sort_by_key(|(id, length)| {
+            let apart = match (listen.duration_ms, length) {
+                (Some(heard), Some(length)) => (heard - length).abs(),
+                _ => i64::MAX,
+            };
+            (apart, *id)
+        });
+        found
+    }
+}
+
+struct Heard {
+    at: DateTime<Utc>,
+    artist: String,
+    title: String,
+    recording: Option<Uuid>,
+    duration_ms: Option<i64>,
+}
+
+fn heard(listen: &Value) -> Option<Heard> {
+    let track = &listen["track_metadata"];
+    let info = &track["additional_info"];
+    let number = |value: &Value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    };
+    Some(Heard {
+        at: DateTime::from_timestamp(listen["listened_at"].as_i64()?, 0)?,
+        artist: track["artist_name"].as_str()?.to_owned(),
+        title: track["track_name"].as_str()?.to_owned(),
+        recording: info["recording_mbid"]
+            .as_str()
+            .or_else(|| track["mbid_mapping"]["recording_mbid"].as_str())
+            .and_then(tag_mbid),
+        duration_ms: number(&info["duration_ms"])
+            .or_else(|| number(&info["duration"]).map(|s| s.saturating_mul(1000)))
+            .filter(|ms| (1..86_400_000).contains(ms)),
+    })
+}
+
+async fn run(pool: &PgPool, account: Uuid, token: &Token, user: &str) -> Result<()> {
+    let mut address = reqwest::Url::parse(&BASE)?;
+    address
+        .path_segments_mut()
+        .map_err(|_| Stop("service_unavailable"))?
+        .extend(["1", "user", user]);
+    let base = address.path()[reqwest::Url::parse(&BASE)?
+        .path()
+        .trim_end_matches('/')
+        .len()..]
+        .to_owned();
+    let count = get(token, &format!("{base}/listen-count")).await?;
+    update(account, |import| {
+        import.total = count["payload"]["count"].as_u64();
+    });
+    let catalog = Catalog::read(pool, account).await?;
+    let mut before = Utc::now().timestamp() + 1;
+    loop {
+        if connection(pool, account).await?.is_none() {
+            return Err(Stop("not_connected").into());
+        }
+        let page = get(
+            token,
+            &format!("{base}/listens?count={PAGE}&max_ts={before}"),
+        )
+        .await?;
+        let listens = page["payload"]["listens"]
+            .as_array()
+            .context("no listens in the answer")?;
+        let Some(oldest) = listens
+            .iter()
+            .filter_map(|listen| listen["listened_at"].as_i64())
+            .min()
+        else {
+            return Ok(());
+        };
+        // The next page ends before the oldest listen of this one.
+        if oldest >= before {
+            return Ok(());
+        }
+        before = oldest;
+        store(pool, account, &catalog, listens).await?;
+    }
+}
+
+/// Add the plays of one page and count what happened to each listen.
+async fn store(pool: &PgPool, account: Uuid, catalog: &Catalog, listens: &[Value]) -> Result<()> {
+    let (mut number, mut song, mut at, mut length, mut chosen) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut times = HashSet::new();
+    let (mut unmatched, mut matched) = (0u64, 0u64);
+    for (index, listen) in listens.iter().filter_map(heard).enumerate() {
+        let found = catalog.find(&listen);
+        if found.is_empty() {
+            unmatched += 1;
+            continue;
+        }
+        matched += 1;
+        if !times.insert(listen.at) {
+            continue;
+        }
+        for (copy, (id, duration)) in found.into_iter().take(20).enumerate() {
+            number.push(index as i32);
+            song.push(id);
+            at.push(listen.at);
+            length.push(listen.duration_ms.or(duration).unwrap_or(USUAL_MS));
+            chosen.push(copy == 0);
+        }
+    }
+    // A play of this server within a song's length of the listen is that listen.
+    let added: i64 = sqlx::query_scalar(
+        "WITH input AS (
+            SELECT * FROM unnest($2::int[],$3::uuid[],$4::timestamptz[],$5::bigint[],$6::bool[])
+                AS i(n,song,at,length,chosen)
+         ), fresh AS (
+            SELECT i.* FROM input i WHERE i.chosen
+              AND NOT EXISTS (SELECT FROM input c JOIN play_events p
+                    ON p.entity_id=c.song AND p.account_id=$1
+                    AND p.started_at BETWEEN c.at-(c.length+60000)*interval '1 millisecond'
+                        AND c.at+(c.length+60000)*interval '1 millisecond'
+                  WHERE c.n=i.n AND (p.playback_id IS NOT NULL OR p.device_name IS DISTINCT FROM $7))
+              AND NOT EXISTS (SELECT FROM play_events p WHERE p.account_id=$1
+                    AND p.started_at=i.at AND p.playback_id IS NULL AND p.device_name=$7)
+         ), inserted AS (
+            INSERT INTO play_events(account_id,entity_id,started_at,last_at,played_ms,
+                last_position_ms,completed,device_name,scrobbled_at)
+            SELECT $1,song,at,at+length*interval '1 millisecond',length,length,true,$7,
+                clock_timestamp() FROM fresh
+            RETURNING entity_id,started_at
+         ), counted AS (
+            INSERT INTO entity_progress AS p(account_id,entity_id,position_unit,play_count,
+                last_played_at,finished)
+            SELECT $1,entity_id,'ms',count(*),max(started_at),true FROM inserted GROUP BY entity_id
+            ON CONFLICT(account_id,entity_id) DO UPDATE SET
+                play_count=p.play_count+excluded.play_count,
+                last_played_at=greatest(p.last_played_at,excluded.last_played_at)
+         ) SELECT count(*) FROM inserted",
+    )
+    .bind(account)
+    .bind(number)
+    .bind(song)
+    .bind(at)
+    .bind(length)
+    .bind(chosen)
+    .bind(DEVICE)
+    .fetch_one(pool)
+    .await?;
+    update(account, |import| {
+        import.read += listens.len() as u64;
+        import.added += added as u64;
+        import.already_here += matched.saturating_sub(added as u64);
+        import.unmatched += unmatched;
+    });
+    Ok(())
+}

@@ -128,6 +128,20 @@ Resolve the returned URL against the server origin.
 Pass the complete URL to the player or reader.
 Treat that URL as a secret.
 
+### Waveform for the seek bar
+
+`GET /v1/items/{id}/waveform` returns the loudness shape of a track.
+
+| Field | Content |
+| --- | --- |
+| `ready` | `false` while the server reads the song |
+| `peaks` | Values from 0 to 255, from start to end. The loudest is 255. |
+
+The array has up to 256 values from sonic analysis, or up to 800 values that the server computes.
+Draw it to the width of the bar. HTTP 202 has `ready: false` and `Retry-After: 2`; ask again.
+The server computes one song at a time and keeps the result in `HEYA_DATA_DIR/waveforms`.
+HTTP 404 `no_waveform` means the song did not decode. The server tries again after ten minutes.
+
 ### Browse and play
 
 Use the [video detail response](browse.md#video-details) for the Play button, ordered sections and episode navigation.

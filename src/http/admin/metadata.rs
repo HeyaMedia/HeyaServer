@@ -1,4 +1,5 @@
 mod assessment;
+mod editor;
 mod fields;
 
 use super::*;
@@ -11,6 +12,7 @@ use heya_metadata_client::api::Hit;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
+        .merge(editor::routes())
         .api_route(
             "/v1/admin/libraries/{id}/review",
             get_with(review_page, |op| {
@@ -635,6 +637,13 @@ async fn decide(
     }
     audit(&mut tx, &actor, operation, id).await?;
     tx.commit().await?;
+    if matches!(
+        operation,
+        "metadata.artwork_pinned" | "metadata.artwork_reset"
+    ) && let Err(error) = crate::http::client::prune_uploads(&pool, id).await
+    {
+        tracing::warn!(%error, item = %id, "could not delete a replaced upload");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

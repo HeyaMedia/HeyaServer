@@ -124,6 +124,24 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/account/scrobbling/listenbrainz/import",
+            get_with(scrobbling::import_status, |op| {
+                signed_in(op)
+                    .id("readListenBrainzImport")
+                    .tag("Profile")
+                    .summary("Read the progress of the ListenBrainz history import")
+                    .response::<200, Json<scrobbling::HistoryImport>>()
+            })
+            .post_with(scrobbling::start_import, |op| {
+                use super::admin::errors;
+                errors::<409>(signed_in(op), &["not_connected"])
+                    .id("startListenBrainzImport")
+                    .tag("Profile")
+                    .summary("Add past ListenBrainz listens of songs here to the play history")
+                    .response::<202, Json<scrobbling::HistoryImport>>()
+            }),
+        )
+        .api_route(
             "/v1/profile/history",
             get_with(history::read, |op| {
                 protected(op)

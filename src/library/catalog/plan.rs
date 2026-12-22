@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use heya_metadata_client::api::{Discovery, Hints};
 use serde_json::Value;
@@ -13,6 +13,8 @@ use super::super::{
     parse::{Entry, Local},
     sidecar::Ids,
 };
+use super::albums::Shared;
+use super::joint::Splits;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Layout {
@@ -80,13 +82,24 @@ pub(super) struct Item {
     pub absolute: Option<i32>,
     pub sources: BTreeSet<Uuid>,
     pub links: Vec<Link>,
-    pub performer: Option<String>,
+    pub performers: Vec<String>,
+    /// The folded album artist and track artist of a song or album, which can
+    /// be recorded splits.
+    pub album_credit: Option<String>,
+    pub track_credit: Option<String>,
+    /// An artist that only a split credit names. An existing one keeps its
+    /// lookup, because the files hold no name or ID of its own.
+    pub derived: bool,
     artist_hint: Option<String>,
     book_evidence: Option<Box<Discovery>>,
 }
 
 #[derive(Default)]
-pub(super) struct Plan(pub BTreeMap<String, Item>);
+pub(super) struct Plan(
+    pub BTreeMap<String, Item>,
+    pub Splits,
+    pub HashMap<Uuid, Shared>,
+);
 
 pub(super) fn sort_title(title: &str) -> String {
     let mut lower = title.to_lowercase();
@@ -104,6 +117,10 @@ fn key(kind: Layout, parent: Option<&str>, fields: &[&str]) -> String {
         digest.update(value.as_bytes());
     }
     hex::encode(digest.finalize())
+}
+
+pub(super) fn artist_key(name: &str) -> String {
+    key(Layout::Artist, None, &[&name.trim().to_lowercase()])
 }
 
 pub(super) fn season_key(series: &str, season: Option<i32>) -> String {
@@ -313,7 +330,10 @@ impl Item {
             absolute: None,
             sources: BTreeSet::new(),
             links: Vec::new(),
-            performer: None,
+            performers: Vec::new(),
+            album_credit: None,
+            track_credit: None,
+            derived: false,
             artist_hint: None,
             book_evidence: None,
         }
@@ -380,12 +400,37 @@ impl Item {
 }
 
 impl Plan {
+    /// Add the artists of a recorded split and return their keys.
+    fn add_parts(&mut self, credit: &str, file: Uuid) -> Vec<String> {
+        let parts = self.1.get(credit).cloned().unwrap_or_default();
+        parts
+            .into_iter()
+            .map(|part| {
+                let mut artist = Item::new(Layout::Artist, None, &part.title);
+                artist.derived = true;
+                if let Some(mbid) = part.credited.mbid {
+                    artist
+                        .details
+                        .insert("musicbrainz".into(), mbid.to_string());
+                }
+                self.add(part.key.clone(), artist, file);
+                part.key
+            })
+            .collect()
+    }
+
     fn add(&mut self, key: String, candidate: Item, file: Uuid) {
         let item = self.0.entry(key).or_insert_with(|| {
             let mut item = Item::new(candidate.layout, candidate.parent.clone(), &candidate.title);
             item.context.clone_from(&candidate.context);
+            item.derived = candidate.derived;
             item
         });
+        // The tags of the artist itself win over its name in a split credit.
+        if item.derived && !candidate.derived {
+            item.derived = false;
+            item.title.clone_from(&candidate.title);
+        }
         item.sources.insert(file);
         item.year = item
             .year
@@ -396,7 +441,13 @@ impl Plan {
         if item.narrators.is_empty() {
             item.narrators = candidate.narrators;
         }
-        item.performer = item.performer.take().or(candidate.performer);
+        for performer in candidate.performers {
+            if !item.performers.contains(&performer) {
+                item.performers.push(performer);
+            }
+        }
+        item.album_credit = item.album_credit.take().or(candidate.album_credit);
+        item.track_credit = item.track_credit.take().or(candidate.track_credit);
         item.artist_hint = item.artist_hint.take().or(candidate.artist_hint);
         if let Some(evidence) = candidate.book_evidence {
             if let Some(saved) = &mut item.book_evidence {
@@ -507,16 +558,23 @@ impl Plan {
             }
             Kind::Music => {
                 let Some(creator) = creator else { return };
-                let artist_key = key(Layout::Artist, None, &[&creator.to_lowercase()]);
-                let mut artist = Item::new(Layout::Artist, None, creator);
-                artist.details = details(
-                    &entry.ids,
-                    &[
-                        ("musicbrainz_artist", "musicbrainz"),
-                        ("itunes_artist", "apple"),
-                    ],
-                );
-                self.add(artist_key.clone(), artist, file);
+                // The album and song keys keep the printed credit, so a split
+                // never changes or merges them.
+                let artist_key = artist_key(creator);
+                let album_credit = creator.to_lowercase();
+                let album_artists = self.add_parts(&album_credit, file);
+                if album_artists.is_empty() {
+                    let mut artist = Item::new(Layout::Artist, None, creator);
+                    artist.details = details(
+                        &entry.ids,
+                        &[
+                            ("musicbrainz_artist", "musicbrainz"),
+                            ("itunes_artist", "apple"),
+                        ],
+                    );
+                    self.add(artist_key.clone(), artist, file);
+                }
+                let parent_key = album_artists.first().unwrap_or(&artist_key).clone();
 
                 let album_title = entry
                     .album
@@ -524,12 +582,17 @@ impl Plan {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(title);
-                let mut album = Item::new(Layout::Album, Some(artist_key.clone()), album_title);
-                album.year = entry.year;
+                let mut album = Item::new(Layout::Album, Some(parent_key), album_title);
+                album.album_credit = Some(album_credit.clone());
+                // A folder album that was split by date has one year.
+                let shared = self.2.get(&file);
+                let album_year = shared.map_or(entry.year, |shared| shared.year);
+                let album_ids = shared.map_or(&entry.ids, |shared| &shared.ids);
+                album.year = album_year;
                 album.context = creator.to_owned();
                 album.artist_hint = Some(creator.to_owned());
                 album.details = details(
-                    &entry.ids,
+                    album_ids,
                     &[
                         ("musicbrainz_release_group", "musicbrainz"),
                         ("musicbrainz_album", "musicbrainz_release"),
@@ -541,7 +604,10 @@ impl Plan {
                     Some(&artist_key),
                     &album.details,
                     &["musicbrainz", "apple"],
-                    &[&album_title.to_lowercase(), &year],
+                    &[
+                        &album_title.to_lowercase(),
+                        &album_year.map(|year| year.to_string()).unwrap_or_default(),
+                    ],
                 );
                 self.add(album_key.clone(), album, file);
 
@@ -568,15 +634,24 @@ impl Plan {
                 track.year = entry.year;
                 track.context = format!("{track_artist} {album_title} {creator}");
                 track.artist_hint = Some(track_artist.to_owned());
-                if track_artist.to_lowercase() != creator.to_lowercase() {
-                    let performer_key = key(Layout::Artist, None, &[&track_artist.to_lowercase()]);
+                let track_credit = track_artist.to_lowercase();
+                track.performers = self.add_parts(&track_credit, file);
+                if track.performers.is_empty() && track_credit != album_credit {
+                    let performer_key = self::artist_key(track_artist);
                     self.add(
                         performer_key.clone(),
                         Item::new(Layout::Artist, None, track_artist),
                         file,
                     );
-                    track.performer = Some(performer_key);
+                    track.performers.push(performer_key);
                 }
+                for performer in album_artists {
+                    if !track.performers.contains(&performer) {
+                        track.performers.push(performer);
+                    }
+                }
+                track.album_credit = Some(album_credit);
+                track.track_credit = Some(track_credit);
                 track.details = details(&entry.ids, &[("musicbrainz_track", "musicbrainz")]);
                 track.links.push(link);
                 self.add(track_key, track, file);

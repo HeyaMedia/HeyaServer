@@ -118,6 +118,10 @@ For anime, a season number never outranks the sidecar's TVDB episode ID. Heya do
 
 For example, the continuous episode 12 of *86 EIGHTY-SIX* becomes Season 2, Episode 1. Its scanner key still refers to the original file numbering. A rescan reuses that key.
 
+A file that holds several episodes can carry only the first TVDB ID. Heya counts on from that ID only when the first number in the filename is its TVDB number and each following file number is the next episode of the same TVDB season.
+
+A season record follows the episodes bound under it. Heya releases an automatic season match when its episodes belong to other TVDB seasons and the record lists none of them. An unmatched season takes a record only when that record alone lists all its bound episodes and no other season holds it.
+
 To update one matched series without walking the library, run `heya metadata backfill --series <local-series-uuid>`. The command revalidates the series, checks the seasons and episodes in its bulk response, then checks up to 16 outstanding TheXEM bindings. The remaining records follow the normal queue. Ordinary metadata refreshes and newly scanned episodes also check the published order.
 
 ### Titles in search

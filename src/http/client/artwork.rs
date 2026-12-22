@@ -6,6 +6,9 @@ mod library;
 mod palette;
 mod provider;
 mod sources;
+mod upload;
+
+pub(in crate::http) use upload::{prune_uploads, save_upload};
 
 pub(crate) use library::sweep;
 
@@ -247,7 +250,13 @@ async fn image_for(
         item.sidecars_first() && stored.as_ref().is_some_and(|(_, chosen)| !chosen);
     let download = || async {
         let (identity, _) = stored.as_ref()?;
-        let render = || provider::original(identity, role, width);
+        let render = || async {
+            if identity.starts_with("upload:") {
+                Original::new(upload::read(identity).await?, role, width, false).await
+            } else {
+                provider::original(identity, role, width).await
+            }
+        };
         let bytes = cache::get_or_render(&place, identity, role, width, render).await?;
         Some((bytes, identity.clone()))
     };

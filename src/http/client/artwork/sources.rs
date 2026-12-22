@@ -161,6 +161,9 @@ impl Item {
             }
             let value = Key::lookup(Scope::Entity, name).ok()?.parse(raw).ok()?;
             let path = value.public_text()?;
+            if path.starts_with("upload:") {
+                return Some((path.to_owned(), *chosen));
+            }
             let source = if path.starts_with('/') { "tmdb" } else { "" };
             let url = display::image_url(&serde_json::json!({"path":path,"source":source}), slot)?;
             Some((url, *chosen))

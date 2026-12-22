@@ -249,7 +249,10 @@ async fn save_details(
         .execute(&mut *conn)
         .await?;
     }
-    save_nfo(conn, plan, ids).await
+    save_nfo(conn, plan, ids).await?;
+    let ids: Vec<_> = ids.values().copied().collect();
+    crate::metadata::apply_edits(conn, &ids).await?;
+    Ok(())
 }
 
 /// Replace the NFO fallback rows of video items. A key that already has a
@@ -296,7 +299,8 @@ async fn save_nfo(conn: &mut PgConnection, plan: &Plan, ids: &HashMap<String, Uu
     sqlx::query(
         "DELETE FROM entities_details d WHERE d.entity_id=ANY($1) AND d.ordinal>=$2 AND d.ordinal<$3
            AND NOT EXISTS (SELECT FROM unnest($4::uuid[],$5::text[],$6::int[],$7::text[])
-             v(entity_id,key,ordinal,value) WHERE v.entity_id=d.entity_id AND v.key=d.key
+             v(entity_id,key,ordinal,value) WHERE v.entity_id=d.entity_id
+             AND d.key IN (v.key,v.key||'_source')
              AND v.ordinal=d.ordinal AND v.value=d.value)",
     )
     .bind(replaced)
@@ -312,7 +316,7 @@ async fn save_nfo(conn: &mut PgConnection, plan: &Plan, ids: &HashMap<String, Uu
         "INSERT INTO entities_details(entity_id,key,ordinal,value)
          SELECT * FROM unnest($1::uuid[],$2::text[],$3::int[],$4::text[]) v(entity_id,key,ordinal,value)
          WHERE NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=v.entity_id
-                           AND d.key=v.key AND d.ordinal>=$5)
+                           AND d.key=v.key AND d.ordinal>=$5 AND d.ordinal<$6)
          ON CONFLICT(entity_id,key,ordinal) DO NOTHING",
     )
     .bind(items)
@@ -320,6 +324,7 @@ async fn save_nfo(conn: &mut PgConnection, plan: &Plan, ids: &HashMap<String, Uu
     .bind(ordinals)
     .bind(values)
     .bind(PROVIDER_ORDINAL)
+    .bind(crate::metadata::EDIT_ORDINAL)
     .execute(conn)
     .await?;
     Ok(())
@@ -345,7 +350,7 @@ async fn save_credits(
                 ordinals.push(ordinal as i32);
             }
         }
-        if let Some(performer) = &item.performer {
+        for performer in &item.performers {
             recordings.push(ids[key]);
             performers.push(ids[performer]);
         }

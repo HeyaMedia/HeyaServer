@@ -1,0 +1,362 @@
+//! Split a combined artist name that matches no artist, such as "A & B", into
+//! its artists. A wrong split is worse than none, so a name stays whole unless
+//! the file tags or the matched credit separate it with MusicBrainz IDs, or
+//! every part is a known artist. A known combined name always stays whole.
+
+use super::work::ACTIVE_LIBRARIES;
+use crate::library::{Credited, arrange, pieces};
+use anyhow::Result;
+use heya_metadata_client::{
+    Client, Uuid,
+    api::{LinkQuery, Search},
+};
+use sqlx::PgPool;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    time::{Duration, Instant},
+};
+
+const PAUSE: Duration = Duration::from_secs(60);
+/// Matching and tags can add evidence later.
+const AGE: Duration = Duration::from_secs(60 * 60);
+const BATCH: usize = 8;
+/// Matched credits read for one name.
+const CREDITS: i64 = 8;
+const RESULTS: i64 = 20;
+
+#[derive(Default)]
+pub(super) struct Fill {
+    next: Option<Instant>,
+    read: HashMap<Uuid, Instant>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Candidate {
+    id: Uuid,
+    library_id: Uuid,
+    title: String,
+}
+
+fn fold(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// The artists that the service knows under exactly this name.
+async fn named(client: &Client, name: &str) -> Result<Vec<Option<Uuid>>> {
+    let hits = client
+        .search(&Search {
+            q: name.to_owned(),
+            kind: Some("artist".into()),
+            limit: Some(RESULTS),
+            ..Default::default()
+        })
+        .await?;
+    Ok(hits
+        .into_iter()
+        .filter(|hit| fold(&hit.title) == fold(name))
+        .map(|hit| hit.musicbrainz)
+        .collect())
+}
+
+/// One artist of a matched library has this name. The ID is its MusicBrainz ID.
+async fn in_library(pool: &PgPool, library: Uuid, name: &str) -> Result<Option<Option<Uuid>>> {
+    let found: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT DISTINCT m.provider_entity_key,
+                (SELECT lower(d.value) FROM entities_details d
+                 WHERE d.entity_id=e.id AND d.key='musicbrainz' ORDER BY d.ordinal DESC LIMIT 1)
+         FROM entities e JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
+         WHERE e.library_id=$1 AND e.kind='artist' AND lower(btrim(e.title))=$2",
+    )
+    .bind(library)
+    .bind(fold(name))
+    .fetch_all(pool)
+    .await?;
+    Ok(match found.as_slice() {
+        [(_, mbid)] => Some(mbid.as_deref().and_then(super::tag_mbid)),
+        _ => None,
+    })
+}
+
+/// Separate MusicBrainz artist IDs in the tags of the files.
+async fn tagged(pool: &PgPool, tracks: &[Uuid], credit: &str) -> Result<Option<Vec<Credited>>> {
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT d.file_id,substr(d.key,17),btrim(d.value) FROM entity_files x
+         JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
+         JOIN library_files_details d ON d.file_id=f.id
+         WHERE x.entity_id=ANY($1) AND d.key=ANY($2) ORDER BY d.file_id,d.key,d.ordinal",
+    )
+    .bind(tracks)
+    .bind(
+        [
+            "artist",
+            "artists",
+            "musicbrainz_artistid",
+            "albumartist",
+            "albumartists",
+            "musicbrainz_albumartistid",
+        ]
+        .map(|tag| format!("probe_music_tag_{tag}")),
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut files: BTreeMap<Uuid, HashMap<String, Vec<String>>> = BTreeMap::new();
+    for (file, tag, value) in rows {
+        files
+            .entry(file)
+            .or_default()
+            .entry(tag)
+            .or_default()
+            .push(value);
+    }
+    let mut result: Option<Vec<Credited>> = None;
+    for tags in files.values() {
+        let list = |tag: &str| tags.get(tag).map_or(&[][..], Vec::as_slice);
+        for (name, names, ids) in [
+            ("artist", "artists", "musicbrainz_artistid"),
+            ("albumartist", "albumartists", "musicbrainz_albumartistid"),
+        ] {
+            if !list(name).iter().any(|v| fold(v) == fold(credit)) {
+                continue;
+            }
+            let ids: Vec<Uuid> = list(ids)
+                .iter()
+                .filter_map(|id| super::tag_mbid(id))
+                .collect();
+            let distinct: BTreeSet<_> = ids.iter().collect();
+            let names = if list(names).len() == ids.len() {
+                list(names)
+            } else {
+                list("artists")
+            };
+            if ids.len() < 2 || distinct.len() != ids.len() || names.len() != ids.len() {
+                continue;
+            }
+            let pairs: Vec<_> = names
+                .iter()
+                .cloned()
+                .zip(ids.into_iter().map(Some))
+                .collect();
+            let Some(found) = arrange(credit, &pairs) else {
+                continue;
+            };
+            let ids = |parts: &[Credited]| parts.iter().map(|p| p.mbid).collect::<BTreeSet<_>>();
+            if result.as_ref().is_some_and(|r| ids(r) != ids(&found)) {
+                return Ok(None);
+            }
+            result = Some(found);
+        }
+    }
+    Ok(result)
+}
+
+/// The artist credit of a matched recording or release.
+async fn credited(
+    pool: &PgPool,
+    client: &Client,
+    entities: &[Uuid],
+    credit: &str,
+) -> Result<Option<Vec<Credited>>> {
+    let records: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT provider_entity_key FROM entity_metadata
+         WHERE entity_id=ANY($1) AND match_state='ready' ORDER BY 1 LIMIT $2",
+    )
+    .bind(entities)
+    .bind(CREDITS)
+    .fetch_all(pool)
+    .await?;
+    let printed = fold(credit);
+    for record in records {
+        let page = client
+            .links(
+                record,
+                &LinkQuery {
+                    relation: Some("artist_credit".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        // One entry for each artist, however many sources list it.
+        let mut names: BTreeMap<String, (String, BTreeSet<Uuid>)> = BTreeMap::new();
+        for link in &page.links {
+            let entry = names
+                .entry(fold(&link.title))
+                .or_insert_with(|| (link.title.clone(), BTreeSet::new()));
+            entry.1.extend(
+                link.target
+                    .as_ref()
+                    .filter(|t| t.scheme == "musicbrainz")
+                    .and_then(|t| super::tag_mbid(&t.value)),
+            );
+        }
+        // Only the names that the printed credit spells out.
+        let pairs: Vec<_> = names
+            .into_iter()
+            .filter(|(name, _)| printed.contains(name))
+            .map(|(_, (name, ids))| {
+                let id = ids.first().copied().filter(|_| ids.len() == 1);
+                (name, id)
+            })
+            .collect();
+        if let Some(found) = arrange(credit, &pairs) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Every part is an artist of this library or one certain artist of the service.
+async fn known(
+    pool: &PgPool,
+    client: &Client,
+    library: Uuid,
+    credit: &str,
+) -> Result<Option<Vec<Credited>>> {
+    let mut parts = pieces(credit);
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    // Neighbouring parts can be one act, as in "Camo & Krooked, Ayah Marar".
+    // Keep the whole name then: the text alone does not say where to cut.
+    for from in 0..parts.len() {
+        for to in from + 2..=parts.len() {
+            if to - from == parts.len() {
+                continue;
+            }
+            let mut run = String::new();
+            for (at, part) in parts[from..to].iter().enumerate() {
+                run.push_str(&part.name);
+                if at + 1 < to - from {
+                    run.push_str(&part.join);
+                }
+            }
+            if in_library(pool, library, &run).await?.is_some()
+                || !named(client, &run).await?.is_empty()
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let mut local = false;
+    for part in &mut parts {
+        if let Some(mbid) = in_library(pool, library, &part.name).await? {
+            part.mbid = mbid;
+            local = true;
+            continue;
+        }
+        match named(client, &part.name).await?.as_slice() {
+            [Some(mbid)] => part.mbid = Some(*mbid),
+            _ => return Ok(None),
+        }
+    }
+    // Two names that only the service knows can also be one unlisted act.
+    Ok(local.then_some(parts))
+}
+
+async fn decide(
+    pool: &PgPool,
+    client: &Client,
+    artist: &Candidate,
+) -> Result<Option<(Vec<Credited>, &'static str)>> {
+    let credit = artist.title.trim();
+    let matched: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE e.kind='artist' AND lower(btrim(e.title))=$1 AND m.match_state='ready')",
+    )
+    .bind(fold(credit))
+    .fetch_one(pool)
+    .await?;
+    if pieces(credit).len() < 2 || matched || !named(client, credit).await?.is_empty() {
+        return Ok(None);
+    }
+    let tracks: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
+         WHERE a.primary_artist_id=$1
+         UNION SELECT entity_id FROM music_credits WHERE artist_id=$1",
+    )
+    .bind(artist.id)
+    .fetch_all(pool)
+    .await?;
+    let entities: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM music_albums WHERE primary_artist_id=$1 UNION SELECT unnest($2::uuid[])",
+    )
+    .bind(artist.id)
+    .bind(&tracks)
+    .fetch_all(pool)
+    .await?;
+    let (parts, evidence) = if let Some(parts) = tagged(pool, &tracks, credit).await? {
+        (parts, "tags")
+    } else if let Some(parts) = credited(pool, client, &entities, credit).await? {
+        (parts, "credit")
+    } else if let Some(parts) = known(pool, client, artist.library_id, credit).await? {
+        (parts, "known artists")
+    } else {
+        return Ok(None);
+    };
+    // A library artist of the same name with another ID is another artist.
+    for part in &parts {
+        if let (Some(Some(saved)), Some(found)) = (
+            in_library(pool, artist.library_id, &part.name).await?,
+            part.mbid,
+        ) && saved != found
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some((parts, evidence)))
+}
+
+/// Look at a few unmatched combined names whose songs have settled.
+pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Result<()> {
+    let now = Instant::now();
+    if state.next.is_some_and(|next| next > now) {
+        return Ok(());
+    }
+    state.next = Some(now + PAUSE);
+    let sql = format!(
+        "SELECT e.id,e.library_id,e.title FROM {ACTIVE_LIBRARIES}
+         JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
+         JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='no_match'
+         WHERE l.kind='music'
+           AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? )'
+           AND NOT EXISTS (
+               SELECT FROM (
+                   SELECT a.id FROM music_albums a WHERE a.primary_artist_id=e.id
+                   UNION ALL SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
+                       WHERE a.primary_artist_id=e.id
+                   UNION ALL SELECT c.entity_id FROM music_credits c WHERE c.artist_id=e.id
+               ) own JOIN entity_metadata o ON o.entity_id=own.id
+               WHERE o.match_state IN ('queued','pending'))
+         ORDER BY e.id"
+    );
+    let candidates: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await?;
+    let due: Vec<_> = candidates
+        .into_iter()
+        .filter(|c| state.read.get(&c.id).is_none_or(|until| *until <= now))
+        .take(BATCH)
+        .collect();
+    for artist in due {
+        state.read.insert(artist.id, now + AGE);
+        match decide(pool, client, &artist).await {
+            Ok(Some((parts, evidence))) => {
+                let names: Vec<_> = parts.iter().map(|p| p.name.as_str()).collect();
+                tracing::info!(artist=%artist.title, ?names, evidence, "splitting a combined artist");
+                if let Err(error) =
+                    crate::library::split_joint_artist(pool, artist.library_id, artist.id, &parts)
+                        .await
+                {
+                    tracing::warn!(artist=%artist.title, %error, "could not split the artist");
+                }
+            }
+            Ok(None) => {}
+            // The service can be restarting or busy.
+            Err(error) => {
+                state.read.remove(&artist.id);
+                tracing::warn!(artist=%artist.title, %error, "could not check the artist name");
+                break;
+            }
+        }
+    }
+    Ok(())
+}

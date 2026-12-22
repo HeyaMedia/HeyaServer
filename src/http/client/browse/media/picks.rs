@@ -1,0 +1,270 @@
+//! Album shelves with a subject: last month's favorites, and one artist, genre
+//! and record label a day, drawn from what the account plays.
+use super::*;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{LazyLock, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// The most albums one of these shelves holds.
+const MOST: i64 = 100;
+/// How long the Music page waits for the label shelf of the day.
+const PATIENCE: Duration = Duration::from_millis(150);
+
+#[derive(Clone)]
+pub(in super::super) struct Pick {
+    pub title: Cow<'static, str>,
+    pub ids: Vec<Uuid>,
+}
+
+fn today() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs() / 86_400)
+}
+
+/// The albums of last month that the account played most. A new account without
+/// enough of them gets the current month.
+pub(super) async fn most_played(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+) -> sqlx::Result<Option<Pick>> {
+    for back in [1i32, 0] {
+        let (month, ids): (String, Vec<Uuid>) = sqlx::query_as(
+            "WITH span AS (
+                SELECT date_trunc('month',now() AT TIME ZONE 'UTC')-make_interval(months=>$3) AS start
+             ), albums AS (
+                SELECT album.id,count(*) AS n FROM span
+                JOIN play_events e ON e.account_id=$1
+                    AND e.started_at>=span.start AT TIME ZONE 'UTC'
+                    AND e.started_at<(span.start+interval '1 month') AT TIME ZONE 'UTC'
+                JOIN entities track ON track.id=e.entity_id AND track.available AND track.kind='track'
+                JOIN entities album ON album.id=track.parent_id AND album.available
+                JOIN entities artist ON artist.id=album.parent_id AND artist.available
+                WHERE track.library_id=ANY($2)
+                GROUP BY album.id
+             ) SELECT to_char(span.start,'FMMonth'),
+                 ARRAY(SELECT id FROM albums ORDER BY n DESC,id LIMIT $4) FROM span",
+        )
+        .bind(user)
+        .bind(libs)
+        .bind(back)
+        .bind(MOST)
+        .fetch_one(pool)
+        .await?;
+        if ids.len() as i64 >= HISTORY_MIN {
+            return Ok(Some(Pick {
+                title: format!("Most played in {month}").into(),
+                ids,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// One of the ten most played artists with enough albums, a different one each day.
+pub(super) async fn more_by(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+) -> sqlx::Result<Option<Pick>> {
+    let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
+        "WITH played AS (
+            SELECT album.parent_id AS id,sum(p.play_count) AS n FROM entity_progress p
+            JOIN entities track ON track.id=p.entity_id AND track.available AND track.kind='track'
+            JOIN entities album ON album.id=track.parent_id AND album.available
+            WHERE p.account_id=$1 AND p.play_count>0 AND track.library_id=ANY($2)
+            GROUP BY album.parent_id
+         ), top AS (
+            SELECT artist.id,artist.display_title AS name FROM played
+            JOIN entities artist ON artist.id=played.id AND artist.available AND artist.kind='artist'
+            WHERE (SELECT count(*) FROM (
+                SELECT 1 FROM entities a WHERE a.parent_id=artist.id AND a.kind='album'
+                    AND a.available AND a.library_id=ANY($2) LIMIT $4) enough)>=$4
+            ORDER BY played.n DESC,artist.id LIMIT 10
+         ), chosen AS (
+            SELECT id,name FROM top ORDER BY hashtextextended(id::text,$3) LIMIT 1
+         ) SELECT name,ARRAY(SELECT a.id FROM entities a
+              WHERE a.parent_id=chosen.id AND a.kind='album' AND a.available
+                AND a.library_id=ANY($2)
+              ORDER BY a.release_date DESC NULLS LAST,a.year DESC NULLS LAST,a.id LIMIT $5)
+           FROM chosen",
+    )
+    .bind(user)
+    .bind(libs)
+    .bind(today() as i64)
+    .bind(HISTORY_MIN)
+    .bind(MOST)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(name, ids)| Pick {
+        title: format!("More by {name}").into(),
+        ids,
+    }))
+}
+
+/// One of the account's five favorite genres. An album has the genres on itself
+/// and on its artist.
+pub(super) async fn more_in_genre(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+) -> sqlx::Result<Option<Pick>> {
+    let mut genres: Vec<String> = sqlx::query_scalar(
+        "WITH played AS (
+            SELECT album.id,album.parent_id AS artist,sum(p.play_count) AS n FROM entity_progress p
+            JOIN entities track ON track.id=p.entity_id AND track.available AND track.kind='track'
+            JOIN entities album ON album.id=track.parent_id AND album.available
+            WHERE p.account_id=$1 AND p.play_count>0 AND track.library_id=ANY($2)
+            GROUP BY album.id
+         ), top AS (
+            SELECT g.value FROM played
+            JOIN entities_details g ON g.entity_id IN (played.id,played.artist) AND g.key='genre'
+            GROUP BY g.value ORDER BY sum(played.n) DESC,g.value LIMIT 5
+         ) SELECT value FROM top ORDER BY hashtextextended(value,$3)",
+    )
+    .bind(user)
+    .bind(libs)
+    .bind(today() as i64)
+    .fetch_all(pool)
+    .await?;
+    for genre in genres.drain(..) {
+        // The genre test lets the lookup index serve both branches.
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "WITH tagged AS (
+                SELECT entity_id FROM entities_details
+                WHERE key='genre' AND key IN ('genre','tmdb','imdb') AND value=$1
+                    AND octet_length(value)<=2500
+             ), albums AS (
+                SELECT a.id FROM tagged JOIN entities a ON a.id=tagged.entity_id
+                WHERE a.kind='album' AND a.available AND a.library_id=ANY($2)
+                UNION
+                SELECT a.id FROM tagged JOIN entities a ON a.parent_id=tagged.entity_id
+                WHERE a.kind='album' AND a.available AND a.library_id=ANY($2)
+             ) SELECT id FROM albums ORDER BY hashtextextended(id::text,$3) LIMIT $4",
+        )
+        .bind(&genre)
+        .bind(libs)
+        .bind(today() as i64)
+        .bind(MOST)
+        .fetch_all(pool)
+        .await?;
+        if ids.len() as i64 >= HISTORY_MIN {
+            return Ok(Some(Pick {
+                title: format!("More in {genre}").into(),
+                ids,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+type Key = (Uuid, u64);
+/// The label shelf of each account and set of libraries, with its day.
+static LABELS: LazyLock<Mutex<HashMap<Key, (u64, Option<Pick>)>>> = LazyLock::new(Default::default);
+static READING: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Default::default);
+
+/// Labels live in file tags, which no index finds by value. The day's shelf is
+/// therefore read once and kept. Without `wait` a slow first read finishes in
+/// the background and the shelf appears on a later visit.
+pub(super) async fn more_from_label(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    wait: bool,
+) -> sqlx::Result<Option<Pick>> {
+    let mut hasher = DefaultHasher::new();
+    let mut sorted = libs.to_vec();
+    sorted.sort_unstable();
+    sorted.hash(&mut hasher);
+    let key = (user, hasher.finish());
+    let day = today();
+    if let Some((read, pick)) = LABELS.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && *read == day
+    {
+        return Ok(pick.clone());
+    }
+    if !wait
+        && !READING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+    {
+        return Ok(None);
+    }
+    let pool = pool.clone();
+    let libs = sorted;
+    let task = tokio::spawn(async move {
+        let pick = label(&pool, user, &libs, day).await;
+        if let Ok(pick) = &pick {
+            LABELS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, (day, pick.clone()));
+        }
+        READING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        pick
+    });
+    if wait {
+        return task.await.unwrap_or(Ok(None));
+    }
+    match tokio::time::timeout(PATIENCE, task).await {
+        Ok(pick) => pick.unwrap_or(Ok(None)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// One label of the account's most played albums that has enough albums. Each
+/// album's label comes from the tags of one of its files.
+async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Result<Option<Pick>> {
+    let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
+        "WITH labelled AS MATERIALIZED (
+            SELECT album.id,album.year,tag.value AS label FROM entities album
+            JOIN entities artist ON artist.id=album.parent_id AND artist.available
+            CROSS JOIN LATERAL (
+                SELECT d.value FROM entities t
+                JOIN entity_files s ON s.entity_id=t.id
+                JOIN library_files_details d ON d.file_id=s.file_id AND d.ordinal=0
+                    AND d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
+                WHERE t.parent_id=album.id AND t.kind='track' AND t.available
+                ORDER BY d.key,t.id LIMIT 1
+            ) tag
+            WHERE album.kind='album' AND album.available AND album.library_id=ANY($2)
+                AND lower(btrim(tag.value)) NOT IN ('','[no label]')
+         ), played AS (
+            SELECT track.parent_id AS id,sum(p.play_count) AS n FROM entity_progress p
+            JOIN entities track ON track.id=p.entity_id AND track.kind='track'
+            WHERE p.account_id=$1 AND p.play_count>0
+            GROUP BY track.parent_id
+         ), top AS (
+            SELECT sizes.label FROM played
+            JOIN labelled l ON l.id=played.id
+            JOIN (SELECT lower(label) AS label FROM labelled GROUP BY 1 HAVING count(*)>=$4) sizes
+                ON sizes.label=lower(l.label)
+            GROUP BY sizes.label ORDER BY sum(played.n) DESC,sizes.label LIMIT 10
+         ), chosen AS (
+            SELECT label FROM top ORDER BY hashtextextended(label,$3) LIMIT 1
+         ) SELECT (SELECT min(l.label) FROM labelled l WHERE lower(l.label)=chosen.label),
+             ARRAY(SELECT l.id FROM labelled l WHERE lower(l.label)=chosen.label
+                   ORDER BY l.year DESC NULLS LAST,l.id LIMIT $5)
+           FROM chosen",
+    )
+    .bind(user)
+    .bind(libs)
+    .bind(day as i64)
+    .bind(HISTORY_MIN)
+    .bind(MOST)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(name, ids)| Pick {
+        title: format!("More from {name}").into(),
+        ids,
+    }))
+}

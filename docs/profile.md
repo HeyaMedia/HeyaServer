@@ -116,6 +116,32 @@ A worker sends the listens, at most 100 in each request. Playback never waits fo
 - After HTTP 401, the server stops and sets `refused`. Listens wait until you store a new token.
 - A new token of the same ListenBrainz user keeps the waiting listens. A token of another user starts a new connection and drops them, as `DELETE` does.
 
+### ListenBrainz history import
+
+A connected account can add its past listens to Heya.
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/account/scrobbling/listenbrainz/import` | Starts the import. Returns HTTP 202 and the progress. It also returns the progress if an import runs. |
+| `GET /v1/account/scrobbling/listenbrainz/import` | Returns `import`, or `null` if none started since the server started |
+
+| Field | Content |
+| --- | --- |
+| `state` | `running`, `done` or `failed` |
+| `total` | Listens that ListenBrainz reports, or `null` |
+| `read` | Listens read so far |
+| `added` | Plays added |
+| `already_here` | Listens of songs here that already had a play |
+| `unmatched` | Listens of songs that are not in your libraries |
+| `error` | `token_refused`, `not_connected` or `service_unavailable` |
+
+The server matches a listen by recording ID. Otherwise it matches artist and title, and the lengths
+must differ by 5 seconds or less when both are known.
+A listen near a play of this server is that play. Near means within the song length plus one minute.
+An imported play has the device name `ListenBrainz`. The server never sends it back.
+It raises the play count and the time of the last play.
+To continue after a failure or a restart, start the import again. It adds only what is missing.
+
 ### Sections
 
 | Section | Key | Value |

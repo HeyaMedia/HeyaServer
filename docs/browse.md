@@ -359,6 +359,23 @@ On Music, each shelf is an entry in `music.sections`, in the same shape as the o
 Open its `more` view with `view=library&group=albums&sort=on_this_day` or `sort=not_lately`.
 On Home, the sections are `on-this-day` and `not-lately`, with the layout `squares` and the shelf keys above.
 
+### Shelves about one subject
+
+Home and Music also have four album shelves about what the account plays.
+
+| Shelf | Title | Albums |
+| --- | --- | --- |
+| `most_played` | Most played in December (the month) | Most plays in the last calendar month. The current month if the last one has fewer than four albums. |
+| `more_by` | More by *artist* | Albums of one of your ten most played artists, newest first |
+| `more_in_genre` | More in *genre* | Albums of one of your five top genres, on the album or its artist |
+| `more_from_label` | More from *label* | Albums of a record label among your most played, newest first |
+
+The artist, genre and label stay the same for one UTC day. Each shelf needs four albums and holds at most 100.
+They have the same shape as the history shelves. Take the title from the response.
+On Home, the sections are `most-played`, `more-by`, `more-in-genre` and `more-from-label`.
+A label comes from the file tags. The server reads it once a day. On the first visit that day,
+`more_from_label` can be absent until a later request.
+
 ### Playlist files
 
 | Request | Result |

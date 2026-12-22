@@ -864,11 +864,17 @@ async fn publish(
             {
                 continue;
             }
+            if key == "tmdb_order"
+                && kind == "anime_season"
+                && hierarchy::season_holds(client, pool, job.id, record).await?
+            {
+                continue;
+            }
             conflict = true;
             break;
         }
         let rejected_store =
-            compatible && !super::storefront::agrees(pool, job.id, wanted, record).await?;
+            compatible && !super::storefront::agrees(client, pool, job.id, wanted, record).await?;
         if rejected_store
             && job.provider.is_none()
             && job.document_key.is_none()
@@ -975,6 +981,7 @@ pub(super) async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     .bind(id)
     .execute(&mut **tx)
     .await?;
+    super::apply_edits(tx, &[id]).await?;
     Ok(())
 }
 

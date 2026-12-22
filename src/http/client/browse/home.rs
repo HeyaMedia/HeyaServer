@@ -14,9 +14,13 @@ const DEFAULT_ROWS: [&str; 7] = [
 /// Kinds on Home's Continue row.
 pub(super) const CONTINUE: [&str; 4] = ["movie", "episode", "book", "audiobook"];
 /// Rows from listening history. They follow the albums row's preference.
-pub(super) const HISTORY: [(&str, media::MusicAlbumShelf); 2] = [
+pub(super) const HISTORY: [(&str, media::MusicAlbumShelf); 6] = [
     ("on-this-day", media::MusicAlbumShelf::OnThisDay),
     ("not-lately", media::MusicAlbumShelf::NotLately),
+    ("most-played", media::MusicAlbumShelf::MostPlayed),
+    ("more-by", media::MusicAlbumShelf::MoreBy),
+    ("more-in-genre", media::MusicAlbumShelf::MoreInGenre),
+    ("more-from-label", media::MusicAlbumShelf::MoreFromLabel),
 ];
 /// The rows of one kind, newest first.
 const NEWEST: [(&str, &str); 6] = [
@@ -105,7 +109,7 @@ pub(super) enum HomeLayout {
 #[derive(Serialize, JsonSchema)]
 struct HomeSection {
     id: &'static str,
-    title: &'static str,
+    title: std::borrow::Cow<'static, str>,
     layout: HomeLayout,
     shelf: Option<&'static str>,
     total: i64,
@@ -210,7 +214,7 @@ impl Page {
             .sum::<i64>();
         let mut sections = Vec::new();
         let mut push = |id,
-                        title,
+                        title: std::borrow::Cow<'static, str>,
                         layout,
                         key: Option<&'static str>,
                         total,
@@ -233,9 +237,9 @@ impl Page {
             match row {
                 "watching" => {
                     let title = if count("in_progress_book") + count("in_progress_audiobook") > 0 {
-                        "Continue"
+                        "Continue".into()
                     } else {
-                        "Continue watching"
+                        "Continue watching".into()
                     };
                     push(
                         "watching",
@@ -248,7 +252,7 @@ impl Page {
                 }
                 "movies" => push(
                     "movies",
-                    "Recently added movies",
+                    "Recently added movies".into(),
                     Posters,
                     Some("movie"),
                     count("movie"),
@@ -256,7 +260,7 @@ impl Page {
                 ),
                 "top-rated" => push(
                     "top-rated",
-                    "Top rated in your library",
+                    "Top rated in your library".into(),
                     Ranked,
                     Some("top"),
                     count("top"),
@@ -264,7 +268,7 @@ impl Page {
                 ),
                 "series" => push(
                     "series",
-                    "TV shows",
+                    "TV shows".into(),
                     Posters,
                     Some("tv"),
                     count("tv"),
@@ -273,17 +277,20 @@ impl Page {
                 "albums" => {
                     push(
                         "albums",
-                        "Recently added albums",
+                        "Recently added albums".into(),
                         Squares,
                         Some("album"),
                         count("album"),
                         Some(("albums", "added")),
                     );
                     for (id, shelf) in HISTORY {
-                        let (key, title) = shelf.label();
+                        let (key, _) = shelf.label();
+                        let Some(title) = self.headings.get(key) else {
+                            continue;
+                        };
                         push(
                             id,
-                            title,
+                            title.clone(),
                             Squares,
                             Some(key),
                             count(key),
@@ -293,7 +300,7 @@ impl Page {
                 }
                 "anime" => push(
                     "anime",
-                    "Anime",
+                    "Anime".into(),
                     Posters,
                     Some("anime"),
                     count("anime"),
@@ -302,7 +309,7 @@ impl Page {
                 "books" => {
                     push(
                         "books",
-                        "On the bookshelf",
+                        "On the bookshelf".into(),
                         Posters,
                         Some("book"),
                         count("book"),
@@ -310,7 +317,7 @@ impl Page {
                     );
                     push(
                         "audiobooks",
-                        "Audiobooks",
+                        "Audiobooks".into(),
                         Squares,
                         Some("audiobook"),
                         count("audiobook"),

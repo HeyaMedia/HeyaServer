@@ -1,0 +1,228 @@
+//! The shape of a song for the seek bar. Sonic analysis already stores one for
+//! most songs. Other songs are decoded once, one at a time, and the result is
+//! kept under the data directory.
+use super::*;
+use crate::{
+    library::{
+        inventory::Source,
+        probe,
+        volume::{MediaInput, Purpose},
+    },
+    storage,
+};
+use anyhow::{Context, Result, ensure};
+use axum::{http::header, response::IntoResponse};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{process::Command, sync::Semaphore};
+
+const PEAKS: usize = 800;
+const RATE: usize = 4000;
+/// The longest song to decode, in seconds.
+const LONGEST: usize = 3600;
+/// Songs that may wait for the decoder. Later requests ask again.
+const WAITING: usize = 32;
+/// How long a song that did not decode is left alone.
+const RETRY: Duration = Duration::from_secs(600);
+
+static DECODER: Semaphore = Semaphore::const_new(1);
+static ASKED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+static FAILED: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Default::default);
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Waveform {
+    /// False while the server still reads the song. Ask again shortly.
+    ready: bool,
+    /// Loudness from start to end, 0 to 255. The loudest part is 255.
+    peaks: Vec<u8>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Song {
+    file_id: Uuid,
+    stamp: String,
+    stored: Option<Vec<f32>>,
+}
+
+pub(super) async fn read(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<axum::response::Response, ApiError> {
+    // Analysis reads at most ten minutes. A stored shape counts only when it
+    // covers the whole song.
+    let song: Song = sqlx::query_as(
+        "SELECT f.id AS file_id,f.content_stamp AS stamp,
+                CASE WHEN p.analyzed_ms>=coalesce(f.duration_ms,t.duration_ms)-2000
+                    AND cardinality(p.waveform_summary)>0 THEN p.waveform_summary END AS stored
+         FROM entities t
+         JOIN library_access g ON g.library_id=t.library_id AND g.account_id=$2
+         JOIN libraries l ON l.id=t.library_id AND l.kind='music' AND l.removed_at IS NULL
+         JOIN entity_files s ON s.entity_id=t.id
+         JOIN library_files f ON f.id=s.file_id AND f.class='primary' AND f.status='ok'
+             AND NOT f.rescan_needed
+         LEFT JOIN sonic_analysis p ON p.file_id=f.id
+         WHERE t.id=$1 AND t.kind='track' AND t.available
+         ORDER BY s.part_number,f.id LIMIT 1",
+    )
+    .bind(id)
+    .bind(session.user)
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found"))?;
+    if let Some(stored) = song.stored {
+        return Ok(ready(scale(&stored)));
+    }
+    let path = storage::dir("waveforms/v1").join(format!(
+        "{}-{}",
+        song.file_id,
+        hex::encode(&crate::account::digest(&song.stamp)[..8])
+    ));
+    if let Ok(peaks) = tokio::fs::read(&path).await {
+        return Ok(ready(peaks));
+    }
+    let failed = FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&path)
+        .is_some_and(|at| at.elapsed() < RETRY);
+    if failed {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "no_waveform"));
+    }
+    start(pool, song.file_id, song.stamp, path);
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::RETRY_AFTER, "2")],
+        Json(Waveform {
+            ready: false,
+            peaks: Vec::new(),
+        }),
+    )
+        .into_response())
+}
+
+fn ready(peaks: Vec<u8>) -> axum::response::Response {
+    (
+        [(header::CACHE_CONTROL, "private, max-age=3600")],
+        Json(Waveform { ready: true, peaks }),
+    )
+        .into_response()
+}
+
+fn start(pool: PgPool, file_id: Uuid, stamp: String, path: PathBuf) {
+    {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.len() >= WAITING || !asked.insert(path.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        let result = async {
+            let _slot = DECODER.acquire().await?;
+            make(&pool, file_id, &stamp, &path).await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::debug!(%file_id, %error, "no waveform");
+            FAILED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.clone(), Instant::now());
+        }
+        ASKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&path);
+    });
+}
+
+async fn make(pool: &PgPool, file_id: Uuid, stamp: &str, path: &std::path::Path) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let source = Source::load(&mut conn, file_id)
+        .await?
+        .filter(|s| s.stamp == stamp)
+        .context("source changed")?;
+    // Scan connections leave the ones that playback uses alone.
+    let file = source.checked(&mut *conn, Purpose::Scan).await?;
+    drop(conn);
+    let input = file.input().await?;
+    let peaks = decode(&input).await?;
+    let folder = path.parent().context("no cache folder")?;
+    tokio::fs::create_dir_all(folder).await?;
+    let part = path.with_extension("part");
+    tokio::fs::write(&part, peaks).await?;
+    tokio::fs::rename(&part, path).await?;
+    Ok(())
+}
+
+async fn decode(input: &MediaInput) -> Result<Vec<u8>> {
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            input.protocols(),
+            "-format_whitelist",
+            probe::FORMATS,
+            "-threads",
+            "1",
+            "-i",
+        ])
+        .arg(input)
+        .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar"])
+        .arg(RATE.to_string())
+        .arg("-t")
+        .arg(LONGEST.to_string())
+        .args(["-f", "s16le", "pipe:1"]);
+    let bytes =
+        probe::output_with_timeout(ffmpeg, (LONGEST * RATE * 2) as u64, Duration::from_secs(90))
+            .await?
+            .context("audio decode failed")?;
+    tokio::task::spawn_blocking(move || {
+        // The measure that sonic analysis stores: the loudest 10 ms in each part.
+        let energy: Vec<f32> = bytes
+            .as_chunks::<2>()
+            .0
+            .chunks(RATE / 100)
+            .map(|frame| {
+                let sum: f32 = frame
+                    .iter()
+                    .map(|&sample| (i16::from_le_bytes(sample) as f32 / 32768.).powi(2))
+                    .sum();
+                (sum / frame.len() as f32).sqrt()
+            })
+            .collect();
+        ensure!(!energy.is_empty(), "no audio");
+        let parts = energy.len().min(PEAKS);
+        let peaks: Vec<f32> = (0..parts)
+            .map(|part| {
+                energy[part * energy.len() / parts..(part + 1) * energy.len() / parts]
+                    .iter()
+                    .copied()
+                    .fold(0., f32::max)
+            })
+            .collect();
+        Ok(scale(&peaks))
+    })
+    .await?
+}
+
+fn scale(values: &[f32]) -> Vec<u8> {
+    let loudest = values.iter().copied().fold(0., f32::max);
+    values
+        .iter()
+        .map(|value| {
+            if loudest > 0. {
+                (value / loudest * 255.).round() as u8
+            } else {
+                0
+            }
+        })
+        .collect()
+}

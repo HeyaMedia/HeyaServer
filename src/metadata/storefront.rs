@@ -1,5 +1,8 @@
 //! Recover exact music store links that are present only on the audio files.
-use heya_metadata_client::api::{Claims, Detail, Discovery, Record};
+use heya_metadata_client::{
+    Client,
+    api::{Claims, Detail, Discovery, LinkQuery, Record},
+};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -52,10 +55,19 @@ pub(super) async fn claims(conn: &mut PgConnection, id: Uuid, kind: &str) -> sql
             vec![
                 "probe_music_tag_deezer_track_id",
                 "probe_music_tag_itunes_track_id",
+                "probe_music_tag_musicbrainz_trackid",
+                "probe_music_tag_musicbrainz_releasetrackid",
             ],
             0,
         ),
-        "album" => (vec!["probe_music_tag_itunes_album_id"], 1),
+        "album" => (
+            vec![
+                "probe_music_tag_itunes_album_id",
+                "probe_music_tag_musicbrainz_albumid",
+                "probe_music_tag_musicbrainz_releasegroupid",
+            ],
+            1,
+        ),
         "artist" => (
             vec![
                 "probe_music_tag_deezer_artist_id",
@@ -65,7 +77,7 @@ pub(super) async fn claims(conn: &mut PgConnection, id: Uuid, kind: &str) -> sql
         ),
         _ => return Ok(Claims::new()),
     };
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
+    let mut rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT d.key,min(d.value),max(d.value) FROM entities t
          JOIN entities a ON a.id=t.parent_id AND a.kind='album' AND a.available
          JOIN entities artist ON artist.id=a.parent_id AND artist.available
@@ -79,6 +91,12 @@ pub(super) async fn claims(conn: &mut PgConnection, id: Uuid, kind: &str) -> sql
            AND ($2<>2 OR EXISTS (SELECT FROM library_files_details credit
                 WHERE credit.file_id=f.id AND credit.key='probe_music_tag_artist'
                   AND lower(btrim(credit.value))=lower(btrim(artist.title))))
+           AND (d.key NOT LIKE 'probe_music_tag_musicbrainz_%'
+             OR d.value ~* CASE d.key
+                 WHEN 'probe_music_tag_musicbrainz_trackid' THEN '^e{8}-e{4}-e{4}-e{4}-e'
+                 WHEN 'probe_music_tag_musicbrainz_releasetrackid' THEN '^c{8}-c{4}-c{4}-c{4}-c'
+                 WHEN 'probe_music_tag_musicbrainz_albumid' THEN '^d{8}-d{4}-d{4}-d{4}-d'
+                 ELSE '^b{8}-b{4}-b{4}-b{4}-b' END)
          GROUP BY d.key ORDER BY d.key",
     )
     .bind(id)
@@ -90,14 +108,18 @@ pub(super) async fn claims(conn: &mut PgConnection, id: Uuid, kind: &str) -> sql
         return Ok(Claims::new());
     }
     // Ask one source for its own ID. File tags do not establish a crosswalk.
+    // A release track field can hold another number than the track field.
+    rows.sort_by_key(|(key, ..)| key.ends_with("_releasetrackid"));
     let mut ids = Claims::new();
     for (key, value, _) in rows {
+        let padded = key.starts_with("probe_music_tag_musicbrainz_");
+        let value = if padded { deezer_id(&value) } else { value };
         if value.len() <= 18
             && value
                 .parse::<u64>()
                 .is_ok_and(|n| n > 0 && n.to_string() == value)
         {
-            let scheme = if key.contains("deezer") {
+            let scheme = if padded || key.contains("deezer") {
                 "deezer"
             } else {
                 "apple"
@@ -109,12 +131,21 @@ pub(super) async fn claims(conn: &mut PgConnection, id: Uuid, kind: &str) -> sql
     Ok(ids)
 }
 
+/// Some Deezer downloaders write the store ID into the MusicBrainz fields,
+/// padded with one repeated letter to the length of a UUID.
+fn deezer_id(value: &str) -> String {
+    let digits: String = value.chars().filter(|c| *c != '-').collect();
+    let pad = digits.chars().next().unwrap_or_default();
+    digits.trim_start_matches(pad).to_owned()
+}
+
 pub(super) async fn agrees(
+    client: &Client,
     pool: &sqlx::PgPool,
     id: Uuid,
     wanted: &Discovery,
     record: &Record,
-) -> sqlx::Result<bool> {
+) -> anyhow::Result<bool> {
     if !matches!(wanted.kind.as_str(), "artist" | "recording" | "release")
         || wanted.ids.len() != 1
         || !wanted.ids.contains_key("apple") && !wanted.ids.contains_key("deezer")
@@ -142,7 +173,28 @@ pub(super) async fn agrees(
                 })
     });
     let Detail::Recording(track) = &record.detail else {
-        return Ok(title_matches);
+        // A Deezer album ID can come from a padded tag, so the artist must
+        // agree as well.
+        if wanted.kind != "release" || !wanted.ids.contains_key("deezer") || !title_matches {
+            return Ok(title_matches);
+        }
+        let Some(artist) = wanted.hints.as_ref().and_then(|h| h.artist.as_deref()) else {
+            return Ok(false);
+        };
+        let artist = fold(artist);
+        let page = client
+            .links(
+                record.id,
+                &LinkQuery {
+                    relation: Some("artist_credit".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        return Ok(page.links.iter().any(|link| {
+            let name = fold(&link.title);
+            !name.is_empty() && artist.contains(&name)
+        }));
     };
     if !wanted
         .hints

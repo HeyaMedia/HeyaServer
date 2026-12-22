@@ -1,9 +1,12 @@
 //! Music and reading screens select bounded rows independently of Home.
 use super::*;
+use std::borrow::Cow;
+
+mod picks;
 
 #[derive(Serialize, JsonSchema)]
 struct MediaShelf {
-    title: &'static str,
+    title: Cow<'static, str>,
     shelf: &'static str,
     total: i64,
     more: MediaDestination,
@@ -40,6 +43,10 @@ pub(super) enum MusicAlbumShelf {
     RecentlyPlayed,
     OnThisDay,
     NotLately,
+    MostPlayed,
+    MoreBy,
+    MoreInGenre,
+    MoreFromLabel,
 }
 
 /// A shelf from listening history stays off the page below this many albums.
@@ -53,6 +60,10 @@ impl MusicAlbumShelf {
             "recently_played" => Some(Self::RecentlyPlayed),
             "on_this_day" => Some(Self::OnThisDay),
             "not_lately" => Some(Self::NotLately),
+            "most_played" => Some(Self::MostPlayed),
+            "more_by" => Some(Self::MoreBy),
+            "more_in_genre" => Some(Self::MoreInGenre),
+            "more_from_label" => Some(Self::MoreFromLabel),
             _ => None,
         }
     }
@@ -64,7 +75,60 @@ impl MusicAlbumShelf {
             Self::RecentlyPlayed => ("recently_played", "Recently played"),
             Self::OnThisDay => ("on_this_day", "On this day"),
             Self::NotLately => ("not_lately", "You haven't played in a while"),
+            // The page shows the title of the day's subject instead of these.
+            Self::MostPlayed => ("most_played", "Most played last month"),
+            Self::MoreBy => ("more_by", "More by an artist you play"),
+            Self::MoreInGenre => ("more_in_genre", "More in a genre you play"),
+            Self::MoreFromLabel => ("more_from_label", "More from a label you play"),
         }
+    }
+
+    /// The subject shelves, whole. `None` for the other shelves and for a
+    /// subject without enough albums. `wait` lets a slow read finish first.
+    async fn pick(
+        self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        wait: bool,
+    ) -> sqlx::Result<Option<picks::Pick>> {
+        match self {
+            Self::MostPlayed => picks::most_played(pool, user, libs).await,
+            Self::MoreBy => picks::more_by(pool, user, libs).await,
+            Self::MoreInGenre => picks::more_in_genre(pool, user, libs).await,
+            Self::MoreFromLabel => picks::more_from_label(pool, user, libs, wait).await,
+            _ => Ok(None),
+        }
+    }
+
+    /// The start of a shelf for a page: its title, albums and size. `None`
+    /// keeps the shelf off the page.
+    pub(super) async fn preview(
+        self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        limit: i64,
+    ) -> sqlx::Result<Option<(Cow<'static, str>, Vec<Uuid>, i64)>> {
+        let (title, ids, total) = match self {
+            Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => {
+                let Some(pick) = self.pick(pool, user, libs, false).await? else {
+                    return Ok(None);
+                };
+                let total = pick.ids.len() as i64;
+                let ids = pick.ids.into_iter().take(limit as usize).collect();
+                (pick.title, ids, total)
+            }
+            _ => {
+                let (ids, total) = self.read(pool, user, libs, 0, limit).await?;
+                (Cow::Borrowed(self.label().1), ids, total)
+            }
+        };
+        let needed = match self {
+            Self::LatestReleases | Self::RecentlyAdded | Self::RecentlyPlayed => 1,
+            _ => HISTORY_MIN,
+        };
+        Ok((total >= needed && !ids.is_empty()).then_some((title, ids, total)))
     }
 
     pub(super) async fn read(
@@ -76,6 +140,20 @@ impl MusicAlbumShelf {
         limit: i64,
     ) -> sqlx::Result<(Vec<Uuid>, i64)> {
         match self {
+            Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => {
+                let ids = self
+                    .pick(pool, user, libs, true)
+                    .await?
+                    .map(|pick| pick.ids)
+                    .unwrap_or_default();
+                let total = ids.len() as i64;
+                let page = ids
+                    .into_iter()
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .collect();
+                Ok((page, total))
+            }
             Self::LatestReleases => {
                 sqlx::query_as(
                     "WITH albums AS (
@@ -244,15 +322,11 @@ impl Page {
         library_id: Option<Uuid>,
         shelf: MusicAlbumShelf,
     ) -> Result<Option<MediaShelf>, ApiError> {
-        let (ids, total) = shelf.read(pool, user, libs, 0, MUSIC_PREVIEW).await?;
-        let history = matches!(
-            shelf,
-            MusicAlbumShelf::OnThisDay | MusicAlbumShelf::NotLately
-        );
-        if ids.is_empty() || (history && total < HISTORY_MIN) {
+        let Some((title, ids, total)) = shelf.preview(pool, user, libs, MUSIC_PREVIEW).await?
+        else {
             return Ok(None);
-        }
-        let (key, title) = shelf.label();
+        };
+        let (key, _) = shelf.label();
         self.put(key, ids);
         Ok(Some(MediaShelf {
             title,
@@ -383,6 +457,10 @@ impl Page {
                 MusicAlbumShelf::RecentlyPlayed,
                 MusicAlbumShelf::OnThisDay,
                 MusicAlbumShelf::NotLately,
+                MusicAlbumShelf::MostPlayed,
+                MusicAlbumShelf::MoreBy,
+                MusicAlbumShelf::MoreInGenre,
+                MusicAlbumShelf::MoreFromLabel,
             ] {
                 sections.extend(
                     self.music_album_preview(pool, user, libs, f.library_id, shelf)
@@ -412,7 +490,7 @@ impl Page {
             };
             self.put("artists", ids);
             sections.push(MediaShelf {
-                title,
+                title: title.into(),
                 shelf: "artists",
                 total,
                 more: MediaDestination {
@@ -490,7 +568,7 @@ impl Page {
             self.put("more_reading", ids);
             sections.push(MediaShelf {
                 shelf: "more_reading",
-                title,
+                title: title.into(),
                 total,
                 more: MediaDestination {
                     view: "library",

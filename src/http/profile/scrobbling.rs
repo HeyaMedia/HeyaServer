@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 use super::super::{ApiError, client::SignedIn};
-use crate::scrobble::{self, Failure, Token};
+use crate::scrobble::{self, Failure, Token, history};
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Scrobbling {
@@ -57,4 +57,32 @@ pub(super) async fn disconnect(
 ) -> Result<StatusCode, ApiError> {
     scrobble::disconnect(&pool, session.user).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct HistoryImport {
+    /// Null before the first import since the server started.
+    import: Option<history::Import>,
+}
+
+pub(super) async fn import_status(SignedIn(session): SignedIn) -> Json<HistoryImport> {
+    Json(HistoryImport {
+        import: history::progress(session.user),
+    })
+}
+
+pub(super) async fn start_import(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+) -> Result<(StatusCode, Json<HistoryImport>), ApiError> {
+    let import = history::start(&pool, session.user)
+        .await
+        .map_err(ApiError::unavailable)?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "not_connected"))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(HistoryImport {
+            import: Some(import),
+        }),
+    ))
 }

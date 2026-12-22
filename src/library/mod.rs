@@ -10,7 +10,9 @@ mod parse;
 pub(crate) mod probe;
 pub(crate) mod progress;
 mod scan;
-pub(crate) use catalog::{absolute_only, place_episodes, retry_aired};
+pub(crate) use catalog::{Credited, absolute_only, arrange, pieces, place_episodes, retry_aired};
+mod joint_split;
+pub(crate) use joint_split::split_joint_artist;
 
 pub(crate) fn scan_lock(id: uuid::Uuid) -> sqlx::postgres::PgAdvisoryLock {
     sqlx::postgres::PgAdvisoryLock::new(format!("heya:library:{id}"))

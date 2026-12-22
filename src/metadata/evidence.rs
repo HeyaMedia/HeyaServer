@@ -173,9 +173,18 @@ pub(super) async fn load(
 ) -> sqlx::Result<Option<Discovery>> {
     let Some(mut local) = sqlx::query_as::<_, Local>(
         "SELECT e.kind,e.title,e.year,e.duration_ms,
-                CASE e.kind WHEN 'album' THEN parent.title WHEN 'track' THEN coalesce(
+                CASE e.kind WHEN 'album' THEN coalesce(
+                    (SELECT string_agg(k.name||coalesce(k.join_phrase,''),'' ORDER BY k.ordinal)
+                     FROM music_contributors k WHERE k.entity_id=e.id AND k.source='local'
+                       AND k.label='joint_album_artist'),
+                    parent.title) WHEN 'track' THEN coalesce(
+                    (SELECT string_agg(k.name||coalesce(k.join_phrase,''),'' ORDER BY k.ordinal)
+                     FROM music_contributors k WHERE k.entity_id=e.id AND k.source='local'
+                       AND k.label='joint_artist'),
                     (SELECT string_agg(a.title,' & ' ORDER BY a.title,a.id) FROM music_credits c
-                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'),
+                     JOIN entities a ON a.id=c.artist_id WHERE c.entity_id=e.id AND c.role='performer'
+                       AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.entity_id=e.id
+                           AND k.label='album_artist' AND k.artist_id=c.artist_id)),
                     grandparent.title) END AS artist,
                 coalesce(series.anime,false) AS anime,
                 series.id AS series_id,
@@ -210,7 +219,8 @@ pub(super) async fn load(
         ("album", _)
             if !details.contains_key("musicbrainz")
                 && (details.contains_key("musicbrainz_release")
-                    || details.contains_key("apple")) =>
+                    || details.contains_key("apple")
+                    || details.contains_key("deezer")) =>
         {
             "release"
         }
@@ -226,7 +236,7 @@ pub(super) async fn load(
         "episode" | "anime_episode" => &["imdb"],
         "artist" | "recording" => &["musicbrainz", "apple", "deezer"],
         "release_group" => &["musicbrainz", "apple"],
-        "release" => &["musicbrainz_release", "apple"],
+        "release" => &["musicbrainz_release", "apple", "deezer"],
         "book" | "audiobook" => &["isbn", "openlibrary", "asin"],
         _ => &[],
     };

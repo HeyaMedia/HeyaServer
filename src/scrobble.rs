@@ -3,7 +3,7 @@
 //! deduplicates listens, so resending after a lost answer is safe.
 use std::{sync::LazyLock, time::Duration};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
 use riverqueue::{
     Client, InsertOpts, Job, JobArgs, UniqueOpts, WorkContext, WorkOutcome, Worker, WorkerTimeout,
@@ -16,6 +16,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{metadata::tag_mbid, smb};
+
+pub(crate) mod history;
 
 const TOKEN: &str = "listenbrainz_token";
 const SCHEME: &str = "listenbrainz_token_scheme";

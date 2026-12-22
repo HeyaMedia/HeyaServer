@@ -1,12 +1,15 @@
 //! Publish parsed inventory facts as the library's local catalog.
 
 mod aired;
+mod albums;
+mod joint;
 mod order;
 mod plan;
 mod project;
 mod store;
 
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
+pub(crate) use joint::{Credited, arrange, pieces};
 pub(crate) use order::{absolute_only, place_episodes};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -21,6 +24,16 @@ use super::{Kind, inventory, parse::Entry};
 use plan::Plan;
 
 const BATCH_SIZE: usize = 500;
+
+/// Which planned items get a metadata lookup.
+#[derive(Clone, Copy, PartialEq)]
+enum Enrich {
+    Off,
+    On,
+    /// Only items without one. A split moves matched albums and songs, which
+    /// keep their records.
+    New,
+}
 
 type SourceSet = BTreeSet<Uuid>;
 
@@ -69,7 +82,11 @@ pub(super) async fn apply_entries(
     }
     let mut tx = conn.begin().await?;
     let kind = lock_library(&mut tx, library_id).await?;
-    let enrich = metadata_enabled(&mut tx, library_id).await?;
+    let enrich = if metadata_enabled(&mut tx, library_id).await? {
+        Enrich::On
+    } else {
+        Enrich::Off
+    };
     let (placed, unmatched) = aired::place(&mut tx, library_id, entries).await?;
     let entries: BTreeMap<_, _> = entries
         .iter()
@@ -79,9 +96,7 @@ pub(super) async fn apply_entries(
         })
         .collect();
     let entries: Vec<_> = entries.into_iter().collect();
-    for batch in entries.chunks(BATCH_SIZE) {
-        apply_batch(&mut tx, library_id, kind, batch, enrich).await?;
-    }
+    publish(&mut tx, library_id, kind, &entries, enrich).await?;
     if !unmatched.is_empty() {
         sqlx::query("UPDATE library_files SET last_error=$2 WHERE id=ANY($1)")
             .bind(&unmatched)
@@ -93,12 +108,81 @@ pub(super) async fn apply_entries(
     Ok(())
 }
 
+/// Move the albums and songs of one combined artist to the artists that its
+/// name credits. The entries come from the saved file facts.
+pub(super) async fn split_artist(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    artist: Uuid,
+    parts: &[Credited],
+    entries: &[(Uuid, Option<Entry>)],
+) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    let kind = lock_library(&mut tx, library_id).await?;
+    let enrich = if metadata_enabled(&mut tx, library_id).await? {
+        Enrich::New
+    } else {
+        Enrich::Off
+    };
+    joint::record(&mut tx, artist, parts).await?;
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(id, entry)| (*id, entry.as_ref()))
+        .collect();
+    publish(&mut tx, library_id, kind, &entries, enrich).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Publish in batches. The files of a joined folder album stay in one batch,
+/// so that its songs keep their IDs when they move.
+async fn publish(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    kind: Kind,
+    entries: &[(Uuid, Option<&Entry>)],
+    enrich: Enrich,
+) -> Result<()> {
+    let joined = if matches!(kind, Kind::Music) {
+        albums::join(conn, library_id, entries).await?
+    } else {
+        albums::Joined::default()
+    };
+    let mut pending: BTreeMap<Uuid, Option<&Entry>> = entries.iter().copied().collect();
+    for (id, entry) in &joined.siblings {
+        pending.insert(*id, Some(entry));
+    }
+    let mut batches: Vec<Vec<(Uuid, Option<&Entry>)>> = vec![Vec::new()];
+    for group in &joined.groups {
+        let files: Vec<_> = group
+            .iter()
+            .filter_map(|id| pending.remove_entry(id))
+            .collect();
+        if batches
+            .last()
+            .is_some_and(|batch| batch.len() + files.len() > BATCH_SIZE)
+        {
+            batches.push(Vec::new());
+        }
+        if let Some(batch) = batches.last_mut() {
+            batch.extend(files);
+        }
+    }
+    let rest: Vec<_> = pending.into_iter().collect();
+    batches.extend(rest.chunks(BATCH_SIZE).map(<[_]>::to_vec));
+    for batch in batches.iter().filter(|batch| !batch.is_empty()) {
+        apply_batch(conn, library_id, kind, batch, &joined.shared, enrich).await?;
+    }
+    Ok(())
+}
+
 async fn apply_batch(
     conn: &mut PgConnection,
     library_id: Uuid,
     kind: Kind,
     batch: &[(Uuid, Option<&Entry>)],
-    enrich: bool,
+    shared: &HashMap<Uuid, albums::Shared>,
+    enrich: Enrich,
 ) -> Result<()> {
     let files: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
     let paths: HashMap<_, _> = sqlx::query_as::<_, (Uuid, String, bool, bool)>(
@@ -129,6 +213,17 @@ async fn apply_batch(
         HashMap::new()
     };
     let mut plan = Plan::default();
+    if matches!(kind, Kind::Music) {
+        let credits = batch
+            .iter()
+            .filter_map(|&(_, entry)| entry)
+            .flat_map(|entry| [&entry.creator, &entry.artist])
+            .flatten()
+            .map(|name| name.trim().to_lowercase())
+            .collect();
+        plan.1 = joint::load(conn, library_id, &credits).await?;
+        plan.2.clone_from(shared);
+    }
     for &(id, entry) in batch {
         let (path, primary, current) = &paths[&id];
         if *primary
@@ -159,7 +254,13 @@ async fn apply_batch(
     .bind(&files)
     .fetch_all(&mut *conn)
     .await?;
-    let ids = identities(conn, library_id, &files, &plan, &previous).await?;
+    // A combined artist must not pass its identity on to one of its parts.
+    let combined = joint::combined(conn, library_id, &plan.1).await?;
+    let kept: Vec<_> = previous
+        .iter()
+        .filter(|row| !combined.contains(&row.id))
+        .collect();
+    let ids = identities(conn, library_id, &files, &plan, &kept).await?;
     let affected: Vec<_> = previous
         .iter()
         .map(|row| row.id)
@@ -176,6 +277,7 @@ async fn apply_batch(
             .bind(&affected)
             .execute(&mut *conn)
             .await?;
+        joint::finish(conn, &plan, &ids, &combined).await?;
     }
     project::refresh(conn, library_id, Some(&affected)).await?;
     let mut after = visible(conn, library_id, &affected).await?;
@@ -193,16 +295,32 @@ async fn apply_batch(
     }
     events.extend(after.into_values().map(|(item, _)| (None, Some(item))));
     crate::http::notify_catalog_batch(conn, library_id, events).await?;
-    if enrich {
+    if enrich != Enrich::Off {
+        // Existing items keep their lookups through a split, and so does an
+        // artist that only a split credit names.
+        let derived: Vec<Uuid> = plan
+            .0
+            .iter()
+            .filter(|(_, item)| enrich == Enrich::New || item.derived)
+            .map(|(key, _)| ids[key])
+            .collect();
+        let looked: BTreeSet<Uuid> =
+            sqlx::query_scalar("SELECT entity_id FROM entity_metadata WHERE entity_id=ANY($1)")
+                .bind(derived)
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .collect();
         let requests = plan
             .0
             .iter()
+            .filter(|(key, _)| !looked.contains(&ids[*key]))
             .filter_map(|(key, item)| Some((ids[key], item.discovery()?)))
             .collect::<Vec<_>>();
         if !requests.is_empty() {
             crate::metadata::enqueue_library(conn, requests).await?;
         }
-        if entities_changed || links_changed {
+        if enrich == Enrich::On && (entities_changed || links_changed) {
             let tracks: Vec<_> = plan
                 .0
                 .iter()
@@ -276,7 +394,7 @@ async fn identities(
     library_id: Uuid,
     files: &[Uuid],
     plan: &Plan,
-    previous: &[Previous],
+    previous: &[&Previous],
 ) -> Result<HashMap<String, Uuid>> {
     let keys: Vec<_> = plan.0.keys().cloned().collect();
     let mut ids: HashMap<_, _> = sqlx::query_as::<_, (String, Uuid)>(

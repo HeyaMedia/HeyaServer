@@ -223,6 +223,64 @@ A role change, password reset, or account disablement revokes existing sessions 
 These routes require a password sign-in.
 An administrator cannot delete, disable, or demote their own account through HTTP.
 
+### Item editing
+
+An administrator can correct an item by hand. An edit wins over provider, NFO and tag values until the administrator resets it.
+A refresh or rescan keeps the edit. Every change updates the item revision and writes to the audit log.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /v1/admin/metadata/{id}/fields` | Read each field, its source and its reset value |
+| `PATCH /v1/admin/metadata/{id}/fields` | Save fields, or reset them with `null` |
+| `GET /v1/admin/metadata/{id}/artwork` | List the known pictures and the current choices |
+| `PUT /v1/admin/metadata/{id}/artwork/{slot}` | Choose a listed picture with `{"picture":"<id>"}` |
+| `POST /v1/admin/metadata/{id}/artwork/{slot}/upload` | Upload a picture as the request body |
+| `DELETE /v1/admin/metadata/{id}/artwork/{slot}` | Remove the chosen or uploaded picture |
+
+Save fields with a body like this example:
+
+```json
+{"fields":{"sort_title":"Matrix 1","genres":["Action"],"tagline":null}}
+```
+
+The answer is the same as the field read:
+
+```json
+{"id":"…","kind":"movie","revision":"2026-12-22T08:27:31Z","fields":[
+  {"name":"genres","value":["Action"],"edited":true,"source":"edit","provider":null,"reset_value":["Drama"]}
+]}
+```
+
+`source` is `edit`, `provider`, `nfo`, `file` or `none`.
+
+| Kind | Fields |
+| --- | --- |
+| Movie, series | `title`, `sort_title`, `original_title`, `original_language`, `year`, `release_date`, `overview`, `tagline`, `content_rating`, `genres` |
+| Season | `title`, `sort_title`, `year`, `release_date`, `overview` |
+| Episode | `title`, `sort_title`, `original_title`, `release_date`, `overview`, `content_rating` |
+| Artist | `title`, `sort_title`, `overview`, `genres` |
+| Album | `title`, `sort_title`, `year`, `release_date`, `overview`, `genres`, `album_type`, `label` |
+| Track | `title`, `sort_title`, `genres` |
+
+`album_type` accepts `Album`, `Single`, `EP`, `Broadcast` or `Other`. `release_date` uses `YYYY-MM-DD`.
+
+The artwork list has this form:
+
+```json
+{"slots":[{"slot":"poster","state":"upload","url":"/v1/items/…/artwork/poster?w=480&v=578e4f5ee505"}],
+ "pictures":[{"id":"a1","slot":"poster","source":"tmdb","language":"en","width":1000,"height":1500,
+   "preview":"https://image.tmdb.org/t/p/w342/abc.jpg","selected":false}]}
+```
+
+Slots are `poster`, `backdrop` and `logo` for movies, series and artists. Seasons, albums and tracks have `poster`.
+Episodes have `still`. Album covers and artist pictures use `poster`.
+
+An upload accepts JPEG, PNG or WebP, up to 15 MiB, 8000 pixels per side and 40 million pixels.
+The server decodes the picture, writes it again as WebP without metadata and keeps it in `HEYA_DATA_DIR/uploads`.
+It never writes beside the media files.
+
+The server keeps edits in `entity_overrides`. It moves the replaced detail rows to `<key>_source` in `entities_details`, so a reset restores them.
+
 ## Defaults
 
 Activity, jobs, runs, scans, metadata, and issues accept `offset` and `limit`.

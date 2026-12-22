@@ -255,6 +255,9 @@ struct Page {
     /// Ordered, stable local item IDs. The server decides membership and order.
     shelves: BTreeMap<String, Vec<Uuid>>,
     totals: BTreeMap<String, i64>,
+    /// Titles of Home's album shelves from listening history.
+    #[serde(skip)]
+    headings: BTreeMap<&'static str, std::borrow::Cow<'static, str>>,
     libraries: Vec<Library>,
     genres: Vec<String>,
     next_offset: Option<u32>,
@@ -392,9 +395,9 @@ impl Page {
         self.totals.insert("top".into(), rated);
         self.put("top", top);
         for (_, shelf) in home::HISTORY {
-            let (ids, total) = shelf.read(pool, user, libs, 0, 16).await?;
-            if total >= media::HISTORY_MIN {
+            if let Some((title, ids, total)) = shelf.preview(pool, user, libs, 16).await? {
                 let (key, _) = shelf.label();
+                self.headings.insert(key, title);
                 self.totals.insert(key.into(), total);
                 self.put(key, ids);
             }
