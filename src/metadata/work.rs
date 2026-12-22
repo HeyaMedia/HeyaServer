@@ -84,18 +84,8 @@ impl Job {
             Lane::Other => "m.refresh_request_key IS NULL AND m.document_key IS NULL
                 AND EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind NOT IN ('season','episode'))",
         };
-        // A song waits behind those whose album is settled, so that its album
-        // can settle it too.
-        let order = match lane {
-            Lane::Track => {
-                "EXISTS (SELECT FROM entities item JOIN entity_metadata album
-                ON album.entity_id=item.parent_id WHERE item.id=m.entity_id
-                  AND album.match_state IN ('queued','pending')), "
-            }
-            _ => "",
-        };
         // Start with due metadata rows before checking which libraries allow lookups.
-        let sql = format!("SELECT {} FROM entity_metadata m
+        let due = format!("FROM entity_metadata m
             WHERE m.match_state=ANY($1) AND m.next_retry_at<=now()
               AND ({filter})
               AND (m.match_state<>'queued' OR NOT EXISTS (SELECT FROM entity_metadata cooldown
@@ -104,8 +94,22 @@ impl Job {
               AND (SELECT e.library_id FROM entities e WHERE e.id=m.entity_id AND e.available) = ANY(ARRAY(
                 SELECT l.id FROM libraries l JOIN libraries_config cfg ON cfg.library_id=l.id
                   AND cfg.library_path_id IS NULL AND cfg.key='metadata_lookups' AND cfg.value='true'
-                WHERE l.removed_at IS NULL))
-            ORDER BY {order}m.next_retry_at,m.entity_id LIMIT $2",Self::FIELDS);
+                WHERE l.removed_at IS NULL))");
+        let fields = Self::FIELDS;
+        let oldest = "ORDER BY m.next_retry_at,m.entity_id LIMIT";
+        let sql = match lane {
+            // Of the songs that have waited longest, those whose album is
+            // settled go first, so that the other albums can settle theirs too.
+            Lane::Track => format!(
+                "WITH waiting AS MATERIALIZED (SELECT m.entity_id {due} {oldest} 1000)
+                SELECT {fields} FROM waiting JOIN entity_metadata m USING (entity_id)
+                ORDER BY EXISTS (SELECT FROM entities item JOIN entity_metadata album
+                    ON album.entity_id=item.parent_id WHERE item.id=m.entity_id
+                      AND album.match_state IN ('queued','pending')),
+                    m.next_retry_at,m.entity_id LIMIT $2"
+            ),
+            _ => format!("SELECT {fields} {due} {oldest} $2"),
+        };
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(states)
             .bind(limit)
