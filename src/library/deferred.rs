@@ -508,11 +508,13 @@ async fn step(
         for (candidate, outcome) in group.iter().zip(outcomes) {
             let result = match outcome.context("file processing timed out").and_then(|r| r) {
                 Ok(Some(mut result)) => {
-                    // A broken SMB range stream makes ffprobe exit just like a
-                    // corrupt container. Retry through a fresh lease before
-                    // persisting a negative probe and hiding the title.
+                    // A dropped SMB read looks like a corrupt container to
+                    // ffprobe. A system-mounted share also looks local. Give
+                    // music there one fresh read before hiding a playable song.
+                    let retry_read = root.storage == volume::Storage::Smb
+                        || (matches!(library.kind, Kind::Music) && candidate.attempts == 0);
                     if !strict
-                        && root.storage == volume::Storage::Smb
+                        && retry_read
                         && candidate.size_bytes >= 16
                         && !candidate.probed
                         && candidate.attempts + 1 < ATTEMPTS
