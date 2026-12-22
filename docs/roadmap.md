@@ -42,6 +42,7 @@ Replace client data fixtures with the [local server test harness](../../tests/RE
 - [x] Detect intros and credits across episodes with chapter and audio evidence.
 - [x] Browse granted movie, TV, and anime libraries and play files in the native client.
 - [x] Show skip controls during marked intros, recaps, and credits.
+- [ ] Store preview times from online services.
 - [x] Save watch progress and resume from the server on the next play.
 - [x] Switch between automatic and fixed HLS quality, convert HDR for SDR displays and support forced subtitles.
 - [ ] Test DVD and DVB subtitle sources and long sessions across network interruptions.

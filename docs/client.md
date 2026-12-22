@@ -238,7 +238,7 @@ Use the selected episode as `item` for a specific episode. Omit `context` for a 
 
 - `resume` uses the saved position. For a series or season, it selects the same episode as Continue.
 - `start` begins at zero or at the first episode. `episode` resumes a specific episode.
-- `random` selects a playable episode in the given series or season.
+- `random` shuffles the series or season and starts at the first episode of that order. See [episode order](#episode-order).
 - A `season` context stops at the end of that season. A `series` context can continue across seasons.
 - Send `file_id` for an explicit version. Send integer `audio_track` and `subtitle_track` IDs for explicit tracks.
   Use `subtitle_track: -1` for Off. Omitted choices use the account preferences.
@@ -259,10 +259,12 @@ The response is HTTP 201. Use these fields on the current player.
 | `part_index`, `part_position_ms` | Zero-based part index and the seek position within the current file |
 | `parts` | Ordered entries with `index`, `file_id`, `start_ms` and `duration_ms` |
 | `versions` | Alternative files with `file_id`, `part_index`, `selected`, `size_bytes`, `width`, `height`, `hdr` and optional `cut` |
-| `audio_tracks`, `subtitle_tracks` | Entries with `id`, `language`, `label`, `codec`, `default`, `forced`, `external` and `selected` |
+| `audio_tracks`, `subtitle_tracks` | Entries with `id`, `language`, `label`, `codec`, `default`, `forced`, `commentary`, `external` and `selected` |
 | `languages` | Available language choices in `audio` and `subtitles`. Each has `code` and `label`. |
 | `summary` | Optional `video`, `audio` and `hdr` display strings. Check `plan.tone_map` for server conversion and `plan.client_tone_mapping` for local conversion. |
 | `up_next` | Transition and autoplay policy |
+| `context` | Sequence of an episode: `kind`, `id` and, when shuffled, `shuffle`. Absent for a movie |
+| `previous` | Display record of the previous episode. Absent at the start of the sequence and for a movie |
 
 Use `GET /v1/languages` for the settings menu. Store language codes in `audioLanguage` and `subtitles`.
 Previous display names remain valid. Embedded track IDs are FFprobe stream indices.
@@ -289,6 +291,7 @@ Use the playback session ID in these routes. An accepted transition or renewal r
 | Request | Result |
 | --- | --- |
 | `POST /v1/play/{id}/next` with `{"automatic":false}` | HTTP 201 with the next play response. Set `automatic` to true only for automatic transitions. |
+| `POST /v1/play/{id}/previous` without a body | HTTP 201 with the previous episode from its start. HTTP 409 `no_previous` when `previous` is absent. |
 | `POST /v1/play/{id}/renew` with `{"part_position_ms":12000}` | HTTP 201 with a replacement play response at the current position. Renew before expiration. |
 | `POST /v1/play/{id}/tracks` with `{"audio_track":1,"subtitle_track":-1,"part_position_ms":12000}` | HTTP 200 with `reused`, `plan`, `audio_tracks`, `subtitle_tracks`, `languages`, `summary` and `replacement`. Keep the old URL when `reused` is true. Otherwise open the new play response in `replacement`. |
 
@@ -298,10 +301,27 @@ Keep the existing playback heartbeat and DELETE routes. Never save a playback UR
 An expired or closed session must not create another ticket. If renewal fails, start again with `resume`.
 Unavailable or ungranted IDs return 404. A changed file returns 409 with `rescan_required`.
 When an automatic transition returns 409, check for `autoplay_disabled`, `confirmation_required`,
-`sequence_changed` or `no_next`. A retained expired ticket returns 410 with `playback_expired`.
+`sequence_changed` or `no_next`.
+`/previous` can return `sequence_changed` or `no_previous`. A retained expired ticket returns 410 with `playback_expired`.
 An unsupported profile or source returns 422. For example, `no_compatible_output` means the
 requested capabilities cannot play this source. If conversion requires a missing FFmpeg executable,
 the server returns 503 with `transcoder_unavailable`. Direct playback can still work.
+
+#### Episode order
+
+A series plays by season and episode number. A `random` request shuffles that list instead.
+The server returns the seed of the order in `context.shuffle`, an unsigned 32-bit number.
+`/next`, `/previous`, preparation and `up_next` follow this order in the same session.
+The server stores no list. The same seed gives the same order.
+
+To continue the order in a new session, send the returned `context` with `"intent":"episode"` and the episode.
+To start the same order again, send `context` with `shuffle` and `"intent":"random"` or `"start"`.
+A `random` request without `context.shuffle` makes a new order.
+
+The order holds each available episode once and stops after the last one.
+A file with several episodes plays once, under its first episode.
+A series leaves out season zero when a regular season has episodes. A season context on season zero shuffles the specials.
+An episode that a later scan adds can fall before the current position. It then waits for a new order.
 
 ### Progress and next episode
 
@@ -332,6 +352,7 @@ Send the original observation time when retrying a delayed request. The server i
 For video, repeated positions with the same unit and completion state preserve the activity timestamp.
 For a video, include the playing `file_id` when an item has multiple files.
 The server finishes a video at 95 percent of its measured duration or at final credits that reach the end.
+Credits that only a preview follows also count.
 The player can report `finished: true` at the end of playback.
 When a file with several episodes finishes, the server marks each of those episodes as watched.
 

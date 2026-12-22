@@ -148,7 +148,7 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 
 | Preference names | Accepted values |
 | --- | --- |
-| `ambient`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros`, `subtitlesForeignOnly` | Boolean |
+| `ambient`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros`, `skipPreviews`, `subtitlesForeignOnly` | Boolean |
 | `accent` | `violet`, `blue`, `teal`, `green`, `amber`, `rose`, `red` |
 | `surface` | `dark`, `midnight`, `dim` |
 | `corners` | `rounded`, `square` |

@@ -23,7 +23,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 protected(op)
                     .id("setLanguageRule")
                     .tag("Playback")
-                    .summary("Set the languages of a library or a series for this account")
+                    .summary("Set the track choices of a library or a series for this account")
                     .response::<204, ()>()
                     .response::<400, Json<Problem>>()
                     .response::<404, Json<Problem>>()
@@ -33,6 +33,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 
 const AUDIO: &str = "audio_language";
 const SUBTITLES: &str = "subtitles";
+const FOREIGN_ONLY: &str = "subtitles_foreign_only";
+const COMMENTARY: &str = "audio_commentary";
 
 /// The config key of a library's or a series' own setting.
 fn scoped(base: &str, id: Uuid) -> String {
@@ -50,6 +52,10 @@ struct Rule {
     /// Null follows the library, then the account.
     audio: Option<String>,
     subtitles: Option<String>,
+    /// Show subtitles only when the audio is in another language.
+    subtitles_foreign_only: Option<bool>,
+    /// Play the commentary track when the file has one.
+    commentary: Option<bool>,
 }
 
 /// The libraries and series that the account can open.
@@ -65,11 +71,17 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<R
     let rules = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH own AS (
             SELECT right(key,32)::uuid AS id,
-                max(value) FILTER(WHERE key LIKE 'audio_language_%') AS audio,
-                max(value) FILTER(WHERE key LIKE 'subtitles_%') AS subtitles
+                max(value) FILTER(WHERE left(key,-33)='audio_language') AS audio,
+                max(value) FILTER(WHERE left(key,-33)='subtitles') AS subtitles,
+                bool_or(value='true') FILTER(WHERE left(key,-33)='subtitles_foreign_only')
+                    AS subtitles_foreign_only,
+                bool_or(value='true') FILTER(WHERE left(key,-33)='audio_commentary')
+                    AS commentary
             FROM config WHERE account_id=$1
-                AND key ~ '^(audio_language|subtitles)_[0-9a-f]{{32}}$' GROUP BY 1
-         ) SELECT v.id,v.kind,v.title,own.audio,own.subtitles
+                AND key ~ '^(audio_language|subtitles|subtitles_foreign_only|audio_commentary)_[0-9a-f]{{32}}$'
+            GROUP BY 1
+         ) SELECT v.id,v.kind,v.title,own.audio,own.subtitles,own.subtitles_foreign_only,
+             own.commentary
          FROM own JOIN ({VISIBLE}) v ON v.id=own.id ORDER BY v.kind,lower(v.title)"
     )))
     .bind(session.user)
@@ -85,6 +97,8 @@ struct Change {
     /// A code from `GET /v1/languages`. Null removes the rule.
     audio: Option<String>,
     subtitles: Option<String>,
+    subtitles_foreign_only: Option<bool>,
+    commentary: Option<bool>,
 }
 
 async fn change(
@@ -112,7 +126,13 @@ async fn change(
     if !visible {
         return Err(hidden());
     }
-    for (base, value) in [(AUDIO, input.audio), (SUBTITLES, input.subtitles)] {
+    let flag = |value: Option<bool>| value.map(|value| value.to_string());
+    for (base, value) in [
+        (AUDIO, input.audio),
+        (SUBTITLES, input.subtitles),
+        (FOREIGN_ONLY, flag(input.subtitles_foreign_only)),
+        (COMMENTARY, flag(input.commentary)),
+    ] {
         let key = scoped(base, id);
         match value {
             Some(value) => {
@@ -154,7 +174,11 @@ impl Wanted {
     }
     /// Show subtitles only when the audio is in another language.
     pub fn foreign_only(&self) -> bool {
-        self.get("subtitles_foreign_only") == Some("true")
+        self.get(FOREIGN_ONLY) == Some("true")
+    }
+    /// Play a commentary track when the file has one.
+    pub fn commentary(&self) -> bool {
+        self.get(COMMENTARY) == Some("true")
     }
     /// The kind of subtitle to prefer when a language has several.
     pub fn format(&self) -> Option<&str> {
@@ -176,7 +200,7 @@ pub(super) async fn wanted(pool: &PgPool, account: Uuid, file: Uuid) -> Result<W
          ), wanted AS (
             SELECT DISTINCT ON (base) base,c.value
             FROM unnest(ARRAY['audio_language','subtitles','subtitles_foreign_only',
-                'subtitle_format']) AS base CROSS JOIN scope
+                'subtitle_format','audio_commentary']) AS base CROSS JOIN scope
             JOIN config c ON c.account_id=$1 AND c.key=base||scope.suffix
             ORDER BY base,scope.rank,scope.suffix
          ) SELECT base,value FROM wanted",

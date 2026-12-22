@@ -24,7 +24,7 @@ use super::progress::{self, Phase, Progress, Task, Unit};
 
 #[derive(Clone, Debug, Serialize, JsonSchema, sqlx::FromRow)]
 pub struct Marker {
-    #[schemars(extend("enum"=["intro","credits","recap"]))]
+    #[schemars(extend("enum"=["intro","credits","recap","preview"]))]
     pub kind: String,
     pub start_ms: i64,
     pub end_ms: i64,
@@ -50,6 +50,30 @@ pub(crate) const CREDITS: &[&str] = &[
     "エンディング",
 ];
 
+/// Whether a chapter name in lower case marks the preview of the next episode.
+pub(crate) fn preview(name: &str) -> bool {
+    matches!(
+        name,
+        "preview" | "next episode preview" | "next episode" | "next time" | "予告" | "次回予告"
+    ) || name == "next on"
+        || name.starts_with("next on ")
+        || name
+            .strip_prefix("episode ")
+            .and_then(|rest| rest.strip_suffix(" preview"))
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether these are closing credits: nothing follows them, or only a preview.
+pub(crate) fn closes(marker: &Marker, all: &[Marker], duration_ms: i64) -> bool {
+    let end = all
+        .iter()
+        .filter(|m| m.kind == "preview" && m.end_ms >= duration_ms - 1000)
+        .map(|m| m.start_ms)
+        .min()
+        .unwrap_or(duration_ms);
+    marker.kind == "credits" && marker.end_ms >= end - 1000
+}
+
 fn chapters(probe: &Value) -> Vec<Marker> {
     let mut result = Vec::new();
     let duration = millis(&probe["format"]["duration"]).unwrap_or(i64::MAX);
@@ -63,6 +87,7 @@ fn chapters(probe: &Value) -> Vec<Marker> {
             | "オープニング" => "intro",
             name if CREDITS.contains(&name) => "credits",
             "recap" | "previously" | "previously on" | "前回のあらすじ" => "recap",
+            name if preview(name) => "preview",
             _ => continue,
         };
         let (Some(start_ms), Some(end_ms)) =
@@ -71,6 +96,10 @@ fn chapters(probe: &Value) -> Vec<Marker> {
             continue;
         };
         if end_ms <= start_ms || end_ms > duration || start_ms == 0 && end_ms == duration {
+            continue;
+        }
+        // A preview near the start is a trailer of something else.
+        if kind == "preview" && start_ms < duration / 2 {
             continue;
         }
         result.push(Marker {
@@ -86,7 +115,15 @@ fn chapters(probe: &Value) -> Vec<Marker> {
 pub async fn for_file(pool: &PgPool, file: Uuid, probe: &Value) -> sqlx::Result<Vec<Marker>> {
     let mut all = chapters(probe);
     let local = segments::read(pool, file).await?;
-    for marker in local.into_iter().chain(online::read(pool, file).await?) {
+    for mut marker in local.into_iter().chain(online::read(pool, file).await?) {
+        // Stored credits often run to the end, across a preview chapter.
+        if marker.kind == "credits"
+            && let Some(preview) = all.iter().find(|c| {
+                c.kind == "preview" && c.start_ms > marker.start_ms && c.start_ms < marker.end_ms
+            })
+        {
+            marker.end_ms = preview.start_ms;
+        }
         if all.iter().all(|c| {
             c.kind != marker.kind && (c.end_ms <= marker.start_ms || c.start_ms >= marker.end_ms)
         }) {

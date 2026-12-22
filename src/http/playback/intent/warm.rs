@@ -181,14 +181,12 @@ async fn begin(
     let credits = if left > 45_000 && current.state.transition().0 == Transition::NextEpisode {
         let file = current.state.file_id;
         let src = source(&pool, &session, file).await?;
-        crate::library::markers::for_file(&pool, file, &src.probe)
-            .await?
-            .iter()
-            .any(|m| {
-                m.kind == "credits"
-                    && m.start_ms <= input.part_position_ms.saturating_add(3000)
-                    && m.end_ms >= current.plan.duration_ms as i64 - 1000
-            })
+        let markers = crate::library::markers::for_file(&pool, file, &src.probe).await?;
+        let duration = current.plan.duration_ms as i64;
+        markers.iter().any(|m| {
+            m.start_ms <= input.part_position_ms.saturating_add(3000)
+                && crate::library::markers::closes(m, &markers, duration)
+        })
     } else {
         false
     };

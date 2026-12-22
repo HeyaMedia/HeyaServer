@@ -194,6 +194,8 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "radio_streams"
         | "normalize"
         | "skip_intros"
+        | "skip_previews"
+        | "audio_commentary"
         | "subtitles_foreign_only"
         | "reduce_transparency"
         | "eq_on" => Bool,

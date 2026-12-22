@@ -22,6 +22,18 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/play/{id}/previous",
+            post_with(previous, |op| {
+                active_video(op)
+                    .id("previousVideo")
+                    .tag("Playback")
+                    .summary("Return an active session to the previous episode")
+                    .response::<201, Json<Play>>()
+                    .response::<422, Json<Problem>>()
+                    .response::<429, Json<Problem>>()
+            }),
+        )
+        .api_route(
             "/v1/play/{id}/renew",
             post_with(renew, |op| {
                 active_video(op)
@@ -199,32 +211,18 @@ pub(super) async fn successor(
         }
         (None, if automatic { state.consecutive + 1 } else { 0 })
     };
-    let mut profile = state.profile;
-    profile.allow_quality_fallback = true;
+    let mut request = episode(&state, item);
+    request.file_id = file_id;
     // Stream indices are local to the old file, even for consecutive discs.
-    let audio = state
-        .audio_track
-        .or_else(|| profile.audio_stream.and_then(|n| n.try_into().ok()));
-    let sub = state
-        .subtitle_track
-        .or_else(|| profile.subtitle_stream.and_then(|n| n.try_into().ok()));
-    profile.audio_stream = None;
-    profile.subtitle_stream = None;
-    let mut request = Request {
-        item,
-        intent: Intent::Start,
-        context: state.context,
-        file_id,
-        profile,
-        audio_track: None,
-        subtitle_track: sub.filter(|&n| n == -1),
-    };
     if let Some(file) = file_id {
+        let audio = state
+            .audio_track
+            .or_else(|| state.profile.audio_stream.and_then(|n| n.try_into().ok()));
         let next = source(pool, session, file).await?;
         request.audio_track = tracks::corresponding(&src.probe, &next.probe, "audio", audio);
         if request.subtitle_track.is_none() {
             request.subtitle_track =
-                tracks::corresponding(&src.probe, &next.probe, "subtitle", sub);
+                tracks::corresponding(&src.probe, &next.probe, "subtitle", subtitle(&state));
         }
     }
     let pending = build(pool, session, request, Some(0), consecutive, warm).await?;
@@ -244,6 +242,62 @@ pub(super) async fn successor(
         }
     }
     Ok(pending)
+}
+
+/// The subtitle that the viewer chose, or else the one that played.
+fn subtitle(state: &StateData) -> Option<i32> {
+    state.subtitle_track.or_else(|| {
+        state
+            .profile
+            .subtitle_stream
+            .and_then(|n| n.try_into().ok())
+    })
+}
+
+/// Another title of the sequence. Only Off carries over: the languages of the
+/// account choose the tracks of the new file.
+fn episode(state: &StateData, item: Uuid) -> Request {
+    let mut profile = state.profile.clone();
+    profile.allow_quality_fallback = true;
+    profile.audio_stream = None;
+    profile.subtitle_stream = None;
+    Request {
+        item,
+        intent: Intent::Start,
+        context: state.context,
+        file_id: None,
+        profile,
+        audio_track: None,
+        subtitle_track: subtitle(state).filter(|&n| n == -1),
+    }
+}
+
+async fn previous(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<(StatusCode, Json<Play>)> {
+    let current = active(&pool, &session, id).await?;
+    discard(id);
+    let state = current.state;
+    let item = state.preceding.ok_or_else(|| conflict("no_previous"))?;
+    let selection = sequence::select(
+        &pool,
+        session.user,
+        state.item_id,
+        Intent::Episode,
+        state.context,
+    )
+    .await?;
+    if selection.preceding != Some(item) {
+        return Err(conflict("sequence_changed"));
+    }
+    let request = episode(&state, item);
+    let pending = build(&pool, &session, request, Some(0), 0, None).await?;
+    let play = pending
+        .start(&pool, &session, Some((id, current.snapshot)))
+        .await?;
+    Ok((StatusCode::CREATED, Json(play)))
 }
 
 impl StateData {

@@ -84,6 +84,12 @@ struct Play {
     #[serde(flatten)]
     choices: tracks::Choices,
     up_next: UpNext,
+    /// The sequence of an episode. Send it back to continue the same order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<Context>,
+    /// The episode before this one in the sequence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous: Option<Item>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -119,6 +125,7 @@ pub(super) struct StateData {
     selected_tracks: (Option<i32>, Option<i32>),
     consecutive: u32,
     following: Option<Uuid>,
+    preceding: Option<Uuid>,
 }
 
 async fn autoplay(pool: &PgPool, user: Uuid) -> Result<bool> {
@@ -159,7 +166,8 @@ fn cue(prepared: &Prepared, action: Transition) -> Option<i64> {
                 .markers
                 .iter()
                 .filter(|m| {
-                    m.kind == "credits" && m.start_ms >= duration / 2 && m.end_ms >= duration - 1000
+                    m.start_ms >= duration / 2
+                        && crate::library::markers::closes(m, &prepared.markers, duration)
                 })
                 .map(|m| m.start_ms)
                 .min()
@@ -271,6 +279,7 @@ async fn build(
         selected_tracks: choices.selected(),
         consecutive,
         following: selection.following,
+        preceding: selection.preceding,
     };
     Ok(Pending {
         item,
@@ -313,6 +322,11 @@ impl Pending {
             Some(id) => Some(play_item(pool, session.user, id).await?),
             None => None,
         };
+        let earlier = match state.preceding {
+            Some(id) => Some(play_item(pool, session.user, id).await?),
+            None => None,
+        };
+        let context = state.context;
         let enabled = match action {
             Transition::NextPart => true,
             Transition::NextEpisode => autoplay(pool, session.user).await?,
@@ -355,6 +369,8 @@ impl Pending {
             versions: work.versions,
             choices,
             up_next,
+            context,
+            previous: earlier,
         })
     }
 }

@@ -71,9 +71,11 @@ Set `forced_subtitles` to select a flagged subtitle when `subtitle_stream` is ab
 The server prefers a forced track that matches the selected audio language.
 Without an explicit track, the server follows the `audioLanguage` and `subtitles` preferences of the account.
 A series or a library can have its own languages. The series comes first, then the library, then the account.
-Read these rules with `GET /v1/languages/rules`. Send `{"audio":"jpn","subtitles":"eng"}` to `PUT /v1/languages/rules/{id}` with a library or series ID. Null removes a rule.
+See [library and series rules](#library-and-series-rules).
 With `subtitlesForeignOnly`, audio in the subtitle language shows only forced subtitles.
 `subtitleFormat` decides between several subtitles in the same language.
+The server picks a commentary audio track only for a `commentary` rule, or when the file has no other audio.
+It picks commentary subtitles only with commentary audio. A track is a commentary when its title says so.
 Resolve returned URLs against the server origin.
 Keep tickets out of logs, diagnostics, and persistent state.
 
@@ -83,6 +85,24 @@ Keep tickets out of logs, diagnostics, and persistent state.
 | `remux` | Open the HTTP Live Streaming (HLS) playlist with copied streams |
 | `convert_audio` | Open HLS with converted AAC audio and any copied video |
 | `transcode` | Open HLS with H.264 video and compatible audio |
+
+### Library and series rules
+
+A rule replaces the account preferences for one library or series. Read the rules with `GET /v1/languages/rules`.
+Send all fields to `PUT /v1/languages/rules/{id}` with a library or series ID. A null or absent field removes that value.
+
+```json
+{"audio":"jpn","subtitles":"eng","subtitles_foreign_only":true,"commentary":null}
+```
+
+| Subtitle mode | `subtitles` | `subtitles_foreign_only` |
+| --- | --- | --- |
+| Off | `off` | null |
+| Forced only | `forced` | null |
+| Always, in one language | Language code | `false` |
+| Only when the audio is in another language | Language code | `true` |
+
+A null `subtitles_foreign_only` follows the library, then the account.
 
 ### Copied video
 
@@ -301,10 +321,17 @@ An early end preserves the position and does not advance to the next part.
 
 Read `markers` from the playback response or each video source on the item.
 Each marker contains `kind`, `start_ms`, `end_ms`, and `origin`.
+The kinds are `intro`, `recap`, `credits` and `preview`.
+The account preference `skipIntros` covers intros and recaps. `skipPreviews` covers previews.
+The player performs the skip. Credits have no skip preference.
 Offer a skip action only while the position falls inside that interval.
 Seek to `end_ms` so viewers can still watch later scenes.
 
-The server recognizes explicit intro, recap, and credit chapters during playback planning and item reads.
+The server recognizes explicit intro, recap, credit and preview chapters during playback planning and item reads.
+A preview chapter counts only in the second half of the file.
+Credits that only a preview follows are closing credits. Stored credits end where a preview chapter starts.
+Previews come from chapters only. Detection finds intros and credits.
+The online services supply intros, credits and recaps. The server drops their preview times.
 Use `make cli ARGS='library markers tv'` to compare episode audio in the library named `tv`.
 The `markers` queue processes one library at a time per worker.
 It compares the beginning and end of episodes with up to two nearby episodes in the same season.

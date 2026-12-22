@@ -45,6 +45,8 @@ pub(super) struct Track {
     codec: String,
     default: bool,
     forced: bool,
+    /// Its title or flags say that it is a commentary.
+    commentary: bool,
     external: bool,
     selected: bool,
 }
@@ -241,6 +243,8 @@ impl Track {
         let language = normalize(tag(stream, "language").unwrap_or(""));
         let forced = stream["disposition"]["forced"] == 1;
         let title = tag(stream, "title").map(clean_tag).unwrap_or_default();
+        let commentary =
+            stream["disposition"]["comment"] == 1 || title.to_lowercase().contains("commentary");
         let name = if language == "und" {
             format!(
                 "{} {}",
@@ -267,6 +271,7 @@ impl Track {
             label,
             codec,
             forced,
+            commentary,
             default: stream["disposition"]["default"] == 1,
             external: false,
             selected: false,
@@ -307,6 +312,7 @@ impl ScannedSubtitle {
             codec: codec.into(),
             default: false,
             forced: self.forced,
+            commentary: false,
             external: true,
             selected: false,
         })
@@ -374,10 +380,19 @@ fn preferred_audio<'a>(
     tracks: &'a [Track],
     streams: &[Value],
     preferred: &str,
+    commentary: bool,
 ) -> Option<&'a Track> {
+    // A commentary plays only when the viewer asked for it, or nothing else is there.
+    let of_kind = |wanted: bool| tracks.iter().filter(move |t| t.commentary == wanted);
+    let kind = if of_kind(commentary).next().is_some() {
+        commentary
+    } else {
+        !commentary
+    };
+    let tracks: Vec<&Track> = of_kind(kind).collect();
     let code = normalize(preferred);
     if code != "und"
-        && let Some(track) = tracks
+        && let Some(&track) = tracks
             .iter()
             .filter(|track| track.language == code)
             .min_by_key(|track| !track.default)
@@ -388,11 +403,11 @@ fn preferred_audio<'a>(
         && let Some(original) = streams.iter().find(|stream| {
             stream["codec_type"] == "audio" && stream["disposition"]["original"] == 1
         })
-        && let Some(track) = tracks.iter().find(|track| original["index"] == track.id)
+        && let Some(&track) = tracks.iter().find(|track| original["index"] == track.id)
     {
         return Some(track);
     }
-    tracks.iter().min_by_key(|track| !track.default)
+    tracks.into_iter().min_by_key(|track| !track.default)
 }
 
 #[derive(Default)]
@@ -436,11 +451,14 @@ fn preferred_subtitle<'a>(
     if preference.is_some_and(|value| value.eq_ignore_ascii_case("off")) {
         return None;
     }
+    // Commentary text belongs to commentary audio.
+    let commented = audio.is_some_and(|audio| audio.commentary);
     let playable = tracks.iter().filter(|track| {
-        track.external
-            || plan::text_subtitle(&track.codec)
-            || (has_video && plan::bitmap_subtitle(&track.codec))
-            || profile.renders_subtitle(&track.codec)
+        (commented || !track.commentary)
+            && (track.external
+                || plan::text_subtitle(&track.codec)
+                || (has_video && plan::bitmap_subtitle(&track.codec))
+                || profile.renders_subtitle(&track.codec))
     });
     let forced = preference.map_or(profile.forced_subtitles, |value| {
         value.eq_ignore_ascii_case("forced")
@@ -448,6 +466,7 @@ fn preferred_subtitle<'a>(
     if forced {
         return playable.filter(|track| track.forced).min_by_key(|track| {
             (
+                track.commentary != commented,
                 !audio.is_some_and(|audio| {
                     audio.language != "und" && audio.language == track.language
                 }),
@@ -467,6 +486,7 @@ fn preferred_subtitle<'a>(
         .filter(|track| track.language == code && (!understood || track.forced))
         .min_by_key(|track| {
             (
+                track.commentary != commented,
                 track.forced,
                 !wish.likes(&track.codec),
                 !track.default,
@@ -541,7 +561,12 @@ pub(super) async fn choose(
                 .ok_or_else(|| bad("invalid_stream"))?;
             Some(find_id(&audio_tracks, id)?)
         }
-        None => preferred_audio(&audio_tracks, streams, wanted.audio().unwrap_or("Original")),
+        None => preferred_audio(
+            &audio_tracks,
+            streams,
+            wanted.audio().unwrap_or("Original"),
+            wanted.commentary(),
+        ),
     };
     let video = plan::select(streams, "video", None).map_err(bad)?;
     let subtitle = match subtitle_track {
@@ -800,9 +825,14 @@ mod tests {
             .iter()
             .filter_map(|s| Track::embedded(s, "subtitle"))
             .collect();
-        let danish = preferred_audio(&audio, streams, "Danish").unwrap();
+        let danish = preferred_audio(&audio, streams, "Danish", false).unwrap();
         assert_eq!((danish.id, danish.label.as_str()), (2, "Danish"));
-        assert_eq!(preferred_audio(&audio, streams, "Japanese").unwrap().id, 1);
+        assert_eq!(
+            preferred_audio(&audio, streams, "Japanese", false)
+                .unwrap()
+                .id,
+            1
+        );
         let profile: Profile = serde_json::from_value(json!({"forced_subtitles":true})).unwrap();
         let wish = |language| SubtitleWish {
             language: Some(language),

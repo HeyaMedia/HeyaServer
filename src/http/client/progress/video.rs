@@ -96,6 +96,22 @@ async fn ended(
     if position < duration / 2 {
         return Ok(false);
     }
+    // Credits that a preview follows end the episode too.
+    let after: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT lower(btrim(title)),start_ms FROM file_segments
+         WHERE file_id=$1 AND kind='chapter' AND title IS NOT NULL AND start_ms>=$2 AND end_ms>=$3",
+    )
+    .bind(file)
+    .bind(duration / 2)
+    .bind(duration - 1000)
+    .fetch_all(&mut *db)
+    .await?;
+    let end = after
+        .iter()
+        .filter(|(name, _)| crate::library::markers::preview(name))
+        .map(|&(_, start)| start)
+        .min()
+        .unwrap_or(duration);
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM file_segments WHERE file_id=$1
            AND (kind='credits' OR kind='chapter' AND lower(btrim(title))=ANY($5))
@@ -105,7 +121,7 @@ async fn ended(
     .bind(file)
     .bind(duration / 2)
     .bind(position)
-    .bind(duration - 1000)
+    .bind(end - 1000)
     .bind(crate::library::markers::CREDITS)
     // A wrong time from an online service must not finish a film early.
     .bind(duration / 4 * 3)

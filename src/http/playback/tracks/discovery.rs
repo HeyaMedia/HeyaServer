@@ -346,6 +346,7 @@ pub(super) async fn listing(
         if recent {
             tracks.push((
                 Track {
+                    commentary: false,
                     id: external_track_id(row.id),
                     language: row.language,
                     label: row.title,
