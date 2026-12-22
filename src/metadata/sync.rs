@@ -286,8 +286,14 @@ pub(super) async fn tick(
     }
     // Before the passes that stop the tick when the service fails them.
     joint_artists::pass(pool, client, &mut state.joint_artists).await?;
-    episodes::pass(pool, client, &mut state.episode_lists).await?;
-    music_credits::pass(pool, client, &mut state.music_credits).await?;
+    // Matching waits for these. A pass that is cut off goes on in a later tick.
+    const TURN: Duration = Duration::from_secs(20);
+    let lists = episodes::pass(pool, client, &mut state.episode_lists);
+    tokio::time::timeout(TURN, lists).await.unwrap_or(Ok(()))?;
+    let credits = music_credits::pass(pool, client, &mut state.music_credits);
+    tokio::time::timeout(TURN, credits)
+        .await
+        .unwrap_or(Ok(()))?;
     Ok(Report {
         busy: false,
         submitted,

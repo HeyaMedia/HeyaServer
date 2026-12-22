@@ -20,6 +20,10 @@ const PAUSE: Duration = Duration::from_secs(60);
 /// Matching and tags can add evidence later.
 const AGE: Duration = Duration::from_secs(60 * 60);
 const BATCH: usize = 32;
+/// Matching waits for this pass, so it stops early and goes on a minute later.
+const BUDGET: Duration = Duration::from_secs(5);
+/// A credit with many parts needs many searches.
+const PATIENCE: Duration = Duration::from_secs(15);
 /// Matched credits read for one name.
 const CREDITS: i64 = 8;
 const RESULTS: i64 = 20;
@@ -457,8 +461,12 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         .take(BATCH)
         .collect();
     for artist in due {
+        if now.elapsed() > BUDGET {
+            break;
+        }
         state.read.insert(artist.id, now + AGE);
-        match decide(pool, client, &artist).await {
+        let decided = tokio::time::timeout(PATIENCE, decide(pool, client, &artist)).await;
+        match decided.unwrap_or(Ok(None)) {
             Ok(Some((parts, evidence))) => {
                 let names: Vec<_> = parts.iter().map(|p| p.name.as_str()).collect();
                 tracing::info!(artist=%artist.title, ?names, evidence, "splitting a combined artist");
