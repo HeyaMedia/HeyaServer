@@ -1,4 +1,5 @@
 pub(crate) mod media;
+pub(crate) mod settings;
 
 use std::time::Duration;
 
@@ -41,10 +42,17 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     workers.add(crate::library::deferred::Processor(pool.clone()))?;
     workers.add(crate::library::deferred::identify::Identifier(pool.clone()))?;
     workers.add(crate::scheduler::Maintenance(pool.clone()))?;
+    let tracks = match settings::apply(&pool).await {
+        Ok(stored) => stored.sonic_tracks,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the engine settings");
+            settings::DEFAULT_SONIC_TRACKS
+        }
+    };
     let client = Client::builder(pool.clone())
         .workers(workers)
         .queue("default", QueueConfig::new(4))
-        .queue("sonic", QueueConfig::new(1))
+        .queue("sonic", QueueConfig::new(tracks))
         .queue("markers", QueueConfig::new(1))
         .queue("library", QueueConfig::new(1))
         .queue("library_processing", QueueConfig::new(2))
@@ -64,6 +72,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     tracing::info!("worker started");
     let result = tokio::select! {
         result = run.wait() => return Ok(result?),
+        result = tune(&client, &pool, tracks) => result,
         result = crate::sonic::queue::maintain(&pool) => result,
         result = media::maintain(&pool) => result,
         result = media::artwork::maintain(&pool) => result,
@@ -74,4 +83,24 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     };
     run.stop().await?;
     result
+}
+
+/// Apply changed settings to this worker while it runs.
+async fn tune(client: &Client, pool: &PgPool, mut tracks: usize) -> Result<()> {
+    let mut timer = tokio::time::interval(settings::REFRESH);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        let Ok(stored) = settings::apply(pool).await else {
+            tracing::warn!("could not read the engine settings");
+            continue;
+        };
+        if stored.sonic_tracks != tracks {
+            // A lower limit waits for running tracks. It never cancels them.
+            client
+                .local_queues()
+                .update("sonic", QueueConfig::new(stored.sonic_tracks))?;
+            tracks = stored.sonic_tracks;
+        }
+    }
 }

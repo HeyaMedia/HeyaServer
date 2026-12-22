@@ -32,7 +32,7 @@ macro_rules! eligible_files {
 }
 
 pub mod queue;
-pub use models::VERSION;
+pub use models::{Model, VERSION, inventory};
 
 use crate::library::{
     probe,
@@ -253,6 +253,32 @@ pub struct SonicLibrary {
     mean_ms: Option<f64>,
     latest_provider: Option<String>,
     latest_timings: Option<BTreeMap<String, ProviderTiming>>,
+}
+
+/// Tracks of one music library that search by description can find.
+#[derive(serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct TextCoverage {
+    library_id: Uuid,
+    name: String,
+    /// Tracks that can be analyzed.
+    tracks: i64,
+    with_text_embedding: i64,
+}
+
+pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT l.id AS library_id, l.name, count(f.file_id) AS tracks,
+             count(p.file_id) AS with_text_embedding
+         FROM libraries l LEFT JOIN (",
+        eligible_files!(),
+        ") f ON f.library_id = l.id
+         LEFT JOIN sonic_analysis p ON p.file_id = f.file_id AND p.model_version = $1
+             AND p.clap_embedding IS NOT NULL
+         WHERE l.kind = 'music' AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name",
+    ))
+    .bind(VERSION)
+    .fetch_all(pool)
+    .await?)
 }
 
 pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {

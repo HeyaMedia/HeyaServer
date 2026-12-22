@@ -1,0 +1,361 @@
+//! What the server's own machine does: load over the last hour, disk use and
+//! the recent log.
+use std::{
+    collections::VecDeque,
+    path::{Path as FilePath, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+use super::*;
+use crate::{journal, storage};
+use sysinfo::{Disks, System};
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/admin/load",
+            get_with(load, |op| {
+                admin(op, "adminLoad")
+                    .summary("Read the load of the serving host over the last hour, oldest first")
+                    .response::<200, Json<Vec<LoadSample>>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/storage",
+            get_with(storage_report, |op| {
+                admin(op, "adminStorage")
+                    .summary("Read disk use of libraries, server data and the database")
+                    .response::<200, Json<StorageReport>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/logs",
+            get_with(logs, |op| {
+                admin(op, "adminLogs")
+                    .summary("Read recent log lines of the serving process, newest first")
+                    .response::<200, Json<Vec<journal::Line>>>()
+            }),
+        )
+}
+
+const EVERY: Duration = Duration::from_secs(15);
+const KEPT: usize = 240;
+
+#[derive(Clone, Serialize, JsonSchema)]
+struct LoadSample {
+    at: crate::Timestamp,
+    /// Use of all processors together, from 0 to 100.
+    cpu_percent: f32,
+    memory_used_bytes: u64,
+    memory_total_bytes: u64,
+    /// Media file bytes read into responses since the previous sample, per second.
+    media_bytes_per_second: u64,
+    /// HTTP requests answered since the previous sample.
+    requests: u64,
+    streams: u32,
+    video_jobs: i32,
+}
+
+static LOAD: LazyLock<Mutex<VecDeque<LoadSample>>> = LazyLock::new(Mutex::default);
+
+fn samples() -> std::sync::MutexGuard<'static, VecDeque<LoadSample>> {
+    LOAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Records the host's load until the server stops.
+pub(in crate::http) async fn record_load(stop: tokio_util::sync::CancellationToken) {
+    let Ok(mut system) = System::new() else {
+        tracing::warn!("host load history is unavailable");
+        return;
+    };
+    system.refresh_cpu_usage();
+    let (mut requests, mut bytes) = crate::http::traffic::totals();
+    let mut last = Instant::now();
+    let mut timer = tokio::time::interval(EVERY);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer.tick().await;
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = timer.tick() => {}
+        }
+        system.refresh_cpu_usage();
+        system.refresh_memory();
+        let now = crate::http::traffic::totals();
+        let seconds = last.elapsed().as_secs_f64().max(1.0);
+        last = Instant::now();
+        let sample = LoadSample {
+            at: chrono::Utc::now(),
+            cpu_percent: system.global_cpu_usage().clamp(0.0, 100.0),
+            memory_used_bytes: system
+                .total_memory()
+                .saturating_sub(system.available_memory()),
+            memory_total_bytes: system.total_memory(),
+            media_bytes_per_second: ((now.1 - bytes) as f64 / seconds) as u64,
+            requests: now.0 - requests,
+            streams: crate::http::playback::active(),
+            video_jobs: crate::accelerator::active_jobs(),
+        };
+        (requests, bytes) = now;
+        let mut kept = samples();
+        if kept.len() == KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(sample);
+    }
+}
+
+async fn load(_: Admin) -> Json<Vec<LoadSample>> {
+    Json(samples().iter().cloned().collect())
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+struct Disk {
+    /// Where the disk is mounted.
+    mount: String,
+    total_bytes: u64,
+    available_bytes: u64,
+    /// Whether the server's own data is on this disk.
+    data: bool,
+    /// Libraries with a local folder on this disk.
+    libraries: Vec<String>,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+struct DataFolder {
+    name: String,
+    bytes: u64,
+    files: u64,
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct LibrarySize {
+    id: Uuid,
+    name: String,
+    kind: String,
+    files: i64,
+    bytes: i64,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct StorageReport {
+    data_path: String,
+    /// Folders in the data directory. The server measures them at most every ten minutes.
+    folders: Vec<DataFolder>,
+    measured_at: crate::Timestamp,
+    database_bytes: i64,
+    disks: Vec<Disk>,
+    libraries: Vec<LibrarySize>,
+}
+
+#[derive(Clone)]
+struct Measured {
+    at: crate::Timestamp,
+    taken: Instant,
+    folders: Vec<DataFolder>,
+}
+
+static MEASURED: tokio::sync::Mutex<Option<Measured>> = tokio::sync::Mutex::const_new(None);
+
+/// Counts files below a folder without following links.
+fn weigh(root: &FilePath) -> (u64, u64) {
+    let (mut bytes, mut files) = (0, 0);
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            match entry.metadata() {
+                Ok(info) if info.is_dir() => folders.push(entry.path()),
+                Ok(info) if info.is_file() => {
+                    bytes += info.len();
+                    files += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    (bytes, files)
+}
+
+fn measure(root: &FilePath) -> Vec<DataFolder> {
+    let mut folders: Vec<_> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            let (bytes, files) = weigh(&entry.path());
+            DataFolder {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                bytes,
+                files,
+            }
+        })
+        .collect();
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
+    folders
+}
+
+async fn folders() -> Result<Measured> {
+    let mut kept = MEASURED.lock().await;
+    if let Some(kept) = kept.as_ref()
+        && kept.taken.elapsed() < Duration::from_secs(600)
+    {
+        return Ok(kept.clone());
+    }
+    let folders = tokio::task::spawn_blocking(|| measure(&storage::dir("")))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"))?;
+    let measured = Measured {
+        at: chrono::Utc::now(),
+        taken: Instant::now(),
+        folders,
+    };
+    *kept = Some(measured.clone());
+    Ok(measured)
+}
+
+/// Assigns each path to the disk with the longest matching mount point.
+fn disks(data: &FilePath, roots: &[(String, String)]) -> Vec<Disk> {
+    let Ok(known) = Disks::new_with_refreshed_list() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(PathBuf, Disk)> = Vec::new();
+    let paths = std::iter::once((data, None)).chain(
+        roots
+            .iter()
+            .map(|(library, path)| (FilePath::new(path), Some(library))),
+    );
+    for (path, library) in paths {
+        let real = path.canonicalize();
+        let Some(disk) = known
+            .iter()
+            .filter(|disk| {
+                real.as_deref()
+                    .unwrap_or(path)
+                    .starts_with(disk.mount_point())
+            })
+            .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        else {
+            continue;
+        };
+        let index = found
+            .iter()
+            .position(|(mount, _)| mount == disk.mount_point())
+            .unwrap_or_else(|| {
+                found.push((
+                    disk.mount_point().to_owned(),
+                    Disk {
+                        mount: disk.mount_point().to_string_lossy().into_owned(),
+                        total_bytes: disk.total_space(),
+                        available_bytes: disk.available_space(),
+                        data: false,
+                        libraries: Vec::new(),
+                    },
+                ));
+                found.len() - 1
+            });
+        let entry = &mut found[index].1;
+        match library {
+            None => entry.data = true,
+            Some(library) if !entry.libraries.contains(library) => {
+                entry.libraries.push(library.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    found.into_iter().map(|(_, disk)| disk).collect()
+}
+
+async fn storage_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<StorageReport>> {
+    let libraries = sqlx::query_as(
+        "SELECT l.id,l.name,l.kind,count(f.id) AS files,coalesce(sum(f.size_bytes),0)::bigint AS bytes
+         FROM libraries l LEFT JOIN library_paths p ON p.library_id=l.id
+         LEFT JOIN library_files f ON f.library_path_id=p.id AND f.status<>'missing'
+         WHERE l.removed_at IS NULL GROUP BY l.id ORDER BY bytes DESC,l.name",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let database_bytes = sqlx::query_scalar("SELECT pg_database_size(current_database())")
+        .fetch_one(&pool)
+        .await?;
+    let roots: Vec<(String, String)> = sqlx::query_as(
+        "SELECT l.name,p.path FROM library_paths p JOIN libraries l ON l.id=p.library_id
+         WHERE l.removed_at IS NULL AND p.path NOT LIKE 'smb://%' ORDER BY l.name",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let measured = folders().await?;
+    let data = storage::dir("");
+    let data_path = data.to_string_lossy().into_owned();
+    // A lost network mount can block a file system call. Answer without disks then.
+    let disks = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(move || disks(&data, &roots)),
+    )
+    .await
+    .ok()
+    .and_then(std::result::Result::ok)
+    .unwrap_or_default();
+    Ok(Json(StorageReport {
+        data_path,
+        folders: measured.folders,
+        measured_at: measured.at,
+        database_bytes,
+        disks,
+        libraries,
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct LogPage {
+    /// The least severe level to return. The default is `info`.
+    level: Option<journal::Severity>,
+    /// Text to find in the message, its details or its source.
+    q: Option<String>,
+    /// Return lines older than this sequence number.
+    before: Option<u64>,
+    /// Return only lines newer than this sequence number.
+    after: Option<u64>,
+    limit: Option<i64>,
+}
+
+async fn logs(_: Admin, Query(p): Query<LogPage>) -> Result<Json<Vec<journal::Line>>> {
+    if p.q.as_ref().is_some_and(|text| text.len() > 200) {
+        return Err(invalid());
+    }
+    Ok(Json(journal::read(
+        p.level.unwrap_or(journal::Severity::Info),
+        p.q.as_deref().map(str::trim),
+        p.before,
+        p.after,
+        limit(p.limit) as usize,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_are_measured_largest_first() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("small")).unwrap();
+        std::fs::create_dir_all(root.path().join("large/deep")).unwrap();
+        std::fs::write(root.path().join("small/a"), b"1").unwrap();
+        std::fs::write(root.path().join("large/deep/b"), b"12345").unwrap();
+        let found = measure(root.path());
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (found[0].name.as_str(), found[0].bytes, found[0].files),
+            ("large", 5, 1)
+        );
+        let disks = disks(
+            root.path(),
+            &[("Films".into(), root.path().display().to_string())],
+        );
+        assert_eq!(disks.len(), 1);
+        assert!(disks[0].data && disks[0].libraries == ["Films"]);
+        assert!(disks[0].total_bytes >= disks[0].available_bytes);
+    }
+}

@@ -1,8 +1,10 @@
 //! Versioned seek boundaries and scrub frames shared by workers and playback.
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -25,6 +27,220 @@ const MAX_FRAME: u64 = 2 << 20;
 const MAX_FRAMES: usize = 1200;
 static LOCKS: [Mutex<()>; 256] = [const { Mutex::const_new(()) }; 256];
 static USAGE: std::sync::Mutex<Option<(std::time::SystemTime, u64)>> = std::sync::Mutex::new(None);
+/// The stored limit. Zero leaves the environment or the default in charge.
+static LIMIT: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_LIMIT: u64 = 5 << 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LimitSource {
+    Setting,
+    Environment,
+    Default,
+}
+
+pub(crate) fn set_cache_limit(bytes: Option<u64>) {
+    LIMIT.store(bytes.unwrap_or(0), Ordering::Relaxed);
+}
+
+pub(crate) fn cache_limit() -> (u64, LimitSource) {
+    let env = std::env::var("HEYA_VIDEO_CACHE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    match (LIMIT.load(Ordering::Relaxed), env) {
+        (0, Some(bytes)) => (bytes, LimitSource::Environment),
+        (0, None) => (DEFAULT_LIMIT, LimitSource::Default),
+        (bytes, _) => (bytes, LimitSource::Setting),
+    }
+}
+
+/// What a removal took from the video cache.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Removed {
+    pub removed_files: u64,
+    pub removed_bytes: u64,
+    /// Files that stayed because a playback session uses them.
+    pub kept_files: u64,
+}
+
+/// A generated file in the video cache, by content and kind.
+struct Entry {
+    path: PathBuf,
+    stem: String,
+    modified: std::time::SystemTime,
+    bytes: u64,
+}
+
+fn entries(dir: &Path) -> Result<Vec<Entry>> {
+    let listing = match fs::read_dir(dir) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut files = Vec::new();
+    for entry in listing {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(stem) = path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        if !entry.file_type()?.is_file()
+            || !matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("frames" | "seek")
+            )
+        {
+            continue;
+        }
+        let stem = stem.to_owned();
+        let meta = entry.metadata()?;
+        files.push(Entry {
+            path,
+            stem,
+            modified: meta.modified()?,
+            bytes: meta.len(),
+        });
+    }
+    Ok(files)
+}
+
+/// The size and number of files in the video cache.
+pub(crate) async fn cache_usage() -> Result<(u64, u64)> {
+    spawn_blocking(|| {
+        let files = entries(&crate::storage::dir("video"))?;
+        Ok((files.iter().map(|f| f.bytes).sum(), files.len() as u64))
+    })
+    .await?
+}
+
+/// The names that have preview pictures on disk.
+async fn preview_names() -> Result<HashSet<String>> {
+    spawn_blocking(|| {
+        Ok(entries(&crate::storage::dir("video"))?
+            .into_iter()
+            .filter(|f| f.path.extension().is_some_and(|e| e == "frames"))
+            .map(|f| f.stem)
+            .collect())
+    })
+    .await?
+}
+
+/// Remove the oldest files until the cache holds at most `target` bytes.
+/// Files in `keep`, and files the system refuses to remove, stay.
+fn evict(dir: &Path, target: u64, keep: &HashSet<String>) -> Result<Removed> {
+    let mut removed = Removed::default();
+    if !dir.is_dir() {
+        return Ok(removed);
+    }
+    let mut usage = USAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".lock"))?;
+    lock.lock()?;
+    *usage = None;
+    let mut files = entries(dir)?;
+    let mut total: u64 = files.iter().map(|f| f.bytes).sum();
+    files.sort_by_key(|f| f.modified);
+    for file in files {
+        if total <= target {
+            break;
+        }
+        if keep.contains(&file.stem) || fs::remove_file(&file.path).is_err() {
+            removed.kept_files += 1;
+            continue;
+        }
+        total -= file.bytes;
+        removed.removed_files += 1;
+        removed.removed_bytes += file.bytes;
+    }
+    Ok(removed)
+}
+
+/// Cache names that belong to files with an open playback session.
+async fn in_use(pool: &PgPool) -> Result<HashSet<String>> {
+    let sessions: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT file_id,file_stamp FROM playback_sessions WHERE expires_at>now()",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(names(pool, &sessions).await?.into_values().collect())
+}
+
+/// Trim the cache to `target` bytes without touching files in use.
+pub(crate) async fn trim_cache(pool: &PgPool, target: u64) -> Result<Removed> {
+    let keep = in_use(pool).await?;
+    spawn_blocking(move || evict(&crate::storage::dir("video"), target, &keep)).await?
+}
+
+/// The cache name of each file that playback can plan.
+async fn names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<Uuid, String>> {
+    // A file and stamp always give the same name, and planning reads many rows.
+    type Known = HashMap<(Uuid, String), Option<String>>;
+    static KNOWN: std::sync::LazyLock<std::sync::Mutex<Known>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut result = HashMap::new();
+    let mut unknown = Vec::new();
+    {
+        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        for file in files {
+            match known.get(file) {
+                Some(Some(name)) => {
+                    result.insert(file.0, name.clone());
+                }
+                Some(None) => {}
+                None => unknown.push(file.clone()),
+            }
+        }
+    }
+    for batch in unknown.chunks(500) {
+        let ids: Vec<_> = batch.iter().map(|f| f.0).collect();
+        let sources: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id,path FROM library_files WHERE id=ANY($1)")
+                .bind(&ids)
+                .fetch_all(pool)
+                .await?;
+        let paths: HashMap<_, _> = sources.into_iter().collect();
+        let mut facts = facts::load(&mut *pool.acquire().await?, &ids).await?;
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, stamp) in batch {
+            let name = facts.remove(id).and_then(|facts| {
+                let extension = Path::new(paths.get(id)?)
+                    .extension()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or("");
+                let plan = plan::decide(&facts.probe, &Profile::default(), extension).ok()?;
+                let video = Video::new(*id, stamp, plan.video?, plan.duration_ms);
+                Some(hex::encode(video.digest))
+            });
+            if let Some(name) = &name {
+                result.insert(*id, name.clone());
+            }
+            // Bound the memory. A dropped name costs one more plan.
+            if known.len() >= 1 << 20 {
+                known.clear();
+            }
+            known.insert((*id, stamp.clone()), name);
+        }
+    }
+    Ok(result)
+}
+
+/// Whether each file that can have preview pictures has them. Files that
+/// playback cannot plan are left out.
+pub(crate) async fn previews(pool: &PgPool, files: &[(Uuid, String)]) -> Result<Vec<(Uuid, bool)>> {
+    let names = names(pool, files).await?;
+    let ready = preview_names().await?;
+    Ok(names
+        .into_iter()
+        .map(|(id, name)| (id, ready.contains(&name)))
+        .collect())
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Video {
@@ -248,10 +464,7 @@ async fn save(path: PathBuf, data: Vec<u8>) -> Result<()> {
     spawn_blocking(move || -> Result<()> {
         let dir = path.parent().context("missing cache directory")?;
         fs::create_dir_all(dir)?;
-        let max = std::env::var("HEYA_VIDEO_CACHE_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(5 << 30);
+        let max = cache_limit().0;
         let bytes = data.len() as u64;
         ensure!(bytes <= max, "video cache budget too small");
         // Independent queue and HTTP processes can share this directory.

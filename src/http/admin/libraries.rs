@@ -1,7 +1,12 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
+
+use riverqueue::{Client, database::begin_postgres};
 
 use super::*;
-use crate::library::{self, volume::paths};
+use crate::library::{
+    self,
+    volume::{self, paths},
+};
 
 const SMB_FAILURES: &[&str] = &[
     "smb_unreachable",
@@ -125,6 +130,34 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminScans")
                     .summary("Follow active scans and review earlier attempts")
                     .response_with::<200, Json<Vec<Attempt>>, _>(total_header)
+            })
+            .post_with(scan_all, |op| {
+                admin(op, "adminScanAllLibraries")
+                    .summary("Queue a scan of every library")
+                    .response::<202, Json<ScansQueued>>()
+            })
+            .delete_with(cancel_scans, |op| {
+                admin(op, "adminCancelScans")
+                    .summary("Cancel all running and waiting library scans")
+                    .response::<200, Json<ScansCancelled>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/libraries/{id}/missing",
+            get_with(missing, |op| {
+                admin(op, "adminMissingFiles")
+                    .summary("Count the files and titles that are gone from disk")
+                    .response::<200, Json<Missing>>()
+            })
+            .delete_with(remove_missing, |op| {
+                admin(op, "adminRemoveMissingFiles")
+                    .summary("Remove the records of missing files")
+                    .description(
+                        "Refuses when a library folder is offline, unreadable or empty. \
+                         Titles with watch progress, list entries or local edits are kept and \
+                         stay hidden. Files that hold a bookmark or queued chapter are kept.",
+                    )
+                    .response::<200, Json<MissingRemoved>>()
             }),
         )
 }
@@ -157,8 +190,33 @@ struct Library {
     /// Zero disables periodic rechecks. New items and change events still sync.
     #[schemars(extend("enum" = [0, 30, 60, 90]))]
     metadata_refresh_days: i32,
+    /// Scan soon after files change in a local folder.
+    watch: bool,
+    watch_status: WatchStatus,
     scanned_at: Option<crate::Timestamp>,
     last_scan: Option<Attempt>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct WatchStatus {
+    #[schemars(extend("enum" = ["watching", "off", "unsupported", "failed"]))]
+    state: &'static str,
+    /// Set when the state is failed.
+    #[schemars(extend("enum" = ["folder_unavailable", "permission_denied", "watch_limit_reached", "watch_failed", "not_running", null]))]
+    reason: Option<&'static str>,
+}
+
+impl From<library::watch::Status> for WatchStatus {
+    fn from(status: library::watch::Status) -> Self {
+        use library::watch::Status;
+        let (state, reason) = match status {
+            Status::Off => ("off", None),
+            Status::Watching => ("watching", None),
+            Status::Unsupported => ("unsupported", None),
+            Status::Failed(reason) => ("failed", Some(reason)),
+        };
+        Self { state, reason }
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -169,6 +227,8 @@ struct LibraryRow {
     scheduled: bool,
     enrich: bool,
     metadata_refresh_days: i32,
+    watch: bool,
+    local: bool,
     scanned_at: Option<crate::Timestamp>,
 }
 
@@ -182,6 +242,10 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
             coalesce((SELECT c.value::integer FROM libraries_config c WHERE c.library_id=l.id
                 AND c.library_path_id IS NULL AND c.key='metadata_refresh_days'
                 AND c.value IN ('30','60','90')),0) AS metadata_refresh_days,
+            EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
+                AND c.key='watch' AND c.value='true') watch,
+            EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NOT NULL
+                AND c.key='share_type' AND c.value='file') AS local,
             (SELECT r.finished_at FROM task_runs r WHERE r.library_id=l.id
                AND r.task='library_scan' AND r.outcome='completed' ORDER BY r.started_at DESC,r.id LIMIT 1) scanned_at
          FROM libraries l WHERE l.removed_at IS NULL ORDER BY l.name",
@@ -194,7 +258,10 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
              FROM task_runs r JOIN libraries l ON l.id=r.library_id
              WHERE r.library_id=$1 AND r.task='library_scan' ORDER BY r.started_at DESC,r.id LIMIT 1",
         ).bind(row.id).fetch_optional(&pool).await?;
+        let watch_status = library::watch::status(&pool, row.id, row.watch, row.local).await?;
         libraries.push(Library {
+            watch: row.watch,
+            watch_status: watch_status.into(),
             id: row.id,
             name: row.name,
             kind: row.kind,
@@ -308,6 +375,8 @@ struct Settings {
     /// Set to 0 for no periodic refresh. Omit to keep the current interval.
     #[schemars(extend("enum" = [0, 30, 60, 90]))]
     metadata_refresh_days: Option<i32>,
+    /// Watch local folders for changes. A library with only SMB paths refuses `true`.
+    watch: Option<bool>,
 }
 
 async fn configure(
@@ -346,6 +415,22 @@ async fn configure(
     )
     .await
     .map_err(mutation_error)?;
+    if let Some(watch) = data.watch {
+        let local: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM libraries_config WHERE library_id=$1
+                AND library_path_id IS NOT NULL AND key='share_type' AND value='file')",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if watch && !local {
+            return Err(conflict("network_watch_unsupported"));
+        }
+        let value = if watch { "true" } else { "false" };
+        paths::set(&mut tx, id, None, "watch", value)
+            .await
+            .map_err(mutation_error)?;
+    }
     library::audit(
         &mut tx,
         Some(actor.0.user),
@@ -513,6 +598,257 @@ async fn start(
     .await?;
     tx.commit().await?;
     Ok((StatusCode::ACCEPTED, Json(Queued { job_id })))
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ScansQueued {
+    /// One scan job per library. A library with a scan already queued keeps that job.
+    job_ids: Vec<i64>,
+}
+
+async fn scan_all(
+    actor: Admin,
+    State(pool): State<PgPool>,
+) -> Result<(StatusCode, Json<ScansQueued>)> {
+    let mut tx = pool.begin().await?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM libraries WHERE removed_at IS NULL ORDER BY id FOR SHARE",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut job_ids = Vec::with_capacity(ids.len());
+    for id in ids {
+        job_ids.push(
+            library::request(&pool, &mut tx, id, false, false)
+                .await
+                .map_err(mutation_error)?,
+        );
+    }
+    audit(&mut tx, &actor, "scan.all_requested", job_ids.len()).await?;
+    tx.commit().await?;
+    Ok((StatusCode::ACCEPTED, Json(ScansQueued { job_ids })))
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ScansCancelled {
+    /// Waiting scans that are now cancelled.
+    cancelled: u32,
+    /// Running scans that were told to stop.
+    stopping: u32,
+}
+
+async fn cancel_scans(actor: Admin, State(pool): State<PgPool>) -> Result<Json<ScansCancelled>> {
+    let jobs = Client::builder(pool.clone())
+        .build()
+        .map_err(ApiError::unavailable)?;
+    let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM river_job WHERE kind='library_scan'
+           AND state IN ('available','pending','scheduled','retryable','running')
+         ORDER BY id FOR UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut result = ScansCancelled {
+        cancelled: 0,
+        stopping: 0,
+    };
+    for id in ids {
+        let job = jobs
+            .jobs()
+            .cancel(id)
+            .tx(&mut tx)
+            .await
+            .map_err(ApiError::unavailable)?;
+        if job.state.as_str() == "cancelled" {
+            result.cancelled += 1;
+            sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp(),outcome='cancelled' WHERE job_key=$1 AND finished_at IS NULL")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            result.stopping += 1;
+        }
+    }
+    audit(
+        &mut tx,
+        &actor,
+        "scan.all_cancelled",
+        result.cancelled + result.stopping,
+    )
+    .await?;
+    tx.commit().await.map_err(ApiError::unavailable)?;
+    Ok(Json(result))
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "MissingFiles")]
+struct Missing {
+    /// File records with status missing, including sidecars and artwork.
+    files: i64,
+    /// Movies, episodes, tracks and books with no file left on disk.
+    titles: i64,
+    /// The titles that removal keeps for their progress, list entries or local edits.
+    kept_titles: i64,
+    /// The earliest recorded change among the gone titles. A later edit of a title
+    /// moves its time forward. Null when no title is gone.
+    since: Option<crate::Timestamp>,
+}
+
+// A title is gone when it has a missing file and no file that is still on disk.
+const GONE: &str = "SELECT e.id,e.changed_at,
+        EXISTS(SELECT FROM entity_progress p WHERE p.entity_id=e.id)
+        OR EXISTS(SELECT FROM list_items i WHERE i.entity_id=e.id)
+        OR EXISTS(SELECT FROM entity_overrides o WHERE o.entity_id=e.id) AS used
+    FROM entities e WHERE e.library_id=$1
+      AND e.id IN (SELECT m.entity_id FROM library_files f JOIN entity_files m ON m.file_id=f.id
+                   WHERE f.library_id=$1 AND f.status='missing')
+      AND NOT EXISTS (SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
+                      WHERE m.entity_id=e.id AND f.status<>'missing')";
+
+async fn missing(
+    _: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<Missing>> {
+    live(&pool, id).await?;
+    let row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH gone AS ({GONE})
+         SELECT (SELECT count(*) FROM library_files WHERE library_id=$1 AND status='missing') AS files,
+             count(*) AS titles,count(*) FILTER(WHERE used) AS kept_titles,min(changed_at) AS since
+         FROM gone"
+    )))
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    Ok(Json(row))
+}
+
+/// Refuse unless every folder can be read and is the folder that was scanned.
+/// An unplugged disk must never look like deleted files.
+async fn check_folders(pool: &PgPool, conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    let unavailable = || conflict("library_folder_unavailable");
+    let roots = volume::Root::for_library(&mut *conn, id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    if roots.is_empty() {
+        return Err(unavailable());
+    }
+    for root in roots {
+        let read = tokio::time::timeout(Duration::from_secs(20), async {
+            let folder = volume::Volume::open(pool, &root, volume::Purpose::Scan).await?;
+            let identity = folder.identity().await?;
+            let entries = folder.list(std::path::Path::new("")).await?;
+            let local = folder.native().is_some();
+            Ok::<_, volume::Error>((local.then_some(identity.stable), entries.is_empty()))
+        })
+        .await;
+        let Ok(Ok((identity, empty))) = read else {
+            return Err(unavailable());
+        };
+        if let Some(identity) = identity {
+            library::inventory::check_root_identity(conn, root.id, &identity)
+                .await
+                .map_err(|_| unavailable())?;
+        }
+        // An empty mount point reads without an error.
+        if empty {
+            let recorded: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM library_files WHERE library_path_id=$1)",
+            )
+            .bind(root.id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if recorded {
+                return Err(conflict("library_folder_empty"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize, JsonSchema)]
+struct MissingRemoved {
+    removed_files: u64,
+    /// Missing files kept because a bookmark or queued chapter points at them.
+    kept_files: i64,
+    removed_titles: u64,
+    /// Titles kept, and hidden, for their progress, list entries, local edits or kept files.
+    kept_titles: u64,
+    /// Seasons, series, albums and artists that had no title left.
+    removed_groups: u64,
+}
+
+async fn remove_missing(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<MissingRemoved>> {
+    let mut tx = pool.begin().await?;
+    // Holds off scans and path changes until the removal commits.
+    paths::lock(&mut tx, id).await.map_err(mutation_error)?;
+    check_folders(&pool, &mut tx, id).await?;
+    let gone: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "WITH gone AS ({GONE}) SELECT id FROM gone"
+    )))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Deleting a bookmarked file or chapter would cascade into the account's list.
+    let removed_files = sqlx::query(
+        "DELETE FROM library_files f WHERE f.library_id=$1 AND f.status='missing'
+           AND NOT EXISTS (SELECT FROM list_items i WHERE i.bookmark_file_id=f.id)
+           AND NOT EXISTS (SELECT FROM file_segments s JOIN list_items i
+                           ON i.bookmark_chapter_id=s.chapter_ref WHERE s.file_id=f.id)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let kept_files = sqlx::query_scalar(
+        "SELECT count(*) FROM library_files WHERE library_id=$1 AND status='missing'",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    // Delete the titles first, then each parent that they leave without children.
+    let delete = "DELETE FROM entities e WHERE e.id=ANY($1)
+           AND NOT EXISTS (SELECT FROM entities c WHERE c.parent_id=e.id)
+           AND NOT EXISTS (SELECT FROM entity_files m WHERE m.entity_id=e.id)
+           AND NOT EXISTS (SELECT FROM entity_progress p WHERE p.entity_id=e.id)
+           AND NOT EXISTS (SELECT FROM list_items i WHERE i.entity_id=e.id)
+           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id)
+           AND NOT EXISTS (SELECT FROM music_credits m WHERE m.artist_id=e.id)
+         RETURNING e.parent_id";
+    let mut parents: Vec<Option<Uuid>> = sqlx::query_scalar(delete)
+        .bind(&gone)
+        .fetch_all(&mut *tx)
+        .await?;
+    let removed_titles = parents.len() as u64;
+    let mut removed_groups = 0;
+    loop {
+        let mut next: Vec<Uuid> = parents.into_iter().flatten().collect();
+        next.sort_unstable();
+        next.dedup();
+        if next.is_empty() {
+            break;
+        }
+        parents = sqlx::query_scalar(delete)
+            .bind(&next)
+            .fetch_all(&mut *tx)
+            .await?;
+        removed_groups += parents.len() as u64;
+    }
+    crate::http::notify_catalog_reset(&mut tx, id).await?;
+    audit(&mut tx, &actor, "library.missing_removed", id).await?;
+    tx.commit().await?;
+    Ok(Json(MissingRemoved {
+        removed_files,
+        kept_files,
+        removed_titles,
+        kept_titles: gone.len() as u64 - removed_titles,
+        removed_groups,
+    }))
 }
 
 #[derive(Default, Deserialize, JsonSchema)]

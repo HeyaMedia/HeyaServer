@@ -228,9 +228,60 @@ async fn run(real: bool) {
     if real {
         analyze(&check, &music, &first).await;
     } else {
+        analysis_controls(&check).await;
         queue_capacity(&check, &first).await;
     }
     running.stop().await;
+}
+
+/// The settings, model list and coverage that administrators control. No
+/// worker runs here, so the download job stays queued.
+async fn analysis_controls(check: &Check<'_>) {
+    let path = "/v1/admin/music-analysis";
+    check.viewer.request(Method::GET, path, None, 403).await;
+    let found = check.admin.get(path).await;
+    assert_eq!(found["tracks_at_once"], 1);
+    let models = rows(&found["models"]);
+    assert_eq!(models.len(), 13);
+    assert!(models.iter().all(|model| model["installed"] == false));
+    let libraries = rows(&found["libraries"]);
+    assert_eq!(libraries.len(), 2);
+    assert_eq!(
+        (&libraries[0]["name"], &libraries[0]["tracks"]),
+        (&json!("music"), &json!(4))
+    );
+    assert_eq!(libraries[0]["with_text_embedding"], 0);
+    for tracks in [0, 9] {
+        check
+            .admin
+            .request(
+                Method::PUT,
+                path,
+                Some(&json!({"tracks_at_once":tracks})),
+                400,
+            )
+            .await;
+    }
+    check
+        .admin
+        .request(Method::PUT, path, Some(&json!({"tracks_at_once":3})), 204)
+        .await;
+    assert_eq!(check.admin.get(path).await["tracks_at_once"], 3);
+    let models = format!("{path}/models");
+    let first = check.admin.request(Method::POST, &models, None, 202).await;
+    assert_eq!(first["missing"], 13);
+    let second = check.admin.request(Method::POST, &models, None, 202).await;
+    assert_eq!(first["job_id"], second["job_id"]);
+    // The download must not count as analysis work, and it leaves the queue here.
+    let job = format!("/v1/admin/jobs/{}", first["job_id"]);
+    check
+        .admin
+        .request(Method::POST, &job, Some(&json!({"action":"cancel"})), 200)
+        .await;
+    check
+        .admin
+        .request(Method::PUT, path, Some(&json!({"tracks_at_once":1})), 204)
+        .await;
 }
 
 async fn cancel(api: &Api<'_>, job: &Value) {

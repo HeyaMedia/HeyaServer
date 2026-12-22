@@ -672,6 +672,11 @@ pub(super) fn check_direct_state(id: Uuid, subtitle_stamp: Option<&str>) -> Resu
     live::require(id)?.check_subtitle_stamp(subtitle_stamp)
 }
 
+/// Streams that clients are reading now.
+pub(super) fn active() -> u32 {
+    live::active()
+}
+
 pub(super) fn record_direct_bytes(id: Uuid, bytes: i64) {
     if let Some(runtime) = live::get(id) {
         runtime.record(|stats| stats.delivered_bytes = stats.delivered_bytes.saturating_add(bytes));
@@ -948,6 +953,15 @@ struct Playback {
     id: Uuid,
     file_id: Uuid,
     title: Option<String>,
+    /// The title that plays, when the file belongs to one.
+    entity_id: Option<Uuid>,
+    entity_kind: Option<String>,
+    /// The series, or the artist, of the title.
+    parent_title: Option<String>,
+    /// The entity with the poster or cover: the series, the album or the title.
+    art_id: Option<Uuid>,
+    /// Where the account last reported to be in the title.
+    position_ms: Option<i64>,
     client_name: Option<String>,
     username: String,
     created_at: crate::Timestamp,
@@ -969,6 +983,11 @@ async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>
         id: Uuid,
         file_id: Uuid,
         title: Option<String>,
+        entity_id: Option<Uuid>,
+        entity_kind: Option<String>,
+        parent_title: Option<String>,
+        art_id: Option<Uuid>,
+        position_ms: Option<i64>,
         client_name: Option<String>,
         username: String,
         created_at: crate::Timestamp,
@@ -977,11 +996,20 @@ async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>
     }
     let rows: Vec<Row> = sqlx::query_as(files::active_ticket!(
         "SELECT p.id,p.file_id,a.username,s.device_name AS client_name,p.created_at,p.last_read_at,p.expires_at,
-            (SELECT e.display_title FROM entity_files link JOIN entities e ON e.id=link.entity_id
+            item.title,item.entity_id,item.entity_kind,item.parent_title,item.art_id,
+            (SELECT h.position FROM entity_progress h WHERE h.account_id=p.account_id
+               AND h.entity_id=item.entity_id AND h.position_unit='ms') AS position_ms",
+        "AND p.container IS NOT NULL ORDER BY p.created_at DESC LIMIT 200",
+        "LEFT JOIN LATERAL (SELECT e.display_title AS title,e.id AS entity_id,e.kind AS entity_kind,
+                CASE WHEN e.kind IN ('episode','track') THEN coalesce(top.display_title,up.display_title)
+                     ELSE up.display_title END AS parent_title,
+                CASE WHEN e.kind='episode' THEN coalesce(top.id,up.id,e.id)
+                     ELSE coalesce(up.id,e.id) END AS art_id
+             FROM entity_files link JOIN entities e ON e.id=link.entity_id
+             LEFT JOIN entities up ON up.id=e.parent_id LEFT JOIN entities top ON top.id=up.parent_id
              WHERE link.file_id=f.id AND e.library_id=l.id AND e.available
                AND (p.entity_id IS NULL OR e.id=p.entity_id)
-             ORDER BY link.part_number,e.id LIMIT 1) AS title",
-        "AND p.container IS NOT NULL ORDER BY p.created_at DESC LIMIT 200"
+             ORDER BY link.part_number,e.id LIMIT 1) item ON true"
     )).fetch_all(&pool).await?;
     let entries = rows
         .into_iter()
@@ -996,6 +1024,11 @@ async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>
                 id: row.id,
                 file_id: row.file_id,
                 title: row.title,
+                entity_id: row.entity_id,
+                entity_kind: row.entity_kind,
+                parent_title: row.parent_title,
+                art_id: row.art_id,
+                position_ms: row.position_ms,
                 client_name: row.client_name,
                 username: row.username,
                 created_at: row.created_at,

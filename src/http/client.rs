@@ -141,6 +141,16 @@ pub fn routes() -> ApiRouter<PgPool> {
             .summary("Identify the signed-in user and server role").response::<200,Json<Profile>>()))
         .api_route("/v1/sessions/current",delete_with(logout,|op|protected(op).id("logout").tag("Sessions")
             .summary("Revoke this session and its file tickets").response::<204,()>()))
+        .api_route("/v1/sessions/others",delete_with(sign_out_others,|op|protected(op).id("signOutOtherSessions").tag("Sessions")
+            .summary("Revoke every other session of this account and their file tickets").response::<200,Json<SignedOut>>()))
+        .api_route("/v1/account/password",put_with(change_password,|op|{
+            use super::admin::errors;
+            let op=errors::<400>(protected(op),&["invalid_input"]);
+            let op=errors::<403>(op,&["wrong_password"]);
+            let op=errors::<429>(op,&["busy"]);
+            errors::<503>(op,&["service_unavailable"]).id("changeOwnPassword").tag("Sessions")
+                .summary("Change your own password and end your other sessions").response::<204,()>()
+        }))
         .api_route("/v1/libraries",get_with(libraries,|op|protected(op).id("libraries").tag("Library")
             .summary("List libraries this user can read").response::<200,Json<Vec<Library>>>()))
         .api_route("/v1/items",get_with(items,|op|protected(op).id("items").tag("Library")
@@ -205,10 +215,7 @@ async fn login(
     State(pool): State<PgPool>,
     Json(input): Json<Credentials>,
 ) -> Result<Json<Login>, ApiError> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let _slot = SLOTS
-        .try_acquire()
-        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
+    let _slot = password_slot()?;
     if input.client_name.as_ref().is_some_and(|s| {
         s.trim() != s || s.is_empty() || s.chars().count() > 80 || s.chars().any(char::is_control)
     }) {
@@ -219,6 +226,73 @@ async fn login(
         .map_err(ApiError::unavailable)?
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "invalid_credentials"))?;
     Ok(Json(Login { token }))
+}
+
+/// Sign-in and password changes share this limit on password checks.
+fn password_slot() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    SLOTS
+        .try_acquire()
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current_password: String,
+    password: String,
+}
+
+async fn change_password(
+    session: Session,
+    State(pool): State<PgPool>,
+    Json(input): Json<PasswordChange>,
+) -> Result<StatusCode, ApiError> {
+    account::validate_new_password(&input.password).map_err(|_| invalid())?;
+    let _slot = password_slot()?;
+    let changed = account::change_password(
+        &pool,
+        session.user,
+        session.id,
+        input.current_password,
+        input.password,
+    )
+    .await
+    .map_err(ApiError::unavailable)?;
+    // Not 401: the session itself is still valid.
+    if !changed {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "wrong_password"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, JsonSchema)]
+struct SignedOut {
+    revoked: i64,
+}
+
+async fn sign_out_others(
+    session: Session,
+    State(pool): State<PgPool>,
+) -> Result<Json<SignedOut>, ApiError> {
+    let mut tx = pool.begin().await?;
+    let revoked = account::revoke(
+        &mut *tx,
+        account::Revoke::Others {
+            user: session.user,
+            keep: session.id,
+        },
+    )
+    .await?;
+    crate::db::audit(
+        &mut tx,
+        Some(session.user),
+        "account.sessions_revoked",
+        session.user,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(SignedOut { revoked }))
 }
 
 async fn logout(session: Session, State(pool): State<PgPool>) -> Result<StatusCode, ApiError> {

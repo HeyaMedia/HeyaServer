@@ -5,7 +5,7 @@ use clap::{
     Parser, Subcommand,
     builder::{Styles, styling::AnsiColor},
 };
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 const STYLES: Styles = Styles::styled()
     .header(AnsiColor::Yellow.on_default().bold())
@@ -109,14 +109,17 @@ impl Cli {
             .with_default_directive(tracing::Level::INFO.into())
             .from_env()?
             .add_directive("ort=error".parse()?);
-        let logger = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(io::stderr);
-        if self.log_json {
-            logger.json().init();
+        let lines = tracing_subscriber::fmt::layer().with_writer(io::stderr);
+        let lines = if self.log_json {
+            lines.json().boxed()
         } else {
-            logger.compact().init();
-        }
+            lines.compact().boxed()
+        };
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(lines)
+            .with(crate::journal::Journal)
+            .init();
         Ok(())
     }
 }

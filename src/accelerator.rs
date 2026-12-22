@@ -5,10 +5,13 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::{process::Command, sync::Semaphore};
+use tokio::{process::Command, sync::watch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -440,10 +443,86 @@ struct State {
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 static CALIBRATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const CAPACITY: usize = 6;
-static SLOTS: Semaphore = Semaphore::const_new(CAPACITY);
+pub const MAX_JOBS: usize = 16;
+pub const DEFAULT_JOBS: usize = 6;
+/// Choose by measurement among every engine.
+pub const AUTO: &str = "auto";
+/// Use the processor for decode and encode.
+pub const SOFTWARE: &str = "software";
+
+static LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_JOBS);
+static PREFERENCE: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(AUTO.into()));
+static ACTIVE: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// Change how many video jobs run at once and which engine they prefer.
+/// Running jobs finish under the values they started with.
+pub fn configure(jobs: usize, engine: &str) {
+    let jobs = jobs.clamp(1, MAX_JOBS);
+    if LIMIT.swap(jobs, Ordering::Relaxed) != jobs {
+        // Wake waiting jobs so they see a higher limit.
+        ACTIVE.send_modify(|_| {});
+    }
+    let mut preference = PREFERENCE.lock().unwrap();
+    if *preference != engine {
+        *preference = engine.into();
+        // Measurements made under another preference lack some pipelines.
+        STATE.lock().unwrap().samples.clear();
+    }
+}
+
+fn preference() -> String {
+    PREFERENCE.lock().unwrap().clone()
+}
+
+/// Whether a pipeline fits the preference. Software always does, so it remains
+/// the fallback when the preferred engine fails.
+fn allowed(preference: &str, decoder: &str, encoder: &str) -> bool {
+    preference == AUTO
+        || [decoder, encoder]
+            .into_iter()
+            .all(|id| matches!(id, "cpu" | "none") || id == preference)
+}
+
+fn hardware(sample: &Measurement) -> bool {
+    sample.decoder != "cpu" || !matches!(sample.encoder.as_str(), "cpu" | "none")
+}
+
+/// Order a preferred engine ahead of software, whatever their speeds.
+fn prefer(preference: &str, samples: &mut Vec<Measurement>) {
+    samples.retain(|m| allowed(preference, &m.decoder, &m.encoder));
+    if preference != AUTO && samples.iter().any(|m| m.usable && hardware(m)) {
+        for sample in samples.iter_mut().filter(|m| !hardware(m)) {
+            sample.elapsed_ms = u64::MAX;
+        }
+    }
+}
+
 pub fn active_jobs() -> i32 {
-    (CAPACITY - SLOTS.available_permits()) as i32
+    *ACTIVE.borrow() as i32
+}
+
+struct Permit;
+impl Permit {
+    async fn acquire() -> Self {
+        let mut changed = ACTIVE.subscribe();
+        loop {
+            let claimed = ACTIVE.send_if_modified(|active| {
+                let free = *active < LIMIT.load(Ordering::Relaxed);
+                *active += usize::from(free);
+                free
+            });
+            if claimed {
+                return Self;
+            }
+            // The sender is static, so the channel stays open.
+            let _ = changed.changed().await;
+        }
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        ACTIVE.send_modify(|active| *active -= 1);
+    }
 }
 
 // A Linux adapter can appear through both CUDA and DRM. CUDA's logical
@@ -520,7 +599,7 @@ mod host {
 
     #[derive(serde::Deserialize, Serialize, Default)]
     struct Table {
-        jobs: [Vec<String>; CAPACITY],
+        jobs: Vec<Vec<String>>,
         failed: Vec<(u64, u64)>,
     }
 
@@ -581,7 +660,11 @@ mod host {
                 .failed
                 .retain(|&(_, until)| until > at && until <= at + 180);
             let mut free = None;
+            let mut held = 0;
             let mut loads = HashMap::new();
+            // Every process looks at all slots, so a lowered limit still
+            // counts the jobs that hold higher ones.
+            table.jobs.resize(MAX_JOBS, Vec::new());
             for (index, resources) in table.jobs.iter_mut().enumerate() {
                 let slot = open(&dir.join(format!("slot-{index}"))).ok()?;
                 match slot.try_lock() {
@@ -592,12 +675,16 @@ mod host {
                         }
                     }
                     Err(std::fs::TryLockError::WouldBlock) => {
+                        held += 1;
                         for resource in resources.iter().take(3) {
                             *loads.entry(resource.clone()).or_default() += 1;
                         }
                     }
                     Err(std::fs::TryLockError::Error(_)) => return None,
                 }
+            }
+            if held >= LIMIT.load(Ordering::Relaxed) {
+                free = None;
             }
             Some(Self {
                 gate,
@@ -923,6 +1010,8 @@ async fn measure(
                 .is_some_and(|d| d.engine == Engine::VideoToolbox)
         });
     }
+    let preference = preference();
+    routes.retain(|route| allowed(&preference, route.decoder(), route.encoder()));
     if routes.len() > 1 {
         routes.swap(0, 1);
     }
@@ -1046,7 +1135,7 @@ pub(crate) async fn run_report(
 /// Keep both global capacity and the selected devices reserved while a
 /// long-running FFmpeg process is streaming to a client.
 pub(crate) struct Lease {
-    _permit: tokio::sync::SemaphorePermit<'static>,
+    _permit: Permit,
     _hold: Reservation,
     workload: String,
     selected: Measurement,
@@ -1115,8 +1204,13 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
     build: impl Fn(&Route, bool) -> Command,
     start: impl Fn(Command) -> F,
 ) -> Result<(T, Measurement, Lease)> {
-    let permit = tokio::time::timeout(Duration::from_secs(3), SLOTS.acquire()).await??;
+    let permit = tokio::time::timeout(Duration::from_secs(3), Permit::acquire()).await?;
     let mut samples = measure(key, encode, hardware_decode, &build).await;
+    let preference = preference();
+    samples.retain(|m| allowed(&preference, &m.decoder, &m.encoder));
+    if samples.is_empty() {
+        samples.push(unmeasured_cpu(encode));
+    }
     // A real short segment can succeed even when a longer CPU benchmark
     // times out. Retain the CPU as a last resort in that case.
     let cpu = |m: &Measurement| m.decoder == "cpu" && matches!(m.encoder.as_str(), "cpu" | "none");
@@ -1124,6 +1218,7 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
         fallback.usable = true;
         fallback.elapsed_ms = u64::MAX;
     }
+    prefer(&preference, &mut samples);
     // Reserve the last attempt for software on multi-adapter systems.
     for retries in 0..3 {
         if retries == 2 {
@@ -1176,6 +1271,45 @@ mod tests {
             route: None,
         }
     }
+    #[test]
+    fn a_preferred_engine_keeps_software_as_the_fallback() {
+        let samples = || {
+            vec![
+                candidate("cpu", 10),
+                candidate("cuda:0", 40),
+                candidate("vaapi:128", 20),
+            ]
+        };
+        let choose = |preference: &str, samples: &mut Vec<Measurement>| {
+            prefer(preference, samples);
+            State::default().choose("hevc", samples).unwrap().0.encoder
+        };
+        assert_eq!(choose(AUTO, &mut samples()), "cpu");
+        assert_eq!(choose(SOFTWARE, &mut samples()), "cpu");
+        let mut preferred = samples();
+        assert_eq!(choose("cuda:0", &mut preferred), "cuda:0");
+        assert_eq!(preferred.len(), 2);
+        preferred.retain(|m| m.decoder != "cuda:0");
+        assert_eq!(choose("cuda:0", &mut preferred), "cpu");
+        assert_eq!(choose("amf:0", &mut samples()), "cpu");
+    }
+
+    #[tokio::test]
+    async fn the_job_limit_applies_to_waiting_jobs() {
+        configure(1, AUTO);
+        let first = Permit::acquire().await;
+        let second = tokio::time::timeout(Duration::from_millis(20), Permit::acquire());
+        assert!(second.await.is_err());
+        let waiting = tokio::spawn(Permit::acquire());
+        configure(2, AUTO);
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(first);
+        configure(DEFAULT_JOBS, AUTO);
+    }
+
     #[test]
     fn three_cards_change_order_with_workload_and_contention() {
         let mut state = State::default();

@@ -308,6 +308,45 @@ pub(crate) async fn tick_in(
     Ok(ids)
 }
 
+/// Queue one database vacuum. `None` while another one waits or runs.
+pub(crate) async fn request_vacuum(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    jobs: &Client,
+) -> Result<Option<i64>> {
+    // Two requests must not both see an empty queue.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('heya.database.vacuum.request',0))")
+        .execute(&mut **tx)
+        .await?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM river_job WHERE kind='maintenance' AND args->>'name'=$1
+           AND state IN ('available','pending','scheduled','retryable','running'))",
+    )
+    .bind(tasks::VACUUM)
+    .fetch_one(&mut **tx)
+    .await?;
+    if active {
+        return Ok(None);
+    }
+    // Not the maintenance queue: it has one worker and also runs the schedules.
+    let job = jobs
+        .insert(Task {
+            name: tasks::VACUUM.into(),
+        })
+        .opts(
+            InsertOpts::default()
+                .with_queue("default")
+                .with_max_attempts(1),
+        )
+        .tx(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO task_runs(job_key,task,manual,started_at) VALUES($1,$2,true,NULL)")
+        .bind(job.id())
+        .bind(tasks::VACUUM)
+        .execute(&mut **tx)
+        .await?;
+    Ok(Some(job.id()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::next;

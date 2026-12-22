@@ -107,6 +107,11 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
     (router, spec)
 }
 
+/// Records host load for administrators until the server stops.
+pub async fn record_load(stop: tokio_util::sync::CancellationToken) {
+    admin::record_load(stop).await;
+}
+
 pub fn router(pool: PgPool) -> Router {
     let (api, spec) = documented();
     let docs = scalar_api_reference::axum::router(

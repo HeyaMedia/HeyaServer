@@ -26,6 +26,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminJobs")
                     .summary("List recent jobs without raw arguments or exception details")
                     .response_with::<200, Json<Vec<Job>>, _>(total_header)
+            })
+            .delete_with(remove_finished, |op| {
+                admin(op, "adminRemoveFinishedJobs")
+                    .summary("Remove completed, cancelled and failed jobs")
+                    .response::<200, Json<Removed>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/jobs/retries",
+            post_with(retry_failed, |op| {
+                admin(op, "adminRetryFailedJobs")
+                    .summary("Retry all failed jobs")
+                    .response::<200, Json<Retried>>()
             }),
         )
         .api_route(
@@ -114,6 +127,149 @@ struct Pause {
     paused: bool,
 }
 
+const QUEUES: [&str; 9] = [
+    "default",
+    "library",
+    "library_processing",
+    "maintenance",
+    "sonic",
+    "markers",
+    "audio_preparation",
+    "video_preparation",
+    "artwork",
+];
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct QueueFilter {
+    /// Limit the action to one queue. Omit for every queue.
+    queue: Option<String>,
+}
+
+impl QueueFilter {
+    fn check(self) -> Result<Option<String>> {
+        if self
+            .queue
+            .as_deref()
+            .is_some_and(|name| !QUEUES.contains(&name))
+        {
+            return Err(invalid());
+        }
+        Ok(self.queue)
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Retried {
+    retried: u32,
+    /// Scheduled tasks, and jobs that an identical waiting or running job replaces.
+    skipped: u32,
+}
+
+async fn retry_failed(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(input): Json<QueueFilter>,
+) -> Result<Json<Retried>> {
+    let queue = input.check()?;
+    let jobs = client(&pool)?;
+    // Failed is River's discarded state. A retryable job already has a next attempt.
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM river_job WHERE state='discarded' AND ($1::text IS NULL OR queue=$1)
+         ORDER BY id",
+    )
+    .bind(&queue)
+    .fetch_all(&pool)
+    .await?;
+    let mut result = Retried {
+        retried: 0,
+        skipped: 0,
+    };
+    // One transaction per job, so that one conflict does not undo the others.
+    for id in ids {
+        let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
+        let kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM river_job WHERE id=$1 AND state='discarded' FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(kind) = kind else { continue };
+        if kind == "maintenance" {
+            result.skipped += 1;
+            continue;
+        }
+        match jobs.jobs().retry(id).tx(&mut tx).await {
+            Ok(_) => {}
+            Err(riverqueue::Error::Database(sqlx::Error::Database(error)))
+                if error.is_unique_violation() =>
+            {
+                result.skipped += 1;
+                continue;
+            }
+            Err(error) => return Err(ApiError::unavailable(error)),
+        }
+        if kind == "library_scan" {
+            release_scan_run(&mut tx, id).await?;
+        }
+        tx.commit().await.map_err(ApiError::unavailable)?;
+        result.retried += 1;
+    }
+    let mut tx = pool.begin().await?;
+    audit(&mut tx, &actor, "job.all_retried", result.retried).await?;
+    tx.commit().await?;
+    Ok(Json(result))
+}
+
+// River reuses the job ID. Only an explicit retry may release the previous
+// attempt's key so redelivery alone cannot rerun a scan.
+async fn release_scan_run(conn: &mut PgConnection, id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE task_runs SET job_key=NULL,
+            finished_at=coalesce(finished_at,clock_timestamp()),
+            outcome=coalesce(outcome,'interrupted')
+         WHERE task='library_scan' AND job_key=$1",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "RemovedJobs")]
+struct Removed {
+    removed: u64,
+}
+
+async fn remove_finished(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Query(input): Query<QueueFilter>,
+) -> Result<Json<Removed>> {
+    let queue = input.check()?;
+    let mut tx = pool.begin().await?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "DELETE FROM river_job WHERE state IN ('completed','cancelled','discarded')
+           AND ($1::text IS NULL OR queue=$1) RETURNING id",
+    )
+    .bind(&queue)
+    .fetch_all(&mut *tx)
+    .await?;
+    // A run can outlive its worker. Close it while the outcome is still known.
+    sqlx::query(
+        "UPDATE task_runs SET finished_at=clock_timestamp(),outcome='interrupted'
+         WHERE job_key=ANY($1) AND finished_at IS NULL",
+    )
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await?;
+    let removed = ids.len() as u64;
+    audit(&mut tx, &actor, "job.finished_removed", removed).await?;
+    tx.commit().await?;
+    Ok(Json(Removed { removed }))
+}
+
 fn client(pool: &PgPool) -> Result<Client> {
     Client::builder(pool.clone())
         .build()
@@ -126,18 +282,7 @@ async fn pause(
     Path(Named { name }): Path<Named>,
     Json(input): Json<Pause>,
 ) -> Result<StatusCode> {
-    if !matches!(
-        name.as_str(),
-        "default"
-            | "library"
-            | "library_processing"
-            | "maintenance"
-            | "sonic"
-            | "markers"
-            | "audio_preparation"
-            | "video_preparation"
-            | "artwork"
-    ) {
+    if !QUEUES.contains(&name.as_str()) {
         return Err(hidden());
     }
     let jobs = client(&pool)?;
@@ -305,17 +450,7 @@ async fn job(
                 .await
                 .map_err(ApiError::unavailable)?;
             if kind == "library_scan" {
-                // River reuses the job ID. Only an explicit retry may release the
-                // previous attempt's key so redelivery alone cannot rerun a scan.
-                sqlx::query(
-                    "UPDATE task_runs SET job_key=NULL,
-                        finished_at=coalesce(finished_at,clock_timestamp()),
-                        outcome=coalesce(outcome,'interrupted')
-                     WHERE task='library_scan' AND job_key=$1",
-                )
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+                release_scan_run(&mut tx, id).await?;
             }
             (job, "job.retried")
         }

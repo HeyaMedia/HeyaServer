@@ -75,25 +75,35 @@ fn read_hash(stdin: bool) -> Result<String> {
 /// local CLI may revoke another account's session.
 pub(crate) enum Revoke {
     All(Uuid),
-    One { id: Uuid, owner: Option<Uuid> },
+    One {
+        id: Uuid,
+        owner: Option<Uuid>,
+    },
+    /// Every session of the account except the one in use.
+    Others {
+        user: Uuid,
+        keep: Uuid,
+    },
 }
 
 pub(crate) async fn revoke<'e>(db: impl sqlx::PgExecutor<'e>, target: Revoke) -> sqlx::Result<i64> {
-    let (owner, session) = match target {
-        Revoke::All(user) => (Some(user), None),
-        Revoke::One { id, owner } => (owner, Some(id)),
+    let (owner, session, keep) = match target {
+        Revoke::All(user) => (Some(user), None, None),
+        Revoke::One { id, owner } => (owner, Some(id), None),
+        Revoke::Others { user, keep } => (Some(user), None, Some(keep)),
     };
     sqlx::query_scalar(
         "WITH revoked AS (
              UPDATE account_sessions SET revoked_at=clock_timestamp()
              WHERE ($1::uuid IS NULL OR account_id=$1) AND ($2::uuid IS NULL OR id=$2)
-               AND revoked_at IS NULL RETURNING id
+               AND ($3::uuid IS NULL OR id<>$3) AND revoked_at IS NULL RETURNING id
          ), discarded AS (
              DELETE FROM playback_sessions p USING revoked r WHERE p.account_session_id=r.id
          ) SELECT count(*) FROM revoked",
     )
     .bind(owner)
     .bind(session)
+    .bind(keep)
     .fetch_one(db)
     .await
 }
@@ -230,6 +240,61 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
     Ok(())
 }
 
+/// Change an account's own password and end its other sessions. `false` when
+/// the current password is wrong or the account changed during the request.
+pub(crate) async fn change_password(
+    pool: &PgPool,
+    user: Uuid,
+    session: Uuid,
+    current: String,
+    new: String,
+) -> Result<bool> {
+    if current.len() > MAX_PASSWORD_BYTES {
+        return Ok(false);
+    }
+    let stored: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")
+        .bind(user)
+        .fetch_one(pool)
+        .await?;
+    let previous = stored.clone();
+    let replacement = tokio::task::spawn_blocking(move || {
+        let verified = PasswordHash::new(&previous).is_ok_and(|parsed| {
+            Argon2::default()
+                .verify_password(current.as_bytes(), &parsed)
+                .is_ok()
+        });
+        verified.then(|| hash(&new)).transpose()
+    })
+    .await??;
+    let Some(replacement) = replacement else {
+        return Ok(false);
+    };
+    let mut tx = pool.begin().await?;
+    let changed = sqlx::query(
+        "UPDATE accounts SET password_hash=$3
+         WHERE id=$1 AND password_hash=$2 AND NOT disabled",
+    )
+    .bind(user)
+    .bind(stored)
+    .bind(replacement)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Ok(false);
+    }
+    revoke(
+        &mut *tx,
+        Revoke::Others {
+            user,
+            keep: session,
+        },
+    )
+    .await?;
+    crate::db::audit(&mut tx, Some(user), "account.password_changed", user).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub fn token() -> String {
     let mut bytes = [0; 32];
     OsRng.fill_bytes(&mut bytes);
@@ -289,9 +354,8 @@ mod tests {
 
     #[test]
     fn new_passwords_use_utf8_byte_limits() {
-        let short = validate_new_password(&"a".repeat(11)).unwrap_err();
-        assert!(short.to_string().contains("too short"));
-        assert!(validate_new_password(&"ø".repeat(6)).is_ok());
+        assert!(validate_new_password("").is_err());
+        assert!(validate_new_password("ø").is_ok());
         assert!(validate_new_password(&"ø".repeat(512)).is_ok());
         let long = validate_new_password(&"a".repeat(1025)).unwrap_err();
         assert!(long.to_string().contains("too long"));

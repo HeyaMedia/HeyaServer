@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::play_tracks::ffmpeg;
-use super::support::{Api, Postgres, Service, command_output, stdout};
+use super::support::{Api, Postgres, Service, command_output, eventually, stdout};
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap()
@@ -489,6 +489,18 @@ async fn hls(player: &Player<'_>, base: &str, title: &str, profile: Value, actio
         .unwrap();
     assert_eq!(row["client_name"], "Test player");
     assert_eq!(row["title"], title);
+    assert!(row["entity_id"].is_string() && row["entity_kind"].is_string());
+    assert!(row.get("position_ms").is_some());
+    let load = player.owner.get("/v1/admin/load").await;
+    assert!(load.is_array());
+    let storage = player.owner.get("/v1/admin/storage").await;
+    assert!(storage.is_object());
+    let logs = player.owner.get("/v1/admin/logs?limit=5").await;
+    assert!(logs.is_array());
+    player
+        .guest
+        .request(Method::GET, "/v1/admin/logs", None, 401)
+        .await;
     assert!(row["last_segment_kbps"].as_f64().unwrap() > 0.0);
     assert_eq!(row["plan"]["output"]["height"], video["height"]);
     assert!(row["seeks"].as_u64().unwrap() >= 1);
@@ -655,6 +667,182 @@ async fn bitmap(player: &Player<'_>, base: &str) {
         );
     }
     player.stop(&session(&play)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn engine_controls_for_cache_conversions_and_previews() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let media = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.setting("HEYA_VIDEO_CACHE_BYTES", "134217728");
+    for title in ["First (2024)", "Second (2024)"] {
+        ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24",
+                "-t",
+                "12",
+                "-c:v",
+                "libx264",
+                "-y",
+            ],
+            &media.path().join(format!("{title}.mp4")),
+        )
+        .await;
+    }
+    service.cli(&["migrate"]).await;
+    for (name, kind) in [("films", "movies"), ("songs", "music")] {
+        let root = media
+            .path()
+            .join(if kind == "movies" { "" } else { "empty" });
+        fs::create_dir_all(&root).unwrap();
+        service
+            .cli(&["library", "add", name, kind, root.to_str().unwrap()])
+            .await;
+    }
+    service.cli(&["library", "scan", "films"]).await;
+    let owner = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let server = service.start("serve").await;
+    let admin = Api::login(&service, &server, &owner).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    for path in [
+        "/v1/admin/video-cache",
+        "/v1/admin/conversions",
+        "/v1/admin/previews",
+    ] {
+        viewer.request(Method::GET, path, None, 403).await;
+    }
+
+    let cache = "/v1/admin/video-cache";
+    let found = admin.get(cache).await;
+    assert_eq!(found["limit_bytes"], 134_217_728);
+    assert_eq!(found["limit_source"], "environment");
+    for bad in [json!({"limit_bytes":1024}), json!({"limit":1})] {
+        let status = admin.send_status(Method::PUT, cache, Some(&bad)).await;
+        assert!(status == 400 || status == 422, "{status}");
+    }
+    let changed = admin
+        .request(
+            Method::PUT,
+            cache,
+            Some(&json!({"limit_bytes":268_435_456})),
+            200,
+        )
+        .await;
+    assert_eq!(changed["cache"]["limit_source"], "setting");
+    assert_eq!(changed["removed"]["removed_files"], 0);
+
+    let conversions = "/v1/admin/conversions";
+    let found = admin.get(conversions).await;
+    assert_eq!(found["video_jobs"], 6);
+    assert_eq!(found["engine"], "auto");
+    for bad in [
+        json!({}),
+        json!({"video_jobs":0}),
+        json!({"video_jobs":17}),
+        json!({"engine":"cuda:99"}),
+    ] {
+        admin
+            .request(Method::PATCH, conversions, Some(&bad), 400)
+            .await;
+    }
+    let changed = admin
+        .request(
+            Method::PATCH,
+            conversions,
+            Some(&json!({"video_jobs":2,"engine":"software"})),
+            200,
+        )
+        .await;
+    assert_eq!(
+        (&changed["video_jobs"], &changed["engine"]),
+        (&json!(2), &json!("software"))
+    );
+
+    let previews = "/v1/admin/previews";
+    let found = admin.get(previews).await;
+    assert_eq!(found["generation"], "on_demand");
+    assert_eq!(rows(&found["libraries"]).len(), 1);
+    assert_eq!(found["libraries"][0]["eligible"], 2);
+    assert_eq!(found["libraries"][0]["ready"], 0);
+    admin
+        .request(
+            Method::PUT,
+            previews,
+            Some(&json!({"generation":"all"})),
+            204,
+        )
+        .await;
+    assert_eq!(admin.get(previews).await["generation"], "all");
+    let library = text(&found["libraries"][0]["library_id"]);
+    let queue = format!("/v1/admin/libraries/{library}/previews");
+    let queued = admin.request(Method::POST, &queue, None, 202).await;
+    assert_eq!(queued, json!({"queued":2,"already_queued":0}));
+    let again = admin.request(Method::POST, &queue, None, 202).await;
+    assert_eq!(again, json!({"queued":0,"already_queued":2}));
+    let songs: uuid::Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='songs'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    admin
+        .request(
+            Method::POST,
+            &format!("/v1/admin/libraries/{songs}/previews"),
+            None,
+            400,
+        )
+        .await;
+
+    let worker = service.start("worker").await;
+    eventually("queued previews", async || {
+        (admin.get(previews).await["libraries"][0]["ready"] == 2).then_some(())
+    })
+    .await;
+    let filled = admin.get(cache).await;
+    assert!(filled["files"].as_u64().unwrap() >= 2);
+    // A file with an open playback session keeps its cache entries.
+    sqlx::query(
+        "INSERT INTO playback_sessions(account_id,account_session_id,file_id,ticket_hash,file_stamp,mode)
+         SELECT s.account_id,s.id,f.id,sha256(f.id::text::bytea),f.content_stamp,'direct'
+         FROM library_files f, (SELECT id,account_id FROM account_sessions LIMIT 1) s
+         WHERE f.class='primary' AND f.path LIKE 'First%'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let cleared = admin.request(Method::DELETE, cache, None, 200).await;
+    assert!(cleared["removed_files"].as_u64().unwrap() >= 1);
+    assert!(cleared["kept_files"].as_u64().unwrap() >= 1);
+    assert_eq!(admin.get(cache).await["files"], cleared["kept_files"]);
+    assert_eq!(admin.get(previews).await["libraries"][0]["ready"], 1);
+    let reset = admin
+        .request(Method::PUT, cache, Some(&json!({"limit_bytes":null})), 200)
+        .await;
+    assert_eq!(reset["cache"]["limit_source"], "environment");
+
+    let audited: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT action FROM audit_log ORDER BY action")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    for action in [
+        "conversions.configured",
+        "previews.configured",
+        "previews.queued",
+        "video_cache.cleared",
+        "video_cache.configured",
+    ] {
+        assert!(audited.iter().any(|row| row == action), "{action}");
+    }
+    worker.stop().await;
+    server.stop().await;
 }
 
 #[tokio::test]

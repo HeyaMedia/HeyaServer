@@ -720,7 +720,7 @@ pub(super) fn bootstrap_churn(error: &anyhow::Error) -> bool {
 
 const ROOT_IDENTITY_KEY: &str = "scan_root_identity";
 
-pub(super) async fn check_root_identity(
+pub(crate) async fn check_root_identity(
     conn: &mut sqlx::PgConnection,
     path_id: uuid::Uuid,
     stable: &str,

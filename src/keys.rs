@@ -66,6 +66,10 @@ pub(crate) enum ValueKind {
     ShareType,
     CredentialScheme,
     Secret,
+    VideoCacheBytes,
+    VideoJobs,
+    VideoEngine,
+    SonicTracks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +93,11 @@ impl<'name> Key<'name> {
             (Server, "scan_enabled" | "cleanup_enabled" | "metadata_enabled" | "sonic_enabled") => {
                 Bool
             }
+            (Server, "video_cache_bytes") => VideoCacheBytes,
+            (Server, "video_jobs") => VideoJobs,
+            (Server, "video_engine") => VideoEngine,
+            (Server, "video_prepare") => Choice(&["on_demand", "all"]),
+            (Server, "sonic_tracks") => SonicTracks,
             (Account, name) => account_kind(name).ok_or(unknown)?,
             (
                 Library,
@@ -564,6 +573,21 @@ impl ValueKind {
                 _ => return None,
             }),
             Self::Secret => (!raw.trim().is_empty()).then_some(ParsedValue::Secret)?,
+            // 64 MiB holds the largest preview sheet twice. The limit is 16 TiB.
+            Self::VideoCacheBytes => {
+                Unsigned(positive_integer(raw, 16 << 40).filter(|bytes| *bytes >= 64 << 20)?)
+            }
+            Self::VideoJobs => Unsigned(positive_integer(raw, 16)?),
+            // `auto`, `software` or a device ID such as `cuda:0`.
+            Self::VideoEngine => Text(
+                (!raw.is_empty()
+                    && raw.len() <= 40
+                    && raw.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b':'
+                    }))
+                .then_some(raw)?,
+            ),
+            Self::SonicTracks => Unsigned(positive_integer(raw, 8)?),
         })
     }
 }

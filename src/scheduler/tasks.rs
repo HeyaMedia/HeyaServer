@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use riverqueue::{Job, WorkContext, WorkOutcome, Worker};
-use sqlx::PgPool;
+use riverqueue::{Job, WorkContext, WorkOutcome, Worker, WorkerTimeout};
+use sqlx::{Connection, PgPool};
 
 use super::Task;
 
@@ -10,6 +10,11 @@ pub struct Maintenance(pub PgPool);
 
 impl Worker<Task> for Maintenance {
     type Error = anyhow::Error;
+
+    fn timeout(&self, job: &Job<Task>) -> WorkerTimeout {
+        // Leave the task's own limit room to record the outcome.
+        WorkerTimeout::After(limit(&job.args.name) + Duration::from_secs(20))
+    }
 
     async fn work(&self, ctx: WorkContext, job: Job<Task>) -> Result<WorkOutcome> {
         let pool = &self.0;
@@ -28,7 +33,7 @@ impl Worker<Task> for Maintenance {
 
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => None,
-            result = tokio::time::timeout(Duration::from_secs(10), execute(pool, name)) => Some(result),
+            result = tokio::time::timeout(limit(name), execute(pool, name)) => Some(result),
         };
         let (outcome, affected, delivery) = match result {
             Some(Ok(Ok(n))) => ("completed", Some(n), WorkOutcome::Complete),
@@ -51,8 +56,58 @@ impl Worker<Task> for Maintenance {
     }
 }
 
+/// The one-off task behind the database vacuum action. It has no schedule.
+pub(super) const VACUUM: &str = "vacuum";
+
+fn limit(name: &str) -> Duration {
+    Duration::from_secs(if name == VACUUM { 6 * 3600 } else { 10 })
+}
+
+/// Stops the server side of a statement whose future is dropped.
+struct CancelOnDrop(Option<(PgPool, i32)>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some((pool, backend)) = self.0.take() {
+            tokio::spawn(async move {
+                let _ = sqlx::query("SELECT pg_cancel_backend($1)")
+                    .bind(backend)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+    }
+}
+
+async fn vacuum(pool: &PgPool) -> Result<i64> {
+    // VACUUM cannot run in a transaction. Keep it off the pool: the settings
+    // and the lock end when this connection closes.
+    let mut conn = pool.acquire().await?.detach();
+    let locked: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtextextended('heya.database.vacuum',0))",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    if !locked {
+        bail!("another vacuum is running");
+    }
+    sqlx::query("SET statement_timeout=0")
+        .execute(&mut conn)
+        .await?;
+    let backend = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut conn)
+        .await?;
+    let mut guard = CancelOnDrop(Some((pool.clone(), backend)));
+    let result = sqlx::raw_sql("VACUUM (ANALYZE)").execute(&mut conn).await;
+    guard.0 = None;
+    result?;
+    conn.close().await?;
+    Ok(0)
+}
+
 async fn execute(pool: &PgPool, name: &str) -> Result<i64> {
     match name {
+        VACUUM => vacuum(pool).await,
         "metadata_refresh" => {
             let mut conn = pool.acquire().await?;
             crate::metadata::recheck(&mut conn, crate::metadata::Recheck::Scheduled)

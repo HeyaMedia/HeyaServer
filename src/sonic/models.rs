@@ -71,6 +71,82 @@ pub fn verified(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// One pinned model file and whether this server has it.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Model {
+    name: String,
+    purpose: &'static str,
+    /// The file is present and matches its pinned checksum.
+    pub installed: bool,
+    /// The size on disk when installed. Otherwise the download size.
+    size_bytes: u64,
+    /// False when `size_bytes` is only an upper bound for the download.
+    size_exact: bool,
+}
+
+fn purpose(name: &str) -> &'static str {
+    match name {
+        AUDIO => "Describes how a track sounds, for search by description",
+        TEXT => "Reads search descriptions",
+        TOKENIZER => "Splits search descriptions into words",
+        BASE => "Finds music styles and similar tracks",
+        "danceability" => "Scores how danceable a track is",
+        "voice_instrumental" => "Tells vocal tracks from instrumentals",
+        "mood_acoustic" => "Scores an acoustic mood",
+        "mood_aggressive" => "Scores an aggressive mood",
+        "mood_electronic" => "Scores an electronic mood",
+        "mood_happy" => "Scores a happy mood",
+        "mood_party" => "Scores a party mood",
+        "mood_relaxed" => "Scores a relaxed mood",
+        "mood_sad" => "Scores a sad mood",
+        _ => "Scores a track feature",
+    }
+}
+
+/// Hash a file once for each size and modification time.
+fn installed(dir: &Path, name: &str) -> Option<u64> {
+    type Seen = BTreeMap<PathBuf, (u64, std::time::SystemTime, bool)>;
+    static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(BTreeMap::new());
+    let dest = path(dir, name);
+    let meta = std::fs::metadata(&dest).ok()?;
+    let (size, modified) = (meta.len(), meta.modified().ok()?);
+    let seen = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&dest)
+        .filter(|seen| (seen.0, seen.1) == (size, modified))
+        .map(|seen| seen.2);
+    let good = seen.unwrap_or_else(|| {
+        let good = verified(dir, name).is_ok();
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dest, (size, modified, good));
+        good
+    });
+    good.then_some(size)
+}
+
+fn list(dir: &Path) -> Vec<Model> {
+    manifest()
+        .into_keys()
+        .map(|name| {
+            let found = installed(dir, &name);
+            Model {
+                purpose: purpose(&name),
+                installed: found.is_some(),
+                size_bytes: found.unwrap_or(source(&name).1 as u64),
+                size_exact: found.is_some() || name.starts_with("clap/"),
+                name,
+            }
+        })
+        .collect()
+}
+
+pub async fn inventory() -> Result<Vec<Model>> {
+    let dir = directory()?;
+    Ok(tokio::task::spawn_blocking(move || list(&dir)).await?)
+}
+
 pub async fn prepare() -> Result<PathBuf> {
     prepare_for(true).await
 }
@@ -120,4 +196,25 @@ pub async fn prepare_for(discogs: bool) -> Result<PathBuf> {
         }
     }
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_every_pinned_model_and_rejects_a_wrong_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(path(dir.path(), BASE), b"not the model").unwrap();
+        let found = list(dir.path());
+        assert_eq!(found.len(), manifest().len());
+        assert!(found.iter().all(|model| !model.installed));
+        assert!(
+            found
+                .iter()
+                .all(|model| model.purpose != "Scores a track feature")
+        );
+        let text = found.iter().find(|model| model.name == TEXT).unwrap();
+        assert_eq!((text.size_bytes, text.size_exact), (501_513_769, true));
+    }
 }

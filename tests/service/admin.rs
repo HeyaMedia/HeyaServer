@@ -1113,3 +1113,266 @@ async fn paging(admin: &Admin<'_>, library: &str) {
         .await;
     admin.send("scans?limit=abc", Method::GET, None, 400).await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn library_upkeep_jobs_database_and_own_password() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let workers = Service::new(url.clone());
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let credentials = service.create_account("owner", true).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &credentials).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap().join("Films");
+    fs::create_dir(&folder).unwrap();
+    for name in ["Alpha (2001).mkv", "Beta (2002).mkv", "Gamma (2003).mkv"] {
+        fs::write(folder.join(name), name).unwrap();
+    }
+    let library = api
+        .request(
+            Method::POST,
+            "/v1/admin/libraries",
+            Some(&json!({"name":"films","kind":"movies",
+                "paths":[{"storage":"local","path":folder}]})),
+            201,
+        )
+        .await["id"]
+        .take();
+    let library = text(&library).to_owned();
+    let base = format!("/v1/admin/libraries/{library}");
+
+    // A library with only SMB paths cannot be watched.
+    let network: Uuid = sqlx::query_scalar(
+        "INSERT INTO libraries(name,kind) VALUES('network','movies') RETURNING id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH path AS (INSERT INTO library_paths(library_id,path) VALUES($1,'') RETURNING id)
+         INSERT INTO libraries_config(library_id,library_path_id,key,value)
+         SELECT $1,path.id,c.key,c.value FROM path,
+             (VALUES('share_type','smb'),('smb_host','nas.invalid'),('smb_share','media')) c(key,value)",
+    )
+    .bind(network)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(watch_state(&api, "network").await["state"], "unsupported");
+    let refused = api
+        .request(
+            Method::PATCH,
+            &format!("/v1/admin/libraries/{network}"),
+            Some(&json!({"watch":true})),
+            409,
+        )
+        .await;
+    assert_eq!(refused["code"], "network_watch_unsupported");
+
+    // The watcher runs in another process and its state reaches the server.
+    let worker = workers.start("worker").await;
+    assert_eq!(watch_state(&api, "films").await["state"], "off");
+    api.request(Method::PATCH, &base, Some(&json!({"watch":true})), 204)
+        .await;
+    let wait_for = async |state: &str| {
+        eventually(&format!("watch state {state}"), async || {
+            let current = watch_state(&api, "films").await;
+            (current["state"] == state).then_some(current)
+        })
+        .await
+    };
+    wait_for("watching").await;
+    eventually("watch scan", async || {
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM river_job WHERE kind='library_scan'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        (count > 0).then_some(())
+    })
+    .await;
+    let away = folder.with_extension("away");
+    fs::rename(&folder, &away).unwrap();
+    assert_eq!(wait_for("failed").await["reason"], "folder_unavailable");
+    fs::rename(&away, &folder).unwrap();
+    wait_for("watching").await;
+    api.request(Method::PATCH, &base, Some(&json!({"watch":false})), 204)
+        .await;
+    wait_for("off").await;
+
+    let scan = async || {
+        let job = api
+            .request(
+                Method::POST,
+                &format!("{base}/scans"),
+                Some(&json!({})),
+                202,
+            )
+            .await["job_id"]
+            .as_i64()
+            .unwrap();
+        eventually("scan completion", async || {
+            let state: String = sqlx::query_scalar("SELECT state::text FROM river_job WHERE id=$1")
+                .bind(job)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            (state == "completed").then_some(())
+        })
+        .await;
+    };
+    scan().await;
+    eventually("indexed titles", async || {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM entities")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        (count == 3).then_some(())
+    })
+    .await;
+    let watched: Uuid = sqlx::query_scalar(
+        "INSERT INTO entity_progress(account_id,entity_id,position,position_unit)
+         SELECT a.id,e.id,500,'ms' FROM accounts a,entities e
+         WHERE a.username='owner' AND e.title='Alpha' RETURNING entity_id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    fs::remove_file(folder.join("Alpha (2001).mkv")).unwrap();
+    fs::remove_file(folder.join("Beta (2002).mkv")).unwrap();
+    scan().await;
+    let missing = format!("{base}/missing");
+    let found = api.get(&missing).await;
+    assert_eq!(found["files"], 2);
+    assert_eq!(found["titles"], 2);
+    assert_eq!(found["kept_titles"], 1);
+    assert!(found["since"].is_string());
+
+    // An unplugged disk leaves no folder, or an empty mount point.
+    fs::rename(&folder, &away).unwrap();
+    let refused = api.request(Method::DELETE, &missing, None, 409).await;
+    assert_eq!(refused["code"], "library_folder_unavailable");
+    fs::create_dir(&folder).unwrap();
+    let refused = api.request(Method::DELETE, &missing, None, 409).await;
+    assert_eq!(refused["code"], "library_folder_unavailable");
+    fs::remove_dir(&folder).unwrap();
+    fs::rename(&away, &folder).unwrap();
+    assert_eq!(api.get(&missing).await["files"], 2);
+
+    let removed = api.request(Method::DELETE, &missing, None, 200).await;
+    assert_eq!(removed["removed_files"], 2);
+    assert_eq!(removed["kept_files"], 0);
+    assert_eq!(removed["removed_titles"], 1);
+    assert_eq!(removed["kept_titles"], 1);
+    assert_eq!(api.get(&missing).await["files"], 0);
+    let progress: i64 =
+        sqlx::query_scalar("SELECT position FROM entity_progress WHERE entity_id=$1")
+            .bind(watched)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(progress, 500);
+    worker.stop().await;
+
+    let queued = api
+        .request(Method::POST, "/v1/admin/scans", None, 202)
+        .await;
+    assert_eq!(queued["job_ids"].as_array().unwrap().len(), 2);
+    let cancelled = api
+        .request(Method::DELETE, "/v1/admin/scans", None, 200)
+        .await;
+    assert_eq!(cancelled["cancelled"], 2);
+    assert_eq!(cancelled["stopping"], 0);
+
+    sqlx::query("UPDATE river_job SET state='discarded' WHERE id=$1")
+        .bind(queued["job_ids"][0].as_i64().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let retries = "/v1/admin/jobs/retries";
+    let other = api
+        .request(Method::POST, retries, Some(&json!({"queue":"sonic"})), 200)
+        .await;
+    assert_eq!(other["retried"], 0);
+    let retried = api
+        .request(Method::POST, retries, Some(&json!({})), 200)
+        .await;
+    assert_eq!(retried["retried"], 1);
+    api.request(Method::DELETE, "/v1/admin/jobs?queue=unknown", None, 400)
+        .await;
+    let removed = api
+        .request(Method::DELETE, "/v1/admin/jobs?queue=library", None, 200)
+        .await;
+    assert!(removed["removed"].as_u64().unwrap() >= 1);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM river_job WHERE queue='library'
+           AND state IN ('completed','cancelled','discarded')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(kept, 0);
+
+    let report = api.get("/v1/admin/database").await;
+    assert!(!report["tables"].as_array().unwrap().is_empty());
+    assert!(report["vacuum"].is_null());
+    let vacuum = "/v1/admin/database/vacuum";
+    api.request(Method::POST, vacuum, None, 202).await;
+    let refused = api.request(Method::POST, vacuum, None, 409).await;
+    assert_eq!(refused["code"], "vacuum_running");
+    let worker = workers.start("worker").await;
+    eventually("vacuum completion", async || {
+        (api.get("/v1/admin/database").await["vacuum"]["state"] == "completed").then_some(())
+    })
+    .await;
+    worker.stop().await;
+
+    let second = Api::login(&service, &server, &credentials).await;
+    let password = "/v1/account/password";
+    let replacement = Uuid::new_v4().simple().to_string();
+    let refused = api
+        .request(
+            Method::PUT,
+            password,
+            Some(&json!({"current_password":"wrong","password":replacement})),
+            403,
+        )
+        .await;
+    assert_eq!(refused["code"], "wrong_password");
+    api.request(
+        Method::PUT,
+        password,
+        Some(&json!({"current_password":credentials["password"],"password":replacement})),
+        204,
+    )
+    .await;
+    api.get("/v1/sessions/current").await;
+    second
+        .request(Method::GET, "/v1/sessions/current", None, 401)
+        .await;
+    let login = json!({"username":"owner","password":replacement});
+    let third = Api::login(&service, &server, &login).await;
+    let signed_out = api
+        .request(Method::DELETE, "/v1/sessions/others", None, 200)
+        .await;
+    assert_eq!(signed_out["revoked"], 1);
+    third
+        .request(Method::GET, "/v1/sessions/current", None, 401)
+        .await;
+    api.get("/v1/sessions/current").await;
+    server.stop().await;
+}
+
+async fn watch_state(api: &Api<'_>, name: &str) -> Value {
+    let libraries = api.get("/v1/admin/libraries").await;
+    let library = libraries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|library| library["name"] == name);
+    library.unwrap()["watch_status"].clone()
+}

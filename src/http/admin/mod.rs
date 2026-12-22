@@ -2,9 +2,12 @@
 //! an ordinary session first and checks the account's current role.
 mod accounts;
 mod dashboard;
+mod database;
+mod engine;
 mod libraries;
 mod metadata;
 mod operations;
+mod system;
 
 use aide::{
     OperationInput,
@@ -29,6 +32,8 @@ use super::{
     ApiError, Problem,
     client::{Identity, Session, hidden},
 };
+
+pub(super) use system::record_load;
 
 type Result<T> = std::result::Result<T, ApiError>;
 pub(super) struct Admin(pub Session);
@@ -92,6 +97,18 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminLibraries"
             | "adminPlayback"
             | "adminSonic"
+            | "adminLoad"
+            | "adminStorage"
+            | "adminScanAllLibraries"
+            | "adminCancelScans"
+            | "adminDatabase"
+            | "adminVacuumDatabase"
+            | "adminVideoCache"
+            | "adminClearVideoCache"
+            | "adminConversions"
+            | "adminPreviews"
+            | "adminMusicAnalysis"
+            | "adminDownloadModels"
     ) {
         op = errors::<400>(
             op,
@@ -128,6 +145,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminQueueSonic"
             | "adminStopPlayback"
             | "adminLibraryIssues"
+            | "adminMissingFiles"
+            | "adminRemoveMissingFiles"
     ) {
         op = errors::<404>(op, &["not_found"]);
     }
@@ -153,6 +172,12 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
         "adminRetryLookup" => &["not_retryable", "enrichment_disabled"],
         "adminSelectLookup" => &["invalid_candidate", "enrichment_disabled"],
         "adminRunTask" => &["task_active"],
+        "adminRemoveMissingFiles" => &[
+            "scan_active",
+            "library_folder_unavailable",
+            "library_folder_empty",
+        ],
+        "adminVacuumDatabase" => &["vacuum_running"],
         "adminJobAction" => &["run_schedule_again", "not_retryable", "job_finalized"],
         _ => &[],
     };
@@ -198,10 +223,13 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .merge(dashboard::routes())
+        .merge(database::routes())
+        .merge(engine::routes())
         .merge(accounts::routes())
         .merge(libraries::routes())
         .merge(operations::routes())
         .merge(metadata::routes())
+        .merge(system::routes())
 }
 
 async fn hardware(_: Admin) -> Json<crate::accelerator::Diagnostics> {

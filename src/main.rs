@@ -5,6 +5,7 @@ mod db;
 mod diagnostics;
 mod http;
 mod jobs;
+mod journal;
 mod keys;
 mod library;
 mod metadata;
@@ -120,8 +121,15 @@ async fn run(pool: &PgPool, listen: Option<SocketAddr>, worker: bool, cron: bool
         let socket = tokio::net::TcpListener::bind(listen)
             .await
             .context("bind HTTP listener")?;
+        // A process without a worker still needs the stored engine settings.
+        jobs::settings::follow(pool);
         let app = http::router(pool.clone());
         let done = stop.clone().cancelled_owned();
+        let load = http::record_load(stop.clone());
+        tasks.spawn(async move {
+            load.await;
+            Ok(())
+        });
         tracing::info!(address = %socket.local_addr()?, version = VERSION, "serving {TITLE}");
         tasks.spawn(async move {
             axum::serve(socket, app)

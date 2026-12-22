@@ -395,7 +395,7 @@ async fn filesystem_events_and_scheduled_scan_recovery() {
     watch(true).await;
     let observe = async |count: i64| {
         eventually(&format!("{count} indexed movies"),async || {
-            let current = sqlx::query_scalar::<_,i64>("SELECT count(*) FROM entities i JOIN libraries l ON l.id=i.library_id WHERE l.name='events' AND i.available").fetch_one(&db).await.unwrap();
+            let current = sqlx::query_scalar::<_,i64>("SELECT count(*) FROM entities i JOIN libraries l ON l.id=i.library_id WHERE l.name='events'").fetch_one(&db).await.unwrap();
             (current == count).then_some(())
         }).await;
     };

@@ -2,7 +2,10 @@
 //! their results. Neither a scan nor a playback request waits for the queue.
 pub(super) mod artwork;
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, ensure};
 use riverqueue::{
@@ -187,9 +190,7 @@ impl Task {
             ).bind(after).bind(library).bind(item).bind(limit).fetch_all(pool).await?);
         }
         let video = matches!(self, Self::Keyframes | Self::Trickplay);
-        let remote = library.is_some()
-            || !video
-            || std::env::var("HEYA_VIDEO_PREPARE").as_deref() == Ok("all");
+        let remote = library.is_some() || !video || super::settings::prepare_all();
         Ok(sqlx::query_as(
             "SELECT candidate.* FROM libraries l JOIN libraries_config c ON c.library_id=l.id
                AND c.key='share_type' AND c.library_path_id IS NOT NULL
@@ -228,6 +229,8 @@ impl Task {
 /// A played file gets both indexes even on a remote library. Hand the work
 /// to River after the ticket commits without delaying the response.
 pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
+    // A server without a worker reads the engine settings from here on.
+    super::settings::follow(pool);
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let Ok(slot) = SLOTS.try_acquire() else {
         return;
@@ -262,6 +265,95 @@ pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
             tracing::warn!(file_id=%id, "could not queue playback indexes");
         }
     });
+}
+
+/// Preview pictures of one video library.
+#[derive(Default)]
+pub(crate) struct Previews {
+    pub ready: u64,
+    pub eligible: u64,
+    /// Eligible files without pictures.
+    missing: Vec<Target>,
+}
+
+/// The same files that the trickplay task accepts.
+pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
+    let mut result = Previews::default();
+    let mut selection = Selection {
+        library: Some(library),
+        ..Selection::default()
+    };
+    loop {
+        let page = Task::Trickplay.page(pool, selection, 500).await?;
+        let Some(last) = page.last() else {
+            return Ok(result);
+        };
+        selection.after = Some(last.item_id);
+        let files: Vec<_> = page.iter().map(|t| (t.item_id, t.stamp.clone())).collect();
+        let state: HashMap<_, _> = http::prepared::previews(pool, &files)
+            .await?
+            .into_iter()
+            .collect();
+        for target in page {
+            match state.get(&target.item_id) {
+                Some(true) => result.ready += 1,
+                Some(false) => result.missing.push(target),
+                None => continue,
+            }
+            result.eligible += 1;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub(crate) struct QueuedPreviews {
+    /// Jobs added by this request.
+    pub queued: u64,
+    /// Missing files that already had a job waiting or running.
+    pub already_queued: u64,
+}
+
+/// Queue pictures for every file that lacks them. These jobs take the lowest
+/// priority, so files that someone plays stay first.
+pub(crate) async fn queue_previews(pool: &PgPool, library: Uuid) -> Result<QueuedPreviews> {
+    let missing = previews(pool, library).await?.missing;
+    let outstanding: std::collections::HashSet<(String, String)> = sqlx::query_as(
+        "SELECT args->>'item_id',args->>'stamp' FROM river_job
+         WHERE kind='video_trickplay' AND args->>'library_id'=$1
+           AND state IN ('available','running','scheduled','retryable','pending')",
+    )
+    .bind(library.to_string())
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let total = missing.len() as u64;
+    let new: Vec<_> = missing
+        .into_iter()
+        .filter(|t| !outstanding.contains(&(t.item_id.to_string(), t.stamp.clone())))
+        .collect();
+    let queued = new.len() as u64;
+    let client = Client::builder(pool.clone()).build()?;
+    for batch in new.chunks(500) {
+        // No unique key: a finished job must not hide a file whose pictures
+        // left the cache.
+        let jobs = batch.iter().map(|target| {
+            (
+                ScrubVideo {
+                    target: target.clone(),
+                },
+                InsertOpts::default()
+                    .with_queue(Task::Trickplay.queue())
+                    .with_max_attempts(3)
+                    .with_priority(4),
+            )
+        });
+        client.insert_many(jobs).await?;
+    }
+    Ok(QueuedPreviews {
+        queued,
+        already_queued: total - queued,
+    })
 }
 
 #[derive(Default, Clone, Copy)]
@@ -398,8 +490,17 @@ pub(super) async fn maintain(pool: &PgPool) -> Result<()> {
     });
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut prepare_all = super::settings::prepare_all();
     loop {
         timer.tick().await;
+        if prepare_all != super::settings::prepare_all() {
+            prepare_all = !prepare_all;
+            // Start over so a wider scope does not wait for the next pass.
+            for cursor in &mut cursors {
+                cursor.after = None;
+                cursor.next = Instant::now();
+            }
+        }
         for cursor in &mut cursors {
             if let Err(error) = cursor.fill(pool, &client).await {
                 tracing::warn!(task=?cursor.task,%error,"could not queue media preparation");

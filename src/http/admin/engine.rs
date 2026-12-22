@@ -1,0 +1,441 @@
+//! Controls for video conversion, the video cache, preview pictures and music
+//! analysis. Settings apply to this process at once and to others within a few
+//! seconds.
+use super::*;
+use crate::http::prepared::{self, LimitSource, Removed};
+use crate::{
+    accelerator::{self, Device, Engine},
+    jobs::{media, settings},
+    keys::{Key, Scope},
+    sonic,
+};
+
+pub(super) fn routes() -> ApiRouter<PgPool> {
+    ApiRouter::new()
+        .api_route(
+            "/v1/admin/video-cache",
+            get_with(video_cache, |op| {
+                admin(op, "adminVideoCache")
+                    .summary("Read the size and limit of the video cache")
+                    .response::<200, Json<VideoCache>>()
+            })
+            .put_with(set_video_cache, |op| {
+                admin(op, "adminSetVideoCache")
+                    .summary("Set or reset the video cache limit")
+                    .response::<200, Json<VideoCacheChange>>()
+            })
+            .delete_with(clear_video_cache, |op| {
+                admin(op, "adminClearVideoCache")
+                    .summary("Remove cached video files that no playback session uses")
+                    .response::<200, Json<Removed>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/conversions",
+            get_with(conversions, |op| {
+                admin(op, "adminConversions")
+                    .summary("Read how video is converted and the detected engines")
+                    .response::<200, Json<Conversions>>()
+            })
+            .patch_with(set_conversions, |op| {
+                admin(op, "adminSetConversions")
+                    .summary("Change the video job limit or the preferred engine")
+                    .response::<200, Json<Conversions>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/previews",
+            get_with(previews, |op| {
+                admin(op, "adminPreviews")
+                    .summary("Read timeline preview coverage of each video library")
+                    .response::<200, Json<Previews>>()
+            })
+            .put_with(set_previews, |op| {
+                admin(op, "adminSetPreviews")
+                    .summary("Choose when timeline previews are prepared")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/libraries/{id}/previews",
+            post_with(queue_previews, |op| {
+                let op = admin(op, "adminQueuePreviews")
+                    .summary("Queue the missing timeline previews of a video library");
+                let op = errors::<400>(op, &["video_library_required"]);
+                errors::<404>(op, &["not_found"]).response::<202, Json<media::QueuedPreviews>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/music-analysis",
+            get_with(music_analysis, |op| {
+                admin(op, "adminMusicAnalysis")
+                    .summary("Read analysis models, concurrency and text search coverage")
+                    .response::<200, Json<MusicAnalysis>>()
+            })
+            .put_with(set_music_analysis, |op| {
+                admin(op, "adminSetMusicAnalysis")
+                    .summary("Change how many tracks are analyzed at once")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/music-analysis/models",
+            post_with(download_models, |op| {
+                admin(op, "adminDownloadModels")
+                    .summary("Download the missing analysis models in the background")
+                    .response::<202, Json<ModelDownload>>()
+            }),
+        )
+}
+
+async fn load(pool: &PgPool) -> Result<settings::Settings> {
+    settings::load(pool).await.map_err(ApiError::unavailable)
+}
+
+/// Reject a value before anything changes.
+fn check(name: &str, value: &str) -> Result<()> {
+    Key::lookup(Scope::Server, name)
+        .and_then(|key| key.parse(value).map(|_| ()))
+        .map_err(|_| invalid())
+}
+
+/// Store the settings and record them, then apply them to this process.
+async fn save(
+    pool: &PgPool,
+    actor: &Admin,
+    action: &'static str,
+    values: &[(&str, Option<String>)],
+) -> Result<()> {
+    for (name, value) in values {
+        if let Some(value) = value {
+            check(name, value)?;
+        }
+    }
+    let mut tx = pool.begin().await?;
+    for (name, value) in values {
+        settings::store(&mut tx, name, value.as_deref())
+            .await
+            .map_err(ApiError::unavailable)?;
+        let value = value.as_deref().unwrap_or("default");
+        audit(&mut tx, actor, action, format!("{name}={value}")).await?;
+    }
+    tx.commit().await?;
+    settings::apply(pool).await.map_err(ApiError::unavailable)?;
+    Ok(())
+}
+
+#[derive(Serialize, JsonSchema)]
+struct VideoCache {
+    size_bytes: u64,
+    files: u64,
+    limit_bytes: u64,
+    limit_source: LimitSource,
+}
+
+async fn cache_report() -> Result<VideoCache> {
+    let (size_bytes, files) = prepared::cache_usage()
+        .await
+        .map_err(ApiError::unavailable)?;
+    let (limit_bytes, limit_source) = prepared::cache_limit();
+    Ok(VideoCache {
+        size_bytes,
+        files,
+        limit_bytes,
+        limit_source,
+    })
+}
+
+async fn video_cache(_: Admin, State(pool): State<PgPool>) -> Result<Json<VideoCache>> {
+    settings::apply(&pool)
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(Json(cache_report().await?))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetVideoCache {
+    /// From 64 MiB to 16 TiB. Null returns to the environment or default.
+    limit_bytes: Option<u64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct VideoCacheChange {
+    /// Files removed to fit the new limit.
+    removed: Removed,
+    cache: VideoCache,
+}
+
+async fn set_video_cache(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<SetVideoCache>,
+) -> Result<Json<VideoCacheChange>> {
+    let value = data.limit_bytes.map(|bytes| bytes.to_string());
+    save(
+        &pool,
+        &actor,
+        "video_cache.configured",
+        &[(settings::VIDEO_CACHE_BYTES, value)],
+    )
+    .await?;
+    let removed = prepared::trim_cache(&pool, prepared::cache_limit().0)
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(Json(VideoCacheChange {
+        removed,
+        cache: cache_report().await?,
+    }))
+}
+
+async fn clear_video_cache(actor: Admin, State(pool): State<PgPool>) -> Result<Json<Removed>> {
+    let removed = prepared::trim_cache(&pool, 0)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let mut conn = pool.acquire().await?;
+    let subject = format!("files={}", removed.removed_files);
+    audit(&mut conn, &actor, "video_cache.cleared", subject).await?;
+    Ok(Json(removed))
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Conversions {
+    /// Video jobs that may run at once, from 1 to 16.
+    video_jobs: usize,
+    /// Video jobs that this process runs now.
+    active_jobs: i32,
+    /// `auto`, `software` or the ID of a detected engine.
+    engine: String,
+    /// Detected hardware engines.
+    engines: Vec<Device>,
+}
+
+async fn engines() -> Vec<Device> {
+    let mut devices = accelerator::devices().await;
+    devices.retain(|device| device.engine != Engine::Software);
+    devices
+}
+
+async fn conversions(_: Admin, State(pool): State<PgPool>) -> Result<Json<Conversions>> {
+    let stored = load(&pool).await?;
+    Ok(Json(Conversions {
+        video_jobs: stored.video_jobs,
+        active_jobs: accelerator::active_jobs(),
+        engine: stored.video_engine,
+        engines: engines().await,
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetConversions {
+    video_jobs: Option<u64>,
+    engine: Option<String>,
+}
+
+async fn set_conversions(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<SetConversions>,
+) -> Result<Json<Conversions>> {
+    let mut values = Vec::new();
+    if let Some(jobs) = data.video_jobs {
+        values.push((settings::VIDEO_JOBS, Some(jobs.to_string())));
+    }
+    if let Some(engine) = data.engine {
+        if engine != accelerator::AUTO
+            && engine != accelerator::SOFTWARE
+            && !engines().await.iter().any(|device| device.id == engine)
+        {
+            return Err(invalid());
+        }
+        values.push((settings::VIDEO_ENGINE, Some(engine)));
+    }
+    if values.is_empty() {
+        return Err(invalid());
+    }
+    save(&pool, &actor, "conversions.configured", &values).await?;
+    conversions(actor, State(pool)).await
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Generation {
+    /// Local folders in the background. Network folders when a file plays.
+    OnDemand,
+    /// Every video library in the background.
+    All,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct LibraryPreviews {
+    library_id: Uuid,
+    name: String,
+    kind: String,
+    /// Files with preview pictures.
+    ready: u64,
+    /// Files that can have preview pictures.
+    eligible: u64,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Previews {
+    generation: Generation,
+    libraries: Vec<LibraryPreviews>,
+}
+
+async fn previews(_: Admin, State(pool): State<PgPool>) -> Result<Json<Previews>> {
+    let generation = if load(&pool).await?.prepare_all {
+        Generation::All
+    } else {
+        Generation::OnDemand
+    };
+    let found: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id,name,kind FROM libraries
+         WHERE removed_at IS NULL AND kind IN ('movies','tv','anime') ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let mut libraries = Vec::new();
+    for (library_id, name, kind) in found {
+        let coverage = media::previews(&pool, library_id)
+            .await
+            .map_err(ApiError::unavailable)?;
+        libraries.push(LibraryPreviews {
+            library_id,
+            name,
+            kind,
+            ready: coverage.ready,
+            eligible: coverage.eligible,
+        });
+    }
+    Ok(Json(Previews {
+        generation,
+        libraries,
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetPreviews {
+    generation: Generation,
+}
+
+async fn set_previews(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<SetPreviews>,
+) -> Result<StatusCode> {
+    let value = match data.generation {
+        Generation::OnDemand => "on_demand",
+        Generation::All => "all",
+    };
+    save(
+        &pool,
+        &actor,
+        "previews.configured",
+        &[(settings::VIDEO_PREPARE, Some(value.into()))],
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn queue_previews(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<media::QueuedPreviews>)> {
+    let kind: String =
+        sqlx::query_scalar("SELECT kind FROM libraries WHERE id=$1 AND removed_at IS NULL")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    if !matches!(kind.as_str(), "movies" | "tv" | "anime") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "video_library_required",
+        ));
+    }
+    let queued = media::queue_previews(&pool, id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let mut conn = pool.acquire().await?;
+    audit(&mut conn, &actor, "previews.queued", id).await?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
+}
+
+#[derive(Serialize, JsonSchema)]
+struct MusicAnalysis {
+    /// Tracks analyzed at once by each worker, from 1 to 8.
+    tracks_at_once: usize,
+    models: Vec<sonic::Model>,
+    libraries: Vec<sonic::TextCoverage>,
+}
+
+async fn music_analysis(_: Admin, State(pool): State<PgPool>) -> Result<Json<MusicAnalysis>> {
+    Ok(Json(MusicAnalysis {
+        tracks_at_once: load(&pool).await?.sonic_tracks,
+        models: sonic::inventory().await.map_err(ApiError::unavailable)?,
+        libraries: sonic::text_coverage(&pool)
+            .await
+            .map_err(ApiError::unavailable)?,
+    }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetMusicAnalysis {
+    tracks_at_once: u64,
+}
+
+async fn set_music_analysis(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<SetMusicAnalysis>,
+) -> Result<StatusCode> {
+    save(
+        &pool,
+        &actor,
+        "music_analysis.configured",
+        &[(
+            settings::SONIC_TRACKS,
+            Some(data.tracks_at_once.to_string()),
+        )],
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ModelDownload {
+    /// Models that were not installed when the request arrived.
+    missing: usize,
+    /// The download job. Null when nothing is missing.
+    job_id: Option<i64>,
+}
+
+async fn download_models(
+    actor: Admin,
+    State(pool): State<PgPool>,
+) -> Result<(StatusCode, Json<ModelDownload>)> {
+    let missing = sonic::inventory()
+        .await
+        .map_err(ApiError::unavailable)?
+        .iter()
+        .filter(|model| !model.installed)
+        .count();
+    let mut job_id = None;
+    if missing > 0 {
+        let mut tx = pool.begin().await?;
+        let id = sonic::queue::request_models(&pool, &mut tx)
+            .await
+            .map_err(ApiError::unavailable)?;
+        audit(&mut tx, &actor, "music_analysis.models_requested", id).await?;
+        tx.commit().await?;
+        job_id = Some(id);
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ModelDownload { missing, job_id }),
+    ))
+}

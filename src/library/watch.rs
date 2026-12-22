@@ -1,7 +1,7 @@
 //! Native filesystem events signal that a library may have changed.
 //! The regular scanner remains the authority, including after offline periods.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -13,10 +13,150 @@ use std::{
 use anyhow::Result;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use riverqueue::Client;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{Scan, enqueue};
+
+/// Why a library with watching enabled is not fully watched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    FolderUnavailable,
+    PermissionDenied,
+    LimitReached,
+    Other,
+}
+
+impl Failure {
+    const ALL: [Self; 4] = [
+        Self::FolderUnavailable,
+        Self::PermissionDenied,
+        Self::LimitReached,
+        Self::Other,
+    ];
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::FolderUnavailable => "folder_unavailable",
+            Self::PermissionDenied => "permission_denied",
+            Self::LimitReached => "watch_limit_reached",
+            Self::Other => "watch_failed",
+        }
+    }
+
+    fn io(error: &std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                Self::FolderUnavailable
+            }
+            _ => Self::Other,
+        }
+    }
+
+    fn of(error: &anyhow::Error) -> Self {
+        use notify::ErrorKind;
+        match error.downcast_ref::<notify::Error>().map(|e| &e.kind) {
+            Some(ErrorKind::MaxFilesWatch) => Self::LimitReached,
+            Some(ErrorKind::PathNotFound) => Self::FolderUnavailable,
+            Some(ErrorKind::Io(error)) => Self::io(error),
+            _ => Self::Other,
+        }
+    }
+}
+
+// The watcher can run in a worker process. It publishes its state as shared
+// advisory locks, which PostgreSQL drops when that process stops.
+fn lock_name(id: Uuid, failure: Option<Failure>) -> String {
+    match failure {
+        None => format!("heya:watch:{id}"),
+        Some(failure) => format!("heya:watch:{id}:{}", failure.code()),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Off,
+    Watching,
+    /// The library has no local folder. SMB shares cannot be watched.
+    Unsupported,
+    Failed(&'static str),
+}
+
+/// The state of one library's watcher. `local` is whether it has a local folder.
+pub(crate) async fn status(
+    pool: &PgPool,
+    id: Uuid,
+    enabled: bool,
+    local: bool,
+) -> sqlx::Result<Status> {
+    if !local {
+        return Ok(Status::Unsupported);
+    }
+    if !enabled {
+        return Ok(Status::Off);
+    }
+    // Failures come first: one unwatched folder outweighs the watched ones.
+    let names: Vec<String> = Failure::ALL
+        .into_iter()
+        .map(Some)
+        .chain([None])
+        .map(|failure| lock_name(id, failure))
+        .collect();
+    let held: Option<i64> = sqlx::query_scalar(
+        "SELECT min(n.position) FROM unnest($1::text[]) WITH ORDINALITY n(name,position)
+         CROSS JOIN LATERAL (SELECT hashtextextended(n.name,0) AS key) k
+         JOIN pg_locks l ON l.locktype='advisory' AND l.granted AND l.objsubid=1
+             AND l.classid=((k.key>>32)&4294967295)::oid AND l.objid=(k.key&4294967295)::oid
+             AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())",
+    )
+    .bind(&names)
+    .fetch_one(pool)
+    .await?;
+    Ok(match held {
+        Some(position) => Failure::ALL
+            .get(position as usize - 1)
+            .map_or(Status::Watching, |failure| Status::Failed(failure.code())),
+        // No worker holds a lock yet, or no worker is running.
+        None => Status::Failed("not_running"),
+    })
+}
+
+/// The connection that holds the published locks.
+#[derive(Default)]
+struct Publisher {
+    conn: Option<PgConnection>,
+    held: HashSet<String>,
+}
+
+impl Publisher {
+    async fn publish(&mut self, pool: &PgPool, wanted: HashSet<String>) -> sqlx::Result<()> {
+        let mut conn = match self.conn.take() {
+            Some(conn) => conn,
+            None => {
+                self.held.clear();
+                pool.acquire().await?.detach()
+            }
+        };
+        // An error drops the connection, which releases every lock it held.
+        sqlx::query("SELECT 1").execute(&mut conn).await?;
+        for name in self.held.difference(&wanted) {
+            sqlx::query("SELECT pg_advisory_unlock_shared(hashtextextended($1,0))")
+                .bind(name)
+                .execute(&mut conn)
+                .await?;
+        }
+        for name in wanted.difference(&self.held) {
+            sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1,0))")
+                .bind(name)
+                .execute(&mut conn)
+                .await?;
+        }
+        self.held = wanted;
+        self.conn = Some(conn);
+        Ok(())
+    }
+}
 
 struct Watch {
     _handle: RecommendedWatcher,
@@ -47,7 +187,11 @@ impl Watch {
     }
 }
 
-async fn refresh(pool: &PgPool, watches: &mut HashMap<Uuid, Watch>) -> Result<()> {
+async fn refresh(
+    pool: &PgPool,
+    watches: &mut HashMap<Uuid, Watch>,
+    publisher: &mut Publisher,
+) -> Result<()> {
     use crate::keys::{Key, Scope};
 
     // Keep the watcher available through the typed settings registry. Only
@@ -68,10 +212,17 @@ async fn refresh(pool: &PgPool, watches: &mut HashMap<Uuid, Watch>) -> Result<()
     .fetch_all(pool)
     .await?;
     let mut by_library: HashMap<Uuid, Vec<PathBuf>> = HashMap::new();
+    let mut failures: HashMap<Uuid, Failure> = HashMap::new();
     for (id, path) in rows {
         let path = PathBuf::from(path);
-        if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
-            by_library.entry(id).or_default().push(path);
+        match tokio::fs::metadata(&path).await {
+            Ok(found) if found.is_dir() => by_library.entry(id).or_default().push(path),
+            Ok(_) => {
+                failures.insert(id, Failure::FolderUnavailable);
+            }
+            Err(error) => {
+                failures.insert(id, Failure::io(&error));
+            }
         }
     }
     watches.retain(|id, _| by_library.contains_key(id));
@@ -83,20 +234,35 @@ async fn refresh(pool: &PgPool, watches: &mut HashMap<Uuid, Watch>) -> Result<()
             Ok(watch) => {
                 watches.insert(id, watch);
             }
-            Err(error) => tracing::warn!(%id,%error,"cannot watch library, use scheduled scans"),
+            Err(error) => {
+                watches.remove(&id);
+                failures.insert(id, Failure::of(&error));
+                tracing::warn!(%id,%error,"cannot watch library, use scheduled scans");
+            }
         }
     }
+    let wanted = watches
+        .keys()
+        .map(|&id| lock_name(id, None))
+        .chain(
+            failures
+                .into_iter()
+                .map(|(id, failure)| lock_name(id, Some(failure))),
+        )
+        .collect();
+    publisher.publish(pool, wanted).await?;
     Ok(())
 }
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     let jobs = Client::builder(pool.clone()).build()?;
     let mut watches = HashMap::new();
+    let mut publisher = Publisher::default();
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
-            _=poll.tick()=>if let Err(error)=refresh(pool,&mut watches).await {
+            _=poll.tick()=>if let Err(error)=refresh(pool,&mut watches,&mut publisher).await {
                 tracing::warn!(%error,"could not refresh library watches");
             },
             _=tick.tick()=>{}

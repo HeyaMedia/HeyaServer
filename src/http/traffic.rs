@@ -37,6 +37,11 @@ pub(super) fn snapshot() -> Traffic {
     }
 }
 
+/// Requests and media bytes since this process started.
+pub(super) fn totals() -> (u64, u64) {
+    (REQUESTS.load(Relaxed), BYTES.load(Relaxed))
+}
+
 pub(super) fn record(status: StatusCode) {
     REQUESTS.fetch_add(1, Relaxed);
     if status.is_client_error() {

@@ -23,6 +23,7 @@ const WINDOW: i64 = 64;
 enum Target {
     Dispatch { retry: bool },
     File { file_id: Uuid, stamp: String },
+    Models,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
@@ -242,6 +243,33 @@ async fn dispatch(pool: &PgPool, job: &Job<Analyze>, retry: bool) -> Result<Work
     } else {
         WorkOutcome::Complete
     })
+}
+
+/// Queue one download of the missing models, or name the one already queued.
+pub async fn request_models(pool: &PgPool, tx: &mut Transaction<'_, Postgres>) -> Result<i64> {
+    lock_dispatch(tx).await?;
+    let active: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM river_job WHERE kind='sonic_analysis' AND args#>>'{target,scope}'='models'
+           AND state IN ('available','running','scheduled','retryable','pending')
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(id) = active {
+        return Ok(id);
+    }
+    let client = Client::builder(pool.clone()).build()?;
+    // The general queue starts the download ahead of waiting tracks.
+    let job = client
+        .insert(Analyze {
+            id: Uuid::nil(),
+            version: VERSION.into(),
+            target: Target::Models,
+        })
+        .opts(InsertOpts::default().with_max_attempts(3))
+        .tx(&mut *tx)
+        .await?;
+    Ok(job.id())
 }
 
 pub async fn maintain(_pool: &PgPool) -> Result<()> {
@@ -488,8 +516,13 @@ async fn process(
 impl Worker<Analyze> for Analyzer {
     type Error = anyhow::Error;
 
-    fn timeout(&self, _: &Job<Analyze>) -> WorkerTimeout {
-        WorkerTimeout::After(Duration::from_secs(300))
+    fn timeout(&self, job: &Job<Analyze>) -> WorkerTimeout {
+        // The largest model is 500 MB.
+        let seconds = match job.args.target {
+            Target::Models => 1800,
+            _ => 300,
+        };
+        WorkerTimeout::After(Duration::from_secs(seconds))
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<Analyze>) -> Result<WorkOutcome> {
@@ -502,6 +535,10 @@ impl Worker<Analyze> for Analyzer {
                 Target::File { file_id, stamp } => {
                     process(&self.0, job.args.id, *file_id, stamp).await
                 }
+                Target::Models => super::models::prepare()
+                    .await
+                    .map(|_| WorkOutcome::Complete)
+                    .context("model_setup_failed"),
             }
         };
         let result = tokio::select! {
@@ -518,6 +555,7 @@ impl Worker<Analyze> for Analyzer {
                         "decode_failed"
                     }
                     "model_setup_failed" => "model_setup_failed",
+                    _ if matches!(job.args.target, Target::Models) => "model_setup_failed",
                     _ => "analysis_failed",
                 };
                 anyhow::bail!("{code}")

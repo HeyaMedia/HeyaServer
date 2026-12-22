@@ -34,6 +34,7 @@ pub(super) struct Stats {
     pub encoder: Option<String>,
     pub error_code: Option<String>,
     pub pipeline_failover: bool,
+    pub last_read: Option<std::time::Instant>,
 }
 
 fn prune(entries: &mut HashMap<Uuid, Arc<Runtime>>) {
@@ -69,6 +70,20 @@ pub(super) fn register(
             slot: Arc::new(slot),
         }),
     );
+}
+
+/// Streams that a client read from in the last minute.
+pub(super) fn active() -> u32 {
+    let entries: Vec<_> = PLANS.lock().unwrap().values().cloned().collect();
+    entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .stats()
+                .last_read
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        })
+        .count() as u32
 }
 
 pub(super) fn get(id: Uuid) -> Option<Arc<Runtime>> {
@@ -126,6 +141,8 @@ impl Runtime {
     }
 
     pub fn record(&self, update: impl FnOnce(&mut Stats)) {
-        update(&mut self.stats.lock().unwrap());
+        let mut stats = self.stats.lock().unwrap();
+        stats.last_read = Some(std::time::Instant::now());
+        update(&mut stats);
     }
 }
