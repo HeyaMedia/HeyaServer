@@ -62,7 +62,13 @@ pub(super) const EXTRA: &str = concat!(
     "bpm,initialkey,mood,media,script,TSRC,TMED,TDOR,TSO2,",
     "MusicBrainz Album Id,MusicBrainz Album Artist Id,MusicBrainz Artist Id,MusicBrainz Track Id,",
     "MusicBrainz Release Track Id,MusicBrainz Release Group Id,MusicBrainz Work Id,",
-    "MusicBrainz Album Release Country,MusicBrainz Album Type,"
+    "MusicBrainz Album Release Country,MusicBrainz Album Type,MusicBrainz Album Status,",
+    "musicbrainz_albumtype,musicbrainz_albumstatus,Original Date,Original Year,originalyear,",
+    "Artist Credit,Album Artist Credit,albumartist_credit,album_artists,discsubtitle,Disc Subtitle,",
+    "sort_name,sort_album,sort_artist,sort_album_artist,sort_composer,composersort,artist-sort,",
+    "grouping,publisher,asin,genius_track_id,arranger,remixer,mixer,producer,engineer,orchestra,",
+    "ensemble,soloist,featured_artist,performers,writer,librettist,movementnumber,movementtotal,",
+    "movement number,movement total,movement name,work title,worktitle,MusicBrainz Original Album Id,"
 );
 
 const MAX_VALUES: usize = 512;
@@ -186,16 +192,7 @@ impl Music {
                     .split_terminator(',')
                     .any(|allowed| name.eq_ignore_ascii_case(allowed))
             {
-                let key = match name.as_str() {
-                    "album_artist" => "albumartist".to_owned(),
-                    "musicbrainz track id" => "musicbrainz_trackid".to_owned(),
-                    "disc" => "discnumber".to_owned(),
-                    "track" => "tracknumber".to_owned(),
-                    _ => ItemKey::from_key(TagType::VorbisComments, &name)
-                        .or_else(|| ItemKey::from_key(TagType::Id3v2, &name))
-                        .and_then(public_key)
-                        .unwrap_or_else(|| name.clone()),
-                };
+                let key = supplement_key(&name);
                 if !self.tags.contains_key(&key) {
                     self.push(&key, text);
                 }
@@ -212,6 +209,40 @@ impl Music {
                 )
         });
     }
+}
+
+// FFprobe exposes freeform MP4 fields with spaces and Picard tags with
+// underscores. Fold only allowlisted field names, never the tag values.
+fn supplement_key(name: &str) -> String {
+    let compact = name.replace([' ', '_', '-'], "");
+    let canonical = match compact.as_str() {
+        "albumartist" | "albumartists" | "originaldate" | "originalyear" | "discsubtitle"
+        | "movementnumber" | "movementtotal" | "movementname" => return compact,
+        "worktitle" => "work",
+        "artistcredit" => "artist_credit",
+        "albumartistcredit" => "albumartist_credit",
+        "sortname" => "titlesort",
+        "sortalbum" => "albumsort",
+        "sortartist" | "artistsort" => "artistsort",
+        "sortalbumartist" => "albumartistsort",
+        "sortcomposer" => "composersort",
+        "musicbrainzalbumtype" => "releasetype",
+        "musicbrainzalbumstatus" => "releasestatus",
+        "musicbrainzalbumreleasecountry" => "releasecountry",
+        "musicbrainztrackid" => "musicbrainz_trackid",
+        "musicbrainzoriginalalbumid" => "musicbrainz_originalalbumid",
+        "disc" | "discnumber" => "discnumber",
+        "track" | "tracknumber" => "tracknumber",
+        "totaldiscs" => "disctotal",
+        "totaltracks" => "tracktotal",
+        _ => {
+            return ItemKey::from_key(TagType::VorbisComments, name)
+                .or_else(|| ItemKey::from_key(TagType::Id3v2, name))
+                .and_then(public_key)
+                .unwrap_or_else(|| name.to_owned());
+        }
+    };
+    canonical.to_owned()
 }
 
 // Use Vorbis names across containers. The two MusicBrainz track fields
@@ -467,6 +498,28 @@ mod tests {
         assert_eq!(music.tags["musicbrainz_releasetrackid"], ["release track"]);
         assert_eq!(music.tags.len(), 3);
         assert_eq!(fmt["tags"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn freeform_music_fields_share_keys_without_exposing_private_tags() {
+        let mut music = Music::default();
+        music.push("originaldate", "2019-04-17");
+        let mut fmt = json!({"tags": {
+            "Original Date":"2019", "Original Year":"2019", "Artist Credit":"A feat. B",
+            "MusicBrainz Album Status":"official", "Album Artist Credit":"A",
+            "sort_composer":"Composer, C", "Movement Number":"2", "grouping":"Act 1",
+            "account_id":"private", "purchase_date":"private", "comment":"private"
+        }});
+        music.supplement(&mut fmt);
+        assert_eq!(music.tags["originaldate"], ["2019-04-17"]);
+        assert_eq!(music.tags["originalyear"], ["2019"]);
+        assert_eq!(music.tags["artist_credit"], ["A feat. B"]);
+        assert_eq!(music.tags["albumartist_credit"], ["A"]);
+        assert_eq!(music.tags["releasestatus"], ["official"]);
+        assert_eq!(music.tags["composersort"], ["Composer, C"]);
+        assert_eq!(music.tags["movementnumber"], ["2"]);
+        assert_eq!(music.tags.len(), 8);
+        assert!(fmt["tags"].as_object().unwrap().is_empty());
     }
 
     #[test]
