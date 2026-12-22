@@ -4,29 +4,35 @@
 //! every part is a known artist. A known combined name always stays whole.
 
 use super::work::ACTIVE_LIBRARIES;
-use crate::library::{Credited, arrange, artist_key, pieces};
+use crate::library::{Credited, alike, arrange, artist_key, is_joint, pieces};
 use anyhow::Result;
+use futures_util::{StreamExt, stream};
 use heya_metadata_client::{
     Client, Uuid,
     api::{LinkQuery, Search},
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 
 const PAUSE: Duration = Duration::from_secs(60);
+/// Between two runs while names are left.
+const REST: Duration = Duration::from_secs(5);
 /// Matching and tags can add evidence later.
 const AGE: Duration = Duration::from_secs(60 * 60);
-const BATCH: usize = 32;
-/// Matching waits for this pass, so it stops early and goes on a minute later.
-const BUDGET: Duration = Duration::from_secs(5);
+/// The songs of a name are still being matched.
+const SOON: Duration = Duration::from_secs(10 * 60);
+/// What one run may spend, so that the service has room for matching.
+const BUDGET: Duration = Duration::from_secs(20);
 /// A credit with many parts needs many searches.
 const PATIENCE: Duration = Duration::from_secs(15);
 /// Matched credits read for one name.
 const CREDITS: i64 = 8;
 const RESULTS: i64 = 20;
+/// Names checked side by side.
+const AT_ONCE: usize = 4;
 
 #[derive(Default)]
 pub(super) struct Fill {
@@ -39,6 +45,8 @@ struct Candidate {
     id: Uuid,
     library_id: Uuid,
     title: String,
+    /// Its songs and albums have had their lookup.
+    settled: bool,
 }
 
 fn fold(name: &str) -> String {
@@ -173,7 +181,7 @@ async fn credited(
     .bind(CREDITS)
     .fetch_all(pool)
     .await?;
-    let printed = fold(credit);
+    let printed = alike(credit);
     for record in records {
         let page = client
             .links(
@@ -200,7 +208,7 @@ async fn credited(
         // Only the names that the printed credit spells out.
         let pairs: Vec<_> = names
             .into_iter()
-            .filter(|(name, _)| printed.contains(name))
+            .filter(|(name, _)| printed.contains(&alike(name)))
             .map(|(_, (name, ids))| {
                 let id = ids.first().copied().filter(|_| ids.len() == 1);
                 (name, id)
@@ -384,7 +392,7 @@ async fn decide(
     .bind(fold(credit))
     .fetch_one(pool)
     .await?;
-    if pieces(credit).len() < 2 || matched || !named(client, credit).await?.is_empty() {
+    if !is_joint(credit) || matched || !named(client, credit).await?.is_empty() {
         return Ok(None);
     }
     let tracks: Vec<Uuid> = sqlx::query_scalar(
@@ -404,6 +412,12 @@ async fn decide(
     .await?;
     let (parts, evidence) = if let Some(parts) = tagged(pool, &tracks, credit).await? {
         (parts, "tags")
+    } else if !artist.settled {
+        // Only a guest needs no matched song.
+        match featured(pool, client, artist.library_id, credit).await? {
+            Some(parts) => (parts, "featured"),
+            None => return Ok(None),
+        }
     } else if let Some(parts) = credited(pool, client, &entities, credit).await? {
         (parts, "credit")
     } else if let Some(parts) = featured(pool, client, artist.library_id, credit).await? {
@@ -426,31 +440,49 @@ async fn decide(
     Ok(Some((parts, evidence)))
 }
 
-/// Look at a few unmatched combined names whose songs have settled.
+/// Check beside the metadata consumer, so that matching does not wait for it.
+pub(super) async fn run(pool: &PgPool, client: &Client) {
+    let mut state = Fill::default();
+    loop {
+        if let Err(error) = pass(pool, client, &mut state).await {
+            tracing::warn!(%error, "could not check combined artists");
+        }
+        let next = state.next.unwrap_or_else(|| Instant::now() + PAUSE);
+        tokio::time::sleep_until(next.max(Instant::now() + REST).into()).await;
+    }
+}
+
+/// Look at unmatched combined names, the newest first. The tags or a guest can settle one at
+/// once. Any other name waits until its songs and albums had their lookup.
 pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Result<()> {
     let now = Instant::now();
     if state.next.is_some_and(|next| next > now) {
         return Ok(());
     }
-    state.next = Some(now + PAUSE);
+    // Only one server process checks a database at a time.
+    let lock = PgAdvisoryLock::new("heya:metadata:joint-artists");
+    let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
+        state.next = Some(now + PAUSE);
+        return Ok(());
+    };
     let sql = format!(
-        "SELECT e.id,e.library_id,e.title FROM {ACTIVE_LIBRARIES}
-         JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
-         JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='no_match'
-         WHERE l.kind='music'
-           AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? )'
-           -- A part of a recorded split is not split again.
-           AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.artist_id=e.id
-               AND k.source='local' AND k.label IN ('joint_artist','joint_album_artist'))
-           AND (e.title ~* ' (feat\\.?|ft\\.?|featuring) ' OR NOT EXISTS (
+        "SELECT e.id,e.library_id,e.title,NOT EXISTS (
                SELECT FROM (
                    SELECT a.id FROM music_albums a WHERE a.primary_artist_id=e.id
                    UNION ALL SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
                        WHERE a.primary_artist_id=e.id
                    UNION ALL SELECT c.entity_id FROM music_credits c WHERE c.artist_id=e.id
                ) own JOIN entity_metadata o ON o.entity_id=own.id
-               WHERE o.match_state IN ('queued','pending')))
-         ORDER BY e.id"
+               WHERE o.match_state IN ('queued','pending')) AS settled
+         FROM {ACTIVE_LIBRARIES}
+         JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
+         JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='no_match'
+         WHERE l.kind='music'
+           AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? | and | with )'
+           -- A part of a recorded split is not split again.
+           AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.artist_id=e.id
+               AND k.source='local' AND k.label IN ('joint_artist','joint_album_artist'))
+         ORDER BY e.id DESC"
     );
     let candidates: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .fetch_all(pool)
@@ -458,16 +490,17 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
     let due: Vec<_> = candidates
         .into_iter()
         .filter(|c| state.read.get(&c.id).is_none_or(|until| *until <= now))
-        .take(BATCH)
         .collect();
-    for artist in due {
-        if now.elapsed() > BUDGET {
-            break;
-        }
-        state.read.insert(artist.id, now + AGE);
-        let decided = tokio::time::timeout(PATIENCE, decide(pool, client, &artist)).await;
-        match decided.unwrap_or(Ok(None)) {
-            Ok(Some((parts, evidence))) => {
+    let mut decisions = stream::iter(due)
+        .take_while(|_| std::future::ready(now.elapsed() <= BUDGET))
+        .map(|artist| async move {
+            let decided = tokio::time::timeout(PATIENCE, decide(pool, client, &artist)).await;
+            (artist, decided)
+        })
+        .buffer_unordered(AT_ONCE);
+    while let Some((artist, decided)) = decisions.next().await {
+        let again = match decided {
+            Ok(Ok(Some((parts, evidence)))) => {
                 let names: Vec<_> = parts.iter().map(|p| p.name.as_str()).collect();
                 tracing::info!(artist=%artist.title, ?names, evidence, "splitting a combined artist");
                 if let Err(error) =
@@ -476,15 +509,22 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                 {
                     tracing::warn!(artist=%artist.title, %error, "could not split the artist");
                 }
+                AGE
             }
-            Ok(None) => {}
+            Ok(Ok(None)) if artist.settled => AGE,
+            // Its songs are still being matched, or the service was too slow.
+            Ok(Ok(None)) | Err(_) => SOON,
             // The service can be restarting or busy.
-            Err(error) => {
-                state.read.remove(&artist.id);
+            Ok(Err(error)) => {
                 tracing::warn!(artist=%artist.title, %error, "could not check the artist name");
                 break;
             }
-        }
+        };
+        state.read.insert(artist.id, now + again);
     }
+    drop(decisions);
+    // Names are left when the time ran out, so the next run follows soon.
+    let pause = if now.elapsed() > BUDGET { REST } else { PAUSE };
+    state.next = Some(Instant::now() + pause);
     Ok(())
 }

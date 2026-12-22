@@ -10,7 +10,7 @@ mod project;
 mod store;
 
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
-pub(crate) use joint::{Credited, arrange, pieces};
+pub(crate) use joint::{Credited, alike, arrange, is_joint, pieces};
 pub(crate) use order::{absolute_only, place_episodes};
 pub(crate) use plan::{artist_key, namesake_key};
 

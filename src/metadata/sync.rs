@@ -288,9 +288,9 @@ pub(super) async fn tick(
         state.next_fingerprints = Some(now + Duration::from_secs(pause));
     }
     // Before the passes that stop the tick when the service fails them.
-    joint_artists::pass(pool, client, &mut state.joint_artists).await?;
-    // The consumer runs this beside its loop; a forced sync runs it here.
+    // The consumer runs these beside its loop; a forced sync runs them here.
     if force {
+        joint_artists::pass(pool, client, &mut state.joint_artists).await?;
         wrong_artists::pass(pool, client, &mut state.wrong_artists, &mut state.editions).await?;
     }
     // Matching waits for these. A pass that is cut off goes on in a later tick.
@@ -341,5 +341,11 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         }
     };
     let songs = items::seed_unlisted_songs(pool);
-    tokio::join!(consumer, wrong_artists::run(pool, &client), songs).0
+    tokio::join!(
+        consumer,
+        joint_artists::run(pool, &client),
+        wrong_artists::run(pool, &client),
+        songs
+    )
+    .0
 }

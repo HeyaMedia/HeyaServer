@@ -32,6 +32,10 @@ const SEPARATORS: [&str; 11] = [
     " vs ",
 ];
 
+/// Words that join artists but also stand inside many names, so the text alone
+/// never cuts at them. Tags or a matched credit must name both sides.
+const WORDS: [&str; 2] = [" and ", " with "];
+
 /// One artist of a credit, as printed, and the text that follows the name.
 #[derive(Clone)]
 pub(crate) struct Credited {
@@ -57,13 +61,24 @@ fn fold(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
+/// A name for comparison: "A & B" and "A and B" are printed for each other.
+pub(crate) fn alike(name: &str) -> String {
+    fold(name).replace(" & ", " and ")
+}
+
+/// The credit can name several artists.
+pub(crate) fn is_joint(credit: &str) -> bool {
+    !separators(credit, true).is_empty()
+}
+
 /// The separators of a credit as byte ranges.
-fn separators(credit: &str) -> Vec<(usize, usize)> {
+fn separators(credit: &str, words: bool) -> Vec<(usize, usize)> {
+    let words = if words { &WORDS[..] } else { &[] };
     let lower = credit.to_ascii_lowercase();
     let mut found = Vec::new();
     let mut at = 0;
     while at < lower.len() {
-        let here = SEPARATORS.iter().find(|s| {
+        let here = SEPARATORS.iter().chain(words).find(|s| {
             lower.as_bytes()[at..].starts_with(s.as_bytes()) && credit.is_char_boundary(at)
         });
         match here {
@@ -77,11 +92,11 @@ fn separators(credit: &str) -> Vec<(usize, usize)> {
     found
 }
 
-/// The credit cut at every separator.
+/// The credit cut at every separator that is not a word of its own.
 pub(crate) fn pieces(credit: &str) -> Vec<Credited> {
     let mut result = Vec::new();
     let mut start = 0;
-    let cuts = separators(credit);
+    let cuts = separators(credit, false);
     for (from, to) in cuts.into_iter().chain([(credit.len(), credit.len())]) {
         let name = credit[start..from].trim();
         if name.is_empty() {
@@ -103,7 +118,7 @@ pub(crate) fn arrange(credit: &str, names: &[(String, Option<Uuid>)]) -> Option<
     if names.len() < 2 {
         return None;
     }
-    let cuts = separators(credit);
+    let cuts = separators(credit, true);
     let mut left: Vec<_> = names.iter().collect();
     // "A B" must not lose to "A".
     left.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
@@ -114,7 +129,7 @@ pub(crate) fn arrange(credit: &str, names: &[(String, Option<Uuid>)]) -> Option<
             cuts.iter()
                 .map(|&(from, to)| (from, Some(to)))
                 .chain([(credit.len(), None)])
-                .find(|&(from, _)| from >= at && fold(&credit[at..from]) == fold(name))
+                .find(|&(from, _)| from >= at && alike(&credit[at..from]) == alike(name))
                 .map(|(from, to)| (index, from, to))
         })?;
         let (_, mbid) = left.remove(index);
@@ -141,7 +156,7 @@ pub(super) async fn load(
     let first: Vec<String> = credits
         .iter()
         .flat_map(|credit| {
-            separators(credit)
+            separators(credit, true)
                 .into_iter()
                 .map(|(from, _)| fold(&credit[..from]))
         })
