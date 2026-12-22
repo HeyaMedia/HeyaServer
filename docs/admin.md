@@ -142,6 +142,22 @@ Inspection and publication count individual files.
 A failed or cancelled scan preserves the last good library report.
 The [scanner reference](library.md) covers file inspection and the effects of each setting.
 
+### Metadata language
+
+Each library has a language for titles, descriptions and artwork. The default is `en-US`, the server's language.
+
+Set `metadata_language` with `PATCH /libraries/{id}`, or use the command line:
+
+```sh
+heya library configure "Movies" --metadata-language de-DE
+```
+
+Use `default` to return to the server's language. A language such as `de` selects `de-DE`.
+`GET /libraries` returns the current `metadata_language`.
+
+After a change, the server reads matched items again, about three each second, parents first.
+Hand edits still win over the new values. Provider values still win over NFO values.
+
 ### Background work
 
 | Request | Behavior |

@@ -190,6 +190,8 @@ struct Library {
     /// Zero disables periodic rechecks. New items and change events still sync.
     #[schemars(extend("enum" = [0, 30, 60, 90]))]
     metadata_refresh_days: i32,
+    /// Language of titles, descriptions and artwork.
+    metadata_language: String,
     /// Scan soon after files change in a local folder.
     watch: bool,
     watch_status: WatchStatus,
@@ -227,6 +229,7 @@ struct LibraryRow {
     scheduled: bool,
     enrich: bool,
     metadata_refresh_days: i32,
+    metadata_language: Option<String>,
     watch: bool,
     local: bool,
     scanned_at: Option<crate::Timestamp>,
@@ -242,6 +245,8 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
             coalesce((SELECT c.value::integer FROM libraries_config c WHERE c.library_id=l.id
                 AND c.library_path_id IS NULL AND c.key='metadata_refresh_days'
                 AND c.value IN ('30','60','90')),0) AS metadata_refresh_days,
+            (SELECT c.value FROM libraries_config c WHERE c.library_id=l.id
+                AND c.library_path_id IS NULL AND c.key='metadata_language') AS metadata_language,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
                 AND c.key='watch' AND c.value='true') watch,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NOT NULL
@@ -268,6 +273,9 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
             scheduled: row.scheduled,
             enrich: row.enrich,
             metadata_refresh_days: row.metadata_refresh_days,
+            metadata_language: row
+                .metadata_language
+                .unwrap_or_else(|| library::DEFAULT_LANGUAGE.into()),
             scanned_at: row.scanned_at,
             paths: paths::list(&pool, row.id).await.map_err(mutation_error)?,
             last_scan,
@@ -377,6 +385,9 @@ struct Settings {
     metadata_refresh_days: Option<i32>,
     /// Watch local folders for changes. A library with only SMB paths refuses `true`.
     watch: Option<bool>,
+    /// A language such as `de-DE`. `default` returns to the server's language.
+    /// Omit to keep the current one.
+    metadata_language: Option<String>,
 }
 
 async fn configure(
@@ -406,12 +417,19 @@ async fn configure(
     {
         return Err(invalid());
     }
+    if let Some(language) = data.metadata_language.as_deref()
+        && !matches!(language, "" | "default")
+        && heya_metadata_client::api::locale(Some(language)).is_none()
+    {
+        return Err(invalid());
+    }
     library::configure(
         &mut tx,
         id,
         data.scheduled,
         data.enrich,
         data.metadata_refresh_days,
+        data.metadata_language.as_deref(),
     )
     .await
     .map_err(mutation_error)?;

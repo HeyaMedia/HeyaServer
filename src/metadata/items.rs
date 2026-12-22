@@ -40,7 +40,9 @@ pub async fn enqueue_library(conn: &mut PgConnection, items: Vec<(Uuid, Discover
         let mut tx = conn.begin().await?;
         let updates: Vec<(Uuid, bool)> = sqlx::query_as(
             "INSERT INTO entity_metadata AS m(entity_id,language,evidence_fingerprint,next_retry_at)
-            SELECT e.id,x.language,x.fingerprint,now() FROM unnest($1::uuid[],$2::text[],$3::text[]) x(id,language,fingerprint)
+            SELECT e.id,coalesce((SELECT value FROM libraries_config g WHERE g.library_id=l.id
+                    AND g.library_path_id IS NULL AND g.key='metadata_language'),x.language),
+                x.fingerprint,now() FROM unnest($1::uuid[],$2::text[],$3::text[]) x(id,language,fingerprint)
             JOIN entities e ON e.id=x.id AND e.available
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
@@ -142,7 +144,15 @@ pub(crate) async fn start_root(conn: &mut PgConnection, id: Uuid) -> Result<bool
     if !missing {
         return Ok(false);
     }
-    let Some(input) = evidence::load(conn, id, Some("en-US")).await? else {
+    let chosen: Option<String> = sqlx::query_scalar(
+        "SELECT g.value FROM entities e JOIN libraries_config g ON g.library_id=e.library_id
+           AND g.library_path_id IS NULL AND g.key='metadata_language' WHERE e.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let language = heya_metadata_client::api::locale(chosen.as_deref()).unwrap_or("en-US");
+    let Some(input) = evidence::load(conn, id, Some(language)).await? else {
         return Ok(false);
     };
     if input.ids.is_empty() && input.query.is_none() {

@@ -233,6 +233,9 @@ pub enum Command {
         /// Recheck saved metadata every 30, 60 or 90 days. Use 0 to turn off periodic checks.
         #[arg(long)]
         metadata_refresh_days: Option<i32>,
+        /// Language of titles, descriptions and artwork, such as de-DE. Use `default` for the server's.
+        #[arg(long)]
+        metadata_language: Option<String>,
     },
     /// Prepare a batch through River, or one file or artwork item immediately.
     Prepare {
@@ -462,6 +465,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             scheduled,
             enrich,
             metadata_refresh_days,
+            metadata_language,
         } => {
             let library = get(pool, &name).await?;
             let mut tx = pool.begin().await?;
@@ -472,6 +476,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                 scheduled,
                 enrich,
                 metadata_refresh_days,
+                metadata_language.as_deref(),
             )
             .await?;
             audit(&mut tx, None, "library.configured", "library", library.id).await?;
@@ -650,13 +655,54 @@ async fn describe_files(
     Ok(())
 }
 
+/// The language of a library without a choice of its own.
+pub(crate) const DEFAULT_LANGUAGE: &str = "en-US";
+
+/// Store a metadata language, or return to the default with `default` or an
+/// empty value. A change asks for the library's matched items again.
+async fn set_language(conn: &mut sqlx::PgConnection, id: Uuid, value: &str) -> Result<()> {
+    let chosen = match value {
+        "" | "default" => None,
+        value => {
+            Some(heya_metadata_client::api::locale(Some(value)).context("unsupported language")?)
+        }
+    };
+    let old: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM libraries_config
+         WHERE library_id=$1 AND library_path_id IS NULL AND key='metadata_language'",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(language) = chosen {
+        volume::paths::set(conn, id, None, "metadata_language", language).await?;
+    } else {
+        sqlx::query(
+            "DELETE FROM libraries_config
+             WHERE library_id=$1 AND library_path_id IS NULL AND key='metadata_language'",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let language = chosen.unwrap_or(DEFAULT_LANGUAGE);
+    if old.as_deref().unwrap_or(DEFAULT_LANGUAGE) != language {
+        crate::metadata::relanguage(conn, id, language).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn configure(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
     scheduled: Option<bool>,
     enrich: Option<bool>,
     metadata_refresh_days: Option<i32>,
+    metadata_language: Option<&str>,
 ) -> Result<()> {
+    if let Some(language) = metadata_language {
+        set_language(conn, id, language).await?;
+    }
     if let Some(days) = metadata_refresh_days {
         anyhow::ensure!(matches!(days, 0 | 30 | 60 | 90), "use 0, 30, 60 or 90 days");
         if days > 0 {

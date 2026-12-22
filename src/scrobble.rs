@@ -25,7 +25,11 @@ const USER: &str = "listenbrainz_user";
 const SINCE: &str = "listenbrainz_since";
 const LAST_SENT: &str = "listenbrainz_last_sent";
 const ERROR: &str = "listenbrainz_error";
-const STATE: &[&str] = &[SCHEME, USER, SINCE, LAST_SENT, ERROR];
+/// Whether loved songs are sent. A new connection starts with `true`.
+const LOVES: &str = "listenbrainz_loves";
+/// One key per loved or unloved song that waits, with its score.
+const LOVE: &str = "listenbrainz_love:";
+const STATE: &[&str] = &[SCHEME, USER, SINCE, LAST_SENT, ERROR, LOVES];
 const REFUSED: &str = "token_refused";
 
 const BATCH: i64 = 100;
@@ -387,6 +391,9 @@ async fn send(pool: &PgPool, account: Uuid) -> Result<WorkOutcome> {
     if !listens.is_empty() {
         batches.push(&listens);
     }
+    if let Some(outcome) = feedback(pool, account, sealed, &token).await? {
+        return Ok(outcome);
+    }
     let mut pause = None;
     while let Some(batch) = batches.pop() {
         if let Some(pause) = pause {
@@ -427,6 +434,152 @@ async fn send(pool: &PgPool, account: Uuid) -> Result<WorkOutcome> {
     } else {
         WorkOutcome::Complete
     })
+}
+
+async fn forget_loves(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM config WHERE account_id=$1 AND starts_with(key,$2)")
+        .bind(account)
+        .bind(LOVE)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Keep the newest state of songs that were loved or unloved, in the
+/// transaction of that change. Nothing is kept unless the account sends loves.
+pub(crate) async fn love(
+    conn: &mut PgConnection,
+    account: Uuid,
+    songs: &[Uuid],
+    loved: bool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO config(account_id,key,value)
+         SELECT $1,$3||e.id,$4 FROM entities e WHERE e.id=ANY($2) AND e.kind='track'
+           AND EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$5 AND value='true')
+           AND EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$6)
+         ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=clock_timestamp()",
+    )
+    .bind(account)
+    .bind(songs)
+    .bind(LOVE)
+    .bind(if loved { "1" } else { "0" })
+    .bind(LOVES)
+    .bind(TOKEN)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Queue a send now, after a change outside this module.
+pub(crate) async fn wake(pool: &PgPool, account: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    enqueue(pool, &mut tx, account).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Turn the sending of loved songs on or off. Off also drops what waits.
+pub(crate) async fn set_loves(pool: &PgPool, account: Uuid, on: bool) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let connected: Option<String> =
+        sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key=$2 FOR UPDATE")
+            .bind(account)
+            .bind(TOKEN)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if connected.is_none() {
+        return Ok(false);
+    }
+    put(&mut tx, account, LOVES, if on { "true" } else { "false" }).await?;
+    if !on {
+        forget_loves(&mut tx, account).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn submit_feedback(
+    token: &Token,
+    recording: Uuid,
+    score: i8,
+) -> Result<Option<Duration>, Failure> {
+    let response = request(
+        reqwest::Method::POST,
+        "/1/feedback/recording-feedback",
+        token,
+    )?
+    .json(&json!({ "recording_mbid": recording, "score": score }))
+    .send()
+    .await
+    .map_err(|_| Failure::Later(None))?;
+    match response.status().as_u16() {
+        200 => Ok(response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|left| left.as_bytes() == b"0")
+            .then(|| reset_in(&response))
+            .flatten()),
+        400 => Err(Failure::Rejected),
+        401 => Err(Failure::Refused),
+        429 => Err(Failure::Later(reset_in(&response))),
+        _ => Err(Failure::Later(None)),
+    }
+}
+
+/// Send the waiting loves, one request per song. Returns the outcome of the
+/// job when it must stop here.
+async fn feedback(
+    pool: &PgPool,
+    account: Uuid,
+    sealed: &str,
+    token: &Token,
+) -> Result<Option<WorkOutcome>> {
+    // A song without a MusicBrainz recording ID has nothing to send.
+    let waiting: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT c.key,c.value,(SELECT d.value FROM entities_details d
+             WHERE d.entity_id::text=substr(c.key,length($2)+1) AND d.key='musicbrainz'
+             ORDER BY d.ordinal LIMIT 1)
+         FROM config c WHERE c.account_id=$1 AND starts_with(c.key,$2)
+         ORDER BY c.updated_at,c.key LIMIT $3",
+    )
+    .bind(account)
+    .bind(LOVE)
+    .bind(BATCH)
+    .fetch_all(pool)
+    .await?;
+    let more = waiting.len() as i64 == BATCH;
+    for (key, score, recording) in waiting {
+        let mut pause = None;
+        if let Some(recording) = recording.as_deref().and_then(tag_mbid) {
+            match submit_feedback(token, recording, i8::from(score == "1")).await {
+                Ok(wait) => pause = wait,
+                Err(Failure::Rejected) => note(pool, account, sealed, "love_rejected").await?,
+                Err(Failure::Refused) => {
+                    note(pool, account, sealed, REFUSED).await?;
+                    return Ok(Some(WorkOutcome::Complete));
+                }
+                Err(Failure::Later(wait)) => {
+                    note(pool, account, sealed, "service_unavailable").await?;
+                    match wait {
+                        Some(wait) => return Ok(Some(WorkOutcome::Snooze(wait))),
+                        None => bail!("ListenBrainz is unavailable"),
+                    }
+                }
+            }
+        }
+        // A change made during the request stays for the next send.
+        sqlx::query("DELETE FROM config WHERE account_id=$1 AND key=$2 AND value=$3")
+            .bind(account)
+            .bind(key)
+            .bind(score)
+            .execute(pool)
+            .await?;
+        if let Some(pause) = pause {
+            return Ok(Some(WorkOutcome::Snooze(pause)));
+        }
+    }
+    Ok(more.then_some(WorkOutcome::Snooze(Duration::from_secs(1))))
 }
 
 /// One unfinished job per account, including one that waits for a retry.
@@ -470,13 +623,15 @@ async fn sweep(pool: &PgPool) -> Result<()> {
         "SELECT c.account_id FROM config c
          WHERE c.key=$1 AND c.account_id IS NOT NULL
            AND NOT EXISTS (SELECT FROM config e WHERE e.account_id=c.account_id AND e.key=$2 AND e.value=$3)
-           AND EXISTS (SELECT FROM play_events p JOIN entities t ON t.id=p.entity_id
+           AND (EXISTS (SELECT FROM play_events p JOIN entities t ON t.id=p.entity_id
                WHERE p.account_id=c.account_id AND p.completed AND p.scrobbled_at IS NULL
-                 AND t.kind='track')",
+                 AND t.kind='track')
+             OR EXISTS (SELECT FROM config l WHERE l.account_id=c.account_id AND starts_with(l.key,$4)))",
     )
     .bind(TOKEN)
     .bind(ERROR)
     .bind(REFUSED)
+    .bind(LOVE)
     .fetch_all(pool)
     .await?;
     let client = Client::builder(pool.clone()).build()?;
@@ -509,6 +664,8 @@ pub(crate) struct Connection {
     waiting: i64,
     /// ListenBrainz refused the token. Listens wait until a new one is stored.
     refused: bool,
+    /// Whether loved and unloved songs are sent.
+    loves: bool,
 }
 
 pub(crate) async fn status(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<Connection>> {
@@ -541,6 +698,7 @@ pub(crate) async fn status(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<
         last_sent_at: time(LAST_SENT),
         waiting,
         refused: value(ERROR) == Some(REFUSED),
+        loves: value(LOVES) == Some("true"),
     }))
 }
 
@@ -579,6 +737,8 @@ pub(crate) async fn connect(
         .execute(&mut *tx)
         .await?;
         put(&mut tx, account, SINCE, &now()).await?;
+        forget_loves(&mut tx, account).await?;
+        put(&mut tx, account, LOVES, "true").await?;
     }
     put(&mut tx, account, TOKEN, &sealed).await?;
     put(&mut tx, account, SCHEME, smb::SCHEME).await?;
@@ -594,6 +754,7 @@ pub(crate) async fn disconnect(pool: &PgPool, account: Uuid) -> sqlx::Result<()>
     let mut tx = pool.begin().await?;
     forget(&mut tx, account, &[TOKEN]).await?;
     forget(&mut tx, account, STATE).await?;
+    forget_loves(&mut tx, account).await?;
     tx.commit().await
 }
 

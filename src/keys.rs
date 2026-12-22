@@ -113,6 +113,7 @@ impl<'name> Key<'name> {
                 | "refresh_metadata" | "artwork" | "cast_members" | "ratings" | "missing_episodes",
             ) => Bool,
             (Library, "metadata_refresh_days") => MetadataRefreshDays,
+            (Library, "metadata_language") => Text,
             (Path, "share_type") => ShareType,
             (Path, "smb_host" | "smb_share" | "link_root" | "scan_root_identity") => Text,
             (Path, "smb_port") => Port,

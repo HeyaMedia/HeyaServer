@@ -35,7 +35,7 @@ use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 
 use crate::stats::{self, Stats};
-pub(crate) use client::{choose_artwork, sweep_artwork, warm_artwork};
+pub(crate) use client::{choose_artwork, sweep_artwork, sweep_uploads, warm_artwork};
 use error::{ApiError, Problem};
 pub(crate) use events::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
 pub(crate) use playback::{prepared, sweep_subtitles};

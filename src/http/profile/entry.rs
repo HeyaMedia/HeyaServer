@@ -233,6 +233,12 @@ pub(super) struct Playlist {
     /// A smart playlist has rules in place of tracks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) rules: Option<crate::http::client::SmartRules>,
+    /// The place among the pinned playlists, from 0. Only `pin` changes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pinned: Option<i32>,
+    /// The address of the uploaded cover. Only the cover routes change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cover: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -434,6 +440,12 @@ impl Entry {
                 let mut value = json!({"name": list.name, "count": tracks.len(), "tracks": tracks});
                 if let Some(rules) = list.rules {
                     value["rules"] = json!(rules);
+                }
+                if let Some(pinned) = list.pinned {
+                    value["pinned"] = json!(pinned);
+                }
+                if let Some(cover) = list.cover {
+                    value["cover"] = json!(cover);
                 }
                 value
             }

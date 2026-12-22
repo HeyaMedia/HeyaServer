@@ -51,6 +51,24 @@ pub(super) async fn connect(
     read(SignedIn(session), State(pool)).await
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ListenBrainzSettings {
+    /// Send loved and unloved songs.
+    loves: bool,
+}
+
+pub(super) async fn settings(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Json(input): Json<ListenBrainzSettings>,
+) -> Result<Json<Scrobbling>, ApiError> {
+    if !scrobble::set_loves(&pool, session.user, input.loves).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "not_connected"));
+    }
+    read(SignedIn(session), State(pool)).await
+}
+
 pub(super) async fn disconnect(
     SignedIn(session): SignedIn,
     State(pool): State<PgPool>,

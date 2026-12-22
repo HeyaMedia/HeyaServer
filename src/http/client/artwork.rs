@@ -8,7 +8,33 @@ mod provider;
 mod sources;
 mod upload;
 
+pub(crate) use upload::sweep_uploads;
 pub(in crate::http) use upload::{prune_uploads, save_upload};
+
+/// The address of an uploaded playlist cover. It changes with the picture.
+pub(in crate::http) fn cover_url(playlist: Uuid, value: &str) -> String {
+    format!(
+        "/v1/playlists/playlist-{playlist}/cover?v={}",
+        revision(Role::Cover.name(), value)
+    )
+}
+
+/// Serve a sized preview of an uploaded picture. The caller checks access and
+/// reads `value` from the database, never from the request.
+pub(in crate::http) async fn upload_preview(
+    value: &str,
+    query: PreviewQuery,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let role = Role::Cover;
+    let width = snap(query.w.unwrap_or_else(|| role.default_width()));
+    let missing = || ApiError::new(StatusCode::NOT_FOUND, "artwork_missing");
+    let data = upload::read(value).await.ok_or_else(missing)?;
+    let original = Original::new(data, role, width, false)
+        .await
+        .ok_or_else(missing)?;
+    respond(original.preview, value, role, query.v.as_deref(), headers)
+}
 
 pub(crate) use library::sweep;
 

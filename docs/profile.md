@@ -116,6 +116,50 @@ A worker sends the listens, at most 100 in each request. Playback never waits fo
 - After HTTP 401, the server stops and sets `refused`. Listens wait until you store a new token.
 - A new token of the same ListenBrainz user keeps the waiting listens. A token of another user starts a new connection and drops them, as `DELETE` does.
 
+#### Loved songs
+
+The server sends each loved song as ListenBrainz feedback with score 1. Removing the love sends score 0.
+It does not import loves. It skips a song without a MusicBrainz recording ID, and albums and artists.
+
+A new connection sends loves. A connection made before this feature does not, until the account turns it on.
+Loves made before the connection are not sent.
+
+Turn it on or off with `PATCH /v1/account/scrobbling/listenbrainz`:
+
+```json
+{"loves":false}
+```
+
+The answer is the connection, which includes `loves`. HTTP 409 `not_connected` means that no token is stored.
+
+### Playlist pins and covers
+
+Pinned playlists come first, in the order that the account chooses. Send these operations to `POST /v1/profile/playlists/ops`:
+
+```json
+{"op_id":"<UUIDv7>","op":"pin","id":"playlist-…","before":"playlist-…"}
+{"op_id":"<UUIDv7>","op":"unpin","id":"playlist-…"}
+```
+
+`pin` also moves a pinned playlist. Without `before`, the playlist goes last.
+If `before` is no longer pinned, the answer is HTTP 409 `target_changed`.
+
+A playlist entry has `pinned`, its place from 0, and `cover`, the address of its own picture:
+
+```json
+{"name":"Road","count":2,"tracks":["…"],"pinned":0,"cover":"/v1/playlists/playlist-…/cover?v=cac8d36827c4"}
+```
+
+Both fields are absent when they do not apply. A client then draws its own cover.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /v1/playlists/{id}/cover` | Stores the request body as the cover. Returns HTTP 204. |
+| `GET /v1/playlists/{id}/cover?w=480` | Returns a WebP preview |
+| `DELETE /v1/playlists/{id}/cover` | Removes the cover. Returns HTTP 204. |
+
+Only the owner can use these routes. An upload has the same limits as [item artwork](admin.md#item-editing).
+
 ### ListenBrainz history import
 
 A connected account can add its past listens to Heya.

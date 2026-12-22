@@ -1,4 +1,5 @@
 mod changes;
+mod covers;
 mod dj;
 mod entry;
 mod history;
@@ -115,6 +116,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Store a ListenBrainz token and send songs completed from now on")
                     .response::<200, Json<scrobbling::Scrobbling>>()
             })
+            .patch_with(scrobbling::settings, |op| {
+                use super::admin::errors;
+                errors::<409>(signed_in(op), &["not_connected"])
+                    .id("configureListenBrainz")
+                    .tag("Profile")
+                    .summary("Turn the sending of loved songs on or off")
+                    .response::<200, Json<scrobbling::Scrobbling>>()
+            })
             .delete_with(scrobbling::disconnect, |op| {
                 signed_in(op)
                     .id("disconnectListenBrainz")
@@ -209,6 +218,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .layer(DefaultBodyLimit::max(512 * 1024))
+        .merge(covers::routes())
 }
 
 #[derive(Deserialize, JsonSchema)]

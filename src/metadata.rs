@@ -37,7 +37,7 @@ pub(crate) use hierarchy::parts;
 pub(crate) use hierarchy::queue as queue_hierarchy;
 pub(crate) use items::enqueue_library;
 pub(crate) use items::{retry_in, review_candidates, review_search, select_in, start_root};
-pub(crate) use snapshots::{Recheck, recheck};
+pub(crate) use snapshots::{Recheck, recheck, relanguage};
 pub(crate) use storefront::queue as queue_store_tags;
 pub use sync::consume;
 pub(crate) use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};

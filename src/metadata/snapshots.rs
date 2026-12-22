@@ -49,6 +49,35 @@ pub async fn recheck(conn: &mut PgConnection, scope: Recheck) -> sqlx::Result<i6
     Ok(queued.rows_affected() as i64)
 }
 
+/// Ask for the items of a library in another language. Matched items are read
+/// again, parents first, a few each second, so other work keeps its turn.
+pub(crate) async fn relanguage(
+    conn: &mut PgConnection,
+    library: Uuid,
+    language: &str,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "WITH due AS (
+            SELECT m.entity_id,row_number() OVER (ORDER BY e.parent_id IS NOT NULL,
+                       p.parent_id IS NOT NULL,e.id)-1 AS place
+            FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+            LEFT JOIN entities p ON p.id=e.parent_id
+            WHERE e.library_id=$1 AND m.language IS NOT NULL AND m.language<>$2)
+        UPDATE entity_metadata m SET language=$2,
+            next_retry_at=CASE WHEN m.match_state='ready' AND m.provider_entity_key IS NOT NULL
+                THEN now()+due.place*interval '300 milliseconds' ELSE m.next_retry_at END,
+            attempts=CASE WHEN m.match_state='ready' THEN 0 ELSE m.attempts END,
+            last_error=CASE WHEN m.match_state<>'ready' THEN m.last_error END,
+            refresh_request_key=CASE WHEN m.match_state<>'ready' THEN m.refresh_request_key END
+        FROM due WHERE m.entity_id=due.entity_id",
+    )
+    .bind(library)
+    .bind(language)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 pub(super) async fn queue_page(
     conn: &mut PgConnection,
     library: Option<&str>,

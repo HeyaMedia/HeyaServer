@@ -15,9 +15,10 @@ macro_rules! available_source {
 }
 
 mod artwork;
+pub(crate) use artwork::sweep_uploads;
 pub(in crate::http) use artwork::{
-    PreviewQuery, preview_url, prune_uploads, remote_poster, remote_poster_query,
-    remote_poster_source, save_upload,
+    PreviewQuery, cover_url, preview_url, prune_uploads, remote_poster, remote_poster_query,
+    remote_poster_source, save_upload, upload_preview,
 };
 pub(crate) use artwork::{sweep as sweep_artwork, warm as warm_artwork};
 mod display;

@@ -200,8 +200,8 @@ async fn named_entry(
         .map(|row| Reference::canonical(row.entity_id))
         .collect();
     Ok(if kind == "playlist" {
-        let rules: Option<Json<SmartRules>> =
-            sqlx::query_scalar("SELECT rules FROM lists WHERE id=$1")
+        let (rules, pinned, cover): (Option<Json<SmartRules>>, Option<i32>, Option<String>) =
+            sqlx::query_as("SELECT rules,pin_position,cover FROM lists WHERE id=$1")
                 .bind(list)
                 .fetch_one(conn)
                 .await?;
@@ -209,6 +209,8 @@ async fn named_entry(
             name,
             tracks: members,
             rules: rules.map(|rules| rules.0),
+            pinned,
+            cover: cover.map(|value| crate::http::client::cover_url(list, &value)),
         })
     } else {
         Entry::List(NamedList {
@@ -365,6 +367,9 @@ pub(super) async fn flags(
     };
     if changed {
         touch(conn, list).await?;
+        if kind == "loved" {
+            crate::scrobble::love(conn, user, ids, add).await?;
+        }
     }
     Ok(changed)
 }

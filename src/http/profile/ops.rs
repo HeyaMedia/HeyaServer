@@ -63,6 +63,16 @@ enum Action {
     Delete {
         id: String,
     },
+    /// Pin a playlist, or move a pinned one, before another pinned playlist.
+    /// Without `before` it goes last.
+    Pin {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
+    Unpin {
+        id: String,
+    },
     Add {
         id: Option<String>,
         items: Vec<String>,
@@ -144,6 +154,7 @@ impl Action {
     fn id(&self) -> Option<&str> {
         match self {
             Self::Rename { id, .. } | Self::SetRules { id, .. } | Self::Delete { id } => Some(id),
+            Self::Pin { id, .. } | Self::Unpin { id } => Some(id),
             Self::Add { id, .. } | Self::Remove { id, .. } | Self::Move { id, .. } => id.as_deref(),
             _ => None,
         }
@@ -156,6 +167,7 @@ impl Action {
                     section == Section::Playlists && items.is_empty() && rules.valid()
                 }),
                 Self::SetRules { rules, .. } => section == Section::Playlists && rules.valid(),
+                Self::Pin { .. } | Self::Unpin { .. } => section == Section::Playlists,
                 _ => self.id().is_some(),
             },
             Section::Loved | Section::LovedAlbums | Section::LovedArtists => matches!(
@@ -533,6 +545,21 @@ async fn record(
         current
     };
     tx.commit().await?;
+    if changed
+        && section == Section::Playlists
+        && let Action::Delete { id } = action
+        && let Some(list) = lists::named_id(id, lists::named_kind(section))
+        && let Err(error) = crate::http::client::prune_uploads(pool, list).await
+    {
+        tracing::warn!(%error, %list, "could not delete the cover of a playlist");
+    }
+    // A connected account sends new and removed loves to ListenBrainz.
+    if changed
+        && section == Section::Loved
+        && let Err(error) = crate::scrobble::wake(pool, user).await
+    {
+        tracing::warn!(%error, "could not queue ListenBrainz feedback");
+    }
     Ok(Outcome {
         collection_id,
         applied_revision,
@@ -618,6 +645,17 @@ impl Store<'_> {
             let removed = lists::remove(self.conn, self.user, self.section, &id).await?;
             return Ok((id, removed));
         }
+        match action {
+            Action::Pin { before, .. } => {
+                let changed = self.pin(&id, true, before.as_deref()).await?;
+                return Ok((id, changed));
+            }
+            Action::Unpin { .. } => {
+                let changed = self.pin(&id, false, None).await?;
+                return Ok((id, changed));
+            }
+            _ => {}
+        }
         let (name, old, rules) = if let Action::Create { name, rules, .. } = action {
             (
                 self.name(&id, name.as_deref()).await?,
@@ -681,6 +719,59 @@ impl Store<'_> {
             .save(&id, collection_entry(self.section, name, members, rules))
             .await?;
         Ok((id, changed))
+    }
+
+    /// Put a playlist in the pinned order, or take it out, and number the rest.
+    async fn pin(&mut self, id: &str, pinned: bool, before: Option<&str>) -> Result<bool, Fault> {
+        let kind = lists::named_kind(self.section);
+        let list = lists::named_id(id, kind).ok_or_else(invalid)?;
+        let rows: Vec<(Uuid, Option<i32>)> = sqlx::query_as(
+            "SELECT id,pin_position FROM lists WHERE account_id=$1 AND type=$2
+             ORDER BY pin_position,id",
+        )
+        .bind(self.user)
+        .bind(kind)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        if !rows.iter().any(|row| row.0 == list) {
+            return Err(hidden().into());
+        }
+        let old: Vec<Uuid> = rows
+            .iter()
+            .filter(|row| row.1.is_some())
+            .map(|row| row.0)
+            .collect();
+        let mut order: Vec<Uuid> = old.iter().copied().filter(|&other| other != list).collect();
+        if pinned {
+            let at = match before {
+                None => order.len(),
+                Some(before) => {
+                    let before = lists::named_id(before, kind).ok_or_else(invalid)?;
+                    if before == list {
+                        return Ok(false);
+                    }
+                    order
+                        .iter()
+                        .position(|&other| other == before)
+                        .ok_or_else(target_changed)?
+                }
+            };
+            order.insert(at, list);
+        }
+        if order == old {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE lists SET pin_position=array_position($3::uuid[],id)-1
+             WHERE account_id=$1 AND type=$2
+               AND pin_position IS DISTINCT FROM array_position($3::uuid[],id)-1",
+        )
+        .bind(self.user)
+        .bind(kind)
+        .bind(&order)
+        .execute(&mut *self.conn)
+        .await?;
+        Ok(true)
     }
 
     async fn loved(&mut self, action: &Action) -> Result<bool, Fault> {
@@ -1237,6 +1328,8 @@ fn collection_entry(
             name,
             tracks: members,
             rules,
+            pinned: None,
+            cover: None,
         })
     }
 }

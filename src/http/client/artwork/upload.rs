@@ -93,7 +93,8 @@ pub(super) async fn read(value: &str) -> Option<Vec<u8>> {
 /// Delete the uploaded pictures of an item that no choice uses now.
 pub(in crate::http) async fn prune_uploads(pool: &PgPool, item: Uuid) -> anyhow::Result<()> {
     let values: Vec<String> = sqlx::query_scalar(
-        "SELECT value FROM entity_overrides WHERE entity_id=$1 AND value LIKE 'upload:%'",
+        "SELECT value FROM entity_overrides WHERE entity_id=$1 AND value LIKE 'upload:%'
+         UNION ALL SELECT cover FROM lists WHERE id=$1 AND cover IS NOT NULL",
     )
     .bind(item)
     .fetch_all(pool)
@@ -115,5 +116,39 @@ pub(in crate::http) async fn prune_uploads(pool: &PgPool, item: Uuid) -> anyhow:
             tokio::fs::remove_file(file.path()).await?;
         }
     }
+    if used.is_empty() {
+        // A concurrent upload keeps the folder, which then is not empty.
+        let _ = tokio::fs::remove_dir(folder(item)).await;
+    }
     Ok(())
+}
+
+/// Delete the upload folders of items and playlists that no longer exist.
+pub(crate) async fn sweep_uploads(pool: &PgPool) -> anyhow::Result<usize> {
+    let Ok(mut folders) = tokio::fs::read_dir(crate::storage::dir("uploads").join("artwork")).await
+    else {
+        return Ok(0);
+    };
+    let mut owners = Vec::new();
+    while let Some(entry) = folders.next_entry().await? {
+        if let Some(owner) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| Uuid::parse_str(name).ok())
+        {
+            owners.push(owner);
+        }
+    }
+    let gone: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT o.id FROM unnest($1::uuid[]) o(id)
+         WHERE NOT EXISTS (SELECT FROM entities e WHERE e.id=o.id)
+           AND NOT EXISTS (SELECT FROM lists l WHERE l.id=o.id)",
+    )
+    .bind(owners)
+    .fetch_all(pool)
+    .await?;
+    for owner in &gone {
+        tokio::fs::remove_dir_all(folder(*owner)).await?;
+    }
+    Ok(gone.len())
 }

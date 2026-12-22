@@ -191,6 +191,9 @@ async fn purge_batch(pool: &PgPool, id: Uuid) -> Result<Batch> {
     if let Err(error) = crate::http::sweep_subtitles(pool).await {
         tracing::warn!(%error, "could not remove the subtitle files of a library");
     }
+    if let Err(error) = crate::http::sweep_uploads(pool).await {
+        tracing::warn!(%error, "could not remove the uploaded pictures of a library");
+    }
     Ok(Batch::Complete)
 }
 
