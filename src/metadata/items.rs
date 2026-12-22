@@ -859,6 +859,21 @@ async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) ->
         .bind(error)
         .execute(&mut *tx)
         .await?;
+        if matches!(state, "no_match" | "needs_review") && job.provider.is_none() {
+            // Songs normally match through their album. Without one, each song
+            // gets its own lookup by title, artist and length.
+            sqlx::query(
+                "INSERT INTO entity_metadata(entity_id,language,next_retry_at)
+                 SELECT track.id,m.language,now() FROM entities album
+                 JOIN entity_metadata m ON m.entity_id=album.id
+                 JOIN entities track ON track.parent_id=album.id AND track.kind='track'
+                 WHERE album.id=$1 AND album.kind='album' AND track.available
+                 ON CONFLICT(entity_id) DO NOTHING",
+            )
+            .bind(job.id)
+            .execute(&mut *tx)
+            .await?;
+        }
         if state == "no_match" && job.provider.is_none() {
             let parent: Option<Uuid> =
                 sqlx::query_scalar("SELECT parent_id FROM entities WHERE id=$1")
