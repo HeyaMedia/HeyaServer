@@ -344,7 +344,12 @@ fn read_frame(path: &Path, at: u64) -> Option<Vec<u8>> {
     (bytes.starts_with(b"\xff\xd8") && bytes.ends_with(b"\xff\xd9")).then_some(bytes)
 }
 
-async fn frames(input: &MediaInput, video: Video, workload: &str) -> Result<Vec<u8>> {
+async fn frames(
+    input: &MediaInput,
+    video: Video,
+    workload: &str,
+    budget: Duration,
+) -> Result<Vec<u8>> {
     let (program, reshape) = render::stills(workload);
     let seconds = video.duration.div_ceil(MAX_FRAMES as u64 * 1000).max(10);
     let filter = format!(
@@ -389,8 +394,8 @@ async fn frames(input: &MediaInput, video: Video, workload: &str) -> Result<Vec<
         "image2pipe",
         "pipe:1",
     ]);
-    let bytes = probe::output_with_timeout(cmd, MAX_SHEET, Duration::from_secs(600))
-        .await?
+    let bytes = probe::output_or_reason(cmd, MAX_SHEET, budget)
+        .await
         .context("no preview frames")?;
     ensure!(
         bytes.starts_with(b"\xff\xd8") && bytes.ends_with(b"\xff\xd9"),
@@ -444,6 +449,10 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
         .extension()
         .and_then(|v| v.to_str())
         .unwrap_or("");
+    // A worker knows the program already. A command line run has to look.
+    crate::accelerator::find_reshaper().await;
+    // Both jobs read the whole file, so a large one on a share needs longer.
+    let budget = Duration::from_secs(600 + file.size() / 10_000_000);
     let plan = plan::decide(&probe, &Profile::default(), extension)
         .map_err(|code| anyhow::anyhow!(code))?;
     let video = Video::new(id, stamp, plan.video.context("no video")?, plan.duration_ms);
@@ -452,9 +461,9 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
     }
     let input = file.input().await?;
     let data = if preview {
-        frames(&input, video, &plan.workload).await?
+        frames(&input, video, &plan.workload, budget).await?
     } else {
-        video.boundaries(&input, Duration::from_secs(600)).await?;
+        video.boundaries(&input, budget).await?;
         return Ok(());
     };
     let current = source.checked(pool, Purpose::Scan).await?;

@@ -429,7 +429,7 @@ Removing or replacing a reference file invalidates its matches on rescan.
 Profile 5 has no HDR10 or SDR base layer. A plain tone map gives green and purple pictures, so conversion
 has to apply the Dolby Vision data of each frame. Common FFmpeg builds cannot do this.
 Heya uses the `tonemapx` filter of [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg/releases)
-(GPL version 3), and `tonemap_videotoolbox` on macOS. Heya runs it as a separate program and only for these files.
+(GPL version 3), and `tonemap_videotoolbox` on macOS. Heya runs it as a separate program, for these files and for HDR10 on Metal.
 The result is SDR in BT.709, at most 1920 by 1080. HDR players get the same SDR conversion.
 The `native` preset converts profile 5 too, because libmpv draws it with wrong colors in the app.
 
@@ -467,6 +467,9 @@ Each run converts two seconds. The time counts from when FFmpeg has opened the s
 For a source on a network share, the server first reads that part of the file once.
 It tests software, same-device processing, mixed software and hardware, and transfers between adapters.
 For compatible PQ sources, Heya can measure hardware tone mapping on a Video Acceleration API (VAAPI) device.
+On macOS, with [jellyfin-ffmpeg](#dolby-vision-profile-5) installed, the VideoToolbox path for an HDR10 source
+tone maps with Metal. Without the program, that path tone maps on the processor.
+Dolby Vision sources with an HDR10 base layer keep the processor tone map.
 Other routes can use software tone mapping with hardware decoding or encoding.
 Bitmap overlays use software decoding and composition. The encoder can still use hardware.
 The measurements include scaling and any required video filters.

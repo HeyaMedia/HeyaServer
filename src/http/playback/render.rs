@@ -190,16 +190,34 @@ impl Segment<'_> {
         };
         let audio = if p.copy_audio { "copy" } else { "aac" };
         format!(
-            "{}/{mux}/h264/{}x{}/{}/{filter}/zscale={}/vaapi-hdr={}/{audio}-{}ch",
+            "{}/{mux}/h264/{}x{}/{}/{filter}/zscale={}/vaapi-hdr={}/metal-hdr={}/{audio}-{}ch",
             p.workload,
             r.width,
             r.height,
             r.kbps,
             self.filters.zscale,
             self.filters.vaapi,
+            metal_hdr(p).is_some(),
             p.channels
         )
     }
+}
+
+/// HDR10 that a hardware tone map may convert.
+fn plain_hdr10(plan: &Plan) -> bool {
+    plan.tone_map
+        && plan.workload.contains("/smpte2084/")
+        && plan.source_dynamic_range != Some(DynamicRange::DolbyVision)
+        && !plan.reasons.iter().any(|r| r == "dolby_vision")
+}
+
+/// The FFmpeg with a Metal tone map, when it is installed and the source is HDR10.
+/// The common FFmpeg has none, so its VideoToolbox path converts on the processor.
+fn metal_hdr(plan: &Plan) -> Option<accelerator::Reshaper> {
+    plain_hdr10(plan)
+        .then(accelerator::reshaper)
+        .flatten()
+        .filter(|program| program.metal)
 }
 
 fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: bool) -> Command {
@@ -225,20 +243,23 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
         .reshapes_dolby_vision()
         .then(accelerator::reshaper)
         .flatten();
+    let hdr10 = plain_hdr10(plan);
+    let metal = metal_hdr(plan);
     let native = route
         .filter(|_| !plan.deinterlace && !plan.burn_subtitle && rendition.width > 0)
         .and_then(|route| {
-            if let Some(reshaper) = &reshaper {
+            let videotoolbox = || {
                 route
                     .native_scale()
-                    .filter(|(format, _)| reshaper.metal && *format == "videotoolbox_vld")
+                    .filter(|(format, _)| *format == "videotoolbox_vld")
+            };
+            if let Some(reshaper) = &reshaper {
+                videotoolbox().filter(|_| reshaper.metal)
             } else if !plan.tone_map {
                 route.native_scale()
-            } else if available.vaapi
-                && plan.workload.contains("/smpte2084/")
-                && plan.source_dynamic_range != Some(DynamicRange::DolbyVision)
-                && !plan.reasons.iter().any(|r| r == "dolby_vision")
-            {
+            } else if metal.is_some() && videotoolbox().is_some() {
+                videotoolbox()
+            } else if available.vaapi && hdr10 {
                 route.native_hdr()
             } else {
                 None
@@ -253,7 +274,9 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     } else {
         start
     };
-    let program = reshaper
+    // HDR10 moves to the other FFmpeg only for the path that tone maps on Metal.
+    let other = reshaper.or_else(|| metal.filter(|_| native.is_some()));
+    let program = other
         .as_ref()
         .map_or(Path::new("ffmpeg"), |r| r.program.as_path());
     let mut cmd = input(program, path, seek, route, native, plan.tone_map);
@@ -285,7 +308,7 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 ));
             }
             if plan.tone_map {
-                let tone_map = if reshaper.is_some() {
+                let tone_map = if other.is_some() {
                     if native.is_some() {
                         // Scale first: the Metal tone map follows below.
                         ""
@@ -343,7 +366,7 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     rendition.width, rendition.height
                 ));
                 filters.push("setsar=1".into());
-                if reshaper.is_some() {
+                if other.is_some() {
                     filters.push(
                         "tonemap_videotoolbox=tonemap=bt2390:t=bt709:m=bt709:p=bt709:r=tv:format=nv12"
                             .into(),
@@ -537,8 +560,8 @@ pub(super) async fn keyframes(
             "-i",
         ])
         .arg(path);
-    let bytes = probe::output_with_timeout(command, 16 << 20, budget)
-        .await?
+    let bytes = probe::output_or_reason(command, 16 << 20, budget)
+        .await
         .context("no keyframe index")?;
     let mut offsets = vec![0];
     let mut first = None;

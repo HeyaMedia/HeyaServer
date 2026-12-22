@@ -66,6 +66,77 @@ pub(crate) async fn output_with_timeout(
     .context("media inspection timed out")?
 }
 
+/// FFmpeg was told to stop, as a restart or shutdown does. Nothing is wrong
+/// with the source.
+#[derive(Debug)]
+pub(crate) struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("media tool was stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Like [`output_with_timeout`], for work whose failure has to be explained.
+/// The error carries the last lines FFmpeg wrote, which can name the source.
+pub(crate) async fn output_or_reason(
+    mut command: Command,
+    limit: u64,
+    budget: Duration,
+) -> Result<Vec<u8>> {
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start media tool")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("missing media output")?
+        .take(limit + 1);
+    let mut stderr = child.stderr.take().context("missing media log")?;
+    tokio::time::timeout(budget, async {
+        let mut bytes = Vec::new();
+        let mut log = Vec::new();
+        let output = async {
+            stdout.read_to_end(&mut bytes).await?;
+            anyhow::ensure!(bytes.len() as u64 <= limit, "media output is too large");
+            Ok(())
+        };
+        let errors = async {
+            let mut part = [0; 1024];
+            loop {
+                let n = stderr.read(&mut part).await?;
+                if n == 0 {
+                    return Ok(());
+                }
+                log.extend_from_slice(&part[..n]);
+                log.drain(..log.len().saturating_sub(2048));
+            }
+        };
+        tokio::try_join!(output, errors)?;
+        let status = child.wait().await?;
+        if !status.success() {
+            // After a signal FFmpeg exits with 255, or with no code, and
+            // reports no error.
+            if log.is_empty() && matches!(status.code(), None | Some(255)) {
+                return Err(Stopped.into());
+            }
+            let log = String::from_utf8_lossy(&log);
+            let mut lines: Vec<_> = log.lines().rev().take(3).collect();
+            lines.reverse();
+            anyhow::bail!("media tool {status}: {}", lines.join(" | "));
+        }
+        Ok(bytes)
+    })
+    .await
+    .with_context(|| format!("media tool timed out after {} s", budget.as_secs()))?
+}
+
 // Decode a short sample of the first real video and audio streams. Cover
 // images are not video. This does not certify the rest of the file.
 pub async fn verify(input: &MediaInput) -> Result<bool> {

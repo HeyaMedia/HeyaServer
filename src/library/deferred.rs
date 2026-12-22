@@ -300,7 +300,10 @@ async fn process_file<'a>(
         result.hints = Some(hints);
         return Ok(Some(result));
     }
-    let mut probe = cached.filter(|value| work.probed && value["inspector"] == 2);
+    // A stored failure is never reused: asking for another inspection of a
+    // failed file must read it again.
+    let mut probe = cached
+        .filter(|value| work.probed && value["inspector"] == 2 && value.get("error").is_none());
     let budget = scope
         .probe_limit
         .is_none_or(|limit| stats.inspected < limit);

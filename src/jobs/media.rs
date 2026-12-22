@@ -49,7 +49,10 @@ macro_rules! worker {
             type Error = anyhow::Error;
 
             fn timeout(&self, _: &Job<$args>) -> WorkerTimeout {
-                WorkerTimeout::After(Duration::from_secs(660))
+                // Video indexes read whole files. The task sets its own
+                // limit by size; this one only catches a stuck job.
+                let video = matches!(Task::$task, Task::Keyframes | Task::Trickplay);
+                WorkerTimeout::After(Duration::from_secs(if video { 4 * 3600 } else { 660 }))
             }
 
             fn next_retry(
@@ -73,17 +76,43 @@ macro_rules! worker {
                     _ = ctx.cancellation_token().cancelled() => return Err(crate::library::interrupted()),
                     result = Task::$task.perform(&self.0, target) => result,
                 };
-                // Avoid including filenames, upstream URLs or SMB details in River.
                 match outcome {
                     Ok(count) => {
                         ctx.record_output(&serde_json::json!({"prepared":count}))?;
                         Ok(WorkOutcome::Complete)
                     }
-                    Err(_) => anyhow::bail!(concat!($name, " failed")),
+                    // A stopped tool is no failed attempt. Run the job again.
+                    Err(error) if error.is::<crate::library::probe::Stopped>() => {
+                        Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
+                    }
+                    Err(error) => {
+                        let cause = cause(&error);
+                        tracing::warn!(job = $name, file_id = %target.item_id, %cause, "job failed");
+                        anyhow::bail!("{} failed: {cause}", $name)
+                    }
                 }
             }
         }
     };
+}
+
+/// The error chain for River and the log, without addresses or paths. Those
+/// can name files, hosts, accounts and access tokens.
+fn cause(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .split_whitespace()
+        .map(|word| {
+            if word.contains('/') || word.contains('\\') {
+                "<location>"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(400)
+        .collect()
 }
 
 worker!(IndexVideo, "video_keyframes", Keyframes);
