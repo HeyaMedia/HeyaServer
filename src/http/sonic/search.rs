@@ -139,8 +139,9 @@ pub(super) struct Neighbor {
     pub approximate: bool,
 }
 
-/// Resolve grant-scoped candidates before retrieving full vectors. Small catalogs
-/// use exact scoring and large catalogs use indexed projection bands.
+/// Resolve grant-scoped candidates before retrieving full vectors. Use exact
+/// scoring through SHORTLIST. Large catalogs can use a half-precision HNSW
+/// index with projection bands as a fallback for sparse grants or plain SQL.
 pub(super) async fn neighbors(
     conn: &mut PgConnection,
     user: Uuid,
@@ -148,7 +149,24 @@ pub(super) async fn neighbors(
 ) -> Result<Vec<Neighbor>, ApiError> {
     let exact = crate::sonic::projection::bands(vector);
     let probes = crate::sonic::projection::probes(&exact);
-    Ok(sqlx::query_as(
+    // The portable query must parse on databases without the halfvec type.
+    let hnsw: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('sonic_analysis_neighbors')
+            AND indrelid='sonic_analysis'::regclass AND indisvalid)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let nearest = if hnsw {
+        "SELECT file_id FROM sonic_analysis
+         WHERE embedding IS NOT NULL AND cardinality(embedding)=1280
+           AND model_version=$2 AND (SELECT count(*) FROM small)>$4
+         ORDER BY embedding::halfvec(1280) <=> ($6::real[])::halfvec(1280) LIMIT $4"
+    } else {
+        "SELECT NULL::uuid AS file_id WHERE false"
+    };
+    // Only the two static subqueries above are interpolated. The same access,
+    // inspection and dislike filters apply to every candidate source.
+    let sql = format!(
         "WITH disliked AS MATERIALIZED (
              SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
              WHERE l.account_id = $1 AND l.type = 'disliked'
@@ -169,18 +187,25 @@ pub(super) async fn neighbors(
                )
          ), small AS MATERIALIZED (
              SELECT file_id, library_id, stamp FROM playable ORDER BY file_id LIMIT $4 + 1
+         ), nearest AS MATERIALIZED ({nearest}), vector_hits AS MATERIALIZED (
+             SELECT file_id, library_id, stamp FROM nearest JOIN playable USING (file_id)
          ), indexed AS MATERIALIZED (
              SELECT file_id, library_id, stamp FROM playable
              WHERE (SELECT count(*) FROM small) > $4 AND projection_bands && $3::integer[]
+               AND (SELECT count(*) FROM vector_hits) < 128
+               AND NOT EXISTS (SELECT FROM vector_hits h WHERE h.file_id=playable.file_id)
              ORDER BY (SELECT sum(CASE WHEN band = ANY($5::integer[]) THEN 2 ELSE 1 END)
                        FROM unnest(projection_bands) AS band WHERE band = ANY($3)) DESC, file_id
-             LIMIT $4
+             LIMIT $4 - (SELECT count(*) FROM vector_hits)
+         ), candidates AS MATERIALIZED (
+             SELECT * FROM vector_hits UNION ALL SELECT * FROM indexed
          ), shortlist AS MATERIALIZED (
-             SELECT file_id, library_id, stamp FROM
-                 (SELECT * FROM small ORDER BY file_id LIMIT $4) sample
-             WHERE NOT EXISTS (SELECT FROM indexed)
-             UNION ALL
-             SELECT * FROM indexed
+             SELECT * FROM candidates
+             UNION ALL (
+                 SELECT * FROM small s WHERE (SELECT count(*) FROM candidates) < 128
+                   AND NOT EXISTS (SELECT FROM candidates c WHERE c.file_id=s.file_id)
+                 ORDER BY file_id LIMIT $4 - (SELECT count(*) FROM candidates)
+             )
          )
          SELECT t.*, s.library_id, s.stamp, p.embedding,
                 (SELECT count(*) FROM small) > $4 AS approximate
@@ -197,15 +222,26 @@ pub(super) async fn neighbors(
                  AND r.available AND r.kind = 'artist'
              WHERE m.file_id = s.file_id AND NOT EXISTS (SELECT FROM disliked d WHERE d.entity_id = i.id)
              ORDER BY i.id LIMIT 2
-         ) t",
-    )
-    .bind(user)
-    .bind(VERSION)
-    .bind(probes)
-    .bind(SHORTLIST)
-    .bind(exact)
-    .fetch_all(conn)
-    .await?)
+         ) t"
+    );
+    let query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(user)
+        .bind(VERSION)
+        .bind(probes)
+        .bind(SHORTLIST)
+        .bind(exact);
+    if !hnsw {
+        return Ok(query.fetch_all(conn).await?);
+    }
+    // The default HNSW search can return only 40 rows before grants, dislikes
+    // and duplicate recordings are filtered. Keep the larger budget local.
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query("SET LOCAL hnsw.ef_search = 256")
+        .execute(&mut *tx)
+        .await?;
+    let rows = query.bind(vector).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 #[derive(Serialize, JsonSchema)]

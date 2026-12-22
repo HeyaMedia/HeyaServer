@@ -640,6 +640,16 @@ pub(super) struct Recordings {
 }
 
 impl Recordings {
+    pub(super) fn reserve(&mut self, track: &Track) -> bool {
+        if self.contains(track) {
+            return false;
+        }
+        self.stamps.insert(track.stamp.clone());
+        self.recordings.extend(track.recording.clone());
+        self.fingerprints.extend(track.fingerprint.clone());
+        true
+    }
+
     fn contains(&self, track: &Track) -> bool {
         self.stamps.contains(&track.stamp)
             || track
@@ -692,6 +702,16 @@ pub(super) fn select(
     mut blocked: Recordings,
     tail: Option<&Track>,
 ) -> Vec<Uuid> {
+    select_steps(&mut ranked, limit, &mut blocked, tail, |_, _, score| score)
+}
+
+pub(super) fn select_steps(
+    ranked: &mut Vec<(Track, f32)>,
+    limit: usize,
+    blocked: &mut Recordings,
+    tail: Option<&Track>,
+    score_at: impl Fn(usize, &Track, f32) -> f32,
+) -> Vec<Uuid> {
     let mut selected = Vec::new();
     let mut artists = HashMap::<Uuid, u32>::new();
     let mut albums = HashMap::<Uuid, u32>::new();
@@ -705,7 +725,9 @@ pub(super) fn select(
             .iter()
             .enumerate()
             .filter(|(_, (track, _))| !blocked.contains(track))
-            .max_by(|(_, (a, score_a)), (_, (b, score_b))| {
+            .map(|(index, (track, score))| (index, track, score_at(selected.len(), track, *score)))
+            .filter(|(_, _, score)| score.is_finite())
+            .max_by(|(_, a, score_a), (_, b, score_b)| {
                 let rank = |track: &Track, score: f32| {
                     score
                         - artists.get(&track.artist).copied().unwrap_or_default() as f32 * 0.28
@@ -716,7 +738,7 @@ pub(super) fn select(
                     .then_with(|| rank(a, *score_a).total_cmp(&rank(b, *score_b)))
                     .then(b.id.cmp(&a.id))
             });
-        let Some((index, _)) = best else { break };
+        let Some((index, _, _)) = best else { break };
         let (track, _) = ranked.swap_remove(index);
         previous = Some(track.artist);
         *artists.entry(track.artist).or_default() += 1;

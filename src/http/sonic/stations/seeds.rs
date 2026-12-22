@@ -25,12 +25,29 @@ impl MusicLabelKind {
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum MusicMixSeed {
-    Artist { id: Uuid },
-    Album { id: Uuid },
-    Track { id: Uuid },
-    Genre { value: String },
-    Mood { value: String },
-    Style { value: String },
+    Artist {
+        id: Uuid,
+    },
+    Album {
+        id: Uuid,
+    },
+    Track {
+        id: Uuid,
+    },
+    /// A sonic journey includes both selected tracks. Request 3 to 30 songs.
+    Journey {
+        from: Uuid,
+        to: Uuid,
+    },
+    Genre {
+        value: String,
+    },
+    Mood {
+        value: String,
+    },
+    Style {
+        value: String,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -63,6 +80,12 @@ pub(super) async fn build_mix(
         Artist { id } => for_item(&mut tx, user, id, search::Kind::Artist, limit).await?,
         Album { id } => for_item(&mut tx, user, id, search::Kind::Album, limit).await?,
         Track { id } => for_item(&mut tx, user, id, search::Kind::Track, limit).await?,
+        Journey { from, to } => {
+            if from == to || limit < 3 {
+                return Err(invalid());
+            }
+            super::super::dj::journey(&mut tx, user, from, to, limit.min(30)).await?
+        }
         Genre { value } => for_label(&mut tx, user, MusicLabelKind::Genre, &value, limit).await?,
         Mood { value } => for_label(&mut tx, user, MusicLabelKind::Mood, &value, limit).await?,
         Style { value } => for_label(&mut tx, user, MusicLabelKind::Style, &value, limit).await?,

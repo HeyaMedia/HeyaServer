@@ -234,6 +234,30 @@ async fn era(
     .await?)
 }
 
+/// An explicit journey keeps both endpoints. Never substitute radio when
+/// one endpoint lacks analysis or the two IDs are copies of one recording.
+pub(super) async fn journey(
+    conn: &mut PgConnection,
+    user: Uuid,
+    from: Uuid,
+    to: Uuid,
+    limit: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let first = track(conn, user, from).await?;
+    let last = track(conn, user, to).await?;
+    let ends = mixes::tracks(conn, user, &[from, to]).await?;
+    let mut blocked = mixes::blocked_recordings(conn, user, &[], false).await?;
+    if ends.len() != 2 || !ends.iter().all(|song| blocked.reserve(song)) {
+        return Ok(Vec::new());
+    }
+    let mut middle = voyage(conn, user, &first, Some(&last), &[from, to], limit - 2).await?;
+    if !middle.is_empty() {
+        middle.insert(0, from);
+        middle.push(to);
+    }
+    Ok(middle)
+}
+
 /// Walk between two sounds in even steps. Without a destination, end on a calm
 /// song near the seed.
 async fn voyage(
@@ -257,28 +281,70 @@ async fn voyage(
     let Some(end) = end else {
         return Ok(Vec::new());
     };
-    let steps = limit - usize::from(calm.is_some());
+    let steps = limit.saturating_sub(usize::from(calm.is_some()));
+    if steps == 0 {
+        return Ok(calm.into_iter().take(limit).collect());
+    }
     let mut excluded = excluded.to_vec();
     excluded.extend(calm);
-    let mut ids = Vec::new();
-    for step in 1..=steps {
-        let ratio = step as f32 / (steps + 1) as f32;
-        let point =
-            search::center([(start.clone(), 1.0 - ratio), (end.clone(), ratio)].into_iter());
-        let (scores, _) = mixes::neighbor_scores(conn, user, point.as_deref(), &excluded).await?;
-        let near: Vec<_> = scores.keys().copied().collect();
-        let ranked = mixes::tracks(conn, user, &near)
-            .await?
-            .into_iter()
-            .map(|track| {
-                let score = scores[&track.id];
-                (track, score)
-            })
-            .collect();
-        let found = finish(conn, user, ranked, &excluded, true, 1).await?;
-        excluded.extend(&found);
-        ids.extend(found);
+    // Small libraries need one complete read. For larger ones take bounded
+    // index samples along the path, independent of the requested mix length.
+    let mut scores = std::collections::HashMap::new();
+    for ratio in [0.5, 0.2, 0.8] {
+        let Some(point) =
+            search::center([(start.clone(), 1.0 - ratio), (end.clone(), ratio)].into_iter())
+        else {
+            continue;
+        };
+        let rows = search::neighbors(conn, user, &point).await?;
+        let approximate = rows.iter().any(|row| row.approximate);
+        for row in rows {
+            if excluded.contains(&row.id) || scores.contains_key(&row.id) {
+                continue;
+            }
+            if let Some(vector) = search::normalize(row.embedding) {
+                scores.insert(
+                    row.id,
+                    (
+                        search::cosine(&start, &vector),
+                        search::cosine(&end, &vector),
+                    ),
+                );
+            }
+        }
+        if !approximate || steps == 1 {
+            break;
+        }
     }
+    let near: Vec<_> = scores.keys().copied().collect();
+    let fitting: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM entities WHERE id=ANY($1)
+         AND coalesce(duration_ms,180000) BETWEEN 60000 AND 1200000",
+    )
+    .bind(near)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut ranked: Vec<_> = mixes::tracks(conn, user, &fitting)
+        .await?
+        .into_iter()
+        .map(|track| (track, 0.0))
+        .collect();
+    let mut blocked = mixes::blocked_recordings(conn, user, &excluded, true).await?;
+    let head = mixes::tracks(conn, user, &[seed.id]).await?;
+    let overlap = search::cosine(&start, &end);
+    // Dot products are linear. Interpolate the two precomputed scores and
+    // divide by the length of the interpolated unit vectors at each step.
+    let mut ids = mixes::select_steps(&mut ranked, steps, &mut blocked, head.first(), |i, t, _| {
+        let r = (i + 1) as f32 / (steps + 1) as f32;
+        let (a, b) = scores[&t.id];
+        let norm = (1.0 - 2.0 * r * (1.0 - r) * (1.0 - overlap)).sqrt();
+        let similarity = ((1.0 - r) * a + r * b) / norm;
+        if similarity >= search::MIN_SIMILARITY {
+            similarity
+        } else {
+            f32::NEG_INFINITY
+        }
+    });
     ids.extend(calm);
     Ok(ids)
 }

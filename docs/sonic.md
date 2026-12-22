@@ -35,7 +35,7 @@ Install FFmpeg on the worker.
 | `GET /v1/music/mixes` | Return the personal mixes, their availability, and album cover references |
 | `GET /v1/music/queue` | Return an ordered array of track identifiers |
 | `GET /v1/music/stations/queue` | Start a station from granted music libraries |
-| `POST /v1/music/mix` | Build a radio queue from a catalog item or music label |
+| `POST /v1/music/mix` | Build a queue from a catalog item, a label, or two tracks for a Sonic journey |
 | `GET /v1/music/seeds` | Suggest genre, mood, or style labels for a mix |
 | `POST /v1/music/query` | Find songs by sound and filter them by measured features |
 | `GET /v1/items/{id}/music-credits` | Return local artists credited on the album or the artist's releases |
@@ -113,6 +113,12 @@ Item seeds use sonic neighbors when embeddings are available. When those leave s
 Track-seeded mixes exclude the seed recording.
 Label seeds use matching catalog tags or analyzed mood and style predictions as anchors, then add sonic neighbors when those anchors have embeddings.
 An inaccessible seed item or an item of a different kind returns HTTP 404. A valid seed with no playable matches returns an empty array.
+
+For a Sonic journey, choose two distinct, playable tracks with completed analysis.
+Send `{"seed":{"kind":"journey","from":"<first-track-uuid>","to":"<last-track-uuid>"},"limit":12}` to `POST /v1/music/mix`.
+Request 3 to 30 tracks including the endpoints.
+The server orders the intermediate tracks by how their sound changes from the first song to the last.
+Keep the returned order when resolving the queue.
 
 Use `GET /v1/music/seeds?kind=genre&q=jaz` to suggest label values.
 The `kind` is required. `q` matches without regard to case and can be omitted to browse labels.
@@ -202,14 +208,13 @@ The worker fills the missing vector without recomputing Discogs, tempo, key or f
 
 ### Indexed search
 
-The [database schema](../migrations/0001_heya.sql) defines a library index over compact projections of audio embeddings.
-Analysis publication and catalog file changes update the index.
-The database uses its standard B-tree indexes.
+The server scores all eligible files when the account can play up to 512 analyzed files.
+For larger libraries, [migration 0011](../migrations/0011_sonic_neighbors.sql) adds a cosine HNSW index when PostgreSQL has the `vector` extension and `halfvec` type.
+Only the index uses half precision. The original 1,280 values stay at full precision.
 
-Searches within 512 indexed library and stamp pairs consider the full set.
-Larger searches probe up to 16 buckets per granted library.
-Each bucket contributes up to 128 stamp candidates.
-The server reads up to two eligible tracks per stamp candidate and ranks them by exact cosine similarity.
+The server checks library grants, file availability and dislikes before ranking candidates.
+If the index is absent or fewer than 128 candidates qualify, it also searches the [projection bands](../migrations/0001_heya.sql).
+It fills sparse results from the eligible sample and ranks up to two tracks per shortlisted file by full-precision cosine similarity.
 Album and artist matches rerank the best 32 candidates using samples of up to 12 embeddings each.
 Large-catalog retrieval is approximate.
 The HTTP process runs up to eight queue and similarity searches at a time.
