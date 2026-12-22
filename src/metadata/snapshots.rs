@@ -1197,6 +1197,10 @@ async fn publish(
         evidence::detail_kind(&record.detail),
     );
     let key = documents::write(&mut tx, doc).await?;
+    // Another choice than the one that the mark tells of.
+    if job.review_choice_key.is_some() || job.provider.is_some_and(|id| id != record.id) {
+        unmark(&mut tx, job.id).await?;
+    }
     writer::apply(&mut tx, job.id, record, artwork, &links).await?;
     credits::apply(&mut tx, job.id, record, &display).await?;
     collections::apply(&mut tx, job.id, &display, &record.language).await?;
@@ -1227,7 +1231,17 @@ fn artwork(images: &Value, kind: &str) -> Vec<(&'static str, String)> {
     .collect()
 }
 
+async fn unmark(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND key=$2")
+        .bind(id)
+        .bind(super::listed::CHOICE)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+    unmark(tx, id).await?;
     writer::clear(tx, id).await?;
     credits::clear(tx, id).await?;
     collections::apply(tx, id, &Value::Null, "und").await?;

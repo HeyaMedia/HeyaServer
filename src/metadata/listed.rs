@@ -1,0 +1,670 @@
+//! Settle a song from the track list of its matched album, when its tags name
+//! no recording. A lookup leaves such a song in review when MusicBrainz lists
+//! it several times, and the album says which of those it can be.
+//!
+//! - One candidate of the lookup is on the list, and its length agrees.
+//! - Several are, and agree in length. A file that says explicit or clean gets
+//!   the recording of that kind. Otherwise it gets the one on the most
+//!   editions, and a tie stays for the user.
+//! - The lookup had no candidate, and one recording on the list has the song's
+//!   title and length.
+//!
+//! A new song is compared before its lookup. The other songs are compared by a
+//! pass beside the metadata consumer, once for each state of the song and its
+//! album. `recording_choice` on a song says which rule chose its recording.
+
+use super::{
+    PROVIDER_ORDINAL, evidence, hierarchy, snapshots,
+    work::{self, ACTIVE_LIBRARIES},
+};
+use anyhow::Result;
+use heya_metadata_client::{
+    Client, Error, Read, Uuid,
+    api::{Claims, Detail, Hit, Link},
+};
+use sqlx::{PgPool, postgres::PgAdvisoryLock};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::{Duration, Instant},
+};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+/// The detail that says which rule chose a song's recording.
+pub(super) const CHOICE: &str = "recording_choice";
+/// Lengths this close are the same cut.
+const SLACK_MS: i64 = 2_000;
+const PAUSE: Duration = Duration::from_secs(60);
+const SOON: Duration = Duration::from_secs(5);
+/// What one run may spend, so that the service has room for matching.
+const BUDGET: Duration = Duration::from_secs(10);
+/// Words that name another version of a song.
+const VERSIONS: [&str; 17] = [
+    "acapella",
+    "acappella",
+    "acoustic",
+    "bootleg",
+    "club",
+    "demo",
+    "dub",
+    "edit",
+    "extended",
+    "instrumental",
+    "karaoke",
+    "live",
+    "mix",
+    "radio",
+    "remaster",
+    "remix",
+    "vip",
+];
+
+fn plain(text: &str) -> String {
+    text.nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// A title without the featured artists, which tags and records put
+/// differently.
+fn unfeatured(title: &str) -> String {
+    let mut text = plain(title).replace('[', "(").replace(']', ")");
+    let named = |rest: &str| {
+        ["feat", "ft", "featuring"].iter().any(|word| {
+            rest.strip_prefix(word)
+                .is_some_and(|rest| rest.starts_with(['.', ' ']))
+        })
+    };
+    let mut from = 0;
+    while let Some(open) = text[from..].find('(').map(|at| at + from) {
+        if !named(&text[open + 1..]) {
+            from = open + 1;
+            continue;
+        }
+        let mut depth = 0;
+        let close = text[open..].char_indices().find_map(|(at, c)| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            (depth == 0).then_some(open + at + 1)
+        });
+        text.replace_range(open..close.unwrap_or(text.len()), " ");
+        from = open;
+    }
+    // Unbracketed, "ft" without its dot can be feet.
+    let credited = |rest: &str| {
+        ["feat ", "feat.", "ft.", "featuring "]
+            .iter()
+            .any(|mark| rest.starts_with(mark))
+    };
+    while let Some(at) = text
+        .match_indices(' ')
+        .find_map(|(at, _)| credited(&text[at + 1..]).then_some(at))
+    {
+        let rest = &text[at + 1..];
+        let end = [rest.find('('), rest.find(" - ")]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(text.len(), |end| at + 1 + end);
+        text.replace_range(at..end, "");
+    }
+    text
+}
+
+fn letters(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The title to compare, and whether it named the original mix, which many
+/// stores leave out.
+fn key(title: &str) -> (String, bool) {
+    let mut text = unfeatured(title);
+    let mut original = false;
+    for mark in ["(original mix)", "- original mix"] {
+        original |= text.contains(mark);
+        text = text.replace(mark, " ");
+    }
+    (letters(&text), original)
+}
+
+/// The title of any version of the song.
+fn base(title: &str) -> String {
+    let text = unfeatured(title);
+    let bare = text.split(" - ").next().unwrap_or(&text);
+    let bare = letters(bare.split('(').next().unwrap_or_default());
+    if bare.is_empty() {
+        letters(&text)
+    } else {
+        bare
+    }
+}
+
+fn versions(title: &str) -> BTreeSet<&'static str> {
+    let text = unfeatured(title)
+        .replace("original mix", " ")
+        .replace("a cappella", "acappella")
+        .replace("remastered", "remaster");
+    let words: BTreeSet<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
+    VERSIONS
+        .into_iter()
+        .filter(|version| words.contains(version))
+        .collect()
+}
+
+#[derive(sqlx::FromRow)]
+struct Song {
+    id: Uuid,
+    album: Uuid,
+    title: String,
+    duration_ms: Option<i64>,
+    disc: Option<i32>,
+    number: Option<i32>,
+}
+
+impl Song {
+    async fn read(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Self>> {
+        // A file that an administrator placed keeps its own decision.
+        sqlx::query_as(
+            "SELECT t.id,t.parent_id AS album,t.title,t.duration_ms::bigint AS duration_ms,
+                    tr.disc_number AS disc,tr.track_number AS number
+             FROM entities t JOIN music_tracks tr ON tr.id=t.id
+             WHERE t.id=$1 AND t.available AND NOT EXISTS (SELECT FROM entity_files x
+                 JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+                 WHERE x.entity_id=t.id)",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    fn fits(&self, link: &Link) -> bool {
+        self.duration_ms
+            .zip(link.duration_ms)
+            .is_some_and(|(a, b)| a > 0 && b > 0 && (a - b).abs() <= SLACK_MS)
+    }
+}
+
+/// The recordings of a track list.
+fn recordings(links: &[Link]) -> impl Iterator<Item = (Uuid, &Link)> {
+    links.iter().filter_map(|link| {
+        let recording = matches!(link.relation.as_str(), "track" | "store_track")
+            && link.target.as_ref()?.kind == "recording";
+        Some((link.entity_id.filter(|id| recording && !id.is_nil())?, link))
+    })
+}
+
+/// The one recording on the list with the song's title and length. A store's
+/// copies count only when MusicBrainz lists no such recording.
+fn titled(song: &Song, links: &[Link]) -> Option<Uuid> {
+    let (wanted, original) = key(&song.title);
+    if wanted.is_empty() {
+        return None;
+    }
+    for relation in ["track", "store_track"] {
+        let mut found = BTreeSet::new();
+        let mut dropped = false;
+        for (id, link) in recordings(links) {
+            if link.relation != relation || !song.fits(link) {
+                continue;
+            }
+            for title in std::iter::once(&link.title).chain(link.titles.values()) {
+                let (other, mix) = key(title);
+                if other == wanted {
+                    found.insert(id);
+                    dropped |= mix != original;
+                }
+            }
+        }
+        let mut found = found.into_iter();
+        let Some(id) = found.next() else {
+            continue;
+        };
+        // "(Original Mix)" is the bare title only when no other version of
+        // the song has this length.
+        let other = dropped
+            && recordings(links).any(|(other, link)| {
+                other != id && song.fits(link) && base(&link.title) == base(&song.title)
+            });
+        return (found.next().is_none() && !other).then_some(id);
+    }
+    None
+}
+
+/// The candidates of the lookup that the list holds, at the song's length.
+#[derive(Debug)]
+enum Offer {
+    Nothing,
+    /// The list holds no other candidate.
+    Only(Uuid),
+    Several(Vec<Uuid>),
+}
+
+fn offered(song: &Song, candidates: &[Hit], links: &[Link]) -> Offer {
+    let is = |hit: &Hit, id: Uuid, link: &Link| {
+        let Some(target) = link.target.as_ref() else {
+            return false;
+        };
+        hit.id == Some(id)
+            || hit.musicbrainz.is_some_and(|mbid| {
+                target.scheme == "musicbrainz" && target.value == mbid.to_string()
+            })
+            || hit.store.as_ref().is_some_and(|store| {
+                (target.scheme == store.provider && target.value == store.id)
+                    || link.external_ids.get(&store.provider) == Some(&store.id)
+            })
+    };
+    let mut on = BTreeSet::new();
+    let mut fitting = BTreeSet::new();
+    for (id, link) in recordings(links) {
+        if candidates.iter().any(|hit| is(hit, id, link)) {
+            on.insert(id);
+            if song.fits(link) && versions(&link.title) == versions(&song.title) {
+                fitting.insert(id);
+            }
+        }
+    }
+    match (on.len(), fitting.len()) {
+        (1, 1) => fitting.pop_first().map_or(Offer::Nothing, Offer::Only),
+        (_, 2..) => Offer::Several(fitting.into_iter().collect()),
+        _ => Offer::Nothing,
+    }
+}
+
+/// Whether a text says explicit or clean, in words of its own.
+fn advised(text: &str) -> (bool, bool) {
+    let text = plain(text);
+    let mut words = text.split(|c: char| !c.is_alphanumeric());
+    words
+        .by_ref()
+        .fold((false, false), |(explicit, clean), word| {
+            (explicit || word == "explicit", clean || word == "clean")
+        })
+}
+
+/// The bracketed parts of a title or file name.
+fn bracketed(text: &str) -> String {
+    text.split(['(', '['])
+        .skip(1)
+        .filter_map(|part| Some(&part[..part.find([')', ']'])?]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether the song's files say that it is explicit or clean. None when they
+/// say nothing, or both.
+async fn advisory(pool: &PgPool, song: &Song) -> sqlx::Result<Option<bool>> {
+    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT f.path,d.key,d.value FROM entity_files x
+         JOIN library_files f ON f.id=x.file_id
+         LEFT JOIN library_files_details d ON d.file_id=f.id AND d.key IN
+             ('probe_music_tag_itunesadvisory','probe_music_tag_advisory','probe_music_tag_rating')
+         WHERE x.entity_id=$1",
+    )
+    .bind(song.id)
+    .fetch_all(pool)
+    .await?;
+    let (mut explicit, mut clean) = advised(&bracketed(&song.title));
+    for (path, key, value) in rows {
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        let (mut says_explicit, mut says_clean) = advised(&bracketed(name));
+        if let (Some(key), Some(value)) = (key, value) {
+            let (tag_explicit, tag_clean) = advised(&value);
+            // iTunes writes 1 or 4 for explicit and 2 for clean.
+            let itunes = key == "probe_music_tag_itunesadvisory";
+            says_explicit |= tag_explicit || itunes && matches!(value.trim(), "1" | "4");
+            says_clean |= tag_clean || itunes && value.trim() == "2";
+        }
+        explicit |= says_explicit;
+        clean |= says_clean;
+    }
+    Ok((explicit != clean).then_some(explicit))
+}
+
+/// A recording that the service has read: what it says about its version.
+struct Version {
+    id: Uuid,
+    note: String,
+}
+
+/// None while the recording is not read yet.
+async fn version(client: &Client, id: Uuid, language: Option<&str>) -> Option<Version> {
+    let Ok(Read::Found { value, .. }) = client.record(id, language, None).await else {
+        return None;
+    };
+    let note = match value.record.detail {
+        Detail::Recording(recording) => recording.disambiguation.unwrap_or_default(),
+        _ => String::new(),
+    };
+    Some(Version {
+        id,
+        note: format!("{note} ({})", value.record.title),
+    })
+}
+
+/// The recording of the file's kind, or else the one on the most editions.
+fn chosen(
+    found: &[Version],
+    explicit: Option<bool>,
+    editions: &[Vec<Link>],
+) -> Option<(Uuid, &'static str)> {
+    let mut left: Vec<&Version> = found.iter().collect();
+    if let Some(explicit) = explicit {
+        // Records of the file's kind, or else those not of the other kind.
+        let says = |version: &Version, explicit: bool| {
+            let said = advised(&version.note);
+            if explicit { said.0 } else { said.1 }
+        };
+        if left.iter().any(|v| says(v, explicit)) {
+            left.retain(|v| says(v, explicit));
+        } else if left.iter().any(|v| says(v, !explicit)) {
+            left.retain(|v| !says(v, !explicit));
+        }
+        if let [only] = left.as_slice()
+            && found.len() > 1
+        {
+            return Some((only.id, "advisory"));
+        }
+    }
+    let mut counts: Vec<(usize, Uuid)> = left
+        .iter()
+        .map(|version| {
+            let held = editions
+                .iter()
+                .filter(|list| recordings(list).any(|(id, _)| id == version.id))
+                .count();
+            (held, version.id)
+        })
+        .collect();
+    counts.sort_by_key(|count| std::cmp::Reverse(count.0));
+    match counts.as_slice() {
+        [(_, id)] => Some((*id, "most_editions")),
+        [(most, id), (next, _), ..] if most > next => Some((*id, "most_editions")),
+        _ => None,
+    }
+}
+
+/// Record which rule chose the song's recording. The row can still wait for
+/// the record to be published.
+pub(super) async fn mark(pool: &PgPool, song: Uuid, id: Uuid, rule: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT entity_id,$3,0,$4 FROM entity_metadata
+         WHERE entity_id=$1 AND (provider_entity_key=$2 OR refresh_request_key IS NOT NULL)
+         ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
+    )
+    .bind(song)
+    .bind(id)
+    .bind(CHOICE)
+    .bind(rule)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Whether the song's tags give a recording code that the list contradicts.
+fn contradicts(ids: &Claims, id: Uuid, links: &[Link]) -> bool {
+    let Some(code) = ids.get("isrc") else {
+        return false;
+    };
+    let code = code.replace(['-', ' '], "");
+    let listed: Vec<&String> = recordings(links)
+        .filter(|(other, _)| *other == id)
+        .filter_map(|(_, link)| link.external_ids.get("isrc"))
+        .collect();
+    !listed.is_empty()
+        && !listed.iter().any(|codes| {
+            codes
+                .split([',', ';'])
+                .any(|other| other.replace(['-', ' '], "").eq_ignore_ascii_case(&code))
+        })
+}
+
+/// Whether the list bears out the album: a tag names its record, or half of
+/// its songs are on it. An album that only its name chose can be another one.
+async fn borne_out(pool: &PgPool, album: Uuid, links: &[Link]) -> sqlx::Result<bool> {
+    let tagged: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entities_details WHERE entity_id=$1 AND ordinal<$2
+             AND key IN ('musicbrainz','musicbrainz_release','apple','deezer'))",
+    )
+    .bind(album)
+    .bind(PROVIDER_ORDINAL)
+    .fetch_one(pool)
+    .await?;
+    if tagged {
+        return Ok(true);
+    }
+    let songs: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT t.title,m.provider_entity_key FROM entities t
+         LEFT JOIN entity_metadata m ON m.entity_id=t.id
+         WHERE t.parent_id=$1 AND t.kind='track' AND t.available",
+    )
+    .bind(album)
+    .fetch_all(pool)
+    .await?;
+    let titles: BTreeSet<String> = recordings(links).map(|(_, l)| base(&l.title)).collect();
+    let held: BTreeSet<Uuid> = recordings(links).map(|(id, _)| id).collect();
+    let agree = songs
+        .iter()
+        .filter(|(title, id)| {
+            titles.contains(&base(title)) || id.is_some_and(|id| held.contains(&id))
+        })
+        .count();
+    Ok(agree * 2 >= songs.len())
+}
+
+/// Whether a song in another place on the album is already this recording.
+async fn taken(pool: &PgPool, song: &Song, id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entities t JOIN music_tracks tr ON tr.id=t.id
+             JOIN entity_metadata m ON m.entity_id=t.id AND m.provider_entity_key=$3
+             WHERE t.parent_id=$1 AND t.id<>$2 AND t.available
+               AND (tr.disc_number,tr.track_number) IS DISTINCT FROM ($4,$5))",
+    )
+    .bind(song.album)
+    .bind(song.id)
+    .bind(id)
+    .bind(song.disc)
+    .bind(song.number)
+    .fetch_one(pool)
+    .await
+}
+
+/// The recording of a new song that needs no lookup.
+pub(super) async fn unasked(pool: &PgPool, song: Uuid, links: &[Link]) -> Result<Option<Uuid>> {
+    let Some(song) = Song::read(pool, song).await? else {
+        return Ok(None);
+    };
+    let Some(id) = titled(&song, links) else {
+        return Ok(None);
+    };
+    if !borne_out(pool, song.album, links).await? || taken(pool, &song, id).await? {
+        return Ok(None);
+    }
+    tracing::info!(song=%song.title, recording=%id, "on its album's list by title and length");
+    Ok(Some(id))
+}
+
+/// A song in review or without a match, under a matched album.
+#[derive(sqlx::FromRow)]
+struct Waiting {
+    song: Uuid,
+    version: String,
+    state: String,
+    receipt: Option<Uuid>,
+    album: Uuid,
+    record: Uuid,
+    document: String,
+    release: Option<String>,
+}
+
+#[derive(Default)]
+struct Pass {
+    /// Songs compared, as their row and album record were then.
+    seen: HashMap<Uuid, (String, Uuid)>,
+    cache: hierarchy::EditionCache,
+}
+
+/// Compare one song, and bind it. False when an answer is missing.
+async fn settle(
+    pool: &PgPool,
+    client: &Client,
+    cache: &mut hierarchy::EditionCache,
+    waiting: &Waiting,
+    editions: &[Vec<Link>],
+    links: &[Link],
+) -> Result<bool> {
+    let Some(song) = Song::read(pool, waiting.song).await? else {
+        return Ok(true);
+    };
+    let job = match work::Job::find(pool, song.id).await {
+        Ok(job) => job,
+        Err(sqlx::Error::RowNotFound) => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    if job.match_state != waiting.state || job.review_choice_key.is_some() {
+        return Ok(true);
+    }
+    let Some(mut wanted) =
+        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
+    else {
+        return Ok(true);
+    };
+    // A tagged recording has its own rule.
+    if wanted.kind != "recording" || wanted.ids.contains_key("musicbrainz") {
+        return Ok(true);
+    }
+    let candidates = match waiting.receipt {
+        Some(receipt) if job.match_state == "needs_review" => {
+            match client.lookup_status(receipt).await {
+                Ok(result) if result.request_id == receipt => result.candidates,
+                // Without the candidates it is not known what was offered.
+                Ok(_)
+                | Err(Error::Service {
+                    status: 404 | 410, ..
+                }) => return Ok(true),
+                Err(error) => {
+                    tracing::warn!(%error, "could not read a song's candidates");
+                    return Ok(false);
+                }
+            }
+        }
+        _ if job.match_state == "needs_review" => return Ok(true),
+        _ => Vec::new(),
+    };
+    let language = heya_metadata_client::api::locale(job.language.as_deref());
+    let offer = if candidates.is_empty() {
+        titled(&song, links).map_or(Offer::Nothing, Offer::Only)
+    } else {
+        offered(&song, &candidates, links)
+    };
+    let ids = match &offer {
+        Offer::Nothing => return Ok(true),
+        Offer::Only(id) => std::slice::from_ref(id),
+        Offer::Several(ids) => ids.as_slice(),
+    };
+    if !borne_out(pool, song.album, links).await? {
+        return Ok(true);
+    }
+    // Publishing an unread record would leave the song to wait for it.
+    let mut found = Vec::new();
+    for &id in ids {
+        let Some(read) = version(client, id, language).await else {
+            return Ok(false);
+        };
+        // A version note that the file does not share, such as "clean", is
+        // read by the advisory rule; "live" or "instrumental" rules it out.
+        if versions(&read.note).is_subset(&versions(&song.title)) {
+            found.push(read);
+        }
+    }
+    let choice = match offer {
+        Offer::Several(_) => chosen(&found, advisory(pool, &song).await?, editions),
+        _ => found.first().map(|read| (read.id, "album_track")),
+    };
+    let Some((id, rule)) = choice else {
+        return Ok(true);
+    };
+    if contradicts(&wanted.ids, id, links) || taken(pool, &song, id).await? {
+        return Ok(true);
+    }
+    // The list chose the record, so a store ID of another release is no claim.
+    wanted.ids.clear();
+    snapshots::initial(pool, client, &job, id, &wanted, cache).await?;
+    mark(pool, song.id, id, rule).await?;
+    tracing::info!(song=%song.title, recording=%id, rule, "on its album's list");
+    Ok(true)
+}
+
+/// False when some songs are left for the next run.
+async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> {
+    // Only one server process does this at a time.
+    let lock = PgAdvisoryLock::new("heya:metadata:listed");
+    let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
+        return Ok(true);
+    };
+    let sql = format!(
+        "SELECT t.id AS song,m.xmin::text AS version,m.match_state AS state,
+                m.lookup_request_key AS receipt,t.parent_id AS album,
+                am.provider_entity_key AS record,am.document_key AS document,
+                (SELECT d.value FROM entities_details d WHERE d.entity_id=t.parent_id
+                     AND d.key='musicbrainz_release' AND d.ordinal<$1
+                     ORDER BY d.ordinal LIMIT 1) AS release
+         FROM {ACTIVE_LIBRARIES}
+         JOIN entities t ON t.library_id=l.id AND t.kind='track' AND t.available
+         JOIN entity_metadata m ON m.entity_id=t.id
+           AND m.match_state IN ('needs_review','no_match') AND m.provider_entity_key IS NULL
+           AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
+           AND m.last_error IS DISTINCT FROM 'deleted'
+         JOIN entity_metadata am ON am.entity_id=t.parent_id AND am.match_state='ready'
+           AND am.document_key IS NOT NULL
+         WHERE l.kind='music'
+         ORDER BY t.parent_id,t.id"
+    );
+    let waiting: Vec<Waiting> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(PROVIDER_ORDINAL)
+        .fetch_all(pool)
+        .await?;
+    let new: Vec<Waiting> = waiting
+        .into_iter()
+        .filter(|w| state.seen.get(&w.song) != Some(&(w.version.clone(), w.record)))
+        .collect();
+    let until = Instant::now() + BUDGET;
+    for album in new.chunk_by(|a, b| a.album == b.album) {
+        if Instant::now() > until {
+            return Ok(false);
+        }
+        let first = &album[0];
+        let read = hierarchy::track_list(client, &first.document, first.release.as_deref());
+        let editions = match read.await {
+            Ok(editions) => editions,
+            Err(error) => {
+                tracing::debug!(%error, album=%first.album, "could not read a track list");
+                continue;
+            }
+        };
+        let links: Vec<Link> = editions.concat();
+        for song in album {
+            if settle(pool, client, &mut state.cache, song, &editions, &links).await? {
+                state
+                    .seen
+                    .insert(song.song, (song.version.clone(), song.record));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Run for as long as the metadata consumer runs.
+pub(super) async fn run(pool: &PgPool, client: &Client) {
+    let mut state = Pass::default();
+    loop {
+        let pause = match pass(pool, client, &mut state).await {
+            Ok(true) => PAUSE,
+            Ok(false) => SOON,
+            Err(error) => {
+                tracing::warn!(%error, "could not compare songs with their albums");
+                PAUSE
+            }
+        };
+        tokio::time::sleep(pause).await;
+    }
+}

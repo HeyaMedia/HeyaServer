@@ -609,12 +609,12 @@ pub(super) async fn prepare(
 const LISTED_EDITIONS: usize = 8;
 
 /// The tracks of the record an album is matched to. For a release group they
-/// are those of the tagged edition, or of the first few editions.
+/// are those of the tagged edition, or of the first few editions, one list each.
 pub(super) async fn track_list(
     client: &Client,
     document: &str,
     tagged_release: Option<&str>,
-) -> Result<Vec<Link>> {
+) -> Result<Vec<Vec<Link>>> {
     let album: Edition = serde_json::from_value(documents::document(document).await?)?;
     let language = album.record.language.clone();
     let read = async |id: Uuid, relation: &str| -> Result<Vec<Link>> {
@@ -635,8 +635,14 @@ pub(super) async fn track_list(
         }
         Ok(links)
     };
+    // A record that came from a store lists `store_track` instead.
+    let tracks = async |id: Uuid| -> Result<Vec<Link>> {
+        let mut links = read(id, "track").await?;
+        links.extend(read(id, "store_track").await?);
+        Ok(links)
+    };
     match album.record.detail {
-        Detail::Release(_) => read(album.record.id, "track").await,
+        Detail::Release(_) => Ok(vec![tracks(album.record.id).await?]),
         Detail::ReleaseGroup(_) => {
             let editions: BTreeSet<Uuid> = read(album.record.id, "release")
                 .await?
@@ -650,11 +656,11 @@ pub(super) async fn track_list(
                 })
                 .filter_map(|link| link.entity_id)
                 .collect();
-            let mut tracks = Vec::new();
+            let mut listed = Vec::new();
             for id in editions.into_iter().take(LISTED_EDITIONS) {
-                tracks.extend(read(id, "track").await?);
+                listed.push(tracks(id).await?);
             }
-            Ok(tracks)
+            Ok(listed)
         }
         _ => Ok(Vec::new()),
     }

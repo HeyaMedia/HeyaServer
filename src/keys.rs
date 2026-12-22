@@ -153,7 +153,7 @@ impl<'name> Key<'name> {
                 "musicbrainz" | "musicbrainz_release" | "musicbrainz_rejected" | "namesake_artist",
             ) => MusicBrainz,
             (Entity, "record_length_ms") => NonnegativeInteger,
-            (Entity, "record_version") => Text,
+            (Entity, "record_version" | "recording_choice") => Text,
             (Entity, "book_conflict") => Bool,
             (Entity, "book_edition" | "book_published" | "openlibrary_work") => Text,
             (Entity, "isbn") => Isbn,

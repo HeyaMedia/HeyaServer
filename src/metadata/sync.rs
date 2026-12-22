@@ -1,6 +1,6 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
 use super::{
-    Tx, acoustic, episodes, hierarchy, items, joint_artists, music_credits, snapshots,
+    Tx, acoustic, episodes, hierarchy, items, joint_artists, listed, music_credits, snapshots,
     wrong_artists,
 };
 use anyhow::{Result, ensure};
@@ -351,6 +351,7 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         consumer,
         joint_artists::run(pool, &client),
         wrong_artists::run(pool, &client),
+        listed::run(pool, &client),
         songs
     )
     .0

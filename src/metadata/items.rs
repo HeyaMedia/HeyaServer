@@ -1,6 +1,6 @@
 //! Durable matching intents reconstructed from local catalog evidence.
 use super::{
-    Tx, documents, evidence, hierarchy,
+    Tx, documents, evidence, hierarchy, listed,
     snapshots::{self, Proof},
     work::{self, Job, Lane},
 };
@@ -575,8 +575,9 @@ struct TrackLists(
 );
 
 impl TrackLists {
-    /// The recording on the song's album that its tags name. A list that
-    /// cannot be read leaves the song to its own lookup.
+    /// The recording on the song's album that its tags name, or that only its
+    /// title and length can be. A list that cannot be read leaves the song to
+    /// its own lookup.
     async fn recording(
         &self,
         pool: &PgPool,
@@ -604,14 +605,17 @@ impl TrackLists {
             Some(links) => links,
             None => {
                 let read = hierarchy::track_list(client, &document, release.as_deref()).await;
-                let links = std::sync::Arc::new(read.unwrap_or_default());
+                let links = std::sync::Arc::new(read.unwrap_or_default().concat());
                 if let Ok(mut map) = self.0.lock() {
                     map.insert(album, links.clone());
                 }
                 links
             }
         };
-        Ok(hierarchy::listed_recording(ids, &links))
+        if ids.contains_key("musicbrainz") {
+            return Ok(hierarchy::listed_recording(ids, &links));
+        }
+        listed::unasked(pool, song, &links).await
     }
 }
 
@@ -723,10 +727,17 @@ async fn submit_one(
     if job.match_state == "queued"
         && choice(&job).is_none()
         && evidence.kind == "recording"
-        && evidence.ids.contains_key("musicbrainz")
+        // A store ID or recording code names its own song.
+        && (evidence.ids.contains_key("musicbrainz")
+            || !["apple", "deezer", "isrc"]
+                .iter()
+                .any(|key| evidence.ids.contains_key(*key)))
         && let Some(id) = lists.recording(pool, client, job.id, &evidence.ids).await?
     {
         snapshots::initial(pool, client, &job, id, &evidence, cache).await?;
+        if !evidence.ids.contains_key("musicbrainz") {
+            listed::mark(pool, job.id, id, "album_track").await?;
+        }
         step.finished += 1;
         return Ok(step);
     }

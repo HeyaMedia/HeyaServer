@@ -269,6 +269,25 @@ When an album first binds, Heya reads the tracks of its record. It leaves the al
 A song agrees by its title, or by a length within five seconds. An unknown length counts as agreement.
 Titles in two scripts and songs marked as bonus tracks decide nothing.
 
+#### Songs settled from the album's track list
+
+A song without a tagged recording ID can be matched from the track list of its matched album.
+Heya reads the tagged edition, or at most eight editions.
+
+- One lookup candidate is on the list: the song gets it, if the lengths are within two seconds and both titles name the same version.
+- The lookup had no candidate: the song gets the one recording on the list with its title and length. Featured artists do not count.
+- "(Original Mix)" equals the bare title only if no other version of the song has that length.
+
+- Several candidates are on the list at the song's length: a file that says explicit or clean gets the recording of that kind.
+  Otherwise the song gets the recording on the most editions. A tie stays in review.
+
+A file says it in the `itunesadvisory` tag, or in brackets in its title or name.
+A recording whose version note says more than the file does, such as "live", is not chosen.
+Heya keeps the rule as `recording_choice` on the song: `album_track`, `most_editions` or `advisory`.
+Songs without a length stay in review.
+The album must have a tag for its record, or at least half of its songs on the list.
+A new song without a store ID or ISRC is compared before its lookup.
+
 #### Names and release folders
 
 A track artist such as `Name Sound System (N.S. System)`, on an album by `Name Sound System`, is the album artist. The initials must spell the name.
