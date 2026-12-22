@@ -212,7 +212,9 @@ pub(super) async fn agrees(
             "SELECT DISTINCT upper(translate(d.value,'- ','')) FROM entity_files ef
              JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND f.class='primary'
              JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_music_tag_isrc'
-             WHERE ef.entity_id=$1 AND NOT f.rescan_needed AND NOT f.inspection_pending",
+             WHERE ef.entity_id=$1 AND NOT f.rescan_needed AND NOT f.inspection_pending
+               -- Some downloaders write the video address in place of a code.
+               AND upper(translate(d.value,'- ','')) ~ '^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$'",
         )
         .bind(id)
         .fetch_all(pool)
