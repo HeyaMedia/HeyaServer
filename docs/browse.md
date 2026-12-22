@@ -324,11 +324,41 @@ Send the fields in `more` to the browse route for a complete list. Omit null fie
 
 Each Continue row has its own limit of 24. A TV entry identifies the next episode and includes its season and series in `items`.
 Suggestions match genres from recent activity. Without a match, the server shows rated titles that the account has not started.
+The `movies` and `tv` dashboards also have [recommendation rows](#recommendation-rows).
 For multiple libraries of the same type, the server includes up to 24 individual rows of 12 titles.
 
 The Collections row uses `dashboard.collections`. Each entry includes the collection ID, name, visible count and a `more` query.
 Look up `cover_item_id` in `items` for artwork.
 Each row holds its first page. Read later items with [section pages](#section-pages).
+
+### Recommendation rows
+
+The `movies` and `tv` dashboards add these `posters` rows after Recently added. The TV rows include anime.
+The `books` dashboard has none of them.
+
+| Section `id` | Title | Titles | Order |
+| --- | --- | --- | --- |
+| `recently-released` | Recently released | Every title with a release date of today or earlier, watched or not. A series uses its first release. | Newest release |
+| `because-ID` | Because you watched … | Unstarted titles like the finished title `ID` | See below |
+| `top-unwatched` | Top unwatched | Unstarted titles with a primary rating of 70 or more | Highest rating |
+| `starring-PERSON_ID` | Starring … | Unstarted titles with a person in a top-billed role | Highest rating |
+| `directed-PERSON_ID` | Directed by … | Unstarted movies of a director | Highest rating |
+| `created-PERSON_ID` | Created by … | Unstarted series of a creator | Highest rating |
+| `genre-NAME` | More … | Unstarted titles in a favorite genre | Highest rating |
+
+An unstarted title has no progress on any of its episodes, and the account does not dislike it.
+A title counts as finished when the account finished it, or finished one of its episodes.
+
+The server takes up to two Because you watched rows from the 10 latest finished titles. The first choice moves each day.
+The list starts with the provider's recommendations that the account can see.
+Titles with shared genres, directors, creators or top-billed actors follow. The list holds at most 48 titles.
+
+A favorite genre or a frequent person appears in at least two finished titles.
+The page has at most two genre rows, one Starring row, and one Directed by or Created by row.
+Top unwatched appears only beside Suggested for you, because Top rated already holds those titles.
+
+A row needs at least six titles that no row above it shows. The first 16 of them make the row.
+A section page reads the complete list, so it can repeat a title of a row above.
 
 ### Section pages
 
@@ -363,6 +393,7 @@ Show a repeated ID once.
 | Dashboard `recent`, `audiobooks`, `saved`, `saved-audiobooks`, `library-UUID` | Newest addition, with descending IDs |
 | Dashboard `suggested` or `top-rated` | Highest rating, then newest addition |
 | `collections` | Most titles, then name |
+| [Recommendation rows](#recommendation-rows) | As the recommendation table states |
 
 Compare `revision.content` with the page that listed the row.
 A different value means the catalog changed. Discard the section page, read Home or the dashboard again, and continue from the new row.

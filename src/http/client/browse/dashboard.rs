@@ -389,6 +389,41 @@ impl Dashboard {
         Ok(())
     }
 
+    async fn recommendation_rows(
+        &mut self,
+        page: &mut Page,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        f: &Browse,
+        top: bool,
+    ) -> Result<(), ApiError> {
+        let above: Vec<Uuid> = page.shelves.values().flatten().copied().collect();
+        // Continue holds episodes; their series count as shown.
+        let series: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT s.parent_id FROM entities e JOIN entities s ON s.id=e.parent_id
+             WHERE e.id=ANY($1) AND e.kind='episode'",
+        )
+        .bind(&above)
+        .fetch_all(pool)
+        .await?;
+        let shown = above
+            .into_iter()
+            .chain(series)
+            .map(|id| f.copies.primary(id))
+            .collect();
+        let movies = self.group == DashboardGroup::Movies;
+        let recommend = recommend::Recommend::load(pool, user, libs, &f.copies, movies).await?;
+        for row in recommend.rows(shown, top).await? {
+            self.add(
+                page,
+                DashboardSection::new(&row.id, &row.title, HomeLayout::Posters, row.total),
+                row.items,
+            );
+        }
+        Ok(())
+    }
+
     async fn collection_rows(
         &mut self,
         page: &mut Page,
@@ -542,6 +577,13 @@ impl Page {
                 items,
             );
         }
+        if group != DashboardGroup::Books {
+            // Without a genre match, the Top rated row already holds the
+            // highest rated unstarted titles.
+            dashboard
+                .recommendation_rows(self, pool, user, libs, f, recommendations.personalized)
+                .await?;
+        }
         dashboard.collection_rows(self, pool, libs).await?;
         // Do not repeat the combined shelf when there is only one source.
         let mut rows = Vec::new();
@@ -635,6 +677,19 @@ impl Page {
                     let ids = collections.iter().map(|c| c.cover_item_id).collect();
                     self.collections = Some(collections);
                     (total, ids)
+                }
+                _ if group != DashboardGroup::Books && !id.starts_with("library-") => {
+                    let movies = group == DashboardGroup::Movies;
+                    let recommend =
+                        recommend::Recommend::load(pool, user, libs, &f.copies, movies).await?;
+                    let ranked = recommend.section(id).await?;
+                    let total = ranked.len() as i64;
+                    let page = ranked
+                        .into_iter()
+                        .skip(offset as usize)
+                        .take(take as usize)
+                        .collect();
+                    (total, page)
                 }
                 _ => {
                     // A library row names a library of the group inside the request's scope.

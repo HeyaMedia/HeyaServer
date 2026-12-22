@@ -20,6 +20,7 @@ mod detail;
 mod filters;
 mod home;
 mod media;
+mod recommend;
 mod saved;
 mod search;
 mod smart;
