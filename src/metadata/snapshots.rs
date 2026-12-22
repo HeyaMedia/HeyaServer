@@ -425,7 +425,7 @@ async fn refresh_batch(
         {
             deferred.push_back(job);
         } else {
-            refresh_one(pool, client, &job, cache).await?;
+            refresh_or_record(pool, client, &job, cache).await?;
         }
     }
     // Large casts can fill the 4 MiB response with only a few series. Keep
@@ -447,11 +447,35 @@ async fn refresh_batch(
             {
                 deferred.push_back(job);
             } else {
-                refresh_one(pool, client, &job, &mut smaller).await?;
+                refresh_or_record(pool, client, &job, &mut smaller).await?;
             }
         }
     }
     Ok(())
+}
+
+/// A record that the service refuses must not hold back the jobs behind it.
+/// An unreachable service still ends the batch.
+async fn refresh_or_record(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    let Err(error) = refresh_one(pool, client, job, cache).await else {
+        return Ok(());
+    };
+    match error.downcast_ref::<Error>() {
+        Some(refused @ Error::Service { status, .. })
+            if (400..500).contains(status) && !matches!(status, 401 | 403 | 429) =>
+        {
+            // The service can fetch a missing record later.
+            let retry = *status == 404 || work::transient(refused);
+            work::failure(pool, job, work::code(refused), retry).await?;
+            Ok(())
+        }
+        _ => Err(error),
+    }
 }
 
 pub(super) async fn refresh_one(
