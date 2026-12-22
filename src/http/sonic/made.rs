@@ -8,8 +8,11 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
+use axum::http::StatusCode;
 use chrono::{DateTime, Datelike, Days, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -78,6 +81,9 @@ struct Stored {
     libraries: Vec<Uuid>,
     /// When the next mix ends and the set is completed again.
     until: DateTime<Utc>,
+    /// How often the account asked for a new set. It changes every draw.
+    #[serde(default)]
+    turn: u32,
     mixes: Vec<Made>,
 }
 
@@ -99,45 +105,118 @@ fn ends(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
     )
 }
 
-/// This account's mixes, made now if the stored ones have ended.
-pub(super) async fn current(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiError> {
-    static BUILDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let libraries: Vec<Uuid> = sqlx::query_scalar(
+/// One set is made at a time, for all accounts.
+static BUILDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The shortest time between two requests of one account for a new set.
+const REFRESH_WAIT: Duration = Duration::from_secs(60);
+
+/// Accounts that asked for a new set: whether it is being made, and when the
+/// last one was.
+static REFRESHED: LazyLock<Mutex<HashMap<Uuid, (bool, Option<Instant>)>>> =
+    LazyLock::new(Default::default);
+
+struct Refreshing(Uuid, bool);
+
+impl Refreshing {
+    fn take(user: Uuid) -> Result<Self, ApiError> {
+        let busy = |code| ApiError::new(StatusCode::TOO_MANY_REQUESTS, code);
+        let mut all = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|_, (running, last)| {
+            *running || last.is_some_and(|at| at.elapsed() < REFRESH_WAIT)
+        });
+        match all.get(&user) {
+            Some((true, _)) => Err(busy("busy")),
+            Some(_) => Err(busy("too_soon")),
+            None => {
+                all.insert(user, (true, None));
+                Ok(Self(user, false))
+            }
+        }
+    }
+}
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        let mut all = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
+        // A request that made nothing can be sent again at once.
+        if self.1 {
+            all.insert(self.0, (false, Some(Instant::now())));
+        } else {
+            all.remove(&self.0);
+        }
+    }
+}
+
+async fn granted(pool: &PgPool, user: Uuid) -> Result<Vec<Uuid>, ApiError> {
+    Ok(sqlx::query_scalar(
         "SELECT l.id FROM library_access g JOIN libraries l ON l.id = g.library_id
          WHERE g.account_id = $1 AND l.kind = 'music' AND l.removed_at IS NULL ORDER BY l.id",
     )
     .bind(user)
     .fetch_all(pool)
-    .await?;
+    .await?)
+}
+
+async fn stored(user: Uuid, libraries: &[Uuid]) -> Option<Stored> {
+    let bytes = tokio::fs::read(file(user)).await.ok()?;
+    serde_json::from_slice::<Stored>(&bytes)
+        .ok()
+        .filter(|stored| stored.format == FORMAT && stored.libraries == libraries)
+}
+
+/// This account's mixes, made now if the stored ones have ended.
+pub(super) async fn current(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiError> {
+    let libraries = granted(pool, user).await?;
     let now = Utc::now();
-    let path = file(user);
-    let read = async || {
-        let bytes = tokio::fs::read(&path).await.ok()?;
-        serde_json::from_slice::<Stored>(&bytes)
-            .ok()
-            .filter(|stored| stored.format == FORMAT && stored.libraries == libraries)
-    };
-    if let Some(stored) = read().await
+    if let Some(stored) = stored(user, &libraries).await
         && stored.until > now
     {
         return Ok(stored.mixes);
     }
     let _building = BUILDING.lock().await;
-    let stored = read().await;
-    if let Some(stored) = &stored
-        && stored.until > now
+    let old = stored(user, &libraries).await;
+    if let Some(old) = &old
+        && old.until > now
     {
-        return Ok(stored.mixes.clone());
+        return Ok(old.mixes.clone());
     }
-    let kept: Vec<Made> = stored
-        .map(|stored| stored.mixes)
+    let turn = old.as_ref().map_or(0, |old| old.turn);
+    let kept: Vec<Made> = old
+        .map(|old| old.mixes)
         .unwrap_or_default()
         .into_iter()
         .filter(|mix| mix.kind.weekly() && mix.expires_at > now)
         .collect();
-    let started = std::time::Instant::now();
+    make(pool, user, libraries, kept, turn, now).await
+}
+
+/// Replace every made mix with a new draw, the weekly ones too.
+pub(super) async fn refresh(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiError> {
+    let mut slot = Refreshing::take(user)?;
+    let libraries = granted(pool, user).await?;
+    let _building = BUILDING.lock().await;
+    let turn = stored(user, &libraries)
+        .await
+        .map_or(0, |old| old.turn)
+        .wrapping_add(1);
+    let made = make(pool, user, libraries, Vec::new(), turn, Utc::now()).await?;
+    slot.1 = true;
+    Ok(made)
+}
+
+/// Make and keep a set. The caller holds [`BUILDING`].
+async fn make(
+    pool: &PgPool,
+    user: Uuid,
+    libraries: Vec<Uuid>,
+    kept: Vec<Made>,
+    turn: u32,
+    now: DateTime<Utc>,
+) -> Result<Vec<Made>, ApiError> {
+    let started = Instant::now();
     let mut tx = snapshot(pool).await?;
-    let made = build(&mut tx, user, &libraries, kept, now).await?;
+    let made = build(&mut tx, user, &libraries, kept, turn, now).await?;
     tx.commit().await?;
     tracing::info!(
         mixes = made.len(),
@@ -155,9 +234,10 @@ pub(super) async fn current(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiE
                 .min()
                 .unwrap_or(now)
                 .min(ends(now).0),
+            turn,
             mixes: made.clone(),
         };
-        if let Err(error) = write(&path, &stored).await {
+        if let Err(error) = write(&file(user), &stored).await {
             tracing::warn!(%error, "could not keep the account's mixes");
         }
     }
@@ -187,6 +267,8 @@ struct Row {
     age: Option<f32>,
     loved: bool,
     liked: bool,
+    /// Its album or artist has a thumbs up.
+    backed: bool,
 }
 
 impl Row {
@@ -196,14 +278,16 @@ impl Row {
 
     /// How much this account cares for the song.
     fn affinity(&self) -> f64 {
+        let backed = f64::from(self.backed);
         if !self.heard() {
-            return 0.0;
+            return backed;
         }
         let recent = self.age.map_or(0.0, |days| 1.0 / (1.0 + days / 30.0));
         f64::from(self.plays.max(0)).ln_1p() * 1.5
             + f64::from(self.loved) * 3.0
             + f64::from(self.liked) * 2.0
             + f64::from(recent)
+            + backed
     }
 }
 
@@ -285,7 +369,7 @@ async fn load(
     user: Uuid,
     libraries: &[Uuid],
 ) -> Result<Library, ApiError> {
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = sqlx::query_as(concat!(
         "WITH reaction AS MATERIALIZED (
              SELECT li.entity_id AS id, bool_or(l.type = 'loved') AS loved,
                     bool_or(l.type = 'liked') AS liked, bool_or(l.type = 'disliked') AS disliked
@@ -300,7 +384,10 @@ async fn load(
                 CASE WHEN p.last_played_at IS NOT NULL THEN
                     (extract(epoch FROM greatest(now() - p.last_played_at, interval '0')) / 86400)::real
                 END AS age,
-                coalesce(x.loved, false) AS loved, coalesce(x.liked, false) AS liked
+                coalesce(x.loved, false) AS loved, coalesce(x.liked, false) AS liked,
+                i.id IN ",
+        marked!("liked"),
+        " AS backed
          FROM entities i
          JOIN entities a ON a.id = i.parent_id AND a.available AND a.kind = 'album'
          JOIN entities r ON r.id = a.parent_id AND r.available AND r.kind = 'artist'
@@ -309,8 +396,11 @@ async fn load(
          LEFT JOIN reaction x ON x.id = i.id
          WHERE i.library_id = ANY($2) AND i.kind = 'track' AND i.available
            AND NOT coalesce(x.disliked, false)
-         ORDER BY i.id",
-    )
+           AND i.id NOT IN ",
+        marked!("disliked"),
+        "
+         ORDER BY i.id"
+    ))
     .bind(user)
     .bind(libraries)
     .fetch_all(&mut *conn)
@@ -658,7 +748,7 @@ impl Maker<'_> {
     fn unplayed(&self) -> Option<Draft> {
         let mut artists = HashMap::<Uuid, f64>::new();
         for row in &self.library.rows {
-            if row.heard() {
+            if row.heard() || row.backed {
                 *artists.entry(row.artist).or_default() += row.affinity();
             }
         }
@@ -874,7 +964,8 @@ async fn sounds(
             .then(a.cmp(&b))
     });
     heard.truncate(TASTE_SONGS);
-    let personal = heard.len() >= 12;
+    // Fewer songs than a mix needs would leave no sound mix at all.
+    let personal = heard.len() >= MIN_SONGS;
     let sample = if personal {
         heard
     } else {
@@ -1020,6 +1111,7 @@ async fn build(
     user: Uuid,
     libraries: &[Uuid],
     kept: Vec<Made>,
+    turn: u32,
     now: DateTime<Utc>,
 ) -> Result<Vec<Made>, ApiError> {
     if libraries.is_empty() {
@@ -1030,11 +1122,15 @@ async fn build(
         return Ok(Vec::new());
     }
     let week = now.iso_week();
+    let turned = match turn {
+        0 => String::new(),
+        turn => format!("#{turn}"),
+    };
     let maker = Maker {
         library: &library,
         user,
-        day: now.date_naive().to_string(),
-        week: format!("{}-{}", week.year(), week.week()),
+        day: format!("{}{turned}", now.date_naive()),
+        week: format!("{}-{}{turned}", week.year(), week.week()),
     };
     let has = |kind| kept.iter().any(|mix| mix.kind == kind);
     let mut drafts = maker.genres();

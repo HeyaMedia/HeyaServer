@@ -301,7 +301,7 @@ The server seals the session key and never returns it.
 | `loved` | Song reference | `true` |
 | `loved_albums` | Album UUID | `true` |
 | `loved_artists` | Artist UUID | `true` |
-| `reactions` | Song reference | `1` or `-1` |
+| `reactions` | Song reference, album UUID or artist UUID | `1` or `-1` |
 | `playlists` | Playlist ID | `{"name":"Evening","tracks":["<song reference>"]}` |
 | `lists` | Named list ID | `{"name":"Weekend","items":["<title UUID>"]}` |
 | `book_bookmarks` | Book UUID | Array of `{"at":3.25,"label":"Chapter 4"}` |
@@ -319,6 +319,8 @@ A profile `subscriptions` entry requires a podcast in the catalog.
 
 The named list, playlist, and queue edit limit is 500 visible members. The server accepts up to 100 bookmarks per book.
 Named list and playlist IDs accept up to 128 ASCII letters, digits, hyphens, or underscores. The queue index starts at zero.
+
+A thumb on an album or artist covers their songs. See [thumbs on albums and artists](sonic.md#thumbs-on-albums-and-artists). Browse and item responses do not carry reactions. Read them from `GET /v1/profile/reactions`.
 
 Named lists accept the same title types as `saved`. Each list keeps its own ordered membership.
 

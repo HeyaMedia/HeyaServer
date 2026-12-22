@@ -1,0 +1,301 @@
+//! What an artist page asks the metadata service for: band members, groups and
+//! official videos. Answers are kept in memory and the page never waits long.
+use super::*;
+use heya_metadata_client::{
+    Client, Error,
+    api::{ArtistMemberships, ArtistVideos, Membership},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+/// How long one request waits. The lookup goes on after it.
+const PATIENCE: Duration = Duration::from_secs(3);
+/// How long an answer is kept in memory.
+const KEEP: Duration = Duration::from_secs(12 * 3600);
+const KEPT: usize = 512;
+
+/// Answers of one kind by metadata artist, and the lookups under way.
+struct Lazy<T> {
+    kept: Mutex<HashMap<Uuid, (Instant, Arc<T>)>>,
+    asking: Mutex<HashSet<Uuid>>,
+}
+
+static MEMBERS: LazyLock<Lazy<ArtistMemberships>> = LazyLock::new(Lazy::new);
+static VIDEOS: LazyLock<Lazy<ArtistVideos>> = LazyLock::new(Lazy::new);
+
+struct Asking<T: 'static>(&'static Lazy<T>, Uuid);
+impl<T> Drop for Asking<T> {
+    fn drop(&mut self) {
+        lock(&self.0.asking).remove(&self.1);
+    }
+}
+
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl<T: Default + Send + Sync + 'static> Lazy<T> {
+    fn new() -> Self {
+        Self {
+            kept: Default::default(),
+            asking: Default::default(),
+        }
+    }
+
+    fn keep(&self, artist: Uuid, value: Arc<T>) {
+        let mut kept = lock(&self.kept);
+        if kept.len() >= KEPT
+            && !kept.contains_key(&artist)
+            && let Some(oldest) = kept
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| *key)
+        {
+            kept.remove(&oldest);
+        }
+        kept.insert(artist, (Instant::now(), value));
+    }
+
+    /// The kept answer, or a new one. None means the lookup still runs. Without
+    /// `lookups` nothing is asked and the answer is empty.
+    async fn get<F>(
+        &'static self,
+        artist: Uuid,
+        lookups: bool,
+        ask: impl FnOnce(Client) -> F,
+    ) -> Result<Option<Arc<T>>, ApiError>
+    where
+        F: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        if let Some((at, value)) = lock(&self.kept).get(&artist)
+            && at.elapsed() < KEEP
+        {
+            return Ok(Some(value.clone()));
+        }
+        if !lookups {
+            return Ok(Some(Default::default()));
+        }
+        let token = std::env::var("HEYA_METADATA_TOKEN").map_err(|_| unavailable())?;
+        let base =
+            std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
+        let client = Client::new(&base, &token).map_err(|_| unavailable())?;
+        if !lock(&self.asking).insert(artist) {
+            return Ok(None);
+        }
+        let asking = Asking(self, artist);
+        let answer = ask(client);
+        let task = tokio::spawn(async move {
+            let _asking = asking;
+            let value = match answer.await {
+                Ok(value) => value,
+                // The service has no published record of this artist.
+                Err(Error::Service {
+                    status: 404, code, ..
+                }) if code == "not_found" => Default::default(),
+                Err(error) => {
+                    tracing::warn!(%error, "artist lookup failed");
+                    return Err(unavailable());
+                }
+            };
+            let value = Arc::new(value);
+            self.keep(artist, value.clone());
+            Ok(value)
+        });
+        match tokio::time::timeout(PATIENCE, task).await {
+            Ok(found) => Ok(Some(found.map_err(ApiError::unavailable)??)),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// The metadata ID of a library artist the account can read, and whether its
+/// library allows lookups. No ID without a metadata match.
+async fn known(pool: &PgPool, user: Uuid, id: Uuid) -> Result<(Option<Uuid>, bool), ApiError> {
+    sqlx::query_as(
+        "SELECT m.provider_entity_key,EXISTS(SELECT FROM libraries_config c
+             WHERE c.library_id=l.id AND c.library_path_id IS NULL
+               AND c.key='metadata_lookups' AND c.value='true')
+         FROM entities e
+         JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+         JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1
+         LEFT JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
+         WHERE e.id=$2 AND e.kind='artist' AND e.available",
+    )
+    .bind(user)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(hidden)
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct ArtistBand {
+    /// `ready`, or `pending` when the same request should be sent again.
+    state: &'static str,
+    /// `person`, `group` or another artist type. Null when unknown.
+    kind: Option<String>,
+    /// Current members first.
+    members: Vec<BandArtist>,
+    /// The groups this artist belongs or belonged to, current ones first.
+    groups: Vec<BandArtist>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct BandArtist {
+    /// Metadata artist ID, or a provider reference. A stable list key.
+    id: String,
+    name: String,
+    /// Instruments and voices. Empty when unknown.
+    instruments: Vec<String>,
+    /// A year, month or day.
+    began: Option<String>,
+    ended: Option<String>,
+    /// False for a past member. Null when the source does not say.
+    current: Option<bool>,
+    original: bool,
+    /// `musicbrainz` or `discogs`.
+    source: String,
+    /// The library's artist. Null when the account does not have it.
+    owned: Option<Uuid>,
+}
+
+fn unavailable() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "metadata_unavailable")
+}
+
+fn answer(state: &'static str) -> ArtistBand {
+    ArtistBand {
+        state,
+        kind: None,
+        members: Vec::new(),
+        groups: Vec::new(),
+    }
+}
+
+pub(super) async fn members(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<ArtistBand>, ApiError> {
+    let (artist, lookups) = known(&pool, session.user, id).await?;
+    let Some(artist) = artist else {
+        return Ok(Json(answer("ready")));
+    };
+    let found = MEMBERS
+        .get(artist, lookups, move |client| async move {
+            client.memberships(artist).await
+        })
+        .await?;
+    let Some(value) = found else {
+        return Ok(Json(answer("pending")));
+    };
+    // One deterministic copy of each artist that this account can read.
+    let provider: Vec<Uuid> = value
+        .members
+        .iter()
+        .chain(&value.groups)
+        .filter_map(|m| m.id)
+        .collect();
+    let owned: HashMap<Uuid, Uuid> = sqlx::query_as(
+        "SELECT DISTINCT ON (m.provider_entity_key) m.provider_entity_key,e.id
+         FROM entity_metadata m
+         JOIN entities e ON e.id=m.entity_id AND e.kind='artist' AND e.available
+         JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+         JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1
+         WHERE m.provider_entity_key=ANY($2) AND m.match_state='ready'
+         ORDER BY m.provider_entity_key,e.id",
+    )
+    .bind(session.user)
+    .bind(&provider)
+    .fetch_all(&pool)
+    .await?
+    .into_iter()
+    .collect();
+    let list = |rows: &[Membership]| {
+        rows.iter()
+            .map(|row| BandArtist {
+                id: match (row.id, row.musicbrainz) {
+                    (Some(id), _) => id.to_string(),
+                    (None, Some(mbid)) => format!("musicbrainz:artist:{mbid}"),
+                    (None, None) => format!("{}:{}", row.source, row.name),
+                },
+                name: row.name.clone(),
+                instruments: row.instruments.clone(),
+                began: row.began.clone(),
+                ended: row.ended.clone(),
+                current: row.current,
+                original: row.original,
+                source: row.source.clone(),
+                owned: row.id.and_then(|id| owned.get(&id).copied()),
+            })
+            .collect()
+    };
+    Ok(Json(ArtistBand {
+        state: "ready",
+        kind: value.kind.clone(),
+        members: list(&value.members),
+        groups: list(&value.groups),
+    }))
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct MusicVideos {
+    /// `ready`, or `pending` when the same request should be sent again.
+    state: &'static str,
+    /// The artist's own videos first.
+    videos: Vec<MusicVideoClip>,
+}
+
+/// The shape of a title's trailers, with the same player link rules.
+#[derive(Debug, Serialize, JsonSchema)]
+struct MusicVideoClip {
+    /// The YouTube video ID.
+    id: String,
+    title: String,
+    /// Always `Music Video`.
+    kind: &'static str,
+    thumb: String,
+    /// The artist appears on a recording credited to another first.
+    featured: bool,
+}
+
+pub(super) async fn videos(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<MusicVideos>, ApiError> {
+    let (artist, lookups) = known(&pool, session.user, id).await?;
+    let found = match artist {
+        Some(artist) => {
+            VIDEOS
+                .get(artist, lookups, move |client| async move {
+                    client.videos(artist).await
+                })
+                .await?
+        }
+        None => Some(Default::default()),
+    };
+    let Some(value) = found else {
+        return Ok(Json(MusicVideos {
+            state: "pending",
+            videos: Vec::new(),
+        }));
+    };
+    Ok(Json(MusicVideos {
+        state: "ready",
+        videos: value
+            .videos
+            .iter()
+            .map(|video| MusicVideoClip {
+                id: video.youtube.clone(),
+                title: video.title.clone(),
+                kind: "Music Video",
+                thumb: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", video.youtube),
+                featured: video.featured,
+            })
+            .collect(),
+    }))
+}

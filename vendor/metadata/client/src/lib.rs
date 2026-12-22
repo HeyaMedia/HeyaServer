@@ -277,6 +277,17 @@ impl Client {
             .get(self.url(&format!("catalog/{artist}/discography"))))
         .await
     }
+    /// Band members and groups of one artist, from saved and mirrored data.
+    pub async fn memberships(&self, artist: Uuid) -> Result<ArtistMemberships> {
+        get(self
+            .http
+            .get(self.url(&format!("artists/{artist}/memberships"))))
+        .await
+    }
+    /// Official videos of one artist, from the mirror.
+    pub async fn videos(&self, artist: Uuid) -> Result<ArtistVideos> {
+        get(self.http.get(self.url(&format!("artists/{artist}/videos")))).await
+    }
     pub async fn bulk(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
         get(self.http.post(self.url("catalog/bulk")).json(request)).await
     }

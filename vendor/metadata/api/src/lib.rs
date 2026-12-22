@@ -359,6 +359,59 @@ pub struct LinkPage {
     pub next: Option<i64>,
 }
 
+/// Official videos of an artist.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ArtistVideos {
+    pub artist_id: Uuid,
+    /// The artist's own videos first, then those they appear in.
+    pub videos: Vec<MusicVideo>,
+}
+
+/// One official video.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct MusicVideo {
+    /// The YouTube video ID.
+    pub youtube: String,
+    pub title: String,
+    /// The MusicBrainz video recording.
+    pub recording: Uuid,
+    /// The artist appears on a recording credited to another first.
+    pub featured: bool,
+}
+
+/// Who is or was in a band, and which groups a person belongs to.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ArtistMemberships {
+    pub artist_id: Uuid,
+    /// `person`, `group` or another MusicBrainz artist type, in lower case.
+    pub kind: Option<String>,
+    /// Current members first, then by the year they joined and by name.
+    pub members: Vec<Membership>,
+    /// The groups this artist belongs or belonged to, in the same order.
+    pub groups: Vec<Membership>,
+}
+
+/// One artist on the other end of a membership, with all their periods combined.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct Membership {
+    /// Catalog UUID if assigned.
+    pub id: Option<Uuid>,
+    pub musicbrainz: Option<Uuid>,
+    pub name: String,
+    /// Instruments and voices. Empty when unknown.
+    pub instruments: Vec<String>,
+    /// Earliest known start: a year, month or day.
+    pub began: Option<String>,
+    /// Latest known end. Null for a current member and when unknown.
+    pub ended: Option<String>,
+    /// False for a past member. Null when the source does not say.
+    pub current: Option<bool>,
+    /// An original member.
+    pub original: bool,
+    /// `musicbrainz` or `discogs`.
+    pub source: String,
+}
+
 #[derive(Serialize, JsonSchema, Debug, Clone, Deserialize)]
 pub struct Discography {
     pub artist_id: Uuid,

@@ -211,6 +211,7 @@ async fn scores(
            AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio')
            AND NOT EXISTS (SELECT FROM lists d JOIN list_items m ON m.list_id=d.id
                WHERE d.account_id=$1 AND d.type='disliked' AND m.entity_id=t.id)
+           AND t.id NOT IN ", marked!("disliked"), "
            AND (cardinality($3) = 0 OR style.score IS NOT NULL)
            AND mood.hits = cardinality($4)
            AND ($5::real IS NULL OR p.tempo_bpm >= $5)

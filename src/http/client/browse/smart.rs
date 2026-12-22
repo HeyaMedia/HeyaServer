@@ -427,6 +427,9 @@ impl Page {
                    WHERE s.entity_id=b.id AND f.status='ok') AND NOT ",
             );
         in_list(&mut sql, user, "disliked");
+        sql.push(" AND b.id<>ALL(")
+            .push_bind(sonic::taste::shunned(pool, user).await?)
+            .push(")");
         if !rules.rules.is_empty() {
             sql.push(" AND (");
             for (i, (rule, found)) in rules.rules.iter().zip(found).enumerate() {

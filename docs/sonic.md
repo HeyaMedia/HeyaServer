@@ -82,6 +82,15 @@ Each queue request accepts a `limit` from 1 to 100 and defaults to 50.
 
 Personal mixes use the account's latest playback progress and profile feedback.
 A thumbs-down reaction excludes a track from generated queues.
+
+### Thumbs on albums and artists
+
+A thumbs down on an album or artist keeps their songs out of everything that picks music by itself: mixes, radio, stations, queue continuation, DJs, similar music, smart playlists, shuffle and the Music page suggestions. An artist covers their albums and every song that names them as performer or guest. The mark also covers the copies in other libraries.
+
+Playing by hand works. Albums, playlists, search and the library lists show the songs, and shuffling a turned-down artist or album plays it. Recently added, Latest releases and Recently played keep it too. A radio that starts from a turned-down item plays other music.
+
+A thumbs up counts like a liked song, with a smaller weight for each song.
+
 Queues alternate artists where possible, spread tracks across albums, and use one track per file stamp.
 Queue IDs refer to currently playable tracks in granted libraries.
 Send the array as `ids` to `POST /v1/browse/resolve` to get display and playback details.
@@ -106,6 +115,8 @@ A mix has 15 to 50 songs from at least three artists, one song per recording and
 Loved, liked and often played songs come up more often. A song played within a day comes up less often.
 Genre comes from the song's tags, or else the first three of its album or artist.
 Sound and mood mixes need [analyzed tracks](#contract).
+
+`POST /v1/music/mixes/refresh` draws a new set now, the weekly mixes too, and returns the same list as `GET /v1/music/mixes`. One request runs at a time per account, and at most one a minute. The other requests return HTTP 429 with `busy` or `too_soon`.
 
 The server keeps each account's selection in `mixes/<account>.json` under `HEYA_DATA_DIR`.
 A reload or restart shows the same songs. Every read checks grants, files and thumbs down again.

@@ -2412,14 +2412,17 @@ impl Page {
             && f.q.trim().is_empty()
             && f.sort.is_none()
         {
+            let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
             let mut rows: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT b.id FROM entities b WHERE b.available AND b.kind='track' AND b.library_id=ANY($1)
                  AND b.id<>ALL($4) AND EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
                      WHERE s.entity_id=b.id AND f.status='ok')
+                 AND b.id<>ALL($6) AND NOT EXISTS (SELECT FROM lists l JOIN list_items m ON m.list_id=l.id
+                     WHERE m.entity_id=b.id AND l.type='disliked' AND l.account_id=$7)
                  ORDER BY CASE WHEN $3::bigint IS NULL THEN random() END,
                           hashtextextended(b.id::text,coalesce($3,0)),b.id LIMIT $2 OFFSET $5")
                 .bind(libs).bind(i64::from(limit + 1)).bind(f.seed).bind(f.copies.hidden())
-                .bind(i64::from(f.offset)).fetch_all(pool).await?;
+                .bind(i64::from(f.offset)).bind(shunned).bind(user).fetch_all(pool).await?;
             if rows.len() > limit as usize {
                 rows.pop();
                 // Without a seed the next page would draw new random songs.
@@ -2528,6 +2531,11 @@ impl Page {
                 .push(" AND b.id<>ALL(")
                 .push_bind(f.copies.hidden())
                 .push(")");
+        }
+        // Shuffling a turned-down artist or album by hand still plays it.
+        let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
+        if !f.id.is_some_and(|id| shunned.contains(&id)) {
+            builder.push(" AND b.id<>ALL(").push_bind(shunned).push(")");
         }
         if let Some(first) = words.first() {
             builder

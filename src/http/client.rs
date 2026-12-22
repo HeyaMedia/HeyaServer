@@ -28,6 +28,7 @@ mod lyrics;
 mod music_artist;
 mod music_detail;
 mod music_files;
+mod music_lookup;
 mod waveform;
 pub(in crate::http) use music_detail::preferred_file;
 pub(in crate::http) use music_files::{copy_files, picked_file, same_recording};
@@ -203,6 +204,16 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/music/artists/{id}/catalog",get_with(music_artist::read,|op|protected(op).id("musicArtistCatalog").tag("Library")
             .summary("Match an artist's popular songs and releases to the library")
             .response::<200,Json<music_artist::ArtistCatalog>>()))
+        .api_route("/v1/music/artists/{id}/members",get_with(music_lookup::members,|op|protected(op).id("musicArtistMembers").tag("Library")
+            .summary("Read an artist's band members and groups")
+            .description("Asks the metadata service on first use and keeps the answer. Send the request again while `state` is `pending`.")
+            .response::<200,Json<music_lookup::ArtistBand>>()
+            .response::<503,Json<Problem>>()))
+        .api_route("/v1/music/artists/{id}/videos",get_with(music_lookup::videos,|op|protected(op).id("musicArtistVideos").tag("Library")
+            .summary("Read an artist's official videos")
+            .description("Asks the metadata service on first use and keeps the answer. Send the request again while `state` is `pending`.")
+            .response::<200,Json<music_lookup::MusicVideos>>()
+            .response::<503,Json<Problem>>()))
         .api_route("/v1/items/{id}/chapters",get_with(reading::chapters,|op|protected(op).id("audiobookChapters").tag("Library")
             .summary("Read a page of audiobook chapters and account progress")
             .response::<200,Json<reading::ChapterPage>>().response::<404,Json<Problem>>()))

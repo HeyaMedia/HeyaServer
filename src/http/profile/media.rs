@@ -265,6 +265,13 @@ impl Media {
         role.accepts(&found.kind).then_some(found.id)
     }
 
+    /// A thumb goes on a song, an album or an artist.
+    pub(super) fn rated(&self, reference: &Reference) -> Option<Uuid> {
+        [Role::Song, Role::Album, Role::Artist]
+            .into_iter()
+            .find_map(|role| self.resolve(reference, role))
+    }
+
     pub(super) fn canonical(&self, reference: &Reference, role: Role) -> Option<Uuid> {
         let id = self.resolve(reference, role)?;
         let chapter = reference

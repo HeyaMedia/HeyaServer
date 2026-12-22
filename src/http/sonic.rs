@@ -1,3 +1,5 @@
+#[macro_use]
+pub(in crate::http) mod taste;
 mod discovery;
 mod dj;
 mod made;
@@ -99,6 +101,18 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Music")
                     .summary("List the personal music mixes, the fixed ones and those made for this account")
                     .response::<200, Json<Vec<mixes::MixOption>>>()
+            }),
+        )
+        .api_route(
+            "/v1/music/mixes/refresh",
+            post_with(refresh_mixes, |op| {
+                protected(op)
+                    .id("refreshMusicMixes")
+                    .tag("Music")
+                    .summary("Make a new set of the mixes made for this account")
+                    .description("Returns the mix list with the new set. One request runs at a time per account, and at most one a minute: `429` with `busy` or `too_soon`.")
+                    .response::<200, Json<Vec<mixes::MixOption>>>()
+                    .response::<429, Json<super::Problem>>()
             }),
         )
         .api_route(
@@ -305,9 +319,25 @@ async fn mix_options(
 ) -> Result<Json<Vec<mixes::MixOption>>, ApiError> {
     // Before the snapshot: making them takes its own.
     let made = made::current(&pool, session.user).await?;
-    let mut tx = snapshot(&pool).await?;
-    let mut options = mixes::options(&mut tx, session.user).await?;
-    options.extend(mixes::made_options(&mut tx, session.user, made).await?);
+    listed(&pool, session.user, made).await
+}
+
+async fn refresh_mixes(
+    session: Session,
+    State(pool): State<PgPool>,
+) -> Result<Json<Vec<mixes::MixOption>>, ApiError> {
+    let made = made::refresh(&pool, session.user).await?;
+    listed(&pool, session.user, made).await
+}
+
+async fn listed(
+    pool: &PgPool,
+    user: Uuid,
+    made: Vec<made::Made>,
+) -> Result<Json<Vec<mixes::MixOption>>, ApiError> {
+    let mut tx = snapshot(pool).await?;
+    let mut options = mixes::options(&mut tx, user).await?;
+    options.extend(mixes::made_options(&mut tx, user, made).await?);
     tx.commit().await?;
     Ok(Json(options))
 }

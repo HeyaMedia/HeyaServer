@@ -113,9 +113,11 @@ impl MusicAlbumShelf {
     ) -> sqlx::Result<Option<(Cow<'static, str>, Vec<Uuid>, i64)>> {
         let (title, ids, total) = match self {
             Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => {
-                let Some(pick) = self.pick(pool, user, libs, false).await? else {
+                let Some(mut pick) = self.pick(pool, user, libs, false).await? else {
                     return Ok(None);
                 };
+                let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
+                pick.ids.retain(|id| !shunned.contains(id));
                 let (ids, total) = copies.page(pick.ids, 0, limit);
                 (pick.title, ids, total)
             }
@@ -141,7 +143,7 @@ impl MusicAlbumShelf {
         limit: i64,
     ) -> sqlx::Result<(Vec<Uuid>, i64)> {
         // Each shelf reads its whole list; `Copies` counts and pages it.
-        let ids: Vec<Uuid> = match self {
+        let mut ids: Vec<Uuid> = match self {
             Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => self
                 .pick(pool, user, libs, true)
                 .await?
@@ -249,6 +251,16 @@ impl MusicAlbumShelf {
                 .await?
             }
         };
+        // Suggestions leave out what the account turned down. The plain lists
+        // of new and played albums keep it.
+        if !matches!(
+            self,
+            Self::LatestReleases | Self::RecentlyAdded | Self::RecentlyPlayed
+        ) {
+            let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
+            let shunned: HashSet<Uuid> = shunned.into_iter().collect();
+            ids.retain(|id| !shunned.contains(id));
+        }
         Ok(copies.page(ids, offset, limit))
     }
 }

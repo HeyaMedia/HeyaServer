@@ -568,7 +568,11 @@ pub(super) async fn remove(
         _ => section.loved_role().unwrap_or(Role::Song),
     };
     let media = Media::load(conn, user, std::iter::once(&reference), true, false).await?;
-    let Some(entity) = media.resolve(&reference, role) else {
+    let found = match section {
+        Section::Reactions => media.rated(&reference),
+        _ => media.resolve(&reference, role),
+    };
+    let Some(entity) = found else {
         return Ok(false);
     };
     match section {

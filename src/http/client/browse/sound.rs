@@ -114,6 +114,7 @@ pub(super) async fn facets(
     tempo: bool,
     f: &Browse,
 ) -> Result<FacetPage, ApiError> {
+    let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
     // The shown songs, then the files of every copy of each.
     let mut sql = QueryBuilder::new(
         "WITH songs AS MATERIALIZED (SELECT b.id FROM entities b
@@ -123,6 +124,8 @@ pub(super) async fn facets(
     sql.push_bind(libs)
         .push(") AND b.id<>ALL(")
         .push_bind(f.copies.hidden())
+        .push(") AND b.id<>ALL(")
+        .push_bind(shunned)
         .push(
             ") AND EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
                 WHERE s.entity_id=b.id AND f.status='ok')

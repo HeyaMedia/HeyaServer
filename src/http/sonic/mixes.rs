@@ -87,15 +87,18 @@ pub(super) struct Track {
     finished: bool,
     loved: bool,
     liked: bool,
+    /// Its album or artist has a thumbs up.
+    backed: bool,
 }
 
 impl Track {
     fn positive(&self) -> bool {
-        self.loved || self.liked
+        self.loved || self.liked || self.backed
     }
 
     pub(super) fn feedback(&self) -> f32 {
-        f32::from(self.loved) * 1.5 + f32::from(self.liked)
+        // One thumb on an album or artist is spread over many songs.
+        f32::from(self.loved) * 1.5 + f32::from(self.liked) + f32::from(self.backed) * 0.5
     }
 
     fn taste(&self) -> f32 {
@@ -105,7 +108,7 @@ impl Track {
 }
 
 macro_rules! tracks_with {
-    ($candidates:literal, $version:literal) => {
+    ($candidates:expr, $version:literal) => {
         concat!($candidates, "
      SELECT i.id, a.id AS album,
         CASE WHEN artist.value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
@@ -119,7 +122,8 @@ macro_rules! tracks_with {
         coalesce(p.play_count, 0) AS play_count,
         coalesce(p.finished, false) AS finished,
         coalesce(reaction.loved, false) AS loved,
-        coalesce(reaction.liked, false) AS liked
+        coalesce(reaction.liked, false) AS liked,
+        i.id IN ", marked!("liked"), " AS backed
      FROM candidates c JOIN entities i ON i.id = c.id AND i.available AND i.kind = 'track'
      JOIN library_access g ON g.library_id = i.library_id AND g.account_id = $1
      JOIN libraries l ON l.id = i.library_id AND l.kind = 'music' AND l.removed_at IS NULL
@@ -149,13 +153,14 @@ macro_rules! tracks_with {
          WHERE l.account_id = $1 AND l.type IN ('loved', 'liked', 'disliked')
      ) reaction
      LEFT JOIN sonic_analysis sp ON sp.file_id = active.file_id AND sp.model_version = ", $version, "
-     WHERE NOT coalesce(reaction.disliked, false)")
+     WHERE NOT coalesce(reaction.disliked, false)
+       AND i.id NOT IN ", marked!("disliked"))
     };
 }
 
 async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<Track>, ApiError> {
     let query = tracks_with!(
-        "WITH played AS MATERIALIZED (
+        concat!("WITH played AS MATERIALIZED (
              SELECT p.entity_id AS id FROM entity_progress p
              JOIN entities i ON i.id = p.entity_id AND i.available AND i.kind = 'track'
              JOIN library_access g ON g.library_id = i.library_id AND g.account_id = p.account_id
@@ -172,7 +177,12 @@ async fn evidence(conn: &mut PgConnection, user: Uuid, mix: Mix) -> Result<Vec<T
                  WHERE l.account_id = $1 AND l.type = f.kind AND $2 <> 'rediscover'
                  ORDER BY li.id DESC LIMIT $3
              ) e
-         ), candidates AS (SELECT id FROM played UNION SELECT id FROM positive)", "$4"
+             UNION (
+                 SELECT t.id FROM entities t WHERE t.kind = 'track' AND t.available
+                     AND $2 <> 'rediscover' AND t.id IN ", marked!("liked"), "
+                 ORDER BY t.id DESC LIMIT $3
+             )
+         ), candidates AS (SELECT id FROM played UNION SELECT id FROM positive)"), "$4"
     );
     Ok(sqlx::query_as(query)
         .bind(user)
@@ -311,7 +321,7 @@ pub(super) async fn options(
         (
             Mix::Favorites,
             "Favorites mix",
-            "Tracks you love or gave a thumbs up.",
+            "Tracks you love or gave a thumbs up, also by their album or artist.",
             favorites,
         ),
         (
@@ -857,6 +867,7 @@ mod tests {
             finished: false,
             loved: false,
             liked: false,
+            backed: false,
         };
         let pool = vec![track(1, 50), track(2, 1), track(3, 0), track(4, 2)];
         assert_eq!(sample_queue(pool, 10, true), [3, 2, 4].map(Uuid::from_u128));

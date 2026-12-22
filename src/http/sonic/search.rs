@@ -192,6 +192,7 @@ pub(super) async fn neighbors(
         "WITH disliked AS MATERIALIZED (
              SELECT li.entity_id FROM lists l JOIN list_items li ON li.list_id = l.id
              WHERE l.account_id = $1 AND l.type = 'disliked'
+             UNION SELECT id FROM {shunned} shunned(id)
          ), playable AS NOT MATERIALIZED (
              SELECT p.file_id, r.library_id, f.content_stamp AS stamp, p.projection_bands
              FROM sonic_analysis p JOIN library_files f ON f.id = p.file_id
@@ -274,7 +275,8 @@ pub(super) async fn neighbors(
                  AND r.available AND r.kind = 'artist'
              WHERE m.file_id = s.file_id AND NOT EXISTS (SELECT FROM disliked d WHERE d.entity_id = i.id)
              ORDER BY i.id LIMIT 2
-         ) t"
+         ) t",
+        shunned = marked!("disliked")
     );
     let query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(user)

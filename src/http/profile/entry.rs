@@ -378,7 +378,7 @@ impl Entry {
         match self {
             Self::Preference(_) => Ok(None),
             Self::Flag(r, role) => media.resolve(r, *role).map(Some).ok_or_else(hidden),
-            Self::Reaction(r, _) => media.resolve(r, Role::Song).map(Some).ok_or_else(hidden),
+            Self::Reaction(r, _) => media.rated(r).map(Some).ok_or_else(hidden),
             Self::BookBookmarks(r, _) => media.resolve(r, Role::Book).map(Some).ok_or_else(hidden),
             Self::AudioBookmark(m) => media
                 .audio_bookmark(&m.parent, &m.item)
