@@ -200,7 +200,9 @@ struct Measured {
     folders: Vec<DataFolder>,
 }
 
-static MEASURED: tokio::sync::Mutex<Option<Measured>> = tokio::sync::Mutex::const_new(None);
+static MEASURED: Mutex<Option<Measured>> = Mutex::new(None);
+/// Held while the folders are being measured, so only one walk runs.
+static MEASURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Counts files below a folder without following links.
 fn weigh(root: &FilePath) -> (u64, u64) {
@@ -240,23 +242,48 @@ fn measure(root: &FilePath) -> Vec<DataFolder> {
     folders
 }
 
-async fn folders() -> Result<Measured> {
-    let mut kept = MEASURED.lock().await;
-    if let Some(kept) = kept.as_ref()
+fn measured() -> std::sync::MutexGuard<'static, Option<Measured>> {
+    MEASURED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Answers with the kept sizes and measures old ones again in the background.
+/// The first walk of a large data folder takes seconds, so the first answer
+/// after a restart waits only briefly and can have no folders.
+async fn folders() -> Measured {
+    let kept = measured().clone();
+    if let Some(kept) = &kept
         && kept.taken.elapsed() < Duration::from_secs(600)
     {
-        return Ok(kept.clone());
+        return kept.clone();
     }
-    let folders = tokio::task::spawn_blocking(|| measure(&storage::dir("")))
-        .await
-        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"))?;
-    let measured = Measured {
-        at: chrono::Utc::now(),
+    let started = chrono::Utc::now();
+    let walk = MEASURING.try_lock().ok().map(|guard| {
+        tokio::task::spawn_blocking(move || {
+            let fresh = Measured {
+                folders: measure(&storage::dir("")),
+                at: chrono::Utc::now(),
+                taken: Instant::now(),
+            };
+            *measured() = Some(fresh.clone());
+            drop(guard);
+            fresh
+        })
+    });
+    if let Some(kept) = kept {
+        return kept;
+    }
+    if let Some(walk) = walk
+        && let Ok(Ok(fresh)) = tokio::time::timeout(Duration::from_secs(1), walk).await
+    {
+        return fresh;
+    }
+    Measured {
+        at: started,
         taken: Instant::now(),
-        folders,
-    };
-    *kept = Some(measured.clone());
-    Ok(measured)
+        folders: Vec::new(),
+    }
 }
 
 /// Assigns each path to the disk with the longest matching mount point.
@@ -329,7 +356,7 @@ async fn storage_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Sto
     )
     .fetch_all(&pool)
     .await?;
-    let measured = folders().await?;
+    let measured = folders().await;
     let data = storage::dir("");
     let data_path = data.to_string_lossy().into_owned();
     // A lost network mount can block a file system call. Answer without disks then.

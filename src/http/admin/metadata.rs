@@ -244,17 +244,19 @@ const REVIEW_QUEUE: &str = r#",
         LEFT JOIN review_issues f ON f.entity_id=q.id
     ), review_queue AS (
         SELECT r.*, CASE
-            WHEN r.dismissed_fingerprint = r.fingerprint THEN 'rejected'
+            -- Hash a row only when there is a dismissal to compare.
+            WHEN CASE WHEN r.dismissed_fingerprint IS NOT NULL
+                THEN r.dismissed_fingerprint = r.fingerprint END THEN 'rejected'
             WHEN r.issue IS NOT NULL OR r.state IN ('needs_selection', 'queued', 'pending') THEN 'pending'
             WHEN NOT r.enabled AND r.state IS DISTINCT FROM 'ready' THEN 'blocked'
             WHEN NOT r.has_lookup OR r.error_code = 'parent_required' THEN 'blocked'
             WHEN r.state IN ('failed', 'deleted', 'no_match') OR r.refresh_error IS NOT NULL THEN 'retryable'
             ELSE 'matched' END AS status
-        FROM review_facts r
+    FROM review_facts r
     )"#;
 
 const DUPLICATE_KEYS: &str = r#",
-    duplicate_keys AS (
+    duplicate_keys AS MATERIALIZED (
         SELECT kind, lower(title) AS title, year, parent_id
         FROM entities
         WHERE library_id = $1 AND available
@@ -318,6 +320,9 @@ async fn review_page(
            OR q.parent_id IN (SELECT p.id FROM entities p JOIN names n ON p.parent_id=n.id
                               WHERE p.library_id=$1 AND p.available)
     )"#;
+    // OFFSET 0 computes each status once. Folded into the counts, every
+    // filter would hash every row again. The page stays folded, so it can stop
+    // after the rows it shows.
     let summary = format!(
         "{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}
         SELECT count(*) FILTER (WHERE status='pending') AS pending,
@@ -325,7 +330,8 @@ async fn review_page(
                count(*) FILTER (WHERE status='rejected') AS rejected,
                count(*) FILTER (WHERE status='retryable') AS retryable,
                count(*) FILTER (WHERE status='blocked') AS blocked,
-               count(*) FILTER (WHERE {scope}) AS total FROM review_queue q"
+               count(*) FILTER (WHERE {scope}) AS total
+        FROM (SELECT * FROM review_queue OFFSET 0) q"
     );
     let counts = sqlx::query_as(sqlx::AssertSqlSafe(summary))
         .bind(id)
