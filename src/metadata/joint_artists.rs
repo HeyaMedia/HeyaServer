@@ -19,7 +19,7 @@ use std::{
 const PAUSE: Duration = Duration::from_secs(60);
 /// Matching and tags can add evidence later.
 const AGE: Duration = Duration::from_secs(60 * 60);
-const BATCH: usize = 8;
+const BATCH: usize = 32;
 /// Matched credits read for one name.
 const CREDITS: i64 = 8;
 const RESULTS: i64 = 20;
@@ -252,6 +252,116 @@ async fn known(
     Ok(local.then_some(parts))
 }
 
+/// The ID of a name that is one certain artist, here or at the service.
+async fn artist(
+    pool: &PgPool,
+    client: &Client,
+    library: Uuid,
+    name: &str,
+) -> Result<Option<Option<Uuid>>> {
+    if let Some(mbid) = in_library(pool, library, name).await? {
+        return Ok(Some(mbid));
+    }
+    Ok(match named(client, name).await?.as_slice() {
+        [Some(mbid)] => Some(Some(*mbid)),
+        _ => None,
+    })
+}
+
+/// "feat." always names a guest, so the main artist needs no other evidence.
+/// A guest is linked only when known. The others stay in the join phrase of
+/// the artist before them, so the parts still spell the printed credit.
+async fn featured(
+    pool: &PgPool,
+    client: &Client,
+    library: Uuid,
+    credit: &str,
+) -> Result<Option<Vec<Credited>>> {
+    let featuring = |join: &str| {
+        matches!(
+            fold(join).as_str(),
+            "feat" | "feat." | "ft" | "ft." | "featuring"
+        )
+    };
+    let text = |parts: &[Credited]| {
+        let mut name = String::new();
+        for (at, part) in parts.iter().enumerate() {
+            name.push_str(&part.name);
+            if at + 1 < parts.len() {
+                name.push_str(&part.join);
+            }
+        }
+        name
+    };
+    let parts = pieces(credit);
+    let Some(cut) = parts.iter().position(|part| featuring(&part.join)) else {
+        return Ok(None);
+    };
+    let (main, guests) = parts.split_at(cut + 1);
+    // The main artists follow the usual rules and stay together when unsure.
+    let split = match known(pool, client, library, &text(main)).await? {
+        Some(split) => split,
+        None => {
+            let name = text(main);
+            let mbid = artist(pool, client, library, &name).await?.flatten();
+            vec![Credited {
+                name,
+                join: String::new(),
+                mbid,
+            }]
+        }
+    };
+    let mut result = split;
+    if let Some(last) = result.last_mut() {
+        last.join.clone_from(&main[cut].join);
+    }
+    // A comma or another "feat." separates guests. A group that is one known
+    // act stays whole. Otherwise it splits only when every part is known.
+    let whole = artist(pool, client, library, &text(guests)).await?;
+    let groups: Vec<&[Credited]> = if whole.is_some() {
+        vec![guests]
+    } else {
+        guests
+            .split_inclusive(|part| part.join == ", " || featuring(&part.join))
+            .collect()
+    };
+    for group in groups {
+        let join = group
+            .last()
+            .map_or("", |part| part.join.as_str())
+            .to_owned();
+        let name = text(group);
+        let mut linked = Vec::new();
+        if let Some(mbid) = artist(pool, client, library, &name).await? {
+            linked.push(Credited {
+                name: name.clone(),
+                join: join.clone(),
+                mbid,
+            });
+        } else if group.len() > 1 {
+            for part in group {
+                let Some(mbid) = artist(pool, client, library, &part.name).await? else {
+                    linked.clear();
+                    break;
+                };
+                linked.push(Credited {
+                    mbid,
+                    ..part.clone()
+                });
+            }
+        }
+        if linked.is_empty() {
+            if let Some(last) = result.last_mut() {
+                last.join.push_str(&name);
+                last.join.push_str(&join);
+            }
+        } else {
+            result.extend(linked);
+        }
+    }
+    Ok(Some(result))
+}
+
 async fn decide(
     pool: &PgPool,
     client: &Client,
@@ -287,6 +397,8 @@ async fn decide(
         (parts, "tags")
     } else if let Some(parts) = credited(pool, client, &entities, credit).await? {
         (parts, "credit")
+    } else if let Some(parts) = featured(pool, client, artist.library_id, credit).await? {
+        (parts, "featured")
     } else if let Some(parts) = known(pool, client, artist.library_id, credit).await? {
         (parts, "known artists")
     } else {
@@ -318,14 +430,17 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='no_match'
          WHERE l.kind='music'
            AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? )'
-           AND NOT EXISTS (
+           -- A part of a recorded split is not split again.
+           AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.artist_id=e.id
+               AND k.source='local' AND k.label IN ('joint_artist','joint_album_artist'))
+           AND (e.title ~* ' (feat\\.?|ft\\.?|featuring) ' OR NOT EXISTS (
                SELECT FROM (
                    SELECT a.id FROM music_albums a WHERE a.primary_artist_id=e.id
                    UNION ALL SELECT t.id FROM music_albums a JOIN entities t ON t.parent_id=a.id
                        WHERE a.primary_artist_id=e.id
                    UNION ALL SELECT c.entity_id FROM music_credits c WHERE c.artist_id=e.id
                ) own JOIN entity_metadata o ON o.entity_id=own.id
-               WHERE o.match_state IN ('queued','pending'))
+               WHERE o.match_state IN ('queued','pending')))
          ORDER BY e.id"
     );
     let candidates: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(sql))

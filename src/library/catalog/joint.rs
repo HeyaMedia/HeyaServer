@@ -170,7 +170,12 @@ pub(super) async fn load(
                 .map(|row| format!("{}{}", row.2, row.3))
                 .collect::<String>(),
         );
-        if group.len() < 2 || !credits.contains(&credit) || splits.contains_key(&credit) {
+        // One artist can stand for a credit whose guests are unknown. The
+        // join phrase then holds them.
+        if group.len() < 2 && group[0].3.is_empty()
+            || !credits.contains(&credit)
+            || splits.contains_key(&credit)
+        {
             continue;
         }
         let mut parts = Vec::new();

@@ -864,7 +864,7 @@ async fn publish(
                 continue;
             }
             if key == "musicbrainz"
-                && kind == "recording"
+                && matches!(kind, "artist" | "release_group" | "release" | "recording")
                 && record
                     .evidence
                     .get(&format!("ids.musicbrainz.{value}"))
