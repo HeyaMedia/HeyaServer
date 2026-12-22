@@ -1,5 +1,6 @@
 //! Start one track or chapter. Reading a sequence and issuing a ticket does
 //! not select the queue entry. Both decks can stay live during a transition.
+use super::encoded;
 use super::*;
 use crate::http::{
     client::{Item, audio_item, audio_label, preferred_file, reading::Chapter},
@@ -284,6 +285,42 @@ impl AudioQuality {
     }
 }
 
+impl AudioQuality {
+    fn encoded(&mut self, info: encoded::Info, kbps: u32) {
+        self.delivered = AudioFormat {
+            codec: "aac".into(),
+            sample_rate: Some(info.sample_rate),
+            bit_depth: None,
+            channels: Some(info.channels),
+            channel_layout: None,
+            bit_rate: Some(kbps * 1000),
+            label: audio_label("aac", None, Some(info.sample_rate), Some(kbps * 1000)),
+        };
+        self.original_audio = false;
+    }
+}
+
+/// The request for the song that follows, as the player will make it.
+fn order_after(selection: &Selection, req: &AudioRequest) -> Option<AudioOrderRequest> {
+    let next = selection.order.neighbors(req.order.repeat).1?;
+    if next == selection.id || selection.chapter.is_some() {
+        return None;
+    }
+    let queued = req.order.context.is_some();
+    let item = match (queued, selection.order.context.kind) {
+        (true, _) => next,
+        (false, "album") => selection.order.context.id?,
+        _ => return None,
+    };
+    Some(AudioOrderRequest {
+        item,
+        member: Some(next),
+        intent: AudioIntent::Start,
+        context: queued.then_some(Order::Queue),
+        repeat: req.order.repeat,
+    })
+}
+
 struct Candidate {
     file_id: Uuid,
     source: Source,
@@ -515,6 +552,7 @@ async fn start_audio(
     State(pool): State<PgPool>,
     Json(mut req): Json<AudioRequest>,
 ) -> Result<(StatusCode, Json<AudioPlay>)> {
+    let quality = req.profile.take_music_quality();
     let mut selection = select(&pool, session.user, &req.order).await?;
     let candidate = choose(&pool, &session, &selection, &req.profile).await?;
     if candidate.pending {
@@ -537,7 +575,61 @@ async fn start_audio(
             return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
         }
     }
-    issue(&pool, &session, req, selection, candidate).await
+    issue(&pool, &session, req, selection, candidate, quality).await
+}
+
+/// A lossy stream at or below the chosen bitrate is sent as it is: encoding it
+/// again would only lose quality.
+fn small_enough(probe: &Value, stream: &Value, codec: &str, kbps: u32) -> bool {
+    let lossy = matches!(
+        codec,
+        "mp1" | "mp2" | "mp3" | "aac" | "vorbis" | "opus" | "ac3" | "eac3" | "musepack8"
+    ) || codec.starts_with("wma") && codec != "wmalossless";
+    lossy
+        && plan::positive(&stream["bit_rate"])
+            .or_else(|| plan::positive(&probe["format"]["bit_rate"]))
+            .is_none_or(|bits| bits <= kbps * 1000)
+}
+
+/// The smaller copy a song needs at this bitrate, if it needs one.
+fn smaller_copy(selection: &Selection, candidate: &Candidate, kbps: u32) -> Option<encoded::Job> {
+    let stream = candidate.stream();
+    let plan = &candidate.plan;
+    if selection.chapter.is_some()
+        || plan.action != Action::Direct
+        || small_enough(&candidate.source.probe, stream, &plan.audio_codec, kbps)
+    {
+        return None;
+    }
+    Some(encoded::Job {
+        file_id: candidate.file_id,
+        file: candidate.source.file.clone(),
+        stream: plan.audio?,
+        channels: plan::positive(&stream["channels"])?,
+        sample_rate: plan::positive(&stream["sample_rate"])?,
+        kbps,
+    })
+}
+
+/// Start on the song after this one, so that the change of song does not wait.
+fn prepare_next(
+    pool: PgPool,
+    session: Session,
+    order: AudioOrderRequest,
+    profile: Profile,
+    kbps: u32,
+) {
+    tokio::spawn(async move {
+        let Ok(selection) = select(&pool, session.user, &order).await else {
+            return;
+        };
+        let Ok(candidate) = choose(&pool, &session, &selection, &profile).await else {
+            return;
+        };
+        if let Some(job) = smaller_copy(&selection, &candidate, kbps) {
+            encoded::start(&pool, job);
+        }
+    });
 }
 
 async fn issue(
@@ -546,15 +638,37 @@ async fn issue(
     req: AudioRequest,
     selection: Selection,
     candidate: Candidate,
+    quality: Option<u32>,
 ) -> Result<(StatusCode, Json<AudioPlay>)> {
+    let quality_kbps = quality.unwrap_or_default();
+    let copy = quality
+        .and_then(|kbps| smaller_copy(&selection, &candidate, kbps))
+        .and_then(|job| encoded::start(pool, job));
+    let next = order_after(&selection, &req);
+    if let (Some(kbps), Some(next)) = (quality, next) {
+        prepare_next(
+            pool.clone(),
+            Session {
+                id: session.id,
+                user: session.user,
+                admin: session.admin,
+                username: session.username.clone(),
+                digest: session.digest.clone(),
+                api_token: session.api_token,
+            },
+            next,
+            req.profile.clone(),
+            kbps,
+        );
+    }
     let Selection {
         id,
         item,
         order,
         chapter,
     } = selection;
-    let quality = AudioQuality::from_stream(candidate.stream(), &candidate.plan);
-    let (mut loudness, gapless) = loudness::describe(
+    let mut quality = AudioQuality::from_stream(candidate.stream(), &candidate.plan);
+    let (mut loudness, mut gapless) = loudness::describe(
         &candidate.source.probe,
         candidate.stream(),
         order.context.purpose.is_some() && chapter.is_none(),
@@ -599,7 +713,18 @@ async fn issue(
         duration: chapter.as_ref().and_then(|chapter| chapter.duration_ms),
         next: order.neighbors(req.order.repeat).1,
     };
-    let playback = prepared.issue(pool, session, scope, None).await?;
+    let mut playback = prepared.issue(pool, session, scope, None).await?;
+    // Past the wait, this song plays from the original and the copy is kept for later.
+    if let Some(task) = copy
+        && let Ok(Ok(Some((folder, info)))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), task).await
+        && let Some((_, ticket)) = playback.url.split_once("?ticket=")
+    {
+        playback.url = format!("/v1/playback/{}/audio.m4a?ticket={ticket}", playback.id);
+        encoded::attach(playback.id, folder);
+        gapless = loudness::Gapless::exact(info.delay_samples, info.padding_samples);
+        quality.encoded(info, quality_kbps);
+    }
     Ok((
         StatusCode::CREATED,
         Json(AudioPlay {

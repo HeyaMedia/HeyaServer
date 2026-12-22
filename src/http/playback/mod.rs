@@ -1,5 +1,6 @@
 mod audio;
 mod cues;
+mod encoded;
 mod intent;
 mod languages;
 mod live;
@@ -74,6 +75,11 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(tracks::discovery::routes())
         .merge(tracks::downloads::routes())
         .merge(tracks::styled::routes())
+        // Outside the OpenAPI document: only the native player reads it.
+        .route(
+            "/v1/playback/{id}/audio.m4a",
+            axum::routing::get(encoded::serve),
+        )
         .api_route(
             "/v1/files/{id}/plan",
             post_with(explain, |op| {

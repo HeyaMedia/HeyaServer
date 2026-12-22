@@ -116,6 +116,16 @@ pub(super) struct Gapless {
     padding_samples: Option<u32>,
 }
 
+impl Gapless {
+    /// The samples an encoded copy adds before and after the song.
+    pub(super) fn exact(delay_samples: u32, padding_samples: u32) -> Self {
+        Self {
+            delay_samples: Some(delay_samples),
+            padding_samples: Some(padding_samples),
+        }
+    }
+}
+
 pub(super) fn describe(probe: &Value, stream: &Value, album_playback: bool) -> (Loudness, Gapless) {
     let tags = [
         &stream["tags"],

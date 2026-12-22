@@ -106,7 +106,7 @@ pub(super) struct Access {
 }
 
 /// A scanned file relative to its own library path.
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(super) struct LocalFile {
     pub library_path_id: Uuid,
     pub path: String,

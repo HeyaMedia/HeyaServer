@@ -25,7 +25,7 @@ const MAX_CACHE: usize = 128 << 20;
 const MAX_COPY_CHUNK: u64 = 128 << 20;
 /// Shift MP4 times so that the decode time of the first B-frames stays positive.
 const MP4_OFFSET: f64 = 1.0;
-static COPIES: Semaphore = Semaphore::const_new(4);
+pub(super) static COPIES: Semaphore = Semaphore::const_new(4);
 
 #[derive(Clone, Copy, Default)]
 struct Filters {

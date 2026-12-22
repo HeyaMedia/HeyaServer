@@ -122,6 +122,19 @@ fn subtitle_revision<S: serde::Serializer>(stamp: &str, out: S) -> Result<S::Ok,
 }
 
 impl Profile {
+    /// The native music player names one of these bitrates to get a smaller copy
+    /// of a song. It reads only seekable files, so the plan never streams it.
+    pub(super) fn take_music_quality(&mut self) -> Option<u32> {
+        if self.hls != Some(false) || self.fragmented_mp4 {
+            return None;
+        }
+        let kbps = self
+            .max_kbps
+            .filter(|kbps| matches!(kbps, 128 | 192 | 256 | 320))?;
+        self.max_kbps = None;
+        (!self.bit_perfect && !self.exclusive).then_some(kbps)
+    }
+
     pub(super) fn compatible_stream(&mut self) {
         self.decoder_failed = true;
     }

@@ -300,6 +300,32 @@ Direct playback selects the returned streams by source index. Converted playback
 Track changes and renewals retain the quality choice. If that choice becomes incompatible, the plan can fall back to `auto` and report `quality_fallback`.
 Advancing to another file also preserves the requested quality when compatible.
 
+### Music streaming quality
+
+The desktop app can ask `/v1/play/audio` for a smaller copy of a song: a native
+profile with `hls` false, no fragmented MP4, and `max_kbps` of 320, 256, 192 or
+128. The client setting is per device. The default is the original file.
+
+The server sends the original file when:
+
+- The song is already lossy at or below that bitrate.
+- The profile asks for bit-perfect or exclusive output.
+- The item is an audiobook chapter.
+- The player needs a conversion for another reason.
+- The copy is not ready within two seconds.
+
+The copy is the whole song as AAC-LC in M4A, with the `moov` box first and no
+edit list. Mono stays mono; more than two channels become stereo. Rates above
+48 kHz become 44.1 or 48 kHz. The reply's `gapless` values are the samples to
+drop from the start and the end of the decoded file. `url` is
+`/v1/playback/{id}/audio.m4a`, which takes the same ticket checks as the
+original file and serves byte ranges. This route is not in the OpenAPI document.
+
+Each play also starts the copy of the song that follows. At most two copies are
+encoded at once, and each takes one of the conversion places. Copies are kept in
+`HEYA_DATA_DIR/music-quality`, up to 4 GiB. The least recently used are removed
+first, except copies that a session is reading.
+
 ### Quality limits
 
 `max_width` and `max_height` describe the display dimensions in pixels for automatic quality.
