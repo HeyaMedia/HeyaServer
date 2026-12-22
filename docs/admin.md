@@ -58,6 +58,15 @@ An active transfer means the server is reading a response body.
 Players can continue from their buffers after a transfer ends.
 Playback position comes from the client progress API.
 
+### Traffic
+
+`GET /traffic` describes the HTTP process that answers. Every count starts again with the server.
+`requests.minutes` holds the last hour. `requests.routes` groups requests by route pattern and never holds a URL. Requests that match no route share one row.
+Times end when the server sends the response headers. They are grouped in steps of about 41 percent, so read them as approximate.
+`listeners` counts the open event streams of each account.
+`sign_ins.recent` lists the last 50 refusals with the peer address and the device name. `username` is null when no account has the typed name.
+The server does not read forwarding headers. Behind a proxy every address is the proxy's.
+
 ### Diagnostics
 
 Join `resources[].instance_id` to an overview process ID.
@@ -205,6 +214,8 @@ HTTP 403 indicates insufficient privileges or a directory outside the allowed ro
 HTTP 400 with `music_library_required` or `episode_library_required` means the library cannot run this analysis.
 HTTP 400 with `smb_server_unknown` means no saved SMB server matches the library URL.
 HTTP 502 with an `smb_` code means the SMB server refused or did not answer. See [SMB servers](smb-servers.md#failure-modes).
+Failed sign-ins count per account and per address. After 10 for an account or 20 for an address, sign-in answers HTTP 429 with `too_many_attempts`.
+One failure stops counting every 30 seconds for an account and every 15 seconds for an address. A correct password clears the account's count.
 HTTP 429 with `busy` can occur during sign-in, user creation, or password reset.
 Retry after a short delay.
 HTTP 409 indicates a conflicting action, such as a duplicate task or an outdated candidate selection.

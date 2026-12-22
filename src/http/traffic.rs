@@ -1,10 +1,18 @@
-//! Lightweight process counters. Do not retain request URLs or bearer tokens.
+//! Lightweight process counters. Do not retain request URLs or bearer tokens:
+//! requests are grouped by the route pattern.
 use axum::http::StatusCode;
+use schemars::JsonSchema;
+use serde::Serialize;
 use std::{
+    collections::{HashMap, VecDeque},
     io,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -42,13 +50,199 @@ pub(super) fn totals() -> (u64, u64) {
     (REQUESTS.load(Relaxed), BYTES.load(Relaxed))
 }
 
-pub(super) fn record(status: StatusCode) {
+/// Answer times in steps of about 41 percent, from a quarter of a millisecond.
+const STEPS: usize = 36;
+const FIRST_STEP_US: f64 = 250.0;
+const MINUTES: usize = 60;
+
+#[derive(Clone)]
+struct Tally {
+    requests: u64,
+    client_errors: u64,
+    server_errors: u64,
+    times: [u32; STEPS],
+}
+impl Default for Tally {
+    fn default() -> Self {
+        Self {
+            requests: 0,
+            client_errors: 0,
+            server_errors: 0,
+            times: [0; STEPS],
+        }
+    }
+}
+impl Tally {
+    fn add(&mut self, status: StatusCode, took: Duration) {
+        let step = (took.as_micros() as f64 / FIRST_STEP_US).log2() * 2.0;
+        self.times[(step.ceil().max(0.0) as usize).min(STEPS - 1)] += 1;
+        self.requests += 1;
+        self.client_errors += u64::from(status.is_client_error());
+        self.server_errors += u64::from(status.is_server_error());
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.requests += other.requests;
+        self.client_errors += other.client_errors;
+        self.server_errors += other.server_errors;
+        for (sum, n) in self.times.iter_mut().zip(other.times) {
+            *sum += n;
+        }
+    }
+
+    /// The time within which this share of the requests got an answer.
+    fn within(&self, share: f64) -> Option<f64> {
+        let wanted = (self.requests as f64 * share).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        self.times.iter().enumerate().find_map(|(step, n)| {
+            seen += u64::from(*n);
+            (seen >= wanted).then(|| FIRST_STEP_US * 2f64.powf(step as f64 / 2.0) / 1000.0)
+        })
+    }
+}
+
+#[derive(Default)]
+struct Requests {
+    /// By method and route pattern, since the server started.
+    routes: HashMap<(String, String), Tally>,
+    /// The last hour by minute since the epoch, oldest first.
+    minutes: VecDeque<(i64, Tally)>,
+}
+static ANSWERED: LazyLock<Mutex<Requests>> = LazyLock::new(Mutex::default);
+static WAITING: AtomicU64 = AtomicU64::new(0);
+
+impl Requests {
+    fn add(&mut self, minute: i64, route: (String, String), status: StatusCode, took: Duration) {
+        self.routes.entry(route).or_default().add(status, took);
+        // The clock can step back. Those requests count in the latest minute.
+        if self.minutes.back().is_none_or(|(last, _)| *last < minute) {
+            self.minutes.push_back((minute, Tally::default()));
+        }
+        while self
+            .minutes
+            .front()
+            .is_some_and(|(first, _)| *first <= minute - MINUTES as i64)
+        {
+            self.minutes.pop_front();
+        }
+        if let Some((_, tally)) = self.minutes.back_mut() {
+            tally.add(status, took);
+        }
+    }
+}
+
+fn minute() -> i64 {
+    chrono::Utc::now().timestamp().div_euclid(60)
+}
+
+/// A request without an answer yet. Dropped when the client gives up.
+pub(super) struct Waiting;
+impl Waiting {
+    pub fn new() -> Self {
+        WAITING.fetch_add(1, Relaxed);
+        Self
+    }
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Relaxed);
+    }
+}
+
+pub(super) fn record(method: &str, route: Option<&str>, status: StatusCode, took: Duration) {
     REQUESTS.fetch_add(1, Relaxed);
     if status.is_client_error() {
         CLIENT_ERRORS.fetch_add(1, Relaxed);
     }
     if status.is_server_error() {
         SERVER_ERRORS.fetch_add(1, Relaxed);
+    }
+    // Unknown paths and methods share one row, so a scanner cannot fill the table.
+    let route = match route {
+        Some(route) => (method.to_owned(), route.to_owned()),
+        None => (String::new(), String::new()),
+    };
+    let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+    answered.add(minute(), route, status, took);
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct RouteTraffic {
+    /// Empty for requests that match no route.
+    method: String,
+    route: String,
+    requests: u64,
+    client_errors: u64,
+    server_errors: u64,
+    /// Half of the requests got an answer within this time.
+    median_ms: f64,
+    /// 95 of 100 requests got an answer within this time.
+    slow_ms: f64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct MinuteTraffic {
+    at: crate::Timestamp,
+    requests: u64,
+    client_errors: u64,
+    server_errors: u64,
+    median_ms: Option<f64>,
+    slow_ms: Option<f64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct RequestTraffic {
+    /// Requests without an answer yet, this one included.
+    waiting: u64,
+    /// Every minute of the last hour, oldest first.
+    minutes: Vec<MinuteTraffic>,
+    /// Answer times of the last hour.
+    median_ms: Option<f64>,
+    slow_ms: Option<f64>,
+    /// Counts since the server started, the most requested first.
+    routes: Vec<RouteTraffic>,
+}
+
+pub(super) fn requests() -> RequestTraffic {
+    let answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = minute();
+    let mut hour = Tally::default();
+    let minutes = (now - MINUTES as i64 + 1..=now)
+        .map(|at| {
+            let tally = answered.minutes.iter().find(|(minute, _)| *minute == at);
+            let tally = tally.map(|(_, tally)| tally.clone()).unwrap_or_default();
+            hour.merge(&tally);
+            MinuteTraffic {
+                at: chrono::DateTime::from_timestamp(at * 60, 0).unwrap_or_default(),
+                requests: tally.requests,
+                client_errors: tally.client_errors,
+                server_errors: tally.server_errors,
+                median_ms: tally.within(0.5),
+                slow_ms: tally.within(0.95),
+            }
+        })
+        .collect();
+    let mut routes: Vec<_> = answered
+        .routes
+        .iter()
+        .map(|((method, route), tally)| RouteTraffic {
+            method: method.clone(),
+            route: route.clone(),
+            requests: tally.requests,
+            client_errors: tally.client_errors,
+            server_errors: tally.server_errors,
+            median_ms: tally.within(0.5).unwrap_or_default(),
+            slow_ms: tally.within(0.95).unwrap_or_default(),
+        })
+        .collect();
+    routes
+        .sort_by(|a, b| (b.requests, &a.route, &a.method).cmp(&(a.requests, &b.route, &b.method)));
+    RequestTraffic {
+        waiting: WAITING.load(Relaxed),
+        minutes,
+        median_ms: hour.within(0.5),
+        slow_ms: hour.within(0.95),
+        routes,
     }
 }
 
@@ -89,5 +283,32 @@ impl<R> Drop for Transfer<R> {
         if self.started {
             ACTIVE.fetch_sub(1, Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_counted_by_route_and_minute() {
+        let mut requests = Requests::default();
+        let route = || ("GET".to_owned(), "/v1/items/{id}".to_owned());
+        for n in 0..100 {
+            let took = Duration::from_millis(if n < 90 { 8 } else { 900 });
+            requests.add(1000, route(), StatusCode::OK, took);
+        }
+        requests.add(1001, route(), StatusCode::NOT_FOUND, Duration::ZERO);
+        // The clock stepped back.
+        requests.add(990, route(), StatusCode::OK, Duration::from_secs(9999));
+        let tally = &requests.routes[&route()];
+        assert_eq!((tally.requests, tally.client_errors), (102, 1));
+        assert!((8.0..12.0).contains(&tally.within(0.5).unwrap()));
+        assert!((900.0..1300.0).contains(&tally.within(0.95).unwrap()));
+        assert_eq!(requests.minutes.len(), 2);
+        assert_eq!(requests.minutes[1].1.requests, 2);
+        requests.add(1060, route(), StatusCode::OK, Duration::ZERO);
+        assert_eq!(requests.minutes.front().unwrap().0, 1001);
+        assert_eq!(Tally::default().within(0.5), None);
     }
 }

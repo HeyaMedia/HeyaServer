@@ -132,9 +132,12 @@ async fn run(pool: &PgPool, listen: Option<SocketAddr>, worker: bool, cron: bool
         });
         tracing::info!(address = %socket.local_addr()?, version = VERSION, "serving {TITLE}");
         tasks.spawn(async move {
-            axum::serve(socket, app)
-                .with_graceful_shutdown(done)
-                .await?;
+            axum::serve(
+                socket,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(done)
+            .await?;
             Ok(())
         });
     }

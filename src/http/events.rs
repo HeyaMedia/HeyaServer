@@ -54,6 +54,12 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 }
 
 static OPEN: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// How many event streams each account has open.
+pub(super) fn open_streams() -> Vec<(Uuid, i64)> {
+    let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    open.iter().map(|(id, n)| (*id, *n as i64)).collect()
+}
+
 struct Slot(Uuid);
 impl Slot {
     fn take(user: Uuid) -> Result<Self, ApiError> {

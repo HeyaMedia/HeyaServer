@@ -112,7 +112,7 @@ fn search(query: Option<&String>) -> Result<Option<&str>> {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub(super) struct StationQuery {
+pub(super) struct DirectoryStationQuery {
     /// Part of a station's name.
     q: Option<String>,
     /// A genre or another tag, such as "jazz".
@@ -248,7 +248,7 @@ fn station_rows(value: &Value) -> Vec<DirectoryStation> {
 pub(super) async fn stations(
     session: Session,
     State(pool): State<PgPool>,
-    Query(query): Query<StationQuery>,
+    Query(query): Query<DirectoryStationQuery>,
 ) -> Result<Json<StationDirectory>> {
     let offset = query.offset.unwrap_or_default();
     let country = query.country.as_deref().filter(|code| !code.is_empty());

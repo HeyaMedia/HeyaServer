@@ -22,6 +22,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/traffic",
+            get_with(traffic_report, |op| {
+                admin(op, "adminTraffic")
+                    .summary("Read request times, open event streams and refused sign-ins")
+                    .response::<200, Json<TrafficReport>>()
+            }),
+        )
+        .api_route(
             "/v1/admin/storage",
             get_with(storage_report, |op| {
                 admin(op, "adminStorage")
@@ -108,6 +116,42 @@ pub(in crate::http) async fn record_load(stop: tokio_util::sync::CancellationTok
 
 async fn load(_: Admin) -> Json<Vec<LoadSample>> {
     Json(samples().iter().cloned().collect())
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct Listener {
+    account_id: Uuid,
+    username: String,
+    /// Clients of this account that receive live changes now.
+    streams: i64,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct TrafficReport {
+    totals: crate::http::traffic::Traffic,
+    requests: crate::http::traffic::RequestTraffic,
+    listeners: Vec<Listener>,
+    sign_ins: crate::http::sign_in::SignIns,
+}
+
+async fn traffic_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<TrafficReport>> {
+    let (accounts, streams): (Vec<Uuid>, Vec<i64>) =
+        crate::http::events::open_streams().into_iter().unzip();
+    let listeners = sqlx::query_as(
+        "SELECT a.id AS account_id,a.username,n.streams
+         FROM unnest($1::uuid[],$2::bigint[]) AS n(id,streams) JOIN accounts a ON a.id=n.id
+         ORDER BY n.streams DESC,a.username",
+    )
+    .bind(accounts)
+    .bind(streams)
+    .fetch_all(&pool)
+    .await?;
+    Ok(Json(TrafficReport {
+        totals: crate::http::traffic::snapshot(),
+        requests: crate::http::traffic::requests(),
+        listeners,
+        sign_ins: crate::http::sign_in::snapshot(),
+    }))
 }
 
 #[derive(Clone, Serialize, JsonSchema)]

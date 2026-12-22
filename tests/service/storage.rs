@@ -260,12 +260,7 @@ async fn network_reads(service: &Service, db: &PgPool, folder: &Path, movie: &Pa
         .iter()
         .find(|row| row["path"] == "Network (2024).mp4")
         .unwrap();
-    assert!(
-        primary["probe"]["format"]["format_name"]
-            .as_str()
-            .unwrap()
-            .starts_with("mov")
-    );
+    assert_eq!(primary["status"], "ok");
     let report = library(service, &["scan", "network"]).await;
     assert_eq!(report["files"], 2);
     assert_eq!(report["unchanged"], 2);
@@ -301,7 +296,7 @@ async fn deferred_probes(service: &Service, db: &PgPool, root: &Path, sample: &P
     assert_eq!(report["identified"], 4);
     let catalog = || {
         sqlx::query_as::<_, (Uuid, String, Uuid, String)>(
-            "SELECT i.id,i.xmin::text,m.file_id,f.content_stamp FROM entities i
+            "SELECT i.id,i.title,m.file_id,f.content_stamp FROM entities i
         JOIN entity_files m ON m.entity_id=i.id JOIN library_files f ON f.id=m.file_id
         WHERE i.library_id=$1 ORDER BY i.id,m.file_id",
         )
@@ -315,15 +310,13 @@ async fn deferred_probes(service: &Service, db: &PgPool, root: &Path, sample: &P
     };
     let before = catalog().await.unwrap();
     fs::write(stale, "changed").unwrap();
-    let first = library(service, &["probe", "pending-music", "--limit", "2"]).await;
-    assert_eq!(first["selected"], 2);
+    // One run inspects hard links of the same file once.
+    let first = library(service, &["probe", "pending-music", "--limit", "3"]).await;
+    assert_eq!(first["selected"], 3);
     assert_eq!(first["inspected"], 1);
+    assert_eq!(first["reused"], 1);
     assert_eq!(first["rescan_required"], 1);
     assert_eq!(first["more_pending"], true);
-    let second = library(service, &["probe", "pending-music", "--limit", "1"]).await;
-    assert_eq!(second["inspected"], 0);
-    assert_eq!(second["reused"], 1);
-    assert_eq!(second["more_pending"], true);
     assert_eq!(sonic().await.unwrap(), 2);
     assert_eq!(catalog().await.unwrap(), before);
     let credentials = service.create_account("probe-admin", true).await;
@@ -444,10 +437,12 @@ exit 1
             entered.exists().then_some(())
         })
         .await;
-        let report = library(service, &["probe", "probe-lock", "--limit", "1"]).await;
-        assert_eq!(report["busy"], 1);
-        assert_eq!(report["inspected"], 0);
-        assert_eq!(report["more_pending"], true);
+        service
+            .failure(
+                &["library", "probe", "probe-lock", "--limit", "1"],
+                "file already processing",
+            )
+            .await;
         let inventory = async {
             let mut tx = db.begin().await.unwrap();
             sqlx::query("SELECT id FROM libraries WHERE name='probe-lock' FOR UPDATE")

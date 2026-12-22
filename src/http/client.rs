@@ -44,6 +44,7 @@ use uuid::Uuid;
 use super::{
     ApiError, Problem, files,
     openapi::{TICKET_SECURITY, media_types, request_header, response_header},
+    sign_in::{Attempt, Peer},
 };
 use crate::account;
 
@@ -135,7 +136,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             use super::admin::errors;
             let op=errors::<400>(op,&["invalid_input"]);
             let op=errors::<401>(op,&["invalid_credentials"]);
-            let op=errors::<429>(op,&["busy"]);
+            let op=errors::<429>(op,&["busy","too_many_attempts"]);
             errors::<503>(op,&["service_unavailable"]).id("login").tag("Sessions").summary("Sign in for 30 days").response::<200,Json<Login>>()
         }))
         .api_route("/v1/sessions/current",get_with(profile,|op|protected(op).id("currentSession").tag("Sessions")
@@ -213,20 +214,60 @@ struct Login {
 }
 
 async fn login(
+    peer: Peer,
     State(pool): State<PgPool>,
     Json(input): Json<Credentials>,
 ) -> Result<Json<Login>, ApiError> {
-    let _slot = password_slot()?;
     if input.client_name.as_ref().is_some_and(|s| {
         s.trim() != s || s.is_empty() || s.chars().count() > 80 || s.chars().any(char::is_control)
     }) {
         return Err(invalid());
     }
-    let token = account::login(&pool, &input.username, input.password, input.client_name)
-        .await
-        .map_err(ApiError::unavailable)?
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "invalid_credentials"))?;
-    Ok(Json(Login { token }))
+    let attempt = Attempt::new(&peer, &input.username, input.client_name.as_deref());
+    let limited = attempt.wait().is_some();
+    let token = if limited {
+        None
+    } else {
+        let _slot = password_slot()?;
+        account::login(&pool, &input.username, input.password, input.client_name)
+            .await
+            .map_err(ApiError::unavailable)?
+    };
+    if let Some(token) = token {
+        attempt.accepted();
+        return Ok(Json(Login { token }));
+    }
+    attempt.refused(limited);
+    // Afterwards, so the answer takes as long for a name that does not exist.
+    tokio::spawn(async move {
+        if let Err(error) = note_refusal(&pool, &input.username, attempt, limited).await {
+            tracing::warn!(%error, "could not record a refused sign-in");
+        }
+    });
+    Err(if limited {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
+    } else {
+        ApiError::new(StatusCode::UNAUTHORIZED, "invalid_credentials")
+    })
+}
+
+async fn note_refusal(
+    pool: &PgPool,
+    name: &str,
+    attempt: Attempt,
+    limited: bool,
+) -> sqlx::Result<()> {
+    let account: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT id,username FROM accounts WHERE username=$1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    if let (Some((id, _)), false) = (&account, limited) {
+        let mut conn = pool.acquire().await?;
+        crate::db::audit(&mut conn, Some(*id), "account.sign_in_failed", id).await?;
+    }
+    attempt.note(account.map(|(_, name)| name), limited);
+    Ok(())
 }
 
 /// Sign-in and password changes share this limit on password checks.

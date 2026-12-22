@@ -10,6 +10,7 @@ mod openapi;
 mod playback;
 mod players;
 mod profile;
+mod sign_in;
 mod sonic;
 mod traffic;
 mod upcoming;
@@ -152,7 +153,9 @@ async fn access_log(request: Request, next: Next) -> Response {
     // Log the route pattern only. The URL can contain private identifiers or signed grants.
     let path = request.extensions().get::<MatchedPath>().cloned();
     let private = request.uri().path().starts_with("/v1/");
+    let waiting = traffic::Waiting::new();
     let mut response = next.run(request).await;
+    drop(waiting);
     // Give native clients a stable JSON error for invalid path, query and body extractors.
     if private
         && matches!(
@@ -169,7 +172,12 @@ async fn access_log(request: Request, next: Next) -> Response {
         use axum::response::IntoResponse;
         response = ApiError::new(StatusCode::BAD_REQUEST, "invalid_input").into_response();
     }
-    traffic::record(response.status());
+    traffic::record(
+        method.as_str(),
+        path.as_ref().map(MatchedPath::as_str),
+        response.status(),
+        start.elapsed(),
+    );
     if private {
         // A protected thumbnail may opt into private caching. Other account
         // responses, including failed artwork requests, are never stored.

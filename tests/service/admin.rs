@@ -150,6 +150,17 @@ async fn administrator_contract() {
             "invalid_credentials"
         );
     }
+    // Ten failures make the next attempt wait. Names without an account count alike.
+    for n in 0..10 {
+        let expected = if n < 9 { 401 } else { 429 };
+        let body = json!({"username":"nobody","password":"wrong"});
+        let answer = guest
+            .request(Method::POST, "/v1/sessions", Some(&body), expected)
+            .await;
+        if expected == 429 {
+            assert_eq!(answer["code"], "too_many_attempts");
+        }
+    }
     let mut named = credentials.clone();
     named["client_name"] = json!("bad\nname");
     guest
@@ -157,6 +168,26 @@ async fn administrator_contract() {
         .await;
     named["client_name"] = json!("Bedroom TV");
     let admin = Admin(Api::login(&service, &server, &named).await);
+    let traffic = admin.0.get("/v1/admin/traffic").await;
+    let sign_ins = &traffic["sign_ins"];
+    assert_eq!(sign_ins["accepted"], 1);
+    assert_eq!(sign_ins["failed"], 11);
+    assert_eq!(sign_ins["limited"], 1);
+    let recent = sign_ins["recent"].as_array().unwrap();
+    assert_eq!(recent.len(), 12);
+    // The typed name of an account that does not exist is not kept.
+    assert_eq!(recent[0]["username"], Value::Null);
+    assert_eq!(recent[0]["address"], "127.0.0.1");
+    assert!(recent.iter().any(|row| row["username"] == "owner"));
+    assert!(!traffic.to_string().contains("nobody"));
+    let routes = traffic["requests"]["routes"].as_array().unwrap();
+    let route = routes
+        .iter()
+        .find(|row| row["route"] == "/v1/sessions" && row["method"] == "POST")
+        .unwrap();
+    assert_eq!(route["requests"], 14);
+    let activity = admin.0.get("/v1/admin/overview").await;
+    assert!(activity.to_string().contains("account.sign_in_failed"));
     let profile = admin.0.get("/v1/sessions/current").await;
     assert_eq!(profile["admin"], true);
     assert_eq!(profile["username"], "owner");
