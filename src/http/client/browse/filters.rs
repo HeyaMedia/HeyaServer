@@ -730,6 +730,7 @@ pub(super) async fn stream_facets(
     Ok(FacetPage {
         values,
         next_offset,
+        ..FacetPage::default()
     })
 }
 

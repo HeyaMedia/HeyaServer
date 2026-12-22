@@ -26,6 +26,7 @@ mod recommend;
 mod saved;
 mod search;
 mod smart;
+mod sound;
 mod stats;
 use super::*;
 use crate::http::bulk;
@@ -197,6 +198,13 @@ struct Browse {
     country: Option<String>,
     studio: Option<String>,
     role: Option<CreditRole>,
+    /// Library and shuffle views of songs: relaxed, happy, sad, aggressive,
+    /// party, acoustic, electronic or instrumental.
+    mood: Option<String>,
+    /// The slowest tagged tempo, for the same song views.
+    bpm_from: Option<i32>,
+    /// The fastest tagged tempo, for the same song views.
+    bpm_to: Option<i32>,
     filter: Option<String>,
     /// Library and saved views: combined filters as a JSON object, in the shape
     /// the first page returns in `filters`.
@@ -688,6 +696,12 @@ pub(in crate::http) struct SongPage {
     list: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     genre: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mood: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bpm_from: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bpm_to: Option<i32>,
     sort: Option<String>,
     order: Option<String>,
     limit: u32,
@@ -731,6 +745,9 @@ impl SongPage {
                         .is_some_and(|s| !s.is_empty() && s.len() <= 160)
                         && self.id.is_none()
                         && self.genre.is_none()
+                        && self.mood.is_none()
+                        && self.bpm_from.is_none()
+                        && self.bpm_to.is_none()
                 }
                 "library" => {
                     self.list.is_none()
@@ -738,6 +755,7 @@ impl SongPage {
                             .genre
                             .as_ref()
                             .is_none_or(|s| !s.is_empty() && s.len() <= 256)
+                        && sound_values(self.mood.as_deref(), self.bpm_from, self.bpm_to)
                 }
                 _ => false,
             }
@@ -861,6 +879,37 @@ pub(in crate::http) async fn queue_page(
     Ok((page.shelves.remove("results").unwrap_or_default(), next))
 }
 
+impl Browse {
+    fn sound_filtered(&self) -> bool {
+        self.mood.is_some() || self.bpm_from.is_some() || self.bpm_to.is_some()
+    }
+
+    fn sound_valid(&self) -> bool {
+        sound_values(self.mood.as_deref(), self.bpm_from, self.bpm_to)
+    }
+}
+
+fn sound_values(mood: Option<&str>, from: Option<i32>, to: Option<i32>) -> bool {
+    mood.is_none_or(sound::is_mood)
+        && [from, to]
+            .into_iter()
+            .flatten()
+            .all(|bpm| (0..=1000).contains(&bpm))
+        && from.zip(to).is_none_or(|(from, to)| from <= to)
+}
+
+/// The mood and tempo filters of a song view.
+fn sound_filters(sql: &mut QueryBuilder<Postgres>, f: &Browse) {
+    if let Some(mood) = &f.mood {
+        sql.push(" AND ");
+        sound::mood_condition(sql, mood);
+    }
+    if f.bpm_from.is_some() || f.bpm_to.is_some() {
+        sql.push(" AND ");
+        sound::tempo_condition(sql, f.bpm_from, f.bpm_to);
+    }
+}
+
 async fn browse(
     session: Session,
     State(pool): State<PgPool>,
@@ -873,6 +922,10 @@ async fn browse(
         || (f.after.is_some()
             && (f.offset != 0 || !matches!(f.view, View::Library | View::Saved | View::Search)))
         || (f.filters.is_some() && !matches!(f.view, View::Library | View::Saved))
+        || (f.sound_filtered()
+            && !(f.group.as_deref() == Some("songs")
+                && matches!(f.view, View::Library | View::Shuffle)))
+        || !f.sound_valid()
     {
         return Err(invalid());
     }
@@ -908,7 +961,7 @@ async fn browse(
     let mut links = None;
     match f.view {
         View::Facets => {
-            let facets = facet_page(&pool, &libs, &f).await?;
+            let facets = facet_page(&pool, user, &libs, &f).await?;
             check_grants(&pool, user, &libs).await?;
             return Ok(Json(BrowseResponse::Facets(facets)));
         }
@@ -1099,6 +1152,10 @@ enum FacetField {
     AudioCodec,
     AudioLanguage,
     SubtitleLanguage,
+    /// Songs only: moods from sound analysis.
+    Mood,
+    /// Songs only: bands of the tagged tempo.
+    Tempo,
 }
 
 const CREDIT_ROLE: &str = "CASE
@@ -1156,10 +1213,16 @@ struct FacetValue {
     count: i64,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Default, Serialize, JsonSchema)]
 struct FacetPage {
     values: Vec<FacetValue>,
     next_offset: Option<u32>,
+    /// Mood and tempo facets: the songs in scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    songs: Option<i64>,
+    /// Mood and tempo facets: the songs in scope that have a value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measured: Option<i64>,
 }
 
 // Catalog kind `series` remains `tv` or `anime` in the browse API.
@@ -1198,10 +1261,22 @@ fn scope(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], kinds: &[&str]) {
     }
 }
 
-async fn facet_page(pool: &PgPool, libs: &[Uuid], f: &Browse) -> Result<FacetPage, ApiError> {
+async fn facet_page(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    f: &Browse,
+) -> Result<FacetPage, ApiError> {
     let field = f.field.ok_or_else(invalid)?;
     let kinds = kinds(f.group.as_deref())?;
     let limit = f.limit.unwrap_or(60).clamp(1, 100);
+    if matches!(field, FacetField::Mood | FacetField::Tempo) {
+        if kinds != ["track"] {
+            return Err(invalid());
+        }
+        let tempo = matches!(field, FacetField::Tempo);
+        return sound::facets(pool, user, libs, tempo, f).await;
+    }
     if filters::stream_field(field) {
         return filters::stream_facets(pool, libs, &kinds, field, f).await;
     }
@@ -1325,6 +1400,7 @@ async fn facet_page(pool: &PgPool, libs: &[Uuid], f: &Browse) -> Result<FacetPag
     Ok(FacetPage {
         values,
         next_offset,
+        ..FacetPage::default()
     })
 }
 
@@ -1849,6 +1925,7 @@ fn library_filters(
     if let Some(id) = f.id {
         parent_filter(sql, f.copies.members(id));
     }
+    sound_filters(sql, f);
     Ok(())
 }
 
@@ -2041,6 +2118,7 @@ impl Page {
                 || f.studio.is_some()
                 || f.collection.is_some()
                 || f.person.is_some()
+                || f.sound_filtered()
                 || f.content_rating.is_some()
                 || f.filters.is_some());
         sql.push(if saved {
@@ -2245,6 +2323,7 @@ fn restrict(sql: &mut QueryBuilder<Postgres>, request: &Browse) {
     if let Some(id) = request.id {
         parent_filter(sql, request.copies.members(id));
     }
+    sound_filters(sql, request);
 }
 
 // Compare NULLS LAST in either direction, then defer equal keys to the caller's tie-breaker.
@@ -2322,6 +2401,7 @@ impl Page {
             && (f.offset == 0 || f.seed.is_some())
             && f.genre.is_none()
             && f.keyword.is_none()
+            && !f.sound_filtered()
             && f.q.trim().is_empty()
             && f.sort.is_none()
         {

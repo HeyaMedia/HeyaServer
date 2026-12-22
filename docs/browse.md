@@ -56,6 +56,8 @@ To let the queue continue a shuffle, send its `song_page` with `view` set to `pl
 
 Use `view=library&group=songs` for the library and add `genre` for tracks in one genre.
 The genre can match the track, its album, or its album artist.
+Add `mood`, `bpm_from` and `bpm_to` to either song view, or to `view=shuffle&group=songs`.
+They take the values of [moods and tempo](#moods-and-tempo). A queue cursor in `song_page` keeps them.
 Use `view=playlist&list=loved` for the account's loved tracks.
 Both views apply the sort before paging. Send the same sort, order, and filters with each `next_offset`.
 
@@ -91,10 +93,37 @@ The first page gives the list's `duration_ms`. Every page gives its `total` and 
 | `genre`, `text` | `text` | A genre, or words of the title, album or artist |
 | `describe` | `text` | A [local music query](sonic.md#local-music-queries) |
 | `similar` | `id` | Up to 200 songs that sound like a track, album or artist |
+| `mood` | `text` | Songs with one [analyzed mood](#moods-and-tempo) |
+| `tempo` | `from`, `to` | Songs whose tagged [tempo](#moods-and-tempo) is in the range, in BPM |
 
 Add `"not": true` to a rule to pick the other songs. Disliked songs never appear.
 Without a `sort`, a list with a sound rule puts the closest songs first. Other lists start with the newest.
 Heya does not store rules yet. The client sends them with each read.
+
+### Moods and tempo
+
+Use these requests to offer songs by mood or tempo.
+
+| Request | Response |
+| --- | --- |
+| `GET /v1/browse?view=facets&group=songs&field=mood` | Moods with song counts |
+| `GET /v1/browse?view=facets&group=songs&field=tempo` | Tempo bands with song counts |
+
+`values` omits empty entries. `songs` counts the songs in scope, and `measured` counts those with a value.
+Add `library_id` for one library. Disliked songs are not counted.
+
+The mood IDs are `relaxed`, `happy`, `sad`, `aggressive`, `party`, `acoustic`, `electronic` and `instrumental`.
+A song has a mood when its [sound analysis](sonic.md) scores it 0.5 or higher.
+`instrumental` is a voice score below 0.5.
+
+A tempo ID is a range such as `120-139`. Use its two numbers as `from` and `to`.
+The tempo is the `BPM` tag of the file, from 30 to 300 and rounded to a whole number.
+The estimated tempo from sound analysis is often half or two thirds of the tagged one, so these requests ignore it.
+A copy of a song in another library counts for the song.
+
+For the song list or a smart playlist, send the value as a [smart rule](#smart-lists).
+To play a mood other than `instrumental`, send `{"seed":{"kind":"mood","value":"relaxed"}}` to `POST /v1/music/mix`.
+To play a tempo band, shuffle `view=shuffle&group=songs&bpm_from=120&bpm_to=139`.
 
 ### Mix builder
 
@@ -727,6 +756,7 @@ The first page returns the object in `filters`. A client can save it and send it
 The server does not store library filters.
 
 `view=library` accepts `filters` for movies, series and anime, not for music or books.
+Song views take [mood and tempo parameters](#song-lists) in its place.
 `view=saved` accepts it for any group. A title without the property of a field does not match.
 Other views return `400`.
 

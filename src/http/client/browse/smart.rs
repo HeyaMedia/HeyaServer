@@ -66,6 +66,11 @@ enum SmartField {
     Describe,
     /// Sounds like the track, album or artist in `id`.
     Similar,
+    /// The analyzed mood in `text`: relaxed, happy, sad, aggressive, party,
+    /// acoustic, electronic or instrumental.
+    Mood,
+    /// The tempo in the file's tags, in BPM between `from` and `to`.
+    Tempo,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -134,8 +139,11 @@ impl SmartRule {
         };
         match self.field {
             SmartField::Added | SmartField::Played => days && only(true, false, false, false),
-            SmartField::Plays | SmartField::Year | SmartField::Length => {
+            SmartField::Plays | SmartField::Year | SmartField::Length | SmartField::Tempo => {
                 range && only(false, true, false, false)
+            }
+            SmartField::Mood => {
+                self.text.as_deref().is_some_and(sound::is_mood) && only(false, false, true, false)
             }
             SmartField::Loved | SmartField::Liked | SmartField::Favorite => {
                 only(false, false, false, false)
@@ -290,7 +298,11 @@ fn condition(sql: &mut QueryBuilder<Postgres>, user: Uuid, rule: &SmartRule, fou
             .push_bind(rule.text.clone().unwrap_or_default().trim().to_owned())
             .push("))");
         }
-        SmartField::Text | SmartField::Describe | SmartField::Similar => match found {
+        SmartField::Text
+        | SmartField::Describe
+        | SmartField::Similar
+        | SmartField::Mood
+        | SmartField::Tempo => match found {
             Found::Words(words) => song_words(sql, "b", words),
             Found::Songs(ids) => {
                 sql.push("b.id=ANY(").push_bind(ids).push(")");
@@ -336,6 +348,12 @@ impl Page {
                         Err(e) if kept && e.status() == StatusCode::NOT_FOUND => Vec::new(),
                         songs => songs?,
                     }
+                }
+                (SmartField::Mood | SmartField::Tempo, _) => {
+                    let mood = (rule.field == SmartField::Mood).then_some(text);
+                    let ids = sound::songs(pool, libs, &f.copies, mood, rule.from, rule.to).await?;
+                    found.push(Found::Songs(ids));
+                    continue;
                 }
                 _ => {
                     found.push(Found::Nothing);
