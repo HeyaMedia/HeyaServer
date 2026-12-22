@@ -596,6 +596,7 @@ enum Preference {
     Text(usize),
     Number(f64, f64),
     Choice(&'static [&'static str]),
+    Accent,
     HomeRows,
     Equalizer,
 }
@@ -612,7 +613,8 @@ fn preference(key: &str) -> Option<Preference> {
         | "reduceTransparency"
         | "skipIntros"
         | "subtitlesForeignOnly" => Boolean,
-        "accent" => Choice(&["violet", "blue", "teal", "green", "amber", "rose", "red"]),
+        "accent" => Accent,
+        "homeBanner" => Choice(&["mixed", "new", "for-you", "off"]),
         "surface" => Choice(&["dark", "midnight", "dim", "light"]),
         "corners" => Choice(&["rounded", "square"]),
         "motion" => Choice(&["system", "reduced"]),
@@ -646,6 +648,7 @@ impl Preference {
             Self::Text(max) => value.as_str().is_some_and(|s| text(s, max)),
             Self::Number(min, max) => value.as_f64().is_some_and(|n| (min..=max).contains(&n)),
             Self::Choice(choices) => value.as_str().is_some_and(|s| choices.contains(&s)),
+            Self::Accent => value.as_str().is_some_and(crate::keys::accent),
             Self::HomeRows => decode::<Vec<HomeRow>>(value.clone()).is_ok_and(|rows| {
                 rows.len() <= 32
                     && rows.iter().all(|r| {

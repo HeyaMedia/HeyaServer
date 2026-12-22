@@ -19,6 +19,7 @@ const SCALARS: &[(&str, &str)] = &[
     ("crossfade", "crossfade"),
     ("crossfeed", "crossfeed"),
     ("fit", "fit"),
+    ("homeBanner", "home_banner"),
     ("flow", "flow"),
     ("leading", "leading"),
     ("loudnessMode", "loudness_mode"),

@@ -325,7 +325,8 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 | Preference names | Accepted values |
 | --- | --- |
 | `ambient`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros`, `skipPreviews`, `subtitlesForeignOnly` | Boolean |
-| `accent` | `violet`, `blue`, `teal`, `green`, `amber`, `rose`, `red` |
+| `accent` | `violet`, `blue`, `teal`, `green`, `amber`, `rose`, `red`, or a color such as `#5fb0e8` |
+| `homeBanner` | `mixed`, `new`, `for-you`, `off`. `mixed` starts with what is in progress. |
 | `surface` | `dark`, `midnight`, `dim` |
 | `corners` | `rounded`, `square` |
 | `motion` | `system`, `reduced` |

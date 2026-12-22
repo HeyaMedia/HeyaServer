@@ -539,11 +539,8 @@ impl Page {
             let records: std::collections::HashMap<_, _> =
                 items.iter().map(|r| (r.id, r)).collect();
             let mut selected = Vec::new();
-            for id in self.shelves["continuing"]
-                .iter()
-                .chain(&self.shelves["playable"])
-            {
-                let Some(item) = records.get(id).filter(|r| r.playable == Some(true)) else {
+            for id in home::banner(pool, user, &self.shelves).await? {
+                let Some(item) = records.get(&id).filter(|r| r.playable != Some(false)) else {
                     continue;
                 };
                 let root = if item.kind == "episode" {

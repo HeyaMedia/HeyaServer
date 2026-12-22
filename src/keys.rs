@@ -53,6 +53,7 @@ pub(crate) enum ValueKind {
     Pages,
     ImdbRating,
     EqGain,
+    Accent,
     HomeRowCount,
     HomeRowId,
     TextScale,
@@ -147,7 +148,7 @@ impl<'name> Key<'name> {
             (Entity, "anidb") => Anidb,
             (Entity, "apple") => Apple,
             (Entity, "anilist" | "mal" | "deezer") => NumericProviderId,
-            (Entity, "musicbrainz" | "musicbrainz_release") => MusicBrainz,
+            (Entity, "musicbrainz" | "musicbrainz_release" | "musicbrainz_rejected") => MusicBrainz,
             (Entity, "book_conflict") => Bool,
             (Entity, "book_edition" | "book_published" | "openlibrary_work") => Text,
             (Entity, "isbn") => Isbn,
@@ -220,7 +221,8 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         "subtitle_size" => SubtitleSize,
         "subtitle_format" => Choice(&["any", "text", "styled", "image"]),
         "subtitle_style" => Choice(&["None", "Outline", "Box"]),
-        "accent" => Choice(&["violet", "blue", "teal", "green", "amber", "rose", "red"]),
+        "accent" => Accent,
+        "home_banner" => Choice(&["mixed", "new", "for-you", "off"]),
         "surface" => Choice(&["dark", "midnight", "dim", "light"]),
         "corners" => Choice(&["rounded", "square"]),
         "motion" => Choice(&["system", "reduced"]),
@@ -535,6 +537,14 @@ pub(crate) enum ParsedValue<'value> {
     Secret,
 }
 
+/// A named accent color or any other as `#rrggbb` in lower case.
+pub(crate) fn accent(raw: &str) -> bool {
+    ["violet", "blue", "teal", "green", "amber", "rose", "red"].contains(&raw)
+        || raw.strip_prefix('#').is_some_and(|hex| {
+            hex.len() == 6 && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 impl ValueKind {
     fn parse(self, raw: &str) -> Option<ParsedValue<'_>> {
         use ParsedValue::{Bool, Integer, Number, Text, Unsigned};
@@ -546,6 +556,7 @@ impl ValueKind {
                     .then_some(raw)?,
             ),
             Self::Choice(choices) => ParsedValue::Choice(choices.contains(&raw).then_some(raw)?),
+            Self::Accent => ParsedValue::Choice(accent(raw).then_some(raw)?),
             Self::MusicTag => {
                 Text((!raw.trim().is_empty() && raw.len() <= MAX_MUSIC_TAG_BYTES).then_some(raw)?)
             }

@@ -1,6 +1,31 @@
 //! Home uses the account's row preferences and the grant-filtered, hydrated shelves.
 use super::*;
 
+/// The candidates for the banner in order, by the account's choice.
+pub(super) async fn banner(
+    pool: &PgPool,
+    user: Uuid,
+    shelves: &BTreeMap<String, Vec<Uuid>>,
+) -> sqlx::Result<Vec<Uuid>> {
+    let choice: Option<String> =
+        sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key='home_banner'")
+            .bind(user)
+            .fetch_optional(pool)
+            .await?;
+    let shelf = |key: &str| shelves.get(key).map(Vec::as_slice).unwrap_or_default();
+    Ok(match choice.as_deref() {
+        Some("off") => Vec::new(),
+        Some("for-you") => shelf("for_you").to_vec(),
+        Some("new") => {
+            let rows = [shelf("movie"), shelf("tv"), shelf("anime")];
+            (0..rows.iter().map(|row| row.len()).max().unwrap_or_default())
+                .flat_map(|i| rows.iter().filter_map(move |row| row.get(i).copied()))
+                .collect()
+        }
+        _ => [shelf("continuing"), shelf("playable")].concat(),
+    })
+}
+
 const DEFAULT_ROWS: [&str; 9] = [
     "watching",
     "for-you",
