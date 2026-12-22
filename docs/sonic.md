@@ -70,6 +70,8 @@ Use a placeholder when no cover is listed or the artwork request fails.
 | `radio` | Sonic neighbors of a granted track, album, or artist |
 
 Set `mix=radio&seed_id=<uuid>` to start radio.
+For one radio from up to eight seeds, set `seed_ids` to a comma-separated list instead.
+The seeds take turns, so a varied playlist gets songs near each of its parts.
 Use the media item's universally unique identifier (UUID) for the seed.
 Radio excludes an explicit seed track from the queue.
 Use `mix=<id>` for a personal mix.

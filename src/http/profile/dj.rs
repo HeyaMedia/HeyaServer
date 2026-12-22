@@ -24,6 +24,7 @@ use crate::http::{
 };
 
 #[derive(Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "GuestDjChoice")]
 #[serde(deny_unknown_fields)]
 struct Choice {
     /// The DJ to turn on, or null to turn it off.

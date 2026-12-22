@@ -314,6 +314,26 @@ async fn run(storage: &str, count: i64) {
     ] {
         queue_response(api, mix, item, limit, code).await;
     }
+    // Several seeds share one radio, which leaves the seeds themselves out.
+    let shared = |ids: String| format!("/v1/music/queue?mix=radio&seed_ids={ids}");
+    let both = [seed.item, nearest.item];
+    let radio = viewer
+        .request(
+            Method::GET,
+            &shared(format!("{},{}", both[0], both[1])),
+            None,
+            200,
+        )
+        .await;
+    let radio: Vec<Uuid> = serde_json::from_value(radio).unwrap();
+    assert!(!radio.is_empty() && radio.iter().all(|id| !both.contains(id)));
+    for (ids, code) in [
+        (format!("{},{secret}", seed.item), 404),
+        ("not-an-id".into(), 400),
+        (vec![seed.item.to_string(); 9].join(","), 400),
+    ] {
+        viewer.request(Method::GET, &shared(ids), None, code).await;
+    }
     assert!(queue(&viewer, "radio", Some(quiet)).await.is_empty());
     viewer
         .request(

@@ -655,6 +655,15 @@ pub(in crate::http) struct SongPage {
     offset: u32,
 }
 
+/// A saved shuffle keeps its seed in the sort, as `shuffle:42`, so its next
+/// pages continue the same random order.
+fn shuffle_seed(sort: &str) -> Option<i64> {
+    sort.strip_prefix("shuffle:")?
+        .parse()
+        .ok()
+        .filter(|seed| (0..1 << 53).contains(seed))
+}
+
 impl SongPage {
     pub(in crate::http) fn bounded(&self, remaining: u32) -> Self {
         Self {
@@ -667,10 +676,11 @@ impl SongPage {
         self.group == "songs"
             && (1..=100).contains(&self.limit)
             && (1..=10_000_000).contains(&self.offset)
-            && self
-                .sort
-                .as_ref()
-                .is_none_or(|s| s.len() <= 40 && s != "shuffle")
+            && self.sort.as_ref().is_none_or(|s| {
+                s.len() <= 40
+                    && (s != "shuffle")
+                    && (!s.starts_with("shuffle:") || shuffle_seed(s).is_some())
+            })
             && self
                 .order
                 .as_deref()
@@ -721,7 +731,17 @@ mod song_tests {
         playlist["list"] = json!("loved");
         assert!(!parse(playlist.clone()).valid());
         playlist.as_object_mut().unwrap().remove("genre");
-        assert!(parse(playlist).valid());
+        assert!(parse(playlist.clone()).valid());
+        for (sort, valid) in [
+            ("shuffle:42", true),
+            ("shuffle", false),
+            ("shuffle:", false),
+            ("shuffle:-1", false),
+            ("shuffle:x", false),
+        ] {
+            playlist["sort"] = json!(sort);
+            assert_eq!(parse(playlist.clone()).valid(), valid, "{sort}");
+        }
     }
 
     #[test]
@@ -775,8 +795,18 @@ pub(in crate::http) async fn queue_page(
         .await?;
     }
     let mut page = Page::default();
+    input.seed = input.sort.as_deref().and_then(shuffle_seed);
+    if input.seed.is_some() {
+        if matches!(input.view, View::Library) {
+            input.view = View::Shuffle;
+            input.sort = None;
+        } else {
+            input.sort = Some("shuffle".into());
+        }
+    }
     input.copies = copies::Copies::load(pool, &libraries, &input).await?;
     match input.view {
+        View::Shuffle => page.queue_results(pool, user, &libraries, &input).await?,
         View::Library => page.library_page(pool, user, &libraries, &input).await?,
         View::Playlist => page.queue_results(pool, user, &libraries, &input).await?,
         _ => return Err(invalid()),
@@ -2120,19 +2150,24 @@ impl Page {
         if matches!(f.view, View::Shuffle)
             && f.group.as_deref() == Some("songs")
             && f.id.is_none()
-            && f.offset == 0
+            && (f.offset == 0 || f.seed.is_some())
             && f.genre.is_none()
             && f.q.trim().is_empty()
             && f.sort.is_none()
         {
-            let rows = sqlx::query_scalar(
+            let mut rows: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT b.id FROM entities b WHERE b.available AND b.kind='track' AND b.library_id=ANY($1)
                  AND b.id<>ALL($4) AND EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
                      WHERE s.entity_id=b.id AND f.status='ok')
                  ORDER BY CASE WHEN $3::bigint IS NULL THEN random() END,
-                          hashtextextended(b.id::text,coalesce($3,0)),b.id LIMIT $2")
-                .bind(libs).bind(i64::from(limit)).bind(f.seed).bind(f.copies.hidden())
-                .fetch_all(pool).await?;
+                          hashtextextended(b.id::text,coalesce($3,0)),b.id LIMIT $2 OFFSET $5")
+                .bind(libs).bind(i64::from(limit + 1)).bind(f.seed).bind(f.copies.hidden())
+                .bind(i64::from(f.offset)).fetch_all(pool).await?;
+            if rows.len() > limit as usize {
+                rows.pop();
+                // Without a seed the next page would draw new random songs.
+                self.next_offset = f.seed.map(|_| f.offset + limit);
+            }
             self.put("results", rows);
             return Ok(());
         }
@@ -2143,7 +2178,7 @@ impl Page {
                 .filter(|s| !s.is_empty() && s.len() <= 160)
                 .ok_or_else(invalid)?;
             let shuffle = f.sort.as_deref() == Some("shuffle");
-            if shuffle && f.offset != 0 {
+            if shuffle && f.offset != 0 && f.seed.is_none() {
                 return Err(invalid());
             }
             let list_id = if name == "loved" {
@@ -2195,7 +2230,11 @@ impl Page {
                     .push(" NULLS LAST,b.id")
                     .push(order.sql());
             } else {
-                if shuffle {
+                if let (true, Some(seed)) = (shuffle, f.seed) {
+                    sql.push("hashtextextended(b.id::text,")
+                        .push_bind(seed)
+                        .push("),");
+                } else if shuffle {
                     sql.push("random(),");
                 }
                 if loved {
@@ -2210,7 +2249,7 @@ impl Page {
             let mut rows: Vec<Uuid> = sql.build_query_scalar().fetch_all(pool).await?;
             if rows.len() > limit as usize {
                 rows.pop();
-                self.next_offset = (!shuffle).then_some(f.offset + limit);
+                self.next_offset = (!shuffle || f.seed.is_some()).then_some(f.offset + limit);
             }
             self.put("results", rows);
             return Ok(());

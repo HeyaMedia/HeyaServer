@@ -312,6 +312,8 @@ async fn mix_options(
 struct QueueQuery {
     mix: Mix,
     seed_id: Option<Uuid>,
+    /// Up to eight songs, albums or artists that share one radio, separated by commas.
+    seed_ids: Option<String>,
     limit: Option<usize>,
 }
 
@@ -321,11 +323,40 @@ async fn mix_queue(
     Query(input): Query<QueueQuery>,
 ) -> Result<Json<Vec<Uuid>>, ApiError> {
     let limit = input.limit.unwrap_or(50);
-    if !(1..=100).contains(&limit) || (input.mix == Mix::Radio) != input.seed_id.is_some() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_input"));
+    let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_input");
+    let seeded = input.seed_id.is_some() || input.seed_ids.is_some();
+    if !(1..=100).contains(&limit)
+        || (input.mix == Mix::Radio) != seeded
+        || (input.seed_id.is_some() && input.seed_ids.is_some())
+    {
+        return Err(invalid());
+    }
+    let shared = input
+        .seed_ids
+        .map(|ids| {
+            ids.split(',')
+                .map(str::parse)
+                .collect::<Result<Vec<Uuid>, _>>()
+        })
+        .transpose()
+        .map_err(|_| invalid())?;
+    if shared
+        .as_ref()
+        .is_some_and(|ids| !(1..=8).contains(&ids.len()))
+    {
+        return Err(invalid());
     }
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;
+    if let Some(ids) = shared {
+        let mut seeds = Vec::with_capacity(ids.len());
+        for id in ids {
+            seeds.push(search::seed(&mut tx, session.user, id).await?);
+        }
+        let queue = mixes::shared_radio(&mut tx, session.user, &seeds, limit).await?;
+        tx.commit().await?;
+        return Ok(Json(queue));
+    }
     let seed = match input.seed_id {
         Some(id) => Some(search::seed(&mut tx, session.user, id).await?),
         None => None,

@@ -47,9 +47,10 @@ Use the album ID in the same query to play one album in sequence.
 The server sets `album_playback` on tracks in this sequence and on direct children of an album detail request.
 This flag selects album gain and preserves album transitions. A track in a mix can have a parent album without this flag.
 The first page of a playlist gives its whole length in `duration_ms`. Add `q` to match song titles, albums and artists.
-Use `sort=shuffle` on a playlist for a single random selection of up to 100 tracks.
-For a whole-library shuffle, the server selects a random starting ID and shuffles a limited set of playable tracks.
-It can wrap to the start of the index. A shuffle response has no continuation.
+Use `sort=shuffle` on a playlist, or `view=shuffle` for an artist or the whole library.
+Add a `seed` from 0 to 9007199254740991 to page through the same random order with `offset`.
+Without a seed, a playlist or whole-library shuffle is a single selection of up to 100 tracks.
+To let the queue continue a shuffle, send its `song_page` with `view` set to `playlist` or `library` and `sort` set to `shuffle:<seed>`.
 
 ### Song lists
 

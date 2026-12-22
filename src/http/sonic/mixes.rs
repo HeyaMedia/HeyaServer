@@ -365,6 +365,34 @@ pub(super) async fn queue(
     Ok(select(ranked, limit, blocked, None))
 }
 
+/// One radio from several seeds. The seeds take turns, so each part of a
+/// varied playlist gets its songs. An average would match none of them.
+pub(super) async fn shared_radio(
+    conn: &mut PgConnection,
+    user: Uuid,
+    seeds: &[search::Seed],
+    limit: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let mut places = HashMap::<Uuid, (Track, usize)>::new();
+    for seed in seeds {
+        let (mut ranked, _) = rank(conn, user, Mix::Radio, Some(seed)).await?;
+        ranked.sort_by(|(a, x), (b, y)| y.total_cmp(x).then(a.id.cmp(&b.id)));
+        for (place, (track, _)) in ranked.into_iter().take(limit * 2).enumerate() {
+            places
+                .entry(track.id)
+                .and_modify(|(_, best)| *best = (*best).min(place))
+                .or_insert((track, place));
+        }
+    }
+    let ranked = places
+        .into_values()
+        .map(|(track, place)| (track, -(place as f32) * 0.05))
+        .collect();
+    let excluded: Vec<_> = seeds.iter().map(|seed| seed.id).collect();
+    let blocked = blocked_recordings(conn, user, &excluded, false).await?;
+    Ok(select(ranked, limit, blocked, None))
+}
+
 pub(super) async fn rank(
     conn: &mut PgConnection,
     user: Uuid,
