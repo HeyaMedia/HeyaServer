@@ -119,8 +119,10 @@ It has no seasons or episodes. `q` searches inside the list.
 | `field` | Values | Picks | Choices from |
 | --- | --- | --- | --- |
 | `genre`, `country`, `studio`, `network`, `content_rating`, `collection`, `status` | `text` | Titles with that value | The facet of the same name |
-| `resolution`, `hdr`, `audio_language`, `subtitle_language` | `text` | Titles with such a file | The facet of the same name |
+| `decade` | `text`, such as `1990` | Titles of the decade | The `decade` facet |
+| `resolution`, `hdr`, `video_codec`, `audio_codec`, `audio_language`, `subtitle_language` | `text` | Titles with such a file | The facet of the same name |
 | `person` | `id` | Titles that credit the person | The `actor`, `director`, `writer` or `producer` facet |
+| `director`, `actor`, `writer`, `producer` | `text`: a person's ID | Titles that credit the person this way | The facet of the same name |
 | `watched` | `text`: `unwatched`, `in_progress` or `watched` | The account's watch state | Fixed |
 | `keyword` | `text` | A keyword, without regard to case | Free text |
 | `text` | `text` | Words of the title | Free text |
@@ -130,6 +132,9 @@ It has no seasons or episodes. `q` searches inside the list.
 | `added` | `days` | Added within the days. A show counts by its newest episode. | |
 | `played` | `days` | Watched or marked within the days | |
 | `saved` | none | Titles in My list | |
+
+The fields with a facet, and `watched`, also take several values: use `any` with a list in place of `text`.
+A title needs one of them.
 
 Read the choices with `view=facets&group=…&field=…`. Use the group `movies`, `series`, `anime` or `video`.
 A title without a value does not match a rule, so `not` picks it.

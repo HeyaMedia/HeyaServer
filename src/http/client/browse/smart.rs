@@ -127,6 +127,15 @@ enum SmartField {
     Status,
     /// In My list.
     Saved,
+    /// The first year of a decade in `text`.
+    Decade,
+    VideoCodec,
+    AudioCodec,
+    /// The person whose ID is in `text`, in one kind of credit.
+    Director,
+    Actor,
+    Writer,
+    Producer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -144,6 +153,10 @@ struct SmartRule {
     to: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    /// Several values, any of which is enough, in place of `text`. Only for the
+    /// fields of movies and series that `view=facets` lists, and `watched`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    any: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<Uuid>,
 }
@@ -175,14 +188,15 @@ impl SmartRule {
             from: None,
             to: None,
             text: None,
+            any: Vec::new(),
             id: None,
         }
     }
 
-    /// The library filter behind a title rule.
-    fn filter(&self) -> Result<Option<LibraryFilters>, ApiError> {
+    /// Whether the library filters have this field, for a title rule.
+    fn filters(&self) -> bool {
         use SmartField::*;
-        if !matches!(
+        matches!(
             self.field,
             Genre
                 | Watched
@@ -196,11 +210,27 @@ impl SmartRule {
                 | ContentRating
                 | Collection
                 | Status
-        ) {
+                | Decade
+                | VideoCodec
+                | AudioCodec
+                | Director
+                | Actor
+                | Writer
+                | Producer
+        )
+    }
+
+    /// The library filter behind a title rule.
+    fn filter(&self) -> Result<Option<LibraryFilters>, ApiError> {
+        if !self.filters() {
             return Ok(None);
         }
         let field = serde_json::to_value(self.field).map_err(ApiError::unavailable)?;
-        let values = HashMap::from([(field.as_str().unwrap_or_default(), [&self.text])]);
+        let values: Vec<&str> = match &self.text {
+            Some(text) => vec![text],
+            None => self.any.iter().map(String::as_str).collect(),
+        };
+        let values = HashMap::from([(field.as_str().unwrap_or_default(), values)]);
         let json = serde_json::to_string(&values).map_err(ApiError::unavailable)?;
         LibraryFilters::parse(&json).map(Some)
     }
@@ -226,8 +256,17 @@ impl SmartRule {
             .text
             .as_ref()
             .is_some_and(|text| !text.trim().is_empty() && text.len() <= 200);
+        if titles && self.filters() {
+            return self.text.is_some() == self.any.is_empty()
+                && self.days.is_none()
+                && self.from.is_none()
+                && self.to.is_none()
+                && self.id.is_none()
+                && self.filter().is_ok();
+        }
         let only = |days, range, text, id| {
-            self.days.is_some() == days
+            self.any.is_empty()
+                && self.days.is_some() == days
                 && (self.from.is_some() || self.to.is_some()) == range
                 && self.text.is_some() == text
                 && self.id.is_some() == id
@@ -245,22 +284,7 @@ impl SmartRule {
             SmartField::Saved => only(false, false, false, false),
             SmartField::Person => only(false, false, false, true),
             SmartField::Keyword => text && only(false, false, true, false),
-            SmartField::Genre if !titles => text && only(false, false, true, false),
-            SmartField::Genre
-            | SmartField::Watched
-            | SmartField::Resolution
-            | SmartField::Hdr
-            | SmartField::AudioLanguage
-            | SmartField::SubtitleLanguage
-            | SmartField::Country
-            | SmartField::Studio
-            | SmartField::Network
-            | SmartField::ContentRating
-            | SmartField::Collection
-            | SmartField::Status => {
-                self.filter().is_ok_and(|filter| filter.is_some())
-                    && only(false, false, true, false)
-            }
+            SmartField::Genre => text && only(false, false, true, false),
             SmartField::Mood => {
                 self.text.as_deref().is_some_and(sound::is_mood) && only(false, false, true, false)
             }
@@ -269,6 +293,8 @@ impl SmartRule {
             }
             SmartField::Text | SmartField::Describe => text && only(false, false, true, false),
             SmartField::Similar => only(false, false, false, true),
+            // Library filters, checked above.
+            _ => false,
         }
     }
 
