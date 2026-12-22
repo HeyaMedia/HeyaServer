@@ -513,6 +513,10 @@ struct Job {
     finalized_at: Option<crate::Timestamp>,
     task: Option<String>,
     library_id: Option<Uuid>,
+    /// The title, song or season that the job works on.
+    about: Option<String>,
+    /// What the last failed attempt of a media job reported.
+    reason: Option<String>,
     #[schemars(extend("enum" = ["root_offline","empty_library","changed_during_scan","inspection_failed","database_error","io_error","scan_failed","source_unavailable","decode_failed","silent_audio","model_setup_failed","analysis_failed","job_failed",null]))]
     error_code: Option<String>,
 }
@@ -554,6 +558,17 @@ async fn find_jobs(pool: &PgPool, q: JobFilter, id: Option<i64>) -> Result<Vec<J
     Ok(sqlx::query_as("SELECT j.id,j.queue,j.kind,j.state::text,j.attempt::integer,j.max_attempts::integer,
         j.created_at,j.scheduled_at,j.attempted_at,j.finalized_at,
         t.task,l.id AS library_id,
+        coalesce(
+          (SELECT coalesce(p.title||' · ','')||e.title FROM entity_files s JOIN entities e ON e.id=s.entity_id
+             LEFT JOIN entities p ON p.id=e.parent_id
+             WHERE s.file_id=(CASE WHEN j.kind IN ('track_loudness','track_fingerprint','video_keyframes','video_trickplay')
+               THEN j.args->>'item_id' END)::uuid ORDER BY e.id LIMIT 1),
+          (SELECT coalesce(p.title||' · ','')||e.title FROM entities e LEFT JOIN entities p ON p.id=e.parent_id
+             WHERE e.id=(CASE j.kind WHEN 'artwork_warm' THEN j.args->>'item_id' WHEN 'detect_markers' THEN j.args->>'season' END)::uuid)
+        ) AS about,
+        CASE WHEN j.state IN ('discarded','retryable')
+          AND j.kind IN ('track_loudness','track_fingerprint','video_keyframes','video_trickplay')
+          THEN j.errors[array_length(j.errors,1)]->>'error' END AS reason,
         CASE WHEN j.kind='detect_markers' THEN t.processed_count::integer END marker_processed,
         CASE WHEN j.kind='detect_markers' THEN t.reused_count::integer END marker_reused,
         CASE WHEN j.kind='detect_markers' THEN t.failed_count::integer END marker_failed,
