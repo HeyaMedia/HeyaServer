@@ -203,7 +203,7 @@ fn without_echoes(mut links: Vec<Link>) -> Vec<Link> {
                     && store
                         .duration_ms
                         .zip(track.duration_ms)
-                        .is_some_and(|(a, b)| a.abs_diff(b) <= 1500)
+                        .is_some_and(|(a, b)| resolve::near(a, b))
             })
     });
     links

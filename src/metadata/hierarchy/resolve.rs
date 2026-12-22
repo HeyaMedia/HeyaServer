@@ -252,6 +252,12 @@ fn track(child: &Child, link: &Link, artist: Option<&Record>) -> bool {
     track_slot(child, link, artist) && title(&child.title, link)
 }
 
+/// Whether two lengths can belong to one song, once its title or code and its
+/// place on the album agree. Rips add silence, and sources measure differently.
+pub(in crate::metadata) fn near(a: i64, b: i64) -> bool {
+    a > 0 && b > 0 && a.abs_diff(b) <= (a.unsigned_abs() / 10).max(3_000)
+}
+
 fn track_slot(child: &Child, link: &Link, artist: Option<&Record>) -> bool {
     matches!(link.relation.as_str(), "track" | "store_track")
         && child.disc.is_some_and(|n| {
@@ -263,7 +269,7 @@ fn track_slot(child: &Child, link: &Link, artist: Option<&Record>) -> bool {
                         && child
                             .duration_ms
                             .zip(link.duration_ms)
-                            .is_some_and(|(a, b)| a > 0 && b > 0 && a.abs_diff(b) <= 1500)))
+                            .is_some_and(|(a, b)| near(a, b))))
         })
         && child.number.is_some_and(|n| {
             n > 0
@@ -434,7 +440,7 @@ fn isrc_track(parent: &Parent, child: &Child, ids: &Claims, link: &Link) -> bool
         && child
             .duration_ms
             .zip(link.duration_ms)
-            .is_some_and(|(a, b)| a > 0 && b > 0 && a.abs_diff(b) <= 1500)
+            .is_some_and(|(a, b)| near(a, b))
         && track_slot(child, link, parent.artist_record.as_deref())
 }
 

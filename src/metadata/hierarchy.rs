@@ -15,6 +15,7 @@ use heya_metadata_client::{
     Client,
     api::{Claims, Detail, Edition, Link, LinkQuery, Record, SeasonRange},
 };
+pub(super) use resolve::near;
 use serde::Serialize;
 use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, BTreeSet};

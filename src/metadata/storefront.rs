@@ -226,7 +226,15 @@ pub(super) async fn refusal(
         .as_ref()
         .and_then(|h| h.duration_ms)
         .zip(track.duration_ms)
-        .is_some_and(|(local, remote)| remote > 0 && local.abs_diff(remote) <= slack)
+        .is_some_and(|(local, remote)| {
+            // With the store ID and the title, the length may differ by a tenth.
+            let slack = if title_matches {
+                slack.max(local.unsigned_abs() / 10)
+            } else {
+                slack
+            };
+            remote > 0 && local.abs_diff(remote) <= slack
+        })
     {
         return Ok(Some("store_length_differs"));
     }
@@ -323,7 +331,7 @@ pub(super) async fn album_fits(
                     && plain(&track.title) == plain(title)
                     && length
                         .zip(track.duration_ms)
-                        .is_some_and(|(a, b)| a.abs_diff(b as i64) <= 3_000)
+                        .is_some_and(|(a, b)| super::hierarchy::near(a, b as i64))
             });
             if let Some(at) = at {
                 used[at] = true;
@@ -376,9 +384,9 @@ pub(super) async fn none_listed(
                     !std::iter::once(&track.title)
                         .chain(track.titles.values())
                         .any(|other| foreign(other) != foreign(name) || same(&title, &base(other)))
-                        && length
-                            .zip(track.duration_ms)
-                            .is_some_and(|(a, b)| a.abs_diff(b as i64) > 5_000)
+                        && length.zip(track.duration_ms).is_some_and(|(a, b)| {
+                            !super::hierarchy::near(a, b as i64) && a.abs_diff(b as i64) > 5_000
+                        })
                 })
         }))
 }

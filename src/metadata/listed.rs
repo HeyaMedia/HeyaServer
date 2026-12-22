@@ -33,6 +33,9 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 pub(super) const CHOICE: &str = "recording_choice";
 /// Lengths this close are the same cut.
 const SLACK_MS: i64 = 2_000;
+/// The part of a song's length by which the only fitting entry may differ,
+/// when none is closer.
+const LEEWAY: i64 = 10;
 const PAUSE: Duration = Duration::from_secs(60);
 const SOON: Duration = Duration::from_secs(5);
 /// The longest wait of a song or album that gives no answer.
@@ -181,10 +184,13 @@ impl Song {
         .await
     }
 
-    fn fits(&self, link: &Link) -> bool {
+    fn fits(&self, link: &Link, near: bool) -> bool {
         self.duration_ms
             .zip(link.duration_ms)
-            .is_some_and(|(a, b)| a > 0 && b > 0 && (a - b).abs() <= SLACK_MS)
+            .is_some_and(|(a, b)| {
+                let slack = if near { SLACK_MS } else { a / LEEWAY };
+                a > 0 && b > 0 && (a - b).abs() <= slack
+            })
     }
 
     /// The version words of a title. One that the album's own title holds
@@ -209,6 +215,10 @@ fn recordings(links: &[Link]) -> impl Iterator<Item = (Uuid, &Link)> {
 /// The one recording on the list with the song's title and length. A store's
 /// copies count only when MusicBrainz lists no such recording.
 fn titled(song: &Song, links: &[Link]) -> Option<Uuid> {
+    titled_within(song, links, true).or_else(|| titled_within(song, links, false))
+}
+
+fn titled_within(song: &Song, links: &[Link], near: bool) -> Option<Uuid> {
     let (wanted, original) = key(&song.title);
     if wanted.is_empty() {
         return None;
@@ -217,7 +227,7 @@ fn titled(song: &Song, links: &[Link]) -> Option<Uuid> {
         let mut found = BTreeSet::new();
         let mut dropped = false;
         for (id, link) in recordings(links) {
-            if link.relation != relation || !song.fits(link) {
+            if link.relation != relation || !song.fits(link, near) {
                 continue;
             }
             for title in std::iter::once(&link.title).chain(link.titles.values()) {
@@ -248,7 +258,7 @@ fn titled(song: &Song, links: &[Link]) -> Option<Uuid> {
         let other = dropped
             && recordings(links).any(|(other, link)| {
                 other != id
-                    && song.fits(link)
+                    && song.fits(link, near)
                     && !copy(link)
                     && base(&link.title) == base(&song.title)
             });
@@ -269,6 +279,17 @@ enum Offer {
 }
 
 fn offered(song: &Song, candidates: &[Hit], links: &[Link]) -> Offer {
+    match offered_within(song, candidates, links, true) {
+        // Several with other lengths say nothing about ours.
+        Offer::Nothing => match offered_within(song, candidates, links, false) {
+            Offer::Several(_) => Offer::Nothing,
+            offer => offer,
+        },
+        offer => offer,
+    }
+}
+
+fn offered_within(song: &Song, candidates: &[Hit], links: &[Link], near: bool) -> Offer {
     let is = |hit: &Hit, id: Uuid, link: &Link| {
         let Some(target) = link.target.as_ref() else {
             return false;
@@ -287,7 +308,7 @@ fn offered(song: &Song, candidates: &[Hit], links: &[Link]) -> Offer {
     for (id, link) in recordings(links) {
         if candidates.iter().any(|hit| is(hit, id, link)) {
             on.insert(id);
-            if song.fits(link) && song.versions(&link.title) == song.versions(&song.title) {
+            if song.fits(link, near) && song.versions(&link.title) == song.versions(&song.title) {
                 fitting.insert(id);
             }
         }
