@@ -1,6 +1,7 @@
 mod audio;
 mod cues;
 mod intent;
+mod languages;
 mod live;
 mod loudness;
 mod plan;
@@ -62,6 +63,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(audio::routes())
         .merge(intent::routes())
+        .merge(languages::routes())
         .merge(tracks::discovery::routes())
         .api_route(
             "/v1/files/{id}/plan",

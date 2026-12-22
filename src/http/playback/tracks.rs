@@ -52,14 +52,14 @@ pub(super) struct Track {
 #[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackLanguages")]
 pub(super) struct Languages {
-    audio: Vec<Language>,
-    subtitles: Vec<Language>,
+    pub(super) audio: Vec<Language>,
+    pub(super) subtitles: Vec<Language>,
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackLanguage")]
-struct Language {
-    code: String,
+pub(super) struct Language {
+    pub(super) code: String,
     label: String,
 }
 
@@ -395,14 +395,44 @@ fn preferred_audio<'a>(
     tracks.iter().min_by_key(|track| !track.default)
 }
 
+#[derive(Default)]
+struct SubtitleWish<'a> {
+    language: Option<&'a str>,
+    foreign_only: bool,
+    format: Option<&'a str>,
+}
+impl<'a> From<&'a super::languages::Wanted> for SubtitleWish<'a> {
+    fn from(wanted: &'a super::languages::Wanted) -> Self {
+        Self {
+            language: wanted.subtitles(),
+            foreign_only: wanted.foreign_only(),
+            format: wanted.format(),
+        }
+    }
+}
+impl SubtitleWish<'_> {
+    fn likes(&self, codec: &str) -> bool {
+        let styled = matches!(codec, "ass" | "ssa");
+        match self.format {
+            Some("styled") => styled,
+            Some("text") => plan::text_subtitle(codec) && !styled,
+            Some("image") => plan::bitmap_subtitle(codec),
+            _ => true,
+        }
+    }
+}
+
 fn preferred_subtitle<'a>(
     tracks: &'a [Track],
     profile: &Profile,
-    preferred: Option<&str>,
+    wish: &SubtitleWish<'_>,
     audio: Option<&Track>,
     has_video: bool,
 ) -> Option<&'a Track> {
-    let preference = preferred.map(str::trim).filter(|value| !value.is_empty());
+    let preference = wish
+        .language
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     if preference.is_some_and(|value| value.eq_ignore_ascii_case("off")) {
         return None;
     }
@@ -421,6 +451,7 @@ fn preferred_subtitle<'a>(
                 !audio.is_some_and(|audio| {
                     audio.language != "und" && audio.language == track.language
                 }),
+                !wish.likes(&track.codec),
                 !track.default,
                 track.external,
             )
@@ -430,9 +461,18 @@ fn preferred_subtitle<'a>(
     if code == "und" {
         return None;
     }
+    // The viewer understands this audio, so only its foreign parts need text.
+    let understood = wish.foreign_only && audio.is_some_and(|audio| audio.language == code);
     playable
-        .filter(|track| track.language == code)
-        .min_by_key(|track| (track.forced, !track.default, track.external))
+        .filter(|track| track.language == code && (!understood || track.forced))
+        .min_by_key(|track| {
+            (
+                track.forced,
+                !wish.likes(&track.codec),
+                !track.default,
+                track.external,
+            )
+        })
 }
 
 // Prefer the same named track or an unambiguous language match on the next disc.
@@ -470,12 +510,7 @@ pub(super) async fn choose(
     audio_track: Option<i32>,
     subtitle_track: Option<i32>,
 ) -> Result<Choices> {
-    let saved: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key,value FROM config WHERE account_id=$1 AND key IN ('audio_language','subtitles')",
-    )
-    .bind(account)
-    .fetch_all(pool)
-    .await?;
+    let wanted = super::languages::wanted(pool, account, file).await?;
     let streams = probe["streams"]
         .as_array()
         .ok_or_else(|| bad("not_playable"))?;
@@ -497,13 +532,6 @@ pub(super) async fn choose(
             subtitle_tracks.push(track.clone());
         }
     }
-    let preference = |key| {
-        saved
-            .iter()
-            .find(|(name, _)| name == key)
-            .and_then(|(name, value)| super::preference(name, value))
-    };
-
     let audio = match audio_track {
         Some(id) => Some(find_id(&audio_tracks, id)?),
         None if profile.audio_stream.is_some() => {
@@ -513,11 +541,7 @@ pub(super) async fn choose(
                 .ok_or_else(|| bad("invalid_stream"))?;
             Some(find_id(&audio_tracks, id)?)
         }
-        None => preferred_audio(
-            &audio_tracks,
-            streams,
-            preference("audio_language").unwrap_or("Original"),
-        ),
+        None => preferred_audio(&audio_tracks, streams, wanted.audio().unwrap_or("Original")),
     };
     let video = plan::select(streams, "video", None).map_err(bad)?;
     let subtitle = match subtitle_track {
@@ -533,7 +557,7 @@ pub(super) async fn choose(
         None => preferred_subtitle(
             &subtitle_tracks[..local_count],
             profile,
-            preference("subtitles"),
+            &SubtitleWish::from(&wanted),
             audio,
             video.is_some(),
         ),
@@ -780,20 +804,43 @@ mod tests {
         assert_eq!((danish.id, danish.label.as_str()), (2, "Danish"));
         assert_eq!(preferred_audio(&audio, streams, "Japanese").unwrap().id, 1);
         let profile: Profile = serde_json::from_value(json!({"forced_subtitles":true})).unwrap();
+        let wish = |language| SubtitleWish {
+            language: Some(language),
+            ..Default::default()
+        };
         assert_eq!(
-            preferred_subtitle(&subtitles, &profile, Some("Forced"), Some(danish), true)
+            preferred_subtitle(&subtitles, &profile, &wish("Forced"), Some(danish), true)
                 .unwrap()
                 .id,
             4
         );
         assert_eq!(
-            preferred_subtitle(&subtitles, &profile, Some("Danish"), Some(danish), true)
+            preferred_subtitle(&subtitles, &profile, &wish("Danish"), Some(danish), true)
                 .unwrap()
                 .id,
             5
         );
         assert!(
-            preferred_subtitle(&subtitles, &profile, Some("Off"), Some(danish), true).is_none()
+            preferred_subtitle(&subtitles, &profile, &wish("Off"), Some(danish), true).is_none()
         );
+        // With Danish audio only the forced Danish track shows. English audio needs the full one.
+        let foreign = SubtitleWish {
+            foreign_only: true,
+            ..wish("dan")
+        };
+        for (audio, id) in [(danish, 4), (&audio[0], 5)] {
+            let chosen = preferred_subtitle(&subtitles, &profile, &foreign, Some(audio), true);
+            assert_eq!(chosen.unwrap().id, id);
+        }
+        let mut several = subtitles.clone();
+        several[1].forced = false;
+        for (format, id) in [("styled", 4), ("text", 5), ("image", 4), ("any", 4)] {
+            let wish = SubtitleWish {
+                format: Some(format),
+                ..wish("dan")
+            };
+            let chosen = preferred_subtitle(&several, &profile, &wish, Some(danish), true);
+            assert_eq!(chosen.unwrap().id, id, "{format}");
+        }
     }
 }

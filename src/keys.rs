@@ -182,11 +182,13 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "radio_streams"
         | "normalize"
         | "skip_intros"
+        | "subtitles_foreign_only"
         | "reduce_transparency"
         | "eq_on" => Bool,
         "language" | "audio_language" | "subtitles" | "eq_preset" => PreferenceText(40),
         "preferred_edition" => PreferenceText(120),
         "subtitle_size" => SubtitleSize,
+        "subtitle_format" => Choice(&["any", "text", "styled", "image"]),
         "subtitle_style" => Choice(&["None", "Outline", "Box"]),
         "accent" => Choice(&["violet", "blue", "teal", "green", "amber", "rose", "red"]),
         "surface" => Choice(&["dark", "midnight", "dim"]),

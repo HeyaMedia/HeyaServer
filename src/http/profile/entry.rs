@@ -576,8 +576,14 @@ enum Preference {
 fn preference(key: &str) -> Option<Preference> {
     use Preference::*;
     Some(match key {
-        "compactGrid" | "ambient" | "autoplay" | "radioStreams" | "normalize"
-        | "reduceTransparency" | "skipIntros" => Boolean,
+        "compactGrid"
+        | "ambient"
+        | "autoplay"
+        | "radioStreams"
+        | "normalize"
+        | "reduceTransparency"
+        | "skipIntros"
+        | "subtitlesForeignOnly" => Boolean,
         "accent" => Choice(&["violet", "blue", "teal", "green", "amber", "rose", "red"]),
         "surface" => Choice(&["dark", "midnight", "dim"]),
         "corners" => Choice(&["rounded", "square"]),
@@ -589,6 +595,7 @@ fn preference(key: &str) -> Option<Preference> {
         "bass" => Number(0., 1.),
         "textSize" => Number(14., 30.),
         "leading" => Number(1.4, 1.9),
+        "subtitleFormat" => Choice(&["any", "text", "styled", "image"]),
         "subtitleSize" => Choice(&["Small", "Medium", "Large"]),
         "subtitleStyle" => Choice(&["None", "Outline", "Box"]),
         "paperName" => Choice(&["dark", "light", "sepia"]),

@@ -323,6 +323,35 @@ async fn playback_track_preferences_and_delivery() {
     let eng = selected(&first, "subtitle_tracks").unwrap();
     assert_eq!(eng["language"], "eng");
     assert_eq!(eng["external"], false);
+    let library = api.get("/v1/libraries").await[0]["id"].clone();
+    let rule = format!("/v1/languages/rules/{}", string(&library));
+    for (change, status) in [
+        (json!({"audio":"eng","subtitles":"dan"}), 204),
+        (json!({"audio":"Klingon"}), 400),
+    ] {
+        api.request(Method::PUT, &rule, Some(&change), status).await;
+    }
+    api.request(
+        Method::PUT,
+        &format!("/v1/languages/rules/{}", string(multi)),
+        Some(&json!({"audio":"eng"})),
+        404,
+    )
+    .await;
+    assert_eq!(
+        api.get("/v1/languages/rules").await,
+        json!([{"id":library,"kind":"library","title":"track-fixture","audio":"eng","subtitles":"dan"}])
+    );
+    let own = start(&api, multi, native.clone(), json!({})).await;
+    assert_eq!(selected(&own, "audio_tracks").unwrap()["language"], "eng");
+    assert_eq!(
+        selected(&own, "subtitle_tracks").unwrap()["language"],
+        "dan"
+    );
+    api.request(Method::PUT, &rule, Some(&json!({})), 204).await;
+    assert_eq!(api.get("/v1/languages/rules").await, json!([]));
+    let first = start(&api, multi, native.clone(), json!({})).await;
+    assert_eq!(selected(&first, "audio_tracks").unwrap()["language"], "dan");
     let initial = &first["playback"];
     assert_eq!(initial["plan"]["action"], "direct");
     assert!(initial["subtitle_url"].is_null());

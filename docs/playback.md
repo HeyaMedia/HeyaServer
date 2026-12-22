@@ -55,6 +55,11 @@ Set `audio_stream` and `subtitle_stream` to absolute FFprobe stream indices to s
 The server selects default audio when `audio_stream` is absent.
 Set `forced_subtitles` to select a flagged subtitle when `subtitle_stream` is absent.
 The server prefers a forced track that matches the selected audio language.
+Without an explicit track, the server follows the `audioLanguage` and `subtitles` preferences of the account.
+A series or a library can have its own languages. The series comes first, then the library, then the account.
+Read these rules with `GET /v1/languages/rules`. Send `{"audio":"jpn","subtitles":"eng"}` to `PUT /v1/languages/rules/{id}` with a library or series ID. Null removes a rule.
+With `subtitlesForeignOnly`, audio in the subtitle language shows only forced subtitles.
+`subtitleFormat` decides between several subtitles in the same language.
 Resolve returned URLs against the server origin.
 Keep tickets out of logs, diagnostics, and persistent state.
 

@@ -52,7 +52,7 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 
 | Preference names | Accepted values |
 | --- | --- |
-| `ambient`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros` | Boolean |
+| `ambient`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros`, `subtitlesForeignOnly` | Boolean |
 | `accent` | `violet`, `blue`, `teal`, `green`, `amber`, `rose`, `red` |
 | `surface` | `dark`, `midnight`, `dim` |
 | `corners` | `rounded`, `square` |
@@ -61,6 +61,7 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 | `audioLanguage`, `subtitles`, `preferredEdition` | Text |
 | `textScale`, `crossfade`, `bass`, `textSize`, `leading` | Number |
 | `subtitleSize` | `Small`, `Medium`, `Large` |
+| `subtitleFormat` | `any`, `text`, `styled`, `image` |
 | `subtitleStyle` | `None`, `Outline`, `Box` |
 | `paperName` | `dark`, `light`, `sepia` |
 | `typeface` | `serif`, `sans` |
