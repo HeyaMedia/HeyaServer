@@ -83,6 +83,12 @@ A conflicting artist ID prevents the match even if the spelling agrees.
 Explicit album and recording IDs can also enter the regular lookup queue during a scan.
 The worker preserves existing matches, pending lookups, selections, and local edits.
 
+### Joint singles
+
+A file may name just one artist on a collaboration. Heya checks that artist’s MusicBrainz ID against both the release group and the recording. The local single must have one track and the catalog must identify one pressing with one track. The release year, titles, disc and track position must agree, and the durations must be within 1.5 seconds. A remix or extended mix keeps its qualifier. A conflicting or ambiguous edition stays unresolved.
+
+The worker checks up to eight such candidates per artist refresh. It leaves tracks with recording IDs or valid ISRCs to the usual matching rules. The original tags remain available even when a tagger puts a video ID in an ISRC field or pads a store number to resemble a MusicBrainz ID.
+
 ### Series episode order
 
 A matched series can publish season ranges and TheXEM placements. Heya uses those boundaries to group available episodes while retaining each local episode ID, file link and playback history. Specials keep their own season. Conflicting placements and explicit local choices stay put.

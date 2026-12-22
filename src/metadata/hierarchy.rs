@@ -427,6 +427,43 @@ pub(super) async fn prepare(
             Some(binding)
         })
         .collect();
+    if parent.kind == "artist"
+        && let Some(artist) = parent.record.ids.get("musicbrainz")
+        && evidence::tag_mbid(artist).is_some()
+    {
+        let mut budget = 8;
+        for album in &children {
+            if by_child.contains_key(&album.id) || bindings.iter().any(|b| b.local_id == album.id) {
+                continue;
+            }
+            let Some(group) = resolve::joint_single(&parent.record, album, &links) else {
+                continue;
+            };
+            let Some(track) = local_single(pool, album.id, artist).await? else {
+                continue;
+            };
+            if !resolve::title(&track.title, group) {
+                continue;
+            }
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let Some(remote) = read::single_recording(client, cache, &parent, group).await else {
+                continue;
+            };
+            if resolve::title(&track.title, &remote)
+                && track
+                    .duration_ms
+                    .zip(remote.duration_ms)
+                    .is_some_and(|(a, b)| a > 0 && b > 0 && a.abs_diff(b) <= 1500)
+                && let (Some(group_id), Some(recording_id)) = (group.entity_id, remote.entity_id)
+            {
+                bindings.push(Binding::new(&parent, album, group_id, group));
+                bindings.push(Binding::new(&parent, &track, recording_id, &remote));
+            }
+        }
+    }
     if local.order_choice.is_none()
         && matches!(parent.record.detail, Detail::Season(_))
         && children.len().saturating_sub(bindings.len()) >= 3
@@ -510,6 +547,39 @@ pub(super) async fn prepare(
         order,
         saved_artist_credit,
     })
+}
+
+/// Do not mistake a partially collected album or a guest appearance for
+/// an eponymous single. The file must independently identify the artist.
+async fn local_single(pool: &PgPool, album: Uuid, artist: &str) -> sqlx::Result<Option<Child>> {
+    sqlx::query_as(
+        "SELECT t.id,t.kind,t.title,t.year,t.duration_ms,tr.disc_number AS disc,
+                tr.track_number AS number,NULL::integer AS absolute,NULL::text AS creator
+         FROM entities t JOIN music_tracks tr ON tr.id=t.id
+         JOIN entity_files x ON x.entity_id=t.id AND x.library_id=t.library_id
+         JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
+         JOIN library_files_details d ON d.file_id=f.id
+            AND d.key IN ('probe_music_tag_musicbrainz_artistid','probe_music_tag_tracktotal',
+                          'probe_music_tag_releasetype','probe_music_tag_disctotal')
+         WHERE t.parent_id=$1 AND t.available AND t.kind='track' AND NOT f.rescan_needed
+           AND tr.disc_number=1 AND tr.track_number=1 AND t.duration_ms>0
+           AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id=t.id)
+           AND NOT EXISTS (SELECT FROM entities o WHERE o.parent_id=$1 AND o.id<>t.id AND o.available)
+           AND NOT EXISTS (SELECT FROM entity_files y WHERE y.entity_id=t.id AND y.file_id<>f.id)
+           AND NOT EXISTS (SELECT FROM library_files_details code WHERE code.file_id=f.id
+               AND (code.key='probe_music_tag_musicbrainz_trackid' OR (code.key='probe_music_tag_isrc'
+                   AND translate(code.value,'- ','') ~* '^[a-z]{2}[a-z0-9]{3}[0-9]{7}$')))
+         GROUP BY t.id,tr.id
+         HAVING count(DISTINCT f.id)=1
+            AND bool_and(lower(d.value)=$2) FILTER (WHERE d.key='probe_music_tag_musicbrainz_artistid')
+            AND bool_and(d.value='1') FILTER (WHERE d.key='probe_music_tag_tracktotal')
+            AND bool_and(d.key<>'probe_music_tag_disctotal' OR d.value='1')
+            AND bool_and(lower(d.value)='single') FILTER (WHERE d.key='probe_music_tag_releasetype')",
+    )
+    .bind(album)
+    .bind(artist)
+    .fetch_optional(pool)
+    .await
 }
 
 pub(super) struct Binding {

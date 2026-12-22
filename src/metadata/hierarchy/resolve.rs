@@ -438,6 +438,50 @@ fn isrc_track(parent: &Parent, child: &Child, ids: &Claims, link: &Link) -> bool
         && track_slot(child, link, parent.artist_record.as_deref())
 }
 
+// A directory may credit just one participant on a joint single. This
+// candidate still needs a matching recording before either ID can be bound.
+pub(super) fn joint_single<'a>(
+    artist: &Record,
+    album: &Child,
+    links: &'a [Link],
+) -> Option<&'a Link> {
+    let year = album.year?;
+    if album.kind != "album" || !recorded_name(album.creator.as_deref()?, artist) {
+        return None;
+    }
+    let mut groups = links.iter().filter(|link| {
+        link.relation == "release_group"
+            && title(&album.title, link)
+            && link
+                .date
+                .as_deref()
+                .and_then(|d| d.get(..4))
+                .and_then(|y| y.parse().ok())
+                == Some(year)
+    });
+    let group = groups.next()?;
+    let target = group.target.as_ref()?;
+    (groups.all(|other| other.entity_id == group.entity_id)
+        && group
+            .release_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("single"))
+        && target.kind == "release_group"
+        && target.scheme == "musicbrainz"
+        && group.entity_id.is_some_and(|id| !id.is_nil())
+        && joint_credit(artist, group))
+    .then_some(group)
+}
+
+pub(super) fn joint_credit(artist: &Record, link: &Link) -> bool {
+    link.credits.len() > 1
+        && link.credits.iter().any(|c| {
+            c.id.is_some()
+                && c.id.as_ref() == artist.ids.get("musicbrainz")
+                && recorded_name(&c.name, artist)
+        })
+}
+
 // Store editions can duplicate a release group. Prefer the group only with
 // independent artist and year evidence, and keep ambiguity between groups.
 fn credited_group(parent: &Parent, child: &Child, ids: &Claims, links: &[Link]) -> Option<Binding> {

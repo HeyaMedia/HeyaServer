@@ -366,6 +366,61 @@ impl Reader<'_> {
     }
 }
 
+/// Only a single unambiguous pressing with one recording can corroborate
+/// a missing collaboration credit. Keep this optional read bounded.
+pub(super) async fn single_recording(
+    client: &Client,
+    cache: &EditionCache,
+    parent: &Parent,
+    group: &Link,
+) -> Option<Link> {
+    let id = group.entity_id?;
+    let mut sources = BTreeSet::new();
+    let mut reader = Reader {
+        client,
+        language: &parent.language,
+        batch: cache.batch.clone(),
+        owner: parent.entity_id,
+        revision: parent.revision,
+        pages_left: 5,
+        sources: &mut sources,
+    };
+    let editions = match reader.links(id, &["release"]).await {
+        Err(Error::Remote(ClientError::Service { status: 404, .. })) => {
+            let Read::Found { value, .. } =
+                client.record(id, Some(&parent.language), None).await.ok()?
+            else {
+                return None;
+            };
+            if value.record.id != id
+                || value.record.ids.get("musicbrainz") != Some(&group.target.as_ref()?.value)
+            {
+                return None;
+            }
+            reader.links(id, &["release"]).await.ok()?
+        }
+        result => result.ok()?,
+    };
+    let [edition] = editions.as_slice() else {
+        return None;
+    };
+    if edition.target.as_ref()?.scheme != "musicbrainz" || !resolve::title(&group.title, edition) {
+        return None;
+    }
+    let tracks = reader.edition(edition.entity_id?, true).await.ok()?;
+    let [track] = tracks.as_slice() else {
+        return None;
+    };
+    let target = track.target.as_ref()?;
+    (target.kind == "recording"
+        && target.scheme == "musicbrainz"
+        && track.medium == Some(1)
+        && track.position == Some(1)
+        && track.entity_id.is_some_and(|id| !id.is_nil())
+        && resolve::joint_credit(&parent.record, track))
+    .then(|| track.clone())
+}
+
 fn edition_year(link: &Link) -> Option<i32> {
     link.date.as_deref()?.get(..4)?.parse().ok()
 }
