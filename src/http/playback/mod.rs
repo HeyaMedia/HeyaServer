@@ -1004,12 +1004,13 @@ async fn player_on_title(
         return Ok(None);
     };
     // A session of a plain file names no title. Any title of the file matches.
-    let same: bool = sqlx::query_scalar(
+    let same: bool = sqlx::query_scalar(concat!(
         "SELECT CASE WHEN p.entity_id IS NULL
              THEN EXISTS (SELECT FROM entity_files l WHERE l.file_id=p.file_id AND l.entity_id=$2)
-             ELSE p.entity_id=$2 END
-         FROM playback_sessions p WHERE p.id=$1",
-    )
+             ELSE p.entity_id=$2 OR ",
+        crate::http::client::same_recording!("p.entity_id", "$2"),
+        " END FROM playback_sessions p WHERE p.id=$1"
+    ))
     .bind(id)
     .bind(item)
     .fetch_one(conn)

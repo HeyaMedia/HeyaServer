@@ -168,10 +168,10 @@ impl MusicDetail {
 pub(in crate::http) async fn preferred_file(
     pool: &PgPool,
     account: Uuid,
-    track: &super::Item,
+    track: Uuid,
     album: Option<Uuid>,
 ) -> sqlx::Result<Option<Uuid>> {
-    let Some(album) = album.or(track.parent_id) else {
+    let Some(album) = album else {
         return Ok(None);
     };
     sqlx::query_scalar(concat!(
@@ -182,7 +182,7 @@ pub(in crate::http) async fn preferred_file(
     ))
     .bind(account)
     .bind(album)
-    .bind(track.id)
+    .bind(track)
     .fetch_optional(pool)
     .await
 }

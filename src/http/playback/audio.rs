@@ -3,7 +3,7 @@
 use super::encoded;
 use super::*;
 use crate::http::{
-    client::{Item, audio_item, audio_label, preferred_file, reading::Chapter},
+    client::{Item, audio_item, audio_label, picked_file, preferred_file, reading::Chapter},
     profile::playback_queue,
 };
 
@@ -323,6 +323,8 @@ fn order_after(selection: &Selection, req: &AudioRequest) -> Option<AudioOrderRe
 
 struct Candidate {
     file_id: Uuid,
+    /// The track that holds the file: the song, or a copy of it that was picked.
+    owner: Uuid,
     source: Source,
     plan: Plan,
     pending: bool,
@@ -378,6 +380,7 @@ async fn consider(
     };
     Ok(Ok(Candidate {
         file_id,
+        owner: Uuid::nil(),
         source,
         plan,
         pending,
@@ -385,9 +388,26 @@ async fn consider(
     }))
 }
 
-/// The file to play. A track takes the file the listener chose while that file
-/// plays, and otherwise the best one, with the preferred edition first among
-/// the files that need the same conversion.
+/// The file that the listener asked for, if this device can play it.
+async fn asked(
+    pool: &PgPool,
+    session: &Session,
+    file_id: Uuid,
+    pending: bool,
+    profile: &Profile,
+) -> Option<Candidate> {
+    let found = consider(pool, session, file_id, pending, profile)
+        .await
+        .ok()?
+        .ok()?;
+    files::open(pool, &found.source.file).await.ok()?;
+    Some(found)
+}
+
+/// The file to play. A track takes the file chosen for the queued song, then the
+/// file the account picked for the song, while that file plays. Otherwise it
+/// takes its best own file, with the preferred edition first among the files
+/// that need the same conversion.
 async fn choose(
     pool: &PgPool,
     session: &Session,
@@ -410,24 +430,36 @@ async fn choose(
     .bind(file)
     .fetch_all(pool)
     .await?;
-    let mut preferred = None;
-    if ids.len() > 1 {
-        if let Some(at) = ids
+    // A file that fails is left out below, so that it cannot fail the request
+    // while another file can play.
+    let several = ids.len() > 1;
+    if several
+        && let Some(at) = ids
             .iter()
             .position(|row| Some(row.0) == selection.order.chosen)
-        {
-            // A chosen file that fails is left out, so that it cannot fail the
-            // request while another file can play.
-            let (file_id, pending) = ids.remove(at);
-            if let Ok(Ok(found)) = consider(pool, session, file_id, pending, profile).await
-                && files::open(pool, &found.source.file).await.is_ok()
-            {
-                return Ok(found);
-            }
+    {
+        let (file_id, pending) = ids.remove(at);
+        if let Some(mut found) = asked(pool, session, file_id, pending, profile).await {
+            found.owner = item;
+            return Ok(found);
         }
+    }
+    if selection.item.is_track()
+        && let Some(picked) = picked_file(pool, session.user, item).await?
+    {
+        ids.retain(|row| row.0 != picked.file_id);
+        if let Some(mut found) = asked(pool, session, picked.file_id, picked.pending, profile).await
+        {
+            found.owner = picked.track_id;
+            return Ok(found);
+        }
+    }
+    let mut preferred = None;
+    if several {
         let context = &selection.order.context;
         let album = context.id.filter(|_| context.kind == "album");
-        preferred = preferred_file(pool, session.user, &selection.item, album).await?;
+        let album = album.or(selection.item.parent());
+        preferred = preferred_file(pool, session.user, item, album).await?;
     }
     let mut best: Option<Candidate> = None;
     let mut reason = "missing_source";
@@ -439,6 +471,7 @@ async fn choose(
                 continue;
             }
         };
+        candidate.owner = item;
         candidate.preferred = preferred == Some(file_id);
         if best
             .as_ref()
@@ -662,10 +695,10 @@ async fn issue(
         );
     }
     let Selection {
-        id,
         item,
         order,
         chapter,
+        ..
     } = selection;
     let mut quality = AudioQuality::from_stream(candidate.stream(), &candidate.plan);
     let (mut loudness, mut gapless) = loudness::describe(
@@ -686,6 +719,7 @@ async fn issue(
             .await?;
     }
     let file_id = candidate.file_id;
+    let owner = candidate.owner;
     let prepared = prepare(pool, file_id, candidate.source, &req.profile).await?;
     let duration = chapter
         .as_ref()
@@ -707,8 +741,9 @@ async fn issue(
         .as_ref()
         .map_or(0, |c| c.start_ms)
         .saturating_add(position_ms);
+    // A session names the track that holds its file. Progress names the song.
     let scope = PlayScope::Audio {
-        item: id,
+        item: owner,
         start: chapter.as_ref().map(|chapter| chapter.start_ms),
         duration: chapter.as_ref().and_then(|chapter| chapter.duration_ms),
         next: order.neighbors(req.order.repeat).1,

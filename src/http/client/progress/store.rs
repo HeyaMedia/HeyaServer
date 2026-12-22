@@ -46,22 +46,29 @@ pub(super) async fn ticket(
     playback: Uuid,
     file: Uuid,
 ) -> Result<Ticket, ApiError> {
-    let ticket = sqlx::query_as::<_, Ticket>(
+    // The session names the track that holds the file, which is a copy of the
+    // song when the account picked one.
+    let ticket = sqlx::query_as::<_, Ticket>(concat!(
         "SELECT p.created_at AS issued,clock_timestamp() AS now,p.last_read_at IS NOT NULL AS delivered,
             p.last_observed_at,p.counted_at,p.listened_ms,p.part_start_ms,p.part_duration_ms,f.duration_ms,
             f.content_stamp=p.file_stamp AS matches_stamp,
             NOT EXISTS (SELECT FROM entity_files later JOIN library_files part ON part.id=later.file_id
-                JOIN library_paths next_root ON next_root.id=part.library_path_id AND next_root.library_id=i.library_id
-                WHERE later.entity_id=i.id AND later.part_number>link.part_number AND part.class='primary') AS last_part
-         FROM entities i JOIN entity_files link ON link.entity_id=i.id
+                JOIN library_paths next_root ON next_root.id=part.library_path_id AND next_root.library_id=t.library_id
+                WHERE later.entity_id=t.id AND later.part_number>link.part_number AND part.class='primary') AS last_part
+         FROM entities i JOIN playback_sessions p ON p.id=$4
+         JOIN entities t ON t.id=p.entity_id AND t.available
+         JOIN entity_files link ON link.entity_id=t.id AND link.file_id=p.file_id
          JOIN library_files f ON f.id=link.file_id
-         JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
-         JOIN playback_sessions p ON p.entity_id=i.id AND p.file_id=f.id
-         WHERE i.id=$3 AND p.id=$4 AND f.id=$5 AND p.account_id=$1 AND p.account_session_id=$2
+         JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=t.library_id
+         WHERE i.id=$3 AND (t.id=i.id OR i.kind='track' AND t.kind='track'
+             AND EXISTS (SELECT FROM library_access g WHERE g.library_id=t.library_id AND g.account_id=$1)
+             AND ",
+        crate::http::client::same_recording!("i.id", "t.id"),
+        ") AND p.id=$4 AND f.id=$5 AND p.account_id=$1 AND p.account_session_id=$2
            AND p.expires_at>clock_timestamp() AND f.class='primary'
            AND f.status='ok' AND f.probed_at IS NOT NULL
-         FOR SHARE OF f,link FOR NO KEY UPDATE OF p",
-    )
+         FOR SHARE OF f,link FOR NO KEY UPDATE OF p"
+    ))
     .bind(session.user)
     .bind(session.id)
     .bind(item)

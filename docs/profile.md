@@ -463,6 +463,7 @@ The account must have access to its library. A track accepts one file.
 The server returns `400` with `invalid_input` when a file breaks a rule.
 
 The server keeps the choice with the queued track. Queue responses omit it.
+It wins over the [file picked for the song](client.md#song-files).
 
 - `replace` discards earlier choices.
 - `insert_next` clears the choice of each item it names, unless `files` gives a new one.

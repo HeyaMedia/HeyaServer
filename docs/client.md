@@ -211,13 +211,43 @@ To play an edition, send its `file_id` values as `files` in a [queue operation](
 Then play each track with `context` set to `queue`.
 
 The server plays a queued track from its chosen file.
-If that file is missing or cannot play, the server picks a file as if the listener had chosen none.
+If that file is missing or cannot play, the server picks a file as if the queue had chosen none.
+A chosen file in the queue wins over the [file picked for the song](#song-files).
 
-Without a chosen file, a track uses the edition with `preferred` set to true.
+Without a chosen or picked file, a track uses the edition with `preferred` set to true.
 A file that needs no audio conversion still wins over a preferred file that needs one.
 A track that the preferred edition lacks uses the best file.
 
 Loudness and gapless data describe the file in `file_id`.
+
+#### Song files
+
+A song can have several files: different formats, album editions or libraries.
+Each account can pick the file that plays.
+
+| Route | Effect |
+| --- | --- |
+| `GET /v1/music/tracks/{id}/files` | List the files, the default and the pick |
+| `PUT /v1/music/tracks/{id}/file` | Pick a file with `{"file_id": "…"}`. Returns `204` |
+| `DELETE /v1/music/tracks/{id}/file` | Remove the pick. Returns `204` |
+
+The list holds the track's own files and the files of tracks with the same metadata match.
+It includes only libraries that the account can see.
+A track without a match lists only its own files.
+
+`default_file_id` is the file that plays without a pick. It is always one of the track's own files.
+`default_reason` is `only_file`, `preferred_edition` or `best_quality`.
+The default assumes a player that needs no audio conversion. A player with fewer formats can get another file.
+`chosen_file_id` is the pick, or null when there is none or its file is gone.
+
+A pick applies to every copy of the song.
+It applies to each later play, including queue, album, next-song, radio and mix playback.
+If the picked file is gone or cannot play, the server plays the default.
+`file_id` in the playback response names the file that plays.
+`item` and progress reports keep the requested track.
+
+An unknown or inaccessible track returns `404` with `not_found`.
+A file that is not in the list returns `400` with `invalid_input`.
 
 #### Audio quality
 

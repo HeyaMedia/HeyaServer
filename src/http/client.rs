@@ -26,8 +26,10 @@ pub(in crate::http) use display::audio_label;
 mod lyrics;
 mod music_artist;
 mod music_detail;
+mod music_files;
 mod waveform;
 pub(in crate::http) use music_detail::preferred_file;
+pub(in crate::http) use music_files::{picked_file, same_recording};
 mod music_people;
 mod recording;
 use aide::{
@@ -163,7 +165,7 @@ async fn profile(session: Session) -> Json<Profile> {
 }
 
 pub fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().merge(browse::routes()).merge(artwork::routes()).merge(music_people::routes())
+    ApiRouter::new().merge(browse::routes()).merge(artwork::routes()).merge(music_people::routes()).merge(music_files::routes())
         .api_route("/v1/sessions",post_with(login,|op|{
             use super::admin::errors;
             let op=errors::<400>(op,&["invalid_input"]);
@@ -449,6 +451,17 @@ pub(in crate::http) struct RecentlyAdded {
     pub(in crate::http) episode_number: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::http) episode_title: Option<String>,
+}
+
+impl Item {
+    pub(in crate::http) fn is_track(&self) -> bool {
+        self.kind == "track"
+    }
+
+    /// The album of a track, the season of an episode, and so on.
+    pub(in crate::http) fn parent(&self) -> Option<Uuid> {
+        self.parent_id
+    }
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
