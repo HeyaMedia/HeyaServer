@@ -189,7 +189,7 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/items/{id}",get_with(detail,|op|protected(op).id("item").tag("Library")
             .summary("Get an item, its metadata and playback sources").response::<200,Json<Detail>>()))
         .api_route("/v1/items/{id}/lyrics",get_with(lyrics::read,|op|protected(op).id("trackLyrics").tag("Playback")
-            .summary("Read scanned local lyrics for a granted track")
+            .summary("Read lyrics for a granted track: its own, else found online")
             .response::<200,Json<Vec<lyrics::LyricLine>>>().response::<409,Json<Problem>>().response::<422,Json<Problem>>()))
         .api_route("/v1/music/artists/{id}/catalog",get_with(music_artist::read,|op|protected(op).id("musicArtistCatalog").tag("Library")
             .summary("Match an artist's popular songs and releases to the library")

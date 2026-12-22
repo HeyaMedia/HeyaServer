@@ -284,6 +284,10 @@ impl Client {
     pub async fn credits(&self, request: &CreditRequest) -> Result<CreditPage> {
         get(self.http.post(self.url("catalog/credits")).json(request)).await
     }
+    /// Lyrics of one song. The service asks its provider when called.
+    pub async fn lyrics(&self, request: &LyricsRequest) -> Result<LyricsReply> {
+        get(self.http.post(self.url("lyrics")).json(request)).await
+    }
     pub async fn batch(&self, batch: &Batch) -> Result<Vec<BatchStatus>> {
         get(self.http.post(self.url("batch")).json(batch)).await
     }

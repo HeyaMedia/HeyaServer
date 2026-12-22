@@ -1,9 +1,13 @@
 //! Prefer a scanned LRC sidecar. Read embedded lyrics only when requested.
+//! A song with neither can get lyrics from online.
+mod online;
+
 use super::*;
 use crate::{
     keys::{Key, Scope},
     library::probe::{MAX_LYRICS as MAX_BYTES, embedded_lyrics},
 };
+use axum::response::IntoResponse;
 use tokio::io::AsyncReadExt;
 
 const MAX_LINES: usize = 4096;
@@ -42,10 +46,18 @@ pub(super) async fn available(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<U
         matched!(),
         ") OR EXISTS (SELECT ",
         stored!(),
-        "))",
+        // A song that can still be looked up counts, so that its lyrics can be opened.
+        ") OR EXISTS (SELECT FROM entities_details o WHERE o.entity_id=i.id
+                AND o.key='lyrics_lrclib_result' AND o.value IN ('found','instrumental'))
+           OR (EXISTS (SELECT FROM libraries_config c WHERE c.library_id=i.library_id
+                AND c.library_path_id IS NULL AND c.key='metadata_lookups' AND c.value='true')
+              AND NOT EXISTS (SELECT FROM entities_details o WHERE o.entity_id=i.id
+                AND o.key='lyrics_lrclib_result' AND o.value LIKE 'missing:%'
+                AND split_part(o.value,':',2)::bigint>extract(epoch FROM now())-$3)))",
     ))
     .bind(ids)
     .bind(MAX_BYTES as i64)
+    .bind(online::MISS_SECONDS)
     .fetch_all(pool)
     .await
 }
@@ -68,7 +80,11 @@ pub(super) async fn read(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
-) -> Result<Json<Vec<LyricLine>>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    // The header tells where the lines came from.
+    let from = |source: &'static str, lines: Vec<LyricLine>| {
+        ([("lyrics-source", source)], Json(lines)).into_response()
+    };
     let source = sqlx::query_as::<_, Source>(concat!(
         "SELECT source.* FROM entities i
          JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
@@ -88,7 +104,7 @@ pub(super) async fn read(
     .await?;
     let invalid = || ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_lyrics");
     let Some(source) = source else {
-        let raw: String = sqlx::query_scalar(concat!(
+        let raw: Option<String> = sqlx::query_scalar(concat!(
             "SELECT lyric.value FROM entities i
              JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
              JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$3
@@ -100,15 +116,19 @@ pub(super) async fn read(
         .bind(id)
         .bind(MAX_BYTES as i64)
         .bind(session.user)
-        .fetch_one(&pool)
+        .fetch_optional(&pool)
         .await?;
+        let Some(raw) = raw else {
+            let lines = online::read(&pool, session.user, id).await?;
+            return Ok(from("lrclib", lines));
+        };
         let value = Key::lookup(Scope::Entity, "lyrics")
             .and_then(|key| key.parse(&raw))
             .map_err(|_| invalid())?;
         return value
             .public_text()
             .and_then(parse)
-            .map(Json)
+            .map(|lines| from("catalog", lines))
             .ok_or_else(invalid);
     };
     let reader = files::open(&pool, &source.file).await?;
@@ -119,7 +139,9 @@ pub(super) async fn read(
             .await
             .map_err(ApiError::unavailable)?
             .ok_or_else(invalid)?;
-        return parse(&text).map(Json).ok_or_else(invalid);
+        return parse(&text)
+            .map(|lines| from("embedded", lines))
+            .ok_or_else(invalid);
     }
     let mut data = String::new();
     reader
@@ -130,7 +152,9 @@ pub(super) async fn read(
     if data.len() as u64 != len || data.len() > MAX_BYTES || data.contains('\0') {
         return Err(invalid());
     }
-    parse(&data).map(Json).ok_or_else(invalid)
+    parse(&data)
+        .map(|lines| from("sidecar", lines))
+        .ok_or_else(invalid)
 }
 
 fn timestamp(tag: &str) -> Option<i64> {

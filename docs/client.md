@@ -44,7 +44,7 @@ Keep passwords and tokens out of command arguments and logs.
 | `GET /v1/items?flat=true` | Pages through all accessible levels and includes compact source information for videos and books. |
 | `GET /v1/items/{id}` | Returns an item, its sources, shared metadata, and local edits. |
 | `GET /v1/items/{id}/artwork/{role}` | Returns a sized, authenticated [WebP preview](artwork.md). |
-| `GET /v1/items/{id}/lyrics` | Reads local lyrics for a granted track with `has_lyrics: true`. |
+| `GET /v1/items/{id}/lyrics` | Reads lyrics for a granted track with `has_lyrics: true`. |
 | `GET /v1/items/{id}/chapters` | Lists available audiobook chapters in playback order, with this account's progress. |
 | `PUT /v1/items/{id}/watched` | Set completion or clear progress on a video, audiobook, or audiobook chapter. |
 | `PUT /v1/items/{id}/continue` | Hide an existing position from Continue with `{"hidden":true}`. Restore it with `{"hidden":false}`. |
@@ -89,6 +89,25 @@ Run a library scan. Heya accepts files up to 256 KiB and returns up to 4,096 lin
 Each line has `text` and `at_ms`. Plain lyrics have a null time.
 The server applies the LRC offset, expands repeated timestamps and orders the lines.
 After a file change, HTTP 409 indicates that the library needs another scan.
+
+### Lyrics from online
+
+A track without a sidecar, embedded or catalog lyrics can get lyrics from LRCLIB.
+The library's metadata lookup setting must be on. The server asks only when a client requests the lyrics.
+The [metadata service](../../metadata/docs/api.md#song-lyrics) matches the artist, title, album and length from the file's tags.
+The server saves the text on the track. It never writes to a library folder. Local lyrics always win.
+
+The `lyrics-source` response header is `sidecar`, `embedded`, `catalog` or `lrclib`.
+
+| Answer | Meaning |
+| --- | --- |
+| Lines | Lyrics. An instrumental is one line, `Instrumental`, without a time. |
+| `[]` | No record matches. The server asks again after seven days. |
+| 503 `lyrics_pending` | The lookup is still running. Request the lyrics again. |
+| 503 `lyrics_unavailable` | The metadata service or the provider did not answer. |
+
+One request waits at most four seconds for the lookup.
+`has_lyrics` is also `true` for a track that the server can still look up.
 
 `poster`, `backdrop` and `logo` each hold a public HTTPS image URL, a relative artwork path or null.
 Fetch a public URL without credentials.
