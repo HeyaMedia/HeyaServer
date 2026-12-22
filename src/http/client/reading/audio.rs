@@ -184,6 +184,11 @@ impl Audio {
         } else if let Some(index) = current {
             let relative = self.relative(index, position);
             started = i64::from(relative > 0);
+            // A book has one position, so the chapters before it are played.
+            for chapter in &mut self.chapters[..index] {
+                chapter.finished = true;
+                chapter.progress_fraction = Some(1.0);
+            }
             let chapter = &mut self.chapters[index];
             chapter.resume_position = relative;
             chapter.progress_fraction = if relative > 0 {
@@ -212,7 +217,7 @@ impl Audio {
             watched: if finished {
                 self.chapters.len() as i64
             } else {
-                0
+                current.unwrap_or(0) as i64
             },
             started,
             fraction,

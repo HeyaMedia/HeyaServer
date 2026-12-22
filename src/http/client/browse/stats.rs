@@ -16,6 +16,28 @@ pub(super) struct StatsQuery {
     /// Minutes the reader's clock is ahead of UTC. Days and hours follow it.
     #[serde(default)]
     utc_offset: i32,
+    /// Only this kind of title.
+    group: Option<StatsGroup>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum StatsGroup {
+    Music,
+    Movies,
+    Tv,
+    Audiobooks,
+}
+
+impl StatsGroup {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Music => "track",
+            Self::Movies => "movie",
+            Self::Tv => "episode",
+            Self::Audiobooks => "audiobook",
+        }
+    }
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
@@ -66,6 +88,7 @@ struct StatsLabel {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "PlayStats")]
 pub(super) struct Stats {
     /// The first play on record.
     since: Option<DateTime<Utc>>,
@@ -79,12 +102,11 @@ pub(super) struct Stats {
     /// Days in a row with something played, up to today or yesterday.
     streak: usize,
     longest_streak: usize,
-    /// The titles in `top`.
-    items: Vec<Item>,
 }
 
 /// Plays of what the account can still see, on the reader's clock.
-/// $1 is the account, $2 its offset, $3 the first instant or NULL.
+/// $1 is the account, $2 its offset, $3 the first instant or NULL,
+/// $4 the kind of title or NULL.
 macro_rules! plays {
     ($rest:expr) => {
         concat!(
@@ -96,6 +118,7 @@ macro_rules! plays {
                 JOIN library_access a ON a.library_id=i.library_id AND a.account_id=e.account_id
                 JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
                 WHERE e.account_id=$1 AND i.available AND ($3::timestamptz IS NULL OR e.started_at>=$3)
+                    AND ($4::text IS NULL OR i.kind=$4)
              ) ",
             $rest
         )
@@ -148,6 +171,7 @@ pub(super) async fn read(
         "month"
     };
 
+    let kind = query.group.map(StatsGroup::kind);
     let since = sqlx::query_scalar("SELECT min(started_at) FROM play_events WHERE account_id=$1")
         .bind(user)
         .fetch_one(&pool);
@@ -157,21 +181,23 @@ pub(super) async fn read(
             count(DISTINCT entity_id) FILTER (WHERE now) AS titles,
             count(*) FILTER (WHERE completed AND NOT now) AS previous_plays,
             coalesce(sum(played_ms) FILTER (WHERE NOT now),0)::bigint AS previous_ms
-         FROM (SELECT *,$4::timestamptz IS NULL OR started_at>=$4 AS now FROM plays) p
+         FROM (SELECT *,$5::timestamptz IS NULL OR started_at>=$5 AS now FROM plays) p
          GROUP BY 1 ORDER BY 1"
     ))
     .bind(user)
     .bind(offset)
     .bind(earlier)
+    .bind(kind)
     .bind(start)
     .fetch_all(&pool);
     let spans = sqlx::query_as(plays!(
-        "SELECT date_trunc($4,local)::date AS date,\"group\",sum(played_ms)::bigint AS played_ms
+        "SELECT date_trunc($5,local)::date AS date,\"group\",sum(played_ms)::bigint AS played_ms
          FROM plays GROUP BY 1,2 ORDER BY 1,2"
     ))
     .bind(user)
     .bind(offset)
     .bind(start)
+    .bind(kind)
     .bind(span)
     .fetch_all(&pool);
     let hours = sqlx::query_as(plays!(
@@ -181,6 +207,7 @@ pub(super) async fn read(
     .bind(user)
     .bind(offset)
     .bind(start)
+    .bind(kind)
     .fetch_all(&pool);
     let top = sqlx::query_as(plays!(
         "SELECT kind,id,plays,played_ms FROM (
@@ -194,11 +221,12 @@ pub(super) async fn read(
                 ) t(kind,id)
                 WHERE t.kind IS NOT NULL AND t.id IS NOT NULL GROUP BY 1,2
             ) counted WHERE plays>0 OR played_ms>=60000
-         ) ranked WHERE place<=$4 ORDER BY kind,place"
+         ) ranked WHERE place<=$5 ORDER BY kind,place"
     ))
     .bind(user)
     .bind(offset)
     .bind(start)
+    .bind(kind)
     .bind(TOP)
     .fetch_all(&pool);
     let labels = sqlx::query_as(plays!(
@@ -211,7 +239,7 @@ pub(super) async fn read(
          ), found AS (
             SELECT 'style' AS kind,split_part(style.name,'---',-1) AS name,sum(played_ms)::float8 AS value
             FROM sounds CROSS JOIN LATERAL (SELECT name FROM unnest(styles,style_scores) AS s(name,score)
-                WHERE score>=$4 ORDER BY score DESC LIMIT 3) style GROUP BY 2
+                WHERE score>=$5 ORDER BY score DESC LIMIT 3) style GROUP BY 2
             UNION ALL
             SELECT 'mood',tag.name,sum(tag.score*played_ms)::float8/sum(played_ms)
             FROM sounds CROSS JOIN LATERAL unnest(tags,tag_scores) AS tag(name,score) GROUP BY 2
@@ -229,11 +257,12 @@ pub(super) async fn read(
          )
          SELECT kind,name,value FROM (
             SELECT *,row_number() OVER (PARTITION BY kind ORDER BY value DESC,name) AS place FROM found WHERE value>0
-         ) ranked WHERE place<=$5 ORDER BY kind,place"
+         ) ranked WHERE place<=$6 ORDER BY kind,place"
     ))
     .bind(user)
     .bind(offset)
     .bind(start)
+    .bind(kind)
     .bind(MIN_STYLE)
     .bind(TOP)
     .fetch_all(&pool);
@@ -241,19 +270,11 @@ pub(super) async fn read(
         .bind(user)
         .bind(offset)
         .bind(None::<DateTime<Utc>>)
+        .bind(kind)
         .fetch_all(&pool);
     let (since, totals, spans, hours) = tokio::try_join!(since, totals, spans, hours)?;
-    let (mut top, labels, days): (Vec<StatsTop>, _, Vec<NaiveDate>) =
-        tokio::try_join!(top, labels, days)?;
+    let (top, labels, days): (_, _, Vec<NaiveDate>) = tokio::try_join!(top, labels, days)?;
 
-    let mut items: Vec<Item> = sqlx::query_as(visible!("AND i.id=ANY($2)"))
-        .bind(user)
-        .bind(top.iter().map(|row| row.id).collect::<Vec<_>>())
-        .fetch_all(&pool)
-        .await?;
-    display::decorate(&pool, user, &mut items, false).await?;
-    let known: HashSet<_> = items.iter().map(|item| item.id).collect();
-    top.retain(|row| known.contains(&row.id));
     let (streak, longest_streak) = streaks(&days.into_iter().collect(), today);
     Ok(Json(Stats {
         since,
@@ -265,7 +286,6 @@ pub(super) async fn read(
         labels,
         streak,
         longest_streak,
-        items,
     }))
 }
 

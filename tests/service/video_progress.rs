@@ -314,14 +314,11 @@ async fn plays(db: &PgPool, api: &Api<'_>, film: Uuid) {
             .iter()
             .any(|row| row["id"] == json!(film))
     );
-    assert!(
-        stats["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["id"] == json!(film))
-    );
     assert_eq!(api.get("/v1/profile/stats").await["span"], "month");
+    assert_eq!(
+        api.get("/v1/profile/stats?group=music").await["totals"],
+        json!([])
+    );
     api.request(Method::GET, "/v1/profile/stats?days=0", None, 400)
         .await;
 }

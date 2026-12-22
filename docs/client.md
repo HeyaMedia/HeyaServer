@@ -347,7 +347,7 @@ Standalone chapters use their file IDs. Embedded chapters use stable IDs derived
 Use the audiobook ID in the progress path and send the chapter ID in the body.
 For example, send `{"chapter_id":"<UUID>","unit":"ms","position":14000,"finished":false}`.
 Send `observed_at` on delayed observations and keep it when retrying.
-The server saves the file offset and uses it to find the position after chapter boundaries change.
+The server keeps the chapter and the position in it. When a chapter becomes shorter, the position moves to its end.
 Older clients can omit the chapter ID to send a book-wide offset or mark the book complete.
 
 Browse, item detail, and progress responses include `next` when the audiobook has a playable chapter.
@@ -355,6 +355,7 @@ Its fields include `id`, `file_id`, `kind: "chapter"`, `title`, `position`, `uni
 Add `next.start_ms` and `next.position` to seek within the selected file.
 At the audiobook level, `position` uses the full chapter sequence.
 `total_count` counts available chapters. `watched_count` counts finished chapters.
+An audiobook has one saved position. The chapters before it are finished.
 `started_count` counts unfinished chapters with a saved position past the start.
 `progress_fraction` measures played duration across chapters when durations are known.
 The server advances from a finished chapter to the next unfinished one in sequence.

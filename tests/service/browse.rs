@@ -365,6 +365,10 @@ async fn credits_and_progress(
         json!({WEEKEND:{"name":"Weekend","items":[film,artist]}}),
     )
     .await;
+    // A card names its list as the profile does, so a client can match them.
+    let cards = page(api, "?view=lists").await["lists"].take();
+    let ids: Vec<_> = rows(&cards).iter().map(|card| card["id"].clone()).collect();
+    assert_eq!(ids, [Value::Null, json!(WEEKEND)]);
     let ordered = page(api, &format!("?view=saved&list={WEEKEND}")).await;
     assert_eq!(
         rows(&ordered["shelves"]["results"])

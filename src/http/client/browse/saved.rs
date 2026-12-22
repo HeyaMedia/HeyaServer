@@ -213,6 +213,7 @@ impl Page {
         f: &Browse,
     ) -> Result<(), ApiError> {
         let limit = f.limit.unwrap_or(60).clamp(1, 100);
+        // Cards carry the ID that the profile uses for the same list.
         // Keep empty lists. Page owned lists before looking up their visible members.
         let rows: Vec<(Option<String>, String, i64, Option<Uuid>, i64)> = sqlx::query_as(
             concat!("WITH directory AS (
@@ -223,7 +224,7 @@ impl Page {
                 SELECT *,count(*) OVER () AS total FROM directory
                 ORDER BY id IS NOT NULL,lower(name),id LIMIT $3 OFFSET $4
             )
-            SELECT c.id::text,c.name,m.n,m.cover,c.total FROM cards c
+            SELECT 'list-'||c.id,c.name,m.n,m.cover,c.total FROM cards c
             CROSS JOIN LATERAL (
                 SELECT count(*) n,(array_agg(b.id ORDER BY a.position,", effective_year!("b"), " DESC NULLS LAST,b.id DESC))[1] AS cover
                 FROM (
