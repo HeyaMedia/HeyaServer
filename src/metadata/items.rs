@@ -12,6 +12,7 @@ use heya_metadata_client::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use uuid::Uuid;
 
 fn fingerprint(input: &Discovery) -> Result<String> {
@@ -241,6 +242,9 @@ pub(crate) async fn pin(conn: &mut PgConnection, id: Uuid, provider: Uuid) -> sq
     .await?;
     Ok(result.rows_affected() != 0)
 }
+
+/// Songs, albums, artists or series whose lookups run at once.
+const LOOKUPS: usize = 10;
 
 // Two minutes. Credits and release cuts differ by less.
 const RUNTIME_TOLERANCE_MS: i64 = 120_000;
@@ -567,8 +571,6 @@ pub(super) async fn submit(
     client: &Client,
     cache: &mut hierarchy::EditionCache,
 ) -> Result<(usize, usize)> {
-    let mut submitted = 0;
-    let mut finished = 0;
     let mut due = Job::due(pool, &["pending"], 32).await?;
     let (in_flight, tracks): (i64, i64) = sqlx::query_as(
         "SELECT count(*),count(*) FILTER(WHERE kind='track') FROM (
@@ -581,160 +583,198 @@ pub(super) async fn submit(
     // many and can be slow, so they leave room for everything else.
     let parents = (32 - due.len() as i64).min(98 - in_flight).max(0);
     let found = Job::due_in_lane(pool, &["queued"], parents, Lane::Parent).await?;
-    let songs = (parents - found.len() as i64).min(60 - tracks).max(0);
+    let songs = (98 - in_flight - found.len() as i64)
+        .min(60 - tracks)
+        .max(0);
     due.extend(found);
     due.extend(Job::due_in_lane(pool, &["queued"], songs, Lane::Track).await?);
-    for mut job in due {
-        if job.match_state == "pending"
-            && let Some(receipt) = job.lookup_request_key
-        {
+    // The service refuses further lookups for now, so no group asks again.
+    let stop = AtomicBool::new(false);
+    let submitted = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+    let runs = work::families(pool, due, |job| job.id)
+        .await?
+        .into_iter()
+        .map(|group| {
+            let mut cache = cache.fork();
+            let (stop, submitted, finished) = (&stop, &submitted, &finished);
+            async move {
+                for job in group {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let step = submit_one(pool, client, &mut cache, job).await?;
+                    submitted.fetch_add(step.submitted, Ordering::Relaxed);
+                    finished.fetch_add(step.finished, Ordering::Relaxed);
+                    stop.fetch_or(step.stop, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        })
+        .collect();
+    work::run_groups(runs, LOOKUPS).await?;
+    Ok((submitted.into_inner(), finished.into_inner()))
+}
+
+#[derive(Default)]
+struct Step {
+    submitted: usize,
+    finished: usize,
+    stop: bool,
+}
+
+async fn submit_one(
+    pool: &PgPool,
+    client: &Client,
+    cache: &mut hierarchy::EditionCache,
+    mut job: Job,
+) -> Result<Step> {
+    let mut step = Step::default();
+    if job.match_state == "pending"
+        && let Some(receipt) = job.lookup_request_key
+    {
+        match client.lookup_status(receipt).await {
+            Ok(result) if result.request_id == receipt => {
+                let complete = !matches!(result.state, LookupState::Pending);
+                outcome(pool, client, &job, &result, cache).await?;
+                step.finished += usize::from(complete);
+            }
+            Ok(_) => work::failure(pool, &job, "invalid_response", false).await?,
+            Err(Error::Service {
+                status: 404 | 410, ..
+            }) => restart(pool, &job, "request_expired").await?,
+            Err(error) => {
+                work::failure(pool, &job, work::code(&error), work::transient(&error)).await?
+            }
+        }
+        return Ok(step);
+    }
+    let Some(mut evidence) =
+        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
+    else {
+        terminal(pool, &job, "no_match", Some("missing_lookup_evidence")).await?;
+        return Ok(step);
+    };
+    let selection = match choice(&job) {
+        Some(("entity", id)) => {
+            // A record that is only named by another one, such as a
+            // credited artist, can be selected once it has been read.
+            match client.record(id, None, None).await {
+                Ok(Read::Pending(_)) => {
+                    work::failure(pool, &job, "record_pending", true).await?;
+                    return Ok(step);
+                }
+                Ok(Read::Found { value, .. }) => {
+                    // A store release can be the record of an album.
+                    if evidence.kind == "release_group"
+                        && matches!(value.record.detail, Detail::Release(_))
+                    {
+                        evidence.kind = "release".into();
+                    }
+                }
+                _ => {}
+            }
+            Some((id, false))
+        }
+        Some(("select", id)) => {
+            let Some(receipt) = job.lookup_request_key else {
+                terminal(pool, &job, "needs_review", Some("request_expired")).await?;
+                return Ok(step);
+            };
             match client.lookup_status(receipt).await {
                 Ok(result) if result.request_id == receipt => {
-                    let complete = !matches!(result.state, LookupState::Pending);
-                    outcome(pool, client, &job, &result, cache).await?;
-                    finished += usize::from(complete);
+                    match candidate(&result, id, &evidence.kind) {
+                        Some(hit) => Some((id, hit.candidate.is_some())),
+                        None => {
+                            terminal(pool, &job, "needs_review", Some("candidate_not_found"))
+                                .await?;
+                            return Ok(step);
+                        }
+                    }
                 }
-                Ok(_) => work::failure(pool, &job, "invalid_response", false).await?,
+                Ok(_) => {
+                    work::failure(pool, &job, "invalid_response", false).await?;
+                    return Ok(step);
+                }
                 Err(Error::Service {
                     status: 404 | 410, ..
-                }) => restart(pool, &job, "request_expired").await?,
-                Err(error) => {
-                    work::failure(pool, &job, work::code(&error), work::transient(&error)).await?
-                }
-            }
-            continue;
-        }
-        let Some(mut evidence) =
-            evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
-        else {
-            terminal(pool, &job, "no_match", Some("missing_lookup_evidence")).await?;
-            continue;
-        };
-        let selection = match choice(&job) {
-            Some(("entity", id)) => {
-                // A record that is only named by another one, such as a
-                // credited artist, can be selected once it has been read.
-                match client.record(id, None, None).await {
-                    Ok(Read::Pending(_)) => {
-                        work::failure(pool, &job, "record_pending", true).await?;
-                        continue;
-                    }
-                    Ok(Read::Found { value, .. }) => {
-                        // A store release can be the record of an album.
-                        if evidence.kind == "release_group"
-                            && matches!(value.record.detail, Detail::Release(_))
-                        {
-                            evidence.kind = "release".into();
-                        }
-                    }
-                    _ => {}
-                }
-                Some((id, false))
-            }
-            Some(("select", id)) => {
-                let Some(receipt) = job.lookup_request_key else {
+                }) => {
                     terminal(pool, &job, "needs_review", Some("request_expired")).await?;
-                    continue;
-                };
-                match client.lookup_status(receipt).await {
-                    Ok(result) if result.request_id == receipt => {
-                        match candidate(&result, id, &evidence.kind) {
-                            Some(hit) => Some((id, hit.candidate.is_some())),
-                            None => {
-                                terminal(pool, &job, "needs_review", Some("candidate_not_found"))
-                                    .await?;
-                                continue;
-                            }
-                        }
-                    }
-                    Ok(_) => {
-                        work::failure(pool, &job, "invalid_response", false).await?;
-                        continue;
-                    }
-                    Err(Error::Service {
-                        status: 404 | 410, ..
-                    }) => {
-                        terminal(pool, &job, "needs_review", Some("request_expired")).await?;
-                        continue;
-                    }
-                    Err(error) => {
-                        work::failure(pool, &job, work::code(&error), work::transient(&error))
-                            .await?;
-                        continue;
-                    }
+                    return Ok(step);
+                }
+                Err(error) => {
+                    work::failure(pool, &job, work::code(&error), work::transient(&error)).await?;
+                    return Ok(step);
                 }
             }
-            _ => None,
-        };
-        if choice(&job).is_none() && evidence.query.is_none() && evidence.ids.is_empty() {
-            terminal(pool, &job, "no_match", Some("missing_lookup_evidence")).await?;
-            continue;
         }
-        if choice(&job).is_none()
-            && evidence.kind == "recording"
-            && evidence.ids.contains_key("musicbrainz")
-        {
-            let edition: Option<String> = sqlx::query_scalar(
-                "SELECT min(d.value) FROM entities track
+        _ => None,
+    };
+    if choice(&job).is_none() && evidence.query.is_none() && evidence.ids.is_empty() {
+        terminal(pool, &job, "no_match", Some("missing_lookup_evidence")).await?;
+        return Ok(step);
+    }
+    if choice(&job).is_none()
+        && evidence.kind == "recording"
+        && evidence.ids.contains_key("musicbrainz")
+    {
+        let edition: Option<String> = sqlx::query_scalar(
+            "SELECT min(d.value) FROM entities track
                  JOIN entities_details d ON d.entity_id=track.parent_id
                  WHERE track.id=$1 AND d.key='musicbrainz_release' AND d.ordinal<$2
                  HAVING count(DISTINCT d.value)=1",
+        )
+        .bind(job.id)
+        .bind(super::writer::PROVIDER_ORDINAL)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(id) = edition.as_deref().and_then(evidence::tag_mbid) {
+            cache.prime_release(client, id).await;
+        }
+    }
+    let submission = if let Some(("fingerprint", file)) = choice(&job) {
+        let Some(request) = acoustic_input(pool, job.id, file, job.lookup_retry_key).await? else {
+            terminal(pool, &job, "failed", Some("fingerprint_unavailable")).await?;
+            return Ok(step);
+        };
+        client.lookup_fingerprint(&request).await
+    } else {
+        let request = input(&job, evidence, selection)?;
+        client.lookup(&request).await
+    };
+    step.submitted += 1;
+    match submission {
+        Ok(Submission::Pending(receipt)) => {
+            save_receipt(
+                pool,
+                &mut job,
+                receipt.id,
+                receipt.retry_after.as_secs_f64().clamp(120.0, 3600.0),
             )
-            .bind(job.id)
-            .bind(super::writer::PROVIDER_ORDINAL)
-            .fetch_optional(pool)
             .await?;
-            if let Some(id) = edition.as_deref().and_then(evidence::tag_mbid) {
-                cache.prime_release(client, id).await;
+        }
+        Ok(Submission::Complete(result)) if !result.request_id.is_nil() => {
+            if save_receipt(pool, &mut job, result.request_id, 0.0).await? {
+                outcome(pool, client, &job, &result, cache).await?;
+                step.finished += 1;
             }
         }
-        let submission = if let Some(("fingerprint", file)) = choice(&job) {
-            let Some(request) = acoustic_input(pool, job.id, file, job.lookup_retry_key).await?
-            else {
-                terminal(pool, &job, "failed", Some("fingerprint_unavailable")).await?;
-                continue;
+        Ok(Submission::Complete(_)) => work::failure(pool, &job, "invalid_response", false).await?,
+        Err(error) => {
+            let temporary = work::transient(&error);
+            // An admission limit applies to this client. A provider's
+            // rate_limited result on a receipt only backs off that item.
+            let code = match &error {
+                Error::Service { status: 429, .. } => "lookup_rate_limited",
+                _ => work::code(&error),
             };
-            client.lookup_fingerprint(&request).await
-        } else {
-            let request = input(&job, evidence, selection)?;
-            client.lookup(&request).await
-        };
-        submitted += 1;
-        match submission {
-            Ok(Submission::Pending(receipt)) => {
-                save_receipt(
-                    pool,
-                    &mut job,
-                    receipt.id,
-                    receipt.retry_after.as_secs_f64().clamp(120.0, 3600.0),
-                )
-                .await?;
-            }
-            Ok(Submission::Complete(result)) if !result.request_id.is_nil() => {
-                if save_receipt(pool, &mut job, result.request_id, 0.0).await? {
-                    outcome(pool, client, &job, &result, cache).await?;
-                    finished += 1;
-                }
-            }
-            Ok(Submission::Complete(_)) => {
-                work::failure(pool, &job, "invalid_response", false).await?
-            }
-            Err(error) => {
-                let temporary = work::transient(&error);
-                // An admission limit applies to this client. A provider's
-                // rate_limited result on a receipt only backs off that item.
-                let code = match &error {
-                    Error::Service { status: 429, .. } => "lookup_rate_limited",
-                    _ => work::code(&error),
-                };
-                work::failure(pool, &job, code, temporary).await?;
-                if temporary {
-                    break;
-                }
+            work::failure(pool, &job, code, temporary).await?;
+            if temporary {
+                step.stop = true;
             }
         }
     }
-    Ok((submitted, finished))
+    Ok(step)
 }
 
 async fn save_receipt(pool: &PgPool, job: &mut Job, receipt: Uuid, delay: f64) -> Result<bool> {
@@ -754,18 +794,34 @@ async fn save_receipt(pool: &PgPool, job: &mut Job, receipt: Uuid, delay: f64) -
 pub(super) async fn completed(
     pool: &PgPool,
     client: &Client,
-    result: &LookupResult,
+    results: &[LookupResult],
     cache: &mut hierarchy::EditionCache,
 ) -> Result<usize> {
-    ensure!(
-        !result.request_id.is_nil() && !matches!(result.state, LookupState::Pending),
-        "invalid metadata completion"
-    );
-    let rows = Job::for_receipt(pool, result.request_id).await?;
-    for job in &rows {
-        outcome(pool, client, job, result, cache).await?;
+    let mut rows = Vec::new();
+    for result in results {
+        ensure!(
+            !result.request_id.is_nil() && !matches!(result.state, LookupState::Pending),
+            "invalid metadata completion"
+        );
+        let jobs = Job::for_receipt(pool, result.request_id).await?;
+        rows.extend(jobs.into_iter().map(|job| (job, result)));
     }
-    Ok(rows.len())
+    let count = rows.len();
+    let runs = work::families(pool, rows, |(job, _)| job.id)
+        .await?
+        .into_iter()
+        .map(|group| {
+            let mut cache = cache.fork();
+            async move {
+                for (job, result) in group {
+                    outcome(pool, client, &job, result, &mut cache).await?;
+                }
+                Ok(())
+            }
+        })
+        .collect();
+    work::run_groups(runs, LOOKUPS).await?;
+    Ok(count)
 }
 
 async fn outcome(

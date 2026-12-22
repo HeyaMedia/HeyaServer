@@ -39,6 +39,19 @@ impl EditionCache {
         self.clear_batch();
     }
 
+    /// A cache for jobs that run beside others, starting from the same batch.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            artists: VecDeque::new(),
+            releases: self.releases.clone(),
+            batch: self.batch.clone(),
+            batch_language: self.batch_language.clone(),
+            pending: self.pending.clone(),
+            busy: self.busy.clone(),
+            deferred: self.deferred.clone(),
+        }
+    }
+
     pub(crate) fn clear_batch(&mut self) {
         self.batch = Default::default();
         self.batch_language = None;

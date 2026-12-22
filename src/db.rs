@@ -21,7 +21,7 @@ pub async fn connect() -> Result<PgPool> {
         .context("read HEYA_DATABASE_URL")?
         .options([("jit", "off")]);
     PgPoolOptions::new()
-        .max_connections(12)
+        .max_connections(32)
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await

@@ -417,6 +417,7 @@ async fn refresh_batch(
     cache: &mut hierarchy::EditionCache,
 ) -> Result<()> {
     let mut deferred = std::collections::VecDeque::new();
+    let mut ready = Vec::new();
     for job in jobs {
         if job.refresh_request_key.is_none()
             && heya_metadata_client::api::locale(job.language.as_deref())
@@ -425,9 +426,10 @@ async fn refresh_batch(
         {
             deferred.push_back(job);
         } else {
-            refresh_or_record(pool, client, &job, cache).await?;
+            ready.push(job);
         }
     }
+    refresh_side_by_side(pool, client, ready, cache).await?;
     // Large casts can fill the 4 MiB response with only a few series. Keep
     // one extra page in memory and never resubmit missing roots. Each pass
     // must consume at least one job, even for an oversized single record.
@@ -439,6 +441,7 @@ async fn refresh_batch(
             job.provider
                 .is_some_and(|id| smaller.batch.contains_key(&id))
         });
+        let mut ready = Vec::new();
         for job in chunk {
             if progress
                 && job
@@ -447,11 +450,37 @@ async fn refresh_batch(
             {
                 deferred.push_back(job);
             } else {
-                refresh_or_record(pool, client, &job, &mut smaller).await?;
+                ready.push(job);
             }
         }
+        refresh_side_by_side(pool, client, ready, &smaller).await?;
     }
     Ok(())
+}
+
+/// Songs, albums, artists or series that one lane reads at once.
+const LANE_WIDTH: usize = 3;
+
+async fn refresh_side_by_side(
+    pool: &PgPool,
+    client: &Client,
+    jobs: Vec<Job>,
+    cache: &hierarchy::EditionCache,
+) -> Result<()> {
+    let runs = work::families(pool, jobs, |job| job.id)
+        .await?
+        .into_iter()
+        .map(|group| {
+            let mut cache = cache.fork();
+            async move {
+                for job in group {
+                    refresh_or_record(pool, client, &job, &mut cache).await?;
+                }
+                Ok(())
+            }
+        })
+        .collect();
+    work::run_groups(runs, LANE_WIDTH).await
 }
 
 /// A record that the service refuses must not hold back the jobs behind it.

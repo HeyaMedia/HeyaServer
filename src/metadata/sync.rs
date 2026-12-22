@@ -244,9 +244,8 @@ async fn completions(
         }
         // Applying an event may read a record. Each effect is committed before the
         // cursor, and replay checks that the same receipt is still pending.
-        for event in page.completions {
-            count += items::completed(pool, client, &event.result, &mut state.editions).await?;
-        }
+        let results: Vec<_> = page.completions.into_iter().map(|e| e.result).collect();
+        count += items::completed(pool, client, &results, &mut state.editions).await?;
         let mut tx = pool.begin().await?;
         feed.advance(&mut tx, page.stream_id, page.next, page.head)
             .await?;
@@ -321,7 +320,14 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
     let mut delay = 2;
     loop {
         match tick(pool, &client, false, &mut state).await {
-            Ok(_) => delay = 2,
+            Ok(report) => {
+                delay = 2;
+                // More work is usually due right away.
+                if report.submitted > 0 || report.completed > 0 || report.reads >= 16 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            }
             Err(err) => {
                 tracing::warn!(error=%err,"metadata sync deferred");
                 delay = (delay * 2).min(300);

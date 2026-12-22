@@ -53,6 +53,8 @@ pub(crate) async fn document(key: &str) -> Result<Value> {
     .await?
 }
 
+// Writers share this lock until they commit their pointer. Collection takes it
+// alone, so that no written file is still waiting for its pointer.
 async fn lock(conn: &mut PgConnection) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(68423187, 1902)")
         .execute(conn)
@@ -60,9 +62,16 @@ async fn lock(conn: &mut PgConnection) -> sqlx::Result<()> {
     Ok(())
 }
 
+async fn share(conn: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(68423187, 1902)")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// The caller must commit the pointer using the same transaction.
 pub(super) async fn write(tx: &mut super::Tx<'_>, value: Value) -> Result<String> {
-    lock(tx).await?;
+    share(tx).await?;
     let key = Uuid::now_v7().simple().to_string();
     let path = path(&key);
     tokio::task::spawn_blocking(move || {

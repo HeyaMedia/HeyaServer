@@ -221,6 +221,69 @@ impl Job {
     }
 }
 
+/// Group items by series, in the order they first appear. One group runs in
+/// that order. Different groups can run side by side. A song, an album and an
+/// artist each form their own group.
+pub(super) async fn families<T>(
+    pool: &PgPool,
+    items: Vec<T>,
+    id: impl Fn(&T) -> Uuid,
+) -> sqlx::Result<Vec<Vec<T>>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = items.iter().map(&id).collect();
+    let roots: std::collections::HashMap<Uuid, Uuid> = sqlx::query_as(
+        "SELECT e.id,CASE WHEN e.kind IN ('track','album') THEN e.id
+             ELSE coalesce(g.id,p.id,e.id) END FROM entities e
+         LEFT JOIN entities p ON p.id=e.parent_id
+         LEFT JOIN entities g ON g.id=p.parent_id WHERE e.id=ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let mut slots = std::collections::HashMap::new();
+    let mut groups: Vec<Vec<T>> = Vec::new();
+    for item in items {
+        let own = id(&item);
+        let root = roots.get(&own).copied().unwrap_or(own);
+        let slot = *slots.entry(root).or_insert(groups.len());
+        if slot == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[slot].push(item);
+    }
+    Ok(groups)
+}
+
+/// Run every group to its end and report the first failure afterwards. Two
+/// groups can meet on a shared contributor or credit. The database then stops
+/// one of them, and its job stays due for the next tick.
+pub(super) async fn run_groups<F>(groups: Vec<F>, width: usize) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    use futures_util::StreamExt;
+    let mut running = futures_util::stream::iter(groups).buffer_unordered(width);
+    let mut failed = Ok(());
+    while let Some(result) = running.next().await {
+        let Err(error) = result else { continue };
+        let collided = error
+            .downcast_ref::<sqlx::Error>()
+            .and_then(|error| error.as_database_error())
+            .and_then(|error| error.code())
+            .is_some_and(|code| matches!(code.as_ref(), "23505" | "40001" | "40P01"));
+        if collided {
+            tracing::warn!(%error, "metadata job will be retried");
+        } else if failed.is_ok() {
+            failed = Err(error);
+        }
+    }
+    failed
+}
+
 pub(super) fn transient(err: &Error) -> bool {
     if matches!(err, Error::Service { code, .. } if matches!(code.as_str(),
         "provider_paused" | "invalid_response" | "invalid_parameters" | "operator_retry_required"
@@ -261,28 +324,42 @@ pub(super) async fn failure(
     }
     // The provider accepted no work. Preserve the error budget for actual
     // attempts and retry admission on the existing queue cooldown.
+    let refused = code == "lookup_rate_limited" && job.match_state == "queued";
     let busy = retryable
-        && code == "queue_full"
-        && job.match_state == "ready"
-        && job.refresh_request_key.is_none();
+        && (refused
+            || code == "queue_full"
+                && job.match_state == "ready"
+                && job.refresh_request_key.is_none());
     let retry = retryable && (busy || job.attempts < 6);
     let reason = if retryable && !retry {
         format!("retry_exhausted_{code}")
     } else {
         code.to_owned()
     };
-    let delay = if matches!(code, "queue_full" | "rate_limited" | "lookup_rate_limited") {
+    // A refused lookup pauses every queued one, and the service's queue drains
+    // within seconds.
+    let delay = if matches!(code, "queue_full" | "rate_limited") {
         300
     } else {
         30
     };
-    sqlx::query("UPDATE entity_metadata SET
+    sqlx::query(
+        "UPDATE entity_metadata SET
         match_state=CASE WHEN $2 OR match_state='ready' THEN match_state ELSE 'failed' END,
         last_error=CASE WHEN $2 AND last_error='catalog_stream_reset' THEN last_error ELSE $3 END,
         attempts=CASE WHEN $5 THEN attempts ELSE least(attempts,30)+1 END,
         refresh_request_key=CASE WHEN $2 THEN refresh_request_key END,
-        next_retry_at=CASE WHEN $2 THEN now()+make_interval(secs=>greatest($4,30*(1<<least(attempts,6)))) END
-        WHERE entity_id=$1")
-        .bind(job.id).bind(retry).bind(reason).bind(delay).bind(busy).execute(&mut *tx).await?;
+        next_retry_at=CASE WHEN $2 THEN now()+make_interval(secs=>CASE WHEN $6 THEN $4
+            ELSE greatest($4,30*(1<<least(attempts,6))) END) END
+        WHERE entity_id=$1",
+    )
+    .bind(job.id)
+    .bind(retry)
+    .bind(reason)
+    .bind(delay)
+    .bind(busy)
+    .bind(refused)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }
