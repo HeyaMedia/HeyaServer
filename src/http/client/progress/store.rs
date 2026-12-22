@@ -83,12 +83,41 @@ pub(super) struct Observation {
     pub record_played_at: bool,
 }
 
+/// The file to remember as the chosen edition. A part with one file offers no
+/// choice, so playing it keeps an edition that was chosen for another part.
+async fn edition(
+    tx: &mut PgConnection,
+    account: Uuid,
+    item: Uuid,
+    file: Uuid,
+) -> sqlx::Result<Option<Uuid>> {
+    let keep: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entity_progress p
+             JOIN entity_files chosen ON chosen.entity_id=p.entity_id AND chosen.file_id=p.preferred_file_id
+             JOIN entity_files played ON played.entity_id=p.entity_id AND played.file_id=$3
+             WHERE p.account_id=$1 AND p.entity_id=$2 AND chosen.part_number<>played.part_number
+               AND NOT EXISTS (SELECT FROM entity_files other JOIN library_files f ON f.id=other.file_id
+                   WHERE other.entity_id=p.entity_id AND other.part_number=played.part_number
+                     AND other.file_id<>played.file_id AND f.class='primary' AND f.status='ok'))",
+    )
+    .bind(account)
+    .bind(item)
+    .bind(file)
+    .fetch_one(tx)
+    .await?;
+    Ok((!keep).then_some(file))
+}
+
 pub(super) async fn persist(
     tx: &mut PgConnection,
     account: Uuid,
     item: Uuid,
     observation: Observation,
 ) -> sqlx::Result<()> {
+    let preferred = match observation.preferred_file {
+        Some(file) => edition(tx, account, item, file).await?,
+        None => None,
+    };
     let invalidate_undo: Option<bool> = sqlx::query_scalar(
         "WITH stamp AS (SELECT least(coalesce($6,clock_timestamp()),clock_timestamp()) AS observed)
          INSERT INTO entity_progress AS p(account_id,entity_id,position,position_unit,finished,
@@ -119,7 +148,7 @@ pub(super) async fn persist(
     .bind(item)
     .bind(observation.position)
     .bind(observation.finished)
-    .bind(observation.preferred_file)
+    .bind(preferred)
     .bind(observation.observed_at)
     .bind(observation.record_played_at)
     .fetch_optional(&mut *tx)

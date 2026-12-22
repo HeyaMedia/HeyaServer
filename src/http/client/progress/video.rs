@@ -24,6 +24,7 @@ async fn catalog(
             SELECT s.entity_id AS item_id,s.part_number,f.id AS file_id,f.duration_ms,
                 f.status='ok' AND f.probed_at IS NOT NULL AS available,
                 p.preferred_file_id=f.id AS preferred,
+                chosen.edition_label=s.edition_label AS same_edition,
                 coalesce(p.position_unknown,false) AS unknown_position
             FROM entities i JOIN entity_files s ON s.entity_id=i.id
             JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
@@ -31,11 +32,12 @@ async fn catalog(
             JOIN library_files f ON f.id=s.file_id
             JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=l.id
             LEFT JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=i.id
+            LEFT JOIN entity_files chosen ON chosen.entity_id=i.id AND chosen.file_id=p.preferred_file_id
             WHERE i.id=ANY($2) AND i.available AND f.class='primary'
         ), chosen AS (
             SELECT DISTINCT ON (item_id,part_number) * FROM candidates
             ORDER BY item_id,part_number,available DESC,(file_id=$3) DESC NULLS LAST,
-                preferred DESC NULLS LAST,file_id
+                preferred DESC NULLS LAST,same_edition DESC NULLS LAST,file_id
         )
         SELECT item_id,file_id,available,CASE WHEN available THEN duration_ms END AS duration_ms,unknown_position
         FROM chosen ORDER BY item_id,part_number",

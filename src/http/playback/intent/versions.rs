@@ -122,13 +122,16 @@ pub(super) async fn choose(
                 lower(reverse(split_part(reverse(f.path),'.',1))) AS extension,
                 f.status<>'missing' AS present,f.duration_ms,
                 EXISTS (SELECT FROM file_streams v WHERE v.file_id=f.id AND v.kind='video' AND v.hdr) AS hdr,
-                coalesce(p.preferred_file_id=f.id,false) AS saved
+                -- The other parts follow the edition of the saved one.
+                coalesce(p.preferred_file_id=f.id OR chosen.part_number<>link.part_number
+                    AND chosen.edition_label=link.edition_label,false) AS saved
          FROM entity_files link JOIN entities i ON i.id=link.entity_id
          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=i.library_id
          JOIN library_files f ON f.id=link.file_id
          JOIN library_paths path ON path.id=f.library_path_id AND path.library_id=i.library_id
          LEFT JOIN entity_progress p ON p.account_id=a.account_id AND p.entity_id=i.id
+         LEFT JOIN entity_files chosen ON chosen.entity_id=i.id AND chosen.file_id=p.preferred_file_id
          WHERE a.account_id=$1 AND i.id=$2 AND i.available AND f.class='primary'
          ORDER BY link.part_number,f.id",
     ).bind(user).bind(item).fetch_all(&mut *conn).await?;
