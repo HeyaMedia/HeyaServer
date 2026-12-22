@@ -304,8 +304,14 @@ impl Item {
             Layout::Series { anime: true } => "anime",
             Layout::Series { anime: false } => "tv",
             Layout::Track { .. } => "recording",
-            Layout::Album if self.details.contains_key("musicbrainz") => "release_group",
-            Layout::Album => "release",
+            Layout::Album
+                if !self.details.contains_key("musicbrainz")
+                    && (self.details.contains_key("musicbrainz_release")
+                        || self.details.contains_key("apple")) =>
+            {
+                "release"
+            }
+            Layout::Album => "release_group",
             _ => self.layout.kind(),
         };
         let mut ids = self.details.clone();
@@ -316,7 +322,15 @@ impl Item {
         }
         crate::metadata::scope_series_ids(kind, &mut ids);
         ids.retain(|_, value| value.len() <= 128);
-        if ids.is_empty() && matches!(self.layout, Layout::Album | Layout::Track { .. }) {
+        // A song waits for its album. An album without an ID needs its artist,
+        // because the title alone does not identify it.
+        if ids.is_empty()
+            && match self.layout {
+                Layout::Track { .. } => true,
+                Layout::Album => self.artist_hint.is_none(),
+                _ => false,
+            }
+        {
             return None;
         }
         let query = (ids.is_empty() && self.title.len() <= 256).then(|| self.title.clone());
