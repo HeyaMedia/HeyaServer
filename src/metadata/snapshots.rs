@@ -807,10 +807,16 @@ async fn publish(
             conflict = true;
             break;
         }
-        if !compatible
-            || conflict
-            || !super::storefront::agrees(pool, job.id, wanted, record).await?
+        let rejected_store =
+            compatible && !super::storefront::agrees(pool, job.id, wanted, record).await?;
+        if rejected_store
+            && job.provider.is_none()
+            && job.document_key.is_none()
+            && job.review_choice_key.is_none()
         {
+            return super::items::reject_storefront(pool, job).await;
+        }
+        if !compatible || conflict || rejected_store {
             work::failure(pool, job, "binding_conflict", false).await?;
             return Ok(());
         }

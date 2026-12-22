@@ -795,6 +795,13 @@ async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
     Ok(())
 }
 
+// Leave the rejected claim visible for review and let the existing parent
+// reconciliation try independent disc, slot, credit, duration and ISRC evidence.
+// A terminal miss also keeps the same bad tag out of the automatic queue.
+pub(super) async fn reject_storefront(pool: &PgPool, job: &Job) -> Result<()> {
+    terminal(pool, job, "no_match", Some("binding_conflict")).await
+}
+
 async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) -> Result<()> {
     let mut tx = pool.begin().await?;
     if job.lock(&mut tx).await? {
