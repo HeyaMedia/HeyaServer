@@ -42,7 +42,10 @@ async fn title(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "WITH chosen AS (
-            SELECT e.id, e.title, coalesce(o.value, $2, e.title) AS display,
+            SELECT e.id, e.title, coalesce(o.value,
+                   CASE WHEN e.kind='episode' AND $2::text ~* '^(episode|épisode|folge|episodio|エピソード|第)[[:space:]]*[0-9０-９]+[話集]?$'
+                          AND e.title !~* '^episode [0-9]+$' AND btrim(e.title)<>''
+                        THEN e.title ELSE $2 END, e.title) AS display,
                    coalesce(creator.display_title,parent.display_title) AS creator
             FROM entities e LEFT JOIN entity_overrides o ON o.entity_id=e.id AND o.key='title'
             LEFT JOIN entities parent ON parent.id=e.parent_id

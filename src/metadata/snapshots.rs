@@ -600,9 +600,41 @@ async fn defer(pool: &PgPool, job: &Job, receipt: Option<Uuid>, delay: Duration)
     Ok(())
 }
 
-// Some series lack a TVmaze link even though the other identifiers agree.
-// Resolve only a single public candidate. Never relax a conflicting claim or
-// use a title match to infer an identity. Publish the exact revision checked.
+// An NFO can carry the IMDb ID of an episode or a TVmaze spin-off.
+// Require both primary series IDs, a third ID, the title and the premiere
+// year before discounting a single conflicting secondary identifier.
+fn corroborated_series(
+    wanted: &Discovery,
+    record: &heya_metadata_client::api::Record,
+    conflict: &str,
+) -> bool {
+    let third = match conflict {
+        "tvmaze" => "imdb",
+        "imdb" => "tvmaze",
+        _ => return false,
+    };
+    matches!(wanted.kind.as_str(), "tv" | "anime")
+        && evidence::detail_kind(&record.detail) == wanted.kind
+        && ["tvdb", "tmdb", third].iter().all(|&key| {
+            wanted.ids.get(key).is_some_and(|id| {
+                let digits = if key == "imdb" {
+                    id.strip_prefix("tt").unwrap_or_default()
+                } else {
+                    id
+                };
+                digits.parse::<u64>().is_ok_and(|n| n > 0) && record.ids.get(key) == Some(id)
+            })
+        })
+        && wanted.year.is_some_and(|year| {
+            record.date.as_deref().and_then(|date| date.get(..4)) == Some(&year.to_string())
+        })
+        && wanted.query.as_deref().is_some_and(|title| {
+            !title.trim().is_empty()
+                && title.trim().to_lowercase() == record.title.trim().to_lowercase()
+        })
+}
+
+// Resolve only a single public candidate and publish the exact revision checked.
 pub(super) async fn confirm_series(
     pool: &PgPool,
     client: &Client,
@@ -639,7 +671,7 @@ pub(super) async fn confirm_series(
             .ids
             .iter()
             .all(|(key, local)| match record.ids.get(key) {
-                Some(remote) => remote == local,
+                Some(remote) => remote == local || corroborated_series(&wanted, record, key),
                 None => key == "tvmaze",
             })
     {
@@ -749,6 +781,9 @@ async fn publish(
             if value == other {
                 continue;
             }
+            if corroborated_series(wanted, record, key) {
+                continue;
+            }
             if key == "tmdb_order"
                 && kind == "episode"
                 && job.provider == Some(record.id)
@@ -761,7 +796,10 @@ async fn publish(
             conflict = true;
             break;
         }
-        if !compatible || conflict {
+        if !compatible
+            || conflict
+            || !super::storefront::agrees(pool, job.id, wanted, record).await?
+        {
             work::failure(pool, job, "binding_conflict", false).await?;
             return Ok(());
         }

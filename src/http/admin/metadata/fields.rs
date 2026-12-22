@@ -64,7 +64,7 @@ pub(super) async fn read(
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<ReviewFields>> {
     let sql = format!(
-        "{CATALOG}{REVIEW_QUEUE}
+        "{CATALOG}{REVIEW_ONE}{REVIEW_QUEUE}
          SELECT version,document_key,
                 ARRAY(SELECT key FROM entity_overrides WHERE entity_id=q.id ORDER BY key),
                 ARRAY(SELECT value FROM entity_overrides WHERE entity_id=q.id ORDER BY key)

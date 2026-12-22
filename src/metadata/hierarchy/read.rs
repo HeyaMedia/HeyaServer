@@ -410,9 +410,10 @@ pub(super) async fn scope(
     };
     let mut links = reader.links(parent.entity_id, relations).await?;
     if matches!(parent.kind.as_str(), "anime" | "tv")
-        && links
-            .iter()
-            .any(|link| link.relation == "season" && link.source.as_deref() == Some("thexem"))
+        && (parent.record.ids.contains_key("tvdb")
+            || links
+                .iter()
+                .any(|link| link.relation == "season" && link.source.as_deref() == Some("thexem")))
     {
         // Both pages must describe the same series revision. Only the series
         // exposes source numbering across the boundaries of individual seasons.

@@ -1,4 +1,5 @@
 //! Match typed local children against the verified links of their parent edition.
+mod aired;
 pub(crate) mod parts;
 mod read;
 mod resolve;
@@ -115,7 +116,14 @@ pub async fn backfill(
     retry_errors: bool,
 ) -> Result<u64> {
     let mut conn = pool.acquire().await?;
-    snapshots::queue_page(&mut conn, library, None, limit, retry_errors, false).await
+    let tagged = super::storefront::queue(&mut conn, None, library, limit).await?;
+    let remaining = limit - tagged as i64;
+    if remaining <= 0 {
+        return Ok(tagged);
+    }
+    let parents =
+        snapshots::queue_page(&mut conn, library, None, remaining, retry_errors, false).await?;
+    Ok(tagged + parents)
 }
 
 pub(super) async fn reconcile_series(pool: &PgPool, client: &Client, id: Uuid) -> Result<usize> {
@@ -320,6 +328,31 @@ pub(super) async fn prepare(
         Err(read::Error::Remote(err)) => return Err(err.into()),
         Err(read::Error::Changed) => bail!("metadata hierarchy revision changed"),
     };
+    // A season synthesized from TVDB placements must use the same evidence
+    // check as its series, even when only the season gets refreshed.
+    if matches!(
+        parent.record.detail,
+        Detail::Season(_) | Detail::AnimeSeason(_)
+    ) && parent.record.ids.contains_key("tvdb_order")
+    {
+        let series: Option<Uuid> = sqlx::query_scalar(
+            "SELECT s.id FROM entities p JOIN entities s ON s.id=p.parent_id
+             WHERE p.id=$1 AND p.available AND s.available AND s.kind='series'
+               AND s.library_id=p.library_id",
+        )
+        .bind(scope)
+        .fetch_optional(pool)
+        .await?;
+        return Ok(Prepared {
+            order: series.map(|series| SeriesOrder {
+                series,
+                language: parent.language,
+                links,
+                ranges: Vec::new(),
+            }),
+            ..Prepared::default()
+        });
+    }
     let ids: Vec<_> = children.iter().map(|child| child.id).collect();
     let facts: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT DISTINCT ON (entity_id,key) entity_id,key,value
@@ -459,7 +492,8 @@ pub(super) async fn prepare(
             if matches!(parent.kind.as_str(), "tv" | "anime")
                 && (!series.season_order.is_empty()
                     || links.iter().any(|link| {
-                        link.relation == "placement" && link.source.as_deref() == Some("thexem")
+                        link.relation == "placement"
+                            && matches!(link.source.as_deref(), Some("thexem" | "tvdb"))
                     })) =>
         {
             Some(SeriesOrder {
@@ -557,18 +591,37 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         ranges,
     }) = order
     {
-        let mapped = crate::library::place_episodes(tx, series, &links, &ranges).await?;
-        // A series can acquire a published split after a source season has
-        // already been matched. Retire only old, automatic hierarchy bindings.
-        let local_ids: Vec<_> = mapped.iter().map(|row| row.0).collect();
-        let provider_ids: Vec<_> = mapped.iter().map(|row| row.2).collect();
+        let mapped = if !ranges.is_empty()
+            || links.iter().any(|link| {
+                link.relation == "placement" && link.source.as_deref() == Some("thexem")
+            }) {
+            crate::library::place_episodes(tx, series, &links, &ranges).await?
+        } else {
+            Vec::new()
+        };
+        // Resolve identity after TheXEM has placed files in their final slots.
+        // A verified TVDB episode ID takes precedence over a positional stub.
+        let mut verified = Vec::new();
+        aired::extend(tx, series, &language, &links, &mut verified).await?;
+        let confirmed: BTreeSet<_> = verified.iter().map(|b| b.local_id).collect();
+        let mapped: Vec<_> = mapped
+            .into_iter()
+            .filter(|row| !confirmed.contains(&row.0))
+            .collect();
+        let (local_ids, provider_ids): (Vec<_>, Vec<_>) = mapped
+            .iter()
+            .map(|row| (row.0, row.2))
+            .chain(verified.iter().map(|b| (b.local_id, b.entity_id)))
+            .unzip();
+        bindings.extend(verified);
+        // Only supersede automatic bindings when a published split changes.
         let stale: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE entity_metadata m SET provider_entity_key=NULL,document_key=NULL,
                  match_state='no_match',refreshed_at=NULL,refresh_request_key=NULL,next_retry_at=NULL
              FROM unnest($1::uuid[],$2::uuid[]) x(id,provider)
              WHERE m.entity_id=x.id AND m.match_state='ready' AND m.provider_entity_key<>x.provider
                AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-               AND m.lookup_request_key IS NULL AND m.season_order IS NULL
+               AND m.lookup_request_key IS NULL AND m.refresh_request_key IS NULL AND m.season_order IS NULL
              RETURNING m.entity_id",
         ).bind(local_ids).bind(provider_ids).fetch_all(&mut **tx).await?;
         for id in stale {

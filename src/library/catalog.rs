@@ -183,6 +183,21 @@ async fn apply_batch(
             crate::metadata::enqueue_library(conn, requests).await?;
         }
         if entities_changed || links_changed {
+            let tracks: Vec<_> = plan
+                .0
+                .iter()
+                .filter(|(_, item)| item.layout.kind() == "track")
+                .map(|(key, _)| ids[key])
+                .collect();
+            if !tracks.is_empty() {
+                crate::metadata::queue_store_tags(
+                    conn,
+                    Some(&tracks),
+                    None,
+                    2 * tracks.len() as i64,
+                )
+                .await?;
+            }
             let scopes: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM entities WHERE id=ANY($1) AND available AND kind IN ('season','album')
                  UNION

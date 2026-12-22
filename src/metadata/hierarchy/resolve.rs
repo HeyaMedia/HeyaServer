@@ -121,6 +121,7 @@ fn episode(parent: &Parent, child: &Child, link: &Link) -> bool {
                         && (episode_words(&local) == episode_words(&other)
                             || joined_spelling(&local, &other)
                             || translated_title(&child.title, candidate)
+                            || translated_title(candidate, &child.title)
                             || arc_title(&child.title, &other)))
             })
 }
@@ -182,7 +183,15 @@ fn translated_title(local: &str, remote: &str) -> bool {
     else {
         return false;
     };
-    if translation.chars().any(|c| c.is_numeric()) || translation.split_whitespace().count() < 2 {
+    if original.trim().is_empty()
+        || translation.chars().any(|c| c.is_numeric())
+        || translation.split_whitespace().any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "special" | "part" | "pt" | "edition" | "cut" | "extended" | "uncut" | "version"
+            )
+        })
+    {
         return false;
     }
     let fold = |value: &str| {
@@ -194,7 +203,11 @@ fn translated_title(local: &str, remote: &str) -> bool {
             .replace('ū', "u")
     };
     let key = fold(local);
-    key.chars().count() >= 4 && (key == fold(original) || key == fold(translation))
+    // A single word can be the translated name. It cannot be discarded
+    // as a suffix because it might identify an edition or a numbered part.
+    key.chars().count() >= 4
+        && (key == fold(translation)
+            || (translation.split_whitespace().count() >= 2 && key == fold(original)))
 }
 
 pub(super) fn episode_title(value: &str) -> String {

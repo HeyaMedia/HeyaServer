@@ -111,6 +111,13 @@ pub(super) async fn load(
          WHERE e.id=$1 AND e.available",
     ).bind(id).fetch_optional(&mut *conn).await? else { return Ok(None); };
     let mut details = local_details(conn, id).await?;
+    if matches!(local.kind.as_str(), "artist" | "album" | "track")
+        && !["musicbrainz", "musicbrainz_release", "apple", "deezer"]
+            .iter()
+            .any(|key| details.contains_key(*key))
+    {
+        details.extend(super::storefront::claims(conn, id, &local.kind).await?);
+    }
     let kind = match (local.kind.as_str(), local.anime) {
         ("series", true) => "anime",
         ("series", false) => "tv",
@@ -118,7 +125,8 @@ pub(super) async fn load(
         ("episode", true) => "anime_episode",
         ("album", _)
             if !details.contains_key("musicbrainz")
-                && details.contains_key("musicbrainz_release") =>
+                && (details.contains_key("musicbrainz_release")
+                    || details.contains_key("apple")) =>
         {
             "release"
         }
@@ -132,7 +140,8 @@ pub(super) async fn load(
         "tv" => &["tmdb", "imdb", "tvdb", "tvmaze"],
         "anime" => &["tmdb", "imdb", "tvdb", "tvmaze", "anidb"],
         "episode" | "anime_episode" => &["imdb"],
-        "artist" | "recording" | "release_group" => &["musicbrainz", "apple"],
+        "artist" | "recording" => &["musicbrainz", "apple", "deezer"],
+        "release_group" => &["musicbrainz", "apple"],
         "release" => &["musicbrainz_release", "apple"],
         "book" | "audiobook" => &["isbn", "openlibrary", "asin"],
         _ => &[],

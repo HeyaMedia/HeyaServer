@@ -7,6 +7,7 @@ mod evidence;
 mod hierarchy;
 mod items;
 mod snapshots;
+mod storefront;
 mod sync;
 mod work;
 mod writer;
@@ -25,6 +26,7 @@ pub(crate) use hierarchy::queue as queue_hierarchy;
 pub(crate) use items::enqueue_library;
 pub(crate) use items::{retry_in, review_candidates, review_search, select_in, start_root};
 pub(crate) use snapshots::{Recheck, recheck};
+pub(crate) use storefront::queue as queue_store_tags;
 pub use sync::consume;
 pub(crate) use writer::set_title;
 

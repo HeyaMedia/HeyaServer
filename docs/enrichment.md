@@ -15,6 +15,11 @@ Movies, series, and artists can use a title search when no identifier is availab
 The year and artist help rank results. They do not prove identity.
 For music, the scanner distinguishes MusicBrainz recording identifiers from release-track identifiers.
 A release group identifies the album. A release identifies a specific edition.
+When MusicBrainz IDs are absent, Heya can use an unambiguous Apple Music or Deezer track ID from the file.
+The returned ID must match and the durations must agree within 2.5 seconds.
+When both sides have recording codes, the file must have a single matching ISRC. This also allows translated titles.
+Otherwise the title must match the catalog title or an alias.
+Apple Music album matches allow the store's ` - Single` and ` - EP` suffixes.
 Albums and tracks without identifiers wait for parent links.
 The server skips kinds outside the metadata client's supported list.
 
@@ -81,6 +86,8 @@ The worker preserves existing matches, pending lookups, selections, and local ed
 ### Series episode order
 
 A matched series can publish season ranges and TheXEM placements. Heya uses those boundaries to group available episodes while retaining each local episode ID, file link and playback history. Specials keep their own season. Conflicting placements and explicit local choices stay put.
+
+After applying season boundaries, Heya can match a translated episode by TVDB ID. The episode ID, season and number in the adjacent NFO must agree with one TVDB placement on the matched series. The same check applies when refreshing a season built from TVDB placements. Heya skips shared files, conflicting sidecars and IDs already in use in that library. An explicit title override wins. A generic provider label such as `Episode 4` leaves a descriptive local title visible.
 
 For example, the continuous episode 12 of *86 EIGHTY-SIX* becomes Season 2, Episode 1. Its scanner key still refers to the original file numbering. A rescan reuses that key.
 

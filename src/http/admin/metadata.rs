@@ -182,11 +182,13 @@ const CATALOG: &str = r#"
 
 // Keep the classification identical for the counts, displayed rows and the
 // optimistic concurrency check on a submitted decision.
+const REVIEW_ONE: &str = ", selected AS (SELECT *,false AS part_conflict FROM catalog)";
 const REVIEW_QUEUE: &str = r#",
     review_issues AS (
         SELECT DISTINCT ON (link.entity_id) link.entity_id, f.last_error AS issue, f.content_stamp
-        FROM library_files f JOIN entity_files link ON link.file_id=f.id AND link.library_id=$1
-        WHERE f.library_id=$1 AND f.status <> 'missing'
+        FROM library_files f JOIN entity_files link ON link.file_id=f.id AND link.library_id=f.library_id
+        WHERE f.library_id=coalesce($1,(SELECT library_id FROM entities WHERE id=$2))
+          AND f.status <> 'missing'
           AND f.last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
           AND ($2::uuid IS NULL OR link.entity_id=$2)
         ORDER BY link.entity_id, f.last_error, f.id
@@ -440,7 +442,7 @@ async fn decide(
         .fetch_optional(&mut *tx)
         .await?;
     let sql = format!(
-        "{CATALOG}, selected AS (SELECT *,false AS part_conflict FROM catalog){REVIEW_QUEUE}
+        "{CATALOG}{REVIEW_ONE}{REVIEW_QUEUE}
         SELECT fingerprint, state, number FROM review_queue WHERE version = $3"
     );
     let Some((fingerprint, state, number)) =
