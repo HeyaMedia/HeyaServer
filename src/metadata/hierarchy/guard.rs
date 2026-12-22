@@ -1,12 +1,12 @@
 //! An anime sidecar can name its TVDB episode. Providers number seasons
 //! differently, so a season number never outranks that ID.
-use super::{Link, Tx, Uuid, snapshots};
+use super::{Binding, Link, Tx, Uuid, snapshots};
 use anyhow::{Result, bail};
 use heya_metadata_client::{
     Client,
     api::{LinkQuery, Record},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PAGE_SIZE: i64 = 100;
 const MAX_PAGES: i64 = 100;
@@ -22,6 +22,10 @@ pub(super) struct Guard {
     series: Uuid,
     slots: BTreeMap<String, (i32, i32)>,
     episodes: BTreeMap<Uuid, Vec<String>>,
+    records: BTreeMap<String, Uuid>,
+    // The episodes of each provider season. Only a series refresh reads them.
+    seasons: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    language: String,
 }
 
 pub(super) struct Sidecars<'a> {
@@ -51,10 +55,56 @@ pub(in crate::metadata) async fn names(
     .await
 }
 
+async fn listed(client: &Client, season: Uuid, language: &str) -> Result<BTreeSet<Uuid>> {
+    let mut episodes = BTreeSet::new();
+    for page in 0..MAX_PAGES {
+        let response = client
+            .links(
+                season,
+                &LinkQuery {
+                    language: Some(language.to_owned()),
+                    relation: Some("episode".into()),
+                    offset: Some(page * PAGE_SIZE),
+                    limit: Some(PAGE_SIZE),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        episodes.extend(response.links.iter().filter_map(|link| link.entity_id));
+        if response.next.is_none() {
+            return Ok(episodes);
+        }
+    }
+    bail!("season has too many episodes")
+}
+
+/// True when a season record lists every bound episode of this season. TMDB
+/// can give it another number than the folder has.
+pub(in crate::metadata) async fn holds(
+    client: &Client,
+    pool: &sqlx::PgPool,
+    season: Uuid,
+    record: &Record,
+) -> Result<bool> {
+    let bound: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT m.provider_entity_key FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE e.parent_id=$1 AND e.available AND m.provider_entity_key IS NOT NULL",
+    )
+    .bind(season)
+    .fetch_all(pool)
+    .await?;
+    if bound.is_empty() {
+        return Ok(false);
+    }
+    let listed = listed(client, record.id, &record.language).await?;
+    Ok(bound.iter().all(|id| listed.contains(id)))
+}
+
 impl Guard {
-    pub(super) fn new(series: Uuid, links: &[Link]) -> Option<Self> {
+    pub(super) fn new(series: Uuid, language: &str, links: &[Link]) -> Option<Self> {
         let mut slots = BTreeMap::new();
         let mut episodes = BTreeMap::<Uuid, Vec<String>>::new();
+        let mut records = BTreeMap::new();
         for link in links {
             let Some(target) = link.target.as_ref().filter(|t| t.scheme == "tvdb") else {
                 continue;
@@ -73,12 +123,16 @@ impl Guard {
             slots.insert(target.value.clone(), (p.season, n));
             if let Some(id) = link.entity_id.filter(|id| !id.is_nil()) {
                 episodes.entry(id).or_default().push(target.value.clone());
+                records.insert(target.value.clone(), id);
             }
         }
         (!episodes.is_empty()).then_some(Self {
             series,
             slots,
             episodes,
+            records,
+            seasons: BTreeMap::new(),
+            language: language.to_owned(),
         })
     }
 
@@ -107,10 +161,195 @@ impl Guard {
                 .await?;
             links.extend(response.links);
             if response.next.is_none() {
-                return Ok(Self::new(series, &links));
+                return Ok(Self::new(series, &record.language, &links));
             }
         }
         bail!("series has too many episode placements")
+    }
+
+    pub(super) async fn read_seasons(&mut self, client: &Client, links: &[Link]) -> Result<()> {
+        for link in links {
+            if link.relation == "season"
+                && link.position.is_some_and(|n| n > 0)
+                && let Some(id) = link.entity_id.filter(|id| !id.is_nil())
+            {
+                let listed = listed(client, id, &self.language).await?;
+                self.seasons.insert(id, listed);
+            }
+        }
+        Ok(())
+    }
+
+    fn tvdb_seasons<'a>(&self, records: impl IntoIterator<Item = &'a Uuid>) -> BTreeSet<i32> {
+        records
+            .into_iter()
+            .filter_map(|id| self.episodes.get(id))
+            .flatten()
+            .filter_map(|tvdb| self.slots.get(tvdb))
+            .map(|slot| slot.0)
+            .collect()
+    }
+
+    /// One sidecar can name the first of several episodes in a file. Bind them
+    /// all only when the following TVDB episodes continue the same season.
+    pub(super) async fn count_on(&self, tx: &mut Tx<'_>) -> Result<Vec<Binding>> {
+        let rows: Vec<(Uuid, Uuid, String, i32, i32, String)> = sqlx::query_as(
+            "SELECT f.id,e.id,e.title,s.season_number,t.episode_number,d.value
+             FROM entities n JOIN tv_seasons s ON s.id=n.id AND s.season_number>0
+             JOIN entities e ON e.parent_id=n.id AND e.kind='episode' AND e.available
+             JOIN tv_episodes t ON t.id=e.id
+             JOIN entity_files ef ON ef.entity_id=e.id
+             JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status='ok'
+               AND NOT f.rescan_needed AND NOT f.inspection_pending
+             JOIN library_files x ON x.primary_file_id=f.id AND x.library_path_id=f.library_path_id
+               AND x.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
+               AND x.class='sidecar' AND x.status='ok' AND x.last_error IS NULL
+             JOIN library_files_details d ON d.file_id=x.id AND d.key='nfo_tvdb' AND d.ordinal=0
+             JOIN library_files_details k ON k.file_id=x.id AND k.key='nfo_kind' AND k.ordinal=0
+               AND k.value='episodedetails'
+             JOIN library_files_details ns ON ns.file_id=x.id AND ns.key='nfo_season'
+               AND ns.ordinal=0 AND ns.value=s.season_number::text
+             WHERE n.parent_id=$1
+             ORDER BY f.id,t.episode_number",
+        )
+        .bind(self.series)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut bindings = Vec::new();
+        for file in rows.chunk_by(|a, b| a.0 == b.0) {
+            let (_, _, _, season, first, tvdb) = &file[0];
+            if file.len() < 2 || self.slots.get(tvdb) != Some(&(*season, *first)) {
+                continue;
+            }
+            let found: Option<Vec<_>> = file
+                .iter()
+                .zip(*first..)
+                .map(|((_, local, title, _, number, _), expected)| {
+                    let mut at = self
+                        .slots
+                        .iter()
+                        .filter(|(_, slot)| **slot == (*season, expected));
+                    let (id, None) = (at.next()?, at.next()) else {
+                        return None;
+                    };
+                    (*number == expected).then(|| Binding {
+                        local_id: *local,
+                        title: title.clone(),
+                        entity_id: self.records.get(id.0).copied().unwrap_or_default(),
+                        language: self.language.clone(),
+                        confirms_artist: false,
+                        preview: Vec::new(),
+                    })
+                })
+                .collect();
+            let Some(found) = found.filter(|f| f.iter().all(|b| !b.entity_id.is_nil())) else {
+                continue;
+            };
+            let used: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+                     AND e.available JOIN entities n ON n.id=e.parent_id
+                     WHERE n.parent_id=$1 AND m.provider_entity_key=ANY($2) AND NOT e.id=ANY($3))",
+            )
+            .bind(self.series)
+            .bind(found.iter().map(|b| b.entity_id).collect::<Vec<_>>())
+            .bind(found.iter().map(|b| b.local_id).collect::<Vec<_>>())
+            .fetch_one(&mut **tx)
+            .await?;
+            if !used {
+                bindings.extend(found);
+            }
+        }
+        Ok(bindings)
+    }
+
+    /// A season follows its bound episodes. Release an automatic season match
+    /// that covers other TVDB seasons, and use the one season that lists them.
+    pub(super) async fn follow_episodes(&self, tx: &mut Tx<'_>) -> Result<()> {
+        if self.seasons.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(Uuid, String, Option<Uuid>, Vec<Uuid>)> = sqlx::query_as(
+            "SELECT n.id,n.title,m.provider_entity_key,
+                    array_agg(em.provider_entity_key) FILTER (WHERE em.provider_entity_key IS NOT NULL)
+             FROM entities n JOIN tv_seasons s ON s.id=n.id AND s.season_number>0
+             JOIN entities e ON e.parent_id=n.id AND e.kind='episode' AND e.available
+             JOIN entity_metadata em ON em.entity_id=e.id
+             LEFT JOIN entity_metadata m ON m.entity_id=n.id
+             WHERE n.parent_id=$1 AND n.available
+             GROUP BY n.id,n.title,m.provider_entity_key
+             HAVING count(em.provider_entity_key)>0",
+        )
+        .bind(self.series)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut held: BTreeSet<Uuid> = rows.iter().filter_map(|row| row.2).collect();
+        let mut unmatched = Vec::new();
+        for (season, title, current, bound) in rows {
+            let Some(current) = current else {
+                unmatched.push((season, title, bound));
+                continue;
+            };
+            let Some(listed) = self.seasons.get(&current) else {
+                continue;
+            };
+            let (theirs, ours) = (self.tvdb_seasons(listed), self.tvdb_seasons(&bound));
+            if theirs.is_empty()
+                || ours.is_empty()
+                || !theirs.is_disjoint(&ours)
+                || bound.iter().any(|id| listed.contains(id))
+            {
+                continue;
+            }
+            let released = sqlx::query(
+                "UPDATE entity_metadata m SET provider_entity_key=NULL,document_key=NULL,
+                     match_state='no_match',refreshed_at=NULL,next_retry_at=NULL,last_error=NULL
+                 WHERE m.entity_id=$1 AND m.provider_entity_key=$2 AND m.match_state='ready'
+                   AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
+                   AND m.lookup_request_key IS NULL AND m.refresh_request_key IS NULL
+                   AND m.season_order IS NULL",
+            )
+            .bind(season)
+            .bind(current)
+            .execute(&mut **tx)
+            .await?;
+            if released.rows_affected() > 0 {
+                tracing::info!(%season, "released a season match that its episodes contradict");
+                snapshots::clear_projection(tx, season).await?;
+                held.remove(&current);
+                unmatched.push((season, title, bound));
+            }
+        }
+        for (season, title, bound) in unmatched {
+            let mut listing = self
+                .seasons
+                .iter()
+                .filter(|(_, listed)| bound.iter().all(|id| listed.contains(id)));
+            let (Some((&provider, _)), None) = (listing.next(), listing.next()) else {
+                continue;
+            };
+            if held.contains(&provider) {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO entity_metadata AS m(entity_id,provider_entity_key,language,match_state,next_retry_at)
+                 SELECT e.id,$2,$3,'ready',now() FROM entities e
+                 WHERE e.id=$1 AND e.title=$4 AND e.available
+                 ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
+                    language=excluded.language,match_state='ready',next_retry_at=now(),
+                    last_error=NULL,attempts=0
+                 WHERE m.match_state='no_match' AND m.provider_entity_key IS NULL
+                   AND m.dismissed_fingerprint IS NULL AND m.review_choice_key IS NULL
+                   AND m.season_order IS NULL AND m.last_error IS DISTINCT FROM 'deleted'",
+            )
+            .bind(season)
+            .bind(provider)
+            .bind(&self.language)
+            .bind(title)
+            .execute(&mut **tx)
+            .await?;
+            held.insert(provider);
+        }
+        Ok(())
     }
 
     /// Release automatic matches that a sidecar contradicts. A person's

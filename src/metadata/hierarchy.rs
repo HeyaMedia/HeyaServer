@@ -20,7 +20,7 @@ use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-pub(super) use guard::names as sidecar_names;
+pub(super) use guard::{holds as season_holds, names as sidecar_names};
 pub(crate) use read::EditionCache;
 
 pub(super) async fn same_series_episode(
@@ -560,7 +560,10 @@ pub(super) async fn prepare(
         bindings.retain(|b| !claimed.contains(&b.entity_id) && !duplicates.contains(&b.entity_id));
     }
     if parent.kind == "anime" && matches!(parent.record.detail, Detail::Anime(_)) {
-        guard = guard::Guard::new(scope, &links);
+        guard = guard::Guard::new(scope, &parent.language, &links);
+        if let Some(guard) = &mut guard {
+            guard.read_seasons(client, &links).await?;
+        }
     }
     let order = match parent.record.detail {
         Detail::Tv(series) | Detail::Anime(series)
@@ -713,6 +716,9 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         Some(guard) => Some(guard.release(tx).await?),
         None => None,
     };
+    if let Some(guard) = &guard {
+        bindings.extend(guard.count_on(tx).await?);
+    }
     let allowed = |local: Uuid, provider: Uuid| {
         sidecars
             .as_ref()
@@ -795,6 +801,9 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         languages.push(binding.language);
     }
     if locals.is_empty() {
+        if let Some(guard) = &guard {
+            guard.follow_episodes(tx).await?;
+        }
         return Ok(0);
     }
     let bound: Vec<Uuid> = sqlx::query_scalar("INSERT INTO entity_metadata AS m(entity_id,provider_entity_key,language,match_state,next_retry_at)
@@ -825,6 +834,9 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
             .bind(preview_ids).bind(keys).bind(values).bind(PROVIDER_ORDINAL).bind(&bound).bind(NFO_ORDINAL)
             .execute(&mut **tx).await?;
         drop_superseded_nfo(tx, &bound).await?;
+    }
+    if let Some(guard) = &guard {
+        guard.follow_episodes(tx).await?;
     }
     Ok(bound.len() as u64)
 }
