@@ -11,10 +11,13 @@ An account can only read or change its own sources.
 | Method and path | Request | Result |
 | --- | --- | --- |
 | `GET /v1/radio` | `limit`, `offset` | Radio station page, favorites first |
-| `POST /v1/radio` | `title`, `stream_url`, optional `genre`, `description`, `favorite` | Saved station |
+| `POST /v1/radio` | `title`, `stream_url`, optional `genre`, `description`, `country`, `image_url`, `favorite` | Saved station |
+| `GET /v1/radio/directory` | optional `q`, `tag`, `country`, `offset` | Public stations, most played first |
+| `GET /v1/radio/directory/countries` | | Countries of the public directory with their station counts |
 | `PUT /v1/radio/{id}/favorite` | `favorite` boolean | Updated station |
 | `DELETE /v1/radio/{id}` | | 204 |
 | `GET /v1/podcasts` | `limit`, `offset` | Podcast page, subscriptions first |
+| `GET /v1/podcasts/directory` | optional `q`, `category`, `country` | Public shows for a search, or the chart |
 | `POST /v1/podcasts` | `feed_url`, optional `subscribed` | Imported or existing podcast |
 | `PUT /v1/podcasts/{id}/subscription` | `subscribed` boolean | Updated podcast |
 | `POST /v1/podcasts/{id}/refresh` | | Updated podcast and locally saved episodes |
@@ -39,10 +42,14 @@ The response counts `restored` and `skipped` episodes. An expired or reused toke
 Refresh the visible pages after a change.
 
 A page contains `items` and `next_offset`. The last page returns `next_offset: null`.
-A station contains `id`, `title`, `stream_url`, `genre`, `description`, and `favorite`.
+A station contains `id`, `title`, `stream_url`, `genre`, `description`, `country`, `image_url`, and `favorite`.
 A podcast contains `id`, `title`, `feed_url`, `publisher`, `summary`, `image_url`, `language`, and `subscribed`.
 An episode contains `id`, `title`, `summary`, `published_at`, `duration_seconds`, `audio_url`, and `progress`.
 Progress contains `position_ms`, `finished`, and `updated_at`. An untouched episode has null progress.
+
+The directory routes read radio-browser.info and Apple Podcasts. The server sends only the search text and filters, never the account.
+They leave out stations and shows that Heya cannot open. `saved` holds the ID of the account's entry with the same address.
+To add a result, post its details to `POST /v1/radio` or its `feed_url` to `POST /v1/podcasts`.
 
 Adding the same station URL updates the existing account entry.
 Adding the same feed URL returns the saved show and applies the supplied subscription setting.
@@ -55,12 +62,14 @@ Listing defaults to 50 entries. Use a limit from 1 to 100 and an offset from 0 t
 Each account can save 128 stations and 64 podcasts. Each podcast retains up to 500 episodes.
 The importer accepts UTF-8 RSS and Atom and keeps up to 200 playable entries per refresh.
 New entries and episodes with progress have priority when the retention limit is reached.
+The server keeps directory answers for 15 minutes. Podcast charts default to the United States.
 New podcasts default to subscribed. New stations default to unfavorited.
 
 ## Failure modes
 
 A source outside the account returns 404. Exceeding the station or podcast limit returns 409.
 Each account can attempt one feed fetch every ten seconds. A recently fetched show can refresh after one minute.
+A directory that does not answer returns 502 with `directory_unavailable`.
 The importer accepts public HTTPS on port 443 and validates all resolved addresses before connecting.
 It pins the approved addresses for each request and validates up to three redirects.
 The importer stops after eight seconds or two mebibytes. It rejects document type declarations and ignores unsupported enclosures.

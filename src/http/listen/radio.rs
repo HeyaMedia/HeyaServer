@@ -15,6 +15,8 @@ pub(super) struct Station {
     stream_url: String,
     genre: Option<String>,
     description: Option<String>,
+    country: Option<String>,
+    image_url: Option<String>,
     favorite: bool,
 }
 
@@ -85,7 +87,7 @@ pub(super) async fn radio_browse(pool: &PgPool, user: Uuid) -> Result<RadioBrows
 
 macro_rules! station_sql {
     ($before:literal $(, $after:literal)?) => {
-        concat!($before, "id,name AS title,stream_url,genre,description,favorite" $(, $after)?)
+        concat!($before, "id,name AS title,stream_url,genre,description,country,image_url,favorite" $(, $after)?)
     };
 }
 
@@ -116,12 +118,13 @@ pub(super) async fn save_station(
     let mut tx = pool.begin().await?;
     store::lock(&mut tx, owner).await?;
     let station = sqlx::query_as(station_sql!(
-        "INSERT INTO radio_stations AS r(id,account_id,stream_url,name,genre,description,favorite)
-         SELECT $8,$1,$2,$3,$4,$5,coalesce($6,false)
+        "INSERT INTO radio_stations AS r(id,account_id,stream_url,name,genre,description,favorite,country,image_url)
+         SELECT $8,$1,$2,$3,$4,$5,coalesce($6,false),$9,$10
          WHERE (SELECT count(*) FROM radio_stations WHERE account_id=$1)<$7
             OR EXISTS(SELECT FROM radio_stations WHERE account_id=$1 AND stream_url=$2)
          ON CONFLICT(account_id,stream_url) DO UPDATE SET name=excluded.name,
-           genre=excluded.genre,description=excluded.description,favorite=coalesce($6,r.favorite)
+           genre=excluded.genre,description=excluded.description,
+           country=excluded.country,image_url=excluded.image_url,favorite=coalesce($6,r.favorite)
          RETURNING "
     ))
     .bind(owner)
@@ -132,6 +135,8 @@ pub(super) async fn save_station(
     .bind(fields.favorite)
     .bind(STATION_LIMIT)
     .bind(Uuid::now_v7())
+    .bind(fields.country)
+    .bind(fields.image_url)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(store::full)?;

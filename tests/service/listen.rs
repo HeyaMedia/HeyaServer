@@ -39,13 +39,16 @@ async fn radio(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     let empty = json!({"items":[],"next_offset":null});
     let route = "/v1/radio";
     assert_eq!(alice.get(route).await, empty);
-    let inputs = json!({"title":"Station","stream_url":"https://8.8.8.8/radio.mp3","genre":"Talk"});
+    let inputs = json!({"title":"Station","stream_url":"https://8.8.8.8/radio.mp3","genre":"Talk",
+        "country":"Denmark","image_url":"https://radio.example.com/logo.png"});
     // Literal addresses exercise URL validation and persistence without DNS.
     let station = write(alice, route, Method::POST, inputs.clone(), 200).await;
     let id = station["id"].as_str().unwrap();
     let path = format!("{route}/{id}");
     let favorite = format!("{path}/favorite");
     assert_eq!(station["stream_url"], inputs["stream_url"]);
+    assert_eq!(station["country"], inputs["country"]);
+    assert_eq!(station["image_url"], inputs["image_url"]);
     assert_eq!(station["favorite"], false);
     assert_eq!(bob.get(route).await, empty);
     assert_eq!(

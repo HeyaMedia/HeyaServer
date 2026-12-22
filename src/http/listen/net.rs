@@ -200,6 +200,7 @@ pub(super) async fn fetch(mut target: Url) -> Result<(Url, Vec<u8>), Error> {
         };
         let client = Client::builder()
             .no_proxy()
+            .user_agent("heya")
             .https_only(true)
             .referer(false)
             .redirect(reqwest::redirect::Policy::none())

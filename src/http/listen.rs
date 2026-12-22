@@ -1,5 +1,6 @@
 //! Personal internet radio and podcast sources.
 mod cache;
+mod directory;
 mod feed;
 mod net;
 mod radio;
@@ -69,6 +70,36 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Listen")
                     .summary("Delete a radio station")
                     .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/directory",
+            get_with(directory::stations, |op| {
+                protected(op)
+                    .id("searchRadioDirectory")
+                    .tag("Listen")
+                    .summary("Search the public radio directory, most played first")
+                    .response::<200, Json<directory::StationDirectory>>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/directory/countries",
+            get_with(directory::countries, |op| {
+                protected(op)
+                    .id("listRadioCountries")
+                    .tag("Listen")
+                    .summary("List the countries of the public radio directory")
+                    .response::<200, Json<Vec<directory::DirectoryCountry>>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/directory",
+            get_with(directory::podcasts, |op| {
+                protected(op)
+                    .id("searchPodcastDirectory")
+                    .tag("Listen")
+                    .summary("Search the public podcast directory, or read its chart")
+                    .response::<200, Json<Vec<directory::DirectoryPodcast>>>()
             }),
         )
         .api_route(
@@ -230,6 +261,9 @@ struct StationInput {
     stream_url: String,
     genre: Option<String>,
     description: Option<String>,
+    country: Option<String>,
+    /// The public address of the station's logo.
+    image_url: Option<String>,
     favorite: Option<bool>,
 }
 
@@ -333,6 +367,17 @@ async fn add_station(
         .take()
         .filter(|v| !v.trim().is_empty())
         .map(|value| text(value, 4000))
+        .transpose()?;
+    input.country = input
+        .country
+        .take()
+        .filter(|v| !v.trim().is_empty())
+        .map(|value| text(value, 120))
+        .transpose()?;
+    input.image_url = input
+        .image_url
+        .take()
+        .map(|value| source_url(&value).map(Into::into))
         .transpose()?;
     let url = source_url(&input.stream_url)?;
     net::public(&url)
