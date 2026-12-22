@@ -175,6 +175,10 @@ async fn execute(pool: &PgPool, name: &str) -> Result<i64> {
             if documents > 0 {
                 tracing::info!(documents, "removed unreferenced metadata documents");
             }
+            let subtitles = crate::http::sweep_subtitles(pool).await?;
+            if subtitles > 0 {
+                tracing::info!(subtitles, "removed unused subtitle files");
+            }
             let folders = crate::http::sweep_artwork(pool).await?;
             if folders > 0 {
                 tracing::info!(folders, "removed or renamed artwork folders");

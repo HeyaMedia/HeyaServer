@@ -967,7 +967,8 @@ async fn write_changes(
             .bind(&reset)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("DELETE FROM file_streams WHERE file_id=ANY($1)")
+        // A downloaded subtitle stays until someone deletes it.
+        sqlx::query("DELETE FROM file_streams WHERE file_id=ANY($1) AND source<>'download'")
             .bind(&reset)
             .execute(&mut *conn)
             .await?;

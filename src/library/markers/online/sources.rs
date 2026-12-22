@@ -293,12 +293,13 @@ fn stamps<'a>(media: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
 fn from_theintrodb(body: &Value) -> Vec<Candidate> {
     let mut found = Vec::new();
     let duration_ms = body["group_duration_ms"].as_i64().unwrap_or(0);
-    for kind in ["intro", "recap", "credits"] {
+    for kind in ["intro", "recap", "credits", "preview"] {
         for stamp in stamps(body, kind) {
             let start = stamp["start_ms"].as_i64();
             let end = stamp["end_ms"].as_i64();
-            // Credits may run to the end. Intros and recaps may start at zero.
-            let (start_ms, end_ms) = if kind == "credits" {
+            // Credits and previews may run to the end. Intros and recaps may
+            // start at zero.
+            let (start_ms, end_ms) = if matches!(kind, "credits" | "preview") {
                 let Some(start) = start else { continue };
                 (start, end.filter(|&end| end > start))
             } else {
@@ -323,7 +324,7 @@ fn from_theintrodb(body: &Value) -> Vec<Candidate> {
 
 fn from_skipmedb(body: &Value) -> Vec<Candidate> {
     let mut found = Vec::new();
-    for kind in ["intro", "recap", "credits"] {
+    for kind in ["intro", "recap", "credits", "preview"] {
         for stamp in stamps(&body[0], kind) {
             let Some(start_ms) = stamp["start_ms"].as_i64() else {
                 continue;
@@ -378,6 +379,10 @@ fn select(candidates: Vec<Candidate>, duration_ms: i64) -> Vec<Segment> {
     let mut best: Vec<((i64, i64, Source), Segment)> = Vec::new();
     for candidate in candidates {
         let end = candidate.end_ms.unwrap_or(duration_ms);
+        // A preview near the start is a trailer of something else.
+        if candidate.kind == "preview" && candidate.start_ms < duration_ms / 2 {
+            continue;
+        }
         if candidate.start_ms < 0
             || candidate.start_ms >= duration_ms
             || end.saturating_sub(candidate.start_ms) < MIN_SEGMENT_MS
@@ -440,7 +445,8 @@ mod tests {
             [
                 ("intro", 0, Some(30000)),
                 ("credits", 500000, None),
-                ("credits", 600000, None)
+                ("credits", 600000, None),
+                ("preview", 1, Some(2))
             ]
         );
         assert_eq!((found[0].duration_ms, found[0].submissions), (640000, 4));

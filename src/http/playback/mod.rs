@@ -41,6 +41,11 @@ use std::time::Duration;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, ApiError>;
+
+/// Remove downloaded subtitle files that the database no longer names.
+pub(crate) async fn sweep_subtitles(pool: &PgPool) -> anyhow::Result<u64> {
+    tracks::downloads::sweep(pool).await
+}
 fn preference<'a>(key: &str, value: &'a str) -> Option<&'a str> {
     use crate::keys::{Key, Scope};
     Key::lookup(Scope::Account, key)
@@ -67,6 +72,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(intent::routes())
         .merge(languages::routes())
         .merge(tracks::discovery::routes())
+        .merge(tracks::downloads::routes())
+        .merge(tracks::styled::routes())
         .api_route(
             "/v1/files/{id}/plan",
             post_with(explain, |op| {
@@ -355,6 +362,10 @@ struct Started {
     plan: Plan,
     url: String,
     subtitle_url: Option<String>,
+    /// The selected subtitle as ASS in file time, when its styles can be drawn.
+    styled_subtitle_url: Option<String>,
+    /// The fonts attached to the file, listed with a URL each.
+    subtitle_fonts_url: Option<String>,
     expires_in_seconds: u32,
 }
 
@@ -580,7 +591,6 @@ impl Prepared {
              LEFT JOIN file_streams sub ON sub.file_id=f.id AND sub.kind='subtitle'
                 AND (CASE WHEN $19::uuid IS NULL THEN sub.source='embedded' AND sub.stream_index=$18
                           ELSE sub.id=$19 AND (sub.source='download' AND f.content_stamp=$20
-                              AND starts_with(sub.external_path,s.account_id::text || '.')
                               OR sub.source='sidecar' AND EXISTS (SELECT FROM library_files asset
                                   WHERE asset.library_path_id=f.library_path_id AND asset.path=sub.external_path
                                     AND asset.class='sidecar'
@@ -624,7 +634,12 @@ impl Prepared {
             };
             format!("/v1/playback/{playback}/subtitles.{extension}?ticket={token}")
         });
+        let styled = subtitle_url.is_some() && tracks::styled::offered(pool, playback).await?;
+        let styled_url =
+            |name| styled.then(|| format!("/v1/playback/{playback}/{name}?ticket={token}"));
         Ok(Started {
+            styled_subtitle_url: styled_url("subtitles.ass"),
+            subtitle_fonts_url: styled_url("fonts.json"),
             markers,
             id: playback,
             plan,

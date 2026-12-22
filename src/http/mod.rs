@@ -38,7 +38,7 @@ use crate::stats::{self, Stats};
 pub(crate) use client::{choose_artwork, sweep_artwork, warm_artwork};
 use error::{ApiError, Problem};
 pub(crate) use events::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
-pub(crate) use playback::prepared;
+pub(crate) use playback::{prepared, sweep_subtitles};
 
 pub fn documented() -> (Router<PgPool>, OpenApi) {
     let mut spec = OpenApi::default();

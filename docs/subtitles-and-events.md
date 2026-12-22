@@ -14,7 +14,7 @@ These endpoints require a current Heya session. Use the `Authorization` bearer h
 | --- | --- | --- |
 | `status` | None | `ready` with `languages` and `preferred`. This checks configuration without contacting the provider. |
 | `search` | `language` from `languages[].code`, `hearing_impaired` and `forced` booleans | `matches` with up to 12 `candidates`. An empty array indicates no match. |
-| `acquire` | `choice` from one candidate | `acquired` with `track` and the provider's `remaining` allowance, when known. |
+| `acquire` | `choice` from one candidate | `acquired` with `track`, the stored `subtitle` ID and the provider's `remaining` allowance, when known. |
 
 The player opens lookup from **Subtitles**. A search sends the title identifier, language, flags and available file fingerprint to Heya Metadata.
 The server uses a movie identifier or a series identifier with season and episode numbers.
@@ -27,7 +27,33 @@ Each choice includes a release label, download count, trusted flag and confidenc
 `movie` and `episode` identify the title without confirming the cut or timing.
 
 Only an explicit selection requests a download link. Use the returned track with `POST /v1/play/{id}/tracks` at the current position.
-The existing playback contract controls ticket replacement, WebVTT delivery and cue delivery. Embedded and local tracks keep their default selection rules.
+The existing playback contract controls ticket replacement, WebVTT delivery and cue delivery.
+
+### Stored subtitles
+
+The server keeps each download for its media file. Every account that can see the file gets the track, like a sidecar.
+The language preference can select it. An embedded track or a sidecar wins between equal choices.
+
+A downloaded entry in `subtitle_tracks` has `external: true` and a `downloaded` object.
+
+| `downloaded` field | Meaning |
+| --- | --- |
+| `id` | Stored subtitle ID |
+| `provider` | `opensubtitles` |
+| `release` | Release name from the provider, or `null` |
+| `hearing_impaired` | The search asked for this flag. The track's `forced` field gives the other flag. |
+| `removable` | This account can delete it |
+
+`DELETE /v1/files/{file}/subtitles/{id}` removes a downloaded subtitle and returns HTTP 204.
+An administrator or the account that downloaded it can delete it. Others get HTTP 403 with `not_permitted`.
+Playback of a stream that shows the deleted track stays valid. An open video response can end once.
+The next request continues. A later request for that track turns subtitles off.
+
+The WebVTT file is in `HEYA_DATA_DIR/subtitles`, named by its content. The server writes nothing to library paths.
+The same text for the same media file stays one track. A media file keeps up to 32 downloads.
+A rescan keeps them, also after the media file changes. Delete a track that no longer fits.
+A missing subtitle file hides its track. Removal of the media file or library removes the stored file.
+The `cleanup` task removes files that remain.
 
 ### WebSocket events
 
@@ -136,9 +162,8 @@ Choices expire after 285 seconds or a new search on that playback. Each choice c
 The provider charges the shared account when it issues a download link. A later transfer or conversion failure can still consume quota.
 
 The service accepts one UTF-8 SubRip file up to 512 KiB. It rejects redirects, archives and unapproved download hosts.
-FFmpeg reads a pipe with the SubRip demuxer. The server stores up to 64 converted WebVTT tracks of at most 1 MiB each in memory.
-Each track belongs to one account and file version. Tracks expire after eight hours without delivery or on server restart.
-No process writes a sidecar, changes a watched directory or updates the library schema. Use the same server process for lookup and playback.
+FFmpeg reads a pipe with the SubRip demuxer. A stored WebVTT file has the sidecar limit of 4 MiB.
+Search results stay in memory, so use the same server process for a search and its download.
 
 The event endpoints share a limit of eight streams per account and 64 per process. The WebSocket samples every two seconds and sends a control ping every 15 seconds. It sends `resync` when a change batch exceeds the stream limit. Activity includes up to 32 active entries and 24 recent entries.
 
@@ -150,7 +175,7 @@ The server-sent event feed samples every two seconds and sends keepalive comment
 | --- | --- |
 | `disabled` | Check `not_configured`, `credentials_rejected` or `missing_identity`. Correct the service configuration or match the title first. |
 | `limited` | Wait `retry_seconds`. `quota` distinguishes an exhausted download allowance from a request limit. No automatic download retry occurs. |
-| `failed` | Search again for `expired`. Choose another release for `invalid_subtitle`. Wait for cache expiry for `cache_full`. Check service availability for `unavailable`. |
+| `failed` | Search again for `expired`. Choose another release for `invalid_subtitle`. Delete a download for `cache_full`. Check service availability for `unavailable`. |
 | HTTP 401 or 404 | Sign in again or reopen the authorized playback. Older servers may lack these endpoints. |
 | HTTP 409 | The file changed. Reopen playback after the library reflects the current file. |
 | HTTP 429 | The server has no free slots. Retain the current tracks or continue polling. |

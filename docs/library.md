@@ -107,6 +107,7 @@ Set `HEYA_VIDEO_PREPARE=all` on the worker to include unplayed SMB videos in the
 Both video tasks can read the entire source. Use `--item` or `--limit` to prepare a smaller batch first.
 `HEYA_VIDEO_CACHE_BYTES` limits generated seek indexes and preview frames under `HEYA_DATA_DIR/video`. The default is 5 GiB.
 When space runs out, Heya removes the oldest generated files. It leaves library files untouched.
+`HEYA_DATA_DIR/subtitles` holds [downloaded subtitles](subtitles-and-events.md#stored-subtitles). Include it in backups.
 
 ### Storage
 

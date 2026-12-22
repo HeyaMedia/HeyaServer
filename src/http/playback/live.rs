@@ -105,6 +105,31 @@ pub(super) fn remove(id: Uuid) {
     PLANS.lock().unwrap().remove(&id);
 }
 
+/// A deleted subtitle leaves the plans that show it. Their video keeps playing.
+pub(super) fn drop_subtitle(subtitle: Uuid) {
+    for entry in PLANS.lock().unwrap().values_mut() {
+        if entry
+            .plan
+            .external_subtitle
+            .as_ref()
+            .is_some_and(|selection| selection.file_id == subtitle)
+        {
+            let mut plan = entry.plan.clone();
+            plan.external_subtitle = None;
+            *entry = Arc::new(Runtime {
+                plan,
+                boundaries: entry.boundaries.clone(),
+                video: entry.video.clone(),
+                expires: entry.expires,
+                stats: entry.stats.clone(),
+                mutation: entry.mutation.clone(),
+                revision: Uuid::now_v7(),
+                slot: entry.slot.clone(),
+            });
+        }
+    }
+}
+
 pub(super) fn revise(id: Uuid, previous: &Runtime, plan: Plan, video: intent::StateData) {
     PLANS.lock().unwrap().insert(
         id,

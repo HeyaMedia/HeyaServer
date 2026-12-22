@@ -247,6 +247,20 @@ Render the text as plain text with line breaks.
 The server removes styling, voice annotations and position settings.
 The selected track retains its `forced` flag. Bitmap overlays remain part of the converted video.
 
+#### Styled subtitles
+
+For an ASS or SSA track, the response also contains `styled_subtitle_url` and `subtitle_fonts_url`.
+A player that includes libass can draw these instead of the plain text.
+Both URLs use the playback ticket and the same checks as `subtitle_url`.
+
+`GET /v1/playback/{id}/subtitles.ass` returns the track with its styles. Its times refer to the file.
+`GET /v1/playback/{id}/fonts.json` returns `{name, url}` for each font attached to the file.
+The server sends at most 64 fonts, 32 MiB each and 128 MiB in total.
+
+The server keeps extracted tracks and fonts in `styled-subtitles` under `HEYA_DATA_DIR`, up to 1 GiB.
+The first request for an embedded track reads the whole file, so it can take some time.
+Downloaded subtitles have no styled form.
+
 ### Video quality
 
 Set `profile.quality` on `POST /v1/play`. For the file planning and playback routes, set `quality` in the profile body.
@@ -331,7 +345,8 @@ The server recognizes explicit intro, recap, credit and preview chapters during 
 A preview chapter counts only in the second half of the file.
 Credits that only a preview follows are closing credits. Stored credits end where a preview chapter starts.
 Previews come from chapters only. Detection finds intros and credits.
-The online services supply intros, credits and recaps. The server drops their preview times.
+The online services supply intros, credits, recaps and previews.
+An online preview also counts only in the second half of the file.
 Use `make cli ARGS='library markers tv'` to compare episode audio in the library named `tv`.
 The `markers` queue processes one library at a time per worker.
 It compares the beginning and end of episodes with up to two nearby episodes in the same season.

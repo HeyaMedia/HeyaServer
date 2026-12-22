@@ -115,7 +115,11 @@ fn chapters(probe: &Value) -> Vec<Marker> {
 pub async fn for_file(pool: &PgPool, file: Uuid, probe: &Value) -> sqlx::Result<Vec<Marker>> {
     let mut all = chapters(probe);
     let local = segments::read(pool, file).await?;
-    for mut marker in local.into_iter().chain(online::read(pool, file).await?) {
+    let mut stored: Vec<Marker> = local;
+    stored.extend(online::read(pool, file).await?);
+    // Previews first: credits that run to the end stop where one starts.
+    stored.sort_by_key(|marker| marker.kind != "preview");
+    for mut marker in stored {
         // Stored credits often run to the end, across a preview chapter.
         if marker.kind == "credits"
             && let Some(preview) = all.iter().find(|c| {

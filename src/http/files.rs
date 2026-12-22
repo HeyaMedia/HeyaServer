@@ -50,7 +50,6 @@ macro_rules! active_ticket {
               AND (p.video_stream_id IS NULL OR v.id IS NOT NULL)
               AND (p.audio_stream_id IS NULL OR au.id IS NOT NULL)
               AND (p.subtitle_stream_id IS NULL OR sub.id IS NOT NULL)
-              AND (sub.source IS DISTINCT FROM 'download' OR starts_with(sub.external_path,p.account_id::text || '.'))
               AND (sub.source IS DISTINCT FROM 'sidecar' OR sidecar.id IS NOT NULL)
               AND (p.entity_id IS NULL OR EXISTS (
                   SELECT FROM entity_files link JOIN entities e ON e.id=link.entity_id

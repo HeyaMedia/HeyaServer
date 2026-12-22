@@ -2,7 +2,6 @@
 use std::{
     collections::VecDeque,
     io::SeekFrom,
-    path::{Path as FsPath, PathBuf},
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -21,19 +20,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::{
-    fs,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt},
     sync::{Mutex, Semaphore},
 };
 use uuid::Uuid;
 
 use super::super::{
-    ApiError, Identity, Result, Session, bad, files, hidden, live, preference, protected, render,
+    ApiError, Identity, Result, Session, bad, files, live, preference, protected, render,
 };
-use super::{
-    ExternalSubtitle, LANGUAGES, Language, Track, external_track_id, label, language, normalize,
-    scanned_subtitles,
-};
+use super::{LANGUAGES, Language, clean_tag, downloads, external_track_id, language, normalize};
 
 pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -79,6 +74,8 @@ enum Discovery {
     },
     Acquired {
         track: i32,
+        /// The stored subtitle, for `DELETE /v1/files/{file}/subtitles/{subtitle}`.
+        subtitle: Uuid,
         remaining: Option<u32>,
     },
     Limited {
@@ -212,194 +209,13 @@ struct Offer {
     language: String,
     forced: bool,
     hearing_impaired: bool,
+    release: String,
     until: Instant,
-}
-
-#[derive(sqlx::FromRow)]
-struct Download {
-    id: Uuid,
-    external_path: String,
-    language: String,
-    title: String,
-    forced: bool,
-    stamp: String,
 }
 
 static OFFERS: LazyLock<Mutex<VecDeque<Offer>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 static ACQUIRE: Mutex<()> = Mutex::const_new(());
 static SLOTS: Semaphore = Semaphore::const_new(4);
-const CACHE_TTL: Duration = Duration::from_secs(8 * 3600);
-const MAX_DOWNLOAD: u64 = 1 << 20;
-
-// Derive the entire name on the server. Account scoping preserves the private download list.
-fn cache_name(account: Uuid, file: Uuid, stamp: &str, stream: Uuid) -> String {
-    format!(
-        "{account}.{file}.{}.{stream}.vtt",
-        hex::encode(crate::account::digest(stamp))
-    )
-}
-
-fn cache_dir() -> PathBuf {
-    crate::storage::dir("subtitles")
-}
-
-async fn cache_open(path: &FsPath) -> Result<crate::library::volume::File> {
-    use crate::library::volume::{Kind, Volume};
-    let root = path.parent().and_then(FsPath::to_str).ok_or_else(hidden)?;
-    let name = path.file_name().map(FsPath::new).ok_or_else(hidden)?;
-    let volume = Volume::local(root, None);
-    let stat = volume.stat(name).await.map_err(|_| hidden())?;
-    if stat.kind != Kind::File || !(1..=MAX_DOWNLOAD).contains(&stat.size) {
-        return Err(hidden());
-    }
-    volume
-        .checked(name, &volume.stamp(name, &stat))
-        .await
-        .map_err(|_| hidden())
-}
-
-async fn room(pool: &PgPool) -> Result<bool> {
-    let root = cache_dir();
-    fs::create_dir_all(&root)
-        .await
-        .map_err(ApiError::unavailable)?;
-    let mut files = fs::read_dir(root).await.map_err(ApiError::unavailable)?;
-    let mut retained = 0;
-    while let Some(file) = files.next_entry().await.map_err(ApiError::unavailable)? {
-        let name = file.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let parts: Vec<_> = name.split('.').collect();
-        let [account, media, stamp, stream, "vtt"] = parts.as_slice() else {
-            continue;
-        };
-        if [account, media, stream]
-            .iter()
-            .any(|id| Uuid::parse_str(id).is_err())
-            || stamp.len() != 64
-            || !stamp.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            continue;
-        }
-        let meta = fs::symlink_metadata(file.path())
-            .await
-            .map_err(ApiError::unavailable)?;
-        if !meta.is_file() {
-            continue;
-        }
-        let expired = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.elapsed().ok())
-            .is_some_and(|age| age > CACHE_TTL);
-        if expired {
-            sqlx::query("DELETE FROM file_streams s WHERE s.source='download' AND s.external_path=$1
-                         AND NOT EXISTS (SELECT FROM playback_sessions p WHERE p.subtitle_stream_id=s.id AND p.expires_at>clock_timestamp())")
-                .bind(name).execute(pool).await?;
-            let retained_in_db: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM file_streams WHERE source='download' AND external_path=$1)")
-                .bind(name).fetch_one(pool).await?;
-            if !retained_in_db {
-                fs::remove_file(file.path())
-                    .await
-                    .map_err(ApiError::unavailable)?;
-                continue;
-            }
-        }
-        retained += 1;
-    }
-    Ok(retained < 64)
-}
-
-const DOWNLOAD_FROM: &str = "
-    FROM file_streams stream JOIN library_files f ON f.id=stream.file_id
-    JOIN library_paths root ON root.id=f.library_path_id JOIN libraries l ON l.id=root.library_id
-    JOIN library_access g ON g.library_id=l.id JOIN accounts a ON a.id=g.account_id
-    WHERE f.id=$1 AND a.id=$2 AND NOT a.disabled AND l.removed_at IS NULL AND f.status='ok'
-      AND stream.kind='subtitle' AND stream.source='download' AND stream.codec='webvtt'
-      AND starts_with(stream.external_path,a.id::text || '.')";
-
-pub(super) async fn listing(
-    pool: &PgPool,
-    account: Uuid,
-    file: Uuid,
-) -> Result<Vec<(Track, ExternalSubtitle)>> {
-    let rows: Vec<Download> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT stream.id,stream.external_path,stream.language,stream.title,stream.is_forced AS forced,
-                f.content_stamp AS stamp {DOWNLOAD_FROM} ORDER BY stream.id",
-    ))).bind(file).bind(account).fetch_all(pool).await?;
-    let mut tracks = Vec::new();
-    for row in rows {
-        let expected = cache_name(account, file, &row.stamp, row.id);
-        if row.external_path != expected {
-            continue;
-        }
-        let recent = fs::symlink_metadata(cache_dir().join(expected))
-            .await
-            .ok()
-            .is_some_and(|meta| {
-                meta.is_file()
-                    && meta
-                        .modified()
-                        .ok()
-                        .and_then(|time| time.elapsed().ok())
-                        .is_some_and(|age| age <= CACHE_TTL)
-            });
-        if recent {
-            tracks.push((
-                Track {
-                    commentary: false,
-                    id: external_track_id(row.id),
-                    language: row.language,
-                    label: row.title,
-                    codec: "webvtt".into(),
-                    default: false,
-                    forced: row.forced,
-                    external: true,
-                    selected: false,
-                },
-                ExternalSubtitle {
-                    file_id: row.id,
-                    revision: row.stamp,
-                },
-            ));
-        }
-    }
-    Ok(tracks)
-}
-
-pub(super) async fn delivery(
-    pool: &PgPool,
-    account: Uuid,
-    file: Uuid,
-    selection: &ExternalSubtitle,
-) -> Result<Option<Vec<u8>>> {
-    let row: Option<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT stream.external_path,f.content_stamp {DOWNLOAD_FROM} AND stream.id=$3",
-    )))
-    .bind(file)
-    .bind(account)
-    .bind(selection.file_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((path, stamp)) = row else {
-        return Ok(None);
-    };
-    let expected = cache_name(account, file, &stamp, selection.file_id);
-    if path != expected || stamp != selection.revision {
-        return Err(hidden());
-    }
-    let reader = cache_open(&cache_dir().join(expected)).await?;
-    let len = reader.size();
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_DOWNLOAD + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(ApiError::unavailable)?;
-    if bytes.len() as u64 != len {
-        return Err(hidden());
-    }
-    Ok(Some(bytes))
-}
 
 fn metadata() -> Option<Client> {
     let token = std::env::var("HEYA_METADATA_TOKEN").ok()?;
@@ -528,6 +344,7 @@ async fn discover(
                     language: language.clone(),
                     forced,
                     hearing_impaired,
+                    release: candidate.release.clone(),
                     until: Instant::now() + Duration::from_secs(285),
                 });
                 let confidence = match (&binding.identity, candidate.fingerprint) {
@@ -563,11 +380,10 @@ async fn discover(
             let Some(offer) = offer else {
                 return Ok(Json(failure(SubtitleReply::Expired)));
             };
-            let local = scanned_subtitles(&pool, current.file_id, session.user).await?;
             let _acquire = ACQUIRE
                 .try_lock()
                 .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
-            if !room(&pool).await? {
+            if !downloads::room(&pool, binding.file).await? {
                 return Ok(Json(Discovery::Failed {
                     reason: "cache_full",
                 }));
@@ -583,57 +399,46 @@ async fn discover(
                 return Ok(Json(failure(SubtitleReply::InvalidSubtitle)));
             }
             let vtt = match render::sidecar_subtitle(srt.as_bytes(), "subrip").await {
-                Ok(data) if data.len() <= 1_048_576 && data.windows(5).any(|s| s == b" --> ") => {
+                Ok(data)
+                    if data.len() as u64 <= render::MAX_SIDECAR
+                        && data.windows(5).any(|s| s == b" --> ") =>
+                {
                     data
                 }
                 _ => return Ok(Json(failure(SubtitleReply::InvalidSubtitle))),
             };
             check(&pool, &session, id, &binding).await?;
-            let downloaded = listing(&pool, binding.account, binding.file).await?;
-            let (stream, track) = loop {
-                let id = Uuid::now_v7();
-                let track = external_track_id(id);
-                if !downloaded.iter().any(|(download, _)| download.id == track)
-                    && !local
-                        .iter()
-                        .any(|row| row.track().is_some_and(|local| local.id == track))
-                {
-                    break (id, track);
-                }
-            };
-            let mut name = format!("{} · OpenSubtitles", label(&offer.language));
-            if offer.hearing_impaired {
-                name.push_str(" · SDH");
-            }
-            if offer.forced {
-                name.push_str(" · Forced");
-            }
-            let relative = cache_name(binding.account, binding.file, &binding.stamp, stream);
-            let path = cache_dir().join(&relative);
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .await
-                .map_err(ApiError::unavailable)?;
-            let publish = async {
-                output.write_all(&vtt).await.map_err(ApiError::unavailable)?;
-                output.sync_all().await.map_err(ApiError::unavailable)?;
-                sqlx::query(files::active_ticket!(
-                    "INSERT INTO file_streams (id,file_id,kind,source,codec,external_path,language,title,is_forced)
-                     SELECT $6,f.id,'subtitle','download','webvtt',$7,$8,$9,$10",
-                    "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.entity_id=$4 AND f.content_stamp=$5 RETURNING id"
-                )).bind(id).bind(session.id).bind(&session.digest).bind(binding.item).bind(&binding.stamp)
-                    .bind(stream).bind(relative).bind(offer.language).bind(name).bind(offer.forced)
-                    .fetch_one(&pool).await?;
-                Ok::<_, ApiError>(())
-            }.await;
-            drop(output);
-            if let Err(error) = publish {
-                let _ = fs::remove_file(path).await;
-                return Err(error);
-            }
-            Ok(Json(Discovery::Acquired { track, remaining }))
+            let release = Some(clean_tag(&offer.release)).filter(|name| !name.is_empty());
+            let mut tx = pool.begin().await?;
+            let name = downloads::store(&mut tx, vtt).await?;
+            // The same text twice keeps one row, and its first downloader.
+            let subtitle: Uuid = sqlx::query_scalar(files::active_ticket!(
+                "INSERT INTO file_streams (file_id,kind,source,codec,external_path,language,title,
+                    is_forced,hearing_impaired,provider,downloaded_by)
+                 SELECT f.id,'subtitle','download','webvtt',$6,$7,$8,$9,$10,'opensubtitles',a.id",
+                "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.entity_id=$4 AND f.content_stamp=$5
+                 ON CONFLICT (file_id,source,stream_index,external_path) DO UPDATE
+                    SET downloaded_by=coalesce(file_streams.downloaded_by,excluded.downloaded_by)
+                 RETURNING id"
+            ))
+            .bind(id)
+            .bind(session.id)
+            .bind(&session.digest)
+            .bind(binding.item)
+            .bind(&binding.stamp)
+            .bind(name)
+            .bind(offer.language)
+            .bind(release)
+            .bind(offer.forced)
+            .bind(offer.hearing_impaired)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(Json(Discovery::Acquired {
+                track: external_track_id(subtitle),
+                subtitle,
+                remaining,
+            }))
         }
     }
 }

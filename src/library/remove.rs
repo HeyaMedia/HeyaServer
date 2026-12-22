@@ -187,6 +187,10 @@ async fn purge_batch(pool: &PgPool, id: Uuid) -> Result<Batch> {
     for path in paths {
         crate::smb::forget(path);
     }
+    // The daily cleanup repeats this if it fails.
+    if let Err(error) = crate::http::sweep_subtitles(pool).await {
+        tracing::warn!(%error, "could not remove the subtitle files of a library");
+    }
     Ok(Batch::Complete)
 }
 

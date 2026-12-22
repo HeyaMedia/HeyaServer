@@ -1,4 +1,4 @@
-//! Intro, credits and recap times from public services, looked up when a file
+//! Intro, credits, recap and preview times from public services, looked up when a file
 //! plays. The setting is off by default, because a lookup tells these services
 //! which title is played.
 mod anime;
@@ -152,11 +152,11 @@ async fn lookup(pool: &PgPool, file: Uuid) -> sqlx::Result<()> {
         return Ok(());
     }
     let mut found = sources::fetch(&mut work).await;
-    // Credits of the first episode end in the middle of a shared file.
+    // Credits and previews of the first episode end in the middle of a shared file.
     if target.shared
         && let Some(found) = &mut found
     {
-        found.retain(|segment| segment.kind != "credits");
+        found.retain(|segment| !matches!(segment.kind, "credits" | "preview"));
     }
     save(pool, file, &target.stamp, found).await
 }

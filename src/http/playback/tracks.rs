@@ -1,4 +1,6 @@
 pub(super) mod discovery;
+pub(super) mod downloads;
+pub(super) mod styled;
 
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
@@ -49,6 +51,9 @@ pub(super) struct Track {
     commentary: bool,
     external: bool,
     selected: bool,
+    /// Present for a subtitle that was downloaded from a provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    downloaded: Option<downloads::Downloaded>,
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
@@ -275,6 +280,7 @@ impl Track {
             default: stream["disposition"]["default"] == 1,
             external: false,
             selected: false,
+            downloaded: None,
         })
     }
 }
@@ -315,6 +321,7 @@ impl ScannedSubtitle {
             commentary: false,
             external: true,
             selected: false,
+            downloaded: None,
         })
     }
 }
@@ -544,9 +551,8 @@ pub(super) async fn choose(
         .filter_map(|s| Track::embedded(s, "subtitle"))
         .collect::<Vec<_>>();
     subtitle_tracks.extend(external.iter().filter_map(ScannedSubtitle::track));
-    // Downloaded tracks require an explicit choice. Preserve local defaults and IDs.
-    let local_count = subtitle_tracks.len();
-    let cached = discovery::listing(pool, account, file).await?;
+    // Downloads follow the sidecars, so a sidecar wins between equal choices.
+    let cached = downloads::listing(pool, account, file).await?;
     for (track, _) in &cached {
         if !subtitle_tracks.iter().any(|t| t.id == track.id) {
             subtitle_tracks.push(track.clone());
@@ -571,6 +577,7 @@ pub(super) async fn choose(
     let video = plan::select(streams, "video", None).map_err(bad)?;
     let subtitle = match subtitle_track {
         Some(-1) => None,
+        Some(id) if downloads::gone(id) && !subtitle_tracks.iter().any(|t| t.id == id) => None,
         Some(id) => Some(find_id(&subtitle_tracks, id)?),
         None if profile.subtitle_stream.is_some() => {
             let id = profile
@@ -580,7 +587,7 @@ pub(super) async fn choose(
             Some(find_id(&subtitle_tracks, id)?)
         }
         None => preferred_subtitle(
-            &subtitle_tracks[..local_count],
+            &subtitle_tracks,
             profile,
             &SubtitleWish::from(&wanted),
             audio,
@@ -740,7 +747,7 @@ pub(super) async fn vtt(
         let _slot = READERS
             .try_acquire()
             .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
-        if let Some(bytes) = discovery::delivery(pool, account, file, selection).await? {
+        if let Some(bytes) = downloads::delivery(pool, account, file, selection).await? {
             return Ok(bytes);
         }
         let row = checked_sidecar(pool, account, file, selection).await?;
