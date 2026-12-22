@@ -1362,21 +1362,23 @@ macro_rules! container_bitrate {
 
 // The partial indexes in 0002 identify the few streams that can contribute a
 // flag. Resolve those once, then use membership for both counts and filtering.
+// Only the title key can sit on a stream of another kind, so titles come from
+// the audio streams.
 fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid]) {
     sql.push(
         "media_evidence AS MATERIALIZED (
-            SELECT file_id,ordinal AS stream_index,
+            SELECT file_id,
                 CASE key WHEN 'probe_stream_hdr10plus' THEN 'hdr10_plus'
                          WHEN 'probe_stream_profile' THEN 'atmos'
-                         WHEN 'probe_stream_tag_title' THEN 'atmos'
                          ELSE 'dolby_vision' END AS flag
             FROM library_files_details
-            WHERE key='probe_stream_dv_profile'
+            WHERE (key='probe_stream_dv_profile'
                OR (key='probe_stream_codec_tag_string' AND value IN ('dvh1','dvhe'))
                OR (key='probe_stream_hdr10plus' AND value='true')
-               OR (key IN ('probe_stream_profile','probe_stream_tag_title') AND value ILIKE '%atmos%')
-            UNION ALL
-            SELECT file_id,stream_index,'atmos' FROM file_streams
+               OR (key IN ('probe_stream_profile','probe_stream_tag_title') AND value ILIKE '%atmos%'))
+              AND key<>'probe_stream_tag_title'
+            UNION
+            SELECT file_id,'atmos' FROM file_streams
             WHERE source='embedded' AND kind='audio' AND title ILIKE '%atmos%'
         ), media_flags AS MATERIALIZED (
             SELECT h.flag, unnest(CASE
@@ -1387,16 +1389,10 @@ fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid]) {
                 ELSE ARRAY[e.id] END) AS entity_id
             FROM media_evidence h
             JOIN library_files f ON f.id=h.file_id AND f.status='ok'
-            JOIN file_streams s ON s.file_id=h.file_id AND s.stream_index=h.stream_index AND s.source='embedded'
-                AND s.kind=CASE WHEN h.flag='atmos' THEN 'audio' ELSE 'video' END
             JOIN entity_files m ON m.file_id=f.id
             JOIN entities e ON e.id=m.entity_id AND e.available
             LEFT JOIN entities p ON p.id=e.parent_id AND p.kind='season'
-            WHERE (h.flag='atmos' OR NOT EXISTS (
-                SELECT FROM library_files_details pic
-                WHERE pic.file_id=s.file_id AND pic.key='probe_stream_attached_pic'
-                  AND pic.ordinal=s.stream_index AND pic.value='true'
-            )) AND f.library_id=ANY(",
+            WHERE f.library_id=ANY(",
     )
     .push_bind(libs)
     .push("))");
@@ -1619,11 +1615,20 @@ async fn library_options(
     sql.push("count(*) AS total FROM entities b LEFT JOIN history h ON h.item_id=b.id")
         .push(CONTENT_RATING);
     scope(&mut sql, libs, kinds);
-    sql.push("), credited AS (SELECT DISTINCT ")
-        .push(CREDIT_ROLE)
-        .push(" AS role FROM entities b JOIN credits c ON c.entity_id=b.id");
-    scope(&mut sql, libs, kinds);
-    sql.push("), stream_options AS (SELECT ");
+    // Each check stops at its first credit.
+    sql.push(")");
+    for role in CREDIT_ROLES {
+        sql.push(", credited_")
+            .push(role.id())
+            .push(" AS (SELECT EXISTS(SELECT FROM entities b JOIN credits c ON c.entity_id=b.id");
+        scope(&mut sql, libs, kinds);
+        sql.push(" AND ")
+            .push(CREDIT_ROLE)
+            .push("=")
+            .push_bind(role.id())
+            .push(") AS found)");
+    }
+    sql.push(", stream_options AS (SELECT ");
     stream_sort_option(
         &mut sql,
         libs,
@@ -1656,9 +1661,9 @@ async fn library_options(
         }
         for role in CREDIT_ROLES {
             fields
-                .push("CASE WHEN ")
-                .push_bind_unseparated(role.id())
-                .push_unseparated(" IN (SELECT role FROM credited) THEN ")
+                .push("CASE WHEN (SELECT found FROM credited_")
+                .push_unseparated(role.id())
+                .push_unseparated(") THEN ")
                 .push_bind_unseparated(role.id())
                 .push_unseparated(" END");
         }
