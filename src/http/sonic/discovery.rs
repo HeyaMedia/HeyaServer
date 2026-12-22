@@ -388,7 +388,8 @@ pub(super) async fn credits(
             FROM roles c JOIN entities r ON r.id = c.artist_id AND r.available AND r.kind = 'artist'
             JOIN library_access g ON g.library_id = r.library_id AND g.account_id = $1
             JOIN libraries l ON l.id = r.library_id AND l.removed_at IS NULL
-            LEFT JOIN entities_details m ON m.entity_id = r.id AND m.key = 'musicbrainz' AND m.ordinal = 0
+            LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = r.id
+         AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) m ON true
             WHERE r.id <> $2
          ) SELECT DISTINCT ON (identity) id, title, album, role FROM matches
            ORDER BY identity, role, album, id LIMIT 24",

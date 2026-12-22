@@ -127,8 +127,11 @@ macro_rules! tracks_with {
          AND a.available AND a.kind = 'album'
      JOIN entities r ON r.id = a.parent_id AND r.library_id = i.library_id
          AND r.available AND r.kind = 'artist'
-     LEFT JOIN entities_details artist ON artist.entity_id = r.id AND artist.key = 'musicbrainz' AND artist.ordinal = 0
-     LEFT JOIN entities_details recording ON recording.entity_id = i.id AND recording.key = 'musicbrainz' AND recording.ordinal = 0
+     -- The matched ID comes last and wins over the file's tag.
+     LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = r.id
+         AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) artist ON true
+     LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = i.id
+         AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) recording ON true
      LEFT JOIN entity_progress p ON p.account_id = $1 AND p.entity_id = i.id AND p.position_unit = 'ms'
      CROSS JOIN LATERAL (
          SELECT f.id AS file_id, f.content_stamp AS stamp FROM entity_files s
@@ -767,7 +770,8 @@ pub(super) async fn blocked_recordings(
            JOIN entity_files s ON s.entity_id = t.id
            JOIN library_files f ON f.id = s.file_id
            JOIN library_paths r ON r.id = f.library_path_id AND r.library_id = t.library_id
-           LEFT JOIN entities_details recording ON recording.entity_id = t.id AND recording.key = 'musicbrainz' AND recording.ordinal = 0
+           LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = t.id
+         AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) recording ON true
            LEFT JOIN sonic_analysis p ON p.file_id = f.id AND p.model_version = $4",
     ).bind(user).bind(excluded).bind(recent).bind(VERSION).fetch_all(conn).await?;
     let mut blocked = Recordings::default();

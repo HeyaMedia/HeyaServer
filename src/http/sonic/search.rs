@@ -379,10 +379,11 @@ pub(super) async fn similar(
         let mut ids: Vec<_> = matches.iter().map(|(item, _)| item.id).collect();
         ids.push(seed.id);
         let identities: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT entity_id, lower(value) FROM entities_details
-             WHERE entity_id = ANY($1) AND key = 'musicbrainz' AND ordinal = 0
+            "SELECT DISTINCT ON (entity_id) entity_id, lower(value) FROM entities_details
+             WHERE entity_id = ANY($1) AND key = 'musicbrainz'
                AND value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-               AND value <> '00000000-0000-0000-0000-000000000000'",
+               AND value <> '00000000-0000-0000-0000-000000000000'
+             ORDER BY entity_id, ordinal DESC",
         )
         .bind(ids)
         .fetch_all(conn)

@@ -658,7 +658,7 @@ async fn exclude(
         artists.extend(
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT value::uuid FROM entities_details
-                 WHERE entity_id = ANY($1) AND key = 'musicbrainz' AND ordinal = 0
+                 WHERE entity_id = ANY($1) AND key = 'musicbrainz'
                    AND value ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
                    AND value <> '00000000-0000-0000-0000-000000000000'",
             )

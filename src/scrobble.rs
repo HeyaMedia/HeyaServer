@@ -281,7 +281,8 @@ async fn listens(
                     array_agg(d.value ORDER BY a.sort_title,a.id)
                         FILTER (WHERE d.value IS NOT NULL) AS ids
              FROM music_credits c JOIN entities a ON a.id=c.artist_id
-             LEFT JOIN entities_details d ON d.entity_id=a.id AND d.key='musicbrainz' AND d.ordinal=0
+             LEFT JOIN LATERAL (SELECT value FROM entities_details
+                 WHERE entity_id=a.id AND key='musicbrainz' ORDER BY ordinal LIMIT 1) d ON true
              WHERE c.entity_id=t.id AND c.role='performer'
          ) credit ON true
          WHERE {filter}

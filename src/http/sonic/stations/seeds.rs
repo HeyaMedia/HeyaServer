@@ -325,9 +325,11 @@ pub(super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
                    AND d.key = k.kind AND octet_length(d.value) <= 200 LIMIT 48
              ) d
              UNION ALL
-             SELECT x.id, k.kind, d.value FROM unnest($1::uuid[], $2::uuid[]) x(id, file_id)
+             -- One tag often lists several names.
+             SELECT x.id, k.kind, v.value FROM unnest($1::uuid[], $2::uuid[]) x(id, file_id)
              CROSS JOIN kinds k JOIN library_files_details d ON d.file_id = x.file_id
                AND d.key = 'probe_music_tag_' || k.kind
+             CROSS JOIN LATERAL regexp_split_to_table(d.value, '[,;]') v(value)
              UNION ALL
              SELECT x.id, 'style', replace(s.name, '---', ' / ') FROM unnest($1::uuid[], $2::uuid[]) x(id, file_id)
              JOIN sonic_analysis a ON a.file_id = x.file_id AND a.model_version = $3
@@ -338,7 +340,7 @@ pub(super) async fn labels<T: std::borrow::Borrow<mixes::Track>>(
              JOIN sonic_analysis a ON a.file_id = x.file_id AND a.model_version = $3
              CROSS JOIN LATERAL unnest(a.tags, a.tag_scores) s(name, score)
              WHERE ($4 IS NULL OR $4 = 'mood') AND starts_with(s.name, 'mood_') AND s.score >= 0.5
-         ) SELECT id, kind, btrim(value) FROM tags WHERE octet_length(value) BETWEEN 1 AND 200",
+         ) SELECT id, kind, btrim(value) FROM tags WHERE octet_length(btrim(value)) BETWEEN 1 AND 200",
     )
     .bind(ids)
     .bind(files)
