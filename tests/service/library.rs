@@ -134,7 +134,7 @@ async fn inspect_inventory(
         assert_eq!(
             files
                 .iter()
-                .filter(|file| !file["issue"].is_null()
+                .filter(|file| !file["last_error"].is_null()
                     && file["class"] == "primary"
                     && file["entry"].is_null())
                 .count() as u64,
@@ -195,13 +195,15 @@ async fn inspect_inventory(
     );
     for (name, kind, expected) in [
         ("movies", "movie", 25),
-        ("tv", "tv", 20),
+        ("tv", "series", 20),
         ("tv", "episode", 79),
-        ("music", "artist", 16),
-        ("music", "album", 22),
+        // 16 album artists and 4 track performers credited on someone else's album.
+        ("music", "artist", 20),
+        // One Apple release without a release group stays apart from the tagged pressing.
+        ("music", "album", 23),
         ("musicidv3", "album", 2),
-        ("anime", "anime", 12),
-        ("anime-absolute", "anime", 9),
+        ("anime", "series", 12),
+        ("anime-absolute", "series", 9),
         ("books", "book", 6),
         ("audiobooks", "audiobook", 3),
     ] {
@@ -219,7 +221,16 @@ async fn inspect_inventory(
                 .is_none_or(|parent| ids.contains(parent))
         }));
     }
-    assert_eq!(count(db, "SELECT count(*) FROM entity_metadata").await, 0);
+    // Lookups are on by default and wait for a worker. A scan fetches nothing itself.
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM entity_metadata
+             WHERE provider_entity_key IS NOT NULL OR document_key IS NOT NULL"
+        )
+        .await,
+        0
+    );
     let server = service.start("serve").await;
     let stats = get_json(service, &server, "/stats").await;
     assert_eq!(
@@ -392,6 +403,14 @@ fn inspect_entries(entries: &BTreeMap<&str, Vec<Value>>) {
     );
 }
 
+/// Reading a file again changes only when it was inspected.
+fn without_probe_time(mut files: Value) -> Value {
+    for file in files.as_array_mut().unwrap() {
+        file.as_object_mut().unwrap().remove("probed_at");
+    }
+    files
+}
+
 async fn interrupted_scan(service: &Service, database: &str, workspace: &Path, root: &Path) {
     let tools = workspace.join("tools");
     fs::create_dir(&tools).unwrap();
@@ -412,7 +431,8 @@ async fn interrupted_scan(service: &Service, database: &str, workspace: &Path, r
     paused.setting("REAL_PROBE", path(&probe));
     paused.setting("PATH", search.to_str().unwrap());
     let args = ["library", "scan", "new", "--reprobe"];
-    let before = library(service, &["files", "new"]).await;
+    let observed = async || without_probe_time(library(service, &["files", "new"]).await);
+    let before = observed().await;
     let scan = tokio::spawn(async move { paused.json(&args).await });
     eventually("probe started after inventory", async || {
         tools.join("started").exists().then_some(())
@@ -425,11 +445,20 @@ async fn interrupted_scan(service: &Service, database: &str, workspace: &Path, r
     let output = scan.await.unwrap();
     assert_eq!(output["files"], rows(&before).len());
     fs::remove_file(incoming).unwrap();
-    assert_eq!(library(service, &["files", "new"]).await, before);
+    assert_eq!(observed().await, before);
     let mut no_probe = Service::new(database.to_owned());
     no_probe.setting("PATH", path(&workspace.join("absent")));
     no_probe.failure(&args, "ffprobe").await;
-    assert_eq!(library(service, &["files", "new"]).await, before);
+    // The work stays queued with the earlier results, and the next scan finishes it.
+    let queued = observed().await;
+    assert!(
+        rows(&queued)
+            .iter()
+            .all(|f| f["inspection_pending"] == true)
+    );
+    assert_eq!(file_ids(&queued), file_ids(&before));
+    library(service, &["scan", "new"]).await;
+    assert_eq!(observed().await, before);
 }
 
 fn file_ids(files: &Value) -> BTreeMap<&str, &Value> {
@@ -467,7 +496,6 @@ async fn lifecycle(service: &Service, database: &str, db: &PgPool, workspace: &P
     fs::write(root.join(".hidden/hidden.mkv"), []).unwrap();
     library(service, &["add", "new", "movies", path(&root)]).await;
     rejected(service, &["add", "new", "music", path(&root)]).await;
-    rejected(service, &["add", "alternate", "movies", path(&root)]).await;
     rejected(service, &["scan", "nonexistent"]).await;
     let initial = library(service, &["scan", "new"]).await;
     assert_eq!(initial["added"], 2);
@@ -499,15 +527,18 @@ async fn lifecycle(service: &Service, database: &str, db: &PgPool, workspace: &P
             .any(|row| row["entry"]["title"] == "One")
     );
     fs::remove_file(nfo).unwrap();
-    fs::remove_file(&first).unwrap();
+    // Keep the file itself: a different file at the same path gets a new ID.
+    let parked = workspace.join("parked.mkv");
+    fs::rename(&first, &parked).unwrap();
     assert_eq!(library(service, &["scan", "new"]).await["missing"], 2);
     assert_eq!(rows(&library(service, &["files", "new"]).await).len(), 1);
     assert_eq!(
         rows(&library(service, &["files", "new", "--missing"]).await).len(),
         3
     );
-    fs::copy(&source, &first).unwrap();
-    fs::copy(&source, &second).unwrap();
+    fs::rename(&parked, &first).unwrap();
+    // Write in place. `fs::copy` would create a new file on macOS.
+    fs::write(&second, fs::read(&source).unwrap()).unwrap();
     let scan = library(service, &["scan", "new"]).await;
     assert_eq!(scan["restored"], 1);
     assert_eq!(scan["updated"], 1);
@@ -542,7 +573,11 @@ async fn lifecycle(service: &Service, database: &str, db: &PgPool, workspace: &P
     fs::remove_dir(&root).unwrap();
     fs::rename(offline, &root).unwrap();
     assert_eq!(library(service, &["scan", "new"]).await["restored"], 2);
-    assert_eq!(library(service, &["files", "new"]).await, before);
+    let files = library(service, &["files", "new"]).await;
+    assert_eq!(
+        without_probe_time(files),
+        without_probe_time(before.clone())
+    );
     for i in 0..520 {
         fs::write(root.join(format!("Test {i:03} (2021).mkv")), []).unwrap();
     }
@@ -553,7 +588,11 @@ async fn lifecycle(service: &Service, database: &str, db: &PgPool, workspace: &P
     .await
     .unwrap();
     rejected(service, &["scan", "new"]).await;
-    assert_eq!(library(service, &["files", "new"]).await, before);
+    let files = library(service, &["files", "new"]).await;
+    assert_eq!(
+        without_probe_time(files),
+        without_probe_time(before.clone())
+    );
     sqlx::query("ALTER TABLE library_files DROP CONSTRAINT late_failure")
         .execute(db)
         .await
@@ -572,11 +611,13 @@ async fn lifecycle(service: &Service, database: &str, db: &PgPool, workspace: &P
     })
     .await;
     eventually("queued scan published 522 items", async || {
-        (rows(&library(service, &["items", "new"]).await).len() == 522).then_some(())
+        (rows(&library(service, &["items", "new", "--limit", "1000"]).await).len() == 522)
+            .then_some(())
     })
     .await;
     worker.stop().await;
-    assert_eq!(rows(&library(service, &["files", "new"]).await).len(), 522);
+    let all = ["files", "new", "--limit", "1000"];
+    assert_eq!(rows(&library(service, &all).await).len(), 522);
     assert_eq!(library(service, &["scan", "new"]).await["unchanged"], 522);
 }
 

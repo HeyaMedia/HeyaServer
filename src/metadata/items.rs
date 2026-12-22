@@ -280,6 +280,9 @@ pub(crate) async fn review_search(
 }
 
 pub(crate) async fn review_candidates(pool: &PgPool, id: Uuid) -> Result<Vec<Hit>> {
+    if let Ok(client) = review_client() {
+        super::acoustic::renew_review(pool, &client, id).await?;
+    }
     let Some(receipt) = sqlx::query_scalar::<_, Uuid>(
         "SELECT m.lookup_request_key FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
@@ -414,10 +417,11 @@ fn choice(job: &Job) -> Option<(&str, Uuid)> {
     Some((mode, Uuid::parse_str(key).ok()?))
 }
 
-async fn acoustic_input(
+pub(super) async fn acoustic_input(
     pool: &PgPool,
-    job: &Job,
+    track: Uuid,
     file: Uuid,
+    key: Option<Uuid>,
 ) -> Result<Option<heya_metadata_client::api::FingerprintLookup>> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use heya_metadata_client::api::{FingerprintInput, FingerprintLookup};
@@ -428,8 +432,8 @@ async fn acoustic_input(
          WHERE e.id=$1 AND f.id=$2 AND e.available AND e.kind='track' AND f.status='ok'
            AND NOT f.rescan_needed AND e.duration_ms BETWEEN 1000 AND 86400000
            AND octet_length(a.fingerprint) BETWEEN 64 AND 65536",
-    ).bind(job.id).bind(file).fetch_optional(pool).await?;
-    let (Some((millis, raw)), Some(key)) = (row, job.lookup_retry_key) else {
+    ).bind(track).bind(file).fetch_optional(pool).await?;
+    let (Some((millis, raw)), Some(key)) = (row, key) else {
         return Ok(None);
     };
     let (words, tail) = raw.as_chunks::<4>();
@@ -556,7 +560,8 @@ pub(super) async fn submit(
             }
         }
         let submission = if let Some(("fingerprint", file)) = choice(&job) {
-            let Some(request) = acoustic_input(pool, &job, file).await? else {
+            let Some(request) = acoustic_input(pool, job.id, file, job.lookup_retry_key).await?
+            else {
                 terminal(pool, &job, "failed", Some("fingerprint_unavailable")).await?;
                 continue;
             };
@@ -641,6 +646,9 @@ async fn outcome(
     result: &LookupResult,
     cache: &mut hierarchy::EditionCache,
 ) -> Result<()> {
+    if let Some(("fingerprint", file)) = choice(job) {
+        super::acoustic::asked(pool, file, &result.state).await?;
+    }
     match result.state {
         LookupState::Ready
             if result.entity_id.is_some_and(|id| !id.is_nil())

@@ -245,7 +245,8 @@ pub(super) async fn prepare(
          FROM entities e JOIN entities p ON p.id=e.parent_id LEFT JOIN entities gp ON gp.id=p.parent_id
          LEFT JOIN tv_episodes s ON s.id=e.id LEFT JOIN tv_seasons n ON n.id=e.id
          LEFT JOIN music_tracks t ON t.id=e.id LEFT JOIN entity_metadata m ON m.entity_id=e.id
-         WHERE p.id=$1 AND e.available AND (m.entity_id IS NULL OR (m.match_state='no_match'
+         WHERE p.id=$1 AND e.available AND (m.entity_id IS NULL OR ((m.match_state='no_match'
+             OR (m.match_state='needs_review' AND m.lookup_request_key=m.acoustid_receipt))
            AND m.provider_entity_key IS NULL AND m.dismissed_fingerprint IS NULL
            AND m.review_choice_key IS NULL AND m.last_error IS DISTINCT FROM 'deleted'))
          ORDER BY e.id",
@@ -563,7 +564,9 @@ async fn local_single(pool: &PgPool, album: Uuid, artist: &str) -> sqlx::Result<
                           'probe_music_tag_releasetype','probe_music_tag_disctotal')
          WHERE t.parent_id=$1 AND t.available AND t.kind='track' AND NOT f.rescan_needed
            AND tr.disc_number=1 AND tr.track_number=1 AND t.duration_ms>0
-           AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id=t.id)
+           AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id=t.id
+               AND NOT coalesce(m.match_state='needs_review'
+                   AND m.lookup_request_key=m.acoustid_receipt,false))
            AND NOT EXISTS (SELECT FROM entities o WHERE o.parent_id=$1 AND o.id<>t.id AND o.available)
            AND NOT EXISTS (SELECT FROM entity_files y WHERE y.entity_id=t.id AND y.file_id<>f.id)
            AND NOT EXISTS (SELECT FROM library_files_details code WHERE code.file_id=f.id
@@ -734,7 +737,9 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         JOIN entities e ON e.id=x.id AND e.title=x.title AND e.available ORDER BY e.id
         ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
            language=excluded.language,match_state='ready',next_retry_at=now(),last_error=NULL,attempts=0
-        WHERE m.match_state='no_match' AND m.provider_entity_key IS NULL AND m.dismissed_fingerprint IS NULL
+        WHERE (m.match_state='no_match'
+            OR (m.match_state='needs_review' AND m.lookup_request_key=m.acoustid_receipt))
+          AND m.provider_entity_key IS NULL AND m.dismissed_fingerprint IS NULL
           AND m.review_choice_key IS NULL AND m.last_error IS DISTINCT FROM 'deleted'
         RETURNING entity_id")
         .bind(locals).bind(titles).bind(providers).bind(languages).fetch_all(&mut **tx).await?;

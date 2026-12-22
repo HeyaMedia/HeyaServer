@@ -45,13 +45,17 @@ pub(crate) struct Root {
     pub(crate) storage: Storage,
     /// An absolute local path or a path within an SMB share.
     pub(crate) root_path: String,
+    /// A second local directory that file links under this path may point into.
+    pub(crate) link_root: Option<String>,
 }
 
 macro_rules! root_query {
     ($filter:literal) => {
         concat!(
             "SELECT p.id,p.library_id,p.path AS root_path,
-            CASE c.value WHEN 'file' THEN 'local' ELSE c.value END AS storage
+            CASE c.value WHEN 'file' THEN 'local' ELSE c.value END AS storage,
+            (SELECT k.value FROM libraries_config k WHERE k.library_id=p.library_id
+                AND k.library_path_id=p.id AND k.key='link_root') AS link_root
             FROM library_paths p JOIN libraries l ON l.id=p.library_id
             JOIN libraries_config c ON c.library_id=p.library_id
                 AND c.library_path_id=p.id AND c.key='share_type'
@@ -269,7 +273,7 @@ impl Volume {
         purpose: Purpose,
     ) -> Result<Self, Error> {
         match root.storage {
-            Storage::Local => Ok(Self::local(&root.root_path, None)),
+            Storage::Local => Ok(Self::local(&root.root_path, root.link_root.as_deref())),
             Storage::Smb => {
                 let mut borrowed;
                 let conn = match db.into() {
@@ -749,6 +753,7 @@ mod tests {
             library_id: Uuid::nil(),
             storage: Storage::Local,
             root_path: "/srv/media".into(),
+            link_root: None,
         };
         assert!(Volume::open(&pool, &root, Purpose::Scan).await.is_ok());
     }

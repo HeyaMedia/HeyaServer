@@ -190,6 +190,34 @@ Use `reading.restart` for restart availability. `reading.sections` excludes the 
 Each list holds up to 100 entries. `date` is the day where the episode is first shown. `airs_at` is set when the exact time is known.
 `started` is true when the account has progress in the series. Resolve `series_id` with `POST /v1/browse/resolve` for artwork.
 
+### Missing collection films
+
+`GET /v1/collections/{key}/missing` lists the films of a collection that are not in the account's libraries. `key` is the collection ID that browsing returns.
+
+The server returns `404` when the account can see no film of the collection. A film in a library that the account cannot open counts as missing. The server excludes each film that the account can see in any library. It matches films by TMDB ID and by metadata record ID.
+
+| Field | Value |
+| --- | --- |
+| `state` | `ready`, `pending` or `unavailable` |
+| `overview` | Collection description, or `null` |
+| `total` | Number of films in the collection, including the films in the library |
+| `parts` | Missing films by release date, with undated films last |
+
+Each part has `title`, `date`, `year`, `tmdb_id`, `released` and `image`. `released` is true when `date` is today or earlier in UTC. `date` and `year` can be `null`. `image` is a poster preview path, or `null`.
+
+`GET /v1/collections/{key}/missing/{tmdb_id}/poster` serves that poster with the same access rule. It takes the `w` and `v` parameters of other artwork paths. The server reads only the image that a held collection answer names, and returns `404` for any other film. After a restart, read the list again before the posters. The server keeps no original of these posters, and `HEYA_ARTWORK_CACHE_BYTES` limits their sizes.
+
+`pending` means that the metadata service is fetching the collection. Ask again after a few seconds. In the `pending` and `unavailable` states, `total` is `0` and `parts` is empty.
+
+The state is `unavailable` in these conditions:
+
+- The collection has no TMDB ID, such as a collection that a person made.
+- No visible film in the collection has a metadata match in a library with metadata lookups on.
+- The server has no metadata token.
+- The metadata service fails, or does not answer within 5 seconds.
+
+The server keeps a `ready` answer from the metadata service in memory for 1 hour, for each collection and language. It holds at most 128 entries. It reads the account's libraries on each request.
+
 ### Music by contributor and work
 
 These routes read the credits of available albums and tracks in granted libraries. A contributor does not need a local artist.

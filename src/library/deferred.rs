@@ -33,6 +33,11 @@ const PARALLEL_INSPECTIONS: usize = 3;
 const ATTEMPTS: i32 = 4;
 const BUSY_DELAY: Duration = Duration::from_secs(2);
 const PROCESS_WINDOW: Duration = Duration::from_secs(8);
+const SHARED_PROBES: usize = 512;
+
+/// Probe results by content stamp and extension. Hard links share one read, also
+/// when they fall in different batches.
+type Probes = HashMap<(String, String), Value>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "library_probe", unique(by_args))]
@@ -232,7 +237,16 @@ async fn hints(conn: &mut PgConnection, files: &[Pending]) -> Result<parse::Side
         .filter(|file| file.class == "primary")
         .map(|file| file.id)
         .collect();
-    let assets: HashMap<_, _> = facts::associations(conn, &primary_ids)
+    sidecars(conn, &primary_ids).await
+}
+
+/// The sidecar hints beside these primary files. Paths are relative, so pass
+/// files from one library path at a time.
+pub(super) async fn sidecars(
+    conn: &mut PgConnection,
+    primary_ids: &[Uuid],
+) -> Result<parse::Sidecars> {
+    let assets: HashMap<_, _> = facts::associations(conn, primary_ids)
         .await?
         .into_iter()
         .filter(|asset| asset.hint_ready)
@@ -436,6 +450,7 @@ async fn step(
     scope: Scope<'_>,
     stats: &mut Report,
     strict: bool,
+    seen: &mut Probes,
 ) -> Result<Step> {
     let work = candidates(conn, root, scope).await?;
     if work.is_empty() {
@@ -460,7 +475,8 @@ async fn step(
     let cached = facts::load(conn, &ids).await?;
     let mut spare = spare_sessions(scope.worker_pool, &work);
     let width = spare.len() + 1;
-    let mut caches = vec![HashMap::new(); width];
+    let mut caches = vec![Probes::new(); width];
+    std::mem::swap(&mut caches[0], seen);
     let mut results = Vec::with_capacity(work.len());
     let mut bytes = 0;
     let started = Instant::now();
@@ -580,6 +596,10 @@ async fn step(
         }
     }
     drop(spare);
+    std::mem::swap(&mut caches[0], seen);
+    if seen.len() > SHARED_PROBES {
+        seen.clear();
+    }
     // Outages and root substitutions never spend individual retry budgets.
     ensure!(
         volume.identity().await?.stable == identity,
@@ -603,8 +623,9 @@ pub(super) async fn drain(
         probe_limit,
         ..Scope::default()
     };
+    let mut seen = Probes::new();
     for root in &roots {
-        while step(conn, library, root, scope, &mut stats, true)
+        while step(conn, library, root, scope, &mut stats, true, &mut seen)
             .await?
             .processed
         {}
@@ -644,6 +665,7 @@ impl Worker<Process> for Processor {
                     },
                     &mut stats,
                     false,
+                    &mut Probes::new(),
                 )
                 .await
                 {
@@ -720,10 +742,13 @@ pub(super) async fn run(pool: &PgPool, library_id: Uuid, limit: u32) -> Result<R
         files: Some(&ids),
         ..Scope::default()
     };
+    let mut seen = Probes::new();
     for root in &roots {
-        while step(&mut conn, &library, root, scope, &mut stats, true)
-            .await?
-            .processed
+        while step(
+            &mut conn, &library, root, scope, &mut stats, true, &mut seen,
+        )
+        .await?
+        .processed
         {}
     }
     stats.more_pending = sqlx::query_scalar(

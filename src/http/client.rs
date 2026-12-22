@@ -15,6 +15,9 @@ macro_rules! available_source {
 }
 
 mod artwork;
+pub(in crate::http) use artwork::{
+    PreviewQuery, remote_poster, remote_poster_query, remote_poster_source,
+};
 pub(crate) use artwork::{sweep as sweep_artwork, warm as warm_artwork};
 mod display;
 pub(in crate::http) use display::audio_label;

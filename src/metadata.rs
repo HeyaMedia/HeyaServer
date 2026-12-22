@@ -1,4 +1,5 @@
 //! Direct catalogue reads are stateless. Library operations persist locally.
+mod acoustic;
 mod collections;
 mod credits;
 mod display_links;
@@ -12,6 +13,11 @@ mod sync;
 mod work;
 mod writer;
 use crate::cli::json;
+pub(crate) use acoustic::{
+    FingerprintCandidate, FingerprintMatch, FingerprintSummary,
+    candidates as fingerprint_candidates, matches as fingerprint_matches,
+    summary as fingerprint_summary,
+};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 pub use display_links::display_links;

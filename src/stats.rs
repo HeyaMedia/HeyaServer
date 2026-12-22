@@ -44,7 +44,7 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
                 count(*) FILTER (WHERE class='primary' AND linked.file_id IS NOT NULL) AS identified,
                 count(*) FILTER (WHERE class='primary' AND NOT inspection_pending
                                  AND linked.file_id IS NULL) AS needs_review,
-                count(*) FILTER (WHERE class='primary' AND status IN ('error','encrypted')) AS invalid_media,
+                count(*) FILTER (WHERE class IN ('primary','extra') AND status IN ('error','encrypted')) AS invalid_media,
                 count(*) FILTER (WHERE class='sidecar' AND status='error') AS invalid_sidecars
          FROM library_files f
          JOIN library_paths p ON p.id=f.library_path_id

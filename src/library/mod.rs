@@ -182,6 +182,9 @@ pub enum Command {
         kind: Kind,
         #[command(flatten)]
         path: PathArguments,
+        /// Allow file symlinks to targets under this additional directory.
+        #[arg(long)]
+        link_root: Option<PathBuf>,
     },
     /// List the paths in a library.
     Paths { name: String },
@@ -334,9 +337,27 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
     use volume::paths;
 
     match action {
-        Command::Add { name, kind, path } => {
+        Command::Add {
+            name,
+            kind,
+            path,
+            link_root,
+        } => {
             let credentials_changed = path.smb_credentials_stdin || path.guest;
             let path = path.prepare().await?;
+            let link_root = match link_root {
+                Some(root) => {
+                    ensure!(
+                        matches!(path, paths::Prepared::Local { .. }),
+                        "SMB libraries do not allow --link-root"
+                    );
+                    match (paths::Input::Local { path: root }).prepare().await? {
+                        paths::Prepared::Local { path } => Some(path),
+                        paths::Prepared::Smb { .. } => unreachable!(),
+                    }
+                }
+                None => None,
+            };
             let existing: Option<Library> = sqlx::query_as(
                 "SELECT id,name,kind FROM libraries WHERE name=$1 AND removed_at IS NULL",
             )
@@ -345,8 +366,17 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             .await?;
             if let Some(existing) = existing {
                 let rows = paths::list(pool, existing.id).await?;
+                let saved = rows.iter().find(|saved| path.same_location(saved));
+                let saved_link_root: Option<String> = sqlx::query_scalar(
+                    "SELECT value FROM libraries_config
+                     WHERE library_id=$1 AND library_path_id=$2 AND key='link_root'",
+                )
+                .bind(existing.id)
+                .bind(saved.map(|saved| saved.id))
+                .fetch_optional(pool)
+                .await?;
                 ensure!(
-                    existing.kind == kind && rows.iter().any(|saved| path.same_location(saved)),
+                    existing.kind == kind && saved.is_some() && saved_link_root == link_root,
                     "library name already registered with different settings"
                 );
                 ensure!(
@@ -358,6 +388,10 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             path.check_new().await?;
             let mut tx = pool.begin().await?;
             let id = create(&mut tx, &name, kind, vec![path]).await?;
+            if let Some(root) = link_root {
+                let path_id = paths::list(&mut *tx, id).await?[0].id;
+                paths::set(&mut tx, id, Some(path_id), "link_root", &root).await?;
+            }
             audit(&mut tx, None, "library.created", "library", id).await?;
             tx.commit().await?;
             crate::cli::json(&id)
@@ -459,7 +493,12 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
         Command::Items { name, after, limit } => {
             let library = get(pool, &name).await?;
             let rows: Vec<Value> = sqlx::query_scalar(
-                "SELECT to_jsonb(e)-'entity_key' FROM entities e
+                "SELECT to_jsonb(e)-'entity_key' || jsonb_build_object('ids',coalesce((
+                     SELECT jsonb_object_agg(d.key,d.value) FROM entities_details d
+                     WHERE d.entity_id=e.id AND d.key IN ('tmdb','imdb','tvdb','tvmaze','anidb',
+                         'anilist','mal','apple','deezer','musicbrainz','musicbrainz_release',
+                         'isbn','asin','openlibrary','openlibrary_work','book_edition')
+                 ),'{}')) FROM entities e
                  WHERE library_id=$1 AND available AND ($2::uuid IS NULL OR id>$2)
                  ORDER BY id LIMIT $3",
             )
@@ -558,23 +597,54 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             .bind(limit)
             .fetch_all(pool)
             .await?;
-            // Inspection results are stored as typed rows. Operators read them
-            // as one probe document per file.
-            let ids: Vec<Uuid> = rows
-                .iter()
-                .filter_map(|row| row["id"].as_str()?.parse().ok())
-                .collect();
-            let mut conn = pool.acquire().await?;
-            let mut facts = inventory::facts::load(&mut conn, &ids).await?;
-            for row in &mut rows {
-                let id = row["id"].as_str().and_then(|id| id.parse().ok());
-                if let Some(facts) = id.and_then(|id| facts.remove(&id)) {
-                    row["probe"] = facts.probe;
-                }
-            }
+            describe_files(&mut *pool.acquire().await?, library.kind, &mut rows).await?;
             crate::cli::json(&rows)
         }
     }
+}
+
+/// Inspection results are stored as typed rows. Operators read them as one
+/// `probe` document per file, with the `entry` the scanner reads from it.
+async fn describe_files(
+    conn: &mut sqlx::PgConnection,
+    kind: Kind,
+    rows: &mut [Value],
+) -> Result<()> {
+    let id = |row: &Value, key: &str| row[key].as_str().and_then(|id| id.parse::<Uuid>().ok());
+    let ids: Vec<Uuid> = rows.iter().filter_map(|row| id(row, "id")).collect();
+    let mut facts = inventory::facts::load(conn, &ids).await?;
+    // Sidecar paths are relative to their library path.
+    let mut primary = std::collections::BTreeMap::<Uuid, Vec<Uuid>>::new();
+    for row in rows.iter().filter(|row| row["class"] == "primary") {
+        if let (Some(path), Some(file)) = (id(row, "library_path_id"), id(row, "id")) {
+            primary.entry(path).or_default().push(file);
+        }
+    }
+    let mut sidecars = std::collections::BTreeMap::new();
+    for (path, files) in primary {
+        sidecars.insert(path, deferred::sidecars(conn, &files).await?);
+    }
+    for row in rows {
+        let (probe, companions) = id(row, "id")
+            .and_then(|id| facts.remove(&id))
+            .map(|f| (f.probe, f.companions))
+            .unzip();
+        if let Some(companions) = companions {
+            row["companions"] = companions;
+        }
+        let entry = id(row, "library_path_id")
+            .filter(|_| row["class"] == "primary")
+            .and_then(|path| sidecars.get(&path))
+            .and_then(|sidecars| {
+                let path = row["path"].as_str()?;
+                parse::identify(kind, path, sidecars, probe.as_ref()).0
+            });
+        row["entry"] = serde_json::to_value(entry)?;
+        if let Some(probe) = probe {
+            row["probe"] = probe;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn configure(

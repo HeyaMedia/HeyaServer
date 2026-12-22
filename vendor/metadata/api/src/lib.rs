@@ -158,6 +158,42 @@ pub struct Hit {
     pub date: Option<String>,
     /// Installation-private token for a provider hit. Select within 15 minutes.
     pub candidate: Option<Uuid>,
+    /// What AcoustID reported. Present only on fingerprint candidates. Lookups
+    /// cached before this field existed omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(skip))]
+    pub recording: Option<FingerprintRecording>,
+}
+
+/// Evidence for one fingerprint candidate. It never confirms an identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FingerprintRecording {
+    /// AcoustID match score from 0 to 1. Recordings of one AcoustID track share it.
+    pub score: f64,
+    /// Recording length. Omitted if AcoustID has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    pub title: String,
+    /// Credited artist names in order. At most 8.
+    #[serde(default)]
+    pub artists: Vec<String>,
+    /// MusicBrainz release groups that contain the recording. At most 20:
+    /// albums first, then EPs and singles, then all others.
+    #[serde(default)]
+    pub release_groups: Vec<FingerprintReleaseGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FingerprintReleaseGroup {
+    /// MusicBrainz release group ID.
+    pub id: Uuid,
+    pub title: String,
+    /// MusicBrainz primary type, such as Album or Single.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_type: Option<String>,
+    /// MusicBrainz secondary types, such as Compilation or Live.
+    #[serde(default)]
+    pub secondary_types: Vec<String>,
 }
 
 #[derive(Default, Debug, Deserialize, JsonSchema, Clone, Serialize)]

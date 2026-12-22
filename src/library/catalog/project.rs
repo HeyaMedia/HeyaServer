@@ -31,16 +31,18 @@ async fn refresh_files(
              AND ($2::uuid[] IS NULL OR id=ANY($2))
              AND kind IN ('movie','episode','track','book','audiobook')
          ), parts AS (
-             SELECT ef.entity_id,ef.edition_label,ef.part_number,max(f.duration_ms) AS duration_ms,
+             SELECT ef.entity_id,ef.edition_label,ef.part_number,
+                    max(f.duration_ms) FILTER (WHERE f.status='ok') AS duration_ms,
                     bool_or(q.uhd) AS uhd,bool_or(q.hdr) AS hdr,bool_or(q.lossless) AS lossless
              FROM scoped e JOIN entity_files ef ON ef.entity_id=e.id
-             JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND f.class='primary'
+             -- An item with an unreadable or encrypted file stays listed, and is not playable.
+             JOIN library_files f ON f.id=ef.file_id AND f.status<>'missing' AND f.class='primary'
              LEFT JOIN LATERAL (
                  SELECT bool_or(kind='video' AND (width>=3840 OR height>=2160)) AS uhd,
                         bool_or(kind='video' AND hdr) AS hdr,
                         bool_or(kind='audio' AND (codec IN ('flac','alac','wavpack','ape','truehd','mlp',
                             'tta','shorten','als','tak','wmalossless') OR left(codec,4) IN ('pcm_','dsd_'))) AS lossless
-                 FROM file_streams s WHERE s.file_id=f.id AND s.kind IN ('video','audio')
+                 FROM file_streams s WHERE s.file_id=f.id AND f.status='ok' AND s.kind IN ('video','audio')
              ) q ON true
              GROUP BY ef.entity_id,ef.edition_label,ef.part_number
          ), editions AS (

@@ -281,6 +281,12 @@ pub(crate) async fn replace(
         {
             return Err(Conflict::PathExists.into());
         }
+        // The link root was allowed for the old folder only.
+        sqlx::query("DELETE FROM libraries_config WHERE library_id=$1 AND library_path_id=$2 AND key='link_root'")
+            .bind(library_id)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query("UPDATE library_paths SET path=$3 WHERE library_id=$1 AND id=$2")
             .bind(library_id)
             .bind(id)

@@ -34,6 +34,7 @@ Each library has one root and one kind.
 Several libraries can share a kind.
 Directory links never participate in traversal.
 File links must resolve inside the library or its explicit `--link-root` directory.
+Set the link root when you add the library. Moving that path to another folder clears it.
 The [fixture library](../testdata/library) uses relative links to [shared media](../testdata/media).
 
 On Unix, the scanner tracks each file by its device, inode, and birth time when available.

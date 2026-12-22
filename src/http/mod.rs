@@ -1,6 +1,7 @@
 mod admin;
 mod bulk;
 mod client;
+mod collections;
 mod error;
 mod events;
 mod files;
@@ -81,6 +82,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(admin::routes())
         .merge(sonic::routes())
         .merge(upcoming::routes())
+        .merge(collections::routes())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(10),

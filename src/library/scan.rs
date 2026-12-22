@@ -493,7 +493,10 @@ async fn scan_path(
             .await
             .context("library root unavailable")?
             .stable;
-        inventory::check_root_identity(conn, root.id, &identity).await?;
+        // A replaced folder is refused below, unless it is empty and the operator allows that.
+        if !args.allow_empty {
+            inventory::check_root_identity(conn, root.id, &identity).await?;
+        }
         Some(identity)
     } else {
         None
@@ -646,6 +649,12 @@ async fn scan_path(
                 retire.insert(row.id);
             }
             report.moved += 1;
+            // A film moved into an extras folder stops being that film's source.
+            if previous.get(from).is_some_and(|row| row.class == "primary")
+                && file.class != "primary"
+            {
+                detach.push((*id, None));
+            }
             let needs_probe =
                 args.reprobe || previous.get(from).is_some_and(|row| row.status != "ok");
             (*id, false, needs_probe && media, args.verify && media)
@@ -775,7 +784,10 @@ async fn scan_path(
         inventory::save_root_identity(&mut tx, library.id, root.id, publication.identity()).await?;
     } else if let Some(identity) = &identity {
         confirm_local(volume, identity).await?;
-        inventory::save_root_identity(&mut tx, library.id, root.id, identity).await?;
+        // An allowed empty folder keeps the saved identity, so the real one can return.
+        if !args.allow_empty || !snapshot.files.is_empty() {
+            inventory::save_root_identity(&mut tx, library.id, root.id, identity).await?;
+        }
     }
     ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
     tx.commit().await?;
@@ -819,6 +831,10 @@ enum MoveIdentity<'a> {
     Stamp(&'a str),
 }
 
+fn media_class(class: &str) -> bool {
+    matches!(class, "primary" | "extra")
+}
+
 fn find_moves(
     snapshot: &inventory::Snapshot,
     previous: &HashMap<String, Previous>,
@@ -853,7 +869,9 @@ fn find_moves(
             // An ambiguous hard link or incomplete branch is not evidence of a move.
             if counts[&identity] != 1
                 || before.path == file.path
-                || before.class != storage_class(file.class)
+                // A video can move between the main folder and an extras folder.
+                || (before.class != storage_class(file.class)
+                    && !(media_class(&before.class) && media_class(storage_class(file.class))))
                 || before.size_bytes != file.size_bytes
                 || before.modified_at != inventory::modified_at(file.modified_ns)
                 || inventory::under_skipped(&before.path, &snapshot.skipped)

@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "service/acoustic.rs"]
+mod acoustic;
 #[path = "service/admin.rs"]
 mod admin;
 #[path = "service/api_tokens.rs"]
@@ -27,6 +29,8 @@ mod library;
 mod listen;
 #[path = "service/markers.rs"]
 mod markers;
+#[path = "service/missing_films.rs"]
+mod missing_films;
 #[path = "service/music_people.rs"]
 mod music_people;
 #[path = "service/play_audio.rs"]

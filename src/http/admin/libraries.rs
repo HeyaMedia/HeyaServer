@@ -1017,6 +1017,8 @@ struct ScanFilter {
     offset: Option<i64>,
     include_total: Option<bool>,
     library_id: Option<Uuid>,
+    /// The job ID that a scan request returned.
+    job_id: Option<i64>,
     active: Option<bool>,
     before: Option<Uuid>,
     limit: Option<i64>,
@@ -1050,6 +1052,9 @@ async fn scans(
         );
         if let Some(id) = q.library_id {
             builder.push(" AND r.library_id=").push_bind(id);
+        }
+        if let Some(id) = q.job_id {
+            builder.push(" AND r.job_key=").push_bind(id);
         }
         if q.active == Some(true) {
             builder.push(" AND r.finished_at IS NULL");

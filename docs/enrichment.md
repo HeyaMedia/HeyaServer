@@ -114,6 +114,64 @@ Both must match. Only a missing TVmaze ID may be absent from the published ident
 Heya saves the verified revision and preserves the original evidence.
 A conflicting ID or multiple candidates require review.
 
+### Automatic fingerprint matching
+
+The worker can use a fingerprint for an available track that did not match. A wrong match is worse than no match.
+The track can have the state `no_match` or `needs_review`, or no lookup row.
+The worker waits until the artist and album matching finish. The library must have metadata lookups on.
+It does not change matched or failed tracks. It does not change an item that an administrator chose or dismissed.
+
+The server fingerprints these tracks before other tracks. It keeps at most 16 such jobs open.
+It adds at most four jobs in one pass, also for remote libraries. It does not analyze a whole remote library.
+A paused `audio_preparation` queue receives no new jobs.
+
+The worker starts at most two lookups in one pass and keeps at most four new lookups pending.
+Ordinary lookups that are due go first. One file version gets one automatic lookup.
+A changed file gets a new lookup. A manual **Identify with AcoustID** request also counts for that file version.
+
+A candidate must pass all these checks:
+
+| Check | Rule |
+| --- | --- |
+| Score | At least 0.9. |
+| Length | At most 3 seconds from the local track. |
+| Title | Equal after normalization, without guest credits. With no title, or with a file name as title, the artist must agree. |
+| Artist | Equal to one credit or to all credits, when both sides name an artist. |
+| Version | Both sides name the same version. |
+| Identifiers | The file's recording MBID and ISRC do not disagree. |
+| Album | A bound album appears in the release groups of the recording, by ID or title. A recording without release groups passes this check. |
+
+The version words are `remix`, `remixed`, `rmx`, `mix`, `live`, `instrumental`, `acoustic`, `edit`, `extended`,
+`sped`, `slowed`, `nightcore`, `karaoke`, `cover`, `version`, `demo`, `acapella`, `cappella`, `unplugged`,
+`dub`, `vip`, `reprise`, `orchestral`, `remaster`, `remastered` and `reverb`. A four-digit year also names a version.
+A bracketed part or a part after a dash names a version. The other words in that part, such as a remixer, must agree too.
+A version word in the title itself counts on both sides. `Live and Let Die` thus agrees with itself.
+A version in the file name counts when it is in brackets, or when the name ends with `remix`, `mix` or `edit`.
+
+Candidates with the same title, artists and version are one song.
+The worker picks the recording on the bound album, then on an album with the local title.
+It then uses the closest length and the lowest MBID.
+Two different songs that pass need review.
+So does a candidate with a good score and length that fails another check.
+Without a candidate of good score and length, the track keeps its state.
+
+The automatic match keeps the file's identifiers in force and sets no administrator choice.
+The ordinary binding checks apply. A refused binding goes to review.
+
+A review candidate token lasts 15 minutes. The server asks again when an administrator opens an older automatic review.
+
+| Answer | Worker action |
+| --- | --- |
+| No AcoustID result | Record `no_match` for this file version. |
+| `provider_disabled`, `credentials_rejected`, `provider_paused` | Keep the track state. Pause all automatic lookups for one hour. Use a new key. |
+| Candidates without recording details | The metadata server is older. Pause for one day. |
+| Rate limit | Pause for five minutes. |
+| Other failure | Retry this file with a longer delay. |
+
+`GET /v1/admin/metadata/{id}` returns `fingerprint` for an automatic match and `fingerprint_candidates` for review candidates.
+`GET /v1/admin/metadata/{id}/match` also returns `fingerprint`.
+`GET /v1/admin/overview` returns `metadata.fingerprints` with the service status and the track counts.
+
 ## Defaults
 
 The worker handles up to 16 due lookups per pass and keeps up to 48 requests in flight.
@@ -193,7 +251,7 @@ Use **Search catalog** to find saved records of the same kind. `GET /v1/admin/me
 
 `GET /v1/admin/metadata/{id}/review` reads the saved edition without contacting providers. Its version must match the review row. Save one decision at a time with `POST` to the same route. Local title, year, description and image choices survive catalog refreshes. Reset a field to follow the catalog again.
 
-For unmatched tracks, **Identify with AcoustID** uses the stored Chromaprint analysis. Only the compressed fingerprint and duration leave the server. Heya Metadata scopes cached results to the installation. The worker keeps hits for 90 days and empty results for seven days. Review the recording candidates before choosing one. Private selection tokens last 15 minutes.
+For unmatched tracks, **Identify with AcoustID** uses the stored Chromaprint analysis. Only the compressed fingerprint and duration leave the server. Heya Metadata scopes cached results to the installation. The worker keeps hits for 90 days and empty results for seven days. Review the recording candidates before choosing one. Private selection tokens last 15 minutes. The worker also starts its own [fingerprint lookups](#automatic-fingerprint-matching).
 
 All routes require an administrator session. Use the local item identifier for `{id}`.
 

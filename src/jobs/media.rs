@@ -142,8 +142,13 @@ impl Task {
     }
 
     async fn enqueue(self, client: &Client, target: Target) -> Result<i64> {
+        self.enqueue_at(client, target, 1).await
+    }
+
+    async fn enqueue_at(self, client: &Client, target: Target, priority: i16) -> Result<i64> {
         let opts = InsertOpts::default()
             .with_queue(self.queue())
+            .with_priority(priority)
             .with_max_attempts(3)
             .with_unique(UniqueOpts::new().with_by_args(true).with_by_state([
                 JobState::Available,
@@ -224,6 +229,24 @@ impl Task {
         .fetch_all(pool)
         .await?)
     }
+}
+
+/// Fingerprint the files that matching waits for. Each entry is a library, a
+/// file and its content stamp.
+pub(crate) async fn queue_fingerprints(
+    pool: &PgPool,
+    files: Vec<(Uuid, Uuid, String)>,
+) -> Result<()> {
+    let client = Client::builder(pool.clone()).build()?;
+    for (library_id, item_id, stamp) in files {
+        let target = Target {
+            library_id,
+            item_id,
+            stamp,
+        };
+        Task::Fingerprint.enqueue(&client, target).await?;
+    }
+    Ok(())
 }
 
 /// A played file gets both indexes even on a remote library. Hand the work
@@ -467,7 +490,9 @@ impl Cursor {
                 if added == limit {
                     return Ok(());
                 }
-                self.task.enqueue(client, target).await?;
+                // Unmatched tracks take priority over this walk in ID order.
+                let priority = if self.task == Task::Fingerprint { 2 } else { 1 };
+                self.task.enqueue_at(client, target, priority).await?;
                 added += 1;
             }
             self.after = Some(next);

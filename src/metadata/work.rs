@@ -39,6 +39,18 @@ impl Job {
         m.provider_entity_key AS provider,m.language,m.document_key,m.review_choice_key,m.attempts,m.last_error,
         m.lookup_request_key,m.refresh_request_key,m.lookup_retry_key";
 
+    /// One row of an available item whose library has lookups on.
+    pub(super) async fn find(pool: &PgPool, id: Uuid) -> sqlx::Result<Self> {
+        let sql = format!(
+            "SELECT {} FROM entity_metadata m {ACTIVE} WHERE e.id=$1 AND e.available",
+            Self::FIELDS
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_one(pool)
+            .await
+    }
+
     pub async fn due(pool: &PgPool, states: &[&str], limit: i64) -> sqlx::Result<Vec<Self>> {
         Self::due_in_lane(pool, states, limit, Lane::Any).await
     }

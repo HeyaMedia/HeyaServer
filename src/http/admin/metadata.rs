@@ -3,7 +3,8 @@ mod fields;
 
 use super::*;
 use crate::metadata::{
-    Recheck, queue_hierarchy, recheck, retry_in, review_candidates, select_in, set_title,
+    FingerprintCandidate, FingerprintMatch, Recheck, fingerprint_candidates, fingerprint_matches,
+    queue_hierarchy, recheck, retry_in, review_candidates, select_in, set_title,
 };
 use futures_util::{StreamExt, stream};
 use heya_metadata_client::api::Hit;
@@ -670,6 +671,12 @@ struct Lookup {
     #[schemars(with = "Vec<Hit>")]
     #[sqlx(skip)]
     candidates: Vec<Hit>,
+    /// How the candidates that hold recording details compare with the local file.
+    #[sqlx(skip)]
+    fingerprint_candidates: Vec<FingerprintCandidate>,
+    /// Why a fingerprint bound the current record. Null for other matches.
+    #[sqlx(skip)]
+    fingerprint: Option<FingerprintMatch>,
 }
 
 async fn lookups(
@@ -777,8 +784,19 @@ async fn read(pool: PgPool, f: Filter, id: Option<Uuid>) -> Result<Vec<Lookup>> 
     )
     .for_each_concurrent(8, |row| async move {
         row.candidates = candidates(pool, row.id).await;
+        match fingerprint_candidates(pool, row.id, &row.candidates).await {
+            Ok(evidence) => row.fingerprint_candidates = evidence,
+            Err(error) => {
+                tracing::warn!(item = %row.id, %error, "could not compare fingerprint candidates")
+            }
+        }
     })
     .await;
+    let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+    let mut found = fingerprint_matches(pool, &ids).await?;
+    for row in &mut rows {
+        row.fingerprint = found.remove(&row.id);
+    }
     Ok(rows)
 }
 

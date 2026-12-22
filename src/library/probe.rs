@@ -122,9 +122,11 @@ pub(crate) async fn read(file: &File) -> Result<Value> {
             "-i",
         ])
         .arg(&input);
+    // A missing program is `NotFound` too. Keep it apart from a missing file,
+    // which reads as a source that changed.
     let Some(output) = output(command, 4 << 20)
         .await
-        .context("run ffprobe from PATH")?
+        .map_err(|error| anyhow::anyhow!("run ffprobe from PATH: {error}"))?
     else {
         return Ok(json!({"error":"invalid_media"}));
     };

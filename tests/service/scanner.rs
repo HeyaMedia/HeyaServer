@@ -213,9 +213,12 @@ impl Scanner<'_> {
         let scanned = admin
             .get(&format!("/v1/admin/scans?job_id={}", queued["job_id"]))
             .await;
-        assert_eq!(scanned[0]["stage"], "completed");
-        assert_eq!(scanned[0]["report"]["processing_pending"], 5);
-        assert_eq!(scanned[0]["report"]["probes"], 0);
+        assert_eq!(scanned.as_array().unwrap().len(), 1);
+        assert_eq!(scanned[0]["outcome"], "completed");
+        assert_eq!(
+            scanned[0]["summary"],
+            "12 files observed, 5 awaiting processing"
+        );
         assert!(reads(tools).is_empty());
         assert_eq!(
             count(
@@ -238,10 +241,22 @@ impl Scanner<'_> {
         let next = queue().await;
         completed(db, &next["job_id"]).await;
         let state = admin.get("/v1/admin/libraries").await;
-        assert_eq!(state[0]["last_stage"], "completed");
-        assert!(state[0]["processing_pending"].as_u64().unwrap() >= 1);
+        assert_eq!(state[0]["last_scan"]["outcome"], "completed");
+        let summary = state[0]["last_scan"]["summary"].as_str().unwrap();
+        assert!(
+            summary.ends_with("awaiting processing")
+                && !summary.ends_with(" 0 awaiting processing"),
+            "{summary}"
+        );
         assert_eq!(process_count(db).await, 1);
-        assert!(rows(&library(service, &["items", "screen"]).await).is_empty());
+        // Videos are listed from their names and hints while inspection is still running.
+        // The edited film may still be waiting for its pending sidecar.
+        eventually("videos listed before inspection", async || {
+            let items = library(service, &["items", "screen"]).await;
+            let listed = titles(&items);
+            (listed.contains("Bad Video") && listed.contains("Batman Returns")).then_some(())
+        })
+        .await;
         fs::write(tools.join("continue"), []).unwrap();
         processed(db, id).await;
         let items = library(service, &["items", "screen"]).await;
@@ -278,7 +293,7 @@ impl Scanner<'_> {
             })
             .collect();
         let film = by_name["Batman Returns (1992).mp4"];
-        assert_eq!(film["issue"], "sidecar_conflict");
+        assert_eq!(film["last_error"], "sidecar_conflict");
         assert!(!rows(&film["probe"]["streams"]).is_empty());
         assert_eq!(
             by_name["Bad Video (2024).mp4"]["probe"]["error"],
@@ -355,7 +370,7 @@ impl Scanner<'_> {
         for name in ["First (2020).mp4", "Second (2021).mp4", "Third (2022).mp4"] {
             fs::copy(media, root.join(name)).unwrap();
         }
-        let id = add(service, "limits", "movies", &root).await;
+        add(service, "limits", "movies", &root).await;
         processing(db, true).await;
         let worker = service.start("worker").await;
         let job = library(service, &["scan", "limits", "--queue"]).await;
@@ -371,21 +386,14 @@ impl Scanner<'_> {
         assert_eq!(one["probes"], 1);
         assert_eq!(one["pending_probes"], 2);
         assert_eq!(reads(tools).len(), before + 1);
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM library_files WHERE library_id=$1 AND inspection_pending",
-        )
-        .bind(id)
-        .fetch_one(db)
-        .await
-        .unwrap();
-        assert_eq!(pending, 2);
+        let unread = "SELECT count(*) FROM library_files f JOIN libraries l ON l.id=f.library_id
+             WHERE l.name='limits' AND f.probed_at IS NULL";
+        assert_eq!(count(db, unread).await, 2);
         assert_eq!(rows(&library(service, &["items", "limits"]).await).len(), 3);
-        sqlx::query("UPDATE river_job SET state='cancelled',finalized_at=now() WHERE kind='library_process' AND state='available' AND args->>'id'=$1")
-            .bind(id.to_string()).execute(db).await.unwrap();
         processing(db, false).await;
-        let worker = service.start("worker").await;
-        processed(db, id).await;
-        worker.stop().await;
+        // A later full scan resumes the probes that the limit left.
+        assert_eq!(library(service, &["scan", "limits"]).await["probes"], 2);
+        assert_eq!(count(db, unread).await, 0);
         assert_eq!(reads(tools).len(), before + 3);
         assert_eq!(
             library(service, &["scan", "limits", "--verify"]).await["decode_checks"],
@@ -518,8 +526,13 @@ impl Scanner<'_> {
         );
         worker.stop().await;
         let report = library(service, &["scan", "retries"]).await;
-        assert_eq!(report["processing_failed"], 1);
-        assert_eq!(report["probes"], 0);
+        // A scan retries failed work, also when the file has not changed.
+        assert_eq!(report["processing_failed"], 0);
+        assert_eq!(report["probes"], 1);
+        assert_eq!(
+            titles(&library(service, &["items", "retries"]).await),
+            BTreeSet::from(["Exhausted", "Recover"])
+        );
         let report = library(service, &["scan", "retries", "--reprobe"]).await;
         assert_eq!(report["processing_failed"], 0);
         assert_eq!(report["probes"], 2);
@@ -587,10 +600,13 @@ impl Scanner<'_> {
             .unwrap();
         assert_eq!(eligibility["eligible"], 1);
         assert_eq!(eligibility["analyzed"], 0);
-        assert_eq!(
-            library(service, &["files", "synthetic-tags"]).await[0]["probe"]["music"]["has_lyrics"],
-            true
-        );
+        // Files list in ID order, so pick the audio file by its class.
+        let files = library(service, &["files", "synthetic-tags"]).await;
+        let audio = rows(&files)
+            .iter()
+            .find(|row| row["class"] == "primary")
+            .unwrap();
+        assert_eq!(audio["probe"]["music"]["has_lyrics"], true);
         let credentials = service.account("lyrics-reader", "synthetic-tags").await;
         let running = service.start("serve").await;
         let api = Api::login(service, &running, &credentials).await;

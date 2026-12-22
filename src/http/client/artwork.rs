@@ -120,7 +120,7 @@ struct ArtworkPath {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct PreviewQuery {
+pub(in crate::http) struct PreviewQuery {
     /// Requested width in pixels. The server selects the nearest preview size.
     w: Option<u32>,
     /// Source revision from the browse response.
@@ -148,6 +148,45 @@ pub fn preview_url(item_id: Uuid, role: &str, width: u32, source: &str) -> Strin
         snap(width),
         revision(role, source)
     )
+}
+
+/// The address of a provider poster, when it is from a host that the server reads.
+pub(in crate::http) fn remote_poster_source(image: &serde_json::Value) -> Option<String> {
+    super::display::image_url(image, "poster")
+}
+
+/// The revision and width part of a poster path for a film that is in no library.
+pub(in crate::http) fn remote_poster_query(source: &str) -> String {
+    let role = Role::Poster;
+    format!(
+        "w={}&v={}",
+        role.default_width(),
+        revision(role.name(), source)
+    )
+}
+
+/// Serve the poster of a film that is in no library. The caller checks access
+/// and takes `source` from a provider record, never from the request.
+pub(in crate::http) async fn remote_poster(
+    tmdb: u64,
+    source: &str,
+    query: PreviewQuery,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let role = Role::Poster;
+    let width = snap(query.w.unwrap_or_else(|| role.default_width()));
+    let place = library::Place::external(tmdb);
+    let render = || async {
+        let original = provider::original(source, role, width).await?;
+        Some(Original {
+            copy: false,
+            ..original
+        })
+    };
+    let bytes = cache::get_or_render(&place, source, role, width, render)
+        .await
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    respond(bytes, source, role, query.v.as_deref(), headers)
 }
 
 pub fn routes() -> ApiRouter<PgPool> {

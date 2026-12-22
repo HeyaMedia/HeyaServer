@@ -76,6 +76,9 @@ struct Synchronization {
     failed_snapshots: i64,
     #[schemars(with = "std::collections::BTreeMap<String,i64>")]
     lookup_counts: Value,
+    /// Automatic fingerprint lookups for unmatched tracks.
+    #[sqlx(skip)]
+    fingerprints: crate::metadata::FingerprintSummary,
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
@@ -130,7 +133,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
     )
     .fetch_one(&pool)
     .await?;
-    let metadata = sqlx::query_as(
+    let mut metadata: Synchronization = sqlx::query_as(
         "WITH states AS (SELECT match_state,count(*) AS n FROM entity_metadata GROUP BY match_state)
          SELECT max(last_sync_at) IS NOT NULL AS connected_before,
                 coalesce(max(cursor) FILTER (WHERE feed_key='completed'),0) AS completed_cursor,
@@ -148,6 +151,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
     )
     .fetch_one(&pool)
     .await?;
+    metadata.fingerprints = crate::metadata::fingerprint_summary(&pool).await?;
     Ok(Json(Overview {
         observed_at,
         traffic: crate::http::traffic::snapshot(),

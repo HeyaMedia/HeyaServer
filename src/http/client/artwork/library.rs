@@ -19,6 +19,7 @@ use uuid::Uuid;
 use super::{Original, WIDTHS, cache};
 
 const MANIFEST: &str = "manifest.tsv";
+const EXTERNAL: &str = "external";
 const MANIFEST_VERSION: &str = "heya-artwork-v1";
 const FIELD_ESCAPE: &AsciiSet = &CONTROLS.add(b'%');
 static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
@@ -91,6 +92,17 @@ impl Place {
             shared: folders.len() < chain.len(),
             stem,
         })
+    }
+
+    /// A film that is in no library. It keeps no original, so the size budget
+    /// bounds what it uses, and the sweep of item folders leaves it alone.
+    pub(super) fn external(tmdb: u64) -> Self {
+        Self {
+            shelf: EXTERNAL,
+            levels: vec![(tmdb.to_string(), Uuid::from_u128(tmdb.into()))],
+            stem: "poster".to_owned(),
+            shared: false,
+        }
     }
 
     fn owner(&self) -> Uuid {
@@ -399,6 +411,9 @@ fn scan(until: Instant) -> Vec<Found> {
     for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
         let path = entry.path();
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.file_name() == EXTERNAL {
+                continue;
+            }
             tops.extend(
                 fs::read_dir(&path)
                     .into_iter()

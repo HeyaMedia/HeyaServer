@@ -1,6 +1,6 @@
 //! Explain the current binding from local evidence. No provider calls or file reads.
 use super::*;
-use crate::metadata::parts;
+use crate::metadata::{FingerprintMatch, fingerprint_matches, parts};
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +68,8 @@ pub(super) struct MatchAssessment {
     identifiers: Vec<IdentifierComparison>,
     embedded_titles: Vec<String>,
     sidecar_titles: Vec<String>,
+    /// Why a fingerprint bound the current record. Null for other matches.
+    fingerprint: Option<FingerprintMatch>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -228,6 +230,8 @@ pub(super) async fn read(
             }
         }
     }
+    let fingerprint = fingerprint_matches(&pool, &[id]).await?.remove(&id);
+    let acoustic = item.acoustic || fingerprint.is_some();
     let mut reasons = Vec::new();
     if item
         .music_ids
@@ -246,7 +250,7 @@ pub(super) async fn read(
     );
     if item.chosen {
         reasons.push(MatchReason::ManualChoice);
-    } else if item.acoustic {
+    } else if acoustic {
         reasons.push(MatchReason::AcousticFingerprint);
     } else if item.provider_id.is_none() && item.fingerprint_available && !standalone {
         reasons.push(MatchReason::FingerprintAvailable);
@@ -340,7 +344,7 @@ pub(super) async fn read(
             MatchConfidence::Conflicting
         } else if !identifiers.is_empty() {
             MatchConfidence::VerifiedIds
-        } else if supported || item.ordered || item.chosen || item.acoustic {
+        } else if supported || item.ordered || item.chosen || acoustic {
             MatchConfidence::Supported
         } else if generic {
             MatchConfidence::PositionOnly
@@ -364,5 +368,6 @@ pub(super) async fn read(
         identifiers,
         embedded_titles,
         sidecar_titles,
+        fingerprint,
     }))
 }
