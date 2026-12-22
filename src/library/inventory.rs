@@ -68,7 +68,7 @@ pub(crate) fn extras_folder(name: &str) -> Option<&'static str> {
     })
 }
 
-fn extra(path: &Path) -> Option<&'static str> {
+pub(crate) fn extra(path: &Path) -> Option<&'static str> {
     for parent in path.ancestors().skip(1).filter_map(Path::file_name) {
         if let Some(asset) = extras_folder(&parent.to_string_lossy()) {
             return Some(asset);

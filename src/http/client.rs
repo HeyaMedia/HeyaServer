@@ -727,6 +727,10 @@ struct Source {
 struct Detail {
     item: Item,
     sources: Vec<Source>,
+    /// Trailers and other extra videos of a movie, series or season. They are not playback
+    /// sources. Play one with `POST /v1/files/{id}/ticket`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    extras: Vec<crate::library::extras::Extra>,
     /// Song credits, release tags and recording identifiers. Only present for tracks.
     #[serde(skip_serializing_if = "Option::is_none")]
     recording: Option<recording::RecordingInfo>,
@@ -853,9 +857,25 @@ async fn detail(
         recording::RecordingInfo::new(probe, record)
     });
     let music = music_detail::load(&pool, session.user, id, item.library_id, &item.kind).await?;
+    let extras_of = match item.kind.as_str() {
+        "movie" => Some((item.id, false, None)),
+        "tv" | "anime" => Some((item.id, true, None)),
+        "season" => item
+            .parent_id
+            .zip(item.number)
+            .map(|(series, number)| (series, true, Some(number))),
+        _ => None,
+    };
+    let extras = match extras_of {
+        Some((owner, series, season)) => {
+            crate::library::extras::list(&pool, item.library_id, owner, series, season).await?
+        }
+        None => Vec::new(),
+    };
     Ok(Json(Detail {
         item,
         sources,
+        extras,
         recording,
         music,
         metadata,

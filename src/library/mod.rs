@@ -3,6 +3,7 @@ mod bootstrap;
 mod catalog;
 mod companions;
 pub(crate) mod deferred;
+pub(crate) mod extras;
 pub(crate) mod inventory;
 pub(crate) mod markers;
 mod parse;
