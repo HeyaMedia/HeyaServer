@@ -26,7 +26,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "AdminDatabase")]
-struct Database {
+pub(super) struct Database {
     size_bytes: i64,
     /// Share of block reads that the PostgreSQL cache served, from 0 to 1.
     /// Null before the first read.
@@ -63,7 +63,7 @@ struct Vacuum {
     finished_at: Option<crate::Timestamp>,
 }
 
-async fn report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Database>> {
+pub(super) async fn report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Database>> {
     let (size_bytes, cache_hit_rate): (i64, Option<f64>) = sqlx::query_as(
         "SELECT pg_database_size(current_database()),
             blks_hit::double precision/nullif(blks_hit+blks_read,0)

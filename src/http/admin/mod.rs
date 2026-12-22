@@ -9,6 +9,7 @@ mod libraries;
 mod metadata;
 mod operations;
 mod short_songs;
+mod support;
 mod system;
 
 use aide::{
@@ -131,6 +132,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminMarkers"
             | "adminDownloadModels"
             | "adminWorkWindows"
+            | "adminLogLevel"
+            | "adminSupportBundle"
     ) {
         op = errors::<400>(
             op,
@@ -256,6 +259,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(libraries::routes())
         .merge(operations::routes())
         .merge(short_songs::routes())
+        .merge(support::routes())
         .merge(metadata::routes())
         .merge(system::routes())
 }

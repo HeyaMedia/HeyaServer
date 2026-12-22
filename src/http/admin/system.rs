@@ -46,6 +46,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/log-level",
+            get_with(log_level, |op| {
+                admin(op, "adminLogLevel")
+                    .summary("Read the log level of the serving process")
+                    .response::<200, Json<LogLevel>>()
+            })
+            .put_with(set_log_level, |op| {
+                admin(op, "adminSetLogLevel")
+                    .summary("Change the log level until the serving process restarts")
+                    .response::<200, Json<LogLevel>>()
+            }),
+        )
+        .api_route(
             "/v1/admin/restart",
             post_with(restart, |op| {
                 admin(op, "adminRestart")
@@ -421,6 +434,41 @@ async fn logs(_: Admin, Query(p): Query<LogPage>) -> Result<Json<Vec<journal::Li
         p.after,
         limit(p.limit) as usize,
     )))
+}
+
+#[derive(Serialize, JsonSchema)]
+struct LogLevel {
+    /// The level of Heya's own modules now. Null when logging is off.
+    level: Option<journal::Level>,
+    /// Whether an administrator chose this level since the process started.
+    overridden: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetLogLevel {
+    /// Null returns to the configured level.
+    level: Option<journal::Level>,
+}
+
+async fn log_level(_: Admin) -> Json<LogLevel> {
+    let (level, overridden) = journal::level();
+    Json(LogLevel { level, overridden })
+}
+
+async fn set_log_level(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(input): Json<SetLogLevel>,
+) -> Result<Json<LogLevel>> {
+    let mut tx = pool.begin().await?;
+    let subject = input.level.map_or("configured", journal::Level::name);
+    audit(&mut tx, &actor, "logging.configured", subject).await?;
+    tx.commit().await?;
+    journal::set_level(input.level).map_err(ApiError::unavailable)?;
+    // A warning stays visible at every level but `error`.
+    tracing::warn!(level = subject, "an administrator changed the log level");
+    Ok(log_level(actor).await)
 }
 
 #[cfg(test)]

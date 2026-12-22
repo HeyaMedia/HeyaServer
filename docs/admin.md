@@ -91,6 +91,53 @@ The report excludes account names, library paths, tokens, titles, and raw error 
 Use the report for troubleshooting.
 Use the overview for live activity.
 
+### Log level
+
+An administrator can change how much Heya logs while the server runs. Nothing is stored.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/admin/log-level` | Returns `level` and `overridden` |
+| `PUT /v1/admin/log-level` | With `{"level":"debug"}`, changes the level. With `{"level":null}`, returns to the configured level. |
+
+The levels are `error`, `warn`, `info`, `debug` and `trace`. `level` is `null` when the configuration turns logging off.
+`overridden` is `true` after an administrator chooses a level. The change appears in the activity list as `logging.configured`.
+
+The level applies to Heya's own modules. Libraries keep their configured levels.
+A `RUST_LOG` entry for one Heya module, such as `heya::scrobble=trace`, still applies.
+
+The change covers the process that answers the request. With `serve --worker --cron`, that includes the worker and the scheduler.
+Separate `worker` and `cron` processes keep their configured level. A restart returns to the configured level.
+
+### Support bundle
+
+`GET /v1/admin/support-bundle` returns a zip file for a support request.
+
+| File | Content |
+| --- | --- |
+| `README.txt` | List of the files and the privacy limits |
+| `report.json` | Version, build profile, system, the [diagnostics](#diagnostics) report and up to 100 server processes |
+| `settings.json` | Server and engine settings, schedules, work windows, log level, whether Last.fm has a key |
+| `libraries.json` | Library ID, name, kind, settings, and counts of folders, files, bytes and items |
+| `jobs.json` | Queues, job counts by queue, kind and state, and scheduled task results |
+| `database.json` | Database size, cache hit rate, largest tables and the last vacuum |
+| `log.txt` | Up to 2,000 recent log lines of the serving process, oldest first |
+
+`settings.json` also names which of the main `HEYA_*` variables and `RUST_LOG` are set, without values.
+Job arguments, job errors, accounts, sessions and library folders are not included.
+
+The server redacts `log.txt` and library names. It removes these values:
+
+- Values of environment variables that name a token, secret, password, API key or database URL
+- Database URLs, user names and passwords in other URLs, and URL query strings
+- Values of fields such as `token`, `password`, `ticket`, `session` and `authorization`
+- Email addresses and long words that look like keys
+
+Redaction matches patterns, so it can miss an unusual secret. The log can contain file paths, media titles,
+host and share names and account names. Read the bundle before you share it.
+
+A separate worker or scheduler process keeps its own log, which the bundle does not include.
+
 ### Libraries
 
 | Request | Behavior |

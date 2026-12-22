@@ -3,13 +3,13 @@
 use std::{
     collections::VecDeque,
     fmt::{Debug, Write},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, OnceLock},
 };
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::field::{Field, Visit};
-use tracing_subscriber::{Layer, layer::Context};
+use tracing_subscriber::{EnvFilter, Layer, Registry, layer::Context, reload};
 
 const KEPT: usize = 2_000;
 const LONGEST: usize = 2_000;
@@ -106,6 +106,89 @@ impl<S: tracing::Subscriber> Layer<S> for Journal {
             details: text.details,
         });
     }
+}
+
+/// How much Heya's own modules log.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(rename = "LogVerbosity")]
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+static FILTER: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
+/// The level that an administrator chose for this process.
+static CHOSEN: Mutex<Option<Level>> = Mutex::new(None);
+
+/// The configured filter, with Heya's own level replaced when one is given.
+/// Libraries keep their configured levels.
+fn directives(own: Option<Level>) -> anyhow::Result<EnvFilter> {
+    let mut filter = EnvFilter::builder()
+        .with_default_directive(tracing::Level::INFO.into())
+        .from_env()?
+        .add_directive("ort=error".parse()?);
+    if let Some(level) = own {
+        filter = filter.add_directive(format!("heya={}", level.name()).parse()?);
+    }
+    Ok(filter)
+}
+
+/// The process log filter. It can change while the server runs.
+pub fn filter() -> anyhow::Result<reload::Layer<EnvFilter, Registry>> {
+    let (layer, handle) = reload::Layer::new(directives(None)?);
+    let _ = FILTER.set(handle);
+    Ok(layer)
+}
+
+/// Choose Heya's level until the process stops. `None` returns to the
+/// configured level.
+pub fn set_level(level: Option<Level>) -> anyhow::Result<()> {
+    let mut chosen = CHOSEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(handle) = FILTER.get() {
+        handle.reload(directives(level)?)?;
+    }
+    *chosen = level;
+    Ok(())
+}
+
+/// The level in effect for Heya (`None` when logging is off) and whether an
+/// administrator chose it.
+pub fn level() -> (Option<Level>, bool) {
+    let chosen = *CHOSEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let effective = if tracing::enabled!(target: "heya", tracing::Level::TRACE) {
+        Some(Level::Trace)
+    } else if tracing::enabled!(target: "heya", tracing::Level::DEBUG) {
+        Some(Level::Debug)
+    } else if tracing::enabled!(target: "heya", tracing::Level::INFO) {
+        Some(Level::Info)
+    } else if tracing::enabled!(target: "heya", tracing::Level::WARN) {
+        Some(Level::Warn)
+    } else if tracing::enabled!(target: "heya", tracing::Level::ERROR) {
+        Some(Level::Error)
+    } else {
+        None
+    };
+    (effective, chosen.is_some())
 }
 
 /// Matching lines, newest first.

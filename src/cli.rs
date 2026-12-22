@@ -5,7 +5,7 @@ use clap::{
     Parser, Subcommand,
     builder::{Styles, styling::AnsiColor},
 };
-use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 const STYLES: Styles = Styles::styled()
     .header(AnsiColor::Yellow.on_default().bold())
@@ -105,10 +105,7 @@ pub enum Command {
 
 impl Cli {
     pub fn logging(&self) -> Result<()> {
-        let filter = EnvFilter::builder()
-            .with_default_directive(tracing::Level::INFO.into())
-            .from_env()?
-            .add_directive("ort=error".parse()?);
+        let filter = crate::journal::filter()?;
         let lines = tracing_subscriber::fmt::layer().with_writer(io::stderr);
         let lines = if self.log_json {
             lines.json().boxed()

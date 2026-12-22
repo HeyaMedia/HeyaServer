@@ -532,6 +532,108 @@ pub(crate) async fn set_loves(pool: &PgPool, account: Uuid, on: bool) -> sqlx::R
     Ok(true)
 }
 
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct QueuedLoves {
+    /// Loved songs that this request added to the queue.
+    queued: i64,
+    /// Loved songs that already waited in the queue. They are not sent twice.
+    already_waiting: i64,
+    /// Loved songs that the service cannot identify.
+    skipped: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Service {
+    ListenBrainz,
+    LastFm,
+}
+
+/// Why no loved song was queued. Each value is the API's problem code.
+pub(crate) enum LovesRefused {
+    NotConnected,
+    Off,
+}
+
+/// Queue every song that the account loves now, on request only. A waiting
+/// song has one key, so a repeated request adds no second send.
+pub(crate) async fn queue_loves(
+    pool: &PgPool,
+    account: Uuid,
+    service: Service,
+) -> Result<std::result::Result<QueuedLoves, LovesRefused>> {
+    let (token, loves, prefix) = match service {
+        Service::ListenBrainz => (TOKEN, LOVES, LOVE),
+        Service::LastFm => (lastfm::SESSION, lastfm::LOVES, lastfm::LOVE),
+    };
+    let mut tx = pool.begin().await?;
+    // The row lock orders this with disconnect and with turning loves off.
+    let connected: Option<String> =
+        sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key=$2 FOR UPDATE")
+            .bind(account)
+            .bind(token)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if connected.is_none() {
+        return Ok(Err(LovesRefused::NotConnected));
+    }
+    let on: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM config WHERE account_id=$1 AND key=$2 AND value='true')",
+    )
+    .bind(account)
+    .bind(loves)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !on {
+        return Ok(Err(LovesRefused::Off));
+    }
+    // The songs of the account's loved list, with the names each service uses.
+    let songs: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
+        "SELECT t.id,
+                (SELECT value FROM entities_details WHERE entity_id=t.id AND key='musicbrainz'
+                 ORDER BY ordinal LIMIT 1),
+                ar.id IS NOT NULL
+         FROM lists l JOIN list_items i ON i.list_id=l.id
+         JOIN entities t ON t.id=i.entity_id AND t.kind='track'
+         JOIN libraries r ON r.id=t.library_id AND r.removed_at IS NULL
+         JOIN library_access a ON a.account_id=l.account_id AND a.library_id=r.id
+         LEFT JOIN entities al ON al.id=t.parent_id
+         LEFT JOIN entities ar ON ar.id=al.parent_id
+         WHERE l.account_id=$1 AND l.type='loved'
+         ORDER BY i.position",
+    )
+    .bind(account)
+    .fetch_all(&mut *tx)
+    .await?;
+    let total = songs.len();
+    let known: Vec<Uuid> = songs
+        .into_iter()
+        .filter(|(_, recording, has_artist)| match service {
+            Service::ListenBrainz => recording.as_deref().and_then(tag_mbid).is_some(),
+            Service::LastFm => *has_artist,
+        })
+        .map(|(id, ..)| id)
+        .collect();
+    let queued = sqlx::query(
+        "INSERT INTO config(account_id,key,value)
+         SELECT $1,$2||song.id::text,'1' FROM unnest($3::uuid[]) AS song(id)
+         ON CONFLICT(account_id,key) DO UPDATE SET value='1',updated_at=clock_timestamp()
+         WHERE config.value<>'1'",
+    )
+    .bind(account)
+    .bind(prefix)
+    .bind(&known)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+    enqueue(pool, &mut tx, account).await?;
+    tx.commit().await?;
+    Ok(Ok(QueuedLoves {
+        queued,
+        already_waiting: known.len() as i64 - queued,
+        skipped: (total - known.len()) as i64,
+    }))
+}
+
 async fn submit_feedback(
     token: &Token,
     recording: Uuid,

@@ -407,7 +407,36 @@ async fn import_playlist(
     Ok(Json(ImportedPlaylist { playlist_id }))
 }
 
-/// The Last.fm and playlist sync routes.
+async fn queue_loves(
+    pool: PgPool,
+    account: Uuid,
+    service: scrobble::Service,
+) -> Result<(StatusCode, Json<scrobble::QueuedLoves>), ApiError> {
+    let queued = scrobble::queue_loves(&pool, account, service)
+        .await
+        .map_err(ApiError::unavailable)?
+        .map_err(|refused| match refused {
+            scrobble::LovesRefused::NotConnected => not_connected(),
+            scrobble::LovesRefused::Off => ApiError::new(StatusCode::CONFLICT, "loves_off"),
+        })?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
+}
+
+async fn send_listenbrainz_loves(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+) -> Result<(StatusCode, Json<scrobble::QueuedLoves>), ApiError> {
+    queue_loves(pool, session.user, scrobble::Service::ListenBrainz).await
+}
+
+async fn send_lastfm_loves(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+) -> Result<(StatusCode, Json<scrobble::QueuedLoves>), ApiError> {
+    queue_loves(pool, session.user, scrobble::Service::LastFm).await
+}
+
+/// The Last.fm, loved song and playlist sync routes.
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route(
@@ -460,6 +489,26 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Profile")
                     .summary("Add past Last.fm listens of songs here to the play history")
                     .response::<202, Json<HistoryImport>>()
+            }),
+        )
+        .api_route(
+            "/v1/account/scrobbling/listenbrainz/loves",
+            post_with(send_listenbrainz_loves, |op| {
+                errors::<409>(signed_in(op), &["not_connected", "loves_off"])
+                    .id("sendListenBrainzLoves")
+                    .tag("Profile")
+                    .summary("Queue every loved song to send to ListenBrainz")
+                    .response::<202, Json<scrobble::QueuedLoves>>()
+            }),
+        )
+        .api_route(
+            "/v1/account/scrobbling/lastfm/loves",
+            post_with(send_lastfm_loves, |op| {
+                errors::<409>(signed_in(op), &["not_connected", "loves_off"])
+                    .id("sendLastFmLoves")
+                    .tag("Profile")
+                    .summary("Queue every loved song to send to Last.fm")
+                    .response::<202, Json<scrobble::QueuedLoves>>()
             }),
         )
         .api_route(

@@ -132,6 +132,31 @@ Turn it on or off with `PATCH /v1/account/scrobbling/listenbrainz`:
 
 The answer is the connection, which includes `loves`. HTTP 409 `not_connected` means that no token is stored.
 
+#### Send songs you already love
+
+A connection sends only later loves. To send the songs that you love now, ask once for each service:
+
+| Request | Result |
+| --- | --- |
+| `POST /v1/account/scrobbling/listenbrainz/loves` | Queues every loved song for ListenBrainz |
+| `POST /v1/account/scrobbling/lastfm/loves` | Queues every loved song for Last.fm |
+
+The request has no body. The server never does this on its own. It answers HTTP 202:
+
+```json
+{"queued":120,"already_waiting":0,"skipped":3}
+```
+
+| Field | Songs |
+| --- | --- |
+| `queued` | Added to the queue by this request |
+| `already_waiting` | Already in the queue. They are not sent twice. |
+| `skipped` | ListenBrainz needs a recording ID, and Last.fm needs an artist and title |
+
+The request includes the loved songs of libraries that you can read. It does not queue albums, artists or removed loves.
+A song that was sent before is sent again. HTTP 409 `not_connected` means that the service is not connected.
+HTTP 409 `loves_off` means that sending loves is off. ListenBrainz sends completed listens after the waiting loves.
+
 ### Pins and covers
 
 Pinned playlists come first, in the order that the account chooses. Pinned lists get a [Home row](browse.md#pinned-lists).
@@ -277,6 +302,7 @@ An administrator first enters the server's [Last.fm API key](admin.md#lastfm-api
 | `POST /v1/account/scrobbling/lastfm/authorize` | Returns `url` and `token`. Open `url` and allow the server. |
 | `PUT /v1/account/scrobbling/lastfm` | With `{"token":"…"}`, stores the session and returns the connections |
 | `PATCH /v1/account/scrobbling/lastfm` | With `{"loves":false}`, stops sending loves |
+| `POST /v1/account/scrobbling/lastfm/loves` | [Queues the songs that you already love](#send-songs-you-already-love) |
 | `DELETE /v1/account/scrobbling/lastfm` | Forgets the session and state. Returns HTTP 204. |
 | `POST /v1/account/scrobbling/lastfm/import` | Starts the history import. Returns HTTP 202. |
 | `GET /v1/account/scrobbling/lastfm/import` | Returns the import progress |
