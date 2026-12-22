@@ -182,6 +182,14 @@ Book and audiobook detail pages include `reading`. Use `reading.primary` with th
 The actions are `read`, `continue`, `play`, `resume` and `replay`. Null means unavailable.
 Use `reading.restart` for restart availability. `reading.sections` excludes the open title and returns up to 12 other titles per shelf.
 
+### Coming episodes
+
+`GET /v1/upcoming` reads the broadcast details in the metadata of series that have not ended.
+`coming` lists the next episode of each series, soonest first. A series without a scheduled episode can still have a date.
+`missing` lists episodes from the last 14 days that are not on the server. An episode counts as present when its number matches or its release date is at most one day away.
+Each list holds up to 100 entries. `date` is the day where the episode is first shown. `airs_at` is set when the exact time is known.
+`started` is true when the account has progress in the series. Resolve `series_id` with `POST /v1/browse/resolve` for artwork.
+
 ### Podcasts and radio
 
 Add `browse=true` to the first page of `GET /v1/podcasts` or `GET /v1/radio`.

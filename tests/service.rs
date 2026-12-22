@@ -60,5 +60,7 @@ mod sonic_recommendations;
 mod storage;
 #[path = "service/support.rs"]
 mod support;
+#[path = "service/upcoming.rs"]
+mod upcoming;
 #[path = "service/video_progress.rs"]
 mod video_progress;

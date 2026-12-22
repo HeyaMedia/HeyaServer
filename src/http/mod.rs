@@ -12,6 +12,7 @@ mod players;
 mod profile;
 mod sonic;
 mod traffic;
+mod upcoming;
 
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(listen::routes())
         .merge(admin::routes())
         .merge(sonic::routes())
+        .merge(upcoming::routes())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(10),
