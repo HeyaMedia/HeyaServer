@@ -45,6 +45,25 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<200, Json<Vec<journal::Line>>>()
             }),
         )
+        .api_route(
+            "/v1/admin/restart",
+            post_with(restart, |op| {
+                admin(op, "adminRestart")
+                    .summary("Stop running work and start the serving process again")
+                    .response::<202, ()>()
+            }),
+        )
+}
+
+/// Separate worker and cron processes keep running.
+async fn restart(_: Admin) -> StatusCode {
+    tracing::warn!("an administrator asked for a restart");
+    // Let this answer leave first.
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        crate::runtime::restart();
+    });
+    StatusCode::ACCEPTED
 }
 
 const EVERY: Duration = Duration::from_secs(15);

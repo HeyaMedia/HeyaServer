@@ -68,6 +68,12 @@ Times end when the server sends the response headers. They are grouped in steps 
 `sign_ins.recent` lists the last 50 refusals with the peer address and the device name. `username` is null when no account has the typed name.
 The server does not read forwarding headers. Behind a proxy every address is the proxy's.
 
+### Restart
+
+`POST /v1/admin/restart` stops running work and starts the serving process again with the same arguments. It returns HTTP `202` before the process stops.
+Open requests get up to 10 seconds to finish. On Unix the process keeps its ID, so a service manager or container sees no exit.
+Separate worker and cron processes keep running.
+
 ### Diagnostics
 
 Join `resources[].instance_id` to an overview process ID.

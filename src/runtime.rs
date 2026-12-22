@@ -5,6 +5,41 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+static RESTART: std::sync::LazyLock<CancellationToken> =
+    std::sync::LazyLock::new(CancellationToken::new);
+
+/// Stop the services and start this program again.
+pub fn restart() {
+    RESTART.cancel();
+}
+
+pub fn restarting() -> bool {
+    RESTART.is_cancelled()
+}
+
+pub async fn restart_requested() {
+    RESTART.cancelled().await;
+    tracing::info!("restarting on request");
+}
+
+/// Start the program again with the same arguments. On Unix it keeps its
+/// process ID, so a service manager or container sees no exit.
+pub fn replace() -> anyhow::Result<()> {
+    let program = std::env::current_exe()?;
+    let mut command = std::process::Command::new(program);
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        command.spawn()?;
+        Ok(())
+    }
+}
+
 pub async fn heartbeat(
     pool: PgPool,
     stop: CancellationToken,

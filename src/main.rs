@@ -36,8 +36,23 @@ const NAME: &str = env!("CARGO_PKG_NAME");
 const TITLE: &str = env!("CARGO_PKG_DESCRIPTION");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let services = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = services.block_on(start());
+    if !runtime::restarting() {
+        return result;
+    }
+    if let Err(error) = result {
+        tracing::warn!(%error, "a service failed while it stopped");
+    }
+    // Leftover tasks own child processes, such as FFmpeg. Drop them first.
+    services.shutdown_timeout(Duration::from_secs(5));
+    runtime::replace()
+}
+
+async fn start() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.command, Command::Doctor | Command::Ready { .. }) {
         // Keep driver logs and raw connection errors out of diagnostic output.
@@ -157,12 +172,22 @@ async fn run(pool: &PgPool, listen: Option<SocketAddr>, worker: bool, cron: bool
     ));
     let mut result = tokio::select! {
         _ = shutdown() => Ok(()),
+        _ = runtime::restart_requested() => Ok(()),
         Some(joined) = tasks.join_next() => joined.unwrap_or_else(|error| Err(error.into())),
     };
     stop.cancel();
     // Drain every role even if one of them failed or panicked.
-    while let Some(joined) = tasks.join_next().await {
-        result = result.and(joined.unwrap_or_else(|error| Err(error.into())));
+    let drain = async {
+        while let Some(joined) = tasks.join_next().await {
+            let joined = joined.unwrap_or_else(|error| Err(error.into()));
+            result = std::mem::replace(&mut result, Ok(())).and(joined);
+        }
+    };
+    if runtime::restarting() {
+        // Event streams and downloads stay open. Clients connect again.
+        let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
+    } else {
+        drain.await;
     }
     result
 }
