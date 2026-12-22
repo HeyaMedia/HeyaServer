@@ -343,7 +343,7 @@ async fn set_previews(
 async fn queue_previews(
     actor: Admin,
     State(pool): State<PgPool>,
-    Path(id): Path<Uuid>,
+    Path(Identity { id }): Path<Identity>,
 ) -> Result<(StatusCode, Json<media::QueuedPreviews>)> {
     let kind: String =
         sqlx::query_scalar("SELECT kind FROM libraries WHERE id=$1 AND removed_at IS NULL")
