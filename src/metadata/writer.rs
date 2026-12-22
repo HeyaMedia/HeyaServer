@@ -78,7 +78,7 @@ async fn title(
     )
     .bind(id)
     .bind(provider.and_then(clean).filter(|title| title.len() <= 500))
-    .bind(aliases.iter().filter_map(|alias| clean(alias)).take(30).collect::<Vec<_>>().join(" "))
+    .bind(aliases.iter().filter_map(|alias| clean(alias)).take(100).collect::<Vec<_>>().join(" "))
     .execute(conn)
     .await?;
     Ok(())
@@ -132,8 +132,10 @@ pub(super) async fn apply(
     artwork: Vec<(&'static str, String)>,
     links: &[Link],
 ) -> Result<()> {
-    let mut aliases = record.aliases.clone();
-    aliases.extend(record.original_title.clone());
+    // The original title goes first. A popular series has more aliases than
+    // the search index keeps.
+    let mut aliases: Vec<_> = record.original_title.clone().into_iter().collect();
+    aliases.extend(record.aliases.iter().cloned());
     title(tx, id, Some(&record.title), &aliases).await?;
     let rating = record.ratings.iter().filter(|r| imdb(r)).find_map(scale);
     let audience = record
@@ -323,11 +325,8 @@ pub(crate) async fn set_title(
             None => Value::Null,
         };
         let record = &document["record"];
-        let aliases: Vec<_> = record["aliases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(std::iter::once(&record["original_title"]))
+        let aliases: Vec<_> = std::iter::once(&record["original_title"])
+            .chain(record["aliases"].as_array().into_iter().flatten())
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();

@@ -274,7 +274,10 @@ The scanner reads episode numbers from TV and anime filenames. A name that match
 | --- | --- | --- |
 | `S01E05`, `S01 E05`, `1x05`, `S01E05v2` | Any TV or anime library | Season and episode |
 | `Show Season 1 Episode 3` | Any TV or anime library | Season and episode |
-| `Title - 05` | Anime library | Absolute number |
+| `Title - 05` | Anime library without a season folder, or in `Season 1` | Absolute number |
+| `Title - 05` | `Season 0` or `Season 00` folder in an anime library | Special |
+| `Title S2 - 05`, `Title 2nd Season - 05`, `Title Season 2 - 05` | Anime library | Season 2, episode 5 |
+| `137`, `137v2` | Anime library, directly in the series folder | Absolute number |
 | `Title - 05` | `Season N` folder in a TV library | Season and episode |
 | `Show E05`, `Episode 5` | `Season N` folder | Season and episode |
 | `Show E05`, `Episode 5` | Anime library without a season folder | Absolute number |
@@ -291,6 +294,17 @@ Bare numbers follow stricter rules than marked numbers:
 - It rejects names that mark specials, trailers, samples, parts, or volumes.
 
 The scanner does not read `103` as season 1, episode 3.
+
+A file with only an absolute number goes to season 1 under that number. A [published episode order](enrichment.md#series-episode-order) can move it to its season.
+Without one, a number past the end of season 1 stays unmatched. Season 0 holds specials only.
+
+Some anime names stay `unrecognized_name`:
+
+- A dash number in a `Season 2` or later folder, without a season in the name. It can count from either start.
+- A later season in the name that disagrees with the `Season N` folder.
+- `Title OVA - 02` and similar names outside a `Season 0` folder.
+
+A file named only by a number needs a name of two to four digits without tags.
 
 An episode NFO can identify a file that matches no rule. It needs a season, an episode number, and a series folder.
 Its season must agree with a `Season N` folder. Its show title must agree with the series folder.

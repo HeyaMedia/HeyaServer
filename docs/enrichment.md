@@ -109,6 +109,11 @@ For example, the continuous episode 12 of *86 EIGHTY-SIX* becomes Season 2, Epis
 
 To update one matched series without walking the library, run `heya metadata backfill --series <local-series-uuid>`. The command revalidates the series, checks the seasons and episodes in its bulk response, then checks up to 16 outstanding TheXEM bindings. The remaining records follow the normal queue. Ordinary metadata refreshes and newly scanned episodes also check the published order.
 
+### Titles in search
+
+A match adds the original title and up to 100 catalog aliases to the local search terms. The original title comes first.
+An item gets new terms when a metadata refresh next applies its record.
+
 ### Series identity
 
 AniDB can identify part of a series. Heya keeps that ID in the inventory.

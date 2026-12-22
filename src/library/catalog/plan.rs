@@ -600,15 +600,16 @@ impl Plan {
                 let series_key = series_key(kind == Kind::Anime, entry);
                 self.add(series_key.clone(), series, file);
 
-                let layout = Layout::Season {
-                    number: entry.season.unwrap_or(0),
+                // A file with only an absolute number goes to season 1 under
+                // that number. Season 0 is for specials, and a published
+                // order can still move the episode to its season.
+                let number = entry.season.unwrap_or(1);
+                let layout = Layout::Season { number };
+                let label = match number {
+                    0 => "Specials".to_owned(),
+                    n => format!("Season {n}"),
                 };
-                let label = match entry.season {
-                    Some(0) => "Specials".to_owned(),
-                    Some(n) => format!("Season {n}"),
-                    None => "Absolute order".to_owned(),
-                };
-                let season_key = season_key(&series_key, entry.season);
+                let season_key = season_key(&series_key, Some(number));
                 let mut season = Item::new(layout, Some(series_key), &label);
                 season.context = title.to_owned();
                 season.local.clone_from(&entry.season_local);
@@ -625,7 +626,7 @@ impl Plan {
                         .filter(|s| numbers.len() == 1 && !s.is_empty())
                         .unwrap_or(&fallback);
                     let mut episode = Item::new(layout, Some(season_key.clone()), label);
-                    episode.context = format!("{title} {} {number}", entry.season.unwrap_or(0));
+                    episode.context = format!("{title} {} {number}", entry.season.unwrap_or(1));
                     episode.absolute = entry.absolute.filter(|n| numbers.len() == 1 && *n > 0);
                     episode.local.clone_from(&entry.episode_local);
                     episode.links.push(link.clone());
