@@ -8,6 +8,7 @@ mod folders;
 mod libraries;
 mod metadata;
 mod operations;
+mod short_songs;
 mod system;
 
 use aide::{
@@ -254,6 +255,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(accounts::routes())
         .merge(libraries::routes())
         .merge(operations::routes())
+        .merge(short_songs::routes())
         .merge(metadata::routes())
         .merge(system::routes())
 }

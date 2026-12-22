@@ -602,6 +602,20 @@ Undo returns the same form. It returns `409` with `nothing_to_undo`, or `changed
 Undo of a shared episode restores the progress from before the move.
 Keep returns `{"files":14}`.
 
+## Short songs
+
+The list shows songs whose file is much shorter than the matched record: at least 15% and 20 seconds. A song whose title or version differs from the record is left out. The server only lists. It changes no media file.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /v1/admin/libraries/{id}/short-songs?group=&hidden=&offset=&limit=` | List the songs of a library |
+| `PUT /v1/admin/libraries/{id}/short-songs/{file_id}/hidden` | Hide one song |
+| `DELETE /v1/admin/libraries/{id}/short-songs/{file_id}/hidden` | Show it again |
+
+A background task reads the last 30 seconds of each listed file, once for each file version. `group` is `ends_early` when the last 200 milliseconds are still loud, `shorter` when the sound fades or falls silent, and null before the file is read. Filter with `ends_early`, `shorter` or `unchecked`. A song that runs into the next one, or that ends hard on purpose, is also `ends_early`.
+
+The answer has `total` for the filter, `counts` for each group and for hidden songs, and `songs`. `limit` defaults to 50 and is at most 200. Hidden songs are left out unless `hidden` is true. A replaced file is listed and read again.
+
 ## Defaults
 
 Activity, jobs, runs, scans, metadata, and issues accept `offset` and `limit`.

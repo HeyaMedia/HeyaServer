@@ -80,6 +80,8 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         result = media::artwork::maintain(&pool) => result,
         result = crate::metadata::consume(&pool) => result,
         result = crate::metadata::fill_keywords(&pool) => result,
+        result = crate::library::short_songs::fill_record_lengths(&pool) => result,
+        result = crate::library::short_songs::check_endings(&pool) => result,
         result = crate::library::watch::run(&pool) => result,
         result = crate::library::markers::auto::maintain(&pool) => result,
         result = crate::library::deferred::maintain(&pool) => result,

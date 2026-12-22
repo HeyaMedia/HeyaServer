@@ -275,6 +275,20 @@ pub(super) async fn apply(
             .execute(&mut **tx)
             .await?;
         }
+        // Compared with the length of the song's file.
+        Detail::Recording(song) => {
+            values.extend(
+                song.duration_ms
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| ("record_length_ms", ms.to_string())),
+            );
+            values.extend(
+                song.disambiguation
+                    .as_deref()
+                    .and_then(clean)
+                    .map(|text| ("record_version", text.to_owned())),
+            );
+        }
         Detail::Book(book) | Detail::Audiobook(book) => {
             values.extend(book.language.clone().map(|v| ("language", v)));
             values.extend(book.publisher.clone().map(|v| ("publisher", v)));

@@ -149,6 +149,8 @@ impl<'name> Key<'name> {
             (Entity, "apple") => Apple,
             (Entity, "anilist" | "mal" | "deezer") => NumericProviderId,
             (Entity, "musicbrainz" | "musicbrainz_release" | "musicbrainz_rejected") => MusicBrainz,
+            (Entity, "record_length_ms") => NonnegativeInteger,
+            (Entity, "record_version") => Text,
             (Entity, "book_conflict") => Bool,
             (Entity, "book_edition" | "book_published" | "openlibrary_work") => Text,
             (Entity, "isbn") => Isbn,
@@ -260,6 +262,7 @@ fn file_kind(name: &str) -> Option<ValueKind> {
 
     Some(match name {
         "object_key" | "companion_path" | "companion_stamp" | "assigned" | "numbering_kept" => Text,
+        "ending" | "short_hidden" => Text,
         "nfo_kind" | "nfo_title" | "nfo_original_title" | "nfo_show_title" | "nfo_artist"
         | "nfo_album_artist" | "nfo_plot" | "nfo_genre" => Text,
         "nfo_rating_imdb" => ImdbRating,

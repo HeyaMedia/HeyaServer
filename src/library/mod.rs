@@ -12,6 +12,7 @@ mod parse;
 pub(crate) mod probe;
 pub(crate) mod progress;
 mod scan;
+pub(crate) mod short_songs;
 pub(crate) use catalog::{
     Credited, absolute_only, arrange, artist_key, pieces, place_episodes, retry_aired,
 };
