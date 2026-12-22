@@ -52,6 +52,22 @@ pub struct Completion {
     pub seq: i64,
     pub result: LookupResult,
 }
+/// The limits of one installation and what it has open now. Lookup answers
+/// repeat them in the Heya-Queue-Open, Heya-Queue-Limit, Heya-Request-Limit
+/// and Heya-Requests-Remaining headers.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+pub struct ClientLimits {
+    /// Requests of this installation that are waiting on providers.
+    pub queue_open: u32,
+    /// A lookup that needs a new provider request is refused from this many
+    /// on. Lookups answered from what the service holds or already asks are not.
+    pub queue_limit: u32,
+    /// Requests being served now.
+    pub requests_open: u32,
+    /// Requests this installation may have in progress at once.
+    pub request_limit: u32,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct CompletionPage {
     pub stream_id: Uuid,

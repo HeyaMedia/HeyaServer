@@ -335,3 +335,7 @@ After resolving a catalog error, add `--retry-errors` to the backfill command to
 - [Relationship list reads](../src/metadata/hierarchy/read.rs)
 - [Matching rules](../src/metadata/hierarchy/resolve.rs)
 - [Command definitions](../src/metadata.rs)
+
+### Pacing against the metadata service
+
+The service publishes how many lookups may wait on providers and how many requests may be in progress. The media server's client follows both and leaves room for what a person asks for. With the queue full, a background lookup is answered only from what the service holds or already asks for. One that needs a new provider request waits five minutes, without counting an attempt. A refusal holds background lookups for the time the service names.

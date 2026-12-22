@@ -406,7 +406,7 @@ fn request_error(error: &Error, attempts: i32) -> Step {
         Error::Service { code, .. } if code == "provider_paused" => {
             later("provider_paused", HOUR, true)
         }
-        Error::Service { status: 429, .. } => later("lookup_rate_limited", 300.0, false),
+        Error::Service { status: 429, .. } => later("lookup_rate_limited", 30.0, false),
         // An uncertain submission keeps its key.
         error if work::transient(error) => later(work::code(error), backoff(attempts), false),
         error => later(work::code(error), DAY, true),

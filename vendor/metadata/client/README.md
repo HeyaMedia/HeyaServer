@@ -21,6 +21,12 @@ A record read can queue missing details for verified provider IDs.
 For an uncached linked record, `heya metadata get` returns the pending request ID and retry delay.
 Search and status checks stay passive.
 
+## Limits and pacing
+
+The service publishes a queue limit for lookups that wait on providers and a limit on requests in progress. `Client::limits` reads them, and every lookup answer updates them. All clients of one server root and token share one pacer, so requests wait for a free slot.
+
+Mark unattended work with `Client::background`. It leaves 10 queue places and 4 request slots for what a person asks for. When the queue has no place, its lookup is still answered from what the service holds. One that needs a new provider request records nothing and returns `Error::Service` with code `needs_place`. After a 429 from the service, background lookups are held for `Retry-After`, and `Client::take_refusal` reports the hold once. A service without published limits gets at most 4 lookups and 12 requests at once.
+
 ## Durable library requests
 
 Persist a `Lookup` and reuse its key on transport errors. `Client::lookup` returns `Submission<LookupResult>`. Save a pending ID before polling `Client::completions` or `Client::lookup_status`. Once ready, read the entity via `Client::record`. Persist separate `Cursor` values for `Client::completions` and `Client::changes`. Each cursor stores the returned stream ID and uses the returned `next` as `after`. The [flow guide](../../docs/api.md#library-lookups) covers selection, retention, reset recovery and the Heya consumer.

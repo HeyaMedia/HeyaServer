@@ -3,7 +3,9 @@ use api::*;
 pub use heya_metadata_api as api;
 use reqwest::{RequestBuilder, Response, StatusCode, Url, header};
 use serde::de::DeserializeOwned;
-use std::time::Duration;
+mod pace;
+use pace::Pacer;
+use std::{sync::Arc, time::Duration};
 pub use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +75,8 @@ pub enum Read<T> {
 pub struct Client {
     http: reqwest::Client,
     base: Url,
+    pacer: Arc<Pacer>,
+    background: bool,
 }
 
 impl Client {
@@ -106,7 +110,43 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
-        Ok(Self { http, base })
+        let pacer = Pacer::shared(&base, token);
+        Ok(Self {
+            http,
+            base,
+            pacer,
+            background: false,
+        })
+    }
+
+    /// Unattended work, such as an import. It keeps places free for what a
+    /// person asks for, and is refused here instead of by the service.
+    pub fn background(mut self) -> Self {
+        self.background = true;
+        self
+    }
+
+    /// The service's limits for this installation and what is open now.
+    pub async fn limits(&self) -> Result<api::ClientLimits> {
+        get(self, self.http.get(self.url("limits"))).await
+    }
+
+    /// Queue places free for this client's lookups, refreshed when old.
+    pub async fn lookup_places(&self) -> u32 {
+        self.pacer.refresh(self).await;
+        self.pacer.places(self.background)
+    }
+
+    /// The queue limit, when the service publishes one.
+    pub async fn queue_limit(&self) -> Option<u32> {
+        self.pacer.refresh(self).await;
+        self.pacer.queue_limit()
+    }
+
+    /// A refusal by the service that nothing has reported yet: its code and how
+    /// long lookups are held. Each hold is returned once.
+    pub fn take_refusal(&self) -> Option<(String, Duration)> {
+        self.pacer.take_refusal()
     }
 
     fn url(&self, resource: &str) -> Url {
@@ -140,24 +180,37 @@ impl Client {
     }
 
     pub async fn search(&self, query: &Search) -> Result<Vec<Hit>> {
-        get(self.http.get(self.url("search")).query(query)).await
+        get(self, self.http.get(self.url("search")).query(query)).await
     }
     pub async fn anime_titles(&self, title: &str) -> Result<Vec<AnimeTitle>> {
-        get(self
-            .http
-            .get(self.url("anime/titles"))
-            .query(&[("q", title)]))
+        get(
+            self,
+            self.http
+                .get(self.url("anime/titles"))
+                .query(&[("q", title)]),
+        )
         .await
     }
     pub async fn recording_matches(&self, id: Uuid) -> Result<Vec<RecordingMatch>> {
-        get(self.http.get(self.url(&format!("catalog/{id}/recordings")))).await
+        get(
+            self,
+            self.http.get(self.url(&format!("catalog/{id}/recordings"))),
+        )
+        .await
     }
     pub async fn discover(&self, query: &Discovery) -> Result<Submission> {
-        submit(self.http.post(self.url("discoveries")).json(query)).await
+        submit(self, self.http.post(self.url("discoveries")).json(query)).await
     }
     /// A pending lookup is tracked with lookup_status or completions.
     pub async fn lookup(&self, input: &Lookup) -> Result<Submission<LookupResult>> {
-        submit(self.http.post(self.url("lookups")).json(input)).await
+        // Without a place the service still answers what needs no new
+        // provider request. The rest fails as `needs_place`.
+        let place = self.pacer.place(self).await?;
+        let mut request = self.http.post(self.url("lookups")).json(input);
+        if place.is_none() {
+            request = request.header("heya-queue", "none");
+        }
+        submit(self, request).await
     }
     /// Submit an edition or recording through the same private lookup and change feeds.
     pub async fn lookup_book(
@@ -176,13 +229,14 @@ impl Client {
         .await
     }
     pub async fn lookup_status(&self, id: Uuid) -> Result<LookupResult> {
-        get(self.http.get(self.url(&format!("lookups/{id}")))).await
+        get(self, self.http.get(self.url(&format!("lookups/{id}")))).await
     }
     pub async fn completions(&self, cursor: &Cursor) -> Result<CompletionPage> {
-        get(self.http.get(self.url("completions")).query(cursor)).await
+        get(self, self.http.get(self.url("completions")).query(cursor)).await
     }
     pub async fn resolve(&self, candidate: Uuid) -> Result<Submission> {
         submit(
+            self,
             self.http
                 .post(self.url("resolutions"))
                 .json(&Selection { candidate }),
@@ -193,10 +247,17 @@ impl Client {
         &self,
         input: &FingerprintLookup,
     ) -> Result<Submission<LookupResult>> {
-        submit(self.http.post(self.url("lookups/fingerprint")).json(input)).await
+        let Some(_place) = self.pacer.place(self).await? else {
+            return Err(pace::full());
+        };
+        submit(
+            self,
+            self.http.post(self.url("lookups/fingerprint")).json(input),
+        )
+        .await
     }
     pub async fn fingerprint(&self, input: &FingerprintInput) -> Result<Submission> {
-        submit(self.http.post(self.url("fingerprints")).json(input)).await
+        submit(self, self.http.post(self.url("fingerprints")).json(input)).await
     }
     pub async fn ensure(
         &self,
@@ -208,7 +269,7 @@ impl Client {
             .http
             .post(self.url(&format!("catalog/{id}/ensure")))
             .query(&[("section", section)]);
-        submit(with_locale(req, language)).await
+        submit(self, with_locale(req, language)).await
     }
     /// Unknown or expired receipts are omitted. Each batch is private to this client.
     pub async fn statuses(
@@ -218,11 +279,11 @@ impl Client {
         if !(1..=32).contains(&ids.len()) || ids.iter().any(Uuid::is_nil) {
             return Err(Error::Protocol);
         }
-        get(self.http.post(self.url("requests/batch")).json(ids)).await
+        get(self, self.http.post(self.url("requests/batch")).json(ids)).await
     }
 
     pub async fn status(&self, id: Uuid) -> Result<Progress> {
-        get(self.http.get(self.url(&format!("requests/{id}")))).await
+        get(self, self.http.get(self.url(&format!("requests/{id}")))).await
     }
 
     /// Wait for a provider receipt from a record read, discovery, resolution, fingerprint or ensure.
@@ -251,6 +312,7 @@ impl Client {
         etag: Option<&str>,
     ) -> Result<Read<Edition>> {
         read(
+            self,
             with_locale(self.http.get(self.url(&format!("catalog/{id}"))), language),
             etag,
             self.base.path(),
@@ -258,52 +320,69 @@ impl Client {
         .await
     }
     pub async fn sources(&self, id: Uuid, language: Option<&str>) -> Result<Explanation> {
-        get(with_locale(
-            self.http.get(self.url(&format!("catalog/{id}/sources"))),
-            language,
-        ))
+        get(
+            self,
+            with_locale(
+                self.http.get(self.url(&format!("catalog/{id}/sources"))),
+                language,
+            ),
+        )
         .await
     }
     pub async fn links(&self, id: Uuid, query: &LinkQuery) -> Result<LinkPage> {
-        get(self
-            .http
-            .get(self.url(&format!("catalog/{id}/links")))
-            .query(query))
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("catalog/{id}/links")))
+                .query(query),
+        )
         .await
     }
     pub async fn discography(&self, artist: Uuid) -> Result<Discography> {
-        get(self
-            .http
-            .get(self.url(&format!("catalog/{artist}/discography"))))
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("catalog/{artist}/discography"))),
+        )
         .await
     }
     /// Band members and groups of one artist, from saved and mirrored data.
     pub async fn memberships(&self, artist: Uuid) -> Result<ArtistMemberships> {
-        get(self
-            .http
-            .get(self.url(&format!("artists/{artist}/memberships"))))
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("artists/{artist}/memberships"))),
+        )
         .await
     }
     /// Official videos of one artist, from the mirror.
     pub async fn videos(&self, artist: Uuid) -> Result<ArtistVideos> {
-        get(self.http.get(self.url(&format!("artists/{artist}/videos")))).await
+        get(
+            self,
+            self.http.get(self.url(&format!("artists/{artist}/videos"))),
+        )
+        .await
     }
     pub async fn bulk(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
-        get(self.http.post(self.url("catalog/bulk")).json(request)).await
+        get(self, self.http.post(self.url("catalog/bulk")).json(request)).await
     }
     /// Credits of recordings and releases, by MusicBrainz ID.
     pub async fn credits(&self, request: &CreditRequest) -> Result<CreditPage> {
-        get(self.http.post(self.url("catalog/credits")).json(request)).await
+        get(
+            self,
+            self.http.post(self.url("catalog/credits")).json(request),
+        )
+        .await
     }
     /// Lyrics of one song. The service asks its provider when called.
     pub async fn lyrics(&self, request: &LyricsRequest) -> Result<LyricsReply> {
-        get(self.http.post(self.url("lyrics")).json(request)).await
+        get(self, self.http.post(self.url("lyrics")).json(request)).await
     }
     pub async fn batch(&self, batch: &Batch) -> Result<Vec<BatchStatus>> {
-        get(self.http.post(self.url("batch")).json(batch)).await
+        get(self, self.http.post(self.url("batch")).json(batch)).await
     }
     pub async fn changes(&self, cursor: &Cursor) -> Result<ChangePage> {
-        get(self.http.get(self.url("changes")).query(cursor)).await
+        get(self, self.http.get(self.url("changes")).query(cursor)).await
     }
     pub async fn movie(
         &self,
@@ -312,6 +391,7 @@ impl Client {
         etag: Option<&str>,
     ) -> Result<Read<Snapshot>> {
         read(
+            self,
             with_locale(
                 self.http.get(self.url(&format!("movies/tmdb/{id}"))),
                 language,
@@ -326,11 +406,14 @@ impl Client {
         id: i64,
         language: Option<&str>,
     ) -> Result<Submission<Snapshot>> {
-        submit(with_locale(
-            self.http
-                .post(self.url(&format!("movies/tmdb/{id}/ensure"))),
-            language,
-        ))
+        submit(
+            self,
+            with_locale(
+                self.http
+                    .post(self.url(&format!("movies/tmdb/{id}/ensure"))),
+                language,
+            ),
+        )
         .await
     }
 }
@@ -342,15 +425,21 @@ fn with_locale(req: RequestBuilder, language: Option<&str>) -> RequestBuilder {
     }
 }
 
-async fn checked(req: RequestBuilder) -> Result<Response> {
+async fn checked(client: &Client, req: RequestBuilder) -> Result<Response> {
+    let _slot = client.pacer.slot(client.background).await;
     let res = req.send().await?;
+    client.pacer.observe(res.headers());
     if res.status().is_client_error() || res.status().is_server_error() {
         let status = res.status().as_u16();
         let request_id = value(&res, "x-request-id").map(str::to_owned);
+        let retry_after = value(&res, "retry-after").and_then(|s| s.parse().ok());
         let code = res
             .json::<Problem>()
             .await
             .map_or_else(|_| "invalid_response".into(), |p| p.code);
+        if status == 429 {
+            client.pacer.refused(&code, retry_after);
+        }
         return Err(Error::Service {
             status,
             code,
@@ -364,8 +453,8 @@ fn value<'a>(res: &'a Response, key: &str) -> Option<&'a str> {
     res.headers().get(key)?.to_str().ok()
 }
 
-async fn get<T: DeserializeOwned>(req: RequestBuilder) -> Result<T> {
-    let res = checked(req).await?;
+async fn get<T: DeserializeOwned>(client: &Client, req: RequestBuilder) -> Result<T> {
+    let res = checked(client, req).await?;
     if res.status() != StatusCode::OK {
         return Err(Error::Protocol);
     }
@@ -387,16 +476,25 @@ async fn receipt(res: Response) -> Result<Pending> {
     })
 }
 
-async fn submit<T: DeserializeOwned>(req: RequestBuilder) -> Result<Submission<T>> {
-    let res = checked(req).await?;
+async fn submit<T: DeserializeOwned>(
+    client: &Client,
+    req: RequestBuilder,
+) -> Result<Submission<T>> {
+    let res = checked(client, req).await?;
     match res.status() {
         StatusCode::OK => Ok(Submission::Complete(res.json().await?)),
         StatusCode::ACCEPTED => Ok(Submission::Pending(receipt(res).await?)),
+        StatusCode::NO_CONTENT => Err(Error::Service {
+            status: 204,
+            code: "needs_place".into(),
+            request_id: None,
+        }),
         _ => Err(Error::Protocol),
     }
 }
 
 async fn read<T: DeserializeOwned>(
+    client: &Client,
     req: RequestBuilder,
     etag: Option<&str>,
     base_path: &str,
@@ -405,7 +503,7 @@ async fn read<T: DeserializeOwned>(
         Some(tag) => req.header(header::IF_NONE_MATCH, tag),
         None => req,
     };
-    let res = checked(req).await?;
+    let res = checked(client, req).await?;
     if res.status() == StatusCode::ACCEPTED {
         return Ok(Read::Pending(receipt(res).await?));
     }

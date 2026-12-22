@@ -566,30 +566,36 @@ pub(super) async fn acoustic_input(
     }))
 }
 
+/// Songs read in one pass.
+const SONG_BATCH: i64 = 64;
+
 pub(super) async fn submit(
     pool: &PgPool,
     client: &Client,
     cache: &mut hierarchy::EditionCache,
 ) -> Result<(usize, usize)> {
     let mut due = Job::due(pool, &["pending"], 32).await?;
-    let (in_flight, tracks): (i64, i64) = sqlx::query_as(
-        "SELECT count(*),count(*) FILTER(WHERE kind='track') FROM (
-        SELECT e.kind FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
-        WHERE m.match_state='pending' LIMIT 98) active",
+    // The client paces lookups by the service's limits. With a full queue it
+    // still asks for what the service can answer without a provider.
+    // Songs are many and can be slow, so they use only part of the queue.
+    let share = i64::from(client.queue_limit().await.unwrap_or(SONG_BATCH as u32)) * 3 / 5;
+    let tracks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (
+        SELECT FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+        WHERE m.match_state='pending' AND e.kind='track' LIMIT $1) active",
     )
+    .bind(share)
     .fetch_one(pool)
     .await?;
-    // The service holds at most 100 open requests for one client. Songs are
-    // many and can be slow, so they leave room for everything else.
-    let parents = (32 - due.len() as i64).min(98 - in_flight).max(0);
+    let parents = (32 - due.len() as i64).max(0);
     let found = Job::due_in_lane(pool, &["queued"], parents, Lane::Parent).await?;
-    let songs = (98 - in_flight - found.len() as i64)
-        .min(60 - tracks)
-        .max(0);
+    let songs = (share - tracks).clamp(0, SONG_BATCH);
     due.extend(found);
     due.extend(Job::due_in_lane(pool, &["queued"], songs, Lane::Track).await?);
     // The service refuses further lookups for now, so no group asks again.
     let stop = AtomicBool::new(false);
+    // There is no place left, so queued items wait for the next pass.
+    let full = AtomicBool::new(false);
     let submitted = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
     let runs = work::families(pool, due, |job| job.id)
@@ -597,13 +603,17 @@ pub(super) async fn submit(
         .into_iter()
         .map(|group| {
             let mut cache = cache.fork();
-            let (stop, submitted, finished) = (&stop, &submitted, &finished);
+            let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
             async move {
                 for job in group {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    if full.load(Ordering::Relaxed) && job.match_state == "queued" {
+                        continue;
+                    }
                     let step = submit_one(pool, client, &mut cache, job).await?;
+                    full.fetch_or(step.full, Ordering::Relaxed);
                     submitted.fetch_add(step.submitted, Ordering::Relaxed);
                     finished.fetch_add(step.finished, Ordering::Relaxed);
                     stop.fetch_or(step.stop, Ordering::Relaxed);
@@ -621,6 +631,7 @@ struct Step {
     submitted: usize,
     finished: usize,
     stop: bool,
+    full: bool,
 }
 
 async fn submit_one(
@@ -742,6 +753,23 @@ async fn submit_one(
         let request = input(&job, evidence, selection)?;
         client.lookup(&request).await
     };
+    // The item needs a provider and the queue is full. That is not an attempt.
+    // Look at others meanwhile.
+    if matches!(&submission, Err(Error::Service { code, .. }) if code == "needs_place") {
+        sqlx::query(
+            "UPDATE entity_metadata SET next_retry_at=now()+interval '5 minutes'
+             WHERE entity_id=$1 AND match_state='queued'",
+        )
+        .bind(job.id)
+        .execute(pool)
+        .await?;
+        return Ok(step);
+    }
+    // A refusal is not an attempt either. The item stays as it is.
+    if matches!(submission, Err(Error::Service { status: 429, .. })) {
+        step.full = true;
+        return Ok(step);
+    }
     step.submitted += 1;
     match submission {
         Ok(Submission::Pending(receipt)) => {
@@ -762,13 +790,7 @@ async fn submit_one(
         Ok(Submission::Complete(_)) => work::failure(pool, &job, "invalid_response", false).await?,
         Err(error) => {
             let temporary = work::transient(&error);
-            // An admission limit applies to this client. A provider's
-            // rate_limited result on a receipt only backs off that item.
-            let code = match &error {
-                Error::Service { status: 429, .. } => "lookup_rate_limited",
-                _ => work::code(&error),
-            };
-            work::failure(pool, &job, code, temporary).await?;
+            work::failure(pool, &job, work::code(&error), temporary).await?;
             if temporary {
                 step.stop = true;
             }
@@ -1057,6 +1079,16 @@ async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
 // reconciliation try independent disc, slot, credit, duration and ISRC evidence.
 // A terminal miss also keeps the same bad tag out of the automatic queue.
 pub(super) async fn reject_storefront(pool: &PgPool, job: &Job, reason: &str) -> Result<()> {
+    // A store ID can lead to another cut of a song. Its name can still find
+    // the right one, which has to fit by title, artist and length.
+    let song: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM entities WHERE id=$1 AND kind='track')")
+            .bind(job.id)
+            .fetch_one(pool)
+            .await?;
+    if song && job.last_error.as_deref() != Some(evidence::STORE_ID_GONE) {
+        return restart(pool, job, evidence::STORE_ID_GONE).await;
+    }
     terminal(pool, job, "no_match", Some(reason)).await
 }
 
@@ -1127,7 +1159,9 @@ pub(super) async fn reject_unproven(pool: &PgPool, job: &Job) -> Result<()> {
         snapshots::clear_projection(&mut tx, id).await?;
     }
     sqlx::query(
-        "UPDATE entity_metadata SET provider_entity_key=NULL,document_key=NULL WHERE entity_id=$1",
+        // A bound album is ready, and a ready row must name its record.
+        "UPDATE entity_metadata SET match_state='needs_review',next_retry_at=NULL,
+            provider_entity_key=NULL,document_key=NULL WHERE entity_id=$1",
     )
     .bind(job.id)
     .execute(&mut *tx)

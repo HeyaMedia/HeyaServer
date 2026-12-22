@@ -318,12 +318,18 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
     };
     let root =
         std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-    let client = Client::new(&root, &token)?;
+    // Unattended work leaves room for what a person asks for.
+    let client = Client::new(&root, &token)?.background();
     let consumer = async {
         let mut state = Consumer::default();
         let mut delay = 2;
         loop {
-            match tick(pool, &client, false, &mut state).await {
+            let ticked = tick(pool, &client, false, &mut state).await;
+            if let Some((code, hold)) = client.take_refusal() {
+                let seconds = hold.as_secs();
+                tracing::warn!(%code, seconds, "metadata lookups held after a refusal");
+            }
+            match ticked {
                 Ok(report) => {
                     delay = 2;
                     // More work is usually due right away.
