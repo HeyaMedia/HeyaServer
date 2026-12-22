@@ -443,7 +443,8 @@ pub fn identify(
         }
         Kind::Music => probe
             .and_then(music::embedded)
-            .or_else(|| music::track(path)),
+            .or_else(|| music::track(path))
+            .or_else(|| music::loose(path, probe?)),
         Kind::Books | Kind::Audiobooks => book(path, kind == Kind::Audiobooks),
     };
     let Some(ref mut entry) = entry else {

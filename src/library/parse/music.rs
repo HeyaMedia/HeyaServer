@@ -151,6 +151,49 @@ pub(super) fn complete_legacy(entry: &mut Entry, path: &Entry, probe: &Value) {
     }
 }
 
+/// A loose, tagged file can have neither an album folder nor a numbered
+/// slot. Require the filename to corroborate its title before using it.
+pub(super) fn loose(path: &Path, probe: &Value) -> Option<Entry> {
+    let tags = &probe["music"]["tags"];
+    let text = |key: &str| {
+        tags[key][0]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+    };
+    let title = text("title")?;
+    let creator = text("albumartist").or_else(|| text("artist"))?;
+    if super::generic(title) || super::generic(creator) {
+        return None;
+    }
+    let file = stem(path);
+    let name = file
+        .split_once(" - ")
+        .filter(|(prefix, _)| {
+            prefix.parse::<u16>().is_ok()
+                || prefix.eq_ignore_ascii_case(creator)
+                || text("artist").is_some_and(|artist| prefix.eq_ignore_ascii_case(artist))
+        })
+        .map_or(file, |(_, name)| name);
+    if !super::equal_title(name, title) {
+        return None;
+    }
+    let mut hints = Hints::default();
+    if let Some(date) = text("date").or_else(|| text("year")) {
+        hints.field("date", date);
+    }
+    Some(Entry {
+        title: title.into(),
+        creator: Some(creator.into()),
+        artist: text("artist").map(String::from),
+        album: text("album").map(String::from),
+        disc: number(&tags["discnumber"][0]),
+        track: number(&tags["tracknumber"][0]),
+        year: hints.year,
+        ..Default::default()
+    })
+}
+
 pub fn track(path: &Path) -> Option<Entry> {
     static DISC: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:disc|disk|cd)\s*([0-9]+)$"));
     static ALBUM: LazyLock<Regex> = LazyLock::new(|| {
@@ -286,6 +329,19 @@ mod tests {
                 .ids
                 .contains_key("musicbrainz_track")
         );
+    }
+
+    #[test]
+    fn loose_track_needs_an_artist_and_a_matching_filename() {
+        let probe = serde_json::json!({"music":{"tags":{
+            "title":["Rain (Remix)"],"artist":["Guest & Band"],"albumartist":["Band"],
+            "tracknumber":["00"],"date":["2023"]
+        }}});
+        let entry = loose(Path::new("00 - Rain (Remix).flac"), &probe).unwrap();
+        assert_eq!(entry.creator.as_deref(), Some("Band"));
+        assert_eq!(entry.artist.as_deref(), Some("Guest & Band"));
+        assert!(entry.album.is_none() && entry.track.is_none());
+        assert!(loose(Path::new("00 - Another track.flac"), &probe).is_none());
     }
 
     #[test]
