@@ -613,7 +613,7 @@ fn preference(key: &str) -> Option<Preference> {
         | "skipIntros"
         | "subtitlesForeignOnly" => Boolean,
         "accent" => Choice(&["violet", "blue", "teal", "green", "amber", "rose", "red"]),
-        "surface" => Choice(&["dark", "midnight", "dim"]),
+        "surface" => Choice(&["dark", "midnight", "dim", "light"]),
         "corners" => Choice(&["rounded", "square"]),
         "motion" => Choice(&["system", "reduced"]),
         "audioLanguage" | "subtitles" => Text(40),

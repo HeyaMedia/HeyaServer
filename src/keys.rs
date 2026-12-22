@@ -221,7 +221,7 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         "subtitle_format" => Choice(&["any", "text", "styled", "image"]),
         "subtitle_style" => Choice(&["None", "Outline", "Box"]),
         "accent" => Choice(&["violet", "blue", "teal", "green", "amber", "rose", "red"]),
-        "surface" => Choice(&["dark", "midnight", "dim"]),
+        "surface" => Choice(&["dark", "midnight", "dim", "light"]),
         "corners" => Choice(&["rounded", "square"]),
         "motion" => Choice(&["system", "reduced"]),
         "paper_name" => Choice(&["dark", "light", "sepia"]),
