@@ -76,6 +76,9 @@ pub enum Command {
         /// Run the UTC scheduler alongside HTTP.
         #[arg(long, env = "HEYA_CRON")]
         cron: bool,
+        /// Serve the browser client from this directory. Off when unset or empty.
+        #[arg(long, env = "HEYA_WEB_DIR")]
+        web_dir: Option<std::ffi::OsString>,
     },
     /// Process queued jobs until interrupted.
     Worker {

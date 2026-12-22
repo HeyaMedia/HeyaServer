@@ -80,12 +80,22 @@ The exporter refuses to overwrite different inputs. Normal builds require no sib
 Python acceptance scripts that import `metadata/tests/acceptance` and cross-repository native suites remain combined-workspace tools.
 Exact fixture counts require the separate private fixture set. Do not copy external artwork or audio into a release.
 
-## Release candidates
+## Releases
 
-The main workflow checks the exported tree, source checksums and locked dependency resolution. It caches the Cargo registry index and downloads only.
-The numeric tag workflow requires a matching manifest version and a commit on `main`. It retains an AMD64 OCI archive and checksum for seven days.
-Neither workflow needs publication credentials. Complete the private full-history and tree scans before the first push. Review all exceptions and signing requirements separately.
+A push to `main` runs the fast checks only. Pull requests run nothing.
+A numeric tag, such as `0.1.0`, builds and publishes the [container images](install.md) and a GitHub release.
+The tag must equal the version in `Cargo.toml`, lie on `main` and have a section in [CHANGELOG.md](../CHANGELOG.md).
 
-`make image` uses an allowlisted context, pinned Rust and Debian image digests, a dated package snapshot and `cargo build --locked`.
-The runtime includes media tools. Mount data outside the image. Keep models, optional device SDKs and private libraries outside the build context.
-The image and tag workflow still require an isolated build and [readiness review](readiness.md).
+1. Set the client revision in `web-client.ref`.
+2. Move the Unreleased entries in `CHANGELOG.md` under the new version.
+3. Set the version in `Cargo.toml` and update both lockfiles.
+4. Commit and push to `main`.
+5. Run the **Server images** workflow by hand to build and check without publishing.
+6. Push the tag.
+
+Each image starts once against a throwaway database before the workflow gives any image a tag.
+The workflow does not run the Rust test suites.
+
+`make image` builds a local Linux AMD64 image without the browser client.
+Mount data outside the image. Keep models and private libraries outside the build context.
+The images still require a [readiness review](readiness.md).

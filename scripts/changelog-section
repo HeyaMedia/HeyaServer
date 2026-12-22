@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Print the CHANGELOG.md section of one version. Fail if it is missing or empty.
+set -euo pipefail
+
+version=${1:?usage: changelog-section VERSION [CHANGELOG]}
+awk -v version="$version" '
+    /^## / {
+        heading = $2
+        gsub(/^\[|\]$/, "", heading)
+        found = heading == version
+        next
+    }
+    found { print; if (NF) text = 1 }
+    END { exit !text }
+' "${2:-CHANGELOG.md}" || { echo "CHANGELOG.md has no section for $version." >&2; exit 1; }

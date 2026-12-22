@@ -334,7 +334,7 @@ It releases idle models after about two minutes.
 | --- | --- |
 | Apple silicon | Core ML with automatic, GPU, and Neural Engine compute settings |
 | Windows | DirectML adapters |
-| Linux x86-64 | WebGPU adapters |
+| Linux x86-64 | WebGPU adapters; CUDA or OpenVINO devices in [those images](install.md) |
 | Linux ARM64 | CUDA devices |
 
 Provider availability depends on the runtime, drivers, and device access.

@@ -1,0 +1,241 @@
+name: Server images
+# A version tag builds, checks and publishes the images and the GitHub release.
+# A manual run builds and checks everything and publishes nothing.
+# Pull requests run nothing, so code from outside never reaches a runner.
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/heyamedia/heya-server
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Version, changelog and web client revision
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      web_ref: ${{ steps.release.outputs.web_ref }}
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: release
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          publish=false
+          : > "$RUNNER_TEMP/notes.md"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            test "$GITHUB_REF_NAME" = "$version" || { echo "The tag and Cargo.toml ($version) differ." >&2; exit 1; }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo 'The tag is not on main.' >&2; exit 1; }
+            scripts/changelog-section "$version" > "$RUNNER_TEMP/notes.md"
+            publish=true
+          fi
+          web_ref=$(grep -vE '^[[:space:]]*(#|$)' web-client.ref | head -n 1)
+          [[ "$web_ref" =~ ^[0-9A-Za-z._/-]+$ ]]
+          printf 'version=%s\npublish=%s\nweb_ref=%s\n' "$version" "$publish" "$web_ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes.md
+          retention-days: 1
+
+  web:
+    name: Browser client
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: HeyaMedia/HeyaClient
+          ref: ${{ needs.prepare.outputs.web_ref }}
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Package
+        run: |
+          set -euo pipefail
+          python3 scripts/fixture-art.py
+          ./scripts/nsh package --target web --out "$RUNNER_TEMP/package"
+          index=$(find "$RUNNER_TEMP/package" -maxdepth 2 -name index.html -print -quit)
+          test -n "$index"
+          site=$(dirname "$index")
+          cp LICENSES.md "$site/"
+          if [[ -d packaging/licenses ]]; then cp -R packaging/licenses "$site/licenses"; fi
+          tar -czf "$RUNNER_TEMP/web.tar.gz" -C "$site" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web
+          path: ${{ runner.temp }}/web.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    name: Image (${{ matrix.variant }}, ${{ matrix.arch }})
+    needs: [prepare, web]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: cpu, ort: '', arch: amd64, runner: ubuntu-24.04 }
+          - { variant: cpu, ort: '', arch: arm64, runner: ubuntu-24.04-arm }
+          - { variant: cuda, ort: cuda, arch: amd64, runner: ubuntu-24.04 }
+          - { variant: openvino, ort: openvino, arch: amd64, runner: ubuntu-24.04 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web
+          path: ${{ runner.temp }}
+      - name: Unpack the browser client and free disk space
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/web"
+          tar -xzf "$RUNNER_TEMP/web.tar.gz" -C "$RUNNER_TEMP/web"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-contexts: web=${{ runner.temp }}/web
+          build-args: |
+            HEYA_ORT=${{ matrix.ort }}
+            WEB_DIR=/usr/share/heya/web
+          load: true
+          provenance: false
+          tags: heya-server:test
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+      - name: Start it against a throwaway database
+        run: scripts/smoke-image heya-server:test
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: needs.prepare.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Without a tag. The same builder reuses every layer of the checked image,
+      # and the publish job names it only after all images passed.
+      - name: Upload by digest
+        id: push
+        if: needs.prepare.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-contexts: web=${{ runner.temp }}/web
+          build-args: |
+            HEYA_ORT=${{ matrix.ort }}
+            WEB_DIR=/usr/share/heya/web
+          provenance: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+      - name: Record the digest
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$DIGEST" > "$RUNNER_TEMP/${{ matrix.variant }}-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.prepare.outputs.publish == 'true'
+        with:
+          name: digest-${{ matrix.variant }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.variant }}-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Tag the images
+    needs: [prepare, image]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Name the checked images
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/digests"
+          of() { echo "$IMAGE@$(cat "$1")"; }
+          docker buildx imagetools create -t "$IMAGE:$VERSION" -t "$IMAGE:${VERSION%.*}" -t "$IMAGE:latest" \
+            "$(of cpu-amd64)" "$(of cpu-arm64)"
+          for variant in cuda openvino; do
+            docker buildx imagetools create -t "$IMAGE:$VERSION-$variant" -t "$IMAGE:latest-$variant" \
+              "$(of "$variant-amd64")"
+          done
+          for tag in "$VERSION" "$VERSION-cuda" "$VERSION-openvino"; do
+            docker buildx imagetools inspect "$IMAGE:$tag" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+  release:
+    name: GitHub release
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+          path: ${{ runner.temp }}
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Heya Server $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

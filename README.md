@@ -75,6 +75,7 @@ Run `make backend-acceptance` from the Heya project root to check all three role
 
 ## Source
 
+- [Install with containers](docs/install.md)
 - [Server commands](src/cli.rs)
 - [Library scanning and backend checklist](docs/library.md)
 - [Client API, sessions, and media delivery](docs/client.md)

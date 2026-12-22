@@ -32,6 +32,11 @@ The first public version of the new Heya Server.
 - Sonic analysis for similar songs, journeys and search by description.
 - Play history, statistics, and ListenBrainz and Last.fm connections.
 
+### Installation
+
+- Container images for AMD64 and ARM64 with jellyfin-ffmpeg, plus NVIDIA CUDA and Intel OpenVINO variants.
+- The server serves the browser client from `HEYA_WEB_DIR`.
+
 ### Administration
 
 - Accounts with access per library, API tokens, work windows, job names, logs, storage and a support file.

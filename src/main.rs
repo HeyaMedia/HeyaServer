@@ -41,14 +41,15 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let result = services.block_on(start());
+    // Leftover tasks own child processes, such as FFmpeg. Drop them first, but
+    // do not wait for a blocked thread.
+    services.shutdown_timeout(Duration::from_secs(5));
     if !runtime::restarting() {
         return result;
     }
     if let Err(error) = result {
         tracing::warn!(%error, "a service failed while it stopped");
     }
-    // Leftover tasks own child processes, such as FFmpeg. Drop them first.
-    services.shutdown_timeout(Duration::from_secs(5));
     runtime::replace()
 }
 
@@ -92,8 +93,13 @@ async fn start() -> Result<()> {
             listen,
             worker,
             cron,
+            web_dir,
         } => {
-            run(&pool, Some(listen), worker, cron).await?;
+            let web = web_dir
+                .filter(|directory| !directory.is_empty())
+                .map(|directory| http::Web::new(directory.as_ref()))
+                .transpose()?;
+            run(&pool, Some((listen, web)), worker, cron).await?;
         }
         Command::Worker { cron } => run(&pool, None, true, cron).await?,
         Command::Cron { action: None } => run(&pool, None, false, true).await?,
@@ -126,20 +132,26 @@ async fn start() -> Result<()> {
 
 // Bind before starting background work. A failed role must not leave the
 // other roles running and reporting a healthy process.
-async fn run(pool: &PgPool, listen: Option<SocketAddr>, worker: bool, cron: bool) -> Result<()> {
+async fn run(
+    pool: &PgPool,
+    http: Option<(SocketAddr, Option<http::Web>)>,
+    worker: bool,
+    cron: bool,
+) -> Result<()> {
+    let serving = http.is_some();
     let stop = CancellationToken::new();
     let mut tasks = JoinSet::<Result<()>>::new();
     if std::env::var_os("HEYA_MIN_FREE_MIB").is_some() {
         operations::check_space().await?;
         tasks.spawn(operations::disk_guard(stop.clone()));
     }
-    if let Some(listen) = listen {
+    if let Some((listen, web)) = http {
         let socket = tokio::net::TcpListener::bind(listen)
             .await
             .context("bind HTTP listener")?;
         // A process without a worker still needs the stored engine settings.
         jobs::settings::follow(pool);
-        let app = http::router(pool.clone());
+        let app = http::router(pool.clone(), web);
         let done = stop.clone().cancelled_owned();
         let load = http::record_load(stop.clone());
         tasks.spawn(async move {
@@ -166,7 +178,7 @@ async fn run(pool: &PgPool, listen: Option<SocketAddr>, worker: bool, cron: bool
     tasks.spawn(runtime::heartbeat(
         pool.clone(),
         stop.clone(),
-        listen.is_some(),
+        serving,
         worker,
         cron,
     ));
@@ -183,11 +195,13 @@ async fn run(pool: &PgPool, listen: Option<SocketAddr>, worker: bool, cron: bool
             result = std::mem::replace(&mut result, Ok(())).and(joined);
         }
     };
-    if runtime::restarting() {
-        // Event streams and downloads stay open. Clients connect again.
-        let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
-    } else {
-        drain.await;
+    // Event streams and downloads stay open. Clients connect again.
+    let patience = if runtime::restarting() { 10 } else { 25 };
+    if tokio::time::timeout(Duration::from_secs(patience), drain)
+        .await
+        .is_err()
+    {
+        tracing::info!("stopping with connections or jobs still open");
     }
     result
 }

@@ -46,7 +46,7 @@ fn providers() -> Vec<(String, ep::ExecutionProviderDispatch)> {
                     .build()
                     .error_on_failure(),
             ));
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", heya_ort = "cuda")))]
             list.push((
                 format!("cuda:{i}"),
                 ep::CUDA::default()
@@ -55,9 +55,19 @@ fn providers() -> Vec<(String, ep::ExecutionProviderDispatch)> {
                     .build()
                     .error_on_failure(),
             ));
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", heya_ort = "openvino"))]
+            list.push((
+                format!("openvino:{i}"),
+                ep::OpenVINO::default()
+                    .with_device_type(format!("GPU.{i}"))
+                    .build()
+                    .error_on_failure(),
+            ));
             #[cfg(not(any(
                 target_os = "windows",
-                all(target_os = "linux", target_arch = "aarch64")
+                all(target_os = "linux", target_arch = "aarch64"),
+                heya_ort = "cuda",
+                heya_ort = "openvino"
             )))]
             list.push((
                 format!("webgpu:{i}"),
@@ -107,7 +117,7 @@ fn adapter_count() -> i32 {
                 })
                 .count() as i32
         });
-    if cfg!(target_arch = "aarch64") {
+    if cfg!(any(target_arch = "aarch64", heya_ort = "cuda")) {
         return nvidia;
     }
     let drm = std::fs::read_dir("/dev/dri")

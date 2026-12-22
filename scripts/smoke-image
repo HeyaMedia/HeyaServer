@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Start an image once against a throwaway PostgreSQL. It must migrate, answer
+# /health/ready and serve the browser client.
+set -euo pipefail
+
+image=${1:?usage: smoke-image IMAGE}
+postgres=pgvector/pgvector:pg18-trixie@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
+name=heya-smoke-$$
+work=$(mktemp -d)
+cleanup() {
+    status=$?
+    if [[ $status != 0 ]]; then docker logs "$name" 2>&1 | tail -n 50 >&2 || :; fi
+    docker rm -f -v "$name" "$name-db" >/dev/null 2>&1 || :
+    docker network rm "$name" >/dev/null 2>&1 || :
+    rm -rf "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+
+docker network create "$name" >/dev/null
+# The database has no published port and is removed with this run.
+docker run -d --name "$name-db" --network "$name" -e POSTGRES_HOST_AUTH_METHOD=trust \
+    -e POSTGRES_DB=heya "$postgres" >/dev/null
+# Over TCP, so that the temporary server of the first start does not count.
+for _ in $(seq 60); do
+    docker exec "$name-db" pg_isready -q -h 127.0.0.1 -U postgres -d heya && break
+    sleep 1
+done
+url=postgres://postgres@$name-db:5432/heya
+
+docker run --rm --entrypoint ffmpeg "$image" -hide_banner -version
+docker run --rm --entrypoint ffprobe "$image" -hide_banner -version
+docker run --rm --network "$name" -e HEYA_DATABASE_URL="$url" "$image" migrate
+docker run -d --name "$name" --network "$name" -p 127.0.0.1::3070 \
+    -e HEYA_DATABASE_URL="$url" "$image" >/dev/null
+address=http://$(docker port "$name" 3070/tcp)
+
+curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors "$address/health/ready"
+echo
+curl --fail --silent --show-error -D "$work/headers" -o "$work/index.html" "$address/"
+grep -qi '^content-type: text/html' "$work/headers"
+grep -qi '^cache-control: no-cache' "$work/headers"
+grep -q 'id="nsh-app"' "$work/index.html"
+wasm=$(grep -o '"wasm":"[^"]*\.wasm"' "$work/index.html" | head -n 1 | cut -d'"' -f4)
+curl --fail --silent --show-error -D "$work/headers" -o /dev/null "$address/${wasm#./}"
+grep -qi '^content-type: application/wasm' "$work/headers"
+grep -qi '^cache-control: .*immutable' "$work/headers"
+# An unknown API address stays an error.
+test "$(curl --silent -o /dev/null -w '%{http_code}' "$address/v1/unknown")" = 404
+echo "$image passed"

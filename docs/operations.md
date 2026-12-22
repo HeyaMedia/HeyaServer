@@ -26,7 +26,8 @@ Set up a dedicated server, protect its database and recover into a separate inst
 10. Register a library in Administration. Grant access separately, including for administrators.
 
 The combined V3 commands retain their existing watcher, database and working directory. Do not mix the standalone development database with that environment.
-The server image starts HTTP only. Mount `/var/lib/heya` with write access for user 10001. Publish the port only on an authorized interface.
+The server image starts HTTP only and serves the browser client. See [Install with containers](install.md).
+Mount `/var/lib/heya` with write access for user 10001. Publish the port only on an authorized interface.
 Run `worker` and `cron` separately or pass `serve --worker --cron`. Disable the image HTTP health check for non-HTTP roles.
 Use one scheduler. Give every worker the same read-only media paths and access to required shared data.
 
@@ -43,6 +44,7 @@ Use one scheduler. Give every worker the same read-only media paths and access t
 | `heya user password NAME` | Change the password privately and revoke existing sessions. |
 | `heya cron list` and `heya cron history` | Inspect recurring work and recent results. |
 | `heya doctor` | Export allowlisted service counts, tool availability and resource details. Review the report before sharing. |
+| `HEYA_WEB_DIR` | Serve the browser client from this folder. Off when unset or empty. Same as `serve --web-dir`. |
 | `HEYA_MIN_FREE_MIB` | Require free space on the data volume. Disabled when unset or zero. The server image reserves 1024 MiB. |
 | `HEYA_LISTENBRAINZ_URL` | Base address of the [ListenBrainz API](profile.md#listenbrainz). Set it for the server and the worker. The default is `https://api.listenbrainz.org`. |
 

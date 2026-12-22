@@ -47,7 +47,7 @@ tempfile = "3"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "process", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
-tower-http = { version = "0.6", features = ["timeout"] }
+tower-http = { version = "0.6", features = ["fs", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-normalization = "0.1"
@@ -64,11 +64,23 @@ ort = { version = "=2.0.0-rc.15", features = ["coreml"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 ort = { version = "=2.0.0-rc.15", features = ["directml"] }
 
+# ONNX Runtime ships no single Linux x86-64 build with every provider. The
+# CUDA and OpenVINO images compile with `RUSTFLAGS='--cfg heya_ort="cuda"'` or
+# `"openvino"`; other builds use WebGPU.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64", heya_ort = "cuda"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["cuda"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64", heya_ort = "openvino"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["openvino"] }
+
 [target.'cfg(all(target_os = "linux",target_arch = "aarch64"))'.dependencies]
 ort = { version = "=2.0.0-rc.15", features = ["cuda"] }
 
-[target.'cfg(not(any(target_os = "macos",target_os = "windows",all(target_os = "linux",target_arch = "aarch64"))))'.dependencies]
+[target.'cfg(not(any(target_os = "macos",target_os = "windows",all(target_os = "linux",target_arch = "aarch64"),heya_ort = "cuda",heya_ort = "openvino")))'.dependencies]
 ort = { version = "=2.0.0-rc.15", features = ["webgpu"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(heya_ort, values("cuda", "openvino"))'] }
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

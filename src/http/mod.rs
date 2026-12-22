@@ -16,6 +16,7 @@ mod sign_in;
 mod sonic;
 mod traffic;
 mod upcoming;
+mod web;
 
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ pub(crate) use client::{choose_artwork, sweep_artwork, sweep_uploads, warm_artwo
 use error::{ApiError, Problem};
 pub(crate) use events::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
 pub(crate) use playback::{prepared, sweep_subtitles};
+pub(crate) use web::Web;
 
 pub fn documented() -> (Router<PgPool>, OpenApi) {
     let mut spec = OpenApi::default();
@@ -119,7 +121,8 @@ pub async fn record_load(stop: tokio_util::sync::CancellationToken) {
     admin::record_load(stop).await;
 }
 
-pub fn router(pool: PgPool) -> Router {
+/// The API, and the browser client at every other address when `web` is set.
+pub fn router(pool: PgPool, web: Option<Web>) -> Router {
     let (api, spec) = documented();
     let docs = scalar_api_reference::axum::router(
         "/docs",
@@ -128,14 +131,20 @@ pub fn router(pool: PgPool) -> Router {
             "showDeveloperTools": "never", "agent": { "disabled": true },
         }),
     );
-    api.with_state(pool)
-        .route("/", get(|| async { Redirect::temporary("/docs") }))
+    let router = api
+        .with_state(pool)
         .route("/openapi.json", get(move || async move { Json(spec) }))
         .merge(docs)
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
-        })
-        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "route_not_found") })
+        });
+    let router = match web {
+        Some(web) => router.fallback(move |request: Request| web.clone().serve(request)),
+        None => router
+            .route("/", get(|| async { Redirect::temporary("/docs") }))
+            .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "route_not_found") }),
+    };
+    router
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(55),
@@ -224,7 +233,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_methods_return_a_json_error() {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
-        let response = router(pool)
+        let response = router(pool, None)
             .oneshot(Request::post("/stats").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -240,7 +249,7 @@ mod tests {
     #[tokio::test]
     async fn live_and_docs_are_available_without_a_database() {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unreachable").unwrap();
-        let app = router(pool);
+        let app = router(pool, None);
         for path in [
             "/health/live",
             "/docs",
