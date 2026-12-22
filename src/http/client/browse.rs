@@ -24,6 +24,7 @@ mod search;
 mod smart;
 use super::*;
 use crate::http::bulk;
+pub(in crate::http) use smart::SmartRules;
 use sqlx::{Postgres, QueryBuilder, types::Json as SqlJson};
 use std::collections::{BTreeMap, HashSet};
 
@@ -162,8 +163,8 @@ struct Browse {
     /// Detail item or optional artist/album for a queue.
     id: Option<Uuid>,
     q: String,
-    /// A playlist, or an automatic list of the smart view: recently_added,
-    /// recently_played or fresh.
+    /// A playlist. For the smart view, a smart playlist or an automatic list:
+    /// recently_added, recently_played or fresh.
     list: Option<String>,
     /// Smart view only: the rules as JSON, in the shape the page returns in `smart`.
     rules: Option<String>,

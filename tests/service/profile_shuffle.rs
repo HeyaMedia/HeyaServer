@@ -109,5 +109,76 @@ async fn a_shuffled_playlist_fills_the_queue() {
     assert_ne!(active["has_more_songs"], true);
     let queued: BTreeSet<Uuid> = serde_json::from_value(active["items"].clone()).unwrap();
     assert_eq!(queued, songs.into_iter().collect());
+    smart_playlist(&alice).await;
     server.stop().await;
+}
+
+/// A smart playlist keeps its rules, and its songs follow the library.
+async fn smart_playlist(alice: &Profile<'_>) {
+    let rules =
+        |to: u32| json!({"rules":[{"field":"plays","from":0,"to":to}],"sort":"title","limit":120});
+    let made = operation(
+        alice,
+        "playlists",
+        "create",
+        json!({"name":"Unheard","rules":rules(0)}),
+    )
+    .await;
+    let id = text(&made["id"]).to_owned();
+    let songs = format!("/v1/browse?view=smart&list={id}&limit=100");
+    let page = alice.api.get(&songs).await;
+    assert_eq!(page["total"], 120);
+    assert_eq!(page["next_offset"], 100);
+    let entry = async || alice.read("playlists").await["entries"][&id].clone();
+    assert_eq!(entry().await["rules"]["rules"], rules(0)["rules"]);
+
+    // A rename keeps the rules, and new rules keep the name.
+    operation(
+        alice,
+        "playlists",
+        "rename",
+        json!({"id":id,"name":"Fresh"}),
+    )
+    .await;
+    let mut shorter = rules(3);
+    shorter["limit"] = json!(5);
+    operation(
+        alice,
+        "playlists",
+        "set_rules",
+        json!({"id":id,"rules":shorter}),
+    )
+    .await;
+    let saved = entry().await;
+    assert_eq!(saved["name"], "Fresh");
+    assert_eq!(saved["rules"]["limit"], 5);
+    assert_eq!(alice.api.get(&songs).await["total"], 5);
+
+    let song = &page["shelves"]["results"][0];
+    for fields in [
+        json!({"op":"add","id":id,"items":[song]}),
+        json!({"op":"create","name":"Both","items":[song],"rules":rules(0)}),
+        json!({"op":"set_rules","id":id,"rules":{"rules":[{"field":"played"}]}}),
+    ] {
+        let mut fields = fields;
+        fields["op_id"] = json!(Uuid::now_v7());
+        let path = endpoint("playlists/ops", &[]);
+        alice
+            .api
+            .request(Method::POST, &path, Some(&fields), 400)
+            .await;
+    }
+
+    // The song that a rule names can leave the library.
+    let gone = json!({"match":"any","rules":[{"field":"similar","id":Uuid::now_v7()}]});
+    operation(
+        alice,
+        "playlists",
+        "set_rules",
+        json!({"id":id,"rules":gone}),
+    )
+    .await;
+    assert_eq!(alice.api.get(&songs).await["total"], 0);
+    let unknown = format!("/v1/browse?view=smart&list=playlist-{}", Uuid::now_v7());
+    alice.api.request(Method::GET, &unknown, None, 404).await;
 }

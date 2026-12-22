@@ -140,7 +140,11 @@ impl Section {
             }
             Self::Playlists => {
                 let list: Playlist = decode(value)?;
-                if !valid_collection(&list.name) {
+                let mixed = list
+                    .rules
+                    .as_ref()
+                    .is_some_and(|rules| !rules.valid() || !list.tracks.is_empty());
+                if mixed || !valid_collection(&list.name) {
                     return Err(invalid());
                 }
                 Entry::Playlist(list)
@@ -226,6 +230,9 @@ pub(super) enum Entry {
 pub(super) struct Playlist {
     pub(super) name: String,
     pub(super) tracks: Vec<Reference>,
+    /// A smart playlist has rules in place of tracks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rules: Option<crate::http::client::SmartRules>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -420,7 +427,11 @@ impl Entry {
             }
             Self::Playlist(list) => {
                 let tracks = visible_members(&list.tracks, Role::Song, media);
-                json!({"name": list.name, "count": tracks.len(), "tracks": tracks})
+                let mut value = json!({"name": list.name, "count": tracks.len(), "tracks": tracks});
+                if let Some(rules) = list.rules {
+                    value["rules"] = json!(rules);
+                }
+                value
             }
             Self::Queue(queue) => {
                 let (items, index) = queue.visible_members(media);
@@ -480,6 +491,10 @@ impl Entry {
     pub(super) fn keep_hidden_members(&mut self, old: Option<Self>, media: &Media) {
         let (new_items, old_items, role) = match (self, old) {
             (Self::Playlist(new), Some(Self::Playlist(old))) => {
+                // A client that knows no rules sends none.
+                if new.tracks.is_empty() && new.rules.is_none() {
+                    new.rules = old.rules;
+                }
                 (&mut new.tracks, old.tracks, Role::Song)
             }
             (Self::List(new), Some(Self::List(old))) => (&mut new.items, old.items, Role::Saved),
@@ -575,6 +590,7 @@ fn preference(key: &str) -> Option<Preference> {
         "textSize" => Number(14., 30.),
         "leading" => Number(1.4, 1.9),
         "subtitleSize" => Choice(&["Small", "Medium", "Large"]),
+        "subtitleStyle" => Choice(&["None", "Outline", "Box"]),
         "paperName" => Choice(&["dark", "light", "sepia"]),
         "typeface" => Choice(&["serif", "sans"]),
         "flow" => Choice(&["paged", "scroll"]),

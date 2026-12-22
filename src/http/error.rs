@@ -18,6 +18,10 @@ impl ApiError {
         (self.0, self.1)
     }
 
+    pub fn status(&self) -> StatusCode {
+        self.0
+    }
+
     pub fn new(status: StatusCode, code: &'static str) -> Self {
         Self(status, Problem { code })
     }

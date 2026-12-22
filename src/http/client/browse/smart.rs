@@ -89,7 +89,7 @@ struct SmartRule {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SmartRules {
+pub(in crate::http) struct SmartRules {
     #[serde(default, rename = "match")]
     matching: SmartMatch,
     #[serde(default)]
@@ -186,7 +186,7 @@ impl SmartRules {
         })
     }
 
-    fn valid(&self) -> bool {
+    pub(in crate::http) fn valid(&self) -> bool {
         self.rules.len() <= MAX_RULES
             && self
                 .limit
@@ -194,6 +194,22 @@ impl SmartRules {
             && self.rules.iter().all(SmartRule::valid)
             && (self.sort != Some(SmartSort::Closest)
                 || self.rules.iter().any(|rule| rule.sound() && !rule.not))
+    }
+
+    /// The rules of a smart playlist, which its account alone can read.
+    async fn saved(pool: &PgPool, user: Uuid, name: &str) -> Result<Option<Self>, ApiError> {
+        let Some(id) = crate::http::profile::named_id(name, "playlist") else {
+            return Ok(None);
+        };
+        let rules: SqlJson<Self> = sqlx::query_scalar(
+            "SELECT rules FROM lists
+             WHERE id=$1 AND account_id=$2 AND type='playlist' AND rules IS NOT NULL",
+        )
+        .bind(id)
+        .bind(user)
+        .fetch_one(pool)
+        .await?;
+        Ok(Some(rules.0))
     }
 
     fn read(f: &Browse) -> Result<Self, ApiError> {
@@ -295,7 +311,15 @@ impl Page {
         libs: &[Uuid],
         f: &Browse,
     ) -> Result<(), ApiError> {
-        let rules = SmartRules::read(f)?;
+        let saved = match (&f.list, &f.rules) {
+            (Some(name), None) => SmartRules::saved(pool, user, name).await?,
+            _ => None,
+        };
+        let kept = saved.is_some();
+        let rules = match saved {
+            Some(rules) => rules,
+            None => SmartRules::read(f)?,
+        };
         let mut scores = HashMap::<Uuid, f32>::new();
         let mut found = Vec::with_capacity(rules.rules.len());
         for rule in &rules.rules {
@@ -307,7 +331,11 @@ impl Page {
                 }
                 (SmartField::Describe, _) => sonic::described(pool, user, text).await?,
                 (SmartField::Similar, Some(id)) => {
-                    sonic::sounds_like(pool, user, id, SIMILAR_SONGS).await?
+                    match sonic::sounds_like(pool, user, id, SIMILAR_SONGS).await {
+                        // A playlist outlives the song that one of its rules names.
+                        Err(e) if kept && e.status() == StatusCode::NOT_FOUND => Vec::new(),
+                        songs => songs?,
+                    }
                 }
                 _ => {
                     found.push(Found::Nothing);

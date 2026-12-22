@@ -76,7 +76,7 @@ Saved playlists keep their manual order. Album detail keeps disc and track order
 
 Use `view=smart` for songs that rules pick on each read. Send one of these:
 
-- `list`: an automatic list, `recently_added`, `recently_played` or `fresh`.
+- `list`: an automatic list, `recently_added`, `recently_played` or `fresh`, or the ID of a smart playlist.
 - `rules`: a JSON object with `match` (`all` or `any`), up to 20 `rules`, a `sort` and a `limit` of up to 500 songs.
 
 `fresh` holds favorites the account has not heard for 30 days, in an order that changes daily.

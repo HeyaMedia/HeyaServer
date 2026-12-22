@@ -167,7 +167,10 @@ struct PlaylistResults {
 struct PlaylistHit {
     id: Uuid,
     name: String,
+    /// The songs in the playlist. A smart playlist has none until it is read.
     count: i64,
+    /// Rules pick the songs: read them with view=smart.
+    smart: bool,
     cover_item_id: Option<Uuid>,
 }
 
@@ -454,7 +457,7 @@ impl Query<'_> {
 
     async fn playlists(&self, pool: &PgPool, user: Uuid) -> sqlx::Result<(i64, Vec<PlaylistHit>)> {
         let mut sql = QueryBuilder::new(
-            "WITH matches AS (SELECT l.id,coalesce(l.name,'Playlist') AS name,l.updated_at FROM lists l
+            "WITH matches AS (SELECT l.id,coalesce(l.name,'Playlist') AS name,l.updated_at,l.rules IS NOT NULL AS smart FROM lists l
                 WHERE l.type='playlist' AND l.account_id=",
         );
         sql.push_bind(user).push(" AND ");
@@ -462,13 +465,13 @@ impl Query<'_> {
         sql.push(" LIKE ALL(").push_bind(&self.words).push(")");
         if self.request.library_id.is_some() {
             sql.push(
-                " AND EXISTS(SELECT FROM list_items m JOIN entities b ON b.id=m.entity_id
+                " AND (l.rules IS NOT NULL OR EXISTS(SELECT FROM list_items m JOIN entities b ON b.id=m.entity_id
                 WHERE m.list_id=l.id AND b.available AND b.kind='track' AND b.library_id=ANY(",
             )
             .push_bind(self.libraries)
-            .push("))");
+            .push(")))");
         }
-        sql.push("), cards AS (SELECT id,name,(");
+        sql.push("), cards AS (SELECT id,name,smart,(");
         fold_sql(&mut sql, "name");
         sql.push("=").push_bind(&self.term).push(") AS exact,")
             .push(if self.request.sort.as_deref() == Some("added") {
@@ -481,7 +484,7 @@ impl Query<'_> {
             .push(" OFFSET ")
             .push_bind(i64::from(self.request.offset))
             .push(") SELECT count(*),coalesce((SELECT jsonb_agg(jsonb_build_object(
-                        'id',c.id,'name',c.name,'count',m.count,'cover_item_id',m.cover_item_id)
+                        'id',c.id,'name',c.name,'count',m.count,'smart',c.smart,'cover_item_id',m.cover_item_id)
                         ORDER BY c.exact DESC,c.modified DESC,lower(c.name),c.id)
                 FROM cards c CROSS JOIN LATERAL (
                     SELECT count(*) AS count,(array_agg(b.id ORDER BY i.position,i.id))[1] AS cover_item_id

@@ -30,6 +30,7 @@ use super::{
     media::{Media, Reference, Role},
     page, read_committed, revision, snapshot, timed_problem,
 };
+use crate::http::client::SmartRules;
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub(super) struct Input {
@@ -46,6 +47,14 @@ enum Action {
         name: Option<String>,
         #[serde(default)]
         items: Vec<String>,
+        /// Playlists only: pick the songs by rules, in place of items.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rules: Option<SmartRules>,
+    },
+    /// Change the rules of a smart playlist.
+    SetRules {
+        id: String,
+        rules: SmartRules,
     },
     Rename {
         id: String,
@@ -124,7 +133,7 @@ enum Current {
 impl Action {
     fn id(&self) -> Option<&str> {
         match self {
-            Self::Rename { id, .. } | Self::Delete { id } => Some(id),
+            Self::Rename { id, .. } | Self::SetRules { id, .. } | Self::Delete { id } => Some(id),
             Self::Add { id, .. } | Self::Remove { id, .. } | Self::Move { id, .. } => id.as_deref(),
             _ => None,
         }
@@ -133,7 +142,10 @@ impl Action {
     fn accepts(&self, section: Section) -> bool {
         match section {
             Section::Lists | Section::Playlists => match self {
-                Self::Create { .. } => true,
+                Self::Create { items, rules, .. } => rules.as_ref().is_none_or(|rules| {
+                    section == Section::Playlists && items.is_empty() && rules.valid()
+                }),
+                Self::SetRules { rules, .. } => section == Section::Playlists && rules.valid(),
                 _ => self.id().is_some(),
             },
             Section::Loved | Section::LovedAlbums | Section::LovedArtists => matches!(
@@ -567,12 +579,16 @@ impl Store<'_> {
             let removed = lists::remove(self.conn, self.user, self.section, &id).await?;
             return Ok((id, removed));
         }
-        let (name, old) = if let Action::Create { name, .. } = action {
-            (self.name(&id, name.as_deref()).await?, Vec::new())
+        let (name, old, rules) = if let Action::Create { name, rules, .. } = action {
+            (
+                self.name(&id, name.as_deref()).await?,
+                Vec::new(),
+                rules.clone(),
+            )
         } else {
-            let (name, members) = match self.entry(&id).await? {
-                Some(Entry::List(list)) => (list.name, list.items),
-                Some(Entry::Playlist(list)) => (list.name, list.tracks),
+            let (name, members, rules) = match self.entry(&id).await? {
+                Some(Entry::List(list)) => (list.name, list.items, None),
+                Some(Entry::Playlist(list)) => (list.name, list.tracks, list.rules),
                 _ if matches!(action, Action::Move { .. }) => return Err(target_changed()),
                 _ if matches!(action, Action::Remove { .. }) => return Ok((id, false)),
                 _ => return Err(hidden().into()),
@@ -580,11 +596,20 @@ impl Store<'_> {
             if let Action::Rename { name, .. } = action {
                 let name = self.name(&id, Some(name)).await?;
                 let changed = self
-                    .save(&id, collection_entry(self.section, name, members))
+                    .save(&id, collection_entry(self.section, name, members, rules))
                     .await?;
                 return Ok((id, changed));
             }
-            (name, members)
+            // Rules pick the songs of a smart playlist, and only of those.
+            match (action, rules) {
+                (Action::SetRules { rules, .. }, Some(_)) => {
+                    let entry = collection_entry(self.section, name, members, Some(rules.clone()));
+                    let changed = self.save(&id, entry).await?;
+                    return Ok((id, changed));
+                }
+                (Action::SetRules { .. }, None) | (_, Some(_)) => return Err(invalid().into()),
+                _ => (name, members, None),
+            }
         };
         let refs = action.references()?;
         let media = Media::load(self.conn, self.user, refs.iter().chain(&old), true, false).await?;
@@ -614,7 +639,7 @@ impl Store<'_> {
         check_growth(visible.len(), members.len())?;
         let members = keep_hidden(old, members, role, &media);
         let changed = self
-            .save(&id, collection_entry(self.section, name, members))
+            .save(&id, collection_entry(self.section, name, members, rules))
             .await?;
         Ok((id, changed))
     }
@@ -1108,7 +1133,12 @@ fn restore_upcoming(
     }
 }
 
-fn collection_entry(section: Section, name: String, members: Vec<Reference>) -> Entry {
+fn collection_entry(
+    section: Section,
+    name: String,
+    members: Vec<Reference>,
+    rules: Option<SmartRules>,
+) -> Entry {
     if section == Section::Lists {
         Entry::List(NamedList {
             name,
@@ -1118,6 +1148,7 @@ fn collection_entry(section: Section, name: String, members: Vec<Reference>) -> 
         Entry::Playlist(Playlist {
             name,
             tracks: members,
+            rules,
         })
     }
 }

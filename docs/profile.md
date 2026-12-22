@@ -61,6 +61,7 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 | `audioLanguage`, `subtitles`, `preferredEdition` | Text |
 | `textScale`, `crossfade`, `bass`, `textSize`, `leading` | Number |
 | `subtitleSize` | `Small`, `Medium`, `Large` |
+| `subtitleStyle` | `None`, `Outline`, `Box` |
 | `paperName` | `dark`, `light`, `sepia` |
 | `typeface` | `serif`, `sans` |
 | `flow` | `paged`, `scroll` |
@@ -110,11 +111,17 @@ Send `expected_revision` as a decimal string when a revision guard is required. 
 | Op for `lists` or `playlists` | Fields | Effect | Required guard |
 | --- | --- | --- | --- |
 | `create` | `name`, optional `items` | Create a collection with the supplied members | |
+| `create` | `name`, `rules` | Create a smart playlist | |
+| `set_rules` | `id`, `rules` | Change the rules of a smart playlist | |
 | `rename` | `id`, `name` | Rename the collection | |
 | `delete` | `id` | Delete the collection and its members | `expected_revision` |
 | `add` | `id`, `items`, optional `before` | Insert new members in request order | |
 | `remove` | `id`, `item` | Remove the member | |
 | `move` | `id`, `item`, optional `before` | Move the member | `item` and any `before` must remain visible members |
+
+A smart playlist picks its songs on each read, so its `tracks` stay empty and its entry carries `rules`.
+Read the songs with `GET /v1/browse?view=smart&list=<id>`. See [smart lists](browse.md#smart-lists) for the shape of the rules.
+Adding, removing or moving a song in one returns `400 invalid_input`.
 
 Use the returned ID for later operations. Existing lists and playlists keep their IDs.
 An omitted or null `before` places members at the end. Use a visible member ID to place them before that member.

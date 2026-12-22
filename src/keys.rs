@@ -176,6 +176,7 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         "language" | "audio_language" | "subtitles" | "eq_preset" => PreferenceText(40),
         "preferred_edition" => PreferenceText(120),
         "subtitle_size" => SubtitleSize,
+        "subtitle_style" => Choice(&["None", "Outline", "Box"]),
         "accent" => Choice(&["violet", "blue", "teal", "green", "amber", "rose", "red"]),
         "surface" => Choice(&["dark", "midnight", "dim"]),
         "corners" => Choice(&["rounded", "square"]),

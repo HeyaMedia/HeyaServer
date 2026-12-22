@@ -410,7 +410,7 @@ macro_rules! visible {
 }
 
 mod browse;
-pub(super) use browse::{SongPage, album_copies, queue_page};
+pub(super) use browse::{SmartRules, SongPage, album_copies, queue_page};
 pub(crate) use display::choose as choose_artwork;
 mod progress;
 pub(in crate::http) mod reading;

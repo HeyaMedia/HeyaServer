@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use sqlx::{PgConnection, QueryBuilder};
+use sqlx::{PgConnection, QueryBuilder, types::Json};
 use uuid::Uuid;
 
 use super::{
@@ -10,6 +10,7 @@ use super::{
     media::{Media, Reference, Role},
     queue,
 };
+use crate::http::client::SmartRules;
 
 #[derive(sqlx::FromRow)]
 pub(super) struct Item {
@@ -167,9 +168,15 @@ async fn named_entry(
         .map(|row| Reference::canonical(row.entity_id))
         .collect();
     Ok(if kind == "playlist" {
+        let rules: Option<Json<SmartRules>> =
+            sqlx::query_scalar("SELECT rules FROM lists WHERE id=$1")
+                .bind(list)
+                .fetch_one(conn)
+                .await?;
         Entry::Playlist(Playlist {
             name,
             tracks: members,
+            rules: rules.map(|rules| rules.0),
         })
     } else {
         Entry::List(NamedList {
@@ -220,18 +227,21 @@ async fn save_named(
 ) -> Result<bool, ApiError> {
     let kind = named_kind(section);
     let id = named_id(key, kind).ok_or_else(invalid)?;
-    let (name, refs, role) = match entry {
-        Entry::List(list) => (list.name, list.items, Role::Saved),
-        Entry::Playlist(list) => (list.name, list.tracks, Role::Song),
+    let (name, refs, rules, role) = match entry {
+        Entry::List(list) => (list.name, list.items, None, Role::Saved),
+        Entry::Playlist(list) => (list.name, list.tracks, list.rules, Role::Song),
         _ => return Err(invalid()),
     };
-    let old_name: Option<String> =
-        sqlx::query_scalar("SELECT name FROM lists WHERE account_id=$1 AND id=$2 AND type=$3")
+    let old: Option<(String, Option<Json<SmartRules>>)> =
+        sqlx::query_as("SELECT name,rules FROM lists WHERE account_id=$1 AND id=$2 AND type=$3")
             .bind(user)
             .bind(id)
             .bind(kind)
             .fetch_optional(&mut *conn)
             .await?;
+    let (old_name, old_rules) = old.unzip();
+    let same_rules = old_rules.flatten().map(|rules| rules.0) == rules;
+    let rules = rules.map(Json);
     let old_members = if old_name.is_some() {
         items(conn, id).await?
     } else {
@@ -252,18 +262,18 @@ async fn save_named(
         .iter()
         .map(|row| row.entity_id)
         .eq(ids.iter().copied());
-    if same_members && old_name.as_ref() == Some(&name) {
+    if same_members && same_rules && old_name.as_ref() == Some(&name) {
         return Ok(false);
     }
     if old_name.is_none() {
-        let count = sqlx::query("INSERT INTO lists (id,account_id,type,name) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING")
-            .bind(id).bind(user).bind(kind).bind(&name).execute(&mut *conn).await?.rows_affected();
+        let count = sqlx::query("INSERT INTO lists (id,account_id,type,name,rules) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING")
+            .bind(id).bind(user).bind(kind).bind(&name).bind(&rules).execute(&mut *conn).await?.rows_affected();
         if count == 0 {
             return Err(hidden());
         }
     } else {
-        sqlx::query("UPDATE lists SET name=$4,updated_at=clock_timestamp() WHERE account_id=$1 AND id=$2 AND type=$3")
-            .bind(user).bind(id).bind(kind).bind(&name).execute(&mut *conn).await?;
+        sqlx::query("UPDATE lists SET name=$4,rules=$5,updated_at=clock_timestamp() WHERE account_id=$1 AND id=$2 AND type=$3")
+            .bind(user).bind(id).bind(kind).bind(&name).bind(&rules).execute(&mut *conn).await?;
     }
     if !same_members {
         let rows: Vec<_> = ids

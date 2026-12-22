@@ -28,6 +28,7 @@ const SCALARS: &[(&str, &str)] = &[
     ("reduceTransparency", "reduce_transparency"),
     ("spread", "spread"),
     ("subtitleSize", "subtitle_size"),
+    ("subtitleStyle", "subtitle_style"),
     ("subtitles", "subtitles"),
     ("surface", "surface"),
     ("textScale", "text_scale"),
@@ -83,11 +84,7 @@ fn encode(wire: &str, value: &Value) -> Result<Vec<(String, String)>, ApiError> 
         }
         _ => {
             let key = scalar_key(wire).ok_or_else(invalid)?;
-            let mut raw = scalar(value)?;
-            if key == "subtitle_size" {
-                raw.make_ascii_lowercase();
-            }
-            rows.push((key.into(), raw));
+            rows.push((key.into(), scalar(value)?));
         }
     }
     for (name, value) in &rows {
@@ -187,3 +184,6 @@ pub(super) async fn change(
     ).bind(user).bind(keys).bind(values).execute(conn).await?.rows_affected();
     Ok(removed + written > 0)
 }
+
+#[cfg(test)]
+mod subtitle_tests;
