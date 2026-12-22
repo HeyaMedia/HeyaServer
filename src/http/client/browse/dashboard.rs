@@ -493,7 +493,8 @@ impl Page {
             sections: Vec::new(),
             collections: Vec::new(),
         };
-        self.totals.extend(catalog_totals(pool, libs).await?);
+        self.totals
+            .extend(catalog_totals(pool, libs, &f.copies).await?);
         let title_kinds: &[&str] = if group == DashboardGroup::Tv {
             &["tv", "anime"]
         } else {

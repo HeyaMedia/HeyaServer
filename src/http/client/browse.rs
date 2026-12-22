@@ -338,8 +338,15 @@ impl Page {
         self.put("results", ids);
     }
 
-    async fn home(&mut self, pool: &PgPool, user: Uuid, libs: &[Uuid]) -> Result<(), ApiError> {
-        self.totals.extend(catalog_totals(pool, libs).await?);
+    async fn home(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+    ) -> Result<(), ApiError> {
+        self.totals
+            .extend(catalog_totals(pool, libs, copies).await?);
         let counts: Vec<(String, i64)> = sqlx::query_as(
             "SELECT 'saved_'||CASE WHEN b.kind='series' THEN 'tv' ELSE b.kind END,count(DISTINCT b.id)
              FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
@@ -904,7 +911,7 @@ async fn browse(
             return Ok(Json(BrowseResponse::Facets(facets)));
         }
         View::Home if f.section.is_some() => page.home_section(&pool, user, &libs, &f).await?,
-        View::Home => page.home(&pool, user, &libs).await?,
+        View::Home => page.home(&pool, user, &libs, &f.copies).await?,
         View::Dashboard if f.section.is_some() => {
             page.dashboard_section(&pool, user, &libs, &f).await?
         }
@@ -1030,11 +1037,18 @@ async fn check_grants(pool: &PgPool, user: Uuid, libs: &[Uuid]) -> Result<(), Ap
     if allowed { Ok(()) } else { Err(hidden()) }
 }
 
-async fn catalog_totals(pool: &PgPool, libs: &[Uuid]) -> sqlx::Result<Vec<(String, i64)>> {
+/// Copies of one title in several libraries count once, as the lists show them.
+async fn catalog_totals(
+    pool: &PgPool,
+    libs: &[Uuid],
+    copies: &copies::Copies,
+) -> sqlx::Result<Vec<(String, i64)>> {
     let mut sql = QueryBuilder::new("SELECT ");
     sql.push(BROWSE_KIND)
         .push(",count(*) FROM entities b WHERE b.available AND b.library_id=ANY(")
         .push_bind(libs)
+        .push(") AND b.id<>ALL(")
+        .push_bind(copies.hidden())
         .push(") GROUP BY 1");
     sql.build_query_as().fetch_all(pool).await
 }
