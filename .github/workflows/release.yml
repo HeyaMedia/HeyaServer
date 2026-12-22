@@ -74,18 +74,13 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends clang llvm lld ffmpeg
       - name: Package
         run: |
           set -euo pipefail
-          python3 scripts/fixture-art.py
-          ./scripts/nsh package --target web --out "$RUNNER_TEMP/package"
-          index=$(find "$RUNNER_TEMP/package" -maxdepth 2 -name index.html -print -quit)
-          test -n "$index"
-          site=$(dirname "$index")
-          cp LICENSES.md "$site/"
-          if [[ -d packaging/licenses ]]; then cp -R packaging/licenses "$site/licenses"; fi
-          tar -czf "$RUNNER_TEMP/web.tar.gz" -C "$site" .
+          make artwork presets
+          scripts/release/web "$RUNNER_TEMP/package"
+          mv "$RUNNER_TEMP"/package/heya-web-*.tar.gz "$RUNNER_TEMP/web.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web
