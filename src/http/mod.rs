@@ -8,6 +8,7 @@ mod files;
 mod health;
 mod listen;
 mod openapi;
+mod people;
 mod playback;
 mod players;
 mod profile;
@@ -83,6 +84,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(sonic::routes())
         .merge(upcoming::routes())
         .merge(collections::routes())
+        .merge(people::routes())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(10),

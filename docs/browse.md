@@ -244,6 +244,31 @@ The state is `unavailable` in these conditions:
 
 The server keeps a `ready` answer from the metadata service in memory for 1 hour, for each collection and language. It holds at most 128 entries. It reads the account's libraries on each request.
 
+### People
+
+`GET /v1/people/{id}` describes an actor or crew member. Credits return the ID.
+The account must have access to a title that credits the person. Otherwise the answer is `404`.
+
+| Field | Content |
+| --- | --- |
+| `state` | `ready`, `pending` or `unavailable` |
+| `language` | The language of the biography and titles |
+| `name`, `photo`, `department` | The name, portrait and main line of work |
+| `biography`, `born`, `died`, `birthplace` | Facts from Heya Metadata. Each can be null |
+| `also_known_as` | Other names |
+| `links` | `kind`, `label` and `url` for IMDb, TMDB, Wikidata and the person's website |
+| `known_for` | Up to 20 titles, best known first, with those outside the libraries |
+
+Each `known_for` entry has a `title`, `year`, `kind` (`movie` or `series`), `role` (`cast` or `crew`), `character` or `job`, and `tmdb_id`.
+`item_id` is set when the title is in a library that the account can open. `image` is the path of its poster preview.
+
+The server reads Heya Metadata in the background when the page is opened. The request does not wait.
+While `state` is `pending`, ask again after a few seconds.
+Saved details are read again after seven days, or one day if `known_for` is empty.
+
+The language is the metadata language of most of the person's titles. A missing biography uses English.
+A person is sent to the service only if a title is in a library with metadata lookups on.
+
 ### Music by contributor and work
 
 These routes read the credits of available albums and tracks in granted libraries. A contributor does not need a local artist.
