@@ -180,7 +180,7 @@ fn last_loud(shape: &[f32], part_ms: i64) -> Option<i64> {
 }
 
 fn cache(file_id: Uuid, stamp: &str) -> PathBuf {
-    storage::dir("waveforms/v1").join(format!(
+    storage::dir("waveforms/v2").join(format!(
         "{}-{}",
         file_id,
         hex::encode(&crate::account::digest(stamp)[..8])
@@ -257,27 +257,27 @@ async fn decode(input: &MediaInput) -> Result<Vec<u8>> {
             "-i",
         ])
         .arg(input)
-        .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar"])
-        .arg(RATE.to_string())
+        // Squared before the rate falls, so that high sounds such as cymbals count.
+        .args(["-map", "0:a:0", "-vn", "-af"])
+        .arg(format!(
+            "aformat=sample_fmts=fltp:channel_layouts=mono,asplit[a][b];[a][b]amultiply,aresample={RATE}"
+        ))
         .arg("-t")
         .arg(LONGEST.to_string())
-        .args(["-f", "s16le", "pipe:1"]);
+        .args(["-f", "f32le", "pipe:1"]);
     let bytes =
-        probe::output_with_timeout(ffmpeg, (LONGEST * RATE * 2) as u64, Duration::from_secs(90))
+        probe::output_with_timeout(ffmpeg, (LONGEST * RATE * 4) as u64, Duration::from_secs(90))
             .await?
             .context("audio decode failed")?;
     tokio::task::spawn_blocking(move || {
         // The measure that sonic analysis stores: the loudest 10 ms in each part.
         let energy: Vec<f32> = bytes
-            .as_chunks::<2>()
+            .as_chunks::<4>()
             .0
             .chunks(RATE / 100)
             .map(|frame| {
-                let sum: f32 = frame
-                    .iter()
-                    .map(|&sample| (i16::from_le_bytes(sample) as f32 / 32768.).powi(2))
-                    .sum();
-                (sum / frame.len() as f32).sqrt()
+                let sum: f32 = frame.iter().map(|&power| f32::from_le_bytes(power)).sum();
+                (sum / frame.len() as f32).max(0.).sqrt()
             })
             .collect();
         ensure!(!energy.is_empty(), "no audio");
