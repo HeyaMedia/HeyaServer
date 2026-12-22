@@ -155,7 +155,7 @@ async fn sessions_file_identity_and_authenticated_media_delivery() {
     assert!(card["files"][0].get("path").is_none());
     assert!(!flat.to_string().contains(root));
     assert!(rows(&bob.get("/v1/items?flat=true&q=feature").await).is_empty());
-    deferred_plan(&db, &alice, &bob, file, &path).await;
+    deferred_plan(&service, &db, &alice, &bob, file, &path).await;
     let link = media_transfer(
         &alice,
         &bob,
@@ -224,17 +224,25 @@ async fn sessions_file_identity_and_authenticated_media_delivery() {
     alice.request(Method::GET, &path, None, 401).await;
     service.cli(&["user", "disable", "bob"]).await;
     bob.request(Method::GET, "/v1/libraries", None, 401).await;
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM account_sessions")
-            .fetch_one(&db)
-            .await
-            .unwrap(),
-        0
-    );
+    // A revoked sign-in keeps its row until it expires. None stays usable.
+    let sessions: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER (WHERE revoked_at IS NULL) FROM account_sessions",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(sessions, (2, 0));
     running.stop().await;
 }
 
-async fn deferred_plan(db: &PgPool, alice: &Api<'_>, bob: &Api<'_>, file: Uuid, item: &str) {
+async fn deferred_plan(
+    service: &Service,
+    db: &PgPool,
+    alice: &Api<'_>,
+    bob: &Api<'_>,
+    file: Uuid,
+    item: &str,
+) {
     sqlx::query("UPDATE library_files SET probed_at=NULL,duration_ms=NULL,inspection_pending=true WHERE id=$1")
         .bind(file)
         .execute(db)
@@ -257,7 +265,27 @@ async fn deferred_plan(db: &PgPool, alice: &Api<'_>, bob: &Api<'_>, file: Uuid, 
             .unwrap()
             > 0
     );
-    assert!(!probe().await.unwrap());
+    // Playback stores the inspection at once. The file stays pending until the
+    // worker publishes the result to the catalog.
+    let inspected = || {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT probed_at FROM library_files WHERE id=$1 AND probed_at IS NOT NULL",
+        )
+        .bind(file)
+        .fetch_one(db)
+    };
+    let first = inspected().await.unwrap();
+    assert!(probe().await.unwrap());
+    alice
+        .request(Method::POST, &plan, Some(&profile), 200)
+        .await;
+    assert_eq!(inspected().await.unwrap(), first, "inspected only once");
+    let worker = service.start("worker").await;
+    eventually("inspection published", async || {
+        (!probe().await.unwrap()).then_some(())
+    })
+    .await;
+    worker.stop().await;
     let watched = format!("{item}/watched");
     alice
         .request(Method::PUT, &watched, Some(&json!({"finished":true})), 204)

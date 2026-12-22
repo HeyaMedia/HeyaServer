@@ -544,7 +544,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             limit,
         } => {
             let library = get(pool, &name).await?;
-            let rows: Vec<Value> = sqlx::query_scalar(
+            let mut rows: Vec<Value> = sqlx::query_scalar(
                 "SELECT to_jsonb(f)-'content_stamp' FROM library_files f
                  JOIN library_paths p ON p.id=f.library_path_id
                  WHERE p.library_id=$1 AND ($2 OR f.status<>'missing')
@@ -558,6 +558,20 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             .bind(limit)
             .fetch_all(pool)
             .await?;
+            // Inspection results are stored as typed rows. Operators read them
+            // as one probe document per file.
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .filter_map(|row| row["id"].as_str()?.parse().ok())
+                .collect();
+            let mut conn = pool.acquire().await?;
+            let mut facts = inventory::facts::load(&mut conn, &ids).await?;
+            for row in &mut rows {
+                let id = row["id"].as_str().and_then(|id| id.parse().ok());
+                if let Some(facts) = id.and_then(|id| facts.remove(&id)) {
+                    row["probe"] = facts.probe;
+                }
+            }
             crate::cli::json(&rows)
         }
     }

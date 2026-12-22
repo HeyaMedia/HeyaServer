@@ -64,6 +64,7 @@ Two workers share the `library_processing` queue.
 | `library_probe` | Runs an explicitly requested batch of media probes with a file limit. |
 
 A video can appear in the catalog before inspection finishes. Starting playback can trigger a probe for that file.
+The playback probe stores its results at once. The worker then publishes them to the catalog and clears the pending state.
 Music and books wait for inspection because embedded tags can change the match.
 For video and audio, one `ffprobe` call reads streams, tags and chapters together.
 The worker checks the source before and after each read.
