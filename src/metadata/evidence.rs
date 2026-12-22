@@ -282,6 +282,16 @@ pub(super) async fn load(
         duration_ms: local.duration_ms.filter(|ms| *ms > 0),
         ..Default::default()
     };
+    if kind == "release_group" {
+        // Stores can list a single and an album with the same title.
+        let tracks: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM entities WHERE parent_id=$1 AND kind='track' AND available",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        hints.track_count = i32::try_from(tracks).ok().filter(|n| *n > 0);
+    }
     if matches!(kind, "book" | "audiobook") {
         let people: Vec<(String,String)> = sqlx::query_as(
             "SELECT c.role,p.name FROM credits c JOIN people p ON p.id=c.person_id
