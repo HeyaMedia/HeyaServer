@@ -11,6 +11,8 @@ pub(super) const ACTIVE: &str = "JOIN entities e ON e.id=m.entity_id
 
 pub(super) enum Lane {
     Any,
+    Track,
+    Parent,
     Receipt,
     Update,
     Season,
@@ -66,6 +68,8 @@ impl Job {
         }
         let filter = match lane {
             Lane::Any => "true",
+            Lane::Track => "EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind='track')",
+            Lane::Parent => "EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind<>'track')",
             Lane::Receipt => "m.refresh_request_key IS NOT NULL",
             Lane::Update => "m.refresh_request_key IS NULL AND m.document_key IS NOT NULL",
             Lane::Season => "m.refresh_request_key IS NULL AND m.document_key IS NULL

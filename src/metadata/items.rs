@@ -2,7 +2,7 @@
 use super::{
     Tx, documents, evidence, hierarchy,
     snapshots::{self, Proof},
-    work::{self, Job},
+    work::{self, Job, Lane},
 };
 use anyhow::{Context, Result, ensure};
 use heya_metadata_client::{
@@ -465,17 +465,20 @@ pub(super) async fn submit(
     let mut submitted = 0;
     let mut finished = 0;
     let mut due = Job::due(pool, &["pending"], 32).await?;
-    let in_flight: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM (
-        SELECT FROM entity_metadata WHERE match_state='pending' LIMIT 90) active",
+    let (in_flight, tracks): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER(WHERE kind='track') FROM (
+        SELECT e.kind FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+        WHERE m.match_state='pending' LIMIT 98) active",
     )
     .fetch_one(pool)
     .await?;
-    // The service holds at most 100 open requests for one client.
-    let budget = (32 - due.len() as i64).min(90 - in_flight);
-    if budget > 0 {
-        due.extend(Job::due(pool, &["queued"], budget).await?);
-    }
+    // The service holds at most 100 open requests for one client. Songs are
+    // many and can be slow, so they leave room for everything else.
+    let parents = (32 - due.len() as i64).min(98 - in_flight).max(0);
+    let found = Job::due_in_lane(pool, &["queued"], parents, Lane::Parent).await?;
+    let songs = (parents - found.len() as i64).min(60 - tracks).max(0);
+    due.extend(found);
+    due.extend(Job::due_in_lane(pool, &["queued"], songs, Lane::Track).await?);
     for mut job in due {
         if job.match_state == "pending"
             && let Some(receipt) = job.lookup_request_key
