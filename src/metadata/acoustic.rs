@@ -409,6 +409,8 @@ fn request_error(error: &Error, attempts: i32) -> Step {
         Error::Service { status: 429, .. } => later("lookup_rate_limited", 30.0, false),
         // An uncertain submission keeps its key.
         error if work::transient(error) => later(work::code(error), backoff(attempts), false),
+        // It holds back every lookup, so ask again soon.
+        error if GATES.contains(&work::code(error)) => later(work::code(error), HOUR, true),
         error => later(work::code(error), DAY, true),
     }
 }
@@ -548,7 +550,7 @@ async fn decide(
         return Ok(Step::Done("no_match"));
     }
     if result.candidates.iter().any(|hit| hit.recording.is_none()) {
-        return Ok(later("outdated_server", DAY, true));
+        return Ok(later("outdated_server", HOUR, true));
     }
     let Some((local, discovery)) = local(pool, attempt.track, attempt.file).await? else {
         return Ok(later("changed", 60.0, true));
