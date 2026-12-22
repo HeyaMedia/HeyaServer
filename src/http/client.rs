@@ -816,7 +816,7 @@ async fn detail(
             .unwrap_or(&Value::Null);
         recording::RecordingInfo::new(probe, record)
     });
-    let music = music_detail::load(&pool, id, item.library_id, &item.kind).await?;
+    let music = music_detail::load(&pool, session.user, id, item.library_id, &item.kind).await?;
     Ok(Json(Detail {
         item,
         sources,

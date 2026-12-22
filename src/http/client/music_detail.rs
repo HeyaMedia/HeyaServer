@@ -9,7 +9,7 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, JsonSchema, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "text", rename_all = "snake_case")]
-enum MusicRole {
+pub(super) enum MusicRole {
     Composer,
     Lyricist,
     Conductor,
@@ -93,9 +93,46 @@ struct TrackCredits {
     isrcs: Vec<String>,
 }
 
+#[derive(Debug, serde::Deserialize, Serialize, JsonSchema)]
+struct EditionTrack {
+    track_id: Uuid,
+    file_id: Uuid,
+}
+
+/// The lowest known sample rate and depth across the selected files.
+/// Both are absent when the corresponding measurement is incomplete.
+#[derive(Debug, Serialize, JsonSchema, sqlx::FromRow)]
+struct EditionQuality {
+    codec: Option<String>,
+    lossless: bool,
+    sample_rate: Option<i32>,
+    bit_depth: Option<i32>,
+}
+
+#[derive(Debug, Serialize, JsonSchema, sqlx::FromRow)]
+struct AlbumEdition {
+    album_id: Uuid,
+    /// A MusicBrainz release identifies the pressing within the release group.
+    release_id: Option<Uuid>,
+    title: String,
+    year: Option<i32>,
+    label: Option<String>,
+    media: Option<String>,
+    track_count: i64,
+    #[sqlx(flatten)]
+    quality: EditionQuality,
+    preferred: bool,
+    /// Local tracks and files in disc order, limited to this pressing.
+    #[sqlx(json)]
+    tracks: Vec<EditionTrack>,
+}
+
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub(super) struct MusicDetail {
     credits: Vec<Contributor>,
+    /// Album pages only. The preferred playable edition comes first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    editions: Vec<AlbumEdition>,
     /// Keyed by local track ID, including the requested track on track pages.
     tracks: BTreeMap<Uuid, TrackCredits>,
 }
@@ -128,6 +165,7 @@ impl MusicDetail {
 
 pub(super) async fn load(
     pool: &PgPool,
+    account: Uuid,
     id: Uuid,
     library: Uuid,
     kind: &str,
@@ -219,6 +257,11 @@ pub(super) async fn load(
     }
     if kind == "album" {
         result.shared_credits();
+        result.editions = sqlx::query_as(include_str!("music_editions.sql"))
+            .bind(account)
+            .bind(id)
+            .fetch_all(pool)
+            .await?;
     }
     Ok(Some(result))
 }
