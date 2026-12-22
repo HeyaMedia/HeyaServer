@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Serialize;
+use std::process::Stdio;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -12,7 +13,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{process::Command, sync::watch};
+use tokio::{io::AsyncReadExt, process::Command, sync::watch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1005,6 +1006,46 @@ fn unmeasured_cpu(encode: bool) -> Measurement {
     }
 }
 
+/// Run one sample and time the conversion itself. FFmpeg's benchmark clock
+/// starts once the inputs are open, so a source that is slow to open does not
+/// hide which path converts faster. `None` when the sample failed.
+async fn sample_time(mut command: Command) -> Option<u64> {
+    let started = Instant::now();
+    // Global options, so they may follow the output. The last `-v` applies.
+    let mut child = command
+        .args(["-benchmark", "-nostats", "-v", "info"])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stderr = child.stderr.take()?;
+    // The log names the input, so it is parsed here and never passed on. The
+    // timing is at its end.
+    let mut log = Vec::new();
+    let mut part = [0; 4096];
+    loop {
+        match stderr.read(&mut part).await.ok()? {
+            0 => break,
+            n => log.extend_from_slice(&part[..n]),
+        }
+        if log.len() > 64 << 10 {
+            log.drain(..log.len() - (16 << 10));
+        }
+    }
+    if !child.wait().await.ok()?.success() {
+        return None;
+    }
+    let seconds = String::from_utf8_lossy(&log)
+        .rsplit_once(" rtime=")
+        .and_then(|(_, rest)| rest.split_once('s')?.0.parse::<f64>().ok());
+    Some(seconds.map_or_else(
+        || started.elapsed().as_millis() as u64,
+        |seconds| (seconds * 1000.) as u64,
+    ))
+}
+
 async fn measure(
     key: &str,
     encode: bool,
@@ -1127,15 +1168,18 @@ async fn measure(
         }
         probes += 1;
         let start = Instant::now();
+        // The limit includes opening the source, unlike the measured time.
         let result = tokio::time::timeout(
-            Duration::from_secs(3)
+            Duration::from_secs(6)
                 .saturating_sub(budget.elapsed())
-                .max(Duration::from_secs(1)),
-            crate::library::probe::output(build(&route, true), 4096),
+                .max(Duration::from_secs(3)),
+            sample_time(build(&route, true)),
         )
-        .await;
-        sample.elapsed_ms = start.elapsed().as_millis() as u64;
-        sample.usable = matches!(result, Ok(Ok(Some(_))));
+        .await
+        .ok()
+        .flatten();
+        sample.usable = result.is_some();
+        sample.elapsed_ms = result.unwrap_or_else(|| start.elapsed().as_millis() as u64);
         if !sample.usable && (route.decode.is_some() || route.encode.is_some()) {
             failed(key.to_owned(), sample.clone()).await;
         }
@@ -1256,6 +1300,15 @@ fn reserve(key: &str, samples: &[Measurement]) -> Result<(Measurement, Reservati
     };
     reservation.1 = host.and_then(|h| h.claim(&reservation.0));
     Ok((selected, reservation))
+}
+
+/// Whether a pipeline for this workload has been measured and works.
+pub fn calibrated(key: &str) -> bool {
+    let state = STATE.lock().unwrap();
+    state
+        .samples
+        .get(key)
+        .is_some_and(|(_, samples, _)| samples.iter().any(|m| m.usable))
 }
 
 pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(

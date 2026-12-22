@@ -367,7 +367,7 @@ impl Plan {
 
     /// Conversion has to apply the Dolby Vision data.
     pub(super) fn reshapes_dolby_vision(&self) -> bool {
-        self.workload.ends_with(RESHAPED)
+        reshaped(&self.workload)
     }
 
     pub fn fragmented(&self) -> bool {
@@ -622,6 +622,10 @@ fn default_rate(height: u32) -> u32 {
 
 /// Ends the workload of a plan that reshapes. The workload stays with the plan.
 const RESHAPED: &str = "/dovi-reshape";
+
+pub(super) fn reshaped(workload: &str) -> bool {
+    workload.ends_with(RESHAPED)
+}
 
 pub(super) fn text_subtitle(codec: &str) -> bool {
     matches!(

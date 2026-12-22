@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use std::{
     collections::VecDeque,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -140,6 +140,27 @@ fn input(
     cmd.args(["-ss", &format!("{:.3}", start as f64 / 1000.), "-i"])
         .arg(path);
     cmd
+}
+
+/// Read what the calibration samples will read, without converting it. The
+/// first read of a large source on a share can take longer than a whole sample,
+/// and every path would fail for that reason alone. The loopback keeps the
+/// blocks, so the samples then time decoding, filtering and encoding.
+async fn warm(path: &MediaInput, work: Segment<'_>) {
+    let Some(video) = work.plan.video else {
+        return;
+    };
+    if matches!(path, MediaInput::Path(_)) || accelerator::calibrated(&work.workload()) {
+        return;
+    }
+    let mut cmd = input(Path::new("ffmpeg"), path, work.start, None, None, false);
+    cmd.args(["-map", &format!("0:{video}")]);
+    if let Some(audio) = work.plan.audio {
+        cmd.args(["-map", &format!("0:{audio}")]);
+    }
+    cmd.args(["-c", "copy", "-t", "2", "-f", "null", "-"]);
+    // A failure shows in the samples.
+    let _ = probe::output_with_timeout(cmd, 4096, Duration::from_secs(30)).await;
 }
 
 #[derive(Clone, Copy)]
@@ -423,8 +444,8 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     }
     cmd.args(["-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"]);
     if sample {
-        let duration = if plan.tone_map { "0.5" } else { "2" };
-        cmd.args(["-t", duration, "-f", "null", "-"]);
+        // Long enough that decoding and filtering outweigh starting a device.
+        cmd.args(["-t", "2", "-f", "null", "-"]);
     } else if cut {
         // Read past the next boundary so the last fragment here is complete.
         if !last {
@@ -980,6 +1001,7 @@ pub async fn chunk(
             retries: 0,
         }
     } else if plan.action == Action::Transcode {
+        warm(path, work).await;
         let (data, chosen, retries) = accelerator::run_report(
             &work.workload(),
             true,
@@ -1105,6 +1127,7 @@ pub(super) async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
         filters: filters(plan).await,
     };
     if plan.action == Action::Transcode {
+        warm(path, work).await;
         let (mut pipe, selected, lease) = accelerator::launch(
             &work.workload(),
             true,
@@ -1211,21 +1234,38 @@ pub(super) async fn sidecar_subtitle(bytes: &[u8], codec: &str) -> Result<Vec<u8
     .context("subtitle conversion timed out")?
 }
 
+/// Added to the scaling of still pictures from a source that needs reshaping.
+/// JPEG viewers expect full-range BT.601.
+const RESHAPE_STILL: &str = ",tonemapx=tonemap=bt2390:t=bt709:m=bt709:p=bt709:r=tv:format=yuv420p,\
+    scale=in_color_matrix=bt709:out_color_matrix=bt601:out_range=pc,format=yuvj420p";
+
+/// The FFmpeg for still pictures of this workload, and what follows scaling.
+pub(super) fn stills(workload: &str) -> (PathBuf, &'static str) {
+    match super::plan::reshaped(workload)
+        .then(accelerator::reshaper)
+        .flatten()
+    {
+        Some(reshaper) => (reshaper.program, RESHAPE_STILL),
+        None => ("ffmpeg".into(), ""),
+    }
+}
+
 pub async fn preview(path: &MediaInput, at: u64, video: u32, key: &str) -> Result<Vec<u8>> {
+    let (program, filter) = stills(key);
     let (data, _) = accelerator::run(
         &format!("preview/{key}"),
         false,
         true,
         2 << 20,
         |route, sample| {
-            let mut cmd = input(Path::new("ffmpeg"), path, at, Some(route), None, false);
+            let mut cmd = input(&program, path, at, Some(route), None, false);
             cmd.args([
                 "-map",
                 &format!("0:{video}"),
                 "-an",
                 "-sn",
                 "-vf",
-                "scale='min(480,iw)':-2",
+                &format!("scale='min(480,iw)':-2{filter}"),
                 "-frames:v",
                 "1",
                 "-c:v",

@@ -148,7 +148,7 @@ async fn serve(
         }
         None => (0, size),
     };
-    let Ok(stream) = file.stream(start, len).await else {
+    let Ok(stream) = file.cached_stream(start, len).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Hold the slot and the grant until the transfer ends.

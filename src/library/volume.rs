@@ -1,5 +1,6 @@
 //! Library storage. Every read of a library file goes through a volume.
 //! Heya's own files live in `crate::storage`, never here.
+mod cache;
 mod local;
 mod loopback;
 pub(crate) mod paths;

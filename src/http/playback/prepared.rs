@@ -344,11 +344,13 @@ fn read_frame(path: &Path, at: u64) -> Option<Vec<u8>> {
     (bytes.starts_with(b"\xff\xd8") && bytes.ends_with(b"\xff\xd9")).then_some(bytes)
 }
 
-async fn frames(input: &MediaInput, video: Video) -> Result<Vec<u8>> {
+async fn frames(input: &MediaInput, video: Video, workload: &str) -> Result<Vec<u8>> {
+    let (program, reshape) = render::stills(workload);
     let seconds = video.duration.div_ceil(MAX_FRAMES as u64 * 1000).max(10);
-    let filter =
-        format!("fps=1/{seconds}:start_time=0:round=up:eof_action=pass,scale='min(320,iw)':-2");
-    let mut cmd = Command::new("ffmpeg");
+    let filter = format!(
+        "fps=1/{seconds}:start_time=0:round=up:eof_action=pass,scale='min(320,iw)':-2{reshape}"
+    );
+    let mut cmd = Command::new(program);
     cmd.args([
         "-nostdin",
         "-v",
@@ -450,7 +452,7 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
     }
     let input = file.input().await?;
     let data = if preview {
-        frames(&input, video).await?
+        frames(&input, video, &plan.workload).await?
     } else {
         video.boundaries(&input, Duration::from_secs(600)).await?;
         return Ok(());

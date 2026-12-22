@@ -224,6 +224,8 @@ For direct play, select `plan.audio` and `plan.subtitle` in the player by FFmpeg
 For HLS, read `subtitle_url` separately when present.
 HLS burns selected PGS, DVD, and DVB bitmap subtitles into the video when `plan.burn_subtitle` is true.
 An HLS ticket permits access to that playback session only.
+FFmpeg opens the source again for each segment. For a source on a network share, the server keeps the blocks it
+read recently in memory: up to 192 MiB from the start and end of files, where the indexes are, and 64 MiB of other data.
 Use the final plan from the playback response.
 If the file lacks suitable keyframes, the server can change a copy plan to `transcode` during startup.
 The server checks the saved index for that file version, stream and duration first.
@@ -438,7 +440,8 @@ The server looks for the program in this order:
 To add it on macOS, unpack the `portable_macarm64-gpl` or `portable_mac64-gpl` release into
 `tools/jellyfin-ffmpeg` under `HEYA_DATA_DIR`. The server finds it within a minute.
 
-Preview frames and seek thumbnails still use the common FFmpeg, so profile 5 has wrong colors there.
+Preview frames and seek thumbnails use the same program. Without it, profile 5 has wrong colors there.
+Thumbnails that already exist keep their colors until the server makes them again.
 Burning a bitmap subtitle into profile 5 reshapes the full source frame on the processor and can fall
 behind playback.
 
@@ -457,6 +460,8 @@ The server checks VideoToolbox on macOS, NVIDIA devices, Linux render nodes, and
 A listing alone cannot confirm that a driver, codec, or filter works.
 
 On the first conversion, Heya times short FFmpeg runs on the requested source.
+Each run converts two seconds. The time counts from when FFmpeg has opened the source, so a slow open does not fail a path.
+For a source on a network share, the server first reads that part of the file once.
 It tests software, same-device processing, mixed software and hardware, and transfers between adapters.
 For compatible PQ sources, Heya can measure hardware tone mapping on a Video Acceleration API (VAAPI) device.
 Other routes can use software tone mapping with hardware decoding or encoding.
