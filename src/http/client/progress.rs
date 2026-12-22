@@ -1,5 +1,6 @@
 //! Account progress and episode selection. Only return IDs in the current grants.
 mod music;
+pub(super) mod plays;
 mod store;
 mod video;
 
@@ -295,7 +296,7 @@ pub(super) async fn save(
         return Err(invalid());
     }
     if matches!(kind.as_str(), "book" | "audiobook") {
-        return reading::save(&pool, session.user, id, &kind, p, query).await;
+        return reading::save(&pool, &session, id, &kind, p, query).await;
     }
     if video {
         if let Some(playback) = p.playback_id {

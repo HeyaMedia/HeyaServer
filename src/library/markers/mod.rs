@@ -37,6 +37,17 @@ fn millis(text: &Value) -> Option<i64> {
         .then(|| (t * 1000.).round() as i64)
 }
 
+/// Chapter names that mark the closing credits, in lower case.
+pub(crate) const CREDITS: &[&str] = &[
+    "ed",
+    "credits",
+    "end credits",
+    "closing credits",
+    "ending",
+    "ending theme",
+    "エンディング",
+];
+
 fn chapters(probe: &Value) -> Vec<Marker> {
     let mut result = Vec::new();
     let duration = millis(&probe["format"]["duration"]).unwrap_or(i64::MAX);
@@ -48,8 +59,7 @@ fn chapters(probe: &Value) -> Vec<Marker> {
         let kind = match lower.as_str() {
             "op" | "intro" | "opening" | "opening credits" | "opening theme" | "title sequence"
             | "オープニング" => "intro",
-            "ed" | "credits" | "end credits" | "closing credits" | "ending" | "ending theme"
-            | "エンディング" => "credits",
+            name if CREDITS.contains(&name) => "credits",
             "recap" | "previously" | "previously on" | "前回のあらすじ" => "recap",
             _ => continue,
         };

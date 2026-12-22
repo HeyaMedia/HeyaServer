@@ -332,6 +332,21 @@ async fn music(
     )
     .await;
     assert_eq!(played["play_count"], 1);
+    let heard: (i64, bool) =
+        sqlx::query_as("SELECT played_ms,completed FROM play_events WHERE playback_id=$1")
+            .bind(id(&preload["playback"]["id"]))
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(heard, (3456, true));
+    let stats = api.get("/v1/profile/stats?days=30").await;
+    let kinds: Vec<_> = stats["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| text(&row["kind"]))
+        .collect();
+    assert_eq!(kinds, ["album", "artist", "track"]);
     let resume = play(second, parent, "resume", json!({}), 201).await;
     assert_eq!(resume["index"], 1);
     assert_eq!(resume["position_ms"], 3456);

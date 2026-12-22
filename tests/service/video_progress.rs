@@ -237,6 +237,95 @@ async fn session_bound_video_progress() {
     server.stop().await;
 }
 
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn play_history_and_statistics() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().to_str().unwrap();
+    let library = service
+        .json(&["library", "add", "cinema", "movies", folder])
+        .await;
+    let ids = seed(&db, Uuid::parse_str(library.as_str().unwrap()).unwrap()).await;
+    let account = service.account("other", "cinema").await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &account).await;
+    plays(&db, &api, ids["single"]).await;
+    server.stop().await;
+}
+
+/// One film is one play across sessions, and only real time counts.
+async fn plays(db: &PgPool, api: &Api<'_>, film: Uuid) {
+    let earlier = async || {
+        sqlx::query("UPDATE play_events SET started_at=started_at-interval '20 seconds',last_at=last_at-interval '20 seconds' WHERE entity_id=$1")
+            .bind(film).execute(db).await.unwrap();
+    };
+    let rows = async || -> Vec<(i64, bool)> {
+        sqlx::query_as(
+            "SELECT e.played_ms,e.completed FROM play_events e JOIN accounts a ON a.id=e.account_id
+             WHERE e.entity_id=$1 AND a.username='other' ORDER BY e.started_at",
+        )
+        .bind(film)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    save(api, film, 10_000, json!({}), 200).await;
+    earlier().await;
+    save(api, film, 25_000, json!({}), 200).await;
+    assert_eq!(rows().await, [(15_000, false)]);
+    // Seeking ahead adds no more than the moment it took.
+    save(api, film, 100_000, json!({}), 200).await;
+    let [(played, false)] = rows().await[..] else {
+        panic!("one unfinished play")
+    };
+    assert!((15_000..20_000).contains(&played));
+    earlier().await;
+    for position in [118_000, 119_000] {
+        save(api, film, position, json!({}), 200).await;
+        assert!(matches!(rows().await[..], [(_, true)]));
+    }
+    save(api, film, 1000, json!({}), 200).await;
+    assert!(matches!(rows().await[..], [(_, true), (_, false)]));
+    let count: i32 = sqlx::query_scalar(
+        "SELECT p.play_count FROM entity_progress p JOIN accounts a ON a.id=p.account_id
+         WHERE p.entity_id=$1 AND a.username='other'",
+    )
+    .bind(film)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+
+    let stats = api.get("/v1/profile/stats?days=7&utc_offset=60").await;
+    let movies = &stats["totals"][0];
+    assert_eq!(movies["group"], "movies");
+    assert_eq!(movies["plays"], 1);
+    assert!(movies["played_ms"].as_i64().unwrap() >= 30_000);
+    assert_eq!(stats["span"], "day");
+    assert_eq!(stats["streak"], 1);
+    assert!(
+        stats["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == json!(film))
+    );
+    assert!(
+        stats["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == json!(film))
+    );
+    assert_eq!(api.get("/v1/profile/stats").await["span"], "month");
+    api.request(Method::GET, "/v1/profile/stats?days=0", None, 400)
+        .await;
+}
+
 async fn multipart(
     db: &PgPool,
     alice: &Api<'_>,

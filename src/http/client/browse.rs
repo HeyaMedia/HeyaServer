@@ -22,6 +22,7 @@ mod media;
 mod saved;
 mod search;
 mod smart;
+mod stats;
 use super::*;
 use crate::http::bulk;
 pub(in crate::http) use smart::SmartRules;
@@ -45,6 +46,17 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Playback")
                     .summary("Hide or restore a saved position on this account’s Continue shelf")
                     .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/profile/stats",
+            get_with(stats::read, |op| {
+                protected(op)
+                    .id("playStats")
+                    .tag("Profile")
+                    .summary("Summarize what the current account played")
+                    .response::<200, Json<stats::Stats>>()
+                    .response::<400, Json<Problem>>()
             }),
         )
         .api_route(

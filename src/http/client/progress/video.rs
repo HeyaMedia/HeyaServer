@@ -1,5 +1,5 @@
 //! Validate playback observations and map file positions onto a movie timeline.
-use super::{ApiError, Item, Progress, Session, hidden, invalid, store};
+use super::{ApiError, Item, Progress, Session, hidden, invalid, plays, store};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -94,13 +94,15 @@ async fn ended(
         return Ok(false);
     }
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM file_segments WHERE file_id=$1 AND kind='credits'
+        "SELECT EXISTS (SELECT FROM file_segments WHERE file_id=$1
+           AND (kind='credits' OR kind='chapter' AND lower(btrim(title))=ANY($5))
            AND start_ms>=$2 AND start_ms<=$3 AND end_ms>=$4)",
     )
     .bind(file)
     .bind(duration / 2)
     .bind(position)
     .bind(duration - 1000)
+    .bind(crate::library::markers::CREDITS)
     .fetch_one(db)
     .await
 }
@@ -143,6 +145,18 @@ pub(super) async fn session_save(
         },
     )
     .await?;
+    if let Some(position) = position {
+        plays::watched(
+            &mut tx,
+            session,
+            item,
+            Some(playback),
+            position,
+            duration,
+            finished,
+        )
+        .await?;
+    }
     sqlx::query("UPDATE playback_sessions SET last_observed_at=$2 WHERE id=$1")
         .bind(playback)
         .bind(observed_at)
@@ -224,6 +238,10 @@ pub(super) async fn legacy_save(
         },
     )
     .await?;
+    if let Some(position) = position {
+        let duration = sources.iter().find_map(|source| source.duration_ms);
+        plays::watched(&mut tx, session, item, None, position, duration, finished).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

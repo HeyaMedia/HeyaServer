@@ -466,12 +466,13 @@ async fn clock(tx: &mut PgConnection) -> sqlx::Result<DateTime<Utc>> {
 
 pub(super) async fn save(
     pool: &PgPool,
-    account: Uuid,
+    session: &Session,
     id: Uuid,
     kind: &str,
     input: progress::Progress,
     query: progress::ReturnItem,
 ) -> Result<Response, ApiError> {
+    let account = session.user;
     let mut tx = pool.begin().await?;
     target(&mut tx, account, id, kind, true).await?;
     let sources = sources(&mut tx, account, &[id], true).await?;
@@ -510,10 +511,14 @@ pub(super) async fn save(
         book.validate(input.position, &input.unit, input.finished, input.locator)?
             .into_cursor(book.source.id)?
     };
+    let heard = (kind == "audiobook").then_some((update.position, update.finished));
     if prior.is_some_and(|prior| prior.cursor == update) {
         state::touch(&mut tx, account, id, observed).await?;
     } else {
         update.persist(&mut tx, account, id, observed, None).await?;
+    }
+    if let Some((position, finished)) = heard {
+        progress::plays::watched(&mut tx, session, id, None, position, None, finished).await?;
     }
     tx.commit().await?;
     progress::response(pool, account, id, query, None).await

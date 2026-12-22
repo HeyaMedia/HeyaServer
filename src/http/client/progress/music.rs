@@ -19,6 +19,7 @@ pub(super) async fn save(
     let mut tx = pool.begin().await?;
     store::target(&mut tx, session, item, &["track"]).await?;
     let mut count = false;
+    let mut reported = None;
     let mut at = input.observed_at;
     let mut position = input.position;
     if let Some(playback) = input.playback_id {
@@ -42,6 +43,7 @@ pub(super) async fn save(
         }
         let elapsed = (deck.now - deck.issued).num_milliseconds().max(0);
         let listened = heard.min(elapsed);
+        reported = Some((playback, listened));
         count = deck.counted_at.is_none() && deck.delivered && listened >= threshold(duration);
         sqlx::query(
             "UPDATE playback_sessions SET listened_ms=$2,last_observed_at=$3,
@@ -70,6 +72,9 @@ pub(super) async fn save(
         },
     )
     .await?;
+    if let Some((playback, listened)) = reported {
+        plays::song(&mut tx, session, item, playback, listened, position, count).await?;
+    }
     if count {
         // A separate listen can qualify after another device saved a newer cursor.
         sqlx::query(
