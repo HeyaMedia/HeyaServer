@@ -73,7 +73,6 @@ pub(super) struct Fill {
 enum Check {
     Whole,
     Albums,
-    Guest,
     Unmatched,
 }
 

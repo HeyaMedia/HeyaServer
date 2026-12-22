@@ -1,6 +1,6 @@
-//! One entry that holds the work of two artists of one name, and guests bound
-//! to a namesake. The artist that stays must be on MusicBrainz, and so must the
-//! other one, under another ID. Which artist an album belongs to then takes:
+//! One entry that holds the work of two artists of one name. The artist that
+//! stays must be on MusicBrainz, and so must the other one, under another ID.
+//! Which artist an album belongs to then takes:
 //!
 //! - an album record that credits one main artist of this name, and
 //! - unless MusicBrainz itself credits the record, at least two such albums in
@@ -45,8 +45,6 @@ pub(super) struct Release {
     titles: Vec<String>,
     /// MusicBrainz lists it, not only a store.
     listed: bool,
-    /// Printed names and MusicBrainz IDs.
-    credits: Vec<(String, Uuid)>,
 }
 
 #[derive(Default)]
@@ -216,12 +214,6 @@ impl Reader<'_> {
                         .versions
                         .iter()
                         .any(|v| v.source.as_deref() == Some("musicbrainz")),
-                    credits: item
-                        .versions
-                        .iter()
-                        .flat_map(|version| &version.credits)
-                        .filter_map(|c| Some((fold(&c.name), tag_mbid(c.id.as_deref()?)?)))
-                        .collect(),
                 })
                 .collect(),
         );
@@ -328,19 +320,6 @@ struct Held {
     record: Uuid,
     /// An administrator placed its files.
     chosen: bool,
-}
-
-#[derive(sqlx::FromRow)]
-struct Guest {
-    library: Uuid,
-    artist: Uuid,
-    name: String,
-    bound: String,
-    bound_record: Uuid,
-    title: String,
-    album_artist: String,
-    /// The records of the library's artists of the album artist's name.
-    hosts: String,
 }
 
 fn artists(columns: &str, joins: &str) -> String {
@@ -625,147 +604,6 @@ async fn albums(
     Ok(())
 }
 
-/// A guest has no albums of its own. The discography of the album artist
-/// names who played on the album. One entry in a pass.
-async fn guests(
-    pool: &PgPool,
-    client: &Client,
-    state: &mut Fill,
-    cache: &mut hierarchy::EditionCache,
-    until: Instant,
-) -> Result<()> {
-    let sql = artists(
-        "al.title,p.title AS album_artist,
-         coalesce((SELECT string_agg(hm.provider_entity_key::text,',' ORDER BY h.id)
-             FROM entities h JOIN entity_metadata hm ON hm.entity_id=h.id AND hm.match_state='ready'
-             WHERE h.library_id=l.id AND h.kind='artist'
-               AND lower(btrim(h.title))=lower(btrim(p.title))),'') AS hosts",
-        "JOIN music_credits c ON c.artist_id=e.id
-         JOIN entities t ON t.id=c.entity_id AND t.kind='track' AND t.available
-         JOIN entities al ON al.id=t.parent_id
-         JOIN entities p ON p.id=al.parent_id
-         WHERE l.kind='music'
-           AND NOT EXISTS (SELECT FROM entities own WHERE own.parent_id=e.id)
-         ORDER BY e.id,al.id",
-    );
-    let guests: Vec<Guest> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await?;
-    let started = Instant::now();
-    // Those asked longest ago go first, so that all get a turn.
-    let mut entries: Vec<_> = guests.chunk_by(|a, b| a.artist == b.artist).collect();
-    entries.sort_by_key(|songs| state.tried.get(&songs[0].artist).copied());
-    'guests: for songs in entries {
-        let guest = &songs[0];
-        let Some(mbid) = tag_mbid(&guest.bound) else {
-            continue;
-        };
-        let seen = stamp(
-            songs
-                .iter()
-                .map(|s| (&s.name, &s.bound, &s.title, &s.album_artist, &s.hosts))
-                .collect::<Vec<_>>(),
-        );
-        if state.is_settled(Check::Guest, guest.artist, seen)
-            || state
-                .tried
-                .get(&guest.artist)
-                .is_some_and(|at| *at > started)
-        {
-            continue;
-        }
-        if Instant::now() > until {
-            state.next = Some(Instant::now() + SOON);
-            break;
-        }
-        state.tried.insert(guest.artist, Instant::now() + PAUSE);
-        let mut reader = Reader {
-            client,
-            seen: &mut state.seen,
-            until,
-            unsure: false,
-        };
-        let Some(own) = reader.releases(guest.bound_record).await else {
-            continue;
-        };
-        let titles: BTreeSet<String> = songs.iter().map(|song| title(&song.title)).collect();
-        // The bound artist has one of these albums, so it can be right.
-        if holds(&own, &titles) > 0 {
-            state.settled.insert((Check::Guest, guest.artist), seen);
-            continue;
-        }
-        let mut found: Option<BTreeMap<Uuid, Arc<Profile>>> = None;
-        for song in songs {
-            let hosts: Vec<(Uuid, String)> = sqlx::query_as(
-                "SELECT m.provider_entity_key,d.value FROM entities e
-                 JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
-                 JOIN entities_details d ON d.entity_id=e.id AND d.key='musicbrainz'
-                   AND d.ordinal>=$3
-                 WHERE e.library_id=$1 AND e.kind='artist'
-                   AND lower(btrim(e.title))=lower(btrim($2))",
-            )
-            .bind(song.library)
-            .bind(&song.album_artist)
-            .bind(PROVIDER_ORDINAL)
-            .fetch_all(pool)
-            .await?;
-            let wanted = title(&song.title);
-            let mut players = BTreeMap::new();
-            for (record, host) in hosts {
-                let (Some(releases), Some(host)) = (reader.releases(record).await, tag_mbid(&host))
-                else {
-                    continue 'guests;
-                };
-                let credited: BTreeSet<Uuid> = releases
-                    .iter()
-                    .filter(|r| r.titles.contains(&wanted) && r.credits.iter().any(|c| c.1 == host))
-                    .flat_map(|r| r.credits.iter().map(|c| c.1))
-                    .filter(|id| *id != host && *id != mbid)
-                    .collect();
-                for id in credited {
-                    let Some(player) = reader.profile(id).await else {
-                        continue 'guests;
-                    };
-                    if player.mbid.is_some() && player.names.contains(&fold(&guest.name)) {
-                        players.insert(player.record, player);
-                    }
-                }
-            }
-            match &mut found {
-                None => found = Some(players),
-                Some(found) => found.retain(|record, _| players.contains_key(record)),
-            }
-            if found.as_ref().is_some_and(BTreeMap::is_empty) {
-                if !reader.unsure {
-                    state.settled.insert((Check::Guest, guest.artist), seen);
-                }
-                continue 'guests;
-            }
-        }
-        let mut found = found.unwrap_or_default().into_values();
-        let (Some(owner), None) = (found.next(), found.next()) else {
-            if !reader.unsure {
-                state.settled.insert((Check::Guest, guest.artist), seen);
-            }
-            continue;
-        };
-        if rebind(
-            pool,
-            client,
-            state,
-            cache,
-            guest.artist,
-            &guest.name,
-            &owner,
-        )
-        .await?
-        {
-            break;
-        }
-    }
-    Ok(())
-}
-
 pub(super) async fn pass(
     pool: &PgPool,
     client: &Client,
@@ -773,6 +611,5 @@ pub(super) async fn pass(
     cache: &mut hierarchy::EditionCache,
     until: Instant,
 ) -> Result<()> {
-    albums(pool, client, state, cache, until).await?;
-    guests(pool, client, state, cache, until).await
+    albums(pool, client, state, cache, until).await
 }

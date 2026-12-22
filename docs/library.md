@@ -244,8 +244,7 @@ Albums with several main artists, unmatched albums and albums that an administra
 Heya keeps the choice as `namesake_artist` on the album, so a later scan does not move it back.
 If every album of an entry belongs to the other artist, the whole entry moves to that artist instead.
 
-A guest has no albums of its own. It moves to another artist if the album artist's discography credits that artist, under the guest's name, on every album the guest plays on.
-The bound artist must have none of those albums.
+Guests without albums of their own stay as they are.
 
 #### Artists that only their albums identify
 
