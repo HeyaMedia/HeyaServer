@@ -410,7 +410,9 @@ async fn setup(service: &Service, db: &PgPool, directory: &Path) -> Items {
     let movie = media_id(db, "SELECT id FROM entities WHERE title='Provider'").await;
     let text = media_id(db, "SELECT id FROM entities WHERE title='Text'").await;
     let book = media_id(db, "SELECT id FROM entities WHERE kind='book'").await;
-    sqlx::query("INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state,language) VALUES($1,$2,'ready','en-US')")
+    sqlx::query("INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state,language) VALUES($1,$2,'ready','en-US')
+        ON CONFLICT (entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
+        match_state=excluded.match_state, language=excluded.language")
         .bind(movie).bind(Uuid::new_v4()).execute(db).await.unwrap();
     for (key, value) in [
         (

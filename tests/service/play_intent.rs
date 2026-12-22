@@ -222,7 +222,8 @@ async fn movie_transitions(
     assert_eq!(first["duration_ms"], 240_000);
     assert_eq!(first["up_next"]["action"], "next_part");
     assert_eq!(first["up_next"]["show_at_ms"], 120_000);
-    let tickets = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM file_ticket").fetch_one(db);
+    let tickets =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM playback_sessions").fetch_one(db);
     assert_eq!(tickets().await.unwrap(), 1);
     let link = text(&first["playback"]["url"]);
     let mut decode = Command::new("ffmpeg");
@@ -273,7 +274,13 @@ async fn movie_transitions(
     let (left, right) = tokio::join!(transition(), transition());
     let mut results = [left, right];
     results.sort_by_key(|(status, _)| *status);
-    assert_eq!([results[0].0, results[1].0], [201, 404]);
+    assert_eq!(results[0].0, 201);
+    // A request already in flight sees a changed playback. A later one
+    // can arrive after the original session has been retired.
+    match results[1].0 {
+        409 => assert_eq!(results[1].1["code"], "playback_changed"),
+        status => assert_eq!(status, 404),
+    }
     let second = &results[0].1;
     assert_eq!(second["part_index"], 1);
     assert_eq!(second["part_position_ms"], 0);
@@ -320,7 +327,7 @@ async fn movie_transitions(
         0
     );
     assert_eq!(next(viewer, &renewed, true, 409).await["code"], "no_next");
-    sqlx::query("UPDATE file_ticket SET expires_at=now()-interval '1 second' WHERE file_id=$1")
+    sqlx::query("UPDATE playback_sessions SET created_at=now()-interval '4 hours', expires_at=now()-interval '1 second' WHERE file_id=$1")
         .bind(Uuid::parse_str(text(&renewed["file_id"])).unwrap())
         .execute(db)
         .await

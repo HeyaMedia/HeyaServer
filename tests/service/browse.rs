@@ -137,7 +137,7 @@ async fn music(
         page(remote, "?view=home").await["home"]["empty"],
         "all_hidden"
     );
-    patch(
+    let revision = patch(
         api,
         "preferences",
         text(&revision["revision"]),
@@ -172,15 +172,22 @@ async fn music(
         rows(&songs["shelves"]["track"])
     );
     assert_eq!(rows(&batch["items"]).len(), 62);
-    patch(api, "loved", "0", json!({track.clone():true})).await;
+    let revision = patch(
+        api,
+        "loved",
+        text(&revision["revision"]),
+        json!({track.clone():true}),
+    )
+    .await;
+    let playlist = format!("playlist-{}", Uuid::new_v4());
     patch(
         api,
         "playlists",
-        "0",
-        json!({"set1":{"name":"Set one","tracks":[track]}}),
+        text(&revision["revision"]),
+        json!({(&playlist):{"name":"Set one","tracks":[track]}}),
     )
     .await;
-    for list in ["loved", "set1"] {
+    for list in ["loved", &playlist] {
         assert_eq!(
             page(api, &format!("?view=playlist&sort=shuffle&list={list}")).await["shelves"]["results"],
             json!([track])
@@ -257,6 +264,8 @@ async fn music(
     (artist, album, track)
 }
 
+const WEEKEND: &str = "list-90fe452f-889f-41a6-a4b4-9dc0ee3a208a";
+
 async fn credits_and_progress(
     service: &Service,
     api: &Api<'_>,
@@ -291,7 +300,7 @@ async fn credits_and_progress(
     assert_eq!(hit["people"][0]["titles"], 1);
     assert_eq!(
         page(api, &format!("?view=person&person={person}")).await["items"][0]["details"]["cast"][0]
-            ["role"],
+            ["character"],
         "Captain"
     );
     let item = format!("/v1/items/{film}");
@@ -352,11 +361,11 @@ async fn credits_and_progress(
     patch(
         api,
         "lists",
-        "0",
-        json!({"mylist":{"name":"Weekend","items":[film,artist]}}),
+        text(&api.get("/v1/profile/lists").await["revision"]),
+        json!({WEEKEND:{"name":"Weekend","items":[film,artist]}}),
     )
     .await;
-    let ordered = page(api, "?view=saved&list=mylist").await;
+    let ordered = page(api, &format!("?view=saved&list={WEEKEND}")).await;
     assert_eq!(
         rows(&ordered["shelves"]["results"])
             .iter()
@@ -365,7 +374,7 @@ async fn credits_and_progress(
         BTreeSet::from([film.to_string().as_str(), artist])
     );
     assert_eq!(
-        page(api, "?view=saved&list=mylist&group=movies").await["shelves"]["results"],
+        page(api, &format!("?view=saved&list={WEEKEND}&group=movies")).await["shelves"]["results"],
         json!([film])
     );
     assert!(rows(&page(api, "?view=saved").await["shelves"]["results"]).is_empty());
@@ -406,7 +415,7 @@ async fn explore(count: i32, storage: &str) {
     )
     .await;
     for query in [
-        "?view=saved&list=mylist",
+        &format!("?view=saved&list={WEEKEND}"),
         "?view=shuffle&group=songs",
         "?view=search&q=Renamed",
     ] {

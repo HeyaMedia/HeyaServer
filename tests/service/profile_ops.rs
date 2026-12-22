@@ -130,8 +130,19 @@ async fn lists(
             .get(&key)
             .is_none()
     );
-    let other = bob.send_op("lists", &changed, 200).await;
-    assert_eq!(other["id"], key);
+    // The operation ID is also the list's globally unique ID. Reusing an
+    // ID owned by a different account must not reveal or overwrite its list.
+    bob.send_op("lists", &changed, 404).await;
+    assert!(bob.ops("lists").await["entries"].get(&key).is_none());
+    let other = bob
+        .operation(
+            "lists",
+            "create",
+            json!({"name":"Other","items":[movie]}),
+            200,
+        )
+        .await;
+    assert_ne!(other["id"], key);
     assert_eq!(other["entry"]["name"], "Other");
     assert_eq!(alice.ops("lists").await["entries"][&key]["name"], "Weekend");
     let oversize = "x".repeat(81);
@@ -281,30 +292,43 @@ async fn playlists(alice: &Profile<'_>, device: &Profile<'_>, ids: &Media) -> St
             .await["entry"]["name"],
         "Evening"
     );
-    let legacy = json!({"legacy":{"name":"Legacy aliases","tracks":[song,outside,track]}});
+    let legacy_id = format!("playlist-{}", Uuid::new_v4());
+    let legacy = json!({(&legacy_id):{"name":"Legacy aliases","tracks":[song,outside,track]}});
+    let before = device.ops("playlists").await;
+    let changed = device
+        .change("playlists", text(&before["revision"]), legacy, 200)
+        .await;
+    assert_ne!(changed["revision"], before["revision"]);
     assert_eq!(
-        device.change("playlists", "2", legacy, 200).await["revision"],
-        "3"
-    );
-    assert_eq!(
-        alice.api.get("/v1/browse?view=playlist&list=legacy").await["shelves"]["results"],
+        alice
+            .api
+            .get(&format!("/v1/browse?view=playlist&list={legacy_id}"))
+            .await["shelves"]["results"],
         json!([track, outside])
     );
     let deleted = device
         .operation(
             "playlists",
             "delete",
-            json!({"id":"legacy","expected_revision":"3"}),
+            json!({"id":legacy_id,"expected_revision":changed["revision"]}),
             200,
         )
         .await;
-    assert!(deleted["entry"].is_null() && deleted["state"]["entries"].get("legacy").is_none());
-    alice
-        .create(
+    assert!(deleted["entry"].is_null() && deleted["state"]["entries"].get(&legacy_id).is_none());
+    let loved_change = alice
+        .change(
             "loved",
+            text(&deleted["applied_revision"]),
             json!({song.clone():true,track.to_string():true,outside.to_string():true}),
+            200,
         )
         .await;
+    assert_ne!(loved_change["revision"], deleted["applied_revision"]);
+    // Composite aliases and bare track IDs collapse to one canonical entry.
+    assert_eq!(
+        device.entries("loved").await,
+        json!({track.to_string():true,outside.to_string():true})
+    );
     let loved = alice
         .query("loved", &[("format", "operations"), ("limit", "1")], 200)
         .await;
@@ -537,24 +561,25 @@ async fn visibility(
         alice.feed(Some(cursor), 200).await["sections"],
         current["sections"]
     );
-    device
-        .change("preferences", "0", json!({"ambient":true}), 200)
+    let revision = text(&current["sections"]["preferences"]["revision"]);
+    let changed = device
+        .change("preferences", revision, json!({"ambient":true}), 200)
         .await;
     assert_eq!(
         alice.feed(Some(cursor), 200).await["sections"]["preferences"],
-        json!({"revision":"1","entries":{"ambient":true},"next":null})
+        json!({"revision":changed["revision"],"entries":{"ambient":true},"next":null})
     );
 }
 
 async fn restore_order(service: &Service, alice: &Profile<'_>, device: &Profile<'_>, ids: &Media) {
-    let [current, movie, track, episode, outside, other, book] = [
+    let [current, movie, track, episode, outside, other, chapter] = [
         "audiobook",
         "movie",
         "music_track",
         "episode",
         "second_track",
         "other_book",
-        "book",
+        "chapter",
     ]
     .map(|key| ids.id(key));
     let original = [current, movie, track, episode];
@@ -586,10 +611,18 @@ async fn restore_order(service: &Service, alice: &Profile<'_>, device: &Profile<
     device
         .queue("append", json!({"items":[outside,other]}), 200)
         .await;
+    // A book is readable. Its audiobook counterpart has playable chapters.
     alice
         .queue(
             "insert_next",
-            json!({"expected_current":current,"items":[book,track]}),
+            json!({"expected_current":current,"items":[ids.id("book")]}),
+            404,
+        )
+        .await;
+    alice
+        .queue(
+            "insert_next",
+            json!({"expected_current":current,"items":[chapter,track]}),
             200,
         )
         .await;
@@ -607,14 +640,14 @@ async fn restore_order(service: &Service, alice: &Profile<'_>, device: &Profile<
     let restored = device.send_op("queue", &request, 200).await;
     assert_eq!(
         active(&restored),
-        &json!({"items":[current,movie,track,outside,other,book],"index":0,"count":6,"purpose":"album_playback"})
+        &json!({"items":[current,movie,track,outside,other,chapter],"index":0,"count":6,"purpose":"album_playback"})
     );
     assert_eq!(
         alice.feed(Some(&cursor), 200).await["sections"]["queue"],
         restored["state"]
     );
     let moved = alice
-        .queue("move", json!({"item":book,"before":movie}), 200)
+        .queue("move", json!({"item":chapter,"before":movie}), 200)
         .await;
     let replay = device.send_op("queue", &request, 200).await;
     assert_eq!(replay["unchanged"], true);
@@ -685,7 +718,11 @@ async fn restore_order(service: &Service, alice: &Profile<'_>, device: &Profile<
             .await
     };
     let first = shuffle(3).await;
+    assert_eq!(active(&first)["shuffled"], true);
     shuffle(4).await;
+    // Undo restores the previous order and clears the active shuffle flag.
+    let mut previous = active(&first).clone();
+    previous.as_object_mut().unwrap().remove("shuffled");
     assert_eq!(
         active(
             &device
@@ -696,7 +733,7 @@ async fn restore_order(service: &Service, alice: &Profile<'_>, device: &Profile<
                 )
                 .await
         ),
-        active(&first)
+        &previous
     );
     shuffle(3).await;
     alice

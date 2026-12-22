@@ -90,7 +90,9 @@ async fn delayed_removal(service: &Service, db: &PgPool, folder: &Path) {
     sqlx::query("UPDATE entities SET display_title='Edited',sort_title='edited',changed_at=now() WHERE id=$1").bind(first).execute(db).await.unwrap();
     unchanged(&remote, &initial).await;
     processing(db, true).await;
-    fs::remove_file(&first_file).unwrap();
+    // Return this exact file later. A new copy has a different object key.
+    let offline = folder.join("offline.mp4");
+    fs::rename(&first_file, &offline).unwrap();
     let queued = service
         .json(&["library", "scan", "cinema", "--queue"])
         .await;
@@ -101,20 +103,25 @@ async fn delayed_removal(service: &Service, db: &PgPool, folder: &Path) {
         .fetch_one(db)
         .await
         .unwrap();
-    assert!(published);
-    unchanged(&remote, &initial).await;
-    let inventory = remote.feed(None, 200).await["cursor"].take();
+    // A verified removal changes availability when inventory commits, even
+    // while deferred file processing is paused.
+    assert!(!published);
+    let inventory = refreshed(&remote, &initial["cursor"]).await;
+    assert!(!inventory.to_string().contains(&first.to_string()));
+    assert_eq!(active(&inventory)["items"], json!([second]));
+    assert_eq!(active(&inventory)["index"], 0);
     worker.stop().await;
     processing(db, false).await;
     let worker = service.start("worker").await;
     processed(db, library).await;
     worker.stop().await;
-    let current = refreshed(&remote, &inventory).await;
+    unchanged(&remote, &inventory).await;
+    let current = remote.feed(None, 200).await;
     assert!(!current.to_string().contains(&first.to_string()));
     assert_eq!(active(&current)["items"], json!([second]));
     assert_eq!(active(&current)["index"], 0);
-    fs::copy(&source, &first_file).unwrap();
-    service.cli(&scan).await;
+    fs::rename(&offline, &first_file).unwrap();
+    assert_eq!(service.json(&scan).await["restored"], 1);
     let restored = refreshed(&remote, &current["cursor"]).await;
     assert_eq!(active(&restored)["items"], json!([first, second]));
     assert_eq!(active(&restored)["index"], 1);
@@ -200,7 +207,12 @@ async fn chapters(service: &Service, db: &PgPool, ids: &Media) {
     let key = format!("{main}@12");
     let mut bookmark = json!({"parent":b,"item":main,"title":"Part two","at":12});
     player
-        .change("audio_bookmarks", "0", json!({key.clone():bookmark}), 404)
+        .change(
+            "audio_bookmarks",
+            super::text(&result["applied_revision"]),
+            json!({key.clone():bookmark}),
+            404,
+        )
         .await;
     bookmark["parent"] = json!(a);
     let bookmark = json!({key:bookmark});
@@ -208,7 +220,7 @@ async fn chapters(service: &Service, db: &PgPool, ids: &Media) {
     player
         .change(
             "queue",
-            "1",
+            &player.revision().await,
             json!({"active":{"items":[Uuid::new_v4()],"index":0}}),
             404,
         )
@@ -303,9 +315,12 @@ async fn hierarchy(service: &Service, db: &PgPool, ids: &Media) {
         .unwrap();
     unchanged(&profile, &initial).await;
     let reference = format!("{alternate}/{}", ids.id("episode"));
-    profile
-        .create("queue", json!({"active":{"items":[reference],"index":0}}))
-        .await;
+    let request = json!({"active":{"items":[reference],"index":0}});
+    profile.change("queue", "0", request.clone(), 200).await;
+    assert_eq!(
+        profile.entries("queue").await["active"]["items"],
+        json!([ids.id("episode")])
+    );
     let current = profile.feed(None, 200).await;
     sqlx::query(sql)
         .bind(ids.id("series"))
@@ -313,13 +328,15 @@ async fn hierarchy(service: &Service, db: &PgPool, ids: &Media) {
         .execute(db)
         .await
         .unwrap();
-    refreshed(&profile, &current["cursor"]).await;
-    assert!(
-        !profile
-            .entries("queue")
-            .await
-            .to_string()
-            .contains(&reference)
+    // A reparented episode stays in the queue by ID, but the old composite
+    // reference no longer describes its hierarchy and cannot be submitted.
+    unchanged(&profile, &current).await;
+    profile
+        .change("queue", &profile.revision().await, request, 404)
+        .await;
+    assert_eq!(
+        profile.entries("queue").await["active"]["items"],
+        json!([ids.id("episode")])
     );
     server.stop().await;
 }

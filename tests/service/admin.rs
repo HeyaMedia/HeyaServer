@@ -427,7 +427,10 @@ async fn check_contract(
             "library",
             "library_processing",
             "sonic",
-            "markers"
+            "markers",
+            "artwork",
+            "audio_preparation",
+            "video_preparation",
         ])
     );
     assert_eq!(array(&admin.get("roots").await).len(), 1);
@@ -1016,7 +1019,10 @@ async fn reporting(service: &Service, admin: &Admin<'_>, private: &Private<'_>) 
     }
     assert_eq!(
         admin
-            .get(&format!("activity?limit=1&before={}", actions[0]["id"]))
+            .get(&format!(
+                "activity?limit=1&before={}",
+                text(&actions[0]["id"])
+            ))
             .await,
         json!([actions[1]])
     );

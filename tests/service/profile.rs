@@ -129,7 +129,7 @@ async fn catalog(db: &PgPool, workspace: &Path) -> Media {
         ids.insert(name, id);
     }
     let chapter = Uuid::new_v4();
-    sqlx::query("INSERT INTO library_files(id,library_path_id,path,size_bytes,modified_at,class,content_stamp,library_id) SELECT $1,id,'chapter.mp3',100,now(),'primary','synthetic',library_id FROM library_paths WHERE id=$2")
+    sqlx::query("INSERT INTO library_files(id,library_path_id,path,size_bytes,modified_at,class,content_stamp,library_id,status,probed_at,duration_ms) SELECT $1,id,'chapter.mp3',100,now(),'primary','synthetic',library_id,'ok',now(),60000 FROM library_paths WHERE id=$2")
         .bind(chapter).bind(roots["spoken"]).execute(db).await.unwrap();
     sqlx::query("INSERT INTO entity_files(entity_id,file_id,part_number,library_id) SELECT id,$2,1,library_id FROM entities WHERE id=$1")
         .bind(ids["audiobook"])
@@ -190,10 +190,16 @@ impl Profile<'_> {
     async fn change(&self, section: &str, revision: &str, set: Value, code: u16) -> Value {
         self.patch(section, revision, set, &[], code).await
     }
+    async fn revision(&self) -> String {
+        text(&self.read("preferences").await["revision"]).to_owned()
+    }
     async fn create(&self, section: &str, set: Value) {
+        let initial = self.read(section).await;
+        assert_eq!(initial["entries"], json!({}));
+        let revision = text(&initial["revision"]);
         assert_eq!(
-            self.change(section, "0", set.clone(), 200).await,
-            json!({"revision":"1"})
+            self.change(section, revision, set.clone(), 200).await,
+            json!({"revision":(revision.parse::<i64>().unwrap() + 1).to_string()})
         );
         assert_eq!(self.entries(section).await, set);
     }
@@ -284,8 +290,13 @@ async fn saved(alice: &Profile<'_>, device: &Profile<'_>, bob: &Profile<'_>, med
     let book = media.id("book").to_string();
     let saved = json!({movie.clone():true,book:true});
     alice.create("saved", saved.clone()).await;
-    bob.change("saved", "0", json!({movie.clone():true}), 404)
-        .await;
+    bob.change(
+        "saved",
+        &bob.revision().await,
+        json!({movie.clone():true}),
+        404,
+    )
+    .await;
     alice
         .change("saved", "1", json!({"fixture-movie":true}), 400)
         .await;
@@ -307,12 +318,16 @@ async fn saved(alice: &Profile<'_>, device: &Profile<'_>, bob: &Profile<'_>, med
         .unwrap()
         .append(tail["entries"].as_object_mut().unwrap());
     assert_eq!(page["entries"], saved);
-    alice.patch("saved", "1", json!({}), &[&movie], 200).await;
+    alice
+        .patch("saved", &revision, json!({}), &[&movie], 200)
+        .await;
     device
         .query("saved", &[("after", &next), ("revision", &revision)], 409)
         .await;
     device.query("saved", &[("after", &next)], 400).await;
 }
+
+const WEEKEND: &str = "list-96cb8c0f-f9cc-47c6-8554-01e164e06524";
 
 async fn named_lists(
     service: &Service,
@@ -322,33 +337,40 @@ async fn named_lists(
     ids: &Media,
 ) {
     let [movie, book, audio] = ["movie", "book", "audiobook"].map(|key| ids.id(key));
-    let weekend = json!({"weekend":{"name":"Weekend","items":[movie,book,audio]}});
+    let key = WEEKEND;
+    let temporary = format!("list-{}", Uuid::new_v4());
+    let weekend = json!({key:{"name":"Weekend","items":[movie,book,audio]}});
+    let base = text(&alice.read("saved").await["revision"])
+        .parse::<u64>()
+        .unwrap();
+    let revision = |step: u64| (base + step).to_string();
     assert_eq!(
         alice.read("lists").await,
-        json!({"revision":"0","entries":{},"next":null})
+        json!({"revision":revision(0),"entries":{},"next":null})
     );
     alice.create("lists", weekend.clone()).await;
     assert_eq!(device.entries("lists").await, weekend);
     assert_eq!(bob.entries("lists").await, json!({}));
-    bob.change("lists", "0", weekend.clone(), 404).await;
+    bob.change("lists", &bob.revision().await, weekend.clone(), 404)
+        .await;
     bob.create(
         "lists",
-        json!({"weekend":{"name":"Artists","items":[ids.id("music_artist")]}}),
+        json!({format!("list-{}", Uuid::new_v4()):{"name":"Artists","items":[ids.id("music_artist")]}}),
     )
     .await;
     for invalid in [
-        json!({"bad key":weekend["weekend"]}),
-        json!({"weekend":{"name":"","items":[]}}),
-        json!({"weekend":{"name":"Too many","items":vec![movie;501]}}),
-        json!({"weekend":{"name":"Composite","items":[ids.song("music")]}}),
+        json!({"bad key":weekend[key]}),
+        json!({key:{"name":"","items":[]}}),
+        json!({key:{"name":"Too many","items":vec![movie;501]}}),
+        json!({key:{"name":"Composite","items":[ids.song("music")]}}),
     ] {
-        alice.change("lists", "1", invalid, 400).await;
+        alice.change("lists", &revision(1), invalid, 400).await;
     }
     alice
         .change(
             "lists",
-            "1",
-            json!({"weekend":{"name":"Song","items":[ids.id("music_track")]}}),
+            &revision(1),
+            json!({key:{"name":"Song","items":[ids.id("music_track")]}}),
             404,
         )
         .await;
@@ -356,36 +378,38 @@ async fn named_lists(
     grant(service, ALICE, "reading", false).await;
     assert_eq!(
         device.entries("lists").await,
-        json!({"weekend":{"name":"Weekend","items":[movie,audio]}})
+        json!({key:{"name":"Weekend","items":[movie,audio]}})
     );
-    let changed = json!({"weekend":{"name":"Next weekend","items":[audio,movie]}});
+    let changed = json!({key:{"name":"Next weekend","items":[audio,movie]}});
     assert_eq!(
-        device.change("lists", "1", changed.clone(), 200).await,
-        json!({"revision":"2"})
+        device
+            .change("lists", &revision(1), changed.clone(), 200)
+            .await,
+        json!({"revision":revision(2)})
     );
-    alice.change("lists", "1", weekend, 409).await;
+    alice.change("lists", &revision(1), weekend, 409).await;
     assert_eq!(alice.entries("lists").await, changed);
     grant(service, ALICE, "reading", true).await;
     assert_eq!(
         device.entries("lists").await,
-        json!({"weekend":{"name":"Next weekend","items":[audio,book,movie]}})
+        json!({key:{"name":"Next weekend","items":[audio,book,movie]}})
     );
     assert_eq!(
         alice
             .change(
                 "lists",
-                "2",
-                json!({"temporary":{"name":"Temporary","items":[]}}),
+                &revision(2),
+                json!({(&temporary):{"name":"Temporary","items":[]}}),
                 200
             )
             .await,
-        json!({"revision":"3"})
+        json!({"revision":revision(3)})
     );
     assert_eq!(
         alice
-            .patch("lists", "3", json!({}), &["temporary"], 200)
+            .patch("lists", &revision(3), json!({}), &[&temporary], 200)
             .await,
-        json!({"revision":"4"})
+        json!({"revision":revision(4)})
     );
 }
 
@@ -397,8 +421,10 @@ async fn reading_and_music(
     bob: &Profile<'_>,
     ids: &Media,
 ) {
-    let song = ids.song("music");
-    let outside = ids.song("second");
+    let song = ids.id("music_track").to_string();
+    let outside = ids.id("second_track").to_string();
+    let mix = format!("playlist-{}", Uuid::new_v4());
+    let revision = alice.revision().await;
     let forged = format!(
         "{}/{}/{}",
         ids.id("music_artist"),
@@ -408,12 +434,12 @@ async fn reading_and_music(
     alice
         .change(
             "loved",
-            "0",
-            json!({song.clone():true,forged.clone():true}),
+            &revision,
+            json!({ids.song("music"):true,forged.clone():true}),
             404,
         )
         .await;
-    assert_eq!(alice.read("loved").await["revision"], "0");
+    assert_eq!(alice.read("loved").await["revision"], revision);
     assert_eq!(alice.entries("loved").await, json!({}));
     alice.create("loved", json!({song.clone():true})).await;
     alice.create("reactions", json!({song.clone():-1})).await;
@@ -425,20 +451,25 @@ async fn reading_and_music(
     alice
         .change(
             "playlists",
-            "0",
-            json!({"mix":{"name":"Mix","tracks":[outside]}}),
+            &alice.revision().await,
+            json!({(&mix):{"name":"Mix","tracks":[outside]}}),
             404,
         )
         .await;
     let chapter = ids.id("chapter");
     let audiobook = ids.id("audiobook");
     let book = ids.id("book").to_string();
-    let episode = format!("{}/{}", ids.id("series"), ids.id("episode"));
+    let episode = ids.id("episode");
     let key = format!("{chapter}@12");
     let mut bookmark =
         json!({"parent":ids.id("other_book"),"item":chapter,"title":"Chapter one","at":12});
     alice
-        .change("audio_bookmarks", "0", json!({key.clone():bookmark}), 404)
+        .change(
+            "audio_bookmarks",
+            &alice.revision().await,
+            json!({key.clone():bookmark}),
+            404,
+        )
         .await;
     bookmark["parent"] = json!(audiobook);
     alice.create("audio_bookmarks", json!({key:bookmark})).await;
@@ -450,14 +481,17 @@ async fn reading_and_music(
         .await;
 
     grant(service, ALICE, "second", true).await;
-    alice.change("loved", "1", json!({forged:true}), 404).await;
+    let revision = alice.revision().await;
     alice
-        .change("loved", "1", json!({outside.clone():true}), 200)
+        .change("loved", &revision, json!({forged:true}), 404)
+        .await;
+    alice
+        .change("loved", &revision, json!({outside.clone():true}), 200)
         .await;
     alice
         .create(
             "playlists",
-            json!({"mix":{"name":"Mix","tracks":[song,outside]}}),
+            json!({(&mix):{"name":"Mix","tracks":[song,outside]}}),
         )
         .await;
     alice
@@ -469,7 +503,7 @@ async fn reading_and_music(
     alice
         .change(
             "queue",
-            "1",
+            &alice.revision().await,
             json!({"active":{"items":[song],"index":1}}),
             400,
         )
@@ -478,7 +512,7 @@ async fn reading_and_music(
     alice
         .change(
             "queue",
-            "1",
+            &alice.revision().await,
             json!({"active":{"items":[invalid],"index":0}}),
             404,
         )
@@ -491,6 +525,16 @@ async fn reading_and_music(
     ] {
         alice.progress(ids.id(key), ms, finished).await;
     }
+    // A track cursor alone is not a counted listen. Give the synthetic
+    // tracks the playback timestamps a delivered stream would have earned.
+    let head = device.read("history").await;
+    assert_eq!(rows(&head["entries"]).len(), 1);
+    assert_eq!(head["entries"][0]["id"], audiobook.to_string());
+    assert_eq!(head["entries"][0]["position"], 0);
+    for key in ["music_track", "second_track"] {
+        sqlx::query("UPDATE entity_progress SET play_count=1,last_played_at=clock_timestamp() WHERE entity_id=$1")
+            .bind(ids.id(key)).execute(db).await.unwrap();
+    }
     let recent = device.query("history", &[("limit", "1")], 200).await;
     assert_eq!(
         recent["entries"][0]["id"],
@@ -500,11 +544,12 @@ async fn reading_and_music(
     let history = device
         .query(
             "history",
-            &[("before", text(&recent["next"])), ("limit", "1")],
+            &[("before", text(&recent["next"])), ("limit", "2")],
             200,
         )
         .await;
     assert!(history["next"].is_null());
+    assert_eq!(history["entries"][1]["id"], audiobook.to_string());
     assert_eq!(
         history["entries"][0]["id"],
         ids.id("music_track").to_string()
@@ -514,7 +559,7 @@ async fn reading_and_music(
     assert_eq!(device.entries("loved").await, json!({song.clone():true}));
     assert_eq!(
         device.entries("playlists").await,
-        json!({"mix":{"name":"Mix","tracks":[song]}})
+        json!({(&mix):{"name":"Mix","tracks":[song]}})
     );
     assert_eq!(
         device.entries("queue").await,
@@ -526,20 +571,20 @@ async fn reading_and_music(
             .iter()
             .map(|row| row["id"].clone())
             .collect::<Vec<_>>(),
-        [json!(ids.id("music_track"))]
+        [json!(ids.id("music_track")), json!(audiobook)]
     );
     device
         .change(
             "playlists",
-            "1",
-            json!({"mix":{"name":"Renamed","tracks":[song]}}),
+            &device.revision().await,
+            json!({(&mix):{"name":"Renamed","tracks":[song]}}),
             200,
         )
         .await;
     grant(service, ALICE, "second", true).await;
     assert_eq!(
         alice.entries("playlists").await,
-        json!({"mix":{"name":"Renamed","tracks":[song,outside]}})
+        json!({(&mix):{"name":"Renamed","tracks":[song,outside]}})
     );
     grant(service, ALICE, "spoken", false).await;
     assert_eq!(device.entries("audio_bookmarks").await, json!({}));
@@ -608,7 +653,7 @@ async fn profile_sections_revisions_and_device_visibility() {
     alice.query("preferences", &[], 401).await;
     assert_eq!(
         device.entries("reactions").await,
-        json!({ids.song("music"):-1})
+        json!({ids.id("music_track").to_string():-1})
     );
     server.stop().await;
     let server = service.start("serve").await;
@@ -617,7 +662,7 @@ async fn profile_sections_revisions_and_device_visibility() {
     };
     assert_eq!(
         updated.entries("reactions").await,
-        json!({ids.song("music"):-1})
+        json!({ids.id("music_track").to_string():-1})
     );
     assert_eq!(
         updated.entries("book_bookmarks").await,
@@ -625,7 +670,7 @@ async fn profile_sections_revisions_and_device_visibility() {
     );
     assert_eq!(
         updated.entries("lists").await,
-        json!({"weekend":{"name":"Next weekend","items":[ids.id("audiobook"),ids.id("book"),ids.id("movie")]}})
+        json!({WEEKEND:{"name":"Next weekend","items":[ids.id("audiobook"),ids.id("book"),ids.id("movie")]}})
     );
     server.stop().await;
 }

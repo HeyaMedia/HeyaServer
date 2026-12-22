@@ -191,7 +191,7 @@ async fn audio_sequences_and_private_play_counts() {
             .iter()
             .find(|row| row["id"] == *top)
             .unwrap();
-        assert_eq!(row["play_count"], 2);
+        assert_eq!(row["play_count"], if group == "songs" { 2 } else { 3 });
         assert!(row["last_played_at"].as_str().is_some());
         if group == "songs" {
             assert_eq!(top, tracks[0]);
@@ -259,7 +259,7 @@ async fn music(
     let mut restricted = native();
     restricted["max_sample_rate"] = json!(10);
     play(api, one, "start", json!({"profile":restricted}), 422).await;
-    assert_eq!(count(db, "SELECT count(*) FROM file_ticket").await, 0);
+    assert_eq!(count(db, "SELECT count(*) FROM playback_sessions").await, 0);
     let first = start(api, parent, json!({})).await;
     assert_eq!(first["item"]["id"], one);
     assert_eq!(first["item"]["album_playback"], true);
@@ -317,7 +317,21 @@ async fn music(
     let untouched = start(api, one, json!({"profile":bit_perfect})).await;
     assert_eq!(untouched["quality"]["original_audio"], true);
     assert!(untouched["loudness"]["gain_db"].is_null());
-    observe(api, two, 3456, "ms", json!({})).await;
+    // A resume point alone cannot advance the album. The second track
+    // was delivered above and must qualify as a listen.
+    age(db, &preload["playback"]).await;
+    let played = observe(
+        api,
+        two,
+        3456,
+        "ms",
+        json!({
+            "file_id":preload["file_id"], "playback_id":preload["playback"]["id"],
+            "observed_at":chrono::Utc::now(), "listened_ms":3456
+        }),
+    )
+    .await;
+    assert_eq!(played["play_count"], 1);
     let resume = play(second, parent, "resume", json!({}), 201).await;
     assert_eq!(resume["index"], 1);
     assert_eq!(resume["position_ms"], 3456);
@@ -424,7 +438,7 @@ async fn queue(clients: &Clients<'_>, db: &PgPool, [one, two, three]: [&str; 3])
         selected["context"],
         json!({"kind":"queue","id":null,"purpose":null,"revision":revision})
     );
-    let tickets = count(db, "SELECT count(*) FROM file_ticket").await;
+    let tickets = count(db, "SELECT count(*) FROM playback_sessions").await;
     let expected = [
         "context",
         "index",
@@ -445,7 +459,10 @@ async fn queue(clients: &Clients<'_>, db: &PgPool, [one, two, three]: [&str; 3])
         three
     );
     order(api, two, json!({"member":one}), 404).await;
-    assert_eq!(count(db, "SELECT count(*) FROM file_ticket").await, tickets);
+    assert_eq!(
+        count(db, "SELECT count(*) FROM playback_sessions").await,
+        tickets
+    );
     assert_ne!(selected["item"]["album_playback"], true);
     assert_eq!(selected["loudness"]["gain_db"], -4.5);
     assert_eq!(
