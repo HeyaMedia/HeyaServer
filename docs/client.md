@@ -333,6 +333,7 @@ For video, repeated positions with the same unit and completion state preserve t
 For a video, include the playing `file_id` when an item has multiple files.
 The server finishes a video at 95 percent of its measured duration or at final credits that reach the end.
 The player can report `finished: true` at the end of playback.
+When a file with several episodes finishes, the server marks each of those episodes as watched.
 
 Use `PUT /v1/items/{id}/watched?return_item=true` with `{"finished":false}` to clear watched state and position.
 Use `true` to mark watched. A season or series write covers all available episodes in that scope, including specials.

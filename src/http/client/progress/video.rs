@@ -1,5 +1,6 @@
 //! Validate playback observations and map file positions onto a movie timeline.
 use super::{ApiError, Item, Progress, Session, hidden, invalid, plays, store};
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -112,6 +113,47 @@ async fn ended(
     .await
 }
 
+/// A file that holds several episodes finishes all of them. A player reports
+/// progress for one, and the others must not come up next.
+async fn finish_file(
+    tx: &mut PgConnection,
+    account: Uuid,
+    item: Uuid,
+    file: Uuid,
+    observed_at: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    let others: Vec<(Uuid, Option<i64>)> = sqlx::query_as(
+        "SELECT e.id,f.duration_ms FROM entity_files played
+         JOIN entities i ON i.id=played.entity_id AND i.kind='episode'
+         JOIN entity_files other ON other.file_id=played.file_id
+             AND other.library_id=played.library_id AND other.entity_id<>played.entity_id
+         JOIN entities e ON e.id=other.entity_id AND e.kind='episode' AND e.available
+         JOIN library_files f ON f.id=other.file_id
+         WHERE played.entity_id=$1 AND played.file_id=$2
+         ORDER BY e.id",
+    )
+    .bind(item)
+    .bind(file)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (other, duration) in others {
+        store::persist(
+            tx,
+            account,
+            other,
+            store::Observation {
+                position: duration,
+                finished: true,
+                preferred_file: Some(file),
+                observed_at: Some(observed_at),
+                record_played_at: true,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn session_save(
     pool: &PgPool,
     session: &Session,
@@ -150,6 +192,9 @@ pub(super) async fn session_save(
         },
     )
     .await?;
+    if finished {
+        finish_file(&mut tx, session.user, item, file, observed_at).await?;
+    }
     if let Some(position) = position {
         plays::watched(
             &mut tx,
@@ -230,6 +275,15 @@ pub(super) async fn legacy_save(
         } else {
             (Some(input.position), input.finished && sources.len() <= 1)
         };
+    // Every episode of one file gets the same time, so Continue ranks them together.
+    let observed_at = match input.observed_at {
+        Some(at) => at,
+        None => {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
     store::persist(
         &mut tx,
         session.user,
@@ -238,11 +292,18 @@ pub(super) async fn legacy_save(
             position,
             finished,
             preferred_file: input.file_id,
-            observed_at: input.observed_at,
+            observed_at: Some(observed_at),
             record_played_at: true,
         },
     )
     .await?;
+    let played = input.file_id.or_else(|| match sources.as_slice() {
+        [only] => Some(only.file_id),
+        _ => playing.map(|(_, source, _)| source.file_id),
+    });
+    if let Some(file) = played.filter(|_| finished) {
+        finish_file(&mut tx, session.user, item, file, observed_at).await?;
+    }
     if let Some(position) = position {
         let duration = sources.iter().find_map(|source| source.duration_ms);
         plays::watched(&mut tx, session, item, None, position, duration, finished).await?;

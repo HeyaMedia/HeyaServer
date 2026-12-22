@@ -190,6 +190,29 @@ Use `reading.restart` for restart availability. `reading.sections` excludes the 
 Each list holds up to 100 entries. `date` is the day where the episode is first shown. `airs_at` is set when the exact time is known.
 `started` is true when the account has progress in the series. Resolve `series_id` with `POST /v1/browse/resolve` for artwork.
 
+### Episode calendar
+
+`GET /v1/upcoming/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` lists the episodes of a date window. The window includes both days and holds at most 93 days. Add `library_id` for one library and `specials=true` for season 0.
+
+The server lists each episode on the server that has a release date in the window. It adds the previous and next broadcast of each series. Metadata keeps no other air dates, so the calendar omits other episodes that are not on the server.
+
+`episodes` is in date order. Each entry has `series_id`, `library_id`, `title`, `started`, `season`, `number`, `name`, `date`, `airs_at`, `channel`, `episode_id`, `on_server` and `milestone`. `milestone` is `series_premiere`, `season_premiere`, `season_finale`, `series_finale` or `null`. An answer holds at most 2,000 entries, and `truncated` is true when the window has more.
+
+### Missing episodes
+
+`GET /v1/series/{id}/missing` lists the aired episodes of a series that are not on the server. `GET /v1/libraries/{id}/missing` lists the series of a library that miss episodes, in title order. It accepts `offset` and a `limit` of up to 100. Pass `next_offset` as `offset` until it is `null`. One page reads at most 200 series, so a page can hold fewer entries than `limit`.
+
+| Field | Value |
+| --- | --- |
+| `state` | `ready` or `unavailable` |
+| `parts` | Episodes with a known air date: `season`, `number`, `name`, `date` and `airs_at` |
+| `gaps` | Aired episodes without a saved air date, as `numbers` for each `season` |
+| `absent_seasons` | Aired seasons without an episode on the server |
+
+The server omits specials. An episode in a file with several episodes counts as present. So does an episode in another copy of the series that the account can see.
+
+The state is `unavailable` for anime, for another episode order, without series metadata, and when local season numbers exceed the provider's seasons. The server skips a season without an episode count, or with local numbers above that count.
+
 ### Missing collection films
 
 `GET /v1/collections/{key}/missing` lists the films of a collection that are not in the account's libraries. `key` is the collection ID that browsing returns.
@@ -405,15 +428,56 @@ Use the identifiers from the `options` and facet responses.
 | `person` with `role` | A person ID and one role from `director`, `actor`, `writer`, or `producer` |
 | `q` | A title or search term |
 | `type` | A root row type from `options.types` |
+| `filters` | [Combined filters](#combined-filters) as a JSON object |
+
+These single parameters and `filters` apply together.
 
 | Quick filter | Matches |
 | --- | --- |
 | `unwatched`, `in_progress`, `watched` | The current account's watch state. A series is watched when all available episodes are finished. |
-| `uhd` | A video stream at least 3,800 pixels wide or 2,160 pixels tall |
+| `uhd` | A video stream at least 3,840 pixels wide or 2,160 pixels tall |
 | `hdr`, `dolby_vision`, `hdr10_plus` | Probe evidence for high dynamic range (HDR) and its formats |
 | `atmos` | An audio stream with an Atmos profile |
 | `unmatched` | An enrichment result that found no match or needs a selection |
 | `duplicates` | Multiple active source files at the same item position |
+
+### Combined filters
+
+Set `filters` to a JSON object to choose several values at once. A title must satisfy every field.
+It satisfies a field with several values when it matches any one of them.
+Omit a field, or send an empty list, to leave it unfiltered.
+
+```json
+{"genre":["Drama","Crime"],"year_from":1990,"resolution":["2160p","1080p"],"audio_language":["eng"],"watched":["unwatched"]}
+```
+
+| Field | Value |
+| --- | --- |
+| `genre`, `country`, `studio`, `network`, `status` | List of facet `id` strings |
+| `content_rating`, `collection`, `year`, `decade` | List of facet `id` strings |
+| `director`, `actor`, `writer`, `producer` | List of person IDs |
+| `year_from`, `year_to` | Numbers. Both years are included. |
+| `min_rating` | Lowest primary rating, from 0 to 100 |
+| `max_minutes` | Longest movie in minutes |
+| `watched` | List of `unwatched`, `in_progress` and `watched` |
+| `resolution` | List of `2160p`, `1080p`, `720p` and `sd` |
+| `hdr` | List of `dolby_vision`, `hdr`, `hdr10`, `hdr10_plus`, `hlg` and `sdr` |
+| `video_codec`, `audio_codec` | List of facet `id` strings, such as `hevc` or `dts_hd` |
+| `audio_language`, `subtitle_language` | List of language codes. The server accepts `en`, `eng` and `en-US` as `eng`. |
+
+`max_minutes` omits movies that are longer or have no known runtime. It never omits series.
+A series matches a stream field when one of its episodes matches.
+Different stream fields can match different files of a title.
+Subtitles include embedded, separate and downloaded tracks.
+`hdr10` matches every picture with a PQ transfer, including HDR10+.
+
+Each list holds up to 50 values, and the parameter holds up to 8,192 characters.
+The first page returns the object in `filters`. A client can save it and send it again.
+The server does not store library filters.
+
+`view=library` accepts `filters` for movies, series and anime, not for music or books.
+`view=saved` accepts it for any group. A title without the property of a field does not match.
+Other views return `400`.
 
 ### Library and saved sorts
 
@@ -450,10 +514,13 @@ Its `fields` and `sorts` contain identifiers with data.
 Its `types` contains `{id, label}` entries for the available root view.
 
 Use `view=facets` with the same `group` and `library_id` to list values for a field.
-Use `field` with `genre`, `year`, `decade`, `content_rating`, `collection`, `director`, `actor`, `writer`, `producer`, `country`, or `studio`.
+Use `field` with `genre`, `year`, `decade`, `content_rating`, `collection`, `director`, `actor`, `writer`, `producer`, `country`, `studio`, `network`, or `status`.
+For movies, series and anime, also use `resolution`, `hdr`, `video_codec`, `audio_codec`, `audio_language`, or `subtitle_language`.
 Optional `q` narrows labels with case and accents folded.
 The response contains `values` with `{id, label, count}` entries and a `next_offset`.
-Labels sort alphabetically. Years and decades sort newest first. People sort by descending title count, then by name.
+Labels sort alphabetically. Years and decades sort newest first. Resolutions sort largest first.
+People sort by descending title count, then by name.
+Counts cover the granted group or library and ignore active filters. A series counts once.
 
 ### Item fields
 

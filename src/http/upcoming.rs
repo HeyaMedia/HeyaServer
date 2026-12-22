@@ -1,5 +1,8 @@
 //! Coming and recent episodes of the library's running series, from the
 //! broadcast details in each series' metadata document.
+mod calendar;
+mod missing;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
@@ -16,7 +19,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    ApiError,
+    ApiError, Problem,
     client::{Session, protected},
 };
 
@@ -27,16 +30,49 @@ const READERS: usize = 16;
 const RECENT_DAYS: u64 = 14;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().api_route(
-        "/v1/upcoming",
-        get_with(upcoming, |op| {
-            protected(op)
-                .id("upcomingEpisodes")
-                .tag("Library")
-                .summary("List the next episodes of the library's running series")
-                .response::<200, Json<Upcoming>>()
-        }),
-    )
+    ApiRouter::new()
+        .api_route(
+            "/v1/upcoming/calendar",
+            get_with(calendar::calendar, |op| {
+                protected(op)
+                    .id("episodeCalendar")
+                    .tag("Library")
+                    .summary("List the known episodes of a date window")
+                    .response::<200, Json<calendar::Calendar>>()
+            }),
+        )
+        .api_route(
+            "/v1/series/{id}/missing",
+            get_with(missing::series, |op| {
+                protected(op)
+                    .id("missingSeriesEpisodes")
+                    .tag("Library")
+                    .summary("List the aired episodes of a series that are not on the server")
+                    .response::<200, Json<missing::Report>>()
+                    .response::<404, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/libraries/{id}/missing",
+            get_with(missing::library, |op| {
+                protected(op)
+                    .id("missingLibraryEpisodes")
+                    .tag("Library")
+                    .summary("List the series of a library that miss aired episodes")
+                    .response::<200, Json<missing::Listing>>()
+                    .response::<404, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/upcoming",
+            get_with(upcoming, |op| {
+                protected(op)
+                    .id("upcomingEpisodes")
+                    .tag("Library")
+                    .summary("List the next episodes of the library's running series")
+                    .response::<200, Json<Upcoming>>()
+            }),
+        )
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -74,6 +110,10 @@ struct Broadcast {
 struct Schedule {
     previous: Option<Broadcast>,
     next: Option<Broadcast>,
+    /// The number of seasons, from a series document.
+    seasons: Option<i32>,
+    /// The number of episodes, from a season document.
+    episode_count: Option<i32>,
 }
 
 fn schedule(document: &Value) -> Schedule {
@@ -116,6 +156,8 @@ fn schedule(document: &Value) -> Schedule {
     Schedule {
         previous: episode(&broadcast["previous"]),
         next: episode(&broadcast["next"]).or_else(|| dated(&data["next_air_date"])),
+        seasons: number(&data["seasons"]),
+        episode_count: number(&data["episode_count"]).filter(|n| *n > 0),
     }
 }
 
