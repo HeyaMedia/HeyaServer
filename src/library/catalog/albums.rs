@@ -40,6 +40,35 @@ fn group(root: Uuid, path: &str, entry: &Entry) -> Option<Group> {
     (!artist.is_empty() && !album.is_empty()).then(|| (root, folder.to_owned(), artist, album))
 }
 
+/// Read `(file, root, path)` rows again from their saved facts. The result
+/// holds `(root, file, path, entry)`.
+pub(super) async fn saved(
+    conn: &mut PgConnection,
+    files: Vec<(Uuid, Uuid, String)>,
+) -> Result<Vec<(Uuid, Uuid, String, Entry)>> {
+    let mut read = Vec::new();
+    if files.is_empty() {
+        return Ok(read);
+    }
+    let ids: Vec<Uuid> = files.iter().map(|file| file.0).collect();
+    let mut facts = facts::load(conn, &ids).await?;
+    let mut by_root: BTreeMap<Uuid, Vec<(Uuid, String)>> = BTreeMap::new();
+    for (id, root, path) in files {
+        by_root.entry(root).or_default().push((id, path));
+    }
+    for (root, files) in by_root {
+        let ids: Vec<Uuid> = files.iter().map(|file| file.0).collect();
+        let hints = deferred::sidecars(conn, &ids).await?;
+        for (id, path) in files {
+            let probe = facts.remove(&id).map(|facts| facts.probe);
+            if let (Some(entry), _) = parse::identify(Kind::Music, &path, &hints, probe.as_ref()) {
+                read.push((root, id, path, entry));
+            }
+        }
+    }
+    Ok(read)
+}
+
 pub(super) async fn join(
     conn: &mut PgConnection,
     library_id: Uuid,
@@ -91,27 +120,12 @@ pub(super) async fn join(
     .fetch_all(&mut *conn)
     .await?;
     let mut added = BTreeSet::new();
-    if !others.is_empty() {
-        let ids: Vec<Uuid> = others.iter().map(|file| file.0).collect();
-        let mut saved = facts::load(conn, &ids).await?;
-        let mut by_root: BTreeMap<Uuid, Vec<(Uuid, String)>> = BTreeMap::new();
-        for (id, root, path) in others {
-            by_root.entry(root).or_default().push((id, path));
-        }
-        for (root, files) in by_root {
-            let ids: Vec<Uuid> = files.iter().map(|file| file.0).collect();
-            let hints = deferred::sidecars(conn, &ids).await?;
-            for (id, path) in files {
-                let probe = saved.remove(&id).map(|facts| facts.probe);
-                if let (Some(entry), _) =
-                    parse::identify(Kind::Music, &path, &hints, probe.as_ref())
-                    && let Some(group) = group(root, &path, &entry)
-                    && let Some(album) = albums.get_mut(&group)
-                {
-                    added.insert(id);
-                    album.push((id, entry));
-                }
-            }
+    for (root, id, path, entry) in saved(conn, others).await? {
+        if let Some(group) = group(root, &path, &entry)
+            && let Some(album) = albums.get_mut(&group)
+        {
+            added.insert(id);
+            album.push((id, entry));
         }
     }
 

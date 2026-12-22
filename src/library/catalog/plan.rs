@@ -15,6 +15,7 @@ use super::super::{
 };
 use super::albums::Shared;
 use super::joint::Splits;
+use super::namesakes::Namesake;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Layout {
@@ -99,6 +100,9 @@ pub(super) struct Plan(
     pub BTreeMap<String, Item>,
     pub Splits,
     pub HashMap<Uuid, Shared>,
+    pub HashMap<Uuid, Namesake>,
+    /// The ID of each planned artist that shares its name with another.
+    pub BTreeMap<String, Option<Uuid>>,
 );
 
 pub(super) fn sort_title(title: &str) -> String {
@@ -571,12 +575,26 @@ impl Plan {
                 let Some(creator) = creator else { return };
                 // The album and song keys keep the printed credit, so a split
                 // never changes or merges them.
+                let album_credit = creator.to_lowercase();
+                let namesake = match entry.anchor.artist {
+                    Some(_) => None,
+                    None => self.3.get(&file).copied(),
+                };
                 let artist_key = entry
                     .anchor
                     .artist
                     .clone()
-                    .unwrap_or_else(|| artist_key(creator));
-                let album_credit = creator.to_lowercase();
+                    .unwrap_or_else(|| match namesake {
+                        Some(Namesake {
+                            id: Some(id),
+                            split: true,
+                        }) => key(
+                            Layout::Artist,
+                            None,
+                            &[&album_credit, "musicbrainz", &id.to_string()],
+                        ),
+                        _ => artist_key(creator),
+                    });
                 let album_artists = if entry.anchor.artist.is_some() {
                     Vec::new()
                 } else {
@@ -593,6 +611,17 @@ impl Plan {
                         ],
                     );
                     self.add(artist_key.clone(), artist, file);
+                    // The albums decide the ID of a shared name, not the
+                    // order of the files.
+                    if let Some(namesake) = namesake
+                        && let Some(item) = self.0.get_mut(&artist_key)
+                    {
+                        item.details.remove("musicbrainz");
+                        if let Some(id) = namesake.id {
+                            item.details.insert("musicbrainz".into(), id.to_string());
+                        }
+                        self.4.insert(artist_key.clone(), namesake.id);
+                    }
                 }
                 let parent_key = album_artists.first().unwrap_or(&artist_key).clone();
 

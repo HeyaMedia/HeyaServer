@@ -3,6 +3,7 @@
 mod aired;
 mod albums;
 mod joint;
+mod namesakes;
 mod order;
 mod plan;
 mod project;
@@ -145,11 +146,20 @@ async fn publish(
     entries: &[(Uuid, Option<&Entry>)],
     enrich: Enrich,
 ) -> Result<()> {
-    let joined = if matches!(kind, Kind::Music) {
-        albums::join(conn, library_id, entries).await?
-    } else {
-        albums::Joined::default()
-    };
+    let mut joined = albums::Joined::default();
+    let mut namesakes = HashMap::new();
+    if matches!(kind, Kind::Music) {
+        joined = albums::join(conn, library_id, entries).await?;
+        let names: Vec<String> = entries
+            .iter()
+            .filter_map(|(_, entry)| entry.and_then(|entry| entry.creator.as_deref()))
+            .map(|name| name.trim().to_lowercase())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let incoming = entries.iter().map(|(id, _)| *id).collect();
+        namesakes = namesakes::load(conn, library_id, &names, &incoming, &mut joined).await?;
+    }
     let mut pending: BTreeMap<Uuid, Option<&Entry>> = entries.iter().copied().collect();
     for (id, entry) in &joined.siblings {
         pending.insert(*id, Some(entry));
@@ -173,7 +183,8 @@ async fn publish(
     let rest: Vec<_> = pending.into_iter().collect();
     batches.extend(rest.chunks(BATCH_SIZE).map(<[_]>::to_vec));
     for batch in batches.iter().filter(|batch| !batch.is_empty()) {
-        apply_batch(conn, library_id, kind, batch, &joined.shared, enrich).await?;
+        let known = (&joined.shared, &namesakes);
+        apply_batch(conn, library_id, kind, batch, known, enrich).await?;
     }
     Ok(())
 }
@@ -183,7 +194,10 @@ async fn apply_batch(
     library_id: Uuid,
     kind: Kind,
     batch: &[(Uuid, Option<&Entry>)],
-    shared: &HashMap<Uuid, albums::Shared>,
+    (shared, namesakes): (
+        &HashMap<Uuid, albums::Shared>,
+        &HashMap<Uuid, namesakes::Namesake>,
+    ),
     enrich: Enrich,
 ) -> Result<()> {
     let files: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
@@ -228,6 +242,7 @@ async fn apply_batch(
         plan.1 = joint::load(conn, library_id, &credits).await?;
         plan.2.clone_from(shared);
         plan.2.retain(|id, _| !assigned.contains_key(id));
+        plan.3.clone_from(namesakes);
     }
     for &(id, entry) in batch {
         let (path, primary, current) = &paths[&id];
@@ -274,6 +289,34 @@ async fn apply_batch(
         .into_iter()
         .collect();
     let before = visible(conn, library_id, &affected).await?;
+    // Artists of a shared name whose ID changes here need a new lookup.
+    let claimed: Vec<(Uuid, Option<String>)> = plan
+        .4
+        .iter()
+        .filter_map(|(key, claim)| Some((*ids.get(key)?, claim.map(|id| id.to_string()))))
+        .collect();
+    let mut reclaimed = BTreeSet::new();
+    for (artist, claim) in claimed {
+        let changed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM entities WHERE id=$1) AND (SELECT lower(value)
+                 FROM entities_details WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0)
+                 IS DISTINCT FROM $2",
+        )
+        .bind(artist)
+        .bind(&claim)
+        .fetch_one(&mut *conn)
+        .await?;
+        if changed {
+            reclaimed.insert(artist);
+            sqlx::query(
+                "DELETE FROM entities_details
+                 WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0",
+            )
+            .bind(artist)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
     let entities_changed = store::publish(conn, library_id, &plan, &ids).await?;
     let links_changed = store::replace_links(conn, library_id, &files, &plan, &ids).await?;
     if matches!(kind, Kind::Music) {
@@ -319,7 +362,7 @@ async fn apply_batch(
         let requests = plan
             .0
             .iter()
-            .filter(|(key, _)| !looked.contains(&ids[*key]))
+            .filter(|(key, _)| !looked.contains(&ids[*key]) || reclaimed.contains(&ids[*key]))
             .filter_map(|(key, item)| Some((ids[key], item.discovery()?)))
             .collect::<Vec<_>>();
         if !requests.is_empty() {

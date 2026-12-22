@@ -206,6 +206,15 @@ An unavailable root stops processing before the worker records file failures.
 Correct the source of a failed inspection before scanning again. The scanner retries failed work even when its stamp has not changed.
 A missing path with a different file identity receives a new file ID when it returns.
 
+### Artists with one name
+
+One artist folder can hold several artists with the same name. Heya tells them apart by the MusicBrainz album artist ID in the tags.
+It counts albums, not files. The ID on most albums keeps the name, if it has at least twice the albums of the next ID.
+An album that names only another ID goes to its own artist with the same name.
+Albums without an ID, and albums whose tags name several IDs, stay with the first artist.
+If no ID leads, Heya keeps one artist and gives it no ID from the tags.
+Placeholder IDs, Various Artists and files that list several album artist IDs do not count.
+
 ### Review matches
 
 Run `heya migrate` to apply metadata recovery and library review in dependency order.
