@@ -63,7 +63,52 @@ fn latin(words: &[String]) -> bool {
         .any(|c| c.is_alphabetic() && c < '\u{250}')
 }
 
-/// At most one letter apart, as "Travellers" and "Travelers".
+/// The words that compare a whole name: without "the" in front, and "and".
+fn plain(name: &str) -> String {
+    let mut words = words(name);
+    if words.first().is_some_and(|word| word == "the") {
+        words.remove(0);
+    }
+    words.retain(|word| word != "and");
+    words.concat()
+}
+
+/// What stands between the artists of a credit, and between the two of a pair.
+const JOINS: [&str; 14] = [
+    " & ",
+    " + ",
+    ", ",
+    " / ",
+    " and ",
+    " with ",
+    " x ",
+    " vs ",
+    " vs. ",
+    " feat ",
+    " feat. ",
+    " ft ",
+    " ft. ",
+    " featuring ",
+];
+const PAIRS: [&str; 4] = [" & ", " + ", " and ", " x "];
+
+/// The names that a name joins, compared as `plain` does. One name gives none.
+fn joined(name: &str, joins: &[&str]) -> Vec<String> {
+    let mut text = name.to_lowercase();
+    for join in joins {
+        text = text.replace(join, "\n");
+    }
+    if !text.contains('\n') {
+        return Vec::new();
+    }
+    text.split('\n')
+        .map(plain)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// At most one letter apart, as "Travellers" and "Travelers", or two letters
+/// that changed places.
 fn near(a: &str, b: &str) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
@@ -74,6 +119,14 @@ fn near(a: &str, b: &str) -> bool {
         return false;
     }
     let at = long.iter().zip(&short).take_while(|(a, b)| a == b).count();
+    if long.len() == short.len()
+        && at + 1 < long.len()
+        && long[at] == short[at + 1]
+        && long[at + 1] == short[at]
+        && long[at + 2..] == short[at + 2..]
+    {
+        return true;
+    }
     let rest = if long.len() == short.len() {
         at + 1
     } else {
@@ -87,6 +140,20 @@ impl Profile {
     pub(in crate::metadata) fn spells(&self, name: &str) -> bool {
         let ours = words(name).concat();
         !ours.is_empty() && self.names.iter().any(|n| words(n).concat() == ours)
+    }
+
+    /// The record is of one artist of a joint name, as "A" for "A & B", or of
+    /// a pair that this name is one half of. Its ID then came from a tag that
+    /// lists several artists.
+    pub(super) fn member(&self, name: &str) -> bool {
+        let ours = plain(name);
+        if ours.is_empty() || self.names.iter().any(|n| plain(n) == ours) {
+            return false;
+        }
+        let parts = joined(name, &JOINS);
+        self.names
+            .iter()
+            .any(|theirs| parts.contains(&plain(theirs)) || joined(theirs, &PAIRS).contains(&ours))
     }
 
     /// Its title or an alias is this name, but for one letter. A name in

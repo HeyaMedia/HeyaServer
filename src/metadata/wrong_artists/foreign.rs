@@ -6,7 +6,9 @@
 //! of later scans.
 //!
 //! A name that is only partly alike, such as one word more, needs support too:
-//! a matched album or song of the entry that is by the record of the ID.
+//! a matched album or song of the entry that is by the record of the ID. An ID
+//! of one artist of a joint name is wrong whatever the albums say, as such an
+//! album credits every one of them.
 
 use super::{Check, Fill, PATIENCE, profile, split, split::SOON, stamp};
 use crate::library::artist_key;
@@ -310,12 +312,13 @@ pub(super) async fn pass(
         let Some(record) = profile(client, entry.record).await else {
             continue;
         };
-        if record.mbid != Some(wrong) || record.close(&entry.name) {
+        let member = record.member(&entry.name);
+        if record.mbid != Some(wrong) || !member && record.close(&entry.name) {
             state.settled.insert((Check::Foreign, entry.artist), seen);
             continue;
         }
         // Partly alike: the entry's own albums and songs decide.
-        if record.fits(&entry.name) {
+        if !member && record.fits(&entry.name) {
             match supported(pool, client, state, &entry, wrong, until).await? {
                 Some(false) => {}
                 Some(true) => {
