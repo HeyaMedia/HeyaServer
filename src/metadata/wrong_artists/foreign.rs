@@ -17,12 +17,15 @@ use crate::metadata::{
     work::{self, ACTIVE_LIBRARIES},
 };
 use anyhow::Result;
+use futures_util::{StreamExt, stream};
 use heya_metadata_client::{Client, Uuid};
 use sqlx::PgPool;
 use std::{collections::HashSet, time::Instant};
 
 /// Entries repaired in a run, as each one is published again.
 const MOVED: usize = 4;
+/// Records read at once, as most entries need only the read.
+const READS: usize = 8;
 /// IDs in an entry's own files that are read to find the right one.
 const CANDIDATES: i64 = 16;
 
@@ -37,6 +40,13 @@ struct Entry {
     /// The tagged ID, which is also the bound one.
     bound: String,
     record: Uuid,
+}
+
+impl Entry {
+    /// What the check reads of it.
+    fn stamp(&self) -> u64 {
+        stamp((&self.name, &self.bound, self.record))
+    }
 }
 
 /// The ID in the entry's own files whose record spells its name. Only for the
@@ -303,29 +313,34 @@ pub(super) async fn pass(
         let shown = split::words(&entry.shown);
         !is_joint(&entry.name) && split::words(&entry.name).iter().any(|w| shown.contains(w))
     });
-    let mut moved = 0;
-    for entry in entries {
-        let seen = stamp((&entry.name, &entry.bound, entry.record));
+    entries.retain(|entry| {
         // A record that shows our name needs no read.
         let words = split::plain(&entry.name);
-        if state.is_settled(Check::Foreign, entry.artist, seen)
-            || !words.is_empty() && words == split::plain(&entry.shown)
-            || state
+        !state.is_settled(Check::Foreign, entry.artist, entry.stamp())
+            && (words.is_empty() || words != split::plain(&entry.shown))
+            && state
                 .tried
                 .get(&entry.artist)
-                .is_some_and(|at| *at > Instant::now())
-        {
-            continue;
-        }
+                .is_none_or(|at| *at <= Instant::now())
+    });
+    let mut reads = stream::iter(entries)
+        .map(|entry| async move {
+            let record = profile(client, entry.record).await;
+            (entry, record)
+        })
+        .buffered(READS);
+    let mut moved = 0;
+    while let Some((entry, record)) = reads.next().await {
         if moved == MOVED || Instant::now() > until {
             state.next = Some(Instant::now() + SOON);
             break;
         }
+        let seen = entry.stamp();
         let Some(wrong) = tag_mbid(&entry.bound) else {
             continue;
         };
         // A read that fails must not hold up the entries behind it.
-        let Some(record) = profile(client, entry.record).await else {
+        let Some(record) = record else {
             state.tried.insert(entry.artist, Instant::now() + RETRY);
             continue;
         };
