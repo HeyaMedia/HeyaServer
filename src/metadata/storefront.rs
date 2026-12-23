@@ -4,6 +4,7 @@ use heya_metadata_client::{
     api::{Claims, Detail, Discovery, Link, LinkQuery, Record},
 };
 use sqlx::PgConnection;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
 
 // Seed only missing rows. The scanner passes the IDs from a single batch.
@@ -423,9 +424,15 @@ fn plain(value: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-// Guest names come and go between a file tag and a store title.
+// Guest names come and go between a file tag and a store title, and so do
+// accents.
 fn fold(value: &str) -> String {
-    let mut text = value.to_lowercase().replace(['‐', '‑'], "-");
+    let mut text: String = value
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect();
+    text = text.replace(['‐', '‑'], "-");
     for open in ["(feat", "[feat", "(ft.", "[ft."] {
         while let Some(at) = text.find(open) {
             let close = if open.starts_with('(') { ')' } else { ']' };
