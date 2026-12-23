@@ -797,6 +797,7 @@ pub(super) async fn submit(
     let full = AtomicBool::new(false);
     let submitted = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
+    let from_list = AtomicUsize::new(0);
     let cache = &*cache;
     let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
     let run = |jobs: Vec<Job>| async move {
@@ -846,31 +847,49 @@ pub(super) async fn submit(
             }
         },
         async {
-            let done = async {
+            // Songs that a track list answers do not wait for the lookups of
+            // others.
+            let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel();
+            let listing = async {
                 let (mut waiting, mut songs) = (waiting, songs as usize);
                 let mut seen = std::collections::HashSet::new();
                 loop {
                     seen.extend(waiting.iter().map(|job| job.id));
                     let (count, mut rest) = from_lists(pool, client, cache, lists, waiting).await?;
                     finished.fetch_add(count, Ordering::Relaxed);
+                    from_list.fetch_add(count, Ordering::Relaxed);
                     rest.truncate(songs);
                     songs -= rest.len();
-                    run(rest).await?;
-                    // One slow artist or album does not hold up the songs of
-                    // others. Those that stay queued are left to the next pass.
+                    if !rest.is_empty() {
+                        let _ = ask.send(rest);
+                    }
                     if parents_done.load(Ordering::Relaxed) || seen.len() >= SEEN {
-                        return anyhow::Ok(());
+                        break;
                     }
                     // Songs that need a lookup of their own stay in front.
                     let next = LISTED_BATCH + seen.len() as i64;
                     waiting = Job::due_in_lane(pool, &["queued"], next, Lane::Track).await?;
                     waiting.retain(|job| !seen.contains(&job.id));
                     if waiting.is_empty() {
-                        return anyhow::Ok(());
+                        break;
                     }
                 }
-            }
-            .await;
+                drop(ask);
+                anyhow::Ok(seen.len())
+            };
+            let asking = async {
+                while let Some(rest) = asked.recv().await {
+                    run(rest).await?;
+                }
+                anyhow::Ok(())
+            };
+            let done = tokio::try_join!(listing, asking).map(|(seen, ())| {
+                tracing::debug!(
+                    seen,
+                    listed = from_list.load(Ordering::Relaxed),
+                    "went through the songs"
+                );
+            });
             songs_done.store(true, Ordering::Relaxed);
             done
         }

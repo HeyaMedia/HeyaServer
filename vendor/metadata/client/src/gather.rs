@@ -19,7 +19,7 @@ use tokio::sync::{Semaphore, oneshot};
 /// about records, and searches, which only background checks send.
 const GATHER: [Duration; 3] = [
     Duration::from_millis(250),
-    Duration::from_millis(250),
+    Duration::from_millis(400),
     Duration::from_millis(1000),
 ];
 /// Exchanges of one kind and documents that are under way at the same time.
@@ -206,6 +206,14 @@ async fn send(client: Client, kind: usize) {
     {
         let mut state = client.desk.state();
         let mut later = VecDeque::new();
+        // Questions about records are answered fast and fit in with others.
+        let along: Vec<Ask> = if kind == 1 {
+            Vec::new()
+        } else {
+            let along = state.asks[1].len().min(32);
+            state.asks[1].drain(..along).collect()
+        };
+        state.asks[kind].extend(along);
         while let Some(ask) = state.asks[kind].pop_front() {
             match ask {
                 Ask::Lookup(lookup, answer) if lookups.len() < 64 => {
@@ -244,6 +252,10 @@ async fn send(client: Client, kind: usize) {
         if state.gathering[kind] {
             start(client.clone(), kind);
         }
+    }
+    // Another exchange took them along.
+    if lookups.is_empty() && receipts.is_empty() && searches.is_empty() && records.is_empty() {
+        return;
     }
     let request = client
         .http
