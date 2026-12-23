@@ -438,6 +438,26 @@ pub(super) async fn prepare(
             by_child.entry(id).or_default().insert("isrc".into(), code);
         }
     }
+    // A recording that a song's tag named wrongly does not bind it again, and
+    // that recording's code says nothing about the song.
+    let songs: Vec<_> = children.iter().map(|child| child.id).collect();
+    let refused = super::listed::tagged::rejected(pool, &songs, &links).await?;
+    for (song, wrong) in &refused {
+        let Some(claims) = by_child.get_mut(song) else {
+            continue;
+        };
+        let theirs = claims.get("isrc").is_some_and(|code| {
+            links
+                .iter()
+                .filter(|link| link.entity_id.is_some_and(|id| wrong.contains(&id)))
+                .filter_map(|link| link.external_ids.get("isrc"))
+                .flat_map(|codes| codes.split([',', ';']))
+                .any(|other| other.replace(['-', ' '], "").eq_ignore_ascii_case(code))
+        });
+        if theirs {
+            claims.remove("isrc");
+        }
+    }
     let generic: Vec<_> = children
         .iter()
         .filter(|child| {
@@ -513,6 +533,11 @@ pub(super) async fn prepare(
             }
         }
     }
+    bindings.retain(|binding| {
+        !refused
+            .get(&binding.local_id)
+            .is_some_and(|wrong| wrong.contains(&binding.entity_id))
+    });
     if local.order_choice.is_none()
         && matches!(parent.record.detail, Detail::Season(_))
         && children.len().saturating_sub(bindings.len()) >= 3

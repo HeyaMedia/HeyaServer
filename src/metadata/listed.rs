@@ -12,6 +12,9 @@
 //! A new song is compared before its lookup. The other songs are compared by a
 //! pass beside the metadata consumer, once for each state of the song and its
 //! album. `recording_choice` on a song says which rule chose its recording.
+//! The same pass runs [`tagged`] over the songs matched by a tagged ID.
+
+pub(super) mod tagged;
 
 use super::{
     PROVIDER_ORDINAL, evidence, hierarchy, snapshots,
@@ -552,6 +555,8 @@ struct Waiting {
 struct Pass {
     /// Songs compared, as their row and album record were then.
     seen: HashMap<Uuid, (String, Uuid)>,
+    /// Matched songs whose tagged ID is checked, likewise.
+    checked: HashMap<Uuid, (String, Option<Uuid>)>,
     /// Songs and albums that gave no answer: not before when, and the pause
     /// that led there. Others get their turn meanwhile.
     later: HashMap<Uuid, (Instant, Duration)>,
@@ -654,7 +659,13 @@ async fn settle(
     let Some((id, rule)) = choice else {
         return Ok(true);
     };
-    if contradicts(&wanted.ids, id, links) || taken(pool, &song, id).await? {
+    if contradicts(&wanted.ids, id, links)
+        || taken(pool, &song, id).await?
+        || tagged::rejected(pool, &[song.id], links)
+            .await?
+            .get(&song.id)
+            .is_some_and(|refused| refused.contains(&id))
+    {
         return Ok(true);
     }
     // The list chose the record, so a store ID of another release is no claim.
@@ -672,6 +683,7 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
     let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
         return Ok(true);
     };
+    let repaired = tagged::repair(pool, client, state, Instant::now() + BUDGET).await?;
     let sql = format!(
         "SELECT t.id AS song,m.xmin::text AS version,m.match_state AS state,
                 m.lookup_request_key AS receipt,t.parent_id AS album,
@@ -734,7 +746,7 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
             }
         }
     }
-    Ok(true)
+    Ok(repaired)
 }
 
 /// Run for as long as the metadata consumer runs.

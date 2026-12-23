@@ -1131,6 +1131,10 @@ async fn publish(
             return Ok(());
         }
     }
+    // A tag can give a song the ID of another one.
+    if super::listed::tagged::refused(pool, client, job, record).await? {
+        return Ok(());
+    }
     if job.document_key.is_none()
         && job.review_choice_key.is_none()
         && super::storefront::needs_tracks(pool, job, record).await?

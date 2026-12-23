@@ -1,0 +1,383 @@
+//! A tagger that went by track position on another edition gives a file the
+//! recording ID of another song. The ID contradicts the file when its recording
+//! has an unrelated title, and either the lengths differ or the album lists
+//! another recording of exactly the file's title. Such an ID is remembered as
+//! `musicbrainz_rejected`, and the song is matched again without it.
+//!
+//! The same title and length alone stay a match: that is how translated and
+//! romanised titles look.
+
+use super::{
+    super::{
+        PROVIDER_ORDINAL, documents, hierarchy, snapshots,
+        work::{ACTIVE_LIBRARIES, Job},
+    },
+    Pass, Song, base, key, recordings, unfeatured,
+};
+use anyhow::Result;
+use heya_metadata_client::{
+    Client, Uuid,
+    api::{Detail, Edition, Link, Record},
+};
+use sqlx::PgPool;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
+
+/// Track lists read for this check, by album.
+pub(super) type Lists = HashMap<Uuid, Vec<Link>>;
+
+/// Why a song does not take a record.
+enum Refusal {
+    /// The tagged ID contradicts the file.
+    Contradicted(String),
+    /// The song has refused this recording before.
+    Again,
+}
+
+fn letters_apart(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, c) in a.chars().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, d) in b.iter().enumerate() {
+            let next = (row[j + 1] + 1)
+                .min(row[j] + 1)
+                .min(corner + usize::from(c != *d));
+            corner = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    row[b.len()]
+}
+
+/// Whether two titles can name one song. This errs towards yes.
+fn alike(local: &str, other: &str) -> bool {
+    let (local, other) = (local.replace('&', " and "), other.replace('&', " and "));
+    let (a, b) = (key(&local).0, key(&other).0);
+    // A title of signs only says nothing.
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let (one, two) = (base(&local), base(&other));
+    if one == two || a.contains(&two) || b.contains(&one) {
+        return true;
+    }
+    let words = |title: &str| {
+        let text = unfeatured(title);
+        let mut words: Vec<String> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect();
+        words.sort();
+        words
+    };
+    let digits = |text: &str| {
+        text.chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+    };
+    // A spelling slip, but never another number.
+    words(&local) == words(&other)
+        || digits(&a) == digits(&b)
+            && letters_apart(&a, &b) <= a.chars().count().min(b.chars().count()) / 8
+}
+
+fn titles(link: &Link) -> impl Iterator<Item = &String> {
+    std::iter::once(&link.title).chain(link.titles.values())
+}
+
+/// The tracks of the song's album, or none while the album has no match.
+async fn album_list<'a>(
+    pool: &PgPool,
+    client: &Client,
+    album: Uuid,
+    lists: &'a mut Lists,
+) -> Result<&'a [Link]> {
+    if !lists.contains_key(&album) {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT m.document_key,(SELECT d.value FROM entities_details d
+                 WHERE d.entity_id=m.entity_id AND d.key='musicbrainz_release' AND d.ordinal<$2
+                 ORDER BY d.ordinal LIMIT 1)
+             FROM entity_metadata m
+             WHERE m.entity_id=$1 AND m.match_state='ready' AND m.document_key IS NOT NULL",
+        )
+        .bind(album)
+        .bind(PROVIDER_ORDINAL)
+        .fetch_optional(pool)
+        .await?;
+        let links = match row {
+            Some((document, release)) => {
+                hierarchy::track_list(client, &document, release.as_deref())
+                    .await?
+                    .concat()
+            }
+            None => Vec::new(),
+        };
+        lists.insert(album, links);
+    }
+    Ok(lists.get(&album).map_or(&[], Vec::as_slice))
+}
+
+async fn refusal(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    record: &Record,
+    lists: &mut Lists,
+) -> Result<Option<Refusal>> {
+    let Detail::Recording(recording) = &record.detail else {
+        return Ok(None);
+    };
+    // A match made by hand stays.
+    if job.review_choice_key.is_some() {
+        return Ok(None);
+    }
+    let Some(mbid) = record.ids.get("musicbrainz") else {
+        return Ok(None);
+    };
+    let (tag, again, edited): (Option<String>, bool, bool) = sqlx::query_as(
+        "SELECT (SELECT lower(value) FROM entities_details
+                     WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0),
+                EXISTS (SELECT FROM entities_details
+                    WHERE entity_id=$1 AND key='musicbrainz_rejected' AND value=$2),
+                EXISTS (SELECT FROM entity_overrides WHERE entity_id=$1)",
+    )
+    .bind(job.id)
+    .bind(mbid)
+    .fetch_one(pool)
+    .await?;
+    if edited || (!again && tag.is_none()) {
+        return Ok(None);
+    }
+    // Nor does a file that an administrator placed.
+    let Some(song) = Song::read(pool, job.id).await? else {
+        return Ok(None);
+    };
+    if again {
+        return Ok(Some(Refusal::Again));
+    }
+    let Some(tag) = tag.filter(|tag| {
+        // A merged recording answers the old ID under its new one.
+        tag == mbid
+            || record
+                .evidence
+                .contains_key(&format!("ids.musicbrainz.{tag}"))
+    }) else {
+        return Ok(None);
+    };
+    if std::iter::once(&record.title)
+        .chain(record.original_title.iter())
+        .chain(&record.aliases)
+        .any(|title| alike(&song.title, title))
+    {
+        return Ok(None);
+    }
+    let links = album_list(pool, client, song.album, lists).await?;
+    if recordings(links)
+        .filter(|(id, _)| *id == record.id)
+        .any(|(_, link)| titles(link).any(|title| alike(&song.title, title)))
+    {
+        return Ok(None);
+    }
+    let far = song
+        .duration_ms
+        .zip(recording.duration_ms)
+        .is_some_and(|(a, b)| a > 0 && b > 0 && !hierarchy::near(a, b));
+    let wanted = key(&song.title).0;
+    let listed = || {
+        recordings(links)
+            .any(|(id, link)| id != record.id && titles(link).any(|title| key(title).0 == wanted))
+    };
+    Ok((far || listed()).then_some(Refusal::Contradicted(tag)))
+}
+
+/// Drop what the song shows. A contradicted ID is remembered, so that neither
+/// a scan nor a later answer restores it, and the song is queued again. False
+/// when the song changed meanwhile.
+async fn apply(pool: &PgPool, job: &Job, record: &Record, refusal: Refusal) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    if !job.lock(&mut tx).await? {
+        return Ok(false);
+    }
+    let queued = matches!(refusal, Refusal::Contradicted(_));
+    if let Refusal::Contradicted(tag) = refusal {
+        let mut wrong = vec![tag];
+        wrong.extend(record.ids.get("musicbrainz").cloned());
+        wrong.dedup();
+        sqlx::query(
+            "INSERT INTO entities_details(entity_id,key,ordinal,value)
+             SELECT $1,'musicbrainz_rejected',
+                    coalesce((SELECT max(ordinal)+1 FROM entities_details
+                        WHERE entity_id=$1 AND key='musicbrainz_rejected'),0)
+                        +(row_number() OVER (ORDER BY value))::integer-1,value
+             FROM unnest($2::text[]) wrong(value) WHERE NOT EXISTS (SELECT FROM entities_details r
+                 WHERE r.entity_id=$1 AND r.key='musicbrainz_rejected' AND r.value=wrong.value)",
+        )
+        .bind(job.id)
+        .bind(&wrong)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM entities_details
+             WHERE entity_id=$1 AND key='musicbrainz' AND ordinal=0 AND lower(value)=ANY($2)",
+        )
+        .bind(job.id)
+        .bind(&wrong)
+        .execute(&mut *tx)
+        .await?;
+    }
+    snapshots::clear_projection(&mut tx, job.id).await?;
+    // The delay lets the check finish the album first: a song that still shows
+    // another's recording keeps that one from it.
+    sqlx::query(
+        "UPDATE entity_metadata SET provider_entity_key=NULL,document_key=NULL,refreshed_at=NULL,
+            match_state=CASE WHEN $2 THEN 'queued' ELSE 'needs_review' END,
+            next_retry_at=CASE WHEN $2 THEN now()+interval '2 minutes' END,
+            last_error=CASE WHEN $2 THEN NULL ELSE 'tagged_id_contradicts' END,
+            attempts=0,lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=$3
+         WHERE entity_id=$1",
+    )
+    .bind(job.id)
+    .bind(queued)
+    .bind(Uuid::now_v7())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::info!(song=%job.id, recording=%record.title, queued, "the tagged ID is of another song");
+    Ok(true)
+}
+
+/// Whether a record about to be published is refused.
+pub(in crate::metadata) async fn refused(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    record: &Record,
+) -> Result<bool> {
+    let refusal = match refusal(pool, client, job, record, &mut Lists::new()).await {
+        Ok(refusal) => refusal,
+        // The pass over matched songs comes back to it.
+        Err(error) => {
+            tracing::warn!(%error, song=%job.id, "could not check a song's tagged ID");
+            None
+        }
+    };
+    let Some(refusal) = refusal else {
+        return Ok(false);
+    };
+    apply(pool, job, record, refusal).await?;
+    Ok(true)
+}
+
+/// The listed recordings that songs have refused, by song.
+pub(in crate::metadata) async fn rejected(
+    pool: &PgPool,
+    songs: &[Uuid],
+    links: &[Link],
+) -> sqlx::Result<HashMap<Uuid, HashSet<Uuid>>> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT entity_id,value FROM entities_details
+         WHERE entity_id=ANY($1) AND key='musicbrainz_rejected'",
+    )
+    .bind(songs)
+    .fetch_all(pool)
+    .await?;
+    let mut found = HashMap::<Uuid, HashSet<Uuid>>::new();
+    for (song, mbid) in rows {
+        found.entry(song).or_default().extend(
+            recordings(links)
+                .filter(|(_, link)| {
+                    link.target
+                        .as_ref()
+                        .is_some_and(|t| t.scheme == "musicbrainz" && t.value == mbid)
+                })
+                .map(|(id, _)| id),
+        );
+    }
+    Ok(found)
+}
+
+#[derive(sqlx::FromRow)]
+struct Matched {
+    song: Uuid,
+    album: Uuid,
+    version: String,
+    record: Option<Uuid>,
+    document: String,
+}
+
+/// Queue the matched songs whose tagged ID contradicts them, an album at a
+/// time. Each is read once for each state of the song and its album. False
+/// when some are left for the next run.
+pub(super) async fn repair(
+    pool: &PgPool,
+    client: &Client,
+    state: &mut Pass,
+    until: Instant,
+) -> Result<bool> {
+    // A song that shows its own title agrees with its record.
+    let sql = format!(
+        "SELECT t.id AS song,t.parent_id AS album,m.xmin::text AS version,
+                am.provider_entity_key AS record,m.document_key AS document
+         FROM {ACTIVE_LIBRARIES}
+         JOIN entities t ON t.library_id=l.id AND t.kind='track' AND t.available
+           AND lower(t.title)<>lower(t.display_title)
+         JOIN entity_metadata m ON m.entity_id=t.id AND m.match_state='ready'
+           AND m.document_key IS NOT NULL AND m.review_choice_key IS NULL
+         JOIN entities_details tag ON tag.entity_id=t.id AND tag.key='musicbrainz' AND tag.ordinal=0
+         LEFT JOIN entity_metadata am ON am.entity_id=t.parent_id AND am.match_state='ready'
+         WHERE l.kind='music'
+           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=t.id)
+         ORDER BY t.parent_id,t.id"
+    );
+    let matched: Vec<Matched> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await?;
+    let now = Instant::now();
+    let new: Vec<Matched> = matched
+        .into_iter()
+        .filter(|m| state.checked.get(&m.song) != Some(&(m.version.clone(), m.record)))
+        .filter(|m| !state.waits(m.song, now))
+        .collect();
+    for album in new.chunk_by(|a, b| a.album == b.album) {
+        if Instant::now() > until {
+            return Ok(false);
+        }
+        let mut lists = Lists::new();
+        for song in album {
+            let checked = async {
+                let job = match Job::find(pool, song.song).await {
+                    Ok(job) => job,
+                    Err(sqlx::Error::RowNotFound) => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                };
+                if job.match_state != "ready" {
+                    return Ok(());
+                }
+                let edition: Edition =
+                    serde_json::from_value(documents::document(&song.document).await?)?;
+                let record = &edition.record;
+                if let Some(refusal) = refusal(pool, client, &job, record, &mut lists).await? {
+                    apply(pool, &job, record, refusal).await?;
+                }
+                anyhow::Ok(())
+            };
+            match checked.await {
+                Ok(()) => {
+                    state.later.remove(&song.song);
+                    state
+                        .checked
+                        .insert(song.song, (song.version.clone(), song.record));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, song=%song.song, "could not check a song's tagged ID");
+                    state.put_off(song.song);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
