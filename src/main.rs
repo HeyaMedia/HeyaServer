@@ -40,6 +40,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn main() -> Result<()> {
     let services = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // Unoptimised builds need far more stack for each nested step.
+        .thread_stack_size(8 << 20)
         .build()?;
     let result = services.block_on(start());
     // Leftover tasks own child processes, such as FFmpeg. Drop them first, but

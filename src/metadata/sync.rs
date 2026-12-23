@@ -309,11 +309,16 @@ pub(super) async fn tick(
         ),
         async {
             let lists = &state.track_lists;
-            let done = items::submit(pool, client, &mut state.editions, lists).await;
+            let done = Box::pin(items::submit(pool, client, &mut state.editions, lists)).await;
             (done, started.elapsed())
         },
         async {
-            let done = snapshots::refresh(pool, client, &mut state.refresh_editions).await;
+            let done = Box::pin(snapshots::refresh(
+                pool,
+                client,
+                &mut state.refresh_editions,
+            ))
+            .await;
             (done, started.elapsed())
         },
         async {
@@ -378,7 +383,7 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         let mut state = Consumer::default();
         let mut delay = 2;
         loop {
-            let ticked = tick(pool, &client, false, &mut state).await;
+            let ticked = Box::pin(tick(pool, &client, false, &mut state)).await;
             if let Some((code, hold)) = client.take_refusal() {
                 let seconds = hold.as_secs();
                 tracing::warn!(%code, seconds, "metadata lookups held after a refusal");

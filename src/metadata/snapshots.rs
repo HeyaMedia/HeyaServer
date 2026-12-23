@@ -379,16 +379,16 @@ pub(super) async fn initial(
     let depth = match evidence.kind.as_str() {
         "tv" | "anime" => 2,
         "artist" | "release_group" | "release" | "season" | "anime_season" => 1,
-        _ => return fetch(pool, client, job, target, Some(evidence), cache).await,
+        _ => return Box::pin(fetch(pool, client, job, target, Some(evidence), cache)).await,
     };
     let Some(lang) = heya_metadata_client::api::locale(job.language.as_deref()) else {
-        return fetch(pool, client, job, target, Some(evidence), cache).await;
+        return Box::pin(fetch(pool, client, job, target, Some(evidence), cache)).await;
     };
     cache
         .prefetch(client, vec![target], lang, depth, false)
         .await;
     let result = async {
-        fetch(pool, client, job, target, Some(evidence), cache).await?;
+        Box::pin(fetch(pool, client, job, target, Some(evidence), cache)).await?;
         if !cache.batch.contains_key(&target) || cache.batch.len() < 2 {
             return Ok(());
         }
@@ -539,7 +539,7 @@ pub(super) async fn refresh_one(
         // A successful explicit choice supersedes conflicting scanner claims.
         input.ids.clear();
     }
-    fetch(pool, client, job, target, discovery.as_ref(), cache).await
+    Box::pin(fetch(pool, client, job, target, discovery.as_ref(), cache)).await
 }
 
 pub(super) async fn fetch(
@@ -621,7 +621,16 @@ pub(super) async fn fetch(
                     work::failure(pool, job, "invalid_edition", false).await?;
                     return Ok(());
                 }
-                return publish(pool, client, job, (value, &etag), discovery, cache, None).await;
+                return Box::pin(publish(
+                    pool,
+                    client,
+                    job,
+                    (value, &etag),
+                    discovery,
+                    cache,
+                    None,
+                ))
+                .await;
             }
             Ok(Read::Unchanged { .. }) if tag.is_some() => {
                 let edition: Edition = serde_json::from_value(saved.clone())?;
@@ -822,7 +831,7 @@ pub(super) async fn confirm_artist(
     } else if canonical(name) != canonical(&record.title) {
         return Ok(Proof::No);
     }
-    let children = hierarchy::prepare(pool, client, job.id, &value, cache).await?;
+    let children = Box::pin(hierarchy::prepare(pool, client, job.id, &value, cache)).await?;
     if tagged.is_none() && !children.confirms_artist() {
         return Ok(Proof::No);
     }
@@ -900,7 +909,16 @@ pub(super) async fn bind_credited(
     {
         return Ok(Proof::No);
     }
-    publish(pool, client, job, (value, &etag), None, cache, None).await?;
+    Box::pin(publish(
+        pool,
+        client,
+        job,
+        (value, &etag),
+        None,
+        cache,
+        None,
+    ))
+    .await?;
     let bound: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entity_metadata
              WHERE entity_id=$1 AND provider_entity_key=$2 AND match_state='ready')",
@@ -969,7 +987,16 @@ pub(super) async fn rebind_artist(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    publish(pool, client, job, (value, &etag), None, cache, None).await?;
+    Box::pin(publish(
+        pool,
+        client,
+        job,
+        (value, &etag),
+        None,
+        cache,
+        None,
+    ))
+    .await?;
     let bound: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entity_metadata
              WHERE entity_id=$1 AND provider_entity_key=$2 AND match_state='ready')",
@@ -1028,7 +1055,16 @@ pub(super) async fn confirm_title(
     {
         return Ok(Proof::No);
     }
-    publish(pool, client, job, (value, &etag), Some(wanted), cache, None).await?;
+    Box::pin(publish(
+        pool,
+        client,
+        job,
+        (value, &etag),
+        Some(wanted),
+        cache,
+        None,
+    ))
+    .await?;
     Ok(Proof::Bound)
 }
 
@@ -1062,7 +1098,7 @@ async fn children(
     edition: &Edition,
     cache: &mut hierarchy::EditionCache,
 ) -> Result<Option<hierarchy::Prepared>> {
-    let error = match hierarchy::prepare(pool, client, job.id, edition, cache).await {
+    let error = match Box::pin(hierarchy::prepare(pool, client, job.id, edition, cache)).await {
         Ok(children) => return Ok(Some(children)),
         Err(error) => error,
     };

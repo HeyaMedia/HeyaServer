@@ -813,7 +813,8 @@ pub(super) async fn submit(
                         if full.load(Ordering::Relaxed) && job.match_state == "queued" {
                             continue;
                         }
-                        let step = submit_one(pool, client, &mut cache, lists, job).await?;
+                        let step =
+                            Box::pin(submit_one(pool, client, &mut cache, lists, job)).await?;
                         full.fetch_or(step.full, Ordering::Relaxed);
                         submitted.fetch_add(step.submitted, Ordering::Relaxed);
                         finished.fetch_add(step.finished, Ordering::Relaxed);
@@ -923,7 +924,7 @@ async fn submit_one(
         match client.lookup_status(receipt).await {
             Ok(result) if result.request_id == receipt => {
                 let complete = !matches!(result.state, LookupState::Pending);
-                outcome(pool, client, &job, &result, cache).await?;
+                Box::pin(outcome(pool, client, &job, &result, cache)).await?;
                 step.finished += usize::from(complete);
             }
             Ok(_) => work::failure(pool, &job, "invalid_response", false).await?,
@@ -1066,7 +1067,7 @@ async fn submit_one(
         }
         Ok(Submission::Complete(result)) if !result.request_id.is_nil() => {
             if save_receipt(pool, &mut job, result.request_id, 0.0).await? {
-                outcome(pool, client, &job, &result, cache).await?;
+                Box::pin(outcome(pool, client, &job, &result, cache)).await?;
                 step.finished += 1;
             }
         }
@@ -1121,7 +1122,7 @@ pub(super) async fn completed(
             let mut cache = cache.fork();
             async move {
                 for (job, result) in group {
-                    outcome(pool, client, &job, result, &mut cache).await?;
+                    Box::pin(outcome(pool, client, &job, result, &mut cache)).await?;
                 }
                 Ok(())
             }
@@ -1159,14 +1160,10 @@ async fn outcome(
             if matches!(choice(job), Some(("entity" | "select", _))) {
                 evidence.ids.clear();
             }
-            snapshots::initial(
-                pool,
-                client,
-                job,
-                result.entity_id.context("missing result entity")?,
-                &evidence,
-                cache,
-            )
+            let target = result.entity_id.context("missing result entity")?;
+            Box::pin(snapshots::initial(
+                pool, client, job, target, &evidence, cache,
+            ))
             .await?;
         }
         LookupState::Pending => {
