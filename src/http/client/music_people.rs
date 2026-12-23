@@ -5,7 +5,7 @@
 //! composers. Such a name counts under an ID when the visible credits give it
 //! exactly one. A key with that name then finds the ID.
 use super::{ApiError, Session, music_detail::MusicRole, protected};
-use crate::http::admin::errors;
+use crate::{http::admin::errors, kept::Kept};
 use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     Json,
@@ -15,6 +15,7 @@ use axum::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::sync::LazyLock;
 use uuid::Uuid;
 
 const PAGE: i64 = 60;
@@ -232,7 +233,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         )
 }
 
-#[derive(Clone, Copy, Default, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Default, Deserialize, Eq, Hash, JsonSchema, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum MusicPeopleSort {
     #[default]
@@ -259,7 +260,7 @@ struct MusicPeople {
     next: Option<i64>,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 struct MusicCredits {
     /// Every role with contributors.
     roles: Vec<MusicRolePeople>,
@@ -267,7 +268,7 @@ struct MusicCredits {
     works: i64,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Clone, Serialize, JsonSchema)]
 struct MusicRolePeople {
     role: MusicRole,
     people: i64,
@@ -548,7 +549,7 @@ async fn canonical_person(pool: &PgPool, account: Uuid, key: Key) -> Result<Key,
         .ok_or_else(missing)
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct PersonRow {
     total: i64,
     key: Option<String>,
@@ -559,6 +560,16 @@ struct PersonRow {
     albums: Option<i64>,
 }
 
+/// The account, its libraries, the role, the order, and the page.
+type PeoplePage = (Uuid, Vec<Uuid>, String, bool, i64, i64);
+
+async fn granted(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar("SELECT library_id FROM library_access WHERE account_id=$1 ORDER BY 1")
+        .bind(user)
+        .fetch_all(pool)
+        .await
+}
+
 async fn people(
     session: Session,
     State(pool): State<PgPool>,
@@ -567,8 +578,9 @@ async fn people(
     let wanted = role(&query.role)?;
     let pattern = pattern(query.q.as_deref())?;
     let (limit, offset) = page(query.limit, query.offset);
+    let by_tracks = query.sort.unwrap_or_default() == MusicPeopleSort::Tracks;
     // The single row of `count` keeps the total for a page past the end.
-    let rows: Vec<PersonRow> = sqlx::query_as(concat!(
+    let read = sqlx::query_as(concat!(
         "WITH ",
         credit!(),
         ",
@@ -606,11 +618,19 @@ async fn people(
     .bind(session.user)
     .bind(wanted)
     .bind(pattern)
-    .bind(query.sort.unwrap_or_default() == MusicPeopleSort::Tracks)
+    .bind(by_tracks)
     .bind(limit)
-    .bind(offset)
-    .fetch_all(&pool)
-    .await?;
+    .bind(offset);
+    let rows: Vec<PersonRow> = if query.q.as_deref().is_none_or(str::is_empty) {
+        static KEPT: LazyLock<Kept<PeoplePage, Vec<PersonRow>>> = LazyLock::new(Default::default);
+        let libs = granted(&pool, session.user).await?;
+        let key = (session.user, libs, query.role, by_tracks, limit, offset);
+        let reader = pool.clone();
+        KEPT.get(key, async move { read.fetch_all(&reader).await })
+            .await?
+    } else {
+        read.fetch_all(&pool).await?
+    };
     let total = rows.first().map_or(0, |row| row.total);
     let people = rows
         .into_iter()
@@ -637,16 +657,28 @@ async fn credits(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<MusicCredits>, ApiError> {
+    static KEPT: LazyLock<Kept<(Uuid, Vec<Uuid>), MusicCredits>> = LazyLock::new(Default::default);
+    let libs = granted(&pool, session.user).await?;
+    let user = session.user;
+    KEPT.get(
+        (user, libs),
+        async move { count_credits(&pool, user).await },
+    )
+    .await
+    .map(Json)
+}
+
+async fn count_credits(pool: &PgPool, user: Uuid) -> Result<MusicCredits, ApiError> {
     let works = sqlx::query_scalar(concat!(
         works!("true"),
         " SELECT count(*) FROM (SELECT FROM identified GROUP BY key HAVING count(title)>0) found"
     ))
-    .bind(session.user)
-    .fetch_one(&pool);
-    let (roles, works) = tokio::try_join!(role_people(&pool, session.user), async {
+    .bind(user)
+    .fetch_one(pool);
+    let (roles, works) = tokio::try_join!(role_people(pool, user), async {
         works.await.map_err(ApiError::from)
     })?;
-    Ok(Json(MusicCredits { roles, works }))
+    Ok(MusicCredits { roles, works })
 }
 
 /// The number of people in each role, with the identity rules of the list.

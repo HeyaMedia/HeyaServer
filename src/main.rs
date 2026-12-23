@@ -6,6 +6,7 @@ mod diagnostics;
 mod http;
 mod jobs;
 mod journal;
+mod kept;
 mod keys;
 mod library;
 mod metadata;

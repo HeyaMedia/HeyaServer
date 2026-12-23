@@ -247,7 +247,7 @@ pub(crate) async fn mix_for_file(
     Ok(row.and_then(|(loudness, peak)| Mix::from_levels(loudness, peak)))
 }
 
-#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct ProviderTiming {
     verified: bool,
     /// Median time per batch in microseconds.
@@ -257,7 +257,7 @@ struct ProviderTiming {
     error: Option<String>,
 }
 
-#[derive(serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct SonicLibrary {
     library_id: uuid::Uuid,
     name: String,

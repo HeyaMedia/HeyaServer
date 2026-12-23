@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::*;
-use crate::{journal, storage};
+use crate::{journal, kept::Kept, storage};
 use sysinfo::{Disks, System};
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
@@ -205,7 +205,7 @@ struct DataFolder {
     files: u64,
 }
 
-#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[derive(Clone, Serialize, JsonSchema, sqlx::FromRow)]
 struct LibrarySize {
     id: Uuid,
     name: String,
@@ -371,13 +371,18 @@ fn disks(data: &FilePath, roots: &[(String, String)]) -> Vec<Disk> {
 }
 
 async fn storage_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<StorageReport>> {
-    let libraries = sqlx::query_as(
+    static SIZES: LazyLock<Kept<(), Vec<LibrarySize>>> = LazyLock::new(Default::default);
+    let counted = pool.clone();
+    let libraries = SIZES.get((), async move {
+        sqlx::query_as(
         "SELECT l.id,l.name,l.kind,count(f.id) AS files,coalesce(sum(f.size_bytes),0)::bigint AS bytes
          FROM libraries l LEFT JOIN library_paths p ON p.library_id=l.id
          LEFT JOIN library_files f ON f.library_path_id=p.id AND f.status<>'missing'
          WHERE l.removed_at IS NULL GROUP BY l.id ORDER BY bytes DESC,l.name",
-    )
-    .fetch_all(&pool)
+        )
+        .fetch_all(&counted)
+        .await
+    })
     .await?;
     let database_bytes = sqlx::query_scalar("SELECT pg_database_size(current_database())")
         .fetch_one(&pool)

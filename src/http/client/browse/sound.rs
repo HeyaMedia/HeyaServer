@@ -1,6 +1,7 @@
 //! The moods of a song's sound and the tempo in its tags. Smart rules, song
 //! filters and the browse facets share these conditions.
 use super::*;
+use crate::kept::Kept;
 use crate::sonic::VERSION;
 
 /// Mood IDs and labels, in the order a page offers them. A label mix takes the
@@ -105,6 +106,10 @@ pub(super) async fn songs(
     Ok(ids)
 }
 
+/// The account, its libraries, and tempo or mood.
+type Asked = (Uuid, Vec<Uuid>, bool);
+type Counts = Vec<(Option<String>, i64)>;
+
 /// The moods or tempo bands of the songs a smart list can pick, with how many
 /// songs each holds. Empty values are left out.
 pub(super) async fn facets(
@@ -134,19 +139,29 @@ pub(super) async fn facets(
         )
         .push_bind(user)
         .push(
-            ")), files AS MATERIALIZED (SELECT songs.id,f.id AS file_id FROM songs
-                JOIN (SELECT id AS copy,id AS shown FROM songs
-                    UNION ALL SELECT * FROM unnest(",
+            ")), files AS MATERIALIZED (
+                -- Start from the measured files. They can be few among all songs.
+                SELECT coalesce(c.shown,s.entity_id) AS id,s.file_id FROM entity_files s
+                JOIN library_files f ON f.id=s.file_id AND f.status='ok'
+                JOIN entities e ON e.id=s.entity_id AND e.kind='track' AND e.available
+                LEFT JOIN unnest(",
         )
         .push_bind(copies)
         .push("::uuid[],")
         .push_bind(shown)
-        .push(
-            "::uuid[])) c ON c.shown=songs.id
-                JOIN entities e ON e.id=c.copy AND e.available
-                JOIN entity_files s ON s.entity_id=c.copy
-                JOIN library_files f ON f.id=s.file_id AND f.status='ok'), found AS MATERIALIZED (",
+        .push("::uuid[]) c(copy,shown) ON c.copy=s.entity_id WHERE s.file_id IN (");
+    if tempo {
+        sql.push(
+            "SELECT file_id FROM library_files_details
+                WHERE key='probe_music_tag_bpm' AND ordinal=0",
         );
+    } else {
+        sql.push("SELECT file_id FROM sonic_analysis WHERE tags IS NOT NULL AND model_version=")
+            .push_bind(VERSION);
+    }
+    sql.push(
+        ") AND coalesce(c.shown,s.entity_id) IN (SELECT id FROM songs)), found AS MATERIALIZED (",
+    );
     let mut values = Vec::new();
     if tempo {
         sql.push("SELECT files.id,").push(BPM).push(
@@ -207,7 +222,17 @@ pub(super) async fn facets(
             UNION ALL SELECT '',count FROM measured
             UNION ALL SELECT NULL,count(*) FROM songs",
     );
-    let rows: Vec<(Option<String>, i64)> = sql.build_query_as().fetch_all(pool).await?;
+    static KEPT: LazyLock<Kept<Asked, Counts>> = LazyLock::new(Default::default);
+    let mut granted = libs.to_vec();
+    granted.sort_unstable();
+    let key = (user, granted, tempo);
+    let reader = pool.clone();
+    let rows = KEPT
+        .get(
+            key,
+            async move { sql.build_query_as().fetch_all(&reader).await },
+        )
+        .await?;
     let count = |wanted: Option<&str>| {
         rows.iter()
             .find(|(id, _)| id.as_deref() == wanted)

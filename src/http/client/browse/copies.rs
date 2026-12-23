@@ -36,7 +36,7 @@ impl Copies {
                 "artist", "album", "track", "movie", "series", "season", "episode",
             ],
         };
-        static KEPT: LazyLock<kept::Kept<(Vec<Uuid>, Vec<&'static str>), Copies>> =
+        static KEPT: LazyLock<crate::kept::Kept<(Vec<Uuid>, Vec<&'static str>), Copies>> =
             LazyLock::new(Default::default);
         let mut libs = libs.to_vec();
         libs.sort_unstable();

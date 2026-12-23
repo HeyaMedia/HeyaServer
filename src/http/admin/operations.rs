@@ -574,14 +574,16 @@ async fn find_jobs(pool: &PgPool, q: JobFilter, id: Option<i64>) -> Result<Vec<J
         CASE WHEN j.kind='detect_markers' THEN t.failed_count::integer END marker_failed,
         CASE WHEN j.kind='detect_markers' THEN t.detected_count::integer END marker_detected,
         CASE WHEN j.state='discarded' OR t.outcome='failed' THEN 'job_failed' END AS error_code
-        FROM river_job j LEFT JOIN task_runs t ON t.job_key=j.id
+        FROM (SELECT * FROM river_job j
+            WHERE ($1::text IS NULL OR j.queue=$1) AND ($2::text IS NULL OR j.state::text=$2)
+            AND ($3::text IS NULL OR j.kind=$3) AND ($4::bigint IS NULL OR j.id<$4)
+            AND ($6::bigint IS NULL OR j.id=$6)
+            ORDER BY j.id DESC LIMIT $5 OFFSET $7) j
+        LEFT JOIN task_runs t ON t.job_key=j.id
         LEFT JOIN libraries l ON l.removed_at IS NULL AND (l.id=t.library_id OR (
             j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
             AND l.id::text=coalesce(j.args->>'library_id',j.args->>'id')))
-        WHERE ($1::text IS NULL OR j.queue=$1) AND ($2::text IS NULL OR j.state::text=$2)
-        AND ($3::text IS NULL OR j.kind=$3) AND ($4::bigint IS NULL OR j.id<$4)
-        AND ($6::bigint IS NULL OR j.id=$6)
-        ORDER BY j.id DESC LIMIT $5 OFFSET $7")
+        ORDER BY j.id DESC")
         .bind(q.queue).bind(q.state).bind(q.kind).bind(q.before).bind(limit(q.limit)).bind(id).bind(offset(q.offset,q.before)?).fetch_all(pool).await?)
 }
 

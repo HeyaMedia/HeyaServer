@@ -24,7 +24,6 @@ pub(in crate::http) use artwork::{
 pub(crate) use artwork::{sweep as sweep_artwork, warm as warm_artwork};
 mod display;
 pub(in crate::http) use display::audio_label;
-pub(crate) mod kept;
 mod lyrics;
 mod music_artist;
 mod music_detail;

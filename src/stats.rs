@@ -1,6 +1,9 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::PgPool;
+use std::sync::LazyLock;
+
+use crate::kept::Kept;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Stats {
@@ -11,7 +14,7 @@ pub struct Stats {
     pub schedules: Vec<crate::scheduler::Schedule>,
 }
 
-#[derive(Debug, sqlx::FromRow, Serialize, JsonSchema)]
+#[derive(Clone, Debug, sqlx::FromRow, Serialize, JsonSchema)]
 pub struct LibraryStats {
     pub libraries: i64,
     pub files: i64,
@@ -37,8 +40,23 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
                 count(*) FILTER (WHERE state = 'discarded') AS discarded
          FROM river_job WHERE state NOT IN ('completed','cancelled')"
     ).fetch_one(pool).await?;
+    static LIBRARY: LazyLock<Kept<(), LibraryStats>> = LazyLock::new(Default::default);
+    let counted = pool.clone();
+    let library = LIBRARY
+        .get((), async move { library(&counted).await })
+        .await?;
+    Ok(Stats {
+        service: crate::NAME,
+        version: crate::VERSION,
+        queue,
+        library,
+        schedules: crate::scheduler::schedules(pool).await?,
+    })
+}
+
+async fn library(pool: &PgPool) -> sqlx::Result<LibraryStats> {
     // One file can play multiple episodes. Count it only once in the inventory.
-    let library = sqlx::query_as(
+    sqlx::query_as(
         "SELECT (SELECT count(*) FROM libraries WHERE removed_at IS NULL) AS libraries,
                 count(*) AS files,
                 count(*) FILTER (WHERE class='primary' AND linked.file_id IS NOT NULL) AS identified,
@@ -53,14 +71,7 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
          WHERE f.status <> 'missing'",
     )
     .fetch_one(pool)
-    .await?;
-    Ok(Stats {
-        service: crate::NAME,
-        version: crate::VERSION,
-        queue,
-        library,
-        schedules: crate::scheduler::schedules(pool).await?,
-    })
+    .await
 }
 
 impl Stats {

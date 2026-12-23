@@ -374,7 +374,9 @@ async fn albums_with_covers<'a>(
         tracks.map(|track| (track.album, track.file_id)).unzip();
     let ids = sqlx::query_scalar(
         "SELECT DISTINCT x.album FROM unnest($1::uuid[], $2::uuid[]) x(album, file_id)
-         JOIN library_files f ON f.id = x.file_id
+         -- OFFSET 0 looks each file up by its ID instead of reading every file.
+         CROSS JOIN LATERAL (SELECT id, path, library_path_id FROM library_files
+             WHERE id = x.file_id OFFSET 0) f
          CROSS JOIN LATERAL (SELECT regexp_replace(f.path, '[^/]*$', '') AS dir) p
          WHERE EXISTS (SELECT FROM entities_details d WHERE d.entity_id = x.album
                        AND d.key IN ('artwork_cover', 'artwork_poster', 'artwork_portrait') AND d.value <> '')

@@ -827,7 +827,8 @@ impl Page {
         let (_, words) = search_words(pool, &f.q).await?;
 
         let mut sql = QueryBuilder::new(
-            "SELECT s.id,s.duration_ms FROM (SELECT b.id,b.duration_ms,b.parent_id,b.search_terms,
+            "SELECT s.id,s.duration_ms FROM (SELECT b.* FROM (
+                SELECT b.id,b.duration_ms,b.parent_id,b.search_terms,
                 row_number() OVER (ORDER BY ",
         );
         match sort {
@@ -874,18 +875,38 @@ impl Page {
                 .push_bind(scores)
                 .push("::real[]) AS sound(id,score) ON sound.id=b.id");
         }
-        sql.push(" WHERE b.available AND b.kind='track' AND b.library_id=ANY(")
-            .push_bind(libs.to_vec())
-            .push(") AND b.id<>ALL(")
-            .push_bind(f.copies.hidden().to_vec())
-            .push(
-                ") AND EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
+        let shunned = sonic::taste::shunned(pool, user).await?;
+        let most = i64::from(rules.limit.unwrap_or(DEFAULT_SONGS));
+        let scope = |sql: &mut QueryBuilder<Postgres>| {
+            sql.push(" WHERE b.available AND b.kind='track' AND b.library_id=ANY(")
+                .push_bind(libs.to_vec())
+                .push(") AND b.id<>ALL(")
+                .push_bind(f.copies.hidden().to_vec())
+                .push(") AND b.id<>ALL(")
+                .push_bind(shunned.clone())
+                .push(")");
+        };
+        let playable = |sql: &mut QueryBuilder<Postgres>| {
+            sql.push(
+                " EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
                    WHERE s.entity_id=b.id AND f.status='ok') AND NOT ",
             );
-        in_list(&mut sql, user, "disliked");
-        sql.push(" AND b.id<>ALL(")
-            .push_bind(sonic::taste::shunned(pool, user).await?)
-            .push(")");
+            in_list(sql, user, "disliked");
+        };
+        scope(&mut sql);
+        if sort == SmartSort::Added && rules.rules.is_empty() {
+            // Sort only the songs of the hours that can reach the list.
+            sql.push(
+                " AND b.added_at>=coalesce((SELECT date_trunc('hour',min(q.added_at)) FROM (
+                    SELECT b.added_at FROM entities b",
+            );
+            scope(&mut sql);
+            sql.push(" AND");
+            playable(&mut sql);
+            sql.push(" ORDER BY b.added_at DESC LIMIT ")
+                .push_bind(most)
+                .push(") q),'-infinity')");
+        }
         if !rules.rules.is_empty() {
             sql.push(" AND (");
             for (i, (rule, found)) in rules.rules.iter().zip(found).enumerate() {
@@ -900,9 +921,10 @@ impl Page {
             }
             sql.push(")");
         }
-        sql.push(" ORDER BY place LIMIT ")
-            .push_bind(i64::from(rules.limit.unwrap_or(DEFAULT_SONGS)))
-            .push(") s");
+        // OFFSET 0 sorts first. Then each song is checked until the list is full.
+        sql.push(" ORDER BY place OFFSET 0) b WHERE");
+        playable(&mut sql);
+        sql.push(" LIMIT ").push_bind(most).push(") s");
         if !words.is_empty() {
             sql.push(" WHERE ");
             song_words(&mut sql, "s", words);

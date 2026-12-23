@@ -60,13 +60,13 @@ async fn top_genre(
     libs: &[Uuid],
     hidden: &[Uuid],
 ) -> sqlx::Result<Option<(String, i64)>> {
-    static KEPT: LazyLock<kept::Kept<(Vec<Uuid>, usize), Option<(String, i64)>>> =
+    static KEPT: LazyLock<crate::kept::Kept<Vec<Uuid>, Option<(String, i64)>>> =
         LazyLock::new(Default::default);
     let mut libs = libs.to_vec();
     libs.sort_unstable();
     let hidden = hidden.to_vec();
     let pool = pool.clone();
-    KEPT.get((libs.clone(), hidden.len()), async move {
+    KEPT.get(libs.clone(), async move {
         sqlx::query_as(
             "SELECT g.value,count(DISTINCT b.id) n FROM entities b
              JOIN entities_details g ON g.entity_id=b.id AND g.key='genre'

@@ -124,14 +124,14 @@ async fn recent_artists(
     limit: i64,
 ) -> sqlx::Result<(i64, Vec<Uuid>)> {
     // Every album has a say in the order, so the whole list is kept for a while.
-    static KEPT: LazyLock<kept::Kept<(Vec<Uuid>, usize), Arc<Vec<Uuid>>>> =
+    static KEPT: LazyLock<crate::kept::Kept<Vec<Uuid>, Arc<Vec<Uuid>>>> =
         LazyLock::new(Default::default);
     let mut libs = libs.to_vec();
     libs.sort_unstable();
     let hidden = hidden.to_vec();
     let pool = pool.clone();
     let ids = KEPT
-        .get((libs.clone(), hidden.len()), async move {
+        .get(libs.clone(), async move {
             sqlx::query_scalar(
                 "WITH arrived AS MATERIALIZED (
                     SELECT parent_id AS id,max(added_at) AS at FROM entities

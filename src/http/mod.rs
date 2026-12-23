@@ -161,7 +161,7 @@ async fn limit_changes(limit: Duration, request: Request, next: Next) -> Respons
         .any(|path| request.uri().path().starts_with(path));
     let answer = tokio::time::timeout(limit, next.run(request)).await;
     if edits {
-        client::kept::forget();
+        crate::kept::forget();
     }
     match answer {
         Ok(response) => response,

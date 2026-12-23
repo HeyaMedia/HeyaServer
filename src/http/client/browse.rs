@@ -1208,13 +1208,13 @@ async fn catalog_totals(
     libs: &[Uuid],
     copies: &copies::Copies,
 ) -> sqlx::Result<Vec<(String, i64)>> {
-    static KEPT: LazyLock<kept::Kept<(Vec<Uuid>, usize), Vec<(String, i64)>>> =
+    static KEPT: LazyLock<crate::kept::Kept<Vec<Uuid>, Vec<(String, i64)>>> =
         LazyLock::new(Default::default);
     let mut libs = libs.to_vec();
     libs.sort_unstable();
     let hidden = copies.hidden().to_vec();
     let pool = pool.clone();
-    KEPT.get((libs.clone(), hidden.len()), async move {
+    KEPT.get(libs.clone(), async move {
         read_totals(&pool, &libs, &hidden).await
     })
     .await
@@ -1801,7 +1801,7 @@ async fn library_options(
     libs: &[Uuid],
     kinds: &[&'static str],
 ) -> Result<Options, ApiError> {
-    static KEPT: LazyLock<kept::Kept<(Uuid, Vec<Uuid>, Vec<&'static str>), Options>> =
+    static KEPT: LazyLock<crate::kept::Kept<(Uuid, Vec<Uuid>, Vec<&'static str>), Options>> =
         LazyLock::new(Default::default);
     let mut libs = libs.to_vec();
     libs.sort_unstable();

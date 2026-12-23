@@ -15,7 +15,7 @@ use std::{
 const SLOW: Duration = Duration::from_millis(50);
 const FRESH: Duration = Duration::from_secs(30);
 /// Nobody asked for this long: count again before answering.
-const OLD: Duration = Duration::from_secs(1800);
+const OLD: Duration = Duration::from_secs(12 * 3600);
 const MOST: usize = 256;
 
 static EDITS: AtomicU64 = AtomicU64::new(0);
@@ -32,7 +32,7 @@ struct Entry<V> {
     refreshing: bool,
 }
 
-pub(super) struct Kept<K, V>(Mutex<HashMap<K, Entry<V>>>);
+pub(crate) struct Kept<K, V>(Mutex<HashMap<K, Entry<V>>>);
 
 impl<K, V> Default for Kept<K, V> {
     fn default() -> Self {
@@ -49,7 +49,7 @@ where
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) async fn get<E, F>(&'static self, key: K, load: F) -> Result<V, E>
+    pub(crate) async fn get<E, F>(&'static self, key: K, load: F) -> Result<V, E>
     where
         E: Send + 'static,
         F: Future<Output = Result<V, E>> + Send + 'static,
