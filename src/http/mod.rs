@@ -33,7 +33,6 @@ use axum::{
     routing::get,
 };
 use sqlx::PgPool;
-use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 
 use crate::stats::{self, Stats};
@@ -87,10 +86,9 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(upcoming::routes())
         .merge(collections::routes())
         .merge(people::routes())
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(10),
-        ))
+        .layer(middleware::from_fn(|request: Request, next: Next| {
+            limit_changes(Duration::from_secs(10), request, next)
+        }))
         .merge(playback::routes())
         .finish_api_with(&mut spec, |mut api| {
             openapi::document_extractor_errors(api.inner_mut());
@@ -145,11 +143,23 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
             .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "route_not_found") }),
     };
     router
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(55),
-        ))
+        .layer(middleware::from_fn(|request: Request, next: Next| {
+            limit_changes(Duration::from_secs(55), request, next)
+        }))
         .layer(middleware::from_fn(access_log))
+}
+
+/// Loading data has no time limit: the log names slow queries, and a late answer
+/// is better than none. Only requests that change something are cut off.
+async fn limit_changes(limit: Duration, request: Request, next: Next) -> Response {
+    let reads = request.method().is_safe() || request.uri().path() == "/v1/browse/resolve";
+    if reads {
+        return next.run(request).await;
+    }
+    match tokio::time::timeout(limit, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => axum::response::IntoResponse::into_response(StatusCode::REQUEST_TIMEOUT),
+    }
 }
 
 async fn statistics(State(pool): State<PgPool>) -> Result<Json<Stats>, ApiError> {

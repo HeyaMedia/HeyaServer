@@ -654,9 +654,6 @@ impl SmartRules {
         matching(&mut sql, true);
         sql.push(") SELECT id,hit FROM found ORDER BY place");
         let mut tx = filters::transaction(pool).await?;
-        sqlx::query("SET LOCAL statement_timeout='10s'")
-            .execute(&mut *tx)
-            .await?;
         let rows: Vec<(Uuid, bool)> = sql.build_query_as().fetch_all(&mut *tx).await?;
         tx.commit().await?;
         let hits: HashSet<Uuid> = rows
@@ -912,9 +909,6 @@ impl Page {
         }
         sql.push(" ORDER BY s.place");
         let mut tx = pool.begin().await?;
-        sqlx::query("SET LOCAL statement_timeout='10s'")
-            .execute(&mut *tx)
-            .await?;
         let songs: Vec<(Uuid, Option<i64>)> = sql.build_query_as().fetch_all(&mut *tx).await?;
         tx.commit().await?;
 

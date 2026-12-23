@@ -175,9 +175,6 @@ async fn scores(
     filters: &Features,
     query: Option<sonic::text::Query>,
 ) -> Result<Vec<(Uuid, f32)>, ApiError> {
-    sqlx::query("SET LOCAL statement_timeout = '5s'")
-        .execute(&mut *conn)
-        .await?;
     // Explicit filters require measured scores, including the voice score for instrumentals.
     let mut tags = filters.tags.clone();
     tags.sort_unstable();
