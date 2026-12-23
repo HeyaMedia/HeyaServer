@@ -33,7 +33,10 @@ const PATIENCE: Duration = Duration::from_secs(15);
 const CREDITS: i64 = 8;
 const RESULTS: i64 = 20;
 /// Names checked side by side.
-const AT_ONCE: usize = 2;
+const AT_ONCE: usize = 8;
+/// Names searched ahead for one run, and searches at the same time.
+const AHEAD: usize = 400;
+const SEARCHES: usize = 64;
 /// The longest wait before a name that found nothing is checked again.
 const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long the answer to one name search is used again.
@@ -89,6 +92,33 @@ async fn named(client: &Client, name: &str) -> Result<Vec<Option<Uuid>>> {
     known.retain(|_, (at, _)| at.elapsed() < KNOWN);
     known.insert(key, (Instant::now(), found.clone()));
     Ok(found)
+}
+
+/// Search the names that these credits can hold together, so that the checks
+/// find the answers instead of asking for one after another.
+async fn search_ahead(client: &Client, credits: impl Iterator<Item = &str>) {
+    let mut names = BTreeSet::new();
+    for credit in credits {
+        if names.len() >= AHEAD {
+            break;
+        }
+        names.insert(credit.trim().to_owned());
+        let parts = pieces(credit.trim());
+        // Neighbours can be one act, such as "Simon & Garfunkel".
+        for from in 0..parts.len() {
+            let mut name = String::new();
+            for part in parts.iter().skip(from).take(3) {
+                name.push_str(&part.name);
+                names.insert(name.clone());
+                name.push_str(&part.join);
+            }
+        }
+    }
+    stream::iter(names)
+        .map(|name| async move { named(client, &name).await.is_ok() })
+        .buffer_unordered(SEARCHES)
+        .count()
+        .await;
 }
 
 /// One artist of a matched library has this name. The ID is its MusicBrainz ID.
@@ -557,6 +587,9 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         .into_iter()
         .filter(|c| state.read.get(&c.id).is_none_or(|(until, _)| *until <= now))
         .collect();
+    let ahead = search_ahead(client, due.iter().map(|c| c.title.as_str()));
+    // What is not found by then is asked for one by one.
+    let _ = tokio::time::timeout(PATIENCE, ahead).await;
     let mut decisions = stream::iter(due)
         .take_while(|_| std::future::ready(now.elapsed() <= BUDGET))
         .map(|artist| async move {

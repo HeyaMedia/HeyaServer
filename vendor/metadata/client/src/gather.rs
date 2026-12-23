@@ -16,9 +16,9 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 
 /// How long the first question waits for others.
-const GATHER: Duration = Duration::from_millis(100);
+const GATHER: Duration = Duration::from_millis(250);
 /// Exchanges of one kind and documents that are under way at the same time.
-const EXCHANGES: usize = 3;
+const EXCHANGES: usize = 2;
 const LOADS: usize = 8;
 /// A record is taken from its document for this long before asking again
 /// where it is. The change feed says earlier when it changed.

@@ -27,7 +27,7 @@ The service publishes a queue limit for lookups that wait on providers and a lim
 
 Mark unattended work with `Client::background`. It leaves 10 queue places and 4 request slots for what a person asks for. When the queue has no place, its lookup is still answered from what the service holds. One that needs a new provider request records nothing and returns `Error::Service` with code `needs_place`. After a 429 from the service, background lookups are held for `Retry-After`, and `Client::take_refusal` reports the hold once. A service without published limits gets at most 4 lookups and 12 requests at once.
 
-A background client gathers its lookups, receipts, saved searches and record reads for 100 ms and sends them as one exchange. It reads records, links and bulk trees from [complete documents](../../docs/api.md#many-questions-at-once-whole-documents), each loaded once and held in memory. Call `keep_documents_in` at the start to keep them in a folder between restarts. `Client::changes` and `Client::completions` make it ask again for the records they name.
+A background client gathers its lookups, receipts, saved searches and record reads for 250 ms and sends them as one exchange. It reads records, links and bulk trees from [complete documents](../../docs/api.md#many-questions-at-once-whole-documents), each loaded once and held in memory. Call `keep_documents_in` at the start to keep them in a folder between restarts. `Client::changes` and `Client::completions` make it ask again for the records they name.
 
 ## Durable library requests
 
