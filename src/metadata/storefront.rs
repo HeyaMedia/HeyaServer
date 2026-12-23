@@ -1,7 +1,7 @@
 //! Recover exact music store links that are present only on the audio files.
 use heya_metadata_client::{
-    Client,
-    api::{Claims, Detail, Discovery, Link, LinkQuery, Record},
+    Client, Read,
+    api::{Claims, Detail, Discovery, Hit, Link, LinkQuery, Record, Search},
 };
 use sqlx::PgConnection;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -293,6 +293,17 @@ pub(super) async fn album_fits(
     if ours.is_empty() {
         return Ok(Some(false));
     }
+    editions_hold(client, record, &ours, super::hierarchy::near, false).await
+}
+
+/// Whether one edition alone, or all of them together, hold our songs.
+async fn editions_hold(
+    client: &Client,
+    record: &Record,
+    ours: &[(String, Option<i64>)],
+    near: fn(i64, i64) -> bool,
+    in_one: bool,
+) -> anyhow::Result<Option<bool>> {
     let editions: Vec<Uuid> = match record.detail {
         Detail::Release(_) => vec![record.id],
         _ => listed(client, record.id, "release")
@@ -325,6 +336,9 @@ pub(super) async fn album_fits(
         if tracks.len() > ours.len() * 2 {
             continue;
         }
+        if in_one {
+            found.fill(false);
+        }
         let mut used = vec![false; tracks.len()];
         for ((title, length), found) in ours.iter().zip(&mut found) {
             let at = tracks.iter().enumerate().position(|(at, track)| {
@@ -332,7 +346,7 @@ pub(super) async fn album_fits(
                     && plain(&track.title) == plain(title)
                     && length
                         .zip(track.duration_ms)
-                        .is_some_and(|(a, b)| super::hierarchy::near(a, b as i64))
+                        .is_some_and(|(a, b)| near(a, b as i64))
             });
             if let Some(at) = at {
                 used[at] = true;
@@ -344,6 +358,99 @@ pub(super) async fn album_fits(
         }
     }
     Ok((!waiting).then_some(false))
+}
+
+/// Albums read for one title at most. With more, none can be told apart.
+const ALIKE: usize = 10;
+
+/// What the songs of an album say about the albums of its name.
+pub(super) enum ByTracks {
+    One(Uuid),
+    /// A record is still being fetched.
+    Waiting,
+    None,
+}
+
+// Stricter than for an album that its name or ID settles.
+fn same_length(ours: i64, theirs: i64) -> bool {
+    ours > 0 && theirs > 0 && ours.abs_diff(theirs) <= 5_000
+}
+
+/// The one album of our artist, under a reading of our title, that holds all
+/// our songs by title and length. The year does not count.
+pub(super) async fn album_by_tracks(
+    client: &Client,
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    wanted: &Discovery,
+    candidates: &[Hit],
+) -> anyhow::Result<ByTracks> {
+    let artist = wanted.hints.as_ref().and_then(|h| h.artist.as_deref());
+    let (Some(title), Some(artist), true) = (
+        wanted.query.as_deref(),
+        artist,
+        matches!(wanted.kind.as_str(), "release_group" | "release") && wanted.ids.is_empty(),
+    ) else {
+        return Ok(ByTracks::None);
+    };
+    let ours: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT title,duration_ms::bigint FROM entities
+         WHERE parent_id=$1 AND kind='track' AND available",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    if ours.is_empty() || ours.iter().any(|(_, length)| length.is_none()) {
+        return Ok(ByTracks::None);
+    }
+    let mut alike = std::collections::BTreeSet::new();
+    for reading in super::evidence::album_readings(title) {
+        let found = client
+            .search(&Search {
+                q: reading.to_owned(),
+                kind: Some(wanted.kind.clone()),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .await?;
+        alike.extend(
+            found
+                .iter()
+                .chain(candidates)
+                .filter(|hit| {
+                    hit.kind == wanted.kind
+                        && super::evidence::same_name(&wanted.kind, &hit.title, reading)
+                        && hit
+                            .artist
+                            .as_deref()
+                            .is_some_and(|credit| super::evidence::leads(artist, credit))
+                })
+                .filter_map(|hit| hit.id),
+        );
+    }
+    if alike.len() > ALIKE {
+        return Ok(ByTracks::None);
+    }
+    let mut fitting = Vec::new();
+    for album in alike {
+        let record = match client
+            .record(album, wanted.language.as_deref(), None)
+            .await?
+        {
+            Read::Found { value, .. } => value.record,
+            Read::Pending(_) => return Ok(ByTracks::Waiting),
+            _ => return Ok(ByTracks::None),
+        };
+        match editions_hold(client, &record, &ours, same_length, true).await? {
+            Some(true) => fitting.push(album),
+            Some(false) => {}
+            None => return Ok(ByTracks::Waiting),
+        }
+    }
+    Ok(match fitting.as_slice() {
+        [only] => ByTracks::One(*only),
+        _ => ByTracks::None,
+    })
 }
 
 /// Whether a record lists tracks and not one of our songs is among them, by

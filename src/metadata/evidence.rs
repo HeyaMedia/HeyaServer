@@ -177,11 +177,74 @@ fn credited(ours: &str, credit: &str) -> bool {
     }
     let mut names = credit.to_lowercase();
     for separator in [
-        ";", " & ", " and ", " x ", " vs. ", " vs ", " feat. ", " ft. ", " / ",
+        ";",
+        " & ",
+        " and ",
+        " x ",
+        " × ",
+        " + ",
+        " vs. ",
+        " vs ",
+        " feat. ",
+        " ft. ",
+        " featuring ",
+        " presents ",
+        " pres. ",
+        " / ",
     ] {
         names = names.replace(separator, ",");
     }
     name_key(credit) == ours || names.split(',').any(|name| name_key(name) == ours)
+}
+
+/// Whether our artist is one of the main names of a credit, not only a guest.
+pub(super) fn leads(ours: &str, credit: &str) -> bool {
+    let lower = credit.to_lowercase();
+    let guest = [" feat. ", " ft. ", " featuring ", "(feat", "(ft."]
+        .iter()
+        .filter_map(|marker| lower.find(marker))
+        .min();
+    credited(ours, guest.map_or(lower.as_str(), |at| &lower[..at]))
+}
+
+/// Readings of an album title, each of which its songs still have to prove: as
+/// it is, without the source tag of a rip, without an "ASOT123 Artist - "
+/// prefix and without notes in brackets.
+pub(super) fn album_readings(title: &str) -> Vec<&str> {
+    let mut readings = vec![title];
+    readings.extend(untagged(title));
+    readings.extend(after_episode(title));
+    let mut base = readings[readings.len() - 1];
+    while let Some(bare) = unbracketed(base) {
+        readings.push(bare);
+        base = bare;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    readings.retain(|reading| {
+        let key = album_key(reading);
+        !key.is_empty() && seen.insert(key)
+    });
+    readings
+}
+
+/// "ASOT123 Artist - Title" reads "Title".
+fn after_episode(title: &str) -> Option<&str> {
+    let (label, rest) = title.trim().split_at_checked(4)?;
+    if !label.eq_ignore_ascii_case("asot") {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    if tail.len() == rest.len() || !tail.starts_with(' ') {
+        return None;
+    }
+    tail.split_once(" - ").map(|(_, title)| title.trim())
+}
+
+fn unbracketed(title: &str) -> Option<&str> {
+    let inner = title.trim_end().strip_suffix([')', ']'])?;
+    let (head, _) = inner.rsplit_once(['(', '['])?;
+    Some(head.trim_end()).filter(|head| !head.is_empty())
 }
 
 pub(super) fn same_name(kind: &str, a: &str, b: &str) -> bool {

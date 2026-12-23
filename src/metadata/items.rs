@@ -1266,12 +1266,19 @@ async fn outcome(
                     _ => {}
                 }
             }
+            if result.error_code.is_none()
+                && told_by_songs(pool, client, job, &result.candidates, cache).await?
+            {
+                return Ok(());
+            }
             terminal(pool, job, "needs_review", result.error_code.as_deref()).await?;
         }
         LookupState::NoMatch => {
             if result.error_code.is_none() && tagged_id_only(pool, job).await? {
                 restart(pool, job, evidence::STORE_ID_GONE).await?;
-            } else {
+            } else if result.error_code.is_some()
+                || !told_by_songs(pool, client, job, &[], cache).await?
+            {
                 terminal(pool, job, "no_match", result.error_code.as_deref()).await?
             }
         }
@@ -1302,6 +1309,44 @@ async fn outcome(
         _ => work::failure(pool, job, "invalid_response", false).await?,
     }
     Ok(())
+}
+
+/// Bind an album that its name did not settle, when its songs name one record.
+/// True when the item needs no verdict yet.
+async fn told_by_songs(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    candidates: &[Hit],
+    cache: &mut hierarchy::EditionCache,
+) -> Result<bool> {
+    use super::storefront::ByTracks;
+    if job.provider.is_some() || job.document_key.is_some() || job.review_choice_key.is_some() {
+        return Ok(false);
+    }
+    let Some(wanted) =
+        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
+    else {
+        return Ok(false);
+    };
+    let found = super::storefront::album_by_tracks(client, pool, job.id, &wanted, candidates).await;
+    let waiting = match found {
+        Ok(ByTracks::One(album)) => {
+            snapshots::initial(pool, client, job, album, &wanted, cache).await?;
+            return Ok(true);
+        }
+        Ok(ByTracks::Waiting) => true,
+        Ok(ByTracks::None) => false,
+        Err(error) => match error.downcast_ref::<Error>() {
+            Some(error) => work::transient(error),
+            None => return Err(error),
+        },
+    };
+    if waiting && job.attempts < WAITS {
+        wait(pool, job).await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Whether an album or song was asked for by nothing but an ID from its file
