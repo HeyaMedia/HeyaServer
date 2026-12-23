@@ -1,15 +1,22 @@
 //! Server-owned shelves. Only hydrate the selected IDs and their ancestors.
 //! The client can navigate the entire library without downloading the index.
 
+// Few items have an edited year. Asking for the edit of each item would cost
+// more than the rest of a list of every song.
 macro_rules! effective_year {
     ($entity:literal) => {
         concat!(
-            "coalesce((SELECT CASE WHEN y.value ~ '^[1-9][0-9]{0,3}$' THEN y.value::integer END
+            "(CASE WHEN ",
+            $entity,
+            ".id IN (SELECT edited.entity_id FROM entity_overrides edited WHERE edited.key='year')
+             THEN coalesce((SELECT CASE WHEN y.value ~ '^[1-9][0-9]{0,3}$' THEN y.value::integer END
                        FROM entity_overrides y WHERE y.key='year' AND y.entity_id=",
             $entity,
             ".id),",
             $entity,
-            ".year)"
+            ".year) ELSE ",
+            $entity,
+            ".year END)"
         )
     };
 }
@@ -1492,8 +1499,18 @@ async fn facet_page(
         .push(label)
         .push(") AS label,");
     // Copies of one title count once, as the lists show them.
-    let (copies, shown) = f.copies.pairs();
-    sql.push("count(DISTINCT coalesce(copy.shown,b.id)) AS count FROM entities b")
+    let (mut copies, mut shown) = f.copies.pairs();
+    if join.is_empty() {
+        // One row for each item, so only copies and the titles in their place
+        // need a comparison. The rest are counted as they come.
+        let titles: std::collections::BTreeSet<Uuid> = shown.iter().copied().collect();
+        copies.extend(&titles);
+        shown.extend(&titles);
+        sql.push("count(*) FILTER (WHERE copy.shown IS NULL)+count(DISTINCT copy.shown)");
+    } else {
+        sql.push("count(DISTINCT coalesce(copy.shown,b.id))");
+    }
+    sql.push(" AS count FROM entities b")
         .push(join)
         .push(" LEFT JOIN unnest(")
         .push_bind(copies)
@@ -1656,6 +1673,13 @@ const SONG_ARTIST: &str = "(SELECT a.sort_title FROM entities album
     WHERE album.id=b.parent_id AND a.library_id=b.library_id)";
 
 // These keys match the subtitle and release columns in a track row.
+/// The year of a song in a query that joins its album as `song_album`.
+const SONG_YEAR: &str = concat!(
+    "coalesce(extract(year FROM song_album.release_date)::integer,",
+    effective_year!("song_album"),
+    ")"
+);
+
 fn song_sort(sort: &str) -> Option<&'static str> {
     match sort {
         "artist" => Some(SONG_ARTIST),
@@ -2131,17 +2155,26 @@ fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
 }
 
 fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genre: &str) {
-    sql.push(" AND EXISTS(SELECT FROM entities_details d
-        WHERE d.entity_id IN (b.id,b.parent_id,(SELECT album.parent_id FROM entities album WHERE album.id=b.parent_id))
-        AND d.key='genre' AND octet_length(d.value)<=2500 AND d.value=")
-        .push_bind(genre.to_owned())
-        .push(")");
+    // From the genre to its songs. Asking each song reads the whole library.
+    sql.push(
+        " AND b.id IN (WITH tagged AS (SELECT d.entity_id AS id FROM entities_details d
+            WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=",
+    )
+    .push_bind(genre.to_owned())
+    .push(
+        ") SELECT id FROM tagged
+          UNION SELECT s.id FROM tagged t JOIN entities s ON s.parent_id=t.id
+          UNION SELECT s.id FROM tagged t JOIN entities a ON a.parent_id=t.id
+              JOIN entities s ON s.parent_id=a.id)",
+    );
 }
 
 fn parent_filter(sql: &mut QueryBuilder<Postgres>, ids: Vec<Uuid>) {
-    sql.push(" AND (b.parent_id=ANY(").push_bind(ids.clone())
-        .push(") OR EXISTS(SELECT FROM entities p WHERE p.id=b.parent_id AND p.available AND p.parent_id=ANY(")
-        .push_bind(ids).push(")))");
+    sql.push(" AND b.parent_id IN (SELECT unnest(")
+        .push_bind(ids.clone())
+        .push(") UNION SELECT p.id FROM entities p WHERE p.available AND p.parent_id=ANY(")
+        .push_bind(ids)
+        .push("))");
 }
 
 type LibraryRows = (
@@ -2205,6 +2238,8 @@ impl Page {
         let sort_key = match (song_key, sort) {
             // A join, since a lookup for each of a few hundred thousand songs takes long.
             (Some(SONG_ARTIST), _) => "song_artist.sort_title",
+            (Some(_), "album") => "song_album.sort_title",
+            (Some(_), "year") => SONG_YEAR,
             (Some(key), _) => key,
             (_, "manual") if named.is_some() => "member.position",
             (_, "artist") if !saved && group == ["album"] => {
@@ -2338,10 +2373,12 @@ impl Page {
             sql.push(",b.parent_id,tr.disc_number AS disc,tr.track_number AS number");
         }
         sql.push(" FROM entities b");
+        if song_key.is_some() && matches!(sort, "artist" | "album" | "year") {
+            sql.push(" LEFT JOIN entities song_album ON song_album.id=b.parent_id");
+        }
         if sort_key == "song_artist.sort_title" {
             sql.push(
-                " LEFT JOIN entities song_album ON song_album.id=b.parent_id
-                LEFT JOIN entities song_artist ON song_artist.id=song_album.parent_id
+                " LEFT JOIN entities song_artist ON song_artist.id=song_album.parent_id
                     AND song_artist.kind='artist' AND song_artist.library_id=b.library_id",
             );
         }

@@ -726,12 +726,16 @@ fn condition(sql: &mut QueryBuilder<Postgres>, user: Uuid, rule: &SmartRule, fou
         SmartField::Length => between(sql, "(b.duration_ms/60000.0)", rule),
         SmartField::Genre => {
             sql.push(
-                "EXISTS (SELECT FROM entities_details d WHERE d.entity_id IN (b.id,b.parent_id,
-                    (SELECT album.parent_id FROM entities album WHERE album.id=b.parent_id))
-                 AND d.key='genre' AND octet_length(d.value)<=2500 AND lower(d.value)=lower(",
+                "b.id IN (WITH tagged AS (SELECT d.entity_id AS id FROM entities_details d
+                    WHERE d.key='genre' AND octet_length(d.value)<=2500 AND lower(d.value)=lower(",
             )
             .push_bind(rule.text.clone().unwrap_or_default().trim().to_owned())
-            .push("))");
+            .push(
+                ")) SELECT id FROM tagged
+                  UNION SELECT s.id FROM tagged t JOIN entities s ON s.parent_id=t.id
+                  UNION SELECT s.id FROM tagged t JOIN entities a ON a.parent_id=t.id
+                      JOIN entities s ON s.parent_id=a.id)",
+            );
         }
         SmartField::Text
         | SmartField::Describe
