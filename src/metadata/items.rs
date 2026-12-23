@@ -1322,15 +1322,17 @@ async fn tagged_id_only(pool: &PgPool, job: &Job) -> Result<bool> {
     Ok(evidence::load(&mut conn, job.id, job.language.as_deref())
         .await?
         .is_some_and(|wanted| {
-            matches!(wanted.kind.as_str(), "release" | "recording")
+            matches!(
+                wanted.kind.as_str(),
+                "release_group" | "release" | "recording"
+            )
                 && wanted.query.is_some()
                 && !wanted.ids.is_empty()
-                && wanted.ids.keys().all(|key| match key.as_str() {
-                    "apple" | "deezer" => true,
-                    // The service knows every recording that there is.
-                    "musicbrainz" => wanted.kind == "recording",
-                    _ => false,
-                })
+                // The service knows everything that MusicBrainz has.
+                && wanted
+                    .ids
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "apple" | "deezer" | "musicbrainz"))
         }))
 }
 

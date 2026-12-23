@@ -407,9 +407,9 @@ pub(super) async fn prepare(
         "SELECT DISTINCT ON (entity_id,key) entity_id,key,value
         FROM entities_details d WHERE entity_id=ANY($1) AND ordinal<$2
           AND key IN ('musicbrainz','musicbrainz_release','apple')
-          -- Nobody knows this ID of the song any more, so it rules nothing out.
+          -- Nobody knows this ID any more, so it rules nothing out.
           AND NOT (key='musicbrainz' AND EXISTS (SELECT FROM entity_metadata m
-              WHERE m.entity_id=d.entity_id AND m.kind='track' AND m.last_error=$3))
+              WHERE m.entity_id=d.entity_id AND m.last_error=$3))
         ORDER BY entity_id,key,ordinal",
     )
     .bind(ids)

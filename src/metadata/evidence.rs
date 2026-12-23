@@ -282,8 +282,9 @@ pub(super) async fn load(
     .bind(STORE_ID_GONE)
     .fetch_one(&mut *conn)
     .await?;
-    if store_id_gone && local.kind == "track" {
-        details.remove("musicbrainz");
+    // The tagged edition of an album can outlive the group that it was in.
+    if store_id_gone && details.remove("musicbrainz").is_none() {
+        details.remove("musicbrainz_release");
     }
     if !store_id_gone
         && matches!(local.kind.as_str(), "artist" | "album" | "track")

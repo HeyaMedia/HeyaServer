@@ -313,12 +313,12 @@ pub(super) async fn pass(
     };
     state.next = Some(now + PAUSE);
     state.down = false;
-    let until = now + BUDGET;
-    whole(pool, client, state, cache, until).await?;
-    foreign::pass(pool, client, state, until).await?;
-    // It has few albums to read, so it goes before the longer checks.
-    unmatched::pass(pool, client, state, cache, until).await?;
-    split::pass(pool, client, state, cache, until).await?;
+    // Each check has its own time, so a long one cannot starve the others.
+    let until = || Instant::now() + BUDGET;
+    whole(pool, client, state, cache, until()).await?;
+    foreign::pass(pool, client, state, until()).await?;
+    unmatched::pass(pool, client, state, cache, until()).await?;
+    split::pass(pool, client, state, cache, until()).await?;
     // A service that fails reads gets the full pause.
     if state.down {
         state.next = Some(Instant::now() + PAUSE);
