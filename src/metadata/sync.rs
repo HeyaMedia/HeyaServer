@@ -25,6 +25,7 @@ pub struct Report {
 #[derive(Default)]
 pub(super) struct Consumer {
     editions: hierarchy::EditionCache,
+    finished_editions: hierarchy::EditionCache,
     refresh_editions: hierarchy::EditionCache,
     /// Fingerprint work scans the unmatched tracks, so it runs less often.
     next_fingerprints: Option<std::time::Instant>,
@@ -40,6 +41,7 @@ pub(super) struct Consumer {
 impl Consumer {
     fn invalidate(&mut self) {
         self.editions.invalidate();
+        self.finished_editions.invalidate();
         self.refresh_editions.invalidate();
         self.track_lists.clear();
     }
@@ -212,10 +214,11 @@ async fn completions(
     pool: &PgPool,
     client: &Client,
     force: bool,
-    state: &mut Consumer,
+    due: &mut Option<std::time::Instant>,
+    cache: &mut hierarchy::EditionCache,
 ) -> Result<usize> {
     let now = std::time::Instant::now();
-    if !force && state.next_completions.is_some_and(|next| next > now) {
+    if !force && due.is_some_and(|next| next > now) {
         return Ok(0);
     }
     let pending: i64 = sqlx::query_scalar(
@@ -231,7 +234,7 @@ async fn completions(
     // The service has many readers. They should not all come at once.
     let pause = if pending >= 20 { 5_000 } else { 30_000 };
     let spread = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * pause / 2_560;
-    state.next_completions = Some(now + Duration::from_millis(pause + spread));
+    *due = Some(now + Duration::from_millis(pause + spread));
     let mut feed = Feed::load(pool, "completed").await?;
     if feed.stream.is_none() {
         completion_reset(pool, client, &mut feed).await?;
@@ -263,7 +266,7 @@ async fn completions(
         if let Err(error) = client.preload(&ids, None, true).await {
             tracing::debug!(%error, "could not read finished records ahead");
         }
-        count += items::completed(pool, client, &results, &mut state.editions).await?;
+        count += items::completed(pool, client, &results, cache).await?;
         let mut tx = pool.begin().await?;
         feed.advance(&mut tx, page.stream_id, page.next, page.head)
             .await?;
@@ -290,11 +293,20 @@ pub(super) async fn tick(
     };
     let started = std::time::Instant::now();
     let catalog = changes(pool, client, force, state).await;
-    let completed = completions(pool, client, force, state).await;
     let consumed = started.elapsed();
-    // Pending lookups and bound records have disjoint states. Keep both
-    // moving under the same consumer lock and retain the per-row xmin guard.
-    let (submission, refresh) = tokio::join!(
+    // A pass that is cut off goes on in a later tick.
+    const TURN: Duration = Duration::from_secs(20);
+    // Finished and new lookups and bound records have disjoint states. Keep
+    // all moving under the same consumer lock and retain the per-row xmin
+    // guard. One slow document then holds up only what needs it.
+    let (completed, submission, refresh, extras) = tokio::join!(
+        completions(
+            pool,
+            client,
+            force,
+            &mut state.next_completions,
+            &mut state.finished_editions
+        ),
         async {
             let lists = &state.track_lists;
             let done = items::submit(pool, client, &mut state.editions, lists).await;
@@ -303,6 +315,12 @@ pub(super) async fn tick(
         async {
             let done = snapshots::refresh(pool, client, &mut state.refresh_editions).await;
             (done, started.elapsed())
+        },
+        async {
+            let lists = episodes::pass(pool, client, &mut state.episode_lists);
+            tokio::time::timeout(TURN, lists).await.unwrap_or(Ok(()))?;
+            let credits = music_credits::pass(pool, client, &mut state.music_credits);
+            tokio::time::timeout(TURN, credits).await.unwrap_or(Ok(()))
         },
     );
     let ((submission, submit_end), (refresh, refresh_end)) = (submission, refresh);
@@ -322,14 +340,7 @@ pub(super) async fn tick(
         joint_artists::pass(pool, client, &mut state.joint_artists).await?;
         wrong_artists::pass(pool, client, &mut state.wrong_artists, &mut state.editions).await?;
     }
-    // Matching waits for these. A pass that is cut off goes on in a later tick.
-    const TURN: Duration = Duration::from_secs(20);
-    let lists = episodes::pass(pool, client, &mut state.episode_lists);
-    tokio::time::timeout(TURN, lists).await.unwrap_or(Ok(()))?;
-    let credits = music_credits::pass(pool, client, &mut state.music_credits);
-    tokio::time::timeout(TURN, credits)
-        .await
-        .unwrap_or(Ok(()))?;
+    extras?;
     // Where a slow pass spent its time.
     if started.elapsed() >= Duration::from_secs(10) {
         tracing::info!(

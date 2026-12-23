@@ -162,7 +162,9 @@ pub(super) async fn change(tx: &mut Tx<'_>, changes: &[Change]) -> Result<usize>
                 .as_str()
                 .and_then(|s| Uuid::parse_str(s).ok())
                 == Some(id)
-            && doc["record"]["language"].as_str() == Some(event.language.as_str())
+            // "und" stands for every language, and the revision counts for all.
+            && (event.language == "und"
+                || doc["record"]["language"].as_str() == Some(event.language.as_str()))
         {
             current.push(key);
         }
