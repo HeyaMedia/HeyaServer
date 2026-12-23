@@ -826,12 +826,15 @@ pub(super) async fn submit(
     // songs when these run low, since settled albums are what feeds them.
     let feed = waiting.len() < LISTED_BATCH as usize;
     let songs_done = AtomicBool::new(false);
+    let parents_done = AtomicBool::new(false);
     let (looked_up, listed) = tokio::join!(
         async {
             let mut due = due;
             loop {
                 let none = due.is_empty();
-                run(due).await?;
+                let done = run(due).await;
+                parents_done.store(true, Ordering::Relaxed);
+                done?;
                 let refused = stop.load(Ordering::Relaxed) || full.load(Ordering::Relaxed);
                 if none || refused || !feed || songs_done.load(Ordering::Relaxed) {
                     return anyhow::Ok(());
@@ -841,10 +844,21 @@ pub(super) async fn submit(
         },
         async {
             let done = async {
-                let (count, mut rest) = from_lists(pool, client, cache, lists, waiting).await?;
-                finished.fetch_add(count, Ordering::Relaxed);
-                rest.truncate(songs as usize);
-                run(rest).await
+                let (mut waiting, mut songs) = (waiting, songs as usize);
+                loop {
+                    let (count, mut rest) = from_lists(pool, client, cache, lists, waiting).await?;
+                    finished.fetch_add(count, Ordering::Relaxed);
+                    rest.truncate(songs);
+                    songs -= rest.len();
+                    run(rest).await?;
+                    // One slow artist or album does not hold up the songs of
+                    // others. Those that stay queued are left to the next pass.
+                    if count == 0 || parents_done.load(Ordering::Relaxed) {
+                        return anyhow::Ok(());
+                    }
+                    waiting =
+                        Job::due_in_lane(pool, &["queued"], LISTED_BATCH, Lane::Track).await?;
+                }
             }
             .await;
             songs_done.store(true, Ordering::Relaxed);
