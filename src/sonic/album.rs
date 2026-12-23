@@ -58,19 +58,32 @@ pub(super) fn integrated<'a>(histograms: impl IntoIterator<Item = &'a [i32]>) ->
     mean(mean(FLOOR)? - 10.0)
 }
 
+/// The file that a song plays.
+macro_rules! played {
+    ($song:literal) => {
+        concat!(
+            "SELECT f.id, f.content_stamp FROM entity_files s
+             JOIN library_files f ON f.id = s.file_id
+             WHERE s.entity_id = ",
+            $song,
+            ".id AND f.class = 'primary' AND f.status = 'ok'
+             ORDER BY s.part_number, f.id LIMIT 1"
+        )
+    };
+}
+
 /// The songs of an album and the file that each one plays.
 macro_rules! members {
     () => {
-        "SELECT t.parent_id AS album, f.id AS file_id, f.content_stamp AS stamp
-         FROM entities t JOIN libraries l ON l.id = t.library_id AND l.kind = 'music'
-             AND l.removed_at IS NULL
-         CROSS JOIN LATERAL (
-             SELECT f.id, f.content_stamp FROM entity_files s
-             JOIN library_files f ON f.id = s.file_id
-             WHERE s.entity_id = t.id AND f.class = 'primary' AND f.status = 'ok'
-             ORDER BY s.part_number, f.id LIMIT 1
-         ) f
-         WHERE t.kind = 'track' AND t.available AND t.parent_id IS NOT NULL"
+        concat!(
+            "SELECT t.parent_id AS album, f.id AS file_id, f.content_stamp AS stamp
+             FROM entities t JOIN libraries l ON l.id = t.library_id AND l.kind = 'music'
+                 AND l.removed_at IS NULL
+             CROSS JOIN LATERAL (",
+            played!("t"),
+            ") f
+             WHERE t.kind = 'track' AND t.available AND t.parent_id IS NOT NULL"
+        )
     };
 }
 
@@ -84,15 +97,15 @@ macro_rules! key {
 /// Albums whose songs are all measured and whose stored value is out of date.
 /// A song that cannot be measured does not hold its album back.
 macro_rules! stale {
-    ($narrow:literal) => {
+    ($narrow:expr) => {
         concat!(
-            "WITH m AS (",
-            members!(),
-            $narrow,
-            "), failed AS MATERIALIZED (
+            "WITH failed AS MATERIALIZED (
                 SELECT args->>'item_id' AS file_id FROM river_job
                 WHERE kind = 'track_loudness' AND state = 'discarded'
-            )
+            ), m AS (",
+            members!(),
+            $narrow,
+            ")
             SELECT a.id, ",
             key!(),
             ", array_agg(m.file_id) FROM m
@@ -105,6 +118,30 @@ macro_rules! stale {
                AND a.loudness_key IS DISTINCT FROM ",
             key!(),
             " LIMIT 500"
+        )
+    };
+}
+
+/// The albums that can be stale: a song is measured, and none still waits for
+/// it. Only their songs are read in full, which most albums of a library that
+/// is still being measured are spared.
+macro_rules! complete {
+    () => {
+        concat!(
+            " AND t.parent_id = ANY(ARRAY(
+                SELECT c.album FROM (
+                    SELECT DISTINCT x.parent_id AS album FROM sonic_analysis p
+                    JOIN entity_files s ON s.file_id = p.file_id
+                    JOIN entities x ON x.id = s.entity_id AND x.kind = 'track'
+                    WHERE p.loudness_blocks IS NOT NULL
+                ) c
+                WHERE NOT EXISTS (SELECT FROM entities o CROSS JOIN LATERAL (",
+            played!("o"),
+            ") g
+                    WHERE o.parent_id = c.album AND o.kind = 'track' AND o.available
+                      AND NOT EXISTS (SELECT FROM sonic_analysis q
+                          WHERE q.file_id = g.id AND q.loudness_blocks IS NOT NULL)
+                      AND g.id::text NOT IN (SELECT file_id FROM failed))))"
         )
     };
 }
@@ -136,7 +173,7 @@ async fn store(pool: &PgPool, (album, key, files): Stale) -> Result<()> {
 
 /// Bring albums up to date from the stored song measurements. Reads no media.
 pub(crate) async fn sweep(pool: &PgPool) -> Result<usize> {
-    let albums: Vec<Stale> = sqlx::query_as(stale!("")).fetch_all(pool).await?;
+    let albums: Vec<Stale> = sqlx::query_as(stale!(complete!())).fetch_all(pool).await?;
     let count = albums.len();
     for album in albums {
         store(pool, album).await?;

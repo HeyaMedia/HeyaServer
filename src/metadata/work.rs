@@ -73,7 +73,8 @@ impl Job {
         }
         let filter = match lane {
             Lane::Any => "true",
-            Lane::Track => "EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind='track')",
+            // The track lane has its own join below.
+            Lane::Track => "true",
             Lane::Parent => "EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind<>'track')",
             Lane::Receipt => "m.refresh_request_key IS NOT NULL",
             Lane::Update => "m.refresh_request_key IS NULL AND m.document_key IS NOT NULL",
@@ -85,28 +86,30 @@ impl Job {
                 AND EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind NOT IN ('season','episode'))",
         };
         // Start with due metadata rows before checking which libraries allow lookups.
-        let due = format!("FROM entity_metadata m
-            WHERE m.match_state=ANY($1) AND m.next_retry_at<=now()
-              AND ({filter})
+        let due = "m.match_state=ANY($1) AND m.next_retry_at<=now()
               AND (m.match_state<>'queued' OR NOT EXISTS (SELECT FROM entity_metadata cooldown
                 WHERE cooldown.match_state='queued' AND cooldown.last_error IN ('queue_full','lookup_rate_limited')
-                  AND cooldown.next_retry_at>now()))
-              AND (SELECT e.library_id FROM entities e WHERE e.id=m.entity_id AND e.available) = ANY(ARRAY(
+                  AND cooldown.next_retry_at>now()))";
+        let allowed = "ANY(ARRAY(
                 SELECT l.id FROM libraries l JOIN libraries_config cfg ON cfg.library_id=l.id
                   AND cfg.library_path_id IS NULL AND cfg.key='metadata_lookups' AND cfg.value='true'
-                WHERE l.removed_at IS NULL))");
+                WHERE l.removed_at IS NULL))";
         let fields = Self::FIELDS;
         let oldest = "ORDER BY m.next_retry_at,m.entity_id LIMIT";
         let sql = match lane {
             // Songs whose album is settled go first: its track list answers
             // most of them without a lookup. A few of the others go along, in
-            // case an album stays behind.
+            // case an album stays behind. Very many songs can be due, so each
+            // song and each album is looked up once.
             Lane::Track => format!(
-                "WITH waiting AS MATERIALIZED (SELECT m.entity_id,m.next_retry_at {due} {oldest} 50000),
-                marked AS MATERIALIZED (SELECT entity_id,next_retry_at,EXISTS (
-                    SELECT FROM entities item JOIN entity_metadata album
-                      ON album.entity_id=item.parent_id WHERE item.id=waiting.entity_id
-                        AND album.match_state IN ('queued','pending')) AS early FROM waiting),
+                "WITH waiting AS MATERIALIZED (
+                    SELECT m.entity_id,m.next_retry_at,e.parent_id FROM entity_metadata m
+                    JOIN entities e ON e.id=m.entity_id AND e.kind='track' AND e.available
+                    WHERE {due} AND e.library_id={allowed} {oldest} 50000),
+                marked AS MATERIALIZED (
+                    SELECT w.entity_id,w.next_retry_at,album.entity_id IS NOT NULL AS early
+                    FROM waiting w LEFT JOIN entity_metadata album
+                      ON album.entity_id=w.parent_id AND album.match_state IN ('queued','pending')),
                 taken AS (
                     (SELECT * FROM marked WHERE NOT early ORDER BY next_retry_at,entity_id LIMIT $2)
                     UNION ALL
@@ -114,7 +117,12 @@ impl Job {
                 SELECT {fields} FROM taken JOIN entity_metadata m USING (entity_id)
                 ORDER BY taken.early,taken.next_retry_at,m.entity_id LIMIT $2"
             ),
-            _ => format!("SELECT {fields} {due} {oldest} $2"),
+            _ => format!(
+                "SELECT {fields} FROM entity_metadata m
+                WHERE {due} AND ({filter})
+                  AND (SELECT e.library_id FROM entities e
+                       WHERE e.id=m.entity_id AND e.available) = {allowed} {oldest} $2"
+            ),
         };
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(states)

@@ -291,19 +291,7 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
         }
         entry.pace();
     }
-    // Start from due requests like Job::due. The count needs no ordering and
-    // should never probe metadata for every title in a library.
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM (
-            SELECT m.entity_id FROM entity_metadata m
-            WHERE m.next_retry_at<=now() AND m.match_state IN ('queued','pending','ready')
-              AND (SELECT e.library_id FROM entities e WHERE e.id=m.entity_id AND e.available) = ANY(ARRAY(
-                SELECT l.id FROM libraries l JOIN libraries_config c ON c.library_id=l.id
-                  AND c.library_path_id IS NULL AND c.key='metadata_lookups' AND c.value='true'
-                WHERE l.removed_at IS NULL))
-            LIMIT 10001
-        ) work",
-    ).fetch_one(conn).await?;
+    let pending = waiting_lookups(conn).await?;
     if pending > 0 {
         let mut entry = Entry {
             pending: Some(pending),
@@ -379,6 +367,37 @@ fn pace(key: (Option<Uuid>, &'static str), done: i64, left: i64) -> (Option<i64>
         Some((left.max(0) as f64 / per_second).round() as i64),
         Some((per_second * 60.0).round() as i64),
     )
+}
+
+static LOOKUPS: Mutex<Option<(Instant, Duration, i64)>> = Mutex::new(None);
+
+/// The titles that wait for their metadata, up to one more than the page shows.
+async fn waiting_lookups(conn: &mut PgConnection) -> sqlx::Result<i64> {
+    // Every admin connection samples activity. Spend at most one part in a
+    // hundred of the time on this count, so a long queue is counted less often.
+    if let Some((at, took, count)) = *LOOKUPS.lock().unwrap()
+        && at.elapsed() < took * 100
+    {
+        return Ok(count);
+    }
+    let start = Instant::now();
+    // Start from due requests like Job::due. The count needs no ordering and
+    // should never probe metadata for every title in a library.
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (
+            SELECT m.entity_id FROM entity_metadata m
+            WHERE m.next_retry_at<=now() AND m.match_state IN ('queued','pending','ready')
+              AND (SELECT e.library_id FROM entities e WHERE e.id=m.entity_id AND e.available) = ANY(ARRAY(
+                SELECT l.id FROM libraries l JOIN libraries_config c ON c.library_id=l.id
+                  AND c.library_path_id IS NULL AND c.key='metadata_lookups' AND c.value='true'
+                WHERE l.removed_at IS NULL))
+            LIMIT 10001
+        ) work",
+    )
+    .fetch_one(conn)
+    .await?;
+    *LOOKUPS.lock().unwrap() = Some((Instant::now(), start.elapsed(), count));
+    Ok(count)
 }
 
 /// Media inspection progress of one library. Sidecars and artwork need no

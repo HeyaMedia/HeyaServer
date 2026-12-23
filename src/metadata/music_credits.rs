@@ -195,10 +195,17 @@ async fn save(
         .collect();
     let people: Vec<String> = people.iter().map(Uuid::to_string).collect();
     let artists: HashMap<Uuid, Uuid> = sqlx::query_as::<_, (String, Uuid)>(
-        "SELECT lower(d.value),a.id FROM entities e
-         JOIN music_artists a ON a.id=e.id
-         JOIN entities_details d ON d.entity_id=e.id AND d.key='musicbrainz'
-         WHERE e.library_id=$1 AND e.kind='artist' AND e.available AND lower(d.value)=ANY($2)",
+        // Find the few IDs first, then each artist by its key: the planner
+        // would otherwise read every artist of the library.
+        "WITH found AS MATERIALIZED (
+             SELECT entity_id,lower(value) AS mbid FROM entities_details
+             WHERE key='musicbrainz' AND lower(value)=ANY($2)
+         )
+         SELECT f.mbid,a.id FROM found f CROSS JOIN LATERAL (
+             SELECT a.id FROM entities e JOIN music_artists a ON a.id=e.id
+             WHERE e.id=f.entity_id AND e.library_id=$1 AND e.kind='artist' AND e.available
+             OFFSET 0
+         ) a",
     )
     .bind(album.library_id)
     .bind(&people)
