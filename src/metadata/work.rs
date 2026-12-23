@@ -306,7 +306,10 @@ where
             .and_then(|error| error.as_database_error())
             .and_then(|error| error.code())
             .is_some_and(|code| matches!(code.as_ref(), "23505" | "40001" | "40P01"));
-        if collided {
+        // Nor does one answer that did not come stop the matching of the rest.
+        let unanswered = matches!(error.downcast_ref::<Error>(),
+            Some(Error::Service { code, .. }) if code == "request_timeout");
+        if collided || unanswered {
             tracing::warn!(%error, "metadata job will be retried");
         } else if failed.is_ok() {
             failed = Err(error);

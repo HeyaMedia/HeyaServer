@@ -623,7 +623,9 @@ pub(super) async fn fetch(
             }
             Ok(Read::Unchanged { .. }) if tag.is_some() => {
                 let edition: Edition = serde_json::from_value(saved.clone())?;
-                let children = hierarchy::prepare(pool, client, job.id, &edition, cache).await?;
+                let Some(children) = children(pool, client, job, &edition, cache).await? else {
+                    return Ok(());
+                };
                 let mut tx = pool.begin().await?;
                 if job.lock(&mut tx).await? {
                     hierarchy::apply(&mut tx, children).await?;
@@ -1049,6 +1051,30 @@ async fn open(
     }
 }
 
+/// The children of a record. None when the service could not answer for this
+/// item: it waits for its next turn, and the others go on.
+async fn children(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    edition: &Edition,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<Option<hierarchy::Prepared>> {
+    let error = match hierarchy::prepare(pool, client, job.id, edition, cache).await {
+        Ok(children) => return Ok(Some(children)),
+        Err(error) => error,
+    };
+    let Some(remote) = error
+        .downcast_ref::<Error>()
+        .filter(|remote| work::transient(remote))
+    else {
+        return Err(error);
+    };
+    tracing::warn!(item=%job.id, title=%edition.record.title, %error, "could not read a record's children");
+    work::failure(pool, job, work::code(remote), true).await?;
+    Ok(None)
+}
+
 async fn publish(
     pool: &PgPool,
     client: &Client,
@@ -1178,7 +1204,10 @@ async fn publish(
     };
     let children = match prepared {
         Some(children) => children,
-        None => hierarchy::prepare(pool, client, job.id, &edition, cache).await?,
+        None => match children(pool, client, job, &edition, cache).await? {
+            Some(children) => children,
+            None => return Ok(()),
+        },
     };
     // A wrong release ID in the tags: none of our songs is on the record.
     if job.document_key.is_none() && job.review_choice_key.is_none() && children.tracks_differ() {
