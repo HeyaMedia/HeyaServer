@@ -27,7 +27,8 @@ season_scope AS (
         PARTITION BY root ORDER BY done DESC,updated_at DESC NULLS LAST,season DESC,number DESC,id DESC
     ) AS after_latest, bool_or(done) OVER (PARTITION BY root) AS has_finished
     FROM ordered_members m
-), episode_summary AS (
+), episode_summary AS MATERIALIZED (
+    -- Without this, the planner computes every summary again for each episode.
     SELECT root, count(*) AS total, count(*) FILTER (WHERE done) AS watched,
            count(*) FILTER (WHERE NOT done AND ms>0) AS started,
            avg(CASE WHEN done THEN 1.0::float8 WHEN duration>0 THEN least(1.0,ms::float8/duration)
