@@ -2,6 +2,7 @@
 use std::{
     collections::HashMap,
     path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -29,10 +30,14 @@ pub(crate) mod identify;
 pub(crate) const DEFAULT_LIMIT: u32 = 250;
 pub(crate) const MAX_LIMIT: u32 = 1000;
 const BATCH: i64 = 64;
-const PARALLEL_INSPECTIONS: usize = 3;
+const PARALLEL_INSPECTIONS: usize = 6;
+/// Sessions of the pool that inspections leave to others.
+const SPARE_SESSIONS: u32 = 8;
 const ATTEMPTS: i32 = 4;
 const BUSY_DELAY: Duration = Duration::from_secs(2);
 const PROCESS_WINDOW: Duration = Duration::from_secs(8);
+/// One job goes on this long, since a snoozed job waits for the scheduler.
+const JOB_WINDOW: Duration = Duration::from_secs(60);
 const SHARED_PROBES: usize = 512;
 
 /// Probe results by content stamp and extension. Hard links share one read, also
@@ -430,7 +435,7 @@ async fn apply(
 // Per-file probe locks are session scoped and shared with playback. Never
 // wait for another connection while holding the library guard. Duplicate
 // stamps use a single probe cache and CLI runs keep their exact budget.
-fn spare_sessions(
+async fn spare_sessions(
     pool: Option<&PgPool>,
     work: &[Pending],
 ) -> Vec<sqlx::pool::PoolConnection<Postgres>> {
@@ -441,10 +446,14 @@ fn spare_sessions(
         return spare;
     }
     for _ in 1..work.len().min(PARALLEL_INSPECTIONS) {
-        if pool.num_idle() <= 2 {
+        if pool.num_idle() <= 2
+            && pool.size() + SPARE_SESSIONS >= pool.options().get_max_connections()
+        {
             break;
         }
-        let Some(session) = pool.try_acquire() else {
+        // Bounded, so that a full pool only narrows the work.
+        let wait = tokio::time::timeout(Duration::from_millis(200), pool.acquire());
+        let Ok(Ok(session)) = wait.await else {
             break;
         };
         spare.push(session);
@@ -487,55 +496,87 @@ async fn step(
         .map(|work| work.id)
         .collect();
     let cached = facts::load(conn, &ids).await?;
-    let mut spare = spare_sessions(scope.worker_pool, &work);
+    let mut spare = spare_sessions(scope.worker_pool, &work).await;
     let width = spare.len() + 1;
     let mut caches = vec![Probes::new(); width];
     std::mem::swap(&mut caches[0], seen);
     let mut results = Vec::with_capacity(work.len());
-    let mut bytes = 0;
     let started = Instant::now();
     let mut delay = None;
-    for group in work.chunks(width) {
-        for candidate in group {
-            let phase = if candidate.class == "sidecar" {
-                Phase::Reading
-            } else {
-                Phase::Inspecting
-            };
-            let update =
-                Progress::new(Task::LibraryProcess, Some(library.id), phase).at(&candidate.path);
-            progress::report(&mut *conn, update).await;
-        }
-        let mut extra: [Report; PARALLEL_INSPECTIONS - 1] = Default::default();
-        let sessions = std::iter::once(&mut *conn).chain(spare.iter_mut().map(|s| &mut **s));
-        let reports = std::iter::once(&mut *stats).chain(extra.iter_mut());
-        let mut pending = Vec::with_capacity(group.len());
-        for (((candidate, session), report), cache) in
-            group.iter().zip(sessions).zip(reports).zip(&mut caches)
-        {
-            pending.push(tokio::time::timeout(
-                Duration::from_secs(45),
-                process_file(
-                    session,
-                    &volume,
-                    library.kind,
-                    candidate,
-                    &hints,
-                    cached.get(&candidate.id).map(|facts| &facts.probe),
-                    cache,
-                    scope,
-                    report,
-                ),
-            ));
-        }
-        let outcomes = futures_util::future::join_all(pending).await;
-        for report in extra {
-            stats.inspected += report.inspected;
-            stats.reused += report.reused;
-            stats.verified += report.verified;
-            stats.invalid_media += report.invalid_media;
-        }
-        for (candidate, outcome) in group.iter().zip(outcomes) {
+    // Each session takes the next file as soon as it is free.
+    let next = AtomicUsize::new(0);
+    let bytes = AtomicUsize::new(0);
+    let mut extra: [Report; PARALLEL_INSPECTIONS - 1] = Default::default();
+    let sessions = std::iter::once(&mut *conn).chain(spare.iter_mut().map(|s| &mut **s));
+    let reports = std::iter::once(&mut *stats).chain(extra.iter_mut());
+    let lanes = sessions
+        .zip(reports)
+        .zip(&mut caches)
+        .map(|((session, report), cache)| {
+            let (next, bytes, work, volume) = (&next, &bytes, &work, &volume);
+            let (hints, cached) = (&hints, &cached);
+            async move {
+                let mut done = Vec::new();
+                loop {
+                    let full = bytes.load(Ordering::Relaxed) >= 8 * 1024 * 1024
+                        || (!strict && started.elapsed() >= PROCESS_WINDOW);
+                    if full && next.load(Ordering::Relaxed) > 0 {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(candidate) = work.get(index) else {
+                        break;
+                    };
+                    let phase = if candidate.class == "sidecar" {
+                        Phase::Reading
+                    } else {
+                        Phase::Inspecting
+                    };
+                    let update = Progress::new(Task::LibraryProcess, Some(library.id), phase)
+                        .at(&candidate.path);
+                    progress::report(&mut *session, update).await;
+                    let outcome = tokio::time::timeout(
+                        Duration::from_secs(45),
+                        process_file(
+                            &mut *session,
+                            volume,
+                            library.kind,
+                            candidate,
+                            hints,
+                            cached.get(&candidate.id).map(|facts| &facts.probe),
+                            cache,
+                            scope,
+                            report,
+                        ),
+                    )
+                    .await;
+                    if let Ok(Ok(Some(result))) = &outcome {
+                        let size = result
+                            .probe
+                            .as_ref()
+                            .map_or(0, |value| value.to_string().len());
+                        bytes.fetch_add(size, Ordering::Relaxed);
+                    }
+                    done.push((index, outcome));
+                }
+                done
+            }
+        });
+    let mut outcomes: Vec<_> = futures_util::future::join_all(lanes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    outcomes.sort_by_key(|(index, _)| *index);
+    for report in extra {
+        stats.inspected += report.inspected;
+        stats.reused += report.reused;
+        stats.verified += report.verified;
+        stats.invalid_media += report.invalid_media;
+    }
+    {
+        for (index, outcome) in outcomes {
+            let candidate = &work[index];
             let result = match outcome.context("file processing timed out").and_then(|r| r) {
                 Ok(Some(mut result)) => {
                     // A dropped SMB read looks like a corrupt container to
@@ -604,14 +645,7 @@ async fn step(
                 }
             };
             stats.selected += 1;
-            bytes += result
-                .probe
-                .as_ref()
-                .map_or(0, |value| value.to_string().len());
             results.push(result);
-        }
-        if bytes >= 8 * 1024 * 1024 || (!strict && started.elapsed() >= PROCESS_WINDOW) {
-            break;
         }
     }
     drop(spare);
@@ -624,7 +658,18 @@ async fn step(
         volume.identity().await?.stable == identity,
         "library root changed during processing"
     );
+    let inspected = started.elapsed();
+    let files = results.len();
+    let applying = Instant::now();
     apply(conn, library, results).await?;
+    tracing::info!(
+        library_id=%library.id,
+        files,
+        width,
+        inspect_ms = inspected.as_millis() as u64,
+        apply_ms = applying.elapsed().as_millis() as u64,
+        "inspected files"
+    );
     Ok(Step {
         processed: true,
         delay,
@@ -656,7 +701,7 @@ impl Worker<Process> for Processor {
     type Error = anyhow::Error;
 
     fn timeout(&self, _: &Job<Process>) -> WorkerTimeout {
-        WorkerTimeout::After(Duration::from_secs(120))
+        WorkerTimeout::After(Duration::from_secs(180))
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<Process>) -> Result<WorkOutcome> {
@@ -672,34 +717,44 @@ impl Worker<Process> for Processor {
             let roots = Root::for_library(&mut *conn, id).await?;
             let mut stats = Report::default();
             let started = Instant::now();
-            let mut delay = None;
-            for root in &roots {
-                match step(
-                    &mut conn,
-                    &library,
-                    root,
-                    Scope {
-                        worker_pool: Some(&self.0),
-                        ..Scope::default()
-                    },
-                    &mut stats,
-                    false,
-                    &mut Probes::new(),
-                )
-                .await
-                {
-                    Ok(step) if step.processed => {
-                        let wait = step.delay.unwrap_or(Duration::from_millis(10));
-                        delay = Some(delay.map_or(wait, |old: Duration| old.min(wait)));
+            let mut delay;
+            loop {
+                delay = None;
+                // A file that has to be tried later ends the job, so that it waits.
+                let mut wait_asked = false;
+                for root in &roots {
+                    match step(
+                        &mut conn,
+                        &library,
+                        root,
+                        Scope {
+                            worker_pool: Some(&self.0),
+                            ..Scope::default()
+                        },
+                        &mut stats,
+                        false,
+                        &mut Probes::new(),
+                    )
+                    .await
+                    {
+                        Ok(step) if step.processed => {
+                            wait_asked |= step.delay.is_some();
+                            let wait = step.delay.unwrap_or(Duration::from_millis(10));
+                            delay = Some(delay.map_or(wait, |old: Duration| old.min(wait)));
+                        }
+                        Ok(_) => (),
+                        Err(error) if volume::unreachable(&error) => {
+                            wait_asked = true;
+                            delay.get_or_insert(Duration::from_secs(15));
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Ok(_) => (),
-                    Err(error) if volume::unreachable(&error) => {
-                        delay.get_or_insert(Duration::from_secs(15));
+                    if started.elapsed() >= JOB_WINDOW {
+                        delay.get_or_insert(Duration::from_millis(10));
+                        break;
                     }
-                    Err(error) => return Err(error),
                 }
-                if started.elapsed() >= PROCESS_WINDOW {
-                    delay.get_or_insert(Duration::from_millis(10));
+                if delay.is_none() || wait_asked || started.elapsed() >= JOB_WINDOW {
                     break;
                 }
             }

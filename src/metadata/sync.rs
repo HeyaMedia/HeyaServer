@@ -32,12 +32,14 @@ pub(super) struct Consumer {
     music_credits: music_credits::Fill,
     joint_artists: joint_artists::Fill,
     wrong_artists: wrong_artists::Fill,
+    track_lists: items::TrackLists,
 }
 
 impl Consumer {
     fn invalidate(&mut self) {
         self.editions.invalidate();
         self.refresh_editions.invalidate();
+        self.track_lists.clear();
     }
 }
 
@@ -270,16 +272,27 @@ pub(super) async fn tick(
             ..Default::default()
         });
     };
+    let started = std::time::Instant::now();
     let catalog = changes(pool, client, force, state).await;
     let completed = completions(pool, client, force, state).await;
+    let consumed = started.elapsed();
     // Pending lookups and bound records have disjoint states. Keep both
     // moving under the same consumer lock and retain the per-row xmin guard.
     let (submission, refresh) = tokio::join!(
-        items::submit(pool, client, &mut state.editions),
-        snapshots::refresh(pool, client, &mut state.refresh_editions),
+        async {
+            let lists = &state.track_lists;
+            let done = items::submit(pool, client, &mut state.editions, lists).await;
+            (done, started.elapsed())
+        },
+        async {
+            let done = snapshots::refresh(pool, client, &mut state.refresh_editions).await;
+            (done, started.elapsed())
+        },
     );
+    let ((submission, submit_end), (refresh, refresh_end)) = (submission, refresh);
     let (submitted, finished) = submission?;
     let reads = refresh?;
+    let matched = started.elapsed();
     // Fingerprints are extra evidence. They run after the ordinary lookups.
     let now = std::time::Instant::now();
     if force || state.next_fingerprints.is_none_or(|next| next <= now) {
@@ -301,6 +314,19 @@ pub(super) async fn tick(
     tokio::time::timeout(TURN, credits)
         .await
         .unwrap_or(Ok(()))?;
+    // Where a slow pass spent its time.
+    if started.elapsed() >= Duration::from_secs(10) {
+        tracing::info!(
+            submitted,
+            finished,
+            reads,
+            consume_ms = consumed.as_millis() as u64,
+            submit_ms = (submit_end - consumed).as_millis() as u64,
+            refresh_ms = (refresh_end - consumed).as_millis() as u64,
+            rest_ms = (started.elapsed() - matched).as_millis() as u64,
+            "slow matching pass"
+        );
+    }
     Ok(Report {
         busy: false,
         submitted,

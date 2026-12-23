@@ -598,6 +598,7 @@ impl File {
         match self.reader {
             Reader::Local(file) => Blocking::Local(file.into_std().await),
             Reader::Ranged(reader) => Blocking::Bridged(Bridge {
+                stamp: self.stamp.into(),
                 handle: reader.handle,
                 size: reader.size,
                 position: reader.position,
@@ -668,6 +669,7 @@ impl AsyncSeek for File {
 
 /// `read_at` for a synchronous parser. It blocks on the runtime.
 pub(crate) struct Bridge {
+    stamp: Arc<str>,
     handle: Arc<dyn Handle>,
     size: u64,
     position: u64,
@@ -690,11 +692,18 @@ impl Read for Blocking {
         if bridge.position >= bridge.size || buf.is_empty() {
             return Ok(0);
         }
-        let len = buf.len().min(CHUNK);
-        let bytes = bridge
-            .runtime
-            .block_on(bridge.handle.read_at(bridge.position, len))?;
-        let n = bytes.len().min(len);
+        // Parsers read a few bytes at a time, and each read of the share is a
+        // round trip. Read whole blocks, which FFprobe has often fetched.
+        let bytes = bridge.runtime.block_on(cache::block(
+            bridge.handle.clone(),
+            bridge.stamp.clone(),
+            bridge.position / cache::BLOCK,
+            bridge.size,
+        ))?;
+        let bytes = bytes
+            .get((bridge.position % cache::BLOCK) as usize..)
+            .unwrap_or_default();
+        let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
         bridge.position += n as u64;
         Ok(n)

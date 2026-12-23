@@ -566,15 +566,40 @@ pub(super) async fn acoustic_input(
     }))
 }
 
-/// Track lists of matched albums, read once in a pass.
+/// How long a track list is used in later passes. An album is matched song by
+/// song over many passes, and reading its list each time is most of the reads.
+const LIST_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+/// Lists kept at most.
+const LISTS: usize = 1024;
+
+/// An album, the document it is matched to and its tagged release.
+type ListKey = (Uuid, String, Option<String>);
+type List = std::sync::Arc<Vec<heya_metadata_client::api::Link>>;
+
+/// Track lists of matched albums.
 #[derive(Default)]
-struct TrackLists(
-    std::sync::Mutex<
-        std::collections::HashMap<Uuid, std::sync::Arc<Vec<heya_metadata_client::api::Link>>>,
-    >,
+pub(super) struct TrackLists(
+    std::sync::Mutex<std::collections::HashMap<ListKey, (std::time::Instant, List)>>,
 );
 
 impl TrackLists {
+    pub(super) fn clear(&self) {
+        if let Ok(mut map) = self.0.lock() {
+            map.clear();
+        }
+    }
+
+    /// Before a pass: forget old lists, and those that could not be read, so
+    /// that they are read again.
+    fn prune(&self) {
+        if let Ok(mut map) = self.0.lock() {
+            map.retain(|_, (read, links)| !links.is_empty() && read.elapsed() < LIST_AGE);
+            if map.len() > LISTS {
+                map.clear();
+            }
+        }
+    }
+
     /// The recording on the song's album that its tags name, or that only its
     /// title and length can be. A list that cannot be read leaves the song to
     /// its own lookup.
@@ -600,14 +625,19 @@ impl TrackLists {
         let Some((album, document, release)) = album else {
             return Ok(None);
         };
-        let known = self.0.lock().ok().and_then(|map| map.get(&album).cloned());
+        let key = (album, document.clone(), release.clone());
+        let known = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).map(|(_, links)| links.clone()));
         let links = match known {
             Some(links) => links,
             None => {
                 let read = hierarchy::track_list(client, &document, release.as_deref()).await;
                 let links = std::sync::Arc::new(read.unwrap_or_default().concat());
                 if let Ok(mut map) = self.0.lock() {
-                    map.insert(album, links.clone());
+                    map.insert(key, (std::time::Instant::now(), links.clone()));
                 }
                 links
             }
@@ -626,7 +656,9 @@ pub(super) async fn submit(
     pool: &PgPool,
     client: &Client,
     cache: &mut hierarchy::EditionCache,
+    lists: &TrackLists,
 ) -> Result<(usize, usize)> {
+    lists.prune();
     let mut due = Job::due(pool, &["pending"], 32).await?;
     // The client paces lookups by the service's limits. With a full queue it
     // still asks for what the service can answer without a provider.
@@ -649,7 +681,6 @@ pub(super) async fn submit(
     let stop = AtomicBool::new(false);
     // There is no place left, so queued items wait for the next pass.
     let full = AtomicBool::new(false);
-    let lists = TrackLists::default();
     let submitted = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
     let runs = work::families(pool, due, |job| job.id)
@@ -658,7 +689,6 @@ pub(super) async fn submit(
         .map(|group| {
             let mut cache = cache.fork();
             let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
-            let lists = &lists;
             async move {
                 for job in group {
                     if stop.load(Ordering::Relaxed) {

@@ -350,8 +350,10 @@ pub(super) async fn failure(
     // The provider accepted no work. Preserve the error budget for actual
     // attempts and retry admission on the existing queue cooldown.
     let refused = code == "lookup_rate_limited" && job.match_state == "queued";
+    // A service that cannot be reached, as while it restarts, was asked nothing.
     let busy = retryable
         && (refused
+            || code == "service_unavailable"
             || code == "queue_full"
                 && job.match_state == "ready"
                 && job.refresh_request_key.is_none());

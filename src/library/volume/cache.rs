@@ -16,7 +16,7 @@ use futures_util::{StreamExt, stream, stream::BoxStream};
 
 use super::{File, Handle, Reader};
 
-const BLOCK: u64 = 1 << 20;
+pub(super) const BLOCK: u64 = 1 << 20;
 /// Where headers and indexes are: the start and the end of a file.
 const HEAD: u64 = 32 << 20;
 const TAIL: u64 = 64 << 20;
@@ -76,7 +76,7 @@ static INDEX: LazyLock<Mutex<Blocks>> = LazyLock::new(|| Blocks::new(192 << 20))
 /// pushing the indexes out during a long sequential read.
 static RECENT: LazyLock<Mutex<Blocks>> = LazyLock::new(|| Blocks::new(64 << 20));
 
-async fn block(
+pub(super) async fn block(
     handle: Arc<dyn Handle>,
     stamp: Arc<str>,
     index: u64,
