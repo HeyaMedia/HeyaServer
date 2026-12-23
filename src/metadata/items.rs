@@ -600,6 +600,29 @@ impl TrackLists {
         }
     }
 
+    /// The recording of a queued song that needs no lookup of its own.
+    async fn answer(
+        &self,
+        pool: &PgPool,
+        client: &Client,
+        job: &Job,
+        evidence: &Discovery,
+    ) -> Result<Option<Uuid>> {
+        let ids = &evidence.ids;
+        // A store ID or recording code names its own song.
+        let named = ["apple", "deezer", "isrc"]
+            .iter()
+            .any(|key| ids.contains_key(*key));
+        if job.match_state != "queued"
+            || choice(job).is_some()
+            || evidence.kind != "recording"
+            || (named && !ids.contains_key("musicbrainz"))
+        {
+            return Ok(None);
+        }
+        self.recording(pool, client, job.id, ids).await
+    }
+
     /// The recording on the song's album that its tags name, or that only its
     /// title and length can be. A list that cannot be read leaves the song to
     /// its own lookup.
@@ -649,8 +672,96 @@ impl TrackLists {
     }
 }
 
-/// Songs read in one pass.
+/// Songs looked up in one pass.
 const SONG_BATCH: i64 = 64;
+/// Songs compared with the track list of their album in one pass.
+const LISTED_BATCH: i64 = 256;
+/// Then the pass ends, with songs left for the next one.
+const LISTED_TIME: std::time::Duration = std::time::Duration::from_secs(40);
+/// Records the service returns for one request.
+const RECORDS: usize = 32;
+
+async fn take_listed(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    id: Uuid,
+    evidence: &Discovery,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    snapshots::initial(pool, client, job, id, evidence, cache).await?;
+    if !evidence.ids.contains_key("musicbrainz") {
+        listed::mark(pool, job.id, id, "album_track").await?;
+    }
+    Ok(())
+}
+
+/// Match the songs that their album's track list answers, many records to a
+/// request. Returns how many those were, and the songs that need a lookup.
+async fn from_lists(
+    pool: &PgPool,
+    client: &Client,
+    cache: &hierarchy::EditionCache,
+    lists: &TrackLists,
+    jobs: Vec<Job>,
+) -> Result<(usize, Vec<Job>)> {
+    use futures_util::{StreamExt, TryStreamExt};
+    let started = std::time::Instant::now();
+    let answers: Vec<_> = futures_util::stream::iter(jobs)
+        .map(|job| async move {
+            let evidence =
+                evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref())
+                    .await?;
+            let id = match &evidence {
+                Some(evidence) => lists.answer(pool, client, &job, evidence).await?,
+                None => None,
+            };
+            anyhow::Ok((job, evidence.zip(id)))
+        })
+        .buffered(LOOKUPS)
+        .try_collect()
+        .await?;
+    let mut rest = Vec::new();
+    let mut taken = std::collections::HashSet::new();
+    let mut found = std::collections::BTreeMap::<Option<String>, Vec<_>>::new();
+    for (job, answer) in answers {
+        let Some((evidence, id)) = answer else {
+            rest.push(job);
+            continue;
+        };
+        // Whether two songs can share a recording is seen once the first has
+        // it. The second stays queued for the next pass.
+        if taken.insert(id) {
+            let language = heya_metadata_client::api::locale(job.language.as_deref());
+            found
+                .entry(language.map(str::to_owned))
+                .or_default()
+                .push((job, evidence, id));
+        }
+    }
+    let mut finished = 0;
+    for (language, songs) in found {
+        let mut songs = songs.into_iter().peekable();
+        while songs.peek().is_some() && started.elapsed() < LISTED_TIME {
+            let chunk: Vec<_> = songs.by_ref().take(RECORDS).collect();
+            finished += chunk.len();
+            let mut batch = cache.fork();
+            if let Some(language) = &language {
+                let ids = chunk.iter().map(|(_, _, id)| *id).collect();
+                batch.prefetch(client, ids, language, 0, false).await;
+            }
+            let batch = &batch;
+            let runs = chunk
+                .into_iter()
+                .map(|(job, evidence, id)| async move {
+                    take_listed(pool, client, &job, id, &evidence, &mut batch.fork()).await
+                })
+                .collect();
+            work::run_groups(runs, LOOKUPS).await?;
+        }
+    }
+    Ok((finished, rest))
+}
 
 pub(super) async fn submit(
     pool: &PgPool,
@@ -676,39 +787,76 @@ pub(super) async fn submit(
     let found = Job::due_in_lane(pool, &["queued"], parents, Lane::Parent).await?;
     let songs = (share - tracks).clamp(0, SONG_BATCH);
     due.extend(found);
-    due.extend(Job::due_in_lane(pool, &["queued"], songs, Lane::Track).await?);
+    let waiting = Job::due_in_lane(pool, &["queued"], LISTED_BATCH, Lane::Track).await?;
     // The service refuses further lookups for now, so no group asks again.
     let stop = AtomicBool::new(false);
     // There is no place left, so queued items wait for the next pass.
     let full = AtomicBool::new(false);
     let submitted = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
-    let runs = work::families(pool, due, |job| job.id)
-        .await?
-        .into_iter()
-        .map(|group| {
-            let mut cache = cache.fork();
-            let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
-            async move {
-                for job in group {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
+    let cache = &*cache;
+    let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
+    let run = |jobs: Vec<Job>| async move {
+        let runs = work::families(pool, jobs, |job| job.id)
+            .await?
+            .into_iter()
+            .map(|group| {
+                let mut cache = cache.fork();
+                async move {
+                    for job in group {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if full.load(Ordering::Relaxed) && job.match_state == "queued" {
+                            continue;
+                        }
+                        let step = submit_one(pool, client, &mut cache, lists, job).await?;
+                        full.fetch_or(step.full, Ordering::Relaxed);
+                        submitted.fetch_add(step.submitted, Ordering::Relaxed);
+                        finished.fetch_add(step.finished, Ordering::Relaxed);
+                        stop.fetch_or(step.stop, Ordering::Relaxed);
                     }
-                    if full.load(Ordering::Relaxed) && job.match_state == "queued" {
-                        continue;
-                    }
-                    let step = submit_one(pool, client, &mut cache, lists, job).await?;
-                    full.fetch_or(step.full, Ordering::Relaxed);
-                    submitted.fetch_add(step.submitted, Ordering::Relaxed);
-                    finished.fetch_add(step.finished, Ordering::Relaxed);
-                    stop.fetch_or(step.stop, Ordering::Relaxed);
+                    Ok(())
                 }
-                Ok(())
+            })
+            .collect();
+        work::run_groups(runs, LOOKUPS).await
+    };
+    // Both ask the same service. Artists and albums only go on beside the
+    // songs when these run low, since settled albums are what feeds them.
+    let feed = waiting.len() < LISTED_BATCH as usize;
+    let songs_done = AtomicBool::new(false);
+    let (looked_up, listed) = tokio::join!(
+        async {
+            let mut due = due;
+            loop {
+                let none = due.is_empty();
+                run(due).await?;
+                let refused = stop.load(Ordering::Relaxed) || full.load(Ordering::Relaxed);
+                if none || refused || !feed || songs_done.load(Ordering::Relaxed) {
+                    return anyhow::Ok(());
+                }
+                due = Job::due_in_lane(pool, &["queued"], parents, Lane::Parent).await?;
             }
-        })
-        .collect();
-    work::run_groups(runs, LOOKUPS).await?;
-    Ok((submitted.into_inner(), finished.into_inner()))
+        },
+        async {
+            let done = async {
+                let (count, mut rest) = from_lists(pool, client, cache, lists, waiting).await?;
+                finished.fetch_add(count, Ordering::Relaxed);
+                rest.truncate(songs as usize);
+                run(rest).await
+            }
+            .await;
+            songs_done.store(true, Ordering::Relaxed);
+            done
+        }
+    );
+    looked_up?;
+    listed?;
+    Ok((
+        submitted.load(Ordering::Relaxed),
+        finished.load(Ordering::Relaxed),
+    ))
 }
 
 #[derive(Default)]
@@ -754,20 +902,8 @@ async fn submit_one(
     };
     // A song on the track list of its matched album needs no lookup of its
     // own. It is read and checked like the answer to one.
-    if job.match_state == "queued"
-        && choice(&job).is_none()
-        && evidence.kind == "recording"
-        // A store ID or recording code names its own song.
-        && (evidence.ids.contains_key("musicbrainz")
-            || !["apple", "deezer", "isrc"]
-                .iter()
-                .any(|key| evidence.ids.contains_key(*key)))
-        && let Some(id) = lists.recording(pool, client, job.id, &evidence.ids).await?
-    {
-        snapshots::initial(pool, client, &job, id, &evidence, cache).await?;
-        if !evidence.ids.contains_key("musicbrainz") {
-            listed::mark(pool, job.id, id, "album_track").await?;
-        }
+    if let Some(id) = lists.answer(pool, client, &job, &evidence).await? {
+        take_listed(pool, client, &job, id, &evidence, cache).await?;
         step.finished += 1;
         return Ok(step);
     }

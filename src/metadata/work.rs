@@ -98,15 +98,21 @@ impl Job {
         let fields = Self::FIELDS;
         let oldest = "ORDER BY m.next_retry_at,m.entity_id LIMIT";
         let sql = match lane {
-            // Of the songs that have waited longest, those whose album is
-            // settled go first, so that the other albums can settle theirs too.
+            // Songs whose album is settled go first: its track list answers
+            // most of them without a lookup. A few of the others go along, in
+            // case an album stays behind.
             Lane::Track => format!(
-                "WITH waiting AS MATERIALIZED (SELECT m.entity_id {due} {oldest} 1000)
-                SELECT {fields} FROM waiting JOIN entity_metadata m USING (entity_id)
-                ORDER BY EXISTS (SELECT FROM entities item JOIN entity_metadata album
-                    ON album.entity_id=item.parent_id WHERE item.id=m.entity_id
-                      AND album.match_state IN ('queued','pending')),
-                    m.next_retry_at,m.entity_id LIMIT $2"
+                "WITH waiting AS MATERIALIZED (SELECT m.entity_id,m.next_retry_at {due} {oldest} 50000),
+                marked AS MATERIALIZED (SELECT entity_id,next_retry_at,EXISTS (
+                    SELECT FROM entities item JOIN entity_metadata album
+                      ON album.entity_id=item.parent_id WHERE item.id=waiting.entity_id
+                        AND album.match_state IN ('queued','pending')) AS early FROM waiting),
+                taken AS (
+                    (SELECT * FROM marked WHERE NOT early ORDER BY next_retry_at,entity_id LIMIT $2)
+                    UNION ALL
+                    (SELECT * FROM marked WHERE early ORDER BY next_retry_at,entity_id LIMIT least($2,8)))
+                SELECT {fields} FROM taken JOIN entity_metadata m USING (entity_id)
+                ORDER BY taken.early,taken.next_retry_at,m.entity_id LIMIT $2"
             ),
             _ => format!("SELECT {fields} {due} {oldest} $2"),
         };
