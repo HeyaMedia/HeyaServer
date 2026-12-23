@@ -530,6 +530,13 @@ pub struct Search {
     pub limit: Option<i64>,
     #[schemars(range(min = 0, max = 10000))]
     pub offset: Option<i64>,
+    /// Search only what is saved here. Never ask or wait for the providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<bool>,
+    /// As `saved`, for a caller that takes only records titled `q`. Music
+    /// records that only have it as an alias or a part can be left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema, Debug, Clone, Serialize)]

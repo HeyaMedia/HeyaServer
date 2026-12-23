@@ -14,12 +14,13 @@ use heya_metadata_client::{
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 const PAUSE: Duration = Duration::from_secs(60);
 /// Between two runs while names are left.
-const REST: Duration = Duration::from_secs(5);
+const REST: Duration = Duration::from_secs(40);
 /// Matching and tags can add evidence later.
 const AGE: Duration = Duration::from_secs(60 * 60);
 /// The songs of a name are still being matched.
@@ -32,12 +33,20 @@ const PATIENCE: Duration = Duration::from_secs(15);
 const CREDITS: i64 = 8;
 const RESULTS: i64 = 20;
 /// Names checked side by side.
-const AT_ONCE: usize = 4;
+const AT_ONCE: usize = 2;
+/// The longest wait before a name that found nothing is checked again.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long the answer to one name search is used again.
+const KNOWN: Duration = Duration::from_secs(12 * 60 * 60);
+
+type Named = HashMap<String, (Instant, Vec<Option<Uuid>>)>;
+static NAMED: LazyLock<Mutex<Named>> = LazyLock::new(Default::default);
 
 #[derive(Default)]
 pub(super) struct Fill {
     next: Option<Instant>,
-    read: HashMap<Uuid, Instant>,
+    /// When to check a name again, and the wait that led there.
+    read: HashMap<Uuid, (Instant, Duration)>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -55,19 +64,31 @@ fn fold(name: &str) -> String {
 
 /// The artists that the service knows under exactly this name.
 async fn named(client: &Client, name: &str) -> Result<Vec<Option<Uuid>>> {
+    let key = fold(name);
+    let known = || NAMED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, found)) = known().get(&key)
+        && at.elapsed() < KNOWN
+    {
+        return Ok(found.clone());
+    }
     let hits = client
         .search(&Search {
             q: name.to_owned(),
             kind: Some("artist".into()),
             limit: Some(RESULTS),
+            exact: Some(true),
             ..Default::default()
         })
         .await?;
-    Ok(hits
+    let found: Vec<_> = hits
         .into_iter()
-        .filter(|hit| fold(&hit.title) == fold(name))
+        .filter(|hit| fold(&hit.title) == key)
         .map(|hit| hit.musicbrainz)
-        .collect())
+        .collect();
+    let mut known = known();
+    known.retain(|_, (at, _)| at.elapsed() < KNOWN);
+    known.insert(key, (Instant::now(), found.clone()));
+    Ok(found)
 }
 
 /// One artist of a matched library has this name. The ID is its MusicBrainz ID.
@@ -534,7 +555,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         .await?;
     let due: Vec<_> = candidates
         .into_iter()
-        .filter(|c| state.read.get(&c.id).is_none_or(|until| *until <= now))
+        .filter(|c| state.read.get(&c.id).is_none_or(|(until, _)| *until <= now))
         .collect();
     let mut decisions = stream::iter(due)
         .take_while(|_| std::future::ready(now.elapsed() <= BUDGET))
@@ -546,6 +567,11 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         })
         .buffer_unordered(AT_ONCE);
     while let Some((artist, waiting, decided)) = decisions.next().await {
+        // Each time that a name finds nothing, wait twice as long.
+        let longer = |first: Duration| {
+            let last = state.read.get(&artist.id).map(|(_, wait)| *wait * 2);
+            last.unwrap_or(first).clamp(first, LONGEST)
+        };
         let again = match decided {
             Ok(Ok(Some((parts, evidence)))) => {
                 let names: Vec<_> = parts.iter().map(|p| p.name.as_str()).collect();
@@ -558,16 +584,16 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                 }
                 AGE
             }
-            Ok(Ok(None)) if artist.settled && !waiting => AGE,
+            Ok(Ok(None)) if artist.settled && !waiting => longer(AGE),
             // Its songs are still being matched, or the service was too slow.
-            Ok(Ok(None)) | Err(_) => SOON,
+            Ok(Ok(None)) | Err(_) => longer(SOON),
             // The service can be restarting or busy.
             Ok(Err(error)) => {
                 tracing::warn!(artist=%artist.title, %error, "could not check the artist name");
                 break;
             }
         };
-        state.read.insert(artist.id, now + again);
+        state.read.insert(artist.id, (now + again, again));
     }
     drop(decisions);
     // Names are left when the time ran out, so the next run follows soon.

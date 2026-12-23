@@ -798,7 +798,7 @@ async fn person(
     }))
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct WorkRow {
     total: i64,
     key: Option<String>,
@@ -808,6 +808,9 @@ struct WorkRow {
     recordings: Option<i64>,
     movements: Option<i64>,
 }
+
+/// The account, its libraries, and the page.
+type WorksPage = (Uuid, Vec<Uuid>, i64, i64);
 
 async fn works(
     session: Session,
@@ -837,7 +840,8 @@ async fn works(
         );
         composer_key = Some(key.text());
     }
-    let rows: Vec<WorkRow> = sqlx::query_as(concat!(
+    let all = tracks.is_none() && pattern.is_empty();
+    let read = sqlx::query_as(concat!(
         works!("($2::uuid[] IS NULL OR w.entity_id=ANY($2))"),
         ",
         found AS MATERIALIZED (
@@ -865,9 +869,18 @@ async fn works(
     .bind(pattern)
     .bind(composer_key)
     .bind(limit)
-    .bind(offset)
-    .fetch_all(&pool)
-    .await?;
+    .bind(offset);
+    let rows: Vec<WorkRow> = if all {
+        static KEPT: LazyLock<Kept<WorksPage, Vec<WorkRow>>> = LazyLock::new(Default::default);
+        let libs = granted(&pool, session.user).await?;
+        let reader = pool.clone();
+        KEPT.get((session.user, libs, limit, offset), async move {
+            read.fetch_all(&reader).await
+        })
+        .await?
+    } else {
+        read.fetch_all(&pool).await?
+    };
     let total = rows.first().map_or(0, |row| row.total);
     let works = rows
         .into_iter()

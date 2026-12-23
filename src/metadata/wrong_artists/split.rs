@@ -329,6 +329,7 @@ impl Reader<'_> {
             q: name.to_owned(),
             kind: Some("artist".into()),
             limit: Some(HITS),
+            saved: Some(true),
             ..Default::default()
         };
         let read = tokio::time::timeout(PATIENCE, self.client.search(&query));
