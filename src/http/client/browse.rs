@@ -2506,14 +2506,24 @@ impl Page {
         } else {
             ",true"
         });
-        let rows: LibraryRows = if f.filters.is_some() {
-            let mut tx = filters::transaction(pool).await?;
-            let rows = sql.build_query_as().fetch_one(&mut *tx).await?;
-            tx.commit().await?;
-            rows
-        } else {
-            sql.build_query_as().fetch_one(pool).await?
+        let rows = async {
+            let rows: LibraryRows = if f.filters.is_some() {
+                let mut tx = filters::transaction(pool).await?;
+                let rows = sql.build_query_as().fetch_one(&mut *tx).await?;
+                tx.commit().await?;
+                rows
+            } else {
+                sql.build_query_as().fetch_one(pool).await?
+            };
+            Ok::<_, ApiError>(rows)
         };
+        let options = async {
+            Ok(match first {
+                true => Some(library_options(pool, user, libs, &group).await?),
+                false => None,
+            })
+        };
+        let (rows, options) = tokio::try_join!(rows, options)?;
         let (mut ids, total, letters, counts, anchor_found) = rows;
         if !anchor_found {
             return Err(invalid());
@@ -2529,8 +2539,7 @@ impl Page {
         if let Some(SqlJson(counts)) = counts {
             self.saved = Some(saved::layout(self, f, named, counts, sort, libs.is_empty()));
         }
-        if first {
-            let (options, genres) = library_options(pool, user, libs, &group).await?;
+        if let Some((options, genres)) = options {
             self.options = Some(options);
             self.genres = genres;
             self.filters = f.filters.is_some().then_some(combined);
