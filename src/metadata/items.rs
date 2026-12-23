@@ -1300,7 +1300,7 @@ async fn outcome(
                     | "service_unavailable"
                     | "identity_conflict"
             );
-            if first_expiry || (temporary && choice(job).is_none()) {
+            if first_expiry || ((temporary || PASSING.contains(&error)) && choice(job).is_none()) {
                 restart(pool, job, error).await?;
             } else {
                 terminal(pool, job, "failed", Some(error)).await?;
@@ -1386,7 +1386,34 @@ async fn tagged_id_only(pool: &PgPool, job: &Job) -> Result<bool> {
         }))
 }
 
+/// Errors that say nothing about the item, only that now was a bad time.
+const PASSING: [&str; 3] = ["budget_exhausted", "expired", "rate_limited"];
+
+/// Ask again for as long as it takes, at most six hours apart.
+async fn later(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if job.lock(&mut tx).await? {
+        sqlx::query(
+            "UPDATE entity_metadata SET match_state='queued',attempts=least(attempts,30)+1,
+             last_error=$2,lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=$3,
+             next_retry_at=now()+make_interval(
+                secs=>least(21600,300*(1<<least(attempts,7))) + floor(random()*300)::int)
+             WHERE entity_id=$1",
+        )
+        .bind(job.id)
+        .bind(error)
+        .bind(Uuid::now_v7())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
+    if PASSING.contains(&error) && choice(job).is_none() {
+        return later(pool, job, error).await;
+    }
     if job.attempts >= 6 || choice(job).is_some() {
         work::failure(pool, job, error, false).await?;
         return Ok(());
