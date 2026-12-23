@@ -145,6 +145,13 @@ impl Client {
         self
     }
 
+    /// Find the documents of these records and start to read them. Later reads
+    /// of the records and of what belongs to them wait for that, or find it
+    /// done. `newest` is for records that changed.
+    pub async fn preload(&self, ids: &[Uuid], language: Option<&str>, newest: bool) -> Result<()> {
+        gather::preload(self, ids, language, newest).await
+    }
+
     /// The service's limits for this installation and what is open now.
     pub async fn limits(&self) -> Result<api::ClientLimits> {
         get(self, self.http.get(self.url("limits"))).await
@@ -472,9 +479,30 @@ fn with_locale(req: RequestBuilder, language: Option<&str>) -> RequestBuilder {
     }
 }
 
+/// Unattended work waits when it asked too often, and goes on. A person is
+/// told at once.
 async fn checked(client: &Client, req: RequestBuilder) -> Result<Response> {
+    for _ in 0..5 {
+        let Some(again) = req.try_clone().filter(|_| client.background) else {
+            break;
+        };
+        match once(client, again).await {
+            Err((Error::Service { code, .. }, Some(wait))) if code == "too_many_requests" => {
+                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 60))).await;
+            }
+            other => return other.map_err(|(error, _)| error),
+        }
+    }
+    once(client, req).await.map_err(|(error, _)| error)
+}
+
+/// One request. A refusal comes with the seconds to wait.
+async fn once(
+    client: &Client,
+    req: RequestBuilder,
+) -> std::result::Result<Response, (Error, Option<u64>)> {
     let _slot = client.pacer.slot(client.background).await;
-    let res = req.send().await?;
+    let res = req.send().await.map_err(|e| (e.into(), None))?;
     client.pacer.observe(res.headers());
     if res.status().is_client_error() || res.status().is_server_error() {
         let status = res.status().as_u16();
@@ -484,14 +512,15 @@ async fn checked(client: &Client, req: RequestBuilder) -> Result<Response> {
             .json::<Problem>()
             .await
             .map_or_else(|_| "invalid_response".into(), |p| p.code);
-        if status == 429 {
+        if status == 429 && !(client.background && code == "too_many_requests") {
             client.pacer.refused(&code, retry_after);
         }
-        return Err(Error::Service {
+        let error = Error::Service {
             status,
             code,
             request_id,
-        });
+        };
+        return Err((error, retry_after));
     }
     Ok(res)
 }

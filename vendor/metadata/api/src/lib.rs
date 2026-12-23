@@ -329,7 +329,8 @@ pub struct ExchangeRecord {
     pub id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// Answer 304 when this is still the current edition.
+    /// Answer 304 when this is still the current edition. Any tag asks for the
+    /// newest version, also one that fits no edition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     /// Never start a lookup for a record that is not saved yet. Answer 404.
@@ -385,6 +386,10 @@ pub struct RecordAnswer {
     /// With 200, the document that holds the record and all its links.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<DocumentAddress>,
+    /// With 200 to a `saved` question, a record that is only a name with links
+    /// so far. It is in no document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<Box<CatalogBundle>>,
 }
 
 /// A document is at /v1/documents/{language}/{id}/{version}. That address never

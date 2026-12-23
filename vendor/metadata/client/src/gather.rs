@@ -17,12 +17,13 @@ use tokio::sync::{Semaphore, oneshot};
 
 /// How long the first question waits for others.
 const GATHER: Duration = Duration::from_millis(100);
-/// Exchanges and documents that are under way at the same time.
+/// Exchanges of one kind and documents that are under way at the same time.
 const EXCHANGES: usize = 3;
-const LOADS: usize = 4;
+const LOADS: usize = 8;
 /// A record is taken from its document for this long before asking again
 /// where it is. The change feed says earlier when it changed.
 const PLACED_FOR: Duration = Duration::from_secs(20 * 60);
+const REFERENCE_FOR: Duration = Duration::from_secs(120);
 const MISSING_FOR: Duration = Duration::from_secs(20);
 /// Records and links that are held in memory.
 const HELD: usize = 400_000;
@@ -67,13 +68,20 @@ struct Loaded {
 
 #[derive(Default)]
 struct State {
-    asks: VecDeque<Ask>,
-    gathering: bool,
+    /// Lookups and searches, then questions about records. The first can be
+    /// slow, and must not hold up the others.
+    asks: [VecDeque<Ask>; 2],
+    gathering: [bool; 2],
     /// The document of each record, by its ID and the language of the document.
     placed: HashMap<(Uuid, String), (Arc<Loaded>, Instant)>,
     /// The language that the service reads for one that was asked for.
     languages: HashMap<String, String>,
     missing: HashMap<(Uuid, String), Instant>,
+    /// Where records are whose document is not read yet.
+    located: HashMap<(Uuid, String), (DocumentAddress, Instant)>,
+    /// Records that are only a name with links so far. They answer questions
+    /// about links, and never one for the record.
+    references: HashMap<(Uuid, String), (Arc<Loaded>, Instant)>,
     /// The latest used last.
     loaded: VecDeque<Arc<Loaded>>,
     loading: HashMap<DocumentAddress, Vec<Answer<Arc<Loaded>>>>,
@@ -81,7 +89,7 @@ struct State {
 
 pub(crate) struct Desk {
     state: Mutex<State>,
-    exchanges: Semaphore,
+    exchanges: [Semaphore; 2],
     loads: Semaphore,
 }
 
@@ -89,7 +97,7 @@ impl Default for Desk {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
-            exchanges: Semaphore::new(EXCHANGES),
+            exchanges: [Semaphore::new(EXCHANGES), Semaphore::new(EXCHANGES)],
             loads: Semaphore::new(LOADS),
         }
     }
@@ -117,6 +125,8 @@ impl Desk {
             let mut state = self.state();
             state.placed.retain(|(id, _), _| !ids.contains(id));
             state.missing.retain(|(id, _), _| !ids.contains(id));
+            state.located.retain(|(id, _), _| !ids.contains(id));
+            state.references.retain(|(id, _), _| !ids.contains(id));
         }
     }
 
@@ -158,26 +168,28 @@ impl State {
 async fn ask<T>(client: &Client, make: impl FnOnce(Answer<T>) -> Ask) -> Result<T> {
     let (answer, wait) = oneshot::channel();
     {
+        let ask = make(answer);
+        let kind = usize::from(matches!(ask, Ask::Record(..) | Ask::Receipt(..)));
         let mut state = client.desk.state();
-        state.asks.push_back(make(answer));
-        if !state.gathering {
-            state.gathering = true;
-            start(client.clone());
+        state.asks[kind].push_back(ask);
+        if !state.gathering[kind] {
+            state.gathering[kind] = true;
+            start(client.clone(), kind);
         }
     }
     wait.await.map_err(|_| Error::Protocol)?
 }
 
 /// An exchange that leaves questions over starts the next one.
-fn start(client: Client) {
-    let send: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(send(client));
+fn start(client: Client, kind: usize) {
+    let send: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(send(client, kind));
     tokio::spawn(send);
 }
 
-async fn send(client: Client) {
+async fn send(client: Client, kind: usize) {
     tokio::time::sleep(GATHER).await;
     // While all exchanges are under way, more questions join this one.
-    let Ok(_turn) = client.desk.exchanges.acquire().await else {
+    let Ok(_turn) = client.desk.exchanges[kind].acquire().await else {
         return;
     };
     let mut exchange = Exchange::default();
@@ -186,7 +198,7 @@ async fn send(client: Client) {
     {
         let mut state = client.desk.state();
         let mut later = VecDeque::new();
-        while let Some(ask) = state.asks.pop_front() {
+        while let Some(ask) = state.asks[kind].pop_front() {
             match ask {
                 Ask::Lookup(lookup, answer) if lookups.len() < 64 => {
                     exchange.lookups.push(*lookup);
@@ -219,10 +231,10 @@ async fn send(client: Client) {
                 ask => later.push_back(ask),
             }
         }
-        state.asks = later;
-        state.gathering = !state.asks.is_empty();
-        if state.gathering {
-            start(client.clone());
+        state.gathering[kind] = !later.is_empty();
+        state.asks[kind] = later;
+        if state.gathering[kind] {
+            start(client.clone(), kind);
         }
     }
     let request = client
@@ -287,27 +299,80 @@ fn answered(client: &Client, answer: LookupAnswer, language: Option<&str>) -> Re
     let Some(result) = answer.result else {
         return Err(refused(client, answer.status, answer.code));
     };
-    // The document can be another one than the record was last seen in.
     if let (Some(id), Some(address)) = (result.entity_id, answer.document) {
-        let mut state = client.desk.state();
-        state.languages.insert(
-            language.unwrap_or_default().to_owned(),
-            address.language.clone(),
-        );
-        let key = (id, address.language.clone());
-        if state
-            .placed
-            .get(&key)
-            .is_some_and(|(held, _)| held.address != address)
-        {
-            state.placed.remove(&key);
-        }
-        drop(state);
         // It is read next. Start now, and let the reader join.
+        locate(client, id, language, &address);
         let client = client.clone();
         tokio::spawn(async move { load(&client, address).await });
     }
     Ok(result)
+}
+
+/// Remember where a record is now. That can be another document than the one
+/// it was last seen in.
+fn locate(client: &Client, id: Uuid, language: Option<&str>, address: &DocumentAddress) {
+    let mut state = client.desk.state();
+    state.languages.insert(
+        language.unwrap_or_default().to_owned(),
+        address.language.clone(),
+    );
+    let key = (id, address.language.clone());
+    let same = state
+        .placed
+        .get(&key)
+        .is_some_and(|(held, at)| held.address == *address && at.elapsed() < PLACED_FOR);
+    if same {
+        return;
+    }
+    state.placed.remove(&key);
+    if state.located.len() >= 50_000 {
+        state
+            .located
+            .retain(|_, (_, at)| at.elapsed() < PLACED_FOR / 4);
+    }
+    state.located.insert(key, (address.clone(), Instant::now()));
+}
+
+fn located(client: &Client, id: Uuid, language: Option<&str>) -> Option<DocumentAddress> {
+    let state = client.desk.state();
+    let language = state.languages.get(language.unwrap_or_default())?;
+    let (address, at) = state.located.get(&(id, language.clone()))?;
+    (at.elapsed() < PLACED_FOR).then(|| address.clone())
+}
+
+pub(crate) async fn preload(
+    client: &Client,
+    ids: &[Uuid],
+    language: Option<&str>,
+    newest: bool,
+) -> Result<()> {
+    let mut asks: Vec<tokio::task::JoinHandle<Result<()>>> = Vec::new();
+    for id in ids.iter().copied().collect::<HashSet<_>>() {
+        let known =
+            || client.desk.held(id, language).is_some() || located(client, id, language).is_some();
+        if !newest && known() {
+            continue;
+        }
+        let (client, language) = (client.clone(), language.map(str::to_owned));
+        asks.push(tokio::spawn(async move {
+            let record = ExchangeRecord {
+                id,
+                language: language.clone(),
+                etag: newest.then(|| "\"\"".to_owned()),
+                saved: true,
+            };
+            let answer = ask(&client, |to| Ask::Record(record, to)).await?;
+            if let Some(address) = answer.document {
+                locate(&client, id, language.as_deref(), &address);
+                tokio::spawn(async move { load(&client, address).await });
+            }
+            Ok(())
+        }));
+    }
+    for ask in asks {
+        ask.await.map_err(|_| Error::Protocol)??;
+    }
+    Ok(())
 }
 
 pub(crate) async fn lookup(
@@ -366,7 +431,19 @@ async fn find(
         if let Some(loaded) = client.desk.held(id, language) {
             return Ok(Found::In(loaded));
         }
+        if let Some(address) = located(client, id, language) {
+            let loaded = load(client, address).await?;
+            if loaded.items.contains_key(&id) {
+                return Ok(Found::In(loaded));
+            }
+        }
         let state = client.desk.state();
+        if saved
+            && let Some((reference, at)) = state.references.get(&key)
+            && at.elapsed() < REFERENCE_FOR
+        {
+            return Ok(Found::In(reference.clone()));
+        }
         if saved
             && state
                 .missing
@@ -392,15 +469,31 @@ async fn find(
         if state.missing.len() >= 10_000 {
             state.missing.retain(|_, at| at.elapsed() < MISSING_FOR);
         }
-        state.missing.insert(key, Instant::now());
+        state.missing.insert(key.clone(), Instant::now());
+    }
+    if let Some(bundle) = answer.reference {
+        let reference = Arc::new(Loaded {
+            address: DocumentAddress {
+                id,
+                language: bundle.edition.record.language.clone(),
+                version: String::new(),
+            },
+            size: 0,
+            items: HashMap::from([(id, *bundle)]),
+        });
+        let mut state = client.desk.state();
+        if state.references.len() >= 5_000 {
+            state.references.clear();
+        }
+        state
+            .references
+            .insert(key, (reference.clone(), Instant::now()));
+        return Ok(Found::In(reference));
     }
     let Some(address) = answer.document.clone() else {
         return Ok(Found::Said(answer));
     };
-    client.desk.state().languages.insert(
-        language.unwrap_or_default().to_owned(),
-        address.language.clone(),
-    );
+    locate(client, id, language, &address);
     let loaded = load(client, address).await?;
     if loaded.items.contains_key(&id) {
         return Ok(Found::In(loaded));

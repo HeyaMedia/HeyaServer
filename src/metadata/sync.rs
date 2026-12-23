@@ -1,7 +1,7 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
 use super::{
-    Tx, acoustic, episodes, hierarchy, items, joint_artists, listed, music_credits, snapshots,
-    wrong_artists,
+    Tx, acoustic, ahead, episodes, hierarchy, items, joint_artists, listed, music_credits,
+    snapshots, wrong_artists,
 };
 use anyhow::{Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
@@ -258,6 +258,11 @@ async fn completions(
         // Applying an event may read a record. Each effect is committed before the
         // cursor, and replay checks that the same receipt is still pending.
         let results: Vec<_> = page.completions.into_iter().map(|e| e.result).collect();
+        // One question for all of their records, instead of one after another.
+        let ids: Vec<_> = results.iter().filter_map(|r| r.entity_id).collect();
+        if let Err(error) = client.preload(&ids, None, true).await {
+            tracing::debug!(%error, "could not read finished records ahead");
+        }
         count += items::completed(pool, client, &results, &mut state.editions).await?;
         let mut tx = pool.begin().await?;
         feed.advance(&mut tx, page.stream_id, page.next, page.head)
@@ -390,6 +395,7 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         joint_artists::run(pool, &client),
         wrong_artists::run(pool, &client),
         listed::run(pool, &client),
+        ahead::run(pool, &client),
         songs
     )
     .0

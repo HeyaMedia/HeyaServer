@@ -1,5 +1,6 @@
 //! Direct catalogue reads are stateless. Library operations persist locally.
 mod acoustic;
+mod ahead;
 mod collections;
 mod credits;
 mod display_links;
