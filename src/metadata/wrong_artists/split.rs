@@ -64,7 +64,7 @@ fn latin(words: &[String]) -> bool {
 }
 
 /// The words that compare a whole name: without "the" in front, and "and".
-fn plain(name: &str) -> String {
+pub(super) fn plain(name: &str) -> String {
     let mut words = words(name);
     if words.first().is_some_and(|word| word == "the") {
         words.remove(0);

@@ -32,6 +32,8 @@ struct Entry {
     artist: Uuid,
     key: String,
     name: String,
+    /// The title that its record gave.
+    shown: String,
     /// The tagged ID, which is also the bound one.
     bound: String,
     record: Uuid,
@@ -271,7 +273,7 @@ pub(super) async fn pass(
     // A matched artist that shows another name than its files give it.
     let sql = format!(
         "SELECT l.id AS library,e.id AS artist,e.entity_key AS key,e.title AS name,
-                o.value AS bound,m.provider_entity_key AS record
+                e.display_title AS shown,o.value AS bound,m.provider_entity_key AS record
          FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='artist'
            AND lower(e.title)<>lower(e.display_title)
@@ -299,7 +301,11 @@ pub(super) async fn pass(
     let mut moved = 0;
     for entry in entries {
         let seen = stamp((&entry.name, &entry.bound, entry.record));
-        if state.is_settled(Check::Foreign, entry.artist, seen) {
+        // A record that shows our name needs no read.
+        let words = split::plain(&entry.name);
+        if state.is_settled(Check::Foreign, entry.artist, seen)
+            || !words.is_empty() && words == split::plain(&entry.shown)
+        {
             continue;
         }
         if moved == MOVED || Instant::now() > until {
