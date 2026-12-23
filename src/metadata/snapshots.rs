@@ -1088,7 +1088,13 @@ async fn publish(
     let record = &edition.record;
     if let Some(wanted) = wanted {
         let kind = evidence::detail_kind(&record.detail);
-        let compatible = wanted.kind == kind
+        // The service keeps a show once, as TV or as anime.
+        let compatible = wanted.kind.trim_start_matches("anime_")
+            == kind.trim_start_matches("anime_")
+            || matches!(
+                (wanted.kind.as_str(), kind),
+                ("tv", "anime") | ("anime", "tv")
+            )
             || (wanted.kind == "release_group" && kind == "release")
             || (wanted.kind == "release" && kind == "release_group");
         // A derived filename slot is not a competing provider claim when the
