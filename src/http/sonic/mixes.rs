@@ -107,6 +107,8 @@ impl Track {
     }
 }
 
+// Each candidate and its album and artist are looked up by ID. As plain joins
+// the thumbs-down filter makes the planner read every song first.
 macro_rules! tracks_with {
     ($candidates:expr, $version:literal) => {
         concat!($candidates, "
@@ -124,13 +126,12 @@ macro_rules! tracks_with {
         coalesce(reaction.loved, false) AS loved,
         coalesce(reaction.liked, false) AS liked,
         i.id IN ", marked!("liked"), " AS backed
-     FROM candidates c JOIN entities i ON i.id = c.id AND i.available AND i.kind = 'track'
+     FROM candidates c
+     CROSS JOIN LATERAL (SELECT * FROM entities WHERE id = c.id OFFSET 0) i
+     CROSS JOIN LATERAL (SELECT * FROM entities WHERE id = i.parent_id OFFSET 0) a
+     CROSS JOIN LATERAL (SELECT * FROM entities WHERE id = a.parent_id OFFSET 0) r
      JOIN library_access g ON g.library_id = i.library_id AND g.account_id = $1
      JOIN libraries l ON l.id = i.library_id AND l.kind = 'music' AND l.removed_at IS NULL
-     JOIN entities a ON a.id = i.parent_id AND a.library_id = i.library_id
-         AND a.available AND a.kind = 'album'
-     JOIN entities r ON r.id = a.parent_id AND r.library_id = i.library_id
-         AND r.available AND r.kind = 'artist'
      -- The matched ID comes last and wins over the file's tag.
      LEFT JOIN LATERAL (SELECT value FROM entities_details WHERE entity_id = r.id
          AND key = 'musicbrainz' ORDER BY ordinal DESC LIMIT 1) artist ON true
@@ -153,7 +154,10 @@ macro_rules! tracks_with {
          WHERE l.account_id = $1 AND l.type IN ('loved', 'liked', 'disliked')
      ) reaction
      LEFT JOIN sonic_analysis sp ON sp.file_id = active.file_id AND sp.model_version = ", $version, "
-     WHERE NOT coalesce(reaction.disliked, false)
+     WHERE i.available AND i.kind = 'track'
+       AND a.library_id = i.library_id AND a.available AND a.kind = 'album'
+       AND r.library_id = i.library_id AND r.available AND r.kind = 'artist'
+       AND NOT coalesce(reaction.disliked, false)
        AND i.id NOT IN ", marked!("disliked"))
     };
 }
