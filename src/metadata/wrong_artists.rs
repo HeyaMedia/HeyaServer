@@ -18,6 +18,7 @@ pub(super) use split::profile;
 
 use super::{
     PROVIDER_ORDINAL, hierarchy,
+    kept::{self, Kept},
     snapshots::{self, Proof},
     work::{self, ACTIVE_LIBRARIES},
 };
@@ -73,6 +74,10 @@ pub(super) struct Fill {
     /// Artists with an album whose tags name another ID. They go first.
     doubted: Option<(Instant, HashSet<Uuid>)>,
     seen: split::Seen,
+    /// The rows of the checks, see [`kept`].
+    whole: Kept<Album>,
+    albums: split::Rows,
+    unmatched: unmatched::Rows,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,7 +184,7 @@ impl Fill {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct Album {
     artist: Uuid,
     title: String,
@@ -328,15 +333,9 @@ pub(super) async fn pass(
     Ok(())
 }
 
-/// Move an entry whose albums all name another artist.
-async fn whole(
-    pool: &PgPool,
-    client: &Client,
-    state: &mut Fill,
-    cache: &mut hierarchy::EditionCache,
-    until: Instant,
-) -> Result<()> {
-    let now = Instant::now();
+/// The matched artists with their albums, of all or of the `only` artists.
+async fn credited_albums(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Album>> {
+    let narrow = only.map_or("", |_| " AND e.id=ANY($2)");
     let sql = format!(
         "SELECT e.id AS artist,e.title,b.value AS bound,
                 CASE WHEN am.match_state='ready' THEN am.provider_entity_key END AS record,
@@ -355,13 +354,39 @@ async fn whole(
          JOIN entity_metadata am ON am.entity_id=a.id
            AND (am.match_state IN ('queued','pending')
              OR am.match_state='ready' AND am.provider_entity_key IS NOT NULL)
-         WHERE l.kind='music'
+         WHERE l.kind='music'{narrow}
          ORDER BY e.id,a.id"
     );
-    let albums: Vec<Album> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(PROVIDER_ORDINAL)
-        .fetch_all(pool)
-        .await?;
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(PROVIDER_ORDINAL);
+    if let Some(only) = only {
+        query = query.bind(only);
+    }
+    query.fetch_all(pool).await
+}
+
+/// What the check of a whole entry reads of an artist.
+fn entry_stamp(albums: &[Album]) -> u64 {
+    stamp((
+        albums.first().map(|album| (&album.title, &album.bound)),
+        albums
+            .iter()
+            .map(|album| (album.record, album.tagged))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// Move an entry whose albums all name another artist.
+async fn whole(
+    pool: &PgPool,
+    client: &Client,
+    state: &mut Fill,
+    cache: &mut hierarchy::EditionCache,
+    until: Instant,
+) -> Result<()> {
+    let now = Instant::now();
+    let scope = state.whole.scope(pool, kept::ARTISTS).await?;
+    let rows = credited_albums(pool, scope.only.as_deref()).await?;
+    let albums = state.whole.update(scope, rows, |album| album.artist);
     if state
         .doubted
         .as_ref()
@@ -381,14 +406,7 @@ async fn whole(
         let Some(bound) = super::tag_mbid(&artist.bound) else {
             continue;
         };
-        let seen = stamp((
-            &artist.title,
-            &artist.bound,
-            albums
-                .iter()
-                .map(|album| (album.record, album.tagged))
-                .collect::<Vec<_>>(),
-        ));
+        let seen = entry_stamp(albums);
         if albums.iter().any(|album| album.record.is_none())
             || state.is_settled(Check::Whole, artist.artist, seen)
             || state.tried.get(&artist.artist).is_some_and(|at| *at > now)
@@ -413,6 +431,11 @@ async fn whole(
             state.settled.insert((Check::Whole, artist.artist), seen);
             continue;
         };
+        let current = credited_albums(pool, Some(&[artist.artist])).await?;
+        if entry_stamp(&current) != seen {
+            state.whole.replace(artist.artist, current);
+            continue;
+        }
         // The item can change or lose its lookups while the credits are read.
         let job = match work::Job::find(pool, artist.artist).await {
             Ok(job) => job,

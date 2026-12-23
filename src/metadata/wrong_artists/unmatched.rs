@@ -6,6 +6,7 @@
 use super::{Check, Fill, RETRY, split, stamp};
 use crate::metadata::{
     hierarchy,
+    kept::{self, Kept},
     snapshots::{self, Proof},
     work::{self, ACTIVE_LIBRARIES},
 };
@@ -14,8 +15,11 @@ use heya_metadata_client::{Client, Uuid};
 use sqlx::PgPool;
 use std::time::Instant;
 
-#[derive(sqlx::FromRow)]
-struct Album {
+/// The albums of unmatched artists, kept between rounds.
+pub(super) type Rows = Kept<Album>;
+
+#[derive(Clone, sqlx::FromRow)]
+pub(super) struct Album {
     artist: Uuid,
     name: String,
     /// None for an album without a match.
@@ -27,13 +31,9 @@ struct Album {
 /// A few artists in a run, as each one is written.
 const BOUND: usize = 4;
 
-pub(super) async fn pass(
-    pool: &PgPool,
-    client: &Client,
-    state: &mut Fill,
-    cache: &mut hierarchy::EditionCache,
-    until: Instant,
-) -> Result<()> {
+/// The unmatched artists with their albums, of all or of the `only` artists.
+async fn unbound(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Album>> {
+    let narrow = only.map_or("", |_| " AND e.id=ANY($1)");
     let sql = format!(
         "SELECT e.id AS artist,e.title AS name,
                 CASE WHEN am.match_state='ready' THEN am.provider_entity_key END AS record,
@@ -45,17 +45,42 @@ pub(super) async fn pass(
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
          JOIN entities a ON a.parent_id=e.id AND a.kind='album' AND a.available
          LEFT JOIN entity_metadata am ON am.entity_id=a.id
-         WHERE l.kind='music' AND lower(btrim(e.title))<>'various artists'
+         WHERE l.kind='music' AND lower(btrim(e.title))<>'various artists'{narrow}
          ORDER BY e.id,a.id"
     );
-    let albums: Vec<Album> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await?;
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+    if let Some(only) = only {
+        query = query.bind(only);
+    }
+    query.fetch_all(pool).await
+}
+
+/// What the check reads of an unmatched artist.
+fn entry_stamp(entry: &[Album]) -> u64 {
+    stamp((
+        entry.first().map(|album| &album.name),
+        entry
+            .iter()
+            .map(|album| (album.record, album.waiting))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+pub(super) async fn pass(
+    pool: &PgPool,
+    client: &Client,
+    state: &mut Fill,
+    cache: &mut hierarchy::EditionCache,
+    until: Instant,
+) -> Result<()> {
+    let scope = state.unmatched.scope(pool, kept::ARTISTS).await?;
+    let rows = unbound(pool, scope.only.as_deref()).await?;
+    let albums = state.unmatched.update(scope, rows, |album| album.artist);
     let mut bound = 0;
     for entry in albums.chunk_by(|a, b| a.artist == b.artist) {
         let artist = &entry[0];
         let records: Vec<Uuid> = entry.iter().filter_map(|album| album.record).collect();
-        let seen = stamp((&artist.name, &records));
+        let seen = entry_stamp(entry);
         if records.is_empty()
             || entry.iter().any(|album| album.waiting)
             || state.is_settled(Check::Unmatched, artist.artist, seen)
@@ -79,6 +104,11 @@ pub(super) async fn pass(
                 .insert((Check::Unmatched, artist.artist), seen);
             continue;
         };
+        let current = unbound(pool, Some(&[artist.artist])).await?;
+        if entry_stamp(&current) != seen {
+            state.unmatched.replace(artist.artist, current);
+            continue;
+        }
         let job = match work::Job::find(pool, artist.artist).await {
             Ok(job) => job,
             Err(sqlx::Error::RowNotFound) => continue,

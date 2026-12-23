@@ -13,6 +13,7 @@
 use super::{Check, Credit, Fill, PATIENCE, PAUSE, RETRY, fold, stamp};
 use crate::metadata::{
     PROVIDER_ORDINAL, hierarchy,
+    kept::{self, Kept},
     snapshots::{self, Proof},
     tag_mbid,
     work::{self, ACTIVE_LIBRARIES},
@@ -401,8 +402,11 @@ impl Reader<'_> {
     }
 }
 
-#[derive(sqlx::FromRow)]
-struct Held {
+/// The albums of matched artists, kept between rounds.
+pub(super) type Rows = Kept<Held>;
+
+#[derive(Clone, sqlx::FromRow)]
+pub(super) struct Held {
     library: Uuid,
     artist: Uuid,
     name: String,
@@ -466,6 +470,47 @@ async fn rebind(
     Ok(false)
 }
 
+/// The matched albums of matched artists, of all or of the `only` artists.
+async fn matched(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Held>> {
+    let narrow = only.map_or("", |_| " AND e.id=ANY($1)");
+    let sql = artists(
+        "a.id AS album,a.title,a.display_title AS shown,am.provider_entity_key AS record,
+         EXISTS (SELECT FROM entities t JOIN entity_files x ON x.entity_id=t.id
+             JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+             WHERE t.parent_id=a.id) AS chosen",
+        &format!(
+            "JOIN entities a ON a.parent_id=e.id AND a.kind='album' AND a.available
+             JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
+               AND am.provider_entity_key IS NOT NULL
+             WHERE l.kind='music'{narrow} ORDER BY e.id,a.id"
+        ),
+    );
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+    if let Some(only) = only {
+        query = query.bind(only);
+    }
+    query.fetch_all(pool).await
+}
+
+/// What the check of an entry's albums reads of them.
+fn entry_stamp(entry: &[Held]) -> u64 {
+    stamp(
+        entry
+            .iter()
+            .map(|a| {
+                (
+                    &a.name,
+                    &a.bound,
+                    a.bound_record,
+                    a.album,
+                    a.record,
+                    a.chosen,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 /// Give the albums of a second artist their own entry. One entry in a pass.
 async fn albums(
     pool: &PgPool,
@@ -474,36 +519,9 @@ async fn albums(
     cache: &mut hierarchy::EditionCache,
     until: Instant,
 ) -> Result<()> {
-    let sql = artists(
-        "a.id AS album,a.title,a.display_title AS shown,am.provider_entity_key AS record,
-         EXISTS (SELECT FROM entities t JOIN entity_files x ON x.entity_id=t.id
-             JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
-             WHERE t.parent_id=a.id) AS chosen",
-        "JOIN entities a ON a.parent_id=e.id AND a.kind='album' AND a.available
-         JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
-           AND am.provider_entity_key IS NOT NULL
-         WHERE l.kind='music' ORDER BY e.id,a.id",
-    );
-    let held: Vec<Held> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await?;
-    let entry_stamp = |entry: &[Held]| {
-        stamp(
-            entry
-                .iter()
-                .map(|a| {
-                    (
-                        &a.name,
-                        &a.bound,
-                        a.bound_record,
-                        a.album,
-                        a.record,
-                        a.chosen,
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-    };
+    let scope = state.albums.scope(pool, kept::ARTISTS).await?;
+    let rows = matched(pool, scope.only.as_deref()).await?;
+    let held = state.albums.update(scope, rows, |album| album.artist);
     let changed: HashSet<Uuid> = held
         .chunk_by(|a, b| a.artist == b.artist)
         .filter(|entry| !state.is_settled(Check::Albums, entry[0].artist, entry_stamp(entry)))
@@ -645,6 +663,11 @@ async fn albums(
             if !reader.unsure {
                 state.settled.insert((Check::Albums, artist.artist), seen);
             }
+            continue;
+        }
+        let current = matched(pool, Some(&[artist.artist])).await?;
+        if entry_stamp(&current) != seen {
+            state.albums.replace(artist.artist, current);
             continue;
         }
         let total: i64 =

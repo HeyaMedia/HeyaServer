@@ -557,6 +557,8 @@ struct Pass {
     seen: HashMap<Uuid, (String, Uuid)>,
     /// Matched songs whose tagged ID is checked, likewise.
     checked: HashMap<Uuid, (String, Option<Uuid>)>,
+    /// The songs that the tagged ID check reads.
+    matched: tagged::Rows,
     /// Songs and albums that gave no answer: not before when, and the pause
     /// that led there. Others get their turn meanwhile.
     later: HashMap<Uuid, (Instant, Duration)>,

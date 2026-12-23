@@ -9,7 +9,9 @@
 
 use super::{
     super::{
-        PROVIDER_ORDINAL, documents, hierarchy, snapshots,
+        PROVIDER_ORDINAL, documents, hierarchy,
+        kept::{self, Kept},
+        snapshots,
         work::{ACTIVE_LIBRARIES, Job},
     },
     Pass, Song, base, key, recordings, unfeatured,
@@ -300,8 +302,12 @@ pub(in crate::metadata) async fn rejected(
     Ok(found)
 }
 
-#[derive(sqlx::FromRow)]
-struct Matched {
+/// The matched songs that show another title than their own, kept between
+/// rounds, see [`kept`].
+pub(super) type Rows = Kept<Matched>;
+
+#[derive(Clone, sqlx::FromRow)]
+pub(super) struct Matched {
     song: Uuid,
     album: Uuid,
     version: String,
@@ -309,15 +315,9 @@ struct Matched {
     document: String,
 }
 
-/// Queue the matched songs whose tagged ID contradicts them, an album at a
-/// time. Each is read once for each state of the song and its album. False
-/// when some are left for the next run.
-pub(super) async fn repair(
-    pool: &PgPool,
-    client: &Client,
-    state: &mut Pass,
-    until: Instant,
-) -> Result<bool> {
+/// The matched songs that show another title, of all or of the `only` albums.
+async fn renamed(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Matched>> {
+    let narrow = only.map_or("", |_| " AND t.parent_id=ANY($1)");
     // A song that shows its own title agrees with its record.
     let sql = format!(
         "SELECT t.id AS song,t.parent_id AS album,m.xmin::text AS version,
@@ -330,12 +330,28 @@ pub(super) async fn repair(
          JOIN entities_details tag ON tag.entity_id=t.id AND tag.key='musicbrainz' AND tag.ordinal=0
          LEFT JOIN entity_metadata am ON am.entity_id=t.parent_id AND am.match_state='ready'
          WHERE l.kind='music'
-           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=t.id)
+           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=t.id){narrow}
          ORDER BY t.parent_id,t.id"
     );
-    let matched: Vec<Matched> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await?;
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+    if let Some(only) = only {
+        query = query.bind(only);
+    }
+    query.fetch_all(pool).await
+}
+
+/// Queue the matched songs whose tagged ID contradicts them, an album at a
+/// time. Each is read once for each state of the song and its album. False
+/// when some are left for the next run.
+pub(super) async fn repair(
+    pool: &PgPool,
+    client: &Client,
+    state: &mut Pass,
+    until: Instant,
+) -> Result<bool> {
+    let scope = state.matched.scope(pool, kept::ALBUMS).await?;
+    let rows = renamed(pool, scope.only.as_deref()).await?;
+    let matched = state.matched.update(scope, rows, |song| song.album);
     let now = Instant::now();
     let new: Vec<Matched> = matched
         .into_iter()
@@ -347,7 +363,14 @@ pub(super) async fn repair(
             return Ok(false);
         }
         let mut lists = Lists::new();
-        for song in album {
+        // The kept rows only say where to look.
+        let id = album[0].album;
+        let current = renamed(pool, Some(&[id])).await?;
+        state.matched.replace(id, current.clone());
+        for song in current
+            .iter()
+            .filter(|song| album.iter().any(|kept| kept.song == song.song))
+        {
             let checked = async {
                 let job = match Job::find(pool, song.song).await {
                     Ok(job) => job,
