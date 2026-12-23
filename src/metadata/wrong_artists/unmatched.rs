@@ -1,9 +1,10 @@
-//! Bind an artist without a match to the artist record that its albums credit.
-//! Every matched album must credit the same single main artist, under a record
-//! whose title or alias is our name. Two records, a joint credit or another
-//! name leave the artist for review.
+//! Bind an artist without a match to the artist record that its albums and
+//! songs credit. Of all credits of the matched ones, exactly one record must be
+//! under our name. When none is, every matched album must credit the same
+//! single main artist. The record's title or alias must be our name, so two
+//! records, a joint credit or another name leave the artist for review.
 
-use super::{Check, Fill, RETRY, split, stamp};
+use super::{Check, Fill, RETRY, fold, split, stamp};
 use crate::metadata::{
     hierarchy,
     kept::{self, Kept},
@@ -13,40 +14,54 @@ use crate::metadata::{
 use anyhow::Result;
 use heya_metadata_client::{Client, Uuid};
 use sqlx::PgPool;
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
 
-/// The albums of unmatched artists, kept between rounds.
+/// The albums and songs of unmatched artists, kept between rounds.
 pub(super) type Rows = Kept<Album>;
 
 #[derive(Clone, sqlx::FromRow)]
 pub(super) struct Album {
     artist: Uuid,
     name: String,
-    /// None for an album without a match.
+    /// False for a song.
+    album: bool,
+    /// None without a match.
     record: Option<Uuid>,
     /// Its matching has not finished.
     waiting: bool,
 }
 
 /// A few artists in a run, as each one is written.
-const BOUND: usize = 4;
+const BOUND: usize = 16;
 
-/// The unmatched artists with their albums, of all or of the `only` artists.
+/// The unmatched artists with their albums and songs, of all or of the `only`
+/// artists.
 async fn unbound(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Album>> {
     let narrow = only.map_or("", |_| " AND e.id=ANY($1)");
     let sql = format!(
-        "SELECT e.id AS artist,e.title AS name,
+        "SELECT e.id AS artist,e.title AS name,i.album,
                 CASE WHEN am.match_state='ready' THEN am.provider_entity_key END AS record,
-                coalesce(am.match_state,'queued') IN ('queued','pending') AS waiting
+                coalesce(am.match_state IN ('queued','pending'),i.album) AS waiting
          FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
          JOIN entity_metadata m ON m.entity_id=e.id
            AND m.match_state IN ('needs_review','no_match') AND m.provider_entity_key IS NULL
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-         JOIN entities a ON a.parent_id=e.id AND a.kind='album' AND a.available
-         LEFT JOIN entity_metadata am ON am.entity_id=a.id
+         CROSS JOIN LATERAL (
+             SELECT a.id,true AS album FROM entities a
+             WHERE a.parent_id=e.id AND a.kind='album' AND a.available
+             UNION
+             SELECT t.id,false FROM entities a
+             JOIN entities t ON t.parent_id=a.id AND t.kind='track' AND t.available
+             WHERE a.parent_id=e.id AND a.kind='album' AND a.available
+             UNION
+             SELECT t.id,false FROM music_credits c
+             JOIN entities t ON t.id=c.entity_id AND t.kind='track' AND t.available
+             WHERE c.artist_id=e.id
+         ) i
+         LEFT JOIN entity_metadata am ON am.entity_id=i.id
          WHERE l.kind='music' AND lower(btrim(e.title))<>'various artists'{narrow}
-         ORDER BY e.id,a.id"
+         ORDER BY e.id,i.id"
     );
     let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
     if let Some(only) = only {
@@ -61,7 +76,7 @@ fn entry_stamp(entry: &[Album]) -> u64 {
         entry.first().map(|album| &album.name),
         entry
             .iter()
-            .map(|album| (album.record, album.waiting))
+            .map(|item| (item.album, item.record, item.waiting))
             .collect::<Vec<_>>(),
     ))
 }
@@ -79,10 +94,10 @@ pub(super) async fn pass(
     let mut bound = 0;
     for entry in albums.chunk_by(|a, b| a.artist == b.artist) {
         let artist = &entry[0];
-        let records: Vec<Uuid> = entry.iter().filter_map(|album| album.record).collect();
+        let records: Vec<Uuid> = entry.iter().filter_map(|item| item.record).collect();
         let seen = entry_stamp(entry);
         if records.is_empty()
-            || entry.iter().any(|album| album.waiting)
+            || entry.iter().any(|item| item.album && item.waiting)
             || state.is_settled(Check::Unmatched, artist.artist, seen)
             || state
                 .tried
@@ -94,11 +109,29 @@ pub(super) async fn pass(
         if !state.read_credits(pool, client, &records, until).await? {
             break;
         }
-        let mut credited = records
+        let name = fold(&artist.name);
+        let named: BTreeSet<Uuid> = records
             .iter()
-            .map(|record| split::sole(&state.credits[record]).map(|(record, _)| record));
-        let first = credited.next().flatten();
-        let Some(target) = first.filter(|_| credited.all(|other| other == first)) else {
+            .flat_map(|record| &state.credits[record])
+            .filter(|credit| credit.name == name)
+            .filter_map(|credit| credit.record)
+            .collect();
+        let target = match named.len() {
+            0 => {
+                let mut albums = entry
+                    .iter()
+                    .filter(|item| item.album)
+                    .filter_map(|item| item.record)
+                    .map(|record| split::sole(&state.credits[&record]).map(|(record, _)| record));
+                let first = albums.next().flatten();
+                first.filter(|_| albums.all(|other| other == first))
+            }
+            // A song that is still being matched can name a second one.
+            1 if entry.iter().any(|item| item.waiting) => continue,
+            1 => named.first().copied(),
+            _ => None,
+        };
+        let Some(target) = target else {
             state
                 .settled
                 .insert((Check::Unmatched, artist.artist), seen);
@@ -122,8 +155,8 @@ pub(super) async fn pass(
         }
         match snapshots::bind_credited(pool, client, &job, target, &artist.name, cache).await? {
             Proof::Bound => {
-                tracing::info!(artist=%artist.name, record=%target, albums=records.len(),
-                    "its albums credit one artist of this name");
+                tracing::info!(artist=%artist.name, record=%target, items=records.len(),
+                    "its albums and songs credit one artist of this name");
                 bound += 1;
                 if bound == BOUND {
                     break;
