@@ -3,19 +3,23 @@ use api::*;
 pub use heya_metadata_api as api;
 use reqwest::{RequestBuilder, Response, StatusCode, Url, header};
 use serde::de::DeserializeOwned;
+mod gather;
 mod pace;
+use gather::Desk;
+pub use gather::keep_documents_in;
 use pace::Pacer;
 use std::{sync::Arc, time::Duration};
 pub use uuid::Uuid;
 
-#[derive(Debug, thiserror::Error)]
+/// Several callers can wait for one answer, so an error can be cloned.
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     #[error("invalid metadata server URL")]
     Base,
     #[error("missing or invalid metadata bearer token")]
     Token,
     #[error("metadata HTTP failure: {0}")]
-    Transport(#[source] reqwest::Error),
+    Transport(#[source] Arc<reqwest::Error>),
     #[error("metadata error {status} ({code})")]
     Service {
         status: u16,
@@ -33,7 +37,7 @@ impl From<reqwest::Error> for Error {
         if e.is_decode() {
             Self::Protocol
         } else {
-            Self::Transport(e.without_url())
+            Self::Transport(Arc::new(e.without_url()))
         }
     }
 }
@@ -74,8 +78,12 @@ pub enum Read<T> {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// Sends no token. Documents are the same for everybody, and a cache in
+    /// between only keeps what was asked for without one.
+    open: reqwest::Client,
     base: Url,
     pacer: Arc<Pacer>,
+    desk: Arc<Desk>,
     background: bool,
 }
 
@@ -110,17 +118,28 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
+        let open = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
         let pacer = Pacer::shared(&base, token);
+        let desk = Desk::shared(&base, token);
         Ok(Self {
             http,
+            open,
             base,
             pacer,
+            desk,
             background: false,
         })
     }
 
     /// Unattended work, such as an import. It keeps places free for what a
     /// person asks for, and is refused here instead of by the service.
+    ///
+    /// Its questions are gathered for a moment and go out together, and its
+    /// records come from complete documents that are read once and kept.
     pub fn background(mut self) -> Self {
         self.background = true;
         self
@@ -180,6 +199,10 @@ impl Client {
     }
 
     pub async fn search(&self, query: &Search) -> Result<Vec<Hit>> {
+        // One that waits for providers would hold up the others.
+        if self.background && (query.saved == Some(true) || query.exact == Some(true)) {
+            return gather::search(self, query).await;
+        }
         get(self, self.http.get(self.url("search")).query(query)).await
     }
     pub async fn anime_titles(&self, title: &str) -> Result<Vec<AnimeTitle>> {
@@ -206,6 +229,9 @@ impl Client {
         // Without a place the service still answers what needs no new
         // provider request. The rest fails as `needs_place`.
         let place = self.pacer.place(self).await?;
+        if self.background {
+            return gather::lookup(self, input, place.is_none()).await;
+        }
         let mut request = self.http.post(self.url("lookups")).json(input);
         if place.is_none() {
             request = request.header("heya-queue", "none");
@@ -229,10 +255,17 @@ impl Client {
         .await
     }
     pub async fn lookup_status(&self, id: Uuid) -> Result<LookupResult> {
+        if self.background {
+            return gather::receipt(self, id).await;
+        }
         get(self, self.http.get(self.url(&format!("lookups/{id}")))).await
     }
     pub async fn completions(&self, cursor: &Cursor) -> Result<CompletionPage> {
-        get(self, self.http.get(self.url("completions")).query(cursor)).await
+        let page: CompletionPage =
+            get(self, self.http.get(self.url("completions")).query(cursor)).await?;
+        self.desk
+            .forget(page.completions.iter().filter_map(|c| c.result.entity_id));
+        Ok(page)
     }
     pub async fn resolve(&self, candidate: Uuid) -> Result<Submission> {
         submit(
@@ -311,6 +344,9 @@ impl Client {
         language: Option<&str>,
         etag: Option<&str>,
     ) -> Result<Read<Edition>> {
+        if let Some(found) = gather::record(self, id, language, etag).await? {
+            return Ok(found);
+        }
         read(
             self,
             with_locale(self.http.get(self.url(&format!("catalog/{id}"))), language),
@@ -330,6 +366,9 @@ impl Client {
         .await
     }
     pub async fn links(&self, id: Uuid, query: &LinkQuery) -> Result<LinkPage> {
+        if let Some(page) = gather::links(self, id, query).await? {
+            return Ok(page);
+        }
         get(
             self,
             self.http
@@ -364,6 +403,12 @@ impl Client {
         .await
     }
     pub async fn bulk(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
+        if self.background {
+            return gather::bulk(self, request).await;
+        }
+        self.bulk_direct(request).await
+    }
+    async fn bulk_direct(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
         get(self, self.http.post(self.url("catalog/bulk")).json(request)).await
     }
     /// Credits of recordings and releases, by MusicBrainz ID.
@@ -382,7 +427,9 @@ impl Client {
         get(self, self.http.post(self.url("batch")).json(batch)).await
     }
     pub async fn changes(&self, cursor: &Cursor) -> Result<ChangePage> {
-        get(self, self.http.get(self.url("changes")).query(cursor)).await
+        let page: ChangePage = get(self, self.http.get(self.url("changes")).query(cursor)).await?;
+        self.desk.forget(page.changes.iter().map(|c| c.entity_id));
+        Ok(page)
     }
     pub async fn movie(
         &self,

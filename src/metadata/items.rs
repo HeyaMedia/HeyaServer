@@ -244,7 +244,7 @@ pub(crate) async fn pin(conn: &mut PgConnection, id: Uuid, provider: Uuid) -> sq
 }
 
 /// Songs, albums, artists or series whose lookups run at once.
-const LOOKUPS: usize = 10;
+const LOOKUPS: usize = 32;
 
 // Two minutes. Credits and release cuts differ by less.
 const RUNTIME_TOLERANCE_MS: i64 = 120_000;

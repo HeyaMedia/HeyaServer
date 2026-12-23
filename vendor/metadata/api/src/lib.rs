@@ -291,6 +291,122 @@ pub struct Batch {
     #[schemars(length(min = 1, max = 100))]
     pub items: Vec<Known>,
 }
+/// Many questions in one request. Answers come in the order of the questions,
+/// each with the HTTP status it would have had by itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Exchange {
+    /// Lookups to submit, as on /v1/lookups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    pub lookups: Vec<ExchangeLookup>,
+    /// Lookups to recover by their request_id, as on /v1/lookups/{request_id}.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    pub receipts: Vec<Uuid>,
+    /// Searches of what is saved. Each needs `saved` or `exact`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 32))]
+    pub searches: Vec<Search>,
+    /// Records to find the documents of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    pub records: Vec<ExchangeRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExchangeLookup {
+    #[serde(flatten)]
+    pub lookup: Lookup,
+    /// As the header Heya-Queue: none. Answer only from what is known.
+    #[serde(default)]
+    pub known_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExchangeRecord {
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Answer 304 when this is still the current edition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    /// Never start a lookup for a record that is not saved yet. Answer 404.
+    #[serde(default)]
+    pub saved: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ExchangePage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lookups: Vec<LookupAnswer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<LookupAnswer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searches: Vec<SearchAnswer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<RecordAnswer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LookupAnswer {
+    /// 200, or 202 while pending. 204 when a `known_only` lookup needs a provider.
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<LookupResult>,
+    /// Where the record that was found can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentAddress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SearchAnswer {
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub hits: Vec<Hit>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct RecordAnswer {
+    /// 200, or as on /v1/catalog/{id}.
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    /// With 202, the receipt to poll. With 308, the record that replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Uuid>,
+    /// With 200, the document that holds the record and all its links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentAddress>,
+}
+
+/// A document is at /v1/documents/{language}/{id}/{version}. That address never
+/// holds anything else, so keep what you read from it for as long as you like.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentAddress {
+    /// The artist, series, album or other record that the document is about.
+    pub id: Uuid,
+    pub language: String,
+    pub version: String,
+}
+
+/// A record together with everything below it: an artist with all albums,
+/// editions and songs, or a series with all seasons and episodes.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Document {
+    pub id: Uuid,
+    pub language: String,
+    pub version: String,
+    pub items: Vec<CatalogBundle>,
+}
+
 /// Read saved editions and their links in one round trip.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -312,6 +428,24 @@ pub struct CatalogBundle {
     pub edition: Edition,
     pub etag: String,
     pub links: Vec<Link>,
+}
+
+impl CatalogBundle {
+    /// Whether a bulk read goes down this relation. It never walks an artist's
+    /// credits or a link back to a parent.
+    pub fn follows(&self, relation: &str) -> bool {
+        match &self.edition.record.detail {
+            Detail::Tv(_) | Detail::Anime(_) => {
+                relation == "season"
+                    || (relation == "episode" && !self.edition.record.counts.contains_key("season"))
+            }
+            Detail::Season(_) | Detail::AnimeSeason(_) => relation == "episode",
+            Detail::Artist(_) => matches!(relation, "release_group" | "release" | "store_release"),
+            Detail::ReleaseGroup(_) => matches!(relation, "release" | "store_release"),
+            Detail::Release(_) => matches!(relation, "track" | "store_track"),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -563,4 +697,18 @@ pub struct LinkQuery {
     /// Follow the returned next offset with the same filters and language. Restart if revision changes.
     #[schemars(range(min = 0, max = 100000))]
     pub offset: Option<i64>,
+}
+
+impl LinkQuery {
+    /// Whether a link passes the filters. Every order, season and number has to
+    /// be in the same placement.
+    pub fn matches(&self, link: &Link) -> bool {
+        self.relation.as_ref().is_none_or(|r| &link.relation == r)
+            && ((self.order.is_none() && self.season.is_none() && self.number.is_none())
+                || link.placements.iter().any(|p| {
+                    self.order.as_ref().is_none_or(|order| &p.scheme == order)
+                        && self.season.is_none_or(|season| p.season == season)
+                        && self.number.as_ref().is_none_or(|n| &p.episode == n)
+                }))
+    }
 }

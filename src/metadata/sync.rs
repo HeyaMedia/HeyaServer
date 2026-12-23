@@ -33,6 +33,8 @@ pub(super) struct Consumer {
     joint_artists: joint_artists::Fill,
     wrong_artists: wrong_artists::Fill,
     track_lists: items::TrackLists,
+    /// When the feed of finished lookups is read again.
+    next_completions: Option<std::time::Instant>,
 }
 
 impl Consumer {
@@ -212,15 +214,24 @@ async fn completions(
     force: bool,
     state: &mut Consumer,
 ) -> Result<usize> {
-    let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM entity_metadata
-        WHERE match_state='pending' AND lookup_request_key IS NOT NULL)",
+    let now = std::time::Instant::now();
+    if !force && state.next_completions.is_some_and(|next| next > now) {
+        return Ok(0);
+    }
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT FROM entity_metadata
+        WHERE match_state='pending' AND lookup_request_key IS NOT NULL LIMIT 20) p",
     )
     .fetch_one(pool)
     .await?;
-    if !force && !pending {
+    if !force && pending == 0 {
         return Ok(0);
     }
+    // An import would wait for its places in the queue, so it looks more often.
+    // The service has many readers. They should not all come at once.
+    let pause = if pending >= 20 { 5_000 } else { 30_000 };
+    let spread = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * pause / 2_560;
+    state.next_completions = Some(now + Duration::from_millis(pause + spread));
     let mut feed = Feed::load(pool, "completed").await?;
     if feed.stream.is_none() {
         completion_reset(pool, client, &mut feed).await?;
@@ -346,6 +357,7 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
     // Unattended work leaves room for what a person asks for.
     let client = Client::new(&root, &token)?.background();
+    heya_metadata_client::keep_documents_in(crate::storage::dir("metadata-shared"));
     let consumer = async {
         let mut state = Consumer::default();
         let mut delay = 2;

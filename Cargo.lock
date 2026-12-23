@@ -1435,9 +1435,11 @@ dependencies = [
 name = "heya-metadata-client"
 version = "0.1.9"
 dependencies = [
+ "flate2",
  "heya-metadata-api",
  "reqwest",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "uuid",
