@@ -42,7 +42,7 @@ use crate::library::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::LazyLock};
 use tokio::process::Command as Process;
 use uuid::Uuid;
 
@@ -273,7 +273,7 @@ pub struct SonicLibrary {
 }
 
 /// Tracks of one music library that search by description can find.
-#[derive(serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
+#[derive(Clone, serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
 pub struct TextCoverage {
     library_id: Uuid,
     name: String,
@@ -283,6 +283,14 @@ pub struct TextCoverage {
 }
 
 pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
+    static KEPT: LazyLock<crate::kept::Kept<(), Vec<TextCoverage>>> =
+        LazyLock::new(Default::default);
+    let pool = pool.clone();
+    KEPT.get((), async move { count_text_coverage(&pool).await })
+        .await
+}
+
+async fn count_text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
     Ok(sqlx::query_as(concat!(
         "SELECT l.id AS library_id, l.name, count(f.file_id) AS tracks,
              count(p.file_id) AS with_text_embedding
