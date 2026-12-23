@@ -221,40 +221,52 @@ pub(super) async fn more_from_label(
     }
 }
 
-/// One label of the account's most played albums that has enough albums. Each
-/// album's label comes from the tags of one of its files.
+/// One label of the account's most played albums that has enough albums. An
+/// album belongs to a label that one of its files names.
 async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Result<Option<Pick>> {
     let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
-        "WITH labelled AS MATERIALIZED (
-            SELECT album.id,album.year,tag.value AS label FROM entities album
-            JOIN entities artist ON artist.id=album.parent_id AND artist.available
+        // Only the labels the account played, not the label of every album.
+        "WITH played AS MATERIALIZED (
+            SELECT track.parent_id AS id,sum(p.play_count) AS n FROM entity_progress p
+            JOIN entities track ON track.id=p.entity_id AND track.kind='track'
+            WHERE p.account_id=$1 AND p.play_count>0
+            GROUP BY track.parent_id
+         ), wanted AS MATERIALIZED (
+            SELECT tag.label,sum(played.n) AS n FROM played
+            JOIN entities album ON album.id=played.id AND album.library_id=ANY($2)
             CROSS JOIN LATERAL (
-                SELECT d.value FROM entities t
+                SELECT lower(btrim(d.value)) AS label FROM entities t
                 JOIN entity_files s ON s.entity_id=t.id
                 JOIN library_files_details d ON d.file_id=s.file_id AND d.ordinal=0
                     AND d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
                 WHERE t.parent_id=album.id AND t.kind='track' AND t.available
                 ORDER BY d.key,t.id LIMIT 1
             ) tag
-            WHERE album.kind='album' AND album.available AND album.library_id=ANY($2)
-                AND lower(btrim(tag.value)) NOT IN ('','[no label]')
-         ), played AS (
-            SELECT track.parent_id AS id,sum(p.play_count) AS n FROM entity_progress p
-            JOIN entities track ON track.id=p.entity_id AND track.kind='track'
-            WHERE p.account_id=$1 AND p.play_count>0
-            GROUP BY track.parent_id
+            WHERE tag.label NOT IN ('','[no label]')
+            GROUP BY tag.label ORDER BY n DESC,tag.label LIMIT 40
+         ), sized AS MATERIALIZED (
+            SELECT wanted.n,wanted.label,found.name,found.albums FROM wanted
+            CROSS JOIN LATERAL (
+                SELECT min(own.name) AS name,
+                    array_agg(own.id ORDER BY own.year DESC NULLS LAST,own.id) AS albums
+                FROM (
+                    SELECT album.id,album.year,min(btrim(d.value)) AS name
+                    FROM library_files_details d
+                    JOIN entity_files s ON s.file_id=d.file_id
+                    JOIN entities t ON t.id=s.entity_id AND t.kind='track' AND t.available
+                    JOIN entities album ON album.id=t.parent_id AND album.kind='album'
+                        AND album.available AND album.library_id=ANY($2)
+                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
+                    WHERE d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
+                        AND d.ordinal=0 AND octet_length(d.value)<=1000
+                        AND lower(btrim(d.value))=wanted.label
+                    GROUP BY album.id,album.year
+                ) own
+            ) found
+            WHERE cardinality(found.albums)>=$4
          ), top AS (
-            SELECT sizes.label FROM played
-            JOIN labelled l ON l.id=played.id
-            JOIN (SELECT lower(label) AS label FROM labelled GROUP BY 1 HAVING count(*)>=$4) sizes
-                ON sizes.label=lower(l.label)
-            GROUP BY sizes.label ORDER BY sum(played.n) DESC,sizes.label LIMIT 10
-         ), chosen AS (
-            SELECT label FROM top ORDER BY hashtextextended(label,$3) LIMIT 1
-         ) SELECT (SELECT min(l.label) FROM labelled l WHERE lower(l.label)=chosen.label),
-             ARRAY(SELECT l.id FROM labelled l WHERE lower(l.label)=chosen.label
-                   ORDER BY l.year DESC NULLS LAST,l.id LIMIT $5)
-           FROM chosen",
+            SELECT * FROM sized ORDER BY n DESC,label LIMIT 10
+         ) SELECT name,albums[1:$5] FROM top ORDER BY hashtextextended(label,$3) LIMIT 1",
     )
     .bind(user)
     .bind(libs)

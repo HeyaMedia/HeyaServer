@@ -1,5 +1,13 @@
 //! Home uses the account's row preferences and the grant-filtered, hydrated shelves.
 use super::*;
+use std::sync::Arc;
+
+pub(super) async fn banner_choice(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key='home_banner'")
+        .bind(user)
+        .fetch_optional(pool)
+        .await
+}
 
 /// The candidates for the banner in order, by the account's choice.
 pub(super) async fn banner(
@@ -7,11 +15,7 @@ pub(super) async fn banner(
     user: Uuid,
     shelves: &BTreeMap<String, Vec<Uuid>>,
 ) -> sqlx::Result<Vec<Uuid>> {
-    let choice: Option<String> =
-        sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key='home_banner'")
-            .bind(user)
-            .fetch_optional(pool)
-            .await?;
+    let choice = banner_choice(pool, user).await?;
     let shelf = |key: &str| shelves.get(key).map(Vec::as_slice).unwrap_or_default();
     Ok(match choice.as_deref() {
         Some("off") => Vec::new(),
@@ -119,24 +123,35 @@ async fn recent_artists(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<(i64, Vec<Uuid>)> {
-    sqlx::query_as(
-        "WITH arrived AS MATERIALIZED (
-            SELECT parent_id AS id,max(added_at) AS at FROM entities
-            WHERE kind='album' AND available AND library_id=ANY($1) AND id<>ALL($2)
-            GROUP BY parent_id
-         ), shown AS MATERIALIZED (
-            SELECT a.id,a.at FROM arrived a JOIN entities b ON b.id=a.id
-            WHERE b.available AND b.id<>ALL($2)
-         )
-         SELECT (SELECT count(*) FROM shown),
-            ARRAY(SELECT id FROM shown ORDER BY at DESC,id DESC LIMIT $3 OFFSET $4)",
-    )
-    .bind(libs)
-    .bind(hidden)
-    .bind(limit)
-    .bind(offset)
-    .fetch_one(pool)
-    .await
+    // Every album has a say in the order, so the whole list is kept for a while.
+    static KEPT: LazyLock<kept::Kept<(Vec<Uuid>, usize), Arc<Vec<Uuid>>>> =
+        LazyLock::new(Default::default);
+    let mut libs = libs.to_vec();
+    libs.sort_unstable();
+    let hidden = hidden.to_vec();
+    let pool = pool.clone();
+    let ids = KEPT
+        .get((libs.clone(), hidden.len()), async move {
+            sqlx::query_scalar(
+                "WITH arrived AS MATERIALIZED (
+                    SELECT parent_id AS id,max(added_at) AS at FROM entities
+                    WHERE kind='album' AND available AND library_id=ANY($1) AND id<>ALL($2)
+                    GROUP BY parent_id
+                 ) SELECT a.id FROM arrived a JOIN entities b ON b.id=a.id
+                 WHERE b.available AND b.id<>ALL($2) ORDER BY a.at DESC,a.id DESC",
+            )
+            .bind(libs)
+            .bind(hidden)
+            .fetch_all(&pool)
+            .await
+            .map(Arc::new)
+        })
+        .await?;
+    let page = ids
+        .iter()
+        .skip(offset.max(0) as usize)
+        .take(limit.max(0) as usize);
+    Ok((ids.len() as i64, page.copied().collect()))
 }
 
 /// Whether a library list holds titles that are as new as their contents.
@@ -196,7 +211,7 @@ pub(super) const HISTORY: [(&str, media::MusicAlbumShelf); 6] = [
     ("more-from-label", media::MusicAlbumShelf::MoreFromLabel),
 ];
 /// The rows of one kind, newest first.
-const NEWEST: [(&str, &str); 6] = [
+pub(super) const NEWEST: [(&str, &str); 6] = [
     ("movies", "movie"),
     ("series", "tv"),
     ("albums", "album"),
@@ -316,6 +331,8 @@ struct HomeSection {
     shelf: Option<std::borrow::Cow<'static, str>>,
     total: i64,
     more: Option<HomeDestination>,
+    /// In an outline: the row's titles, and whether it has any, come with its part.
+    pending: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -376,8 +393,12 @@ pub(super) async fn pinned_lists(
     user: Uuid,
     libs: &[Uuid],
     copies: &copies::Copies,
+    part: Option<&str>,
 ) -> Result<Vec<PinnedRow>, ApiError> {
-    let lists: Vec<PinnedList> = sqlx::query_as(
+    if part.is_some_and(|part| part != "outline" && !part.starts_with("list-")) {
+        return Ok(Vec::new());
+    }
+    let mut lists: Vec<PinnedList> = sqlx::query_as(
         "SELECT id,coalesce(name,'List') AS name,rules FROM lists
          WHERE account_id=$1 AND type='list' AND pin_position IS NOT NULL
          ORDER BY pin_position,id",
@@ -385,6 +406,17 @@ pub(super) async fn pinned_lists(
     .bind(user)
     .fetch_all(pool)
     .await?;
+    let row = |list: &PinnedList, ids| PinnedRow {
+        key: format!("list-{}", list.id),
+        name: list.name.clone(),
+        smart: list.rules.as_ref().map(|rules| rules.title_sort()),
+        ids,
+    };
+    match part {
+        Some("outline") => return Ok(lists.iter().map(|list| row(list, Vec::new())).collect()),
+        Some(part) => lists.retain(|list| part == format!("list-{}", list.id)),
+        None => {}
+    }
     let mut rows = Vec::with_capacity(lists.len());
     for some in lists.chunks(3) {
         let titles = futures_util::future::try_join_all(
@@ -392,12 +424,7 @@ pub(super) async fn pinned_lists(
                 .map(|list| list_titles(pool, user, libs, copies, list)),
         )
         .await?;
-        rows.extend(some.iter().zip(titles).map(|(list, ids)| PinnedRow {
-            key: format!("list-{}", list.id),
-            name: list.name.clone(),
-            smart: list.rules.as_ref().map(|rules| rules.title_sort()),
-            ids,
-        }));
+        rows.extend(some.iter().zip(titles).map(|(list, ids)| row(list, ids)));
     }
     Ok(rows)
 }
@@ -439,16 +466,17 @@ impl Page {
         user: Uuid,
         libs: &[Uuid],
         copies: &copies::Copies,
+        part: Option<&str>,
     ) -> sqlx::Result<()> {
-        for (key, (total, ids)) in [
-            ("for_you", for_you(pool, user, libs, 0, 16).await?),
-            (
-                "recent_artists",
-                recent_artists(pool, libs, copies.hidden(), 0, 16).await?,
-            ),
-        ] {
-            self.totals.insert(key.into(), total);
-            self.put(key, ids);
+        if part.is_none_or(|part| part == "for-you") {
+            let (total, ids) = for_you(pool, user, libs, 0, 16).await?;
+            self.totals.insert("for_you".into(), total);
+            self.put("for_you", ids);
+        }
+        if part.is_none_or(|part| part == "artists") {
+            let (total, ids) = recent_artists(pool, libs, copies.hidden(), 0, 16).await?;
+            self.totals.insert("recent_artists".into(), total);
+            self.put("recent_artists", ids);
         }
         Ok(())
     }
@@ -673,7 +701,13 @@ impl Page {
         Ok(())
     }
 
-    pub(super) async fn home_layout(&self, pool: &PgPool, user: Uuid) -> sqlx::Result<Home> {
+    pub(super) async fn home_layout(
+        &self,
+        pool: &PgPool,
+        user: Uuid,
+        part: Option<&str>,
+    ) -> sqlx::Result<Home> {
+        let outline = part == Some("outline");
         let saved: Vec<Preference> = sqlx::query_as(
             "SELECT r.value AS id,s.value IS DISTINCT FROM 'false' AS shown FROM config c
              CROSS JOIN LATERAL generate_series(1,CASE WHEN c.value ~ '^[0-9]{1,2}$'
@@ -704,9 +738,20 @@ impl Page {
                         key: Option<&'static str>,
                         total,
                         more: Option<(&'static str, &'static str)>| {
-            if total > 0
-                && key.is_none_or(|k| self.shelves.get(k).is_some_and(|ids| !ids.is_empty()))
-            {
+            let shown = if outline {
+                // Leave out only what the catalog's counts rule out.
+                match id {
+                    "watching" => titles > 0,
+                    "artists" => count("artist") > 0,
+                    "for-you" | "top-rated" => count("movie") + count("tv") + count("anime") > 0,
+                    _ if HISTORY.iter().any(|row| row.0 == id) => count("album") > 0,
+                    _ => total > 0,
+                }
+            } else {
+                total > 0
+                    && key.is_none_or(|k| self.shelves.get(k).is_some_and(|ids| !ids.is_empty()))
+            };
+            if shown {
                 sections.push(HomeSection {
                     id: id.into(),
                     title,
@@ -719,6 +764,7 @@ impl Page {
                         view: None,
                         list: None,
                     }),
+                    pending: outline,
                 });
             }
         };
@@ -790,13 +836,15 @@ impl Page {
                         Some(("albums", "added")),
                     );
                     for (id, shelf) in HISTORY {
-                        let (key, _) = shelf.label();
-                        let Some(title) = self.headings.get(key) else {
-                            continue;
+                        let (key, label) = shelf.label();
+                        let title = match self.headings.get(key) {
+                            Some(title) => title.clone(),
+                            None if outline => label.into(),
+                            None => continue,
                         };
                         push(
                             id,
-                            title.clone(),
+                            title,
                             Squares,
                             Some(key),
                             count(key),
@@ -847,7 +895,7 @@ impl Page {
                     .shelves
                     .get(&row.key)
                     .is_some_and(|ids| !ids.is_empty());
-                (total > 0 && shown).then(|| HomeSection {
+                (outline || total > 0 && shown).then(|| HomeSection {
                     id: row.key.clone().into(),
                     title: row.name.clone().into(),
                     layout: Posters,
@@ -863,12 +911,15 @@ impl Page {
                         }),
                         list: Some(row.key.clone()),
                     }),
+                    pending: outline,
                 })
             })
             .collect();
         sections.splice(at..at, pinned);
         let hero = self.shelves["featured"].clone();
-        let empty = if self.libraries.is_empty() {
+        let empty = if part.is_some() && !outline {
+            None
+        } else if self.libraries.is_empty() {
             Some(HomeEmpty::NoGrants)
         } else if titles == 0 && sections.is_empty() {
             Some(HomeEmpty::NoTitles)

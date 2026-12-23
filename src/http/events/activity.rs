@@ -391,16 +391,18 @@ struct LibraryWork {
 }
 
 // Every admin connection samples activity, so share the counts for a few seconds.
-static WORK: LazyLock<Mutex<HashMap<Uuid, (Instant, LibraryWork)>>> =
+static WORK: LazyLock<Mutex<HashMap<Uuid, (Instant, Duration, LibraryWork)>>> =
     LazyLock::new(Default::default);
 const WORK_TTL: Duration = Duration::from_secs(5);
 
 async fn library_work(conn: &mut PgConnection, library: Uuid) -> sqlx::Result<LibraryWork> {
-    if let Some((at, work)) = WORK.lock().unwrap().get(&library)
-        && at.elapsed() < WORK_TTL
+    // Counting a large library takes long. Spend little of the time on it.
+    if let Some((at, took, work)) = WORK.lock().unwrap().get(&library)
+        && at.elapsed() < WORK_TTL.max(*took * 100)
     {
         return Ok(work.clone());
     }
+    let start = Instant::now();
     let work: LibraryWork = sqlx::query_as(
         "SELECT
             (SELECT count(*) FROM library_files WHERE library_id=$1 AND status<>'missing'
@@ -416,6 +418,6 @@ async fn library_work(conn: &mut PgConnection, library: Uuid) -> sqlx::Result<Li
     .await?;
     WORK.lock()
         .unwrap()
-        .insert(library, (Instant::now(), work.clone()));
+        .insert(library, (Instant::now(), start.elapsed(), work.clone()));
     Ok(work)
 }

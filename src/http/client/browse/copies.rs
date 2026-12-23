@@ -17,16 +17,12 @@ impl Copies {
         libs: &[Uuid],
         request: &Browse,
     ) -> Result<Self, ApiError> {
-        let mut copies = Self::default();
         if libs.is_empty()
             || matches!(request.view, View::Playlist | View::Saved | View::Lists)
             || matches!(request.group.as_deref(), Some("books" | "audiobooks"))
         {
-            return Ok(copies);
+            return Ok(Self::default());
         }
-        let focus = request
-            .id
-            .filter(|_| matches!(request.view, View::Detail | View::Library | View::Shuffle));
         let kinds = match request.group.as_deref() {
             Some("music") => vec!["artist", "album"],
             Some("albums" | "songs") => vec!["artist", "album", "track"],
@@ -40,19 +36,54 @@ impl Copies {
                 "artist", "album", "track", "movie", "series", "season", "episode",
             ],
         };
+        static KEPT: LazyLock<kept::Kept<(Vec<Uuid>, Vec<&'static str>), Copies>> =
+            LazyLock::new(Default::default);
+        let mut libs = libs.to_vec();
+        libs.sort_unstable();
+        let mut copies = KEPT
+            .get(
+                (libs.clone(), kinds.clone()),
+                Self::read(pool.clone(), libs, kinds),
+            )
+            .await?;
+        // Old bookmarks still address the exact requested root.
+        if let Some(id) = request.id {
+            copies.show(id);
+        }
+        Ok(copies)
+    }
+
+    /// Show this copy in place of the one that was picked for its group.
+    fn show(&mut self, id: Uuid) {
+        let Some(shown) = self.aliases.remove(&id) else {
+            return;
+        };
+        let ids = self.groups.remove(&shown).unwrap_or_default();
+        for other in ids.iter().filter(|other| **other != id) {
+            self.aliases.insert(*other, id);
+        }
+        for hidden in &mut self.hidden {
+            if *hidden == id {
+                *hidden = shown;
+            }
+        }
+        if let Some(count) = self.counts.remove(&shown) {
+            self.counts.insert(id, count);
+        }
+        self.groups.insert(id, ids);
+    }
+
+    async fn read(
+        pool: PgPool,
+        libs: Vec<Uuid>,
+        kinds: Vec<&'static str>,
+    ) -> Result<Self, ApiError> {
+        let (pool, libs) = (&pool, &libs[..]);
+        let mut copies = Self::default();
         // A recording can appear on multiple albums, or more than once on one
         // release. Keep those appearances distinct. Never join on title alone.
         let groups: Vec<(String, Vec<Uuid>)> = sqlx::query_as(
-            "WITH roots AS MATERIALIZED (
-                SELECT e.id, e.parent_id, p.parent_id AS ancestor FROM entities e
-                LEFT JOIN entities p ON p.id=e.parent_id
-                WHERE e.library_id=ANY($1) AND e.available AND e.id=ANY(ARRAY(
-                    SELECT $2::uuid UNION ALL
-                    SELECT peer.entity_id FROM entity_metadata root JOIN entity_metadata peer
-                      ON peer.provider_entity_key=root.provider_entity_key AND peer.match_state='ready'
-                    JOIN entities owner ON owner.id=root.entity_id AND owner.library_id=ANY($1)
-                    WHERE root.entity_id=$2 AND root.match_state='ready'))
-             ), shared AS MATERIALIZED (
+            "WITH shared AS MATERIALIZED (
                 SELECT provider_entity_key FROM entity_metadata
                 WHERE match_state='ready' AND provider_entity_key IS NOT NULL
                 GROUP BY provider_entity_key HAVING count(*)>1
@@ -63,23 +94,18 @@ impl Copies {
              CROSS JOIN LATERAL (SELECT entity_id,document_key FROM entity_metadata
                  WHERE provider_entity_key=k.provider_entity_key AND match_state='ready' OFFSET 0) m
              CROSS JOIN LATERAL (SELECT id,kind,parent_id FROM entities
-                 WHERE id=m.entity_id AND available AND library_id=ANY($1) AND kind=ANY($3) OFFSET 0) e
+                 WHERE id=m.entity_id AND available AND library_id=ANY($1) AND kind=ANY($2) OFFSET 0) e
              LEFT JOIN LATERAL (SELECT provider_entity_key FROM entity_metadata
                  WHERE entity_id=e.parent_id AND match_state='ready' OFFSET 0) p ON true
              LEFT JOIN music_tracks t ON t.id=e.id
              LEFT JOIN tv_series s ON s.id=e.id
              LEFT JOIN tv_seasons n ON n.id=e.id
              LEFT JOIN LATERAL (SELECT episode_number FROM tv_episodes WHERE id=e.id OFFSET 0) ep ON true
-             LEFT JOIN LATERAL (SELECT parent_id FROM entities WHERE id=e.parent_id OFFSET 0) parent ON true
              GROUP BY e.kind,k.provider_entity_key,coalesce(p.provider_entity_key,e.parent_id),
                       s.anime,n.season_number,ep.episode_number,t.disc_number,t.track_number
-             HAVING count(*)>1 AND ($2::uuid IS NULL OR bool_or(
-                 e.id IN (SELECT id FROM roots) OR e.parent_id IN (SELECT id FROM roots)
-                 OR parent.parent_id IN (SELECT id FROM roots) OR e.id IN (SELECT parent_id FROM roots)
-                 OR e.id IN (SELECT ancestor FROM roots)))",
+             HAVING count(*)>1",
         )
         .bind(libs)
-        .bind(focus)
         .bind(kinds)
         .fetch_all(pool)
         .await?;
@@ -97,10 +123,6 @@ impl Copies {
                     .iter()
                     .min_by_key(|id| ranked.get(id).copied().unwrap_or(usize::MAX))
                     .unwrap();
-            }
-            // Old bookmarks still address the exact requested root.
-            if let Some(id) = request.id.filter(|id| ids.contains(id)) {
-                selected = id;
             }
             if matches!(kind.as_str(), "series" | "season" | "artist" | "album") {
                 parents.extend_from_slice(&ids);

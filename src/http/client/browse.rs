@@ -33,6 +33,7 @@ use crate::http::bulk;
 pub(in crate::http) use smart::SmartRules;
 use sqlx::{Postgres, QueryBuilder, types::Json as SqlJson};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 const YEAR: &str = effective_year!("b");
 const DECADE: &str = concat!("(", effective_year!("b"), "/10*10)");
@@ -222,6 +223,10 @@ struct Browse {
     max_minutes: Option<u32>,
     /// A Home or dashboard section ID: one page of that section from `offset`.
     section: Option<String>,
+    /// Home only: load one part by itself. `outline` lists the rows without
+    /// their titles, `banner` and `shell` hold what is around the rows, and a
+    /// row's ID gives its first titles. An empty row has no section in the answer.
+    part: Option<String>,
     limit: Option<u32>,
     offset: u32,
     /// Continue a catalog page after the last result from the prior page.
@@ -363,9 +368,120 @@ impl Page {
         user: Uuid,
         libs: &[Uuid],
         copies: &copies::Copies,
+        part: Option<&str>,
     ) -> Result<(), ApiError> {
-        self.totals
-            .extend(catalog_totals(pool, libs, copies).await?);
+        let wants = |id: &str| part.is_none_or(|part| part == id);
+        // Hydration can return immediately for an empty library or a new account.
+        self.put("featured", Vec::new());
+        let kind = part.and_then(|part| home::NEWEST.iter().find(|row| row.0 == part));
+        if wants("outline") || wants("shell") || kind.is_some() {
+            self.totals
+                .extend(catalog_totals(pool, libs, copies).await?);
+        }
+        if part == Some("outline") {
+            return Ok(());
+        }
+        if part == Some("banner") {
+            return self.home_banner(pool, user, libs, copies).await;
+        }
+        let kinds: Vec<&str> = match (kind, part) {
+            (Some((_, kind)), _) => vec![kind],
+            (None, Some("shell")) => vec!["artist"],
+            (None, Some(_)) => vec![],
+            (None, None) => vec![
+                "movie",
+                "tv",
+                "anime",
+                "artist",
+                "album",
+                "book",
+                "audiobook",
+            ],
+        };
+        if !kinds.is_empty() {
+            // Independent limits keep even a library of hundreds of thousands of songs bounded.
+            self.shelves
+                .extend(home::newest(pool, libs, &kinds, copies.hidden(), 0, 16).await?);
+        }
+        if wants("shell") {
+            self.home_shell(pool, user, libs, copies).await?;
+        }
+        self.home_picks(pool, user, libs, copies, part).await?;
+        if wants("top-rated") {
+            let (rated, top) = home::top_rated(pool, libs, copies.hidden(), 0, 16).await?;
+            self.totals.insert("top".into(), rated);
+            self.put("top", top);
+        }
+        for (id, shelf) in home::HISTORY {
+            if wants(id)
+                && let Some((title, ids, total)) =
+                    shelf.preview(pool, user, libs, copies, 16).await?
+            {
+                let (key, _) = shelf.label();
+                self.headings.insert(key, title);
+                self.totals.insert(key.into(), total);
+                self.put(key, ids);
+            }
+        }
+        if wants("watching") {
+            self.home_continuing(pool, user, libs).await?;
+        }
+        if part.is_none() {
+            self.home_playable(pool, libs).await?;
+        }
+        Ok(())
+    }
+
+    async fn home_continuing(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+    ) -> sqlx::Result<()> {
+        let continuing =
+            progress::continuing(pool, user, libs, &mut self.totals, &home::CONTINUE, 0, 24)
+                .await?;
+        self.put("continuing", continuing);
+        Ok(())
+    }
+
+    /// Only the shelves that the account's banner choice looks at.
+    async fn home_banner(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+    ) -> Result<(), ApiError> {
+        match home::banner_choice(pool, user).await?.as_deref() {
+            Some("off") => {}
+            Some("for-you") => {
+                self.home_picks(pool, user, libs, copies, Some("for-you"))
+                    .await?;
+                self.put("playable", Vec::new());
+            }
+            Some("new") => {
+                let kinds = ["movie", "tv", "anime"];
+                self.shelves
+                    .extend(home::newest(pool, libs, &kinds, copies.hidden(), 0, 16).await?);
+                self.put("playable", Vec::new());
+            }
+            _ => {
+                self.home_continuing(pool, user, libs).await?;
+                self.home_playable(pool, libs).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the sidebar and the library cards take from Home.
+    async fn home_shell(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+    ) -> Result<(), ApiError> {
         let counts: Vec<(String, i64)> = sqlx::query_as(
             "SELECT 'saved_'||CASE WHEN b.kind IN ('series','season','episode') THEN 'tv' ELSE b.kind END,count(DISTINCT b.id)
              FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
@@ -376,19 +492,6 @@ impl Page {
         .fetch_all(pool)
         .await?;
         self.totals.extend(counts);
-        // Independent limits keep even a library of hundreds of thousands of songs bounded.
-        let kinds = &[
-            "movie",
-            "tv",
-            "anime",
-            "artist",
-            "album",
-            "book",
-            "audiobook",
-        ];
-        let newest = home::newest(pool, libs, kinds, copies.hidden(), 0, 16).await?;
-        self.shelves.extend(newest);
-        self.home_picks(pool, user, libs, copies).await?;
         self.home_shows(pool, libs, copies.hidden()).await?;
         let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
             "SELECT l.id::text,ARRAY(SELECT id FROM entities b WHERE b.available AND b.library_id=l.id
@@ -401,21 +504,6 @@ impl Page {
         .fetch_all(pool)
         .await?;
         self.shelves.extend(rows);
-        let (rated, top) = home::top_rated(pool, libs, copies.hidden(), 0, 16).await?;
-        self.totals.insert("top".into(), rated);
-        self.put("top", top);
-        for (_, shelf) in home::HISTORY {
-            if let Some((title, ids, total)) = shelf.preview(pool, user, libs, copies, 16).await? {
-                let (key, _) = shelf.label();
-                self.headings.insert(key, title);
-                self.totals.insert(key.into(), total);
-                self.put(key, ids);
-            }
-        }
-        let continuing =
-            progress::continuing(pool, user, libs, &mut self.totals, &home::CONTINUE, 0, 24)
-                .await?;
-        self.put("continuing", continuing);
         let recent: Vec<Uuid> = sqlx::query_scalar(
             "SELECT b.id FROM entity_progress p JOIN entities b ON b.id=p.entity_id
              WHERE p.account_id=$1 AND b.available AND b.library_id=ANY($2) AND b.kind='track'
@@ -441,6 +529,10 @@ impl Page {
         .await?;
         self.put("sidebar_artists", side);
         self.put("listening", recent);
+        Ok(())
+    }
+
+    async fn home_playable(&mut self, pool: &PgPool, libs: &[Uuid]) -> sqlx::Result<()> {
         // Pending files get inspected at playback. For a series return one
         // actual episode, so opening Home never loads the entire episode guide.
         let features = sqlx::query_scalar(concat!(
@@ -456,8 +548,6 @@ impl Page {
         .fetch_all(pool)
         .await?;
         self.put("playable", features);
-        // Hydration can return immediately for an empty library or a new account.
-        self.put("featured", Vec::new());
         Ok(())
     }
 
@@ -976,9 +1066,10 @@ async fn browse(
         }
         View::Home if f.section.is_some() => page.home_section(&pool, user, &libs, &f).await?,
         View::Home => {
+            let part = f.part.as_deref();
             let (pinned, ()) = tokio::try_join!(
-                home::pinned_lists(&pool, user, &libs, &f.copies),
-                page.home(&pool, user, &libs, &f.copies),
+                home::pinned_lists(&pool, user, &libs, &f.copies, part),
+                page.home(&pool, user, &libs, &f.copies, part),
             )?;
             page.put_pinned(pinned);
         }
@@ -1029,7 +1120,10 @@ async fn browse(
     if matches!(f.view, View::Dashboard) {
         page.finish_dashboard();
     } else if matches!(f.view, View::Home) && f.section.is_none() {
-        page.home = Some(page.home_layout(&pool, user).await?);
+        page.home = Some(page.home_layout(&pool, user, f.part.as_deref()).await?);
+        if f.part.as_deref().is_some_and(|part| part != "outline") {
+            page.libraries.clear();
+        }
     }
     if f.section.is_some() {
         page.libraries.clear();
@@ -1114,12 +1208,29 @@ async fn catalog_totals(
     libs: &[Uuid],
     copies: &copies::Copies,
 ) -> sqlx::Result<Vec<(String, i64)>> {
+    static KEPT: LazyLock<kept::Kept<(Vec<Uuid>, usize), Vec<(String, i64)>>> =
+        LazyLock::new(Default::default);
+    let mut libs = libs.to_vec();
+    libs.sort_unstable();
+    let hidden = copies.hidden().to_vec();
+    let pool = pool.clone();
+    KEPT.get((libs.clone(), hidden.len()), async move {
+        read_totals(&pool, &libs, &hidden).await
+    })
+    .await
+}
+
+async fn read_totals(
+    pool: &PgPool,
+    libs: &[Uuid],
+    hidden: &[Uuid],
+) -> sqlx::Result<Vec<(String, i64)>> {
     let mut sql = QueryBuilder::new("SELECT ");
     sql.push(BROWSE_KIND)
         .push(",count(*) FROM entities b WHERE b.available AND b.library_id=ANY(")
         .push_bind(libs)
         .push(") AND b.id<>ALL(")
-        .push_bind(copies.hidden())
+        .push_bind(hidden)
         .push(") GROUP BY 1");
     sql.build_query_as().fetch_all(pool).await
 }
@@ -1184,25 +1295,34 @@ const CONTENT_RATING: &str = " LEFT JOIN LATERAL (
         (SELECT value FROM entities_details WHERE entity_id=b.id AND key='content_rating' ORDER BY ordinal LIMIT 1)
     ) AS value
 ) certification ON true";
+// Each covers a whole library: one set per check, not one lookup per title.
+const HAS_YEAR: &str = concat!(
+    "(b.year IS NOT NULL OR ",
+    effective_year!("b"),
+    " IS NOT NULL)"
+);
+const HAS_CONTENT_RATING: &str = "b.id IN (
+    SELECT entity_id FROM entities_details WHERE key='content_rating'
+    UNION ALL SELECT entity_id FROM entity_overrides WHERE key='content_rating' AND value<>'')";
 const FIELD_AVAILABILITY: &[(&str, &str)] = &[
     (
         "genre",
-        "EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='genre')",
+        "b.id IN (SELECT entity_id FROM entities_details WHERE key='genre')",
     ),
-    ("year", concat!(effective_year!("b"), " IS NOT NULL")),
-    ("decade", concat!(effective_year!("b"), " IS NOT NULL")),
+    ("year", HAS_YEAR),
+    ("decade", HAS_YEAR),
     (
         "country",
-        "EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='country')",
+        "b.id IN (SELECT entity_id FROM entities_details WHERE key='country')",
     ),
     (
         "studio",
-        "EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='studio')",
+        "b.id IN (SELECT entity_id FROM entities_details WHERE key='studio')",
     ),
-    ("content_rating", "certification.value IS NOT NULL"),
+    ("content_rating", HAS_CONTENT_RATING),
     (
         "network",
-        "EXISTS(SELECT FROM entities_details d WHERE d.entity_id=b.id AND d.key='network')",
+        "b.id IN (SELECT entity_id FROM entities_details WHERE key='network')",
     ),
     (
         "status",
@@ -1505,12 +1625,14 @@ const QUICK_FILTERS: &[(&str, &str)] = &[
     ),
     (
         "unmatched",
-        "EXISTS(SELECT FROM entity_metadata m WHERE m.entity_id=b.id
-         AND m.match_state IN ('needs_review','no_match'))",
+        "b.id IN (SELECT entity_id FROM entity_metadata
+         WHERE match_state IN ('needs_review','no_match'))",
     ),
     (
         "duplicates",
-        "EXISTS(SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
+        // Few titles have two files for a part. Find those first.
+        "b.id IN (SELECT entity_id FROM entity_files GROUP BY entity_id,part_number HAVING count(*)>1)
+         AND EXISTS(SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
          WHERE m.entity_id=b.id AND f.status<>'missing' GROUP BY m.part_number HAVING count(*)>1)",
     ),
 ];
@@ -1529,14 +1651,14 @@ const SORT_FIELDS: &[(&str, &str)] = &[
     ("resolution", "video.height"),
     ("bitrate", BITRATE),
 ];
+const SONG_ARTIST: &str = "(SELECT a.sort_title FROM entities album
+    JOIN entities a ON a.id=album.parent_id AND a.kind='artist'
+    WHERE album.id=b.parent_id AND a.library_id=b.library_id)";
+
 // These keys match the subtitle and release columns in a track row.
 fn song_sort(sort: &str) -> Option<&'static str> {
     match sort {
-        "artist" => Some(
-            "(SELECT a.sort_title FROM entities album
-            JOIN entities a ON a.id=album.parent_id AND a.kind='artist'
-            WHERE album.id=b.parent_id AND a.library_id=b.library_id)",
-        ),
+        "artist" => Some(SONG_ARTIST),
         "album" => Some("(SELECT album.sort_title FROM entities album WHERE album.id=b.parent_id)"),
         "year" => Some(concat!(
             "(SELECT coalesce(extract(year FROM album.release_date)::integer,",
@@ -1576,19 +1698,19 @@ struct Letter {
     offset: i64,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 struct FilterCount {
     id: String,
     count: i64,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 struct LibraryType {
     id: String,
     label: String,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 struct LibraryOptions {
     filters: Vec<FilterCount>,
     fields: Vec<String>,
@@ -1671,12 +1793,33 @@ fn row_type(id: &str) -> Option<(&'static [&'static str], &'static str)> {
     })
 }
 
+type Options = (LibraryOptions, Vec<String>);
+
 async fn library_options(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
+    kinds: &[&'static str],
+) -> Result<Options, ApiError> {
+    static KEPT: LazyLock<kept::Kept<(Uuid, Vec<Uuid>, Vec<&'static str>), Options>> =
+        LazyLock::new(Default::default);
+    let mut libs = libs.to_vec();
+    libs.sort_unstable();
+    let key = (user, libs, kinds.to_vec());
+    let pool = pool.clone();
+    KEPT.get(key.clone(), async move {
+        let (user, libs, kinds) = key;
+        read_options(&pool, user, &libs, &kinds).await
+    })
+    .await
+}
+
+async fn read_options(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
     kinds: &[&str],
-) -> Result<(LibraryOptions, Vec<String>), ApiError> {
+) -> Result<Options, ApiError> {
     let mut sql = QueryBuilder::new("");
     start_history(&mut sql, user, libs, kinds);
     sql.push(", ");
@@ -1702,21 +1845,29 @@ async fn library_options(
         if matches!(*id, "resolution" | "bitrate") {
             continue;
         }
-        sql.push("bool_or(")
-            .push(*expression)
-            .push(" IS NOT NULL) AS sort_")
-            .push(*id)
-            .push(",");
+        sql.push("bool_or(");
+        match *id {
+            "year" => sql.push(HAS_YEAR),
+            "content_rating" => sql.push(HAS_CONTENT_RATING),
+            _ => sql.push(*expression).push(" IS NOT NULL"),
+        };
+        sql.push(") AS sort_").push(*id).push(",");
     }
-    sql.push("count(*) AS total FROM entities b LEFT JOIN history h ON h.item_id=b.id")
-        .push(CONTENT_RATING);
+    sql.push("count(*) AS total FROM entities b LEFT JOIN history h ON h.item_id=b.id");
     scope(&mut sql, libs, kinds);
     // Each check stops at its first credit.
     sql.push(")");
+    // Songs, albums and artists have neither of these. Looking would read all of them.
+    let music = kinds
+        .iter()
+        .all(|kind| matches!(*kind, "track" | "album" | "artist"));
     for role in CREDIT_ROLES {
-        sql.push(", credited_")
-            .push(role.id())
-            .push(" AS (SELECT EXISTS(SELECT FROM entities b JOIN credits c ON c.entity_id=b.id");
+        sql.push(", credited_").push(role.id());
+        if music {
+            sql.push(" AS (SELECT false AS found)");
+            continue;
+        }
+        sql.push(" AS (SELECT EXISTS(SELECT FROM entities b JOIN credits c ON c.entity_id=b.id");
         scope(&mut sql, libs, kinds);
         sql.push(" AND ")
             .push(CREDIT_ROLE)
@@ -1725,16 +1876,20 @@ async fn library_options(
             .push(") AS found)");
     }
     sql.push(", stream_options AS (SELECT ");
-    stream_sort_option(
-        &mut sql,
-        libs,
-        kinds,
-        concat!(
-            embedded_video!(),
-            " WHERE picture.file_id IS NULL AND s.height IS NOT NULL"
-        ),
-        "sort_resolution",
-    );
+    if music {
+        sql.push("false AS sort_resolution");
+    } else {
+        stream_sort_option(
+            &mut sql,
+            libs,
+            kinds,
+            concat!(
+                embedded_video!(),
+                " WHERE picture.file_id IS NULL AND s.height IS NOT NULL"
+            ),
+            "sort_resolution",
+        );
+    }
     sql.push(",");
     stream_sort_option(&mut sql, libs, kinds, container_bitrate!(), "sort_bitrate");
     sql.push(") SELECT coalesce(kinds,'{}') kinds, ARRAY[");
@@ -2048,6 +2203,8 @@ impl Page {
             }
         });
         let sort_key = match (song_key, sort) {
+            // A join, since a lookup for each of a few hundred thousand songs takes long.
+            (Some(SONG_ARTIST), _) => "song_artist.sort_title",
             (Some(key), _) => key,
             (_, "manual") if named.is_some() => "member.position",
             (_, "artist") if !saved && group == ["album"] => {
@@ -2181,6 +2338,13 @@ impl Page {
             sql.push(",b.parent_id,tr.disc_number AS disc,tr.track_number AS number");
         }
         sql.push(" FROM entities b");
+        if sort_key == "song_artist.sort_title" {
+            sql.push(
+                " LEFT JOIN entities song_album ON song_album.id=b.parent_id
+                LEFT JOIN entities song_artist ON song_artist.id=song_album.parent_id
+                    AND song_artist.kind='artist' AND song_artist.library_id=b.library_id",
+            );
+        }
         if sort == "content_rating" || f.content_rating.is_some() || combined.needs_certification()
         {
             sql.push(CONTENT_RATING);

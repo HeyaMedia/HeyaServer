@@ -32,6 +32,8 @@ use std::{
 };
 
 const PAUSE: Duration = Duration::from_secs(60);
+/// Each pass reads every artist and album, so leave some time between two.
+const REST: Duration = Duration::from_secs(30);
 /// A credit can be corrected at the source.
 const AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60 * 60);
@@ -283,7 +285,7 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
             tracing::warn!(%error, "could not check artists against their albums");
         }
         let next = state.next.unwrap_or_else(|| Instant::now() + PAUSE);
-        tokio::time::sleep_until(next.max(Instant::now() + Duration::from_secs(1)).into()).await;
+        tokio::time::sleep_until(next.max(Instant::now() + REST).into()).await;
     }
 }
 

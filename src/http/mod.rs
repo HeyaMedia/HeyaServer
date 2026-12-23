@@ -156,7 +156,14 @@ async fn limit_changes(limit: Duration, request: Request, next: Next) -> Respons
     if reads {
         return next.run(request).await;
     }
-    match tokio::time::timeout(limit, next.run(request)).await {
+    let edits = ["/v1/admin/", "/v1/music/tracks/"]
+        .iter()
+        .any(|path| request.uri().path().starts_with(path));
+    let answer = tokio::time::timeout(limit, next.run(request)).await;
+    if edits {
+        client::kept::forget();
+    }
+    match answer {
         Ok(response) => response,
         Err(_) => axum::response::IntoResponse::into_response(StatusCode::REQUEST_TIMEOUT),
     }

@@ -230,7 +230,16 @@ impl Task {
         }
         let video = matches!(self, Self::Keyframes | Self::Trickplay);
         let remote = library.is_some() || !video || super::settings::prepare_all();
-        Ok(sqlx::query_as(
+        let mut tx = pool.begin().await?;
+        // The planner expects few files and would sort every unfinished one.
+        // Walk them in ID order and stop at the limit.
+        sqlx::query(
+            "SELECT set_config('enable_sort','off',true),set_config('enable_hashjoin','off',true),
+                    set_config('enable_bitmapscan','off',true)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let page = sqlx::query_as(
             "SELECT candidate.* FROM libraries l JOIN libraries_config c ON c.library_id=l.id
                AND c.key='share_type' AND c.library_path_id IS NOT NULL
              CROSS JOIN LATERAL (
@@ -261,8 +270,10 @@ impl Task {
         .bind(remote)
         .bind(video)
         .bind(self == Self::Loudness)
-        .fetch_all(pool)
-        .await?)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(page)
     }
 }
 
