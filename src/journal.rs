@@ -142,7 +142,9 @@ fn directives(own: Option<Level>) -> anyhow::Result<EnvFilter> {
     let mut filter = EnvFilter::builder()
         .with_default_directive(tracing::Level::INFO.into())
         .from_env()?
-        .add_directive("ort=error".parse()?);
+        .add_directive("ort=error".parse()?)
+        // The tag reader warns about every odd frame of a file it can read.
+        .add_directive("lofty=error".parse()?);
     if let Some(level) = own {
         filter = filter.add_directive(format!("heya={}", level.name()).parse()?);
     }
