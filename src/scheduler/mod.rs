@@ -310,7 +310,8 @@ pub(crate) async fn tick_in(
                 .opts(
                     InsertOpts::default()
                         .with_queue("maintenance")
-                        .with_max_attempts(1),
+                        // A restart can cut it off, and it can start over.
+                        .with_max_attempts(if name == "cleanup" { 3 } else { 1 }),
                 )
                 .tx(&mut *tx)
                 .await?;

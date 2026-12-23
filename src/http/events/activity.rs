@@ -175,6 +175,11 @@ pub(super) async fn snapshot(conn: &mut PgConnection) -> sqlx::Result<Snapshot> 
                  SELECT id,kind,state,args,attempted_at,finalized_at FROM river_job
                  WHERE state=s.state AND finalized_at IS NOT NULL
                    AND kind NOT IN ('listenbrainz_scrobble','lastfm_scrobble')
+                   -- A later run of the same task made up for a failed one.
+                   AND NOT (kind='maintenance' AND state='discarded' AND EXISTS (
+                       SELECT FROM river_job later WHERE later.kind='maintenance'
+                         AND later.state='completed' AND later.id>river_job.id
+                         AND later.args=river_job.args))
                  ORDER BY finalized_at DESC LIMIT 24
              ) j
          ), recent_runs AS MATERIALIZED (
