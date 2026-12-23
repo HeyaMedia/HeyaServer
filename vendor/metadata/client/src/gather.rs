@@ -602,6 +602,9 @@ pub(crate) async fn links(
     }))
 }
 
+/// How many more documents one bulk read opens for what its records mention.
+const OTHERS: usize = 8;
+
 /// The same answer as the service gives for a bulk read, but without its
 /// limits, because everything below a record is in the same document.
 pub(crate) async fn bulk(client: &Client, request: &CatalogBulk) -> Result<CatalogBulkPage> {
@@ -620,7 +623,19 @@ pub(crate) async fn bulk(client: &Client, request: &CatalogBulk) -> Result<Catal
         .filter(|id| seen.insert(*id))
         .collect();
     let mut direct = Vec::new();
+    let mut others = OTHERS;
     for depth in 0..=request.depth {
+        if depth > 0 {
+            // The albums of an artist without a complete document would each
+            // be a document. The caller reads the few it needs by itself.
+            level.retain(|id| {
+                client.desk.held(*id, request.language.as_deref()).is_some() || {
+                    let room = others > 0;
+                    others = others.saturating_sub(1);
+                    room
+                }
+            });
+        }
         let mut finds = Vec::new();
         for id in &level {
             let (client, id, language) = (client.clone(), *id, request.language.clone());

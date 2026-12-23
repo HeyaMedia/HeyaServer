@@ -673,9 +673,11 @@ impl TrackLists {
 }
 
 /// Songs looked up in one pass.
-const SONG_BATCH: i64 = 64;
+const SONG_BATCH: i64 = 192;
 /// Songs compared with the track list of their album in one pass.
 const LISTED_BATCH: i64 = 256;
+/// Songs one pass looks through at most.
+const SEEN: usize = 4_096;
 /// Then the pass ends, with songs left for the next one.
 const LISTED_TIME: std::time::Duration = std::time::Duration::from_secs(40);
 /// Records the service returns for one request.
@@ -785,7 +787,8 @@ pub(super) async fn submit(
     .await?;
     let parents = (32 - due.len() as i64).max(0);
     let found = Job::due_in_lane(pool, &["queued"], parents, Lane::Parent).await?;
-    let songs = (share - tracks).clamp(0, SONG_BATCH);
+    // Most lookups are answered at once and never use a place in the queue.
+    let songs = if tracks < share { SONG_BATCH } else { 0 };
     due.extend(found);
     let waiting = Job::due_in_lane(pool, &["queued"], LISTED_BATCH, Lane::Track).await?;
     // The service refuses further lookups for now, so no group asks again.
@@ -845,7 +848,9 @@ pub(super) async fn submit(
         async {
             let done = async {
                 let (mut waiting, mut songs) = (waiting, songs as usize);
+                let mut seen = std::collections::HashSet::new();
                 loop {
+                    seen.extend(waiting.iter().map(|job| job.id));
                     let (count, mut rest) = from_lists(pool, client, cache, lists, waiting).await?;
                     finished.fetch_add(count, Ordering::Relaxed);
                     rest.truncate(songs);
@@ -853,11 +858,16 @@ pub(super) async fn submit(
                     run(rest).await?;
                     // One slow artist or album does not hold up the songs of
                     // others. Those that stay queued are left to the next pass.
-                    if count == 0 || parents_done.load(Ordering::Relaxed) {
+                    if parents_done.load(Ordering::Relaxed) || seen.len() >= SEEN {
                         return anyhow::Ok(());
                     }
-                    waiting =
-                        Job::due_in_lane(pool, &["queued"], LISTED_BATCH, Lane::Track).await?;
+                    // Songs that need a lookup of their own stay in front.
+                    let next = LISTED_BATCH + seen.len() as i64;
+                    waiting = Job::due_in_lane(pool, &["queued"], next, Lane::Track).await?;
+                    waiting.retain(|job| !seen.contains(&job.id));
+                    if waiting.is_empty() {
+                        return anyhow::Ok(());
+                    }
                 }
             }
             .await;
