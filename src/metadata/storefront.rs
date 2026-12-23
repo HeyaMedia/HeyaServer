@@ -453,6 +453,84 @@ pub(super) async fn album_by_tracks(
     })
 }
 
+/// The one song of our artist that has our title without its "(feat. …)" or
+/// "(Original Mix)" note, and our length within three seconds.
+pub(super) async fn song_without_notes(
+    client: &Client,
+    wanted: &Discovery,
+    candidates: &[Hit],
+) -> anyhow::Result<ByTracks> {
+    let hints = wanted.hints.as_ref();
+    let (Some((title, guests)), Some(artist), Some(length), true) = (
+        wanted.query.as_deref().and_then(super::evidence::bare_song),
+        hints.and_then(|h| h.artist.as_deref()),
+        hints.and_then(|h| h.duration_ms),
+        wanted.kind == "recording" && wanted.ids.is_empty(),
+    ) else {
+        return Ok(ByTracks::None);
+    };
+    // Our artist can be a joint name, "A & B".
+    let first = artist
+        .split([',', ';', '&'])
+        .next()
+        .unwrap_or(artist)
+        .trim();
+    let found = client
+        .search(&Search {
+            q: title.clone(),
+            kind: Some(wanted.kind.clone()),
+            limit: Some(50),
+            ..Default::default()
+        })
+        .await?;
+    // With a full page there may be more, and ours cannot be told alone.
+    if found.len() >= 50 {
+        return Ok(ByTracks::None);
+    }
+    let alike: std::collections::BTreeSet<Uuid> = found
+        .iter()
+        .chain(candidates)
+        .filter(|hit| {
+            let theirs = super::evidence::bare_song(&hit.title)
+                .map_or_else(|| hit.title.clone(), |(bare, _)| bare);
+            hit.kind == wanted.kind
+                && super::evidence::same_name(&wanted.kind, &theirs, &title)
+                && hit.artist.as_deref().is_some_and(|credit| {
+                    let named = fold(&format!("{credit} {}", hit.title));
+                    (super::evidence::leads(artist, credit)
+                        || super::evidence::leads(first, credit))
+                        && guests.iter().all(|guest| named.contains(&fold(guest)))
+                })
+        })
+        .filter_map(|hit| hit.id)
+        .collect();
+    if alike.len() > ALIKE {
+        return Ok(ByTracks::None);
+    }
+    let mut fitting = Vec::new();
+    for song in alike {
+        let record = match client
+            .record(song, wanted.language.as_deref(), None)
+            .await?
+        {
+            Read::Found { value, .. } => value.record,
+            Read::Pending(_) => return Ok(ByTracks::Waiting),
+            _ => return Ok(ByTracks::None),
+        };
+        if let Detail::Recording(track) = &record.detail
+            && track
+                .duration_ms
+                .is_some_and(|theirs| theirs > 0 && length.abs_diff(theirs) <= 3_000)
+        {
+            fitting.push(song);
+        }
+    }
+    Ok(match fitting.as_slice() {
+        [only] => ByTracks::One(*only),
+        _ => ByTracks::None,
+    })
+}
+
 /// Whether a record lists tracks and not one of our songs is among them, by
 /// title or by length. An unknown length proves nothing.
 pub(super) async fn none_listed(

@@ -207,6 +207,40 @@ pub(super) fn leads(ours: &str, credit: &str) -> bool {
     credited(ours, guest.map_or(lower.as_str(), |at| &lower[..at]))
 }
 
+/// A song title without the notes that name no other recording: "(feat. …)" and
+/// "(Original Mix)". Returns the guests named in the notes too. None when the
+/// title has no such note. Every other note names a version and stays.
+pub(super) fn bare_song(title: &str) -> Option<(String, Vec<String>)> {
+    let mut text = title.trim().to_owned();
+    let mut guests = Vec::new();
+    loop {
+        let lower = text.to_ascii_lowercase();
+        if let Some(head) = lower.strip_suffix(" - original mix") {
+            text.truncate(head.len());
+            continue;
+        }
+        let note = lower.match_indices(['(', '[']).find_map(|(at, open)| {
+            let close = if open == "(" { ')' } else { ']' };
+            let end = at + lower[at..].find(close)?;
+            let inner = &lower[at + 1..end];
+            let guest = ["feat. ", "feat ", "ft. ", "ft ", "featuring "]
+                .iter()
+                .find(|marker| inner.starts_with(*marker))
+                .map(|marker| at + 1 + marker.len());
+            (guest.is_some() || inner == "original mix").then_some((at, end, guest))
+        });
+        let Some((at, end, guest)) = note else {
+            break;
+        };
+        if let Some(start) = guest {
+            guests.push(text[start..end].trim().to_owned());
+        }
+        text.replace_range(at..=end, "");
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (text != title.trim() && !text.is_empty()).then_some((text, guests))
+}
+
 /// Readings of an album title, each of which its songs still have to prove: as
 /// it is, without the source tag of a rip, without an "ASOT123 Artist - "
 /// prefix and without notes in brackets.

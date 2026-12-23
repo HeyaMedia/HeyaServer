@@ -1311,7 +1311,8 @@ async fn outcome(
     Ok(())
 }
 
-/// Bind an album that its name did not settle, when its songs name one record.
+/// Bind an album or song that its name did not settle, when its songs or its
+/// length name one record.
 /// True when the item needs no verdict yet.
 async fn told_by_songs(
     pool: &PgPool,
@@ -1329,7 +1330,11 @@ async fn told_by_songs(
     else {
         return Ok(false);
     };
-    let found = super::storefront::album_by_tracks(client, pool, job.id, &wanted, candidates).await;
+    let found = if wanted.kind == "recording" {
+        super::storefront::song_without_notes(client, &wanted, candidates).await
+    } else {
+        super::storefront::album_by_tracks(client, pool, job.id, &wanted, candidates).await
+    };
     let waiting = match found {
         Ok(ByTracks::One(album)) => {
             snapshots::initial(pool, client, job, album, &wanted, cache).await?;
