@@ -59,6 +59,9 @@ struct Candidate {
     title: String,
     /// Its songs and albums have had their lookup.
     settled: bool,
+    /// The search found artists to choose from. Only the tags or a matched
+    /// credit split such a name.
+    review: bool,
 }
 
 fn fold(name: &str) -> String {
@@ -508,14 +511,16 @@ async fn decide(
     };
     let (parts, evidence) = if let Some(parts) = by_tags {
         (parts, "tags")
+    } else if let Some(parts) = credited(pool, client, &entities, credit).await? {
+        (parts, "credit")
+    } else if artist.review {
+        return Ok(None);
     } else if !artist.settled {
         // Only a guest needs no matched song.
         match featured(pool, client, artist.library_id, credit).await? {
             Some(parts) => (parts, "featured"),
             None => return Ok(None),
         }
-    } else if let Some(parts) = credited(pool, client, &entities, credit).await? {
-        (parts, "credit")
     } else if let Some(parts) = featured(pool, client, artist.library_id, credit).await? {
         (parts, "featured")
     } else if let Some(parts) = known(pool, client, artist.library_id, credit).await? {
@@ -548,8 +553,9 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
     }
 }
 
-/// Look at unmatched combined names, the newest first. The tags or a guest can settle one at
-/// once. Any other name waits until its songs and albums had their lookup.
+/// Look at unmatched combined names, the newest first. The tags, a matched
+/// credit or a guest can settle one at once. Any other name waits until its
+/// songs and albums had their lookup.
 pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Result<()> {
     let now = Instant::now();
     if state.next.is_some_and(|next| next > now) {
@@ -569,10 +575,13 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                        WHERE a.primary_artist_id=e.id
                    UNION ALL SELECT c.entity_id FROM music_credits c WHERE c.artist_id=e.id
                ) own JOIN entity_metadata o ON o.entity_id=own.id
-               WHERE o.match_state IN ('queued','pending')) AS settled
+               WHERE o.match_state IN ('queued','pending')) AS settled,
+               m.match_state='needs_review' AS review
          FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
-         JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='no_match'
+         JOIN entity_metadata m ON m.entity_id=e.id
+           AND m.match_state IN ('no_match','needs_review') AND m.provider_entity_key IS NULL
+           AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
          WHERE l.kind='music'
            AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? | and | with | presents | pres\\.? )'
            -- A part of a recorded split is not split again.
