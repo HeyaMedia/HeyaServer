@@ -15,8 +15,13 @@ use std::{
 };
 use tokio::sync::{Semaphore, oneshot};
 
-/// How long the first question waits for others.
-const GATHER: Duration = Duration::from_millis(250);
+/// How long the first question of a kind waits for others: lookups, questions
+/// about records, and searches, which only background checks send.
+const GATHER: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(250),
+    Duration::from_millis(1000),
+];
 /// Exchanges of one kind and documents that are under way at the same time.
 const EXCHANGES: usize = 2;
 const LOADS: usize = 8;
@@ -68,10 +73,9 @@ struct Loaded {
 
 #[derive(Default)]
 struct State {
-    /// Lookups and searches, then questions about records. The first can be
-    /// slow, and must not hold up the others.
-    asks: [VecDeque<Ask>; 2],
-    gathering: [bool; 2],
+    /// By kind, as in `GATHER`. A slow lookup must not hold up the others.
+    asks: [VecDeque<Ask>; 3],
+    gathering: [bool; 3],
     /// The document of each record, by its ID and the language of the document.
     placed: HashMap<(Uuid, String), (Arc<Loaded>, Instant)>,
     /// The language that the service reads for one that was asked for.
@@ -89,7 +93,7 @@ struct State {
 
 pub(crate) struct Desk {
     state: Mutex<State>,
-    exchanges: [Semaphore; 2],
+    exchanges: [Semaphore; 3],
     loads: Semaphore,
 }
 
@@ -97,7 +101,7 @@ impl Default for Desk {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
-            exchanges: [Semaphore::new(EXCHANGES), Semaphore::new(EXCHANGES)],
+            exchanges: std::array::from_fn(|_| Semaphore::new(EXCHANGES)),
             loads: Semaphore::new(LOADS),
         }
     }
@@ -169,7 +173,11 @@ async fn ask<T>(client: &Client, make: impl FnOnce(Answer<T>) -> Ask) -> Result<
     let (answer, wait) = oneshot::channel();
     {
         let ask = make(answer);
-        let kind = usize::from(matches!(ask, Ask::Record(..) | Ask::Receipt(..)));
+        let kind = match ask {
+            Ask::Lookup(..) => 0,
+            Ask::Record(..) | Ask::Receipt(..) => 1,
+            Ask::Search(..) => 2,
+        };
         let mut state = client.desk.state();
         state.asks[kind].push_back(ask);
         if !state.gathering[kind] {
@@ -187,7 +195,7 @@ fn start(client: Client, kind: usize) {
 }
 
 async fn send(client: Client, kind: usize) {
-    tokio::time::sleep(GATHER).await;
+    tokio::time::sleep(GATHER[kind]).await;
     // While all exchanges are under way, more questions join this one.
     let Ok(_turn) = client.desk.exchanges[kind].acquire().await else {
         return;

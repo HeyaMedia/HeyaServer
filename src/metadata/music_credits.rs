@@ -1,4 +1,4 @@
-//! Save the MusicBrainz credits that file tags do not give, one album at a time.
+//! Save the MusicBrainz credits that file tags do not give, a few albums at a time.
 //! Rows have the source `provider`. A tag or user credit for the same person
 //! and role takes their place.
 use super::work::ACTIVE_LIBRARIES;
@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Albums read from the service in one pass, and the pause between passes.
-const BATCH: usize = 8;
+const BATCH: usize = 16;
 const PAUSE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(300);
 /// Albums looked at in one pass.
@@ -24,6 +24,7 @@ const AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(10 * 60);
 /// Limits of one request and of one album or track.
 const RECORDINGS: usize = 500;
+const RELEASES: usize = 16;
 const CREDITS: usize = 200;
 
 #[derive(Default)]
@@ -356,7 +357,9 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         .fetch_all(pool)
         .await?;
     let mut examined = 0;
-    let mut reads = 0;
+    let mut all = CreditRequest::default();
+    let mut asked = Vec::new();
+    let mut after = state.after;
     for album in &albums {
         let (tracks, release) = identities(pool, album.id).await?;
         let mut recordings: Vec<Uuid> = tracks.values().copied().collect();
@@ -372,31 +375,46 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
             .get(&album.id)
             .is_some_and(|(sent, until)| *sent == request && now < *until);
         if !fresh && request != CreditRequest::default() {
-            if reads == BATCH {
+            if asked.len() == BATCH
+                || all.recordings.len() + request.recordings.len() > RECORDINGS
+                || all.releases.len() + request.releases.len() > RELEASES
+            {
                 break;
             }
-            reads += 1;
-            match tokio::time::timeout(Duration::from_secs(20), client.credits(&request)).await {
-                Ok(Ok(page)) => {
+            all.recordings.extend(&request.recordings);
+            all.releases.extend(&request.releases);
+            asked.push((album, tracks, release, request));
+        }
+        after = album.id;
+        examined += 1;
+    }
+    let reads = asked.len();
+    if reads > 0 {
+        for ids in [&mut all.recordings, &mut all.releases] {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        match tokio::time::timeout(Duration::from_secs(20), client.credits(&all)).await {
+            Ok(Ok(page)) => {
+                for (album, tracks, release, request) in asked {
                     save(pool, album, &tracks, release, &page).await?;
                     state.read.insert(album.id, (request, now + AGE));
                 }
-                // The service is busy, old or has no MusicBrainz copy yet.
-                Ok(Err(error)) => {
-                    tracing::warn!(album=%album.id, %error, "could not read music credits");
-                    state.next = Some(now + RETRY);
-                    return Ok(());
-                }
-                Err(_) => {
-                    tracing::warn!(album=%album.id, "timed out reading music credits");
-                    state.next = Some(now + RETRY);
-                    return Ok(());
-                }
+            }
+            // The service is busy, old or has no MusicBrainz copy yet.
+            Ok(Err(error)) => {
+                tracing::warn!(albums = reads, %error, "could not read music credits");
+                state.next = Some(now + RETRY);
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!(albums = reads, "timed out reading music credits");
+                state.next = Some(now + RETRY);
+                return Ok(());
             }
         }
-        state.after = album.id;
-        examined += 1;
     }
+    state.after = after;
     if examined == albums.len() && albums.len() < SCANNED as usize {
         state.after = Uuid::nil();
         if reads == 0 {
