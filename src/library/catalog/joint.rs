@@ -34,7 +34,7 @@ const SEPARATORS: [&str; 11] = [
 
 /// Words that join artists but also stand inside many names, so the text alone
 /// never cuts at them. Tags or a matched credit must name both sides.
-const WORDS: [&str; 2] = [" and ", " with "];
+const WORDS: [&str; 5] = [" and ", " with ", " presents ", " pres. ", " pres "];
 
 /// One artist of a credit, as printed, and the text that follows the name.
 #[derive(Clone)]

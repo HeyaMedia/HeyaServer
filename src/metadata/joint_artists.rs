@@ -523,7 +523,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
          JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='no_match'
          WHERE l.kind='music'
-           AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? | and | with )'
+           AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? | and | with | presents | pres\\.? )'
            -- A part of a recorded split is not split again.
            AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.artist_id=e.id
                AND k.source='local' AND k.label IN ('joint_artist','joint_album_artist'))
