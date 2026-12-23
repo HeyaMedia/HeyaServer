@@ -43,7 +43,7 @@ pub(in crate::metadata) struct Profile {
 }
 
 /// The words of a name, without case, accents and punctuation.
-fn words(name: &str) -> Vec<String> {
+pub(super) fn words(name: &str) -> Vec<String> {
     name.nfkd()
         .filter(|c| !is_combining_mark(*c))
         .collect::<String>()

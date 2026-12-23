@@ -10,8 +10,8 @@
 //! of one artist of a joint name is wrong whatever the albums say, as such an
 //! album credits every one of them.
 
-use super::{Check, Fill, PATIENCE, profile, split, split::SOON, stamp};
-use crate::library::artist_key;
+use super::{Check, Fill, PATIENCE, RETRY, profile, split, split::SOON, stamp};
+use crate::library::{artist_key, is_joint};
 use crate::metadata::{
     PROVIDER_ORDINAL, snapshots, tag_mbid,
     work::{self, ACTIVE_LIBRARIES},
@@ -294,10 +294,15 @@ pub(super) async fn pass(
                WHERE a.primary_artist_id=e.id)
          ORDER BY e.id"
     );
-    let entries: Vec<Entry> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let mut entries: Vec<Entry> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(PROVIDER_ORDINAL)
         .fetch_all(pool)
         .await?;
+    // The doubtful ones first: a joint name, or no word of it on the record.
+    entries.sort_by_cached_key(|entry| {
+        let shown = split::words(&entry.shown);
+        !is_joint(&entry.name) && split::words(&entry.name).iter().any(|w| shown.contains(w))
+    });
     let mut moved = 0;
     for entry in entries {
         let seen = stamp((&entry.name, &entry.bound, entry.record));
@@ -305,6 +310,10 @@ pub(super) async fn pass(
         let words = split::plain(&entry.name);
         if state.is_settled(Check::Foreign, entry.artist, seen)
             || !words.is_empty() && words == split::plain(&entry.shown)
+            || state
+                .tried
+                .get(&entry.artist)
+                .is_some_and(|at| *at > Instant::now())
         {
             continue;
         }
@@ -315,7 +324,9 @@ pub(super) async fn pass(
         let Some(wrong) = tag_mbid(&entry.bound) else {
             continue;
         };
+        // A read that fails must not hold up the entries behind it.
         let Some(record) = profile(client, entry.record).await else {
+            state.tried.insert(entry.artist, Instant::now() + RETRY);
             continue;
         };
         let member = record.member(&entry.name);
