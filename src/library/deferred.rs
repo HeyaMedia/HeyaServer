@@ -368,6 +368,66 @@ async fn process_file<'a>(
     Ok(Some(result))
 }
 
+/// Save what was read from each file, before the library is locked. This is most
+/// of the writing, and everything that publishes metadata waits for that lock.
+/// The files stay pending until their entries are applied. Returns the new
+/// version of each saved file. One that something else holds is left out, so
+/// this never waits and cannot deadlock with work that holds the library.
+async fn save_facts(
+    conn: &mut PgConnection,
+    kind: Kind,
+    results: &[Processed<'_>],
+) -> Result<HashMap<Uuid, String>> {
+    let new: HashMap<Uuid, &Processed<'_>> = results
+        .iter()
+        .filter(|r| r.failure.is_none() && (r.probe.is_some() || r.hints.is_some()))
+        .map(|r| (r.work.id, r))
+        .collect();
+    if new.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut tx = conn.begin().await?;
+    let free: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id,xmin::text FROM library_files WHERE id=ANY($1) AND status<>'missing'
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(new.keys().copied().collect::<Vec<_>>())
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut saved = Vec::new();
+    for (id, version) in free {
+        let result = new[&id];
+        if version == result.work.version {
+            save_facts_of(&mut tx, kind, result).await?;
+            saved.push(id);
+        }
+    }
+    let versions = sqlx::query_as("SELECT id,xmin::text FROM library_files WHERE id=ANY($1)")
+        .bind(saved)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+    tx.commit().await?;
+    Ok(versions)
+}
+
+async fn save_facts_of(conn: &mut PgConnection, kind: Kind, result: &Processed<'_>) -> Result<()> {
+    let id = result.work.id;
+    if let Some(probe) = &result.probe {
+        facts::save_probe(conn, id, kind, probe).await?;
+    }
+    if let Some(hints) = &result.hints {
+        facts::save_hints(conn, id, hints.as_ref()).await?;
+        sqlx::query("UPDATE library_files SET probed_at=clock_timestamp(),status=$2 WHERE id=$1")
+            .bind(id)
+            .bind(if hints.is_some() { "ok" } else { "error" })
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn apply(
     conn: &mut PgConnection,
     library: &Library,
@@ -376,6 +436,7 @@ async fn apply(
     if results.is_empty() {
         return Ok(());
     }
+    let saved = save_facts(conn, library.kind, &results).await?;
     let mut tx = conn.begin().await?;
     scan::lock_library(&mut tx, library.id).await?;
     let ids: Vec<_> = results.iter().map(|result| result.work.id).collect();
@@ -390,7 +451,8 @@ async fn apply(
     let mut entries = Vec::new();
     for result in results {
         let work = result.work;
-        if current.get(&work.id) != Some(&work.version) {
+        let version = saved.get(&work.id).unwrap_or(&work.version);
+        if current.get(&work.id) != Some(version) {
             continue;
         }
         if let Some(error) = result.failure {
@@ -405,18 +467,8 @@ async fn apply(
                 .bind(work.id).bind(retry).bind(rescan).bind(error).execute(&mut *tx).await?;
             continue;
         }
-        if let Some(probe) = &result.probe {
-            facts::save_probe(&mut tx, work.id, library.kind, probe).await?;
-        }
-        if let Some(hints) = &result.hints {
-            facts::save_hints(&mut tx, work.id, hints.as_ref()).await?;
-            sqlx::query(
-                "UPDATE library_files SET probed_at=clock_timestamp(),status=$2 WHERE id=$1",
-            )
-            .bind(work.id)
-            .bind(if hints.is_some() { "ok" } else { "error" })
-            .execute(&mut *tx)
-            .await?;
+        if !saved.contains_key(&work.id) {
+            save_facts_of(&mut tx, library.kind, &result).await?;
         }
         sqlx::query("UPDATE library_files SET inspection_pending=false,verification_needed=false,
             rescan_needed=false,retry_count=0,last_error=CASE WHEN status='error' THEN coalesce(last_error,$2) ELSE $2 END WHERE id=$1")
