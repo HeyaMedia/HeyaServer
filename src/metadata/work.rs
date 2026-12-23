@@ -46,6 +46,9 @@ impl Job {
         m.provider_entity_key AS provider,m.language,m.document_key,m.review_choice_key,m.attempts,m.last_error,
         m.lookup_request_key,m.refresh_request_key,m.lookup_retry_key";
 
+    /// A bound item whose record was never read.
+    const FIRST: &str = "m.refresh_request_key IS NULL AND m.document_key IS NULL";
+
     /// One row of an available item whose library has lookups on.
     pub(super) async fn find(pool: &PgPool, id: Uuid) -> sqlx::Result<Self> {
         let sql = format!(
@@ -58,35 +61,57 @@ impl Job {
             .await
     }
 
-    pub async fn due(pool: &PgPool, states: &[&str], limit: i64) -> sqlx::Result<Vec<Self>> {
-        Self::due_in_lane(pool, states, limit, Lane::Any).await
+    pub async fn due(pool: &PgPool, state: &str, limit: i64) -> sqlx::Result<Vec<Self>> {
+        Self::due_in_lane(pool, state, limit, Lane::Any).await
     }
 
     pub(super) async fn due_in_lane(
         pool: &PgPool,
-        states: &[&str],
+        state: &str,
         limit: i64,
         lane: Lane,
     ) -> sqlx::Result<Vec<Self>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let filter = match lane {
-            Lane::Any => "true",
-            // The track lane has its own join below.
-            Lane::Track => "true",
-            Lane::Parent => "EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind<>'track')",
-            Lane::Receipt => "m.refresh_request_key IS NOT NULL",
-            Lane::Update => "m.refresh_request_key IS NULL AND m.document_key IS NOT NULL",
-            Lane::Season => "m.refresh_request_key IS NULL AND m.document_key IS NULL
-                AND EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind='season')",
-            Lane::Episode => "m.refresh_request_key IS NULL AND m.document_key IS NULL
-                AND EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind='episode')",
-            Lane::Other => "m.refresh_request_key IS NULL AND m.document_key IS NULL
-                AND EXISTS (SELECT FROM entities item WHERE item.id=m.entity_id AND item.kind NOT IN ('season','episode'))",
+        // Kinds that have a queue of their own, and what else a row must have.
+        let (kinds, filter): (&[&str], &str) = match lane {
+            Lane::Any | Lane::Track => (&[], "true"),
+            Lane::Receipt => (&[], "m.refresh_request_key IS NOT NULL"),
+            Lane::Update => (
+                &[],
+                "m.refresh_request_key IS NULL AND m.document_key IS NOT NULL",
+            ),
+            Lane::Parent => (
+                &[
+                    "movie",
+                    "series",
+                    "season",
+                    "episode",
+                    "artist",
+                    "album",
+                    "book",
+                    "audiobook",
+                ],
+                "true",
+            ),
+            Lane::Season => (&["season"], Self::FIRST),
+            Lane::Episode => (&["episode"], Self::FIRST),
+            Lane::Other => (
+                &[
+                    "movie",
+                    "series",
+                    "artist",
+                    "album",
+                    "track",
+                    "book",
+                    "audiobook",
+                ],
+                Self::FIRST,
+            ),
         };
         // Start with due metadata rows before checking which libraries allow lookups.
-        let due = "m.match_state=ANY($1) AND m.next_retry_at<=now()
+        let due = "m.match_state=$1 AND m.next_retry_at<=now()
               AND (m.match_state<>'queued' OR NOT EXISTS (SELECT FROM entity_metadata cooldown
                 WHERE cooldown.match_state='queued' AND cooldown.last_error IN ('queue_full','lookup_rate_limited')
                   AND cooldown.next_retry_at>now()))";
@@ -104,18 +129,27 @@ impl Job {
             Lane::Track => format!(
                 "WITH waiting AS MATERIALIZED (
                     SELECT m.entity_id,m.next_retry_at,e.parent_id FROM entity_metadata m
-                    JOIN entities e ON e.id=m.entity_id AND e.kind='track' AND e.available
-                    WHERE {due} AND e.library_id={allowed} {oldest} 50000),
+                    JOIN entities e ON e.id=m.entity_id AND e.available
+                    WHERE m.kind='track' AND {due} AND e.library_id={allowed} {oldest} 50000),
                 marked AS MATERIALIZED (
                     SELECT w.entity_id,w.next_retry_at,album.entity_id IS NOT NULL AS early
                     FROM waiting w LEFT JOIN entity_metadata album
-                      ON album.entity_id=w.parent_id AND album.match_state IN ('queued','pending')),
+                      ON album.entity_id=w.parent_id AND album.kind='album'
+                      AND album.match_state IN ('queued','pending')),
                 taken AS (
                     (SELECT * FROM marked WHERE NOT early ORDER BY next_retry_at,entity_id LIMIT $2)
                     UNION ALL
                     (SELECT * FROM marked WHERE early ORDER BY next_retry_at,entity_id LIMIT least($2,8)))
                 SELECT {fields} FROM taken JOIN entity_metadata m USING (entity_id)
                 ORDER BY taken.early,taken.next_retry_at,m.entity_id LIMIT $2"
+            ),
+            _ if !kinds.is_empty() => format!(
+                "SELECT next.* FROM unnest($3::text[]) k(kind) CROSS JOIN LATERAL (
+                    SELECT {fields},m.next_retry_at FROM entity_metadata m
+                    WHERE m.kind=k.kind AND {due} AND {filter}
+                      AND (SELECT e.library_id FROM entities e
+                           WHERE e.id=m.entity_id AND e.available) = {allowed} {oldest} $2) next
+                ORDER BY next.next_retry_at,next.id LIMIT $2"
             ),
             _ => format!(
                 "SELECT {fields} FROM entity_metadata m
@@ -124,11 +158,13 @@ impl Job {
                        WHERE e.id=m.entity_id AND e.available) = {allowed} {oldest} $2"
             ),
         };
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(states)
-            .bind(limit)
-            .fetch_all(pool)
-            .await
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(state)
+            .bind(limit);
+        if !kinds.is_empty() {
+            query = query.bind(kinds);
+        }
+        query.fetch_all(pool).await
     }
 
     // A bundle is a source of documents, never authority to add local titles.

@@ -193,7 +193,7 @@ pub(super) async fn refresh(
 ) -> Result<usize> {
     use work::Lane;
     const BATCH: usize = 32;
-    let due = |limit: usize, lane| Job::due_in_lane(pool, &["ready"], limit as i64, lane);
+    let due = |limit: usize, lane| Job::due_in_lane(pool, "ready", limit as i64, lane);
     // Collect one status page first. Only committed publications release slots.
     // The following read page can refill them immediately, even after a restart.
     let (waiting, mut reads) =

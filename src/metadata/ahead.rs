@@ -40,14 +40,15 @@ async fn pass(pool: &PgPool, client: &Client, asked: &mut HashMap<Uuid, Instant>
     let next: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(
         "WITH queued AS MATERIALIZED (
             SELECT m.entity_id FROM entity_metadata m
-            WHERE m.match_state='queued' AND m.next_retry_at<=now()
-              AND EXISTS (SELECT FROM entities e WHERE e.id=m.entity_id AND e.kind='track')
+            WHERE m.match_state='queued' AND m.kind='track' AND m.next_retry_at<=now()
             ORDER BY m.next_retry_at,m.entity_id LIMIT $1),
          parents AS MATERIALIZED (
-            SELECT m.entity_id FROM entity_metadata m
-            WHERE m.match_state='queued' AND m.next_retry_at<=now()
-              AND EXISTS (SELECT FROM entities e WHERE e.id=m.entity_id AND e.kind<>'track')
-            ORDER BY m.next_retry_at,m.entity_id LIMIT 200),
+            SELECT next.entity_id FROM unnest(ARRAY['album','season','episode']) k(kind)
+            CROSS JOIN LATERAL (
+                SELECT m.entity_id,m.next_retry_at FROM entity_metadata m
+                WHERE m.match_state='queued' AND m.kind=k.kind AND m.next_retry_at<=now()
+                ORDER BY m.next_retry_at,m.entity_id LIMIT 200) next
+            ORDER BY next.next_retry_at,next.entity_id LIMIT 200),
          above AS (
             SELECT DISTINCT e.parent_id AS id FROM (TABLE queued UNION ALL TABLE parents) q
             JOIN entities e ON e.id=q.entity_id WHERE e.parent_id IS NOT NULL),
