@@ -28,6 +28,36 @@ pub async fn connect() -> Result<PgPool> {
         .context("connect to PostgreSQL")
 }
 
+/// Refresh what PostgreSQL knows about the tables that changed since the last
+/// time, and give back the space of deleted rows. PostgreSQL does this by itself
+/// only after a tenth of a table has changed, so a big import can plan with old
+/// numbers for weeks. Reading and writing go on meanwhile.
+pub(crate) async fn tidy(pool: &PgPool) -> Result<()> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT relid::regclass::text FROM pg_stat_user_tables
+         WHERE schemaname=current_schema() AND (
+            n_mod_since_analyze>1000+n_live_tup*0.02
+            OR n_dead_tup>1000+n_live_tup*0.05
+            OR n_ins_since_vacuum>1000+n_live_tup*0.05
+            OR (n_live_tup>0 AND last_analyze IS NULL AND last_autoanalyze IS NULL))
+         ORDER BY n_live_tup",
+    )
+    .fetch_all(pool)
+    .await?;
+    for table in tables {
+        // One that is busy, or gone, waits for the next time.
+        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "VACUUM (ANALYZE,SKIP_LOCKED) {table}"
+        )))
+        .execute(pool)
+        .await
+        {
+            tracing::warn!(%table,%error,"could not refresh a table's statistics");
+        }
+    }
+    Ok(())
+}
+
 pub async fn migrate(pool: &PgPool) -> Result<()> {
     // Only bootstrap an empty schema. SQLx checks the embedded baseline checksum
     // before applying later migrations to an existing Heya installation.

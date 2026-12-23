@@ -209,6 +209,7 @@ async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
             )
             .execute(pool)
             .await?;
+            crate::db::tidy(pool).await?;
             Ok(result.rows_affected() as i64)
         }
         _ => bail!("unknown scheduled task"),
