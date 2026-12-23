@@ -7,6 +7,7 @@ use anyhow::{Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
 use serde::Serialize;
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -299,6 +300,7 @@ pub(super) async fn tick(
     // Finished and new lookups and bound records have disjoint states. Keep
     // all moving under the same consumer lock and retain the per-row xmin
     // guard. One slow document then holds up only what needs it.
+    let matching = AtomicBool::new(true);
     let (completed, submission, refresh, extras) = tokio::join!(
         completions(
             pool,
@@ -310,15 +312,25 @@ pub(super) async fn tick(
         async {
             let lists = &state.track_lists;
             let done = Box::pin(items::submit(pool, client, &mut state.editions, lists)).await;
+            matching.store(false, Ordering::Relaxed);
             (done, started.elapsed())
         },
         async {
-            let done = Box::pin(snapshots::refresh(
-                pool,
-                client,
-                &mut state.refresh_editions,
-            ))
-            .await;
+            // Matching can take many times longer than one batch of changed
+            // records. Read on beside it instead of waiting.
+            let mut reads = 0;
+            let done = loop {
+                let read = snapshots::refresh(pool, client, &mut state.refresh_editions);
+                match Box::pin(read).await {
+                    Ok(count) => {
+                        reads += count;
+                        if count < 16 || !matching.load(Ordering::Relaxed) {
+                            break Ok(reads);
+                        }
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
             (done, started.elapsed())
         },
         async {

@@ -1304,14 +1304,17 @@ async fn outcome(
     Ok(())
 }
 
-/// Whether an album or song was asked for by nothing but a store ID from its
-/// file tags. Stores replace and withdraw records, and the name can still
-/// find the current one.
+/// Whether an album or song was asked for by nothing but an ID from its file
+/// tags. Stores replace and withdraw records, MusicBrainz merges recordings,
+/// and the name can still find the current one.
 async fn tagged_id_only(pool: &PgPool, job: &Job) -> Result<bool> {
     if choice(job).is_some() || job.provider.is_some() || job.document_key.is_some() {
         return Ok(false);
     }
     let mut conn = pool.acquire().await?;
+    if job.last_error.as_deref() == Some(evidence::STORE_ID_GONE) {
+        return Ok(false);
+    }
     let saved = evidence::local_details(&mut conn, job.id).await?;
     if saved.contains_key("apple") || saved.contains_key("deezer") {
         return Ok(false);
@@ -1322,10 +1325,12 @@ async fn tagged_id_only(pool: &PgPool, job: &Job) -> Result<bool> {
             matches!(wanted.kind.as_str(), "release" | "recording")
                 && wanted.query.is_some()
                 && !wanted.ids.is_empty()
-                && wanted
-                    .ids
-                    .keys()
-                    .all(|key| matches!(key.as_str(), "apple" | "deezer"))
+                && wanted.ids.keys().all(|key| match key.as_str() {
+                    "apple" | "deezer" => true,
+                    // The service knows every recording that there is.
+                    "musicbrainz" => wanted.kind == "recording",
+                    _ => false,
+                })
         }))
 }
 

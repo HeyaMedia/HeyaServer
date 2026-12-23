@@ -274,7 +274,7 @@ pub(super) async fn load(
          WHERE e.id=$1 AND e.available",
     ).bind(id).fetch_optional(&mut *conn).await? else { return Ok(None); };
     let mut details = local_details(conn, id).await?;
-    // The store no longer has the ID in the file tags. Search by name instead.
+    // Nobody has the ID in the file tags any more. Search by name instead.
     let store_id_gone: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entity_metadata WHERE entity_id=$1 AND last_error=$2)",
     )
@@ -282,6 +282,9 @@ pub(super) async fn load(
     .bind(STORE_ID_GONE)
     .fetch_one(&mut *conn)
     .await?;
+    if store_id_gone && local.kind == "track" {
+        details.remove("musicbrainz");
+    }
     if !store_id_gone
         && matches!(local.kind.as_str(), "artist" | "album" | "track")
         && !["musicbrainz", "musicbrainz_release", "apple", "deezer"]
