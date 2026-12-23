@@ -382,24 +382,27 @@ impl Query<'_> {
             self.match_terms(&mut sql);
         }
         // Hits must be navigable. Avoid matching children of an unavailable parent.
-        // A plain EXISTS lets the planner start from the parents and compare the
-        // words of every child, so ask for a value instead.
+        // Hardly any parent is unavailable, so leave out those few instead of
+        // looking up the parents of every hit.
         match group.layout {
             SearchLayout::Albums => {
                 sql.push(
-                    " AND (SELECT true FROM entities a WHERE a.id=b.parent_id AND a.available AND a.kind='artist')",
+                    " AND b.parent_id<>ALL(ARRAY(
+                        SELECT id FROM entities WHERE kind='artist' AND NOT available))",
                 );
             }
             SearchLayout::Tracks | SearchLayout::Episodes => {
-                sql.push(
-                    " AND (SELECT true FROM entities p JOIN entities g ON g.id=p.parent_id
-                    WHERE p.id=b.parent_id AND p.available AND g.available AND ",
-                )
-                .push(if group.layout == SearchLayout::Tracks {
-                    "p.kind='album' AND g.kind='artist')"
+                let (parent, top) = if group.layout == SearchLayout::Tracks {
+                    ("album", "artist")
                 } else {
-                    "p.kind='season' AND g.kind='series')"
-                });
+                    ("season", "series")
+                };
+                sql.push(format!(
+                    " AND b.parent_id<>ALL(ARRAY(
+                        SELECT id FROM entities WHERE kind='{parent}' AND NOT available
+                        UNION ALL SELECT p.id FROM entities g JOIN entities p ON p.parent_id=g.id
+                        WHERE g.kind='{top}' AND NOT g.available))"
+                ));
             }
             _ => {}
         }
