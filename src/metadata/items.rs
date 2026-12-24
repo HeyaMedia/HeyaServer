@@ -677,6 +677,11 @@ impl TrackLists {
     }
 }
 
+/// Artists, albums and videos taken for one pass.
+const PARENT_BATCH: i64 = 192;
+/// Then the pass starts no more of them. One slow answer holds up only its own
+/// place, and the songs of settled albums get their turn soon.
+const PARENT_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 /// Songs looked up in one pass.
 const SONG_BATCH: i64 = 192;
 /// Songs compared with the track list of their album in one pass.
@@ -789,8 +794,7 @@ pub(super) async fn submit(
     .bind(share)
     .fetch_one(pool)
     .await?;
-    let parents = (32 - due.len() as i64).max(0);
-    let found = Job::due_in_lane(pool, "queued", parents, Lane::Parent).await?;
+    let found = Job::due_in_lane(pool, "queued", PARENT_BATCH, Lane::Parent).await?;
     // Most lookups are answered at once and never use a place in the queue.
     let songs = if tracks < share { SONG_BATCH } else { 0 };
     due.extend(found);
@@ -803,8 +807,9 @@ pub(super) async fn submit(
     let finished = AtomicUsize::new(0);
     let from_list = AtomicUsize::new(0);
     let cache = &*cache;
+    let started = std::time::Instant::now();
     let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
-    let run = |jobs: Vec<Job>| async move {
+    let run = |jobs: Vec<Job>, parents: bool| async move {
         let runs = work::families(pool, jobs, |job| job.id)
             .await?
             .into_iter()
@@ -815,7 +820,8 @@ pub(super) async fn submit(
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        if full.load(Ordering::Relaxed) && job.match_state == "queued" {
+                        let late = parents && started.elapsed() >= PARENT_TIME;
+                        if job.match_state == "queued" && (late || full.load(Ordering::Relaxed)) {
                             continue;
                         }
                         let step =
@@ -841,14 +847,15 @@ pub(super) async fn submit(
             let mut due = due;
             loop {
                 let none = due.is_empty();
-                let done = run(due).await;
+                let done = run(due, true).await;
                 parents_done.store(true, Ordering::Relaxed);
                 done?;
                 let refused = stop.load(Ordering::Relaxed) || full.load(Ordering::Relaxed);
-                if none || refused || !feed || songs_done.load(Ordering::Relaxed) {
+                let late = started.elapsed() >= PARENT_TIME;
+                if none || refused || late || !feed || songs_done.load(Ordering::Relaxed) {
                     return anyhow::Ok(());
                 }
-                due = Job::due_in_lane(pool, "queued", parents, Lane::Parent).await?;
+                due = Job::due_in_lane(pool, "queued", PARENT_BATCH, Lane::Parent).await?;
             }
         },
         async {
@@ -884,7 +891,7 @@ pub(super) async fn submit(
             };
             let asking = async {
                 while let Some(rest) = asked.recv().await {
-                    run(rest).await?;
+                    run(rest, false).await?;
                 }
                 anyhow::Ok(())
             };
