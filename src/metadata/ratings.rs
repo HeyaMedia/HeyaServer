@@ -34,9 +34,10 @@ pub(crate) const RATING: &str = " LEFT JOIN LATERAL (
         (SELECT value FROM entity_overrides
          WHERE entity_id=b.id AND key='content_rating') AS manual,
         (SELECT substr(d.value,4) FROM entities_details d
-         WHERE d.entity_id=b.id AND d.key='certification' AND d.value LIKE
-             (SELECT value FROM config WHERE account_id IS NULL AND key='rating_country'
-                  AND value<>'US')||':%'
+         -- Never run for the US, the default.
+         WHERE (SELECT value FROM config WHERE account_id IS NULL AND key='rating_country') <> 'US'
+           AND d.entity_id=b.id AND d.key='certification' AND d.value LIKE
+             (SELECT value FROM config WHERE account_id IS NULL AND key='rating_country')||':%'
          LIMIT 1) AS local,
         (SELECT value FROM entities_details WHERE entity_id=b.id AND key='content_rating'
          ORDER BY ordinal LIMIT 1) AS us
