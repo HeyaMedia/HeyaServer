@@ -1,3 +1,4 @@
+pub(crate) mod abandoned;
 pub(crate) mod media;
 pub(crate) mod settings;
 
@@ -62,12 +63,17 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     for (queue, limit) in settings::QUEUES.iter().zip(limits) {
         builder = builder.queue(queue.name, QueueConfig::new(limit));
     }
+    let id = abandoned::client_id();
+    let lock = abandoned::hold(&pool, &id).await?;
     let client = builder
+        .id(id.clone())
         .job_timeout(Duration::from_secs(30))
         .maintenance(MaintenanceConfig::default().with_rescue_after(Duration::from_secs(120)))
-        .soft_stop_timeout(Duration::from_secs(15))
+        .soft_stop_timeout(Duration::from_secs(5))
         .build()?;
     let mut run = client.start()?;
+    // Its own task: the lock must outlive run.stop(), while jobs still drain.
+    let keeper = tokio::spawn(abandoned::keep(pool.clone(), id, lock));
     tokio::select! {
         ready = run.wait_ready() => ready?,
         _ = stop.cancelled() => return Ok(run.stop().await?),
@@ -75,6 +81,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     tracing::info!("worker started");
     let result = tokio::select! {
         result = run.wait() => return Ok(result?),
+        result = guarded("abandoned jobs", || abandoned::maintain(&pool)) => result,
         result = guarded("engine settings", || tune(&client, &pool, tracks, limits)) => result,
         result = guarded("sonic queue maintain", || crate::sonic::queue::maintain(&pool)) => result,
         result = guarded("media maintain", || media::maintain(&pool)) => result,
@@ -90,6 +97,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         _ = stop.cancelled() => Ok(()),
     };
     run.stop().await?;
+    keeper.abort();
     result
 }
 

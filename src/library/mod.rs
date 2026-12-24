@@ -884,8 +884,8 @@ impl Worker<Scan> for Scanner {
             Err(error) if error.is::<scan::Busy>() => {
                 return Ok(WorkOutcome::Snooze(Duration::from_secs(3)));
             }
-            // A server that restarts, or a disk that is away, comes back. Saved
-            // folders are not listed again.
+            // A server that restarts, or a disk that is away, comes back. A folder
+            // already saved is walked again, after the new ones, but not saved twice.
             Err(error) if volume::unreachable(&error) => {
                 tracing::warn!(library_id=%args.id, job_id=job.id(), "library storage is away, the scan continues later");
                 return Ok(WorkOutcome::Snooze(Duration::from_secs(600)));

@@ -231,7 +231,9 @@ async fn run(
         }
     };
     // Event streams and downloads stay open. Clients connect again.
-    let patience = if runtime::restarting() { 10 } else { 25 };
+    // With the 5 seconds for leftover tasks this ends before the 20 after which
+    // a supervisor kills, so jobs are handed back.
+    let patience = if runtime::restarting() { 10 } else { 12 };
     if tokio::time::timeout(Duration::from_secs(patience), drain)
         .await
         .is_err()
