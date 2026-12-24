@@ -36,6 +36,14 @@ const AUDIO: &str = "audio_language";
 const SUBTITLES: &str = "subtitles";
 const FOREIGN_ONLY: &str = "subtitles_foreign_only";
 const COMMENTARY: &str = "audio_commentary";
+// Kept with a choice made while watching or on the page, to tell tracks of one
+// language apart. They have no settings of their own.
+const CHANNELS: &str = "audio_channels";
+const CODEC: &str = "audio_codec";
+const KIND: &str = "subtitles_kind";
+/// All that is kept of a chosen audio track, and of a chosen subtitle.
+pub(super) const AUDIO_KEYS: &[&str] = &[AUDIO, COMMENTARY, CHANNELS, CODEC];
+pub(super) const SUBTITLE_KEYS: &[&str] = &[SUBTITLES, FOREIGN_ONLY, KIND];
 
 /// The config key of a library's, series' or film's own setting.
 fn scoped(base: &str, id: Uuid) -> String {
@@ -159,6 +167,16 @@ async fn change(
             }
         }
     }
+    // What told the tracks apart belonged to the earlier choice.
+    sqlx::query("DELETE FROM config WHERE account_id=$1 AND key=ANY($2)")
+        .bind(session.user)
+        .bind(
+            [CHANNELS, CODEC, KIND]
+                .map(|base| scoped(base, id))
+                .to_vec(),
+        )
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -249,6 +267,17 @@ impl Wanted {
     pub fn commentary(&self) -> bool {
         self.get(COMMENTARY) == Some("true")
     }
+    /// The channels and codec of the audio that was chosen.
+    pub fn channels(&self) -> Option<u32> {
+        self.get(CHANNELS)?.parse().ok()
+    }
+    pub fn codec(&self) -> Option<&str> {
+        self.get(CODEC)
+    }
+    /// "full", "forced" or "sdh", as the subtitle that was chosen.
+    pub fn kind(&self) -> Option<&str> {
+        self.get(KIND)
+    }
     /// The kind of subtitle to prefer when a language has several.
     pub fn format(&self) -> Option<&str> {
         self.get("subtitle_format")
@@ -269,7 +298,8 @@ pub(super) async fn wanted(pool: &PgPool, account: Uuid, file: Uuid) -> Result<W
          ), wanted AS (
             SELECT DISTINCT ON (base) base,c.value
             FROM unnest(ARRAY['audio_language','subtitles','subtitles_foreign_only',
-                'subtitle_format','audio_commentary']) AS base CROSS JOIN scope
+                'subtitle_format','audio_commentary','audio_channels','audio_codec',
+                'subtitles_kind']) AS base CROSS JOIN scope
             JOIN config c ON c.account_id=$1 AND c.key=base||scope.suffix
             ORDER BY base,scope.rank,scope.suffix
          ) SELECT base,value FROM wanted",

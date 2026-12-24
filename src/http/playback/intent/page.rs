@@ -158,12 +158,10 @@ async fn choose(
         None => {}
     }
     if choice.audio_track == Some(None) {
-        let keys = ["audio_language", "audio_commentary"];
-        languages::forget(&pool, session.user, id, &keys).await?;
+        languages::forget(&pool, session.user, id, languages::AUDIO_KEYS).await?;
     }
     if choice.subtitle_track == Some(None) {
-        let keys = ["subtitles", "subtitles_foreign_only"];
-        languages::forget(&pool, session.user, id, &keys).await?;
+        languages::forget(&pool, session.user, id, languages::SUBTITLE_KEYS).await?;
     }
     languages::remember(&pool, session.user, id, wished).await?;
     Ok(Json(answer(&pool, &session, id, file).await?))

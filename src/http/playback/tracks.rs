@@ -86,19 +86,27 @@ impl Choices {
         {
             if track.language != "und" {
                 picked.push(("audio_language", track.language.clone()));
+                if let Some(channels) = track.channels {
+                    picked.push(("audio_channels", channels.to_string()));
+                }
+                picked.push(("audio_codec", track.codec.clone()));
             }
             if left_commentary {
                 picked.push(("audio_commentary", "false".to_owned()));
             }
         }
         if subtitles {
-            let value = match self.subtitle_tracks.iter().find(|t| t.selected) {
+            let chosen = self.subtitle_tracks.iter().find(|t| t.selected);
+            let value = match chosen {
                 None => Some("off".to_owned()),
-                Some(track) if track.forced => Some("forced".to_owned()),
-                Some(track) => (track.language != "und").then(|| track.language.clone()),
+                Some(track) if track.language != "und" => Some(track.language.clone()),
+                Some(track) => track.forced.then(|| "forced".to_owned()),
             };
             if let Some(value) = value {
                 picked.push(("subtitles", value));
+                if let Some(track) = chosen {
+                    picked.push(("subtitles_kind", track.kind().to_owned()));
+                }
                 // A picked subtitle also shows when the audio has its language.
                 picked.push(("subtitles_foreign_only", "false".to_owned()));
             }
@@ -120,6 +128,8 @@ pub(super) struct Track {
     forced: bool,
     /// Its title or flags say that it is a commentary.
     commentary: bool,
+    /// A subtitle for the hard of hearing, by its title or flags.
+    hearing_impaired: bool,
     /// The number of channels of an audio track, when the file names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     channels: Option<u32>,
@@ -331,6 +341,8 @@ impl Track {
         let commentary = stream["disposition"]["comment"] == 1
             || title.to_lowercase().contains("commentary")
             || title.contains("コメンタリー");
+        let hearing_impaired = kind == "subtitle"
+            && (stream["disposition"]["hearing_impaired"] == 1 || says_hearing_impaired(&title));
         let channels = stream["channels"]
             .as_u64()
             .filter(|n| kind == "audio" && *n > 0)
@@ -362,12 +374,35 @@ impl Track {
             codec,
             forced,
             commentary,
+            hearing_impaired,
             channels,
             default: stream["disposition"]["default"] == 1,
             external: false,
             selected: false,
             downloaded: None,
         })
+    }
+}
+
+/// "SDH", "CC" or "hearing impaired" in a title or a file name, as a word.
+fn says_hearing_impaired(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("hearing")
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "sdh" || word == "cc")
+}
+
+impl Track {
+    /// The kind of a subtitle, as it is kept.
+    fn kind(&self) -> &'static str {
+        if self.forced {
+            "forced"
+        } else if self.hearing_impaired {
+            "sdh"
+        } else {
+            "full"
+        }
     }
 }
 
@@ -405,6 +440,7 @@ impl ScannedSubtitle {
             default: false,
             forced: self.forced,
             commentary: false,
+            hearing_impaired: says_hearing_impaired(&self.path),
             channels: None,
             external: true,
             selected: false,
@@ -476,6 +512,8 @@ fn preferred_audio<'a>(
     streams: &[Value],
     preferred: &str,
     commentary: bool,
+    channels: Option<u32>,
+    codec: Option<&str>,
 ) -> Option<&'a Track> {
     // A commentary plays only when the viewer asked for it, or nothing else is there.
     let of_kind = |wanted: bool| tracks.iter().filter(move |t| t.commentary == wanted);
@@ -490,7 +528,15 @@ fn preferred_audio<'a>(
         && let Some(&track) = tracks
             .iter()
             .filter(|track| track.language == code)
-            .min_by_key(|track| !track.default)
+            // Of one language: as many channels and the codec that were
+            // chosen before, then the one that the file marks.
+            .min_by_key(|track| {
+                (
+                    channels.is_some_and(|n| track.channels != Some(n)),
+                    codec.is_some_and(|codec| track.codec != codec),
+                    !track.default,
+                )
+            })
     {
         return Some(track);
     }
@@ -510,6 +556,7 @@ struct SubtitleWish<'a> {
     language: Option<&'a str>,
     foreign_only: bool,
     format: Option<&'a str>,
+    kind: Option<&'a str>,
 }
 impl<'a> From<&'a super::languages::Wanted> for SubtitleWish<'a> {
     fn from(wanted: &'a super::languages::Wanted) -> Self {
@@ -517,6 +564,7 @@ impl<'a> From<&'a super::languages::Wanted> for SubtitleWish<'a> {
             language: wanted.subtitles(),
             foreign_only: wanted.foreign_only(),
             format: wanted.format(),
+            kind: wanted.kind(),
         }
     }
 }
@@ -586,11 +634,15 @@ fn preferred_subtitle<'a>(
     }
     // The viewer understands this audio, so only its foreign parts need text.
     let understood = wish.foreign_only && audio.is_some_and(|audio| audio.language == code);
+    // Who chose the signs or forced text does not want every line when a file
+    // has none.
+    let forced_only = understood || wish.kind == Some("forced");
     playable
-        .filter(|track| track.language == code && (!understood || track.forced))
+        .filter(|track| track.language == code && (!forced_only || track.forced))
         .min_by_key(|track| {
             (
                 track.commentary != commented,
+                wish.kind.is_some_and(|kind| track.kind() != kind),
                 track.forced,
                 wish.rank(&track.codec),
                 !track.default,
@@ -695,6 +747,8 @@ pub(super) async fn choose(
             streams,
             wanted.audio().unwrap_or("Original"),
             wanted.commentary(),
+            wanted.channels(),
+            wanted.codec(),
         ),
     };
     let video = plan::select(streams, "video", None).map_err(bad)?;
@@ -1160,6 +1214,65 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_kind_channels_and_codec_tell_one_language_apart() {
+        let audio = |index, codec, channels| {
+            json!({"codec_type":"audio","codec_name":codec,"index":index,"channels":channels,
+                   "tags":{"language":"jpn"},"disposition":{"default":u8::from(index == 1)}})
+        };
+        let text = |index, title, forced| {
+            json!({"codec_type":"subtitle","codec_name":"ass","index":index,
+                   "tags":{"language":"eng","title":title},"disposition":{"forced":forced}})
+        };
+        let streams = [
+            audio(1, "aac", 2),
+            audio(2, "flac", 6),
+            audio(3, "dts", 6),
+            text(4, "Full", 0),
+            text(5, "Signs & Songs", 0),
+            text(6, "English SDH", 0),
+        ];
+        let tracks = |kind| -> Vec<Track> {
+            streams
+                .iter()
+                .filter_map(|s| Track::embedded(s, kind))
+                .collect()
+        };
+        let (audio, subtitles) = (tracks("audio"), tracks("subtitle"));
+        for (channels, codec, id) in [
+            (None, None, 1),
+            (Some(6), None, 2),
+            (Some(6), Some("dts"), 3),
+            // Nothing fits: the usual rule.
+            (Some(8), Some("opus"), 1),
+        ] {
+            let chosen = preferred_audio(&audio, &streams, "jpn", false, channels, codec);
+            assert_eq!(chosen.unwrap().id, id, "{channels:?} {codec:?}");
+        }
+        let profile = Profile::default();
+        for (kind, id) in [
+            (None, 4),
+            (Some("full"), 4),
+            (Some("forced"), 5),
+            (Some("sdh"), 6),
+        ] {
+            let wish = SubtitleWish {
+                language: Some("eng"),
+                kind,
+                ..Default::default()
+            };
+            let chosen = preferred_subtitle(&subtitles, &profile, &wish, None, true);
+            assert_eq!(chosen.unwrap().id, id, "{kind:?}");
+        }
+        // A file without signs shows nothing to who chose them.
+        let wish = SubtitleWish {
+            language: Some("eng"),
+            kind: Some("forced"),
+            ..Default::default()
+        };
+        assert!(preferred_subtitle(&subtitles[..1], &profile, &wish, None, true).is_none());
+    }
+
+    #[test]
     fn rank_language_matches_and_preserve_explicit_off() {
         let streams = json!([
             {"codec_type":"audio","codec_name":"aac","index":1,"tags":{"language":"eng"},
@@ -1181,10 +1294,10 @@ mod tests {
             .iter()
             .filter_map(|s| Track::embedded(s, "subtitle"))
             .collect();
-        let danish = preferred_audio(&audio, streams, "Danish", false).unwrap();
+        let danish = preferred_audio(&audio, streams, "Danish", false, None, None).unwrap();
         assert_eq!((danish.id, danish.label.as_str()), (2, "Danish"));
         assert_eq!(
-            preferred_audio(&audio, streams, "Japanese", false)
+            preferred_audio(&audio, streams, "Japanese", false, None, None)
                 .unwrap()
                 .id,
             1

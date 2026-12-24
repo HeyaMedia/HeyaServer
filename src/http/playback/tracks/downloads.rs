@@ -134,6 +134,7 @@ pub(super) async fn listing(
         tracks.push((
             Track {
                 commentary: false,
+                hearing_impaired: row.hearing_impaired,
                 channels: None,
                 id,
                 language,

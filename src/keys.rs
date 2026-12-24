@@ -239,6 +239,8 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "reduce_transparency"
         | "eq_on" => Bool,
         "language" | "audio_language" | "subtitles" | "eq_preset" => PreferenceText(40),
+        "audio_channels" | "audio_codec" => PreferenceText(40),
+        "subtitles_kind" => Choice(&["full", "forced", "sdh"]),
         "preferred_edition" => PreferenceText(120),
         "subtitle_size" => SubtitleSize,
         "subtitle_format" => SubtitleOrder,
