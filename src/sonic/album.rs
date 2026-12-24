@@ -149,7 +149,7 @@ async fn store(pool: &PgPool, (album, key, files): Stale) -> Result<()> {
 
 /// Bring albums up to date from the stored song measurements. Reads no media.
 pub(crate) async fn sweep(pool: &PgPool) -> Result<usize> {
-    let round = crate::rounds::begin(pool, "album_loudness", 5).await?;
+    let round = crate::rounds::begin(pool, "album_loudness", 1).await?;
     // A song that was given up no longer holds its album back.
     let given_up: Vec<Uuid> = sqlx::query_scalar(
         "SELECT s.entity_id FROM river_job j

@@ -418,7 +418,7 @@ pub(super) async fn replace_links(
              DELETE FROM entity_files ef USING entities e
              WHERE ef.entity_id=e.id AND e.library_id=$1 AND ef.file_id=ANY($2)
              AND NOT EXISTS (SELECT 1 FROM incoming i WHERE i.entity_id=ef.entity_id AND i.file_id=ef.file_id)
-             RETURNING 1
+             RETURNING ef.entity_id
          ), applied AS (
              INSERT INTO entity_files AS ef (entity_id,file_id,part_number,edition_label)
              SELECT entity_id,file_id,part_number,edition_label FROM incoming
@@ -426,7 +426,11 @@ pub(super) async fn replace_links(
                  edition_label=coalesce(excluded.edition_label,ef.edition_label)
              WHERE (ef.part_number,ef.edition_label) IS DISTINCT FROM
                    (excluded.part_number,coalesce(excluded.edition_label,ef.edition_label))
-             RETURNING 1
+             RETURNING ef.entity_id
+         ), touched AS (
+             -- An item whose files changed has changed, also when its sums did not.
+             UPDATE entities SET changed_at=now()
+             WHERE id IN (SELECT entity_id FROM removed UNION SELECT entity_id FROM applied)
          )
          SELECT EXISTS(SELECT 1 FROM removed) OR EXISTS(SELECT 1 FROM applied)",
     )

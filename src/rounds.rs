@@ -19,41 +19,66 @@ pub(crate) struct Round {
     pub(crate) songs: Vec<Uuid>,
 }
 
-/// The next round of a pass. It looks `back` minutes before the mark, since a
-/// row can commit a while after the time that it carries.
-pub(crate) async fn begin(pool: &PgPool, job: &'static str, back: i32) -> sqlx::Result<Round> {
-    let (started, since, sweep_started, mut after): (
-        DateTime<Utc>,
-        Option<DateTime<Utc>>,
-        DateTime<Utc>,
-        Option<Uuid>,
-    ) = sqlx::query_as(
-        "SELECT n.now,r.marked_at-make_interval(mins=>$2),
-             CASE WHEN r.job IS NULL
-                 OR r.sweep_after IS NULL AND r.sweep_started_at<=n.now-interval '1 day'
-                 THEN n.now ELSE r.sweep_started_at END,
-             CASE WHEN r.job IS NULL
-                 OR r.sweep_after IS NULL AND r.sweep_started_at<=n.now-interval '1 day'
-                 THEN '00000000-0000-0000-0000-000000000000'::uuid ELSE r.sweep_after END
-         FROM (SELECT clock_timestamp() AS now) n
-         LEFT JOIN background_rounds r ON r.job=$1",
+/// A time before which every row that carries it is already committed: the
+/// start of the oldest open transaction, or now.
+pub(crate) async fn horizon(pool: &PgPool) -> sqlx::Result<DateTime<Utc>> {
+    sqlx::query_scalar(
+        "SELECT least(clock_timestamp(),(SELECT min(xact_start) FROM pg_stat_activity
+             WHERE datname=current_database() AND backend_type='client backend'))",
     )
-    .bind(job)
-    .bind(back)
     .fetch_one(pool)
-    .await?;
+    .await
+}
+
+/// The next round of a pass. It looks `back` minutes before the mark, which is
+/// the horizon of the round before.
+pub(crate) async fn begin(pool: &PgPool, job: &'static str, back: i32) -> sqlx::Result<Round> {
+    let started = horizon(pool).await?;
+    let (since, sweep_started, mut after): (Option<DateTime<Utc>>, DateTime<Utc>, Option<Uuid>) =
+        sqlx::query_as(
+            "SELECT r.marked_at-make_interval(mins=>$2),
+             CASE WHEN r.job IS NULL
+                 OR r.sweep_after IS NULL AND r.sweep_started_at<=$3-interval '1 day'
+                 THEN $3 ELSE r.sweep_started_at END,
+             CASE WHEN r.job IS NULL
+                 OR r.sweep_after IS NULL AND r.sweep_started_at<=$3-interval '1 day'
+                 THEN '00000000-0000-0000-0000-000000000000'::uuid ELSE r.sweep_after END
+         FROM (SELECT) n
+         LEFT JOIN background_rounds r ON r.job=$1",
+        )
+        .bind(job)
+        .bind(back)
+        .bind(started)
+        .fetch_one(pool)
+        .await?;
     let mut songs: Vec<Uuid> = Vec::new();
     if let Some(since) = since {
-        // An album that changed brings its songs with it.
+        // What can turn a song into one that a pass looks for, without an
+        // edit of the song: its album, a published record or an unchanged
+        // one that settles ten minutes later, a probe of its file, and
+        // lookups that were switched on. An album brings its songs with it.
         songs = sqlx::query_scalar(
             "WITH changed AS MATERIALIZED (
                  SELECT e.id,e.kind FROM libraries l
                  JOIN entities e ON e.library_id=l.id AND e.changed_at>=$1
-                 WHERE l.removed_at IS NULL AND l.kind='music' AND e.kind IN ('track','album'))
+                 WHERE l.removed_at IS NULL AND l.kind='music' AND e.kind IN ('track','album')
+                 UNION
+                 SELECT e.id,e.kind FROM entity_metadata m
+                 JOIN entities e ON e.id=m.entity_id AND e.kind IN ('track','album')
+                 WHERE m.refreshed_at>=$1-interval '10 minutes')
              SELECT id FROM changed WHERE kind='track'
              UNION
              SELECT t.id FROM changed c JOIN entities t ON t.parent_id=c.id AND t.kind='track'
-             WHERE c.kind='album'",
+             WHERE c.kind='album'
+             UNION
+             SELECT s.entity_id FROM library_files f
+             JOIN entity_files s ON s.file_id=f.id
+             JOIN entities t ON t.id=s.entity_id AND t.kind='track'
+             WHERE f.class='primary' AND f.probed_at>=$1
+             UNION
+             SELECT t.id FROM libraries_config c
+             JOIN entities t ON t.library_id=c.library_id AND t.kind='track'
+             WHERE c.key='metadata_lookups' AND c.value='true' AND c.updated_at>=$1",
         )
         .bind(since)
         .fetch_all(pool)
