@@ -74,23 +74,54 @@ async fn genre_counts(api: &Api<'_>, db: &PgPool, count: i32) {
             expected
         );
     }
-    // Case and a hyphen do not make another genre, and an old spelling still finds it.
+    // Case and a hyphen do not make another genre, and an old spelling still finds
+    // it. A task names a genre that is new, a moment after it arrives.
+    let named = async |key: &str| {
+        for _ in 0..100 {
+            let found: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM genres WHERE key=$1)")
+                .bind(key)
+                .fetch_one(db)
+                .await
+                .unwrap();
+            if found {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("the genre {key} got no name");
+    };
     sqlx::query(
         "INSERT INTO entities_details(entity_id,key,ordinal,value)
-        VALUES(md5('1')::uuid,'genre',2,'zouk'),(md5('album')::uuid,'genre',0,'Nu-Disco'),
-              (md5('artist')::uuid,'genre',0,'nu disco')",
+        VALUES(md5('album')::uuid,'genre',0,'Nu-Disco')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    named("zouk").await;
+    named("nu disco").await;
+    // One value can hold several genres, or none.
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+        VALUES(md5('1')::uuid,'genre',2,'zouk'),(md5('artist')::uuid,'genre',0,'nu disco; 52 |#zouk'),
+              (md5('2')::uuid,'genre',3,'[00:22.92] oh')",
     )
     .execute(db)
     .await
     .unwrap();
     let stored: Vec<String> = sqlx::query_scalar(
         "SELECT value FROM entities_details WHERE key='genre' AND entity_id IN
-            (md5('1')::uuid,md5('album')::uuid,md5('artist')::uuid) ORDER BY value COLLATE \"C\"",
+            (md5('1')::uuid,md5('2')::uuid,md5('album')::uuid,md5('artist')::uuid)
+         ORDER BY value COLLATE \"C\"",
     )
     .fetch_all(db)
     .await
     .unwrap();
-    assert_eq!(stored, ["Ambient", "Nu-Disco", "Nu-Disco", "Zouk"]);
+    assert_eq!(
+        stored,
+        [
+            "Ambient", "Ambient", "Nu-Disco", "Nu-Disco", "Zouk", "Zouk", "Zouk"
+        ]
+    );
     let found = page(api, "?view=library&group=albums&genre=NU%20DISCO").await;
     assert_eq!(rows(&found["items"]).len(), 2);
     sqlx::query("DELETE FROM entities_details WHERE key='genre'")
@@ -469,7 +500,10 @@ async fn explore(count: i32, storage: &str) {
     let api = Api::login(&service, &server, &credentials).await;
     let remote = Api::login(&service, &server, &credentials).await;
     let (artist, album, track) = music(&api, &remote, &db, count).await;
+    // The worker names new genres.
+    let worker = service.start("worker").await;
     genre_counts(&api, &db, count).await;
+    worker.stop().await;
     let (film, person) = credits_and_progress(&service, &api, &db, root, &artist).await;
     for lib in ["songs", "films"] {
         service.cli(&["user", "revoke", "listener", lib]).await;

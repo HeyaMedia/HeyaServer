@@ -22,6 +22,9 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
         if let Err(error) = fold_genres(&pool).await {
             tracing::warn!(%error, "could not add up the genre counts");
         }
+        if let Err(error) = name_genres(&pool).await {
+            tracing::warn!(%error, "could not name new genres");
+        }
         let more = match pass(&pool).await {
             Ok(items) => items as i64 == BATCH,
             Err(error) => {
@@ -91,6 +94,64 @@ async fn fold_genres(pool: &PgPool) -> sqlx::Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Name the genres that are new, by their most frequent spelling, and write the
+/// other spellings as that name. Only this task adds to `genres`, so no two
+/// imports wait for each other over a new name. `genre_counts` lists every
+/// spelling that items carry.
+async fn name_genres(pool: &PgPool) -> sqlx::Result<()> {
+    let new: Vec<String> = sqlx::query_scalar(
+        "SELECT genre FROM genre_counts c
+         WHERE NOT EXISTS (SELECT FROM genres g WHERE g.name=c.genre)
+         GROUP BY genre HAVING sum(items)>0",
+    )
+    .fetch_all(pool)
+    .await?;
+    if new.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO genres(key,name)
+         SELECT DISTINCT ON (heya_genre_key(genre)) heya_genre_key(genre),genre
+         FROM genre_counts WHERE genre=ANY($1) GROUP BY genre
+         ORDER BY heya_genre_key(genre),sum(items) DESC,genre
+         ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(&new)
+    .execute(&mut *tx)
+    .await?;
+    let other: Vec<String> =
+        sqlx::query_scalar("SELECT v FROM unnest($1::text[]) v WHERE heya_genre(v)<>v")
+            .bind(&new)
+            .fetch_all(&mut *tx)
+            .await?;
+    if !other.is_empty() {
+        // An item that has two spellings keeps the first.
+        sqlx::query(
+            "DELETE FROM entities_details d USING (
+                 SELECT entity_id,ordinal,row_number() OVER (
+                     PARTITION BY entity_id,heya_genre(value) ORDER BY ordinal) AS nth
+                 FROM entities_details WHERE key='genre' AND octet_length(value)<=2500
+                     AND entity_id IN (SELECT entity_id FROM entities_details
+                         WHERE key='genre' AND octet_length(value)<=2500 AND value=ANY($1))
+             ) twice
+             WHERE d.entity_id=twice.entity_id AND d.key='genre' AND d.ordinal=twice.ordinal
+               AND twice.nth>1",
+        )
+        .bind(&other)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE entities_details SET value=heya_genre(value)
+             WHERE key='genre' AND octet_length(value)<=2500 AND value=ANY($1)",
+        )
+        .bind(&other)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
 }
 
 async fn pass(pool: &PgPool) -> sqlx::Result<usize> {
