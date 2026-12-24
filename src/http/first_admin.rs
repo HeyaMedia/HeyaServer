@@ -110,7 +110,9 @@ async fn populated(pool: impl sqlx::PgExecutor<'_>) -> sqlx::Result<bool> {
 pub(crate) async fn announce(pool: &PgPool) -> anyhow::Result<()> {
     if !populated(pool).await? {
         let code = setup().issue();
+        // The owner reads the code here. It must not be kept where the API reads lines.
         tracing::warn!(
+            target: crate::journal::TERMINAL_ONLY,
             "No account exists. Create the first administrator in the app with this one-time code: {code}"
         );
     }

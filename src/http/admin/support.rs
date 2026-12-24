@@ -249,7 +249,12 @@ async fn bundle(actor: Admin, State(pool): State<PgPool>) -> Result<Response> {
     let Json(database) = database::report(actor, State(pool)).await?;
 
     let mut log = String::new();
-    for line in journal::read(journal::Severity::Debug, None, None, None, usize::MAX)
+    let everything = journal::Wanted {
+        least: journal::Severity::Debug,
+        part: None,
+        text: None,
+    };
+    for line in journal::read(&everything, None, None, None, usize::MAX)
         .into_iter()
         .rev()
     {

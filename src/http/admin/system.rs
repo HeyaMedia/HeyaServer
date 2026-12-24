@@ -46,6 +46,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/logs/summary",
+            get_with(log_summary, |op| {
+                admin(op, "adminLogSummary")
+                    .summary("Count the kept log lines by time and level, part and message")
+                    .response::<200, Json<journal::Summary>>()
+            }),
+        )
+        .api_route(
             "/v1/admin/log-level",
             get_with(log_level, |op| {
                 admin(op, "adminLogLevel")
@@ -430,8 +438,12 @@ async fn storage_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Sto
 struct LogPage {
     /// The least severe level to return. The default is `info`.
     level: Option<journal::Severity>,
+    /// One part of the server, as the lines and the summary name it.
+    part: Option<String>,
     /// Text to find in the message, its details or its source.
     q: Option<String>,
+    /// Return lines written at this time or earlier.
+    until: Option<crate::Timestamp>,
     /// Return lines older than this sequence number.
     before: Option<u64>,
     /// Return only lines newer than this sequence number.
@@ -439,17 +451,44 @@ struct LogPage {
     limit: Option<i64>,
 }
 
-async fn logs(_: Admin, Query(p): Query<LogPage>) -> Result<Json<Vec<journal::Line>>> {
-    if p.q.as_ref().is_some_and(|text| text.len() > 200) {
+#[derive(Deserialize, JsonSchema)]
+struct LogFilter {
+    level: Option<journal::Severity>,
+    part: Option<String>,
+    q: Option<String>,
+}
+
+fn wanted(
+    level: Option<journal::Severity>,
+    part: Option<String>,
+    q: Option<String>,
+) -> Result<journal::Wanted> {
+    if [&part, &q]
+        .into_iter()
+        .flatten()
+        .any(|text| text.len() > 200)
+    {
         return Err(invalid());
     }
+    Ok(journal::Wanted {
+        least: level.unwrap_or(journal::Severity::Info),
+        part: part.filter(|part| !part.is_empty()),
+        text: q.map(|text| text.trim().to_owned()),
+    })
+}
+
+async fn logs(_: Admin, Query(p): Query<LogPage>) -> Result<Json<Vec<journal::Line>>> {
     Ok(Json(journal::read(
-        p.level.unwrap_or(journal::Severity::Info),
-        p.q.as_deref().map(str::trim),
+        &wanted(p.level, p.part, p.q)?,
+        p.until,
         p.before,
         p.after,
         limit(p.limit) as usize,
     )))
+}
+
+async fn log_summary(_: Admin, Query(p): Query<LogFilter>) -> Result<Json<journal::Summary>> {
+    Ok(Json(journal::summary(&wanted(p.level, p.part, p.q)?)))
 }
 
 #[derive(Serialize, JsonSchema)]
