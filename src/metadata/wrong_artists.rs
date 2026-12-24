@@ -36,8 +36,6 @@ use std::{
 const PAUSE: Duration = Duration::from_secs(60);
 /// Each pass reads every artist and album, so leave some time between two.
 const REST: Duration = Duration::from_secs(30);
-/// A credit can be corrected at the source.
-const AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60 * 60);
 /// The name under which the rows of the whole-entry check are kept.
 const WHOLE: &str = "kept_whole";
@@ -65,6 +63,24 @@ async fn keep(
     record: Uuid,
     credits: &[Credit],
 ) -> sqlx::Result<()> {
+    let before: Vec<(String, Option<Uuid>, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT name,mbid,artist_record,featured FROM artist_credits
+         WHERE record=$1 ORDER BY position",
+    )
+    .bind(record)
+    .fetch_all(&mut *conn)
+    .await?;
+    let now = credits
+        .iter()
+        .map(|c| (c.name.as_str(), c.mbid, c.record, c.featured));
+    if !before.is_empty()
+        && !before
+            .iter()
+            .map(|(name, mbid, record, featured)| (name.as_str(), *mbid, *record, *featured))
+            .eq(now)
+    {
+        unsettle(conn, record).await?;
+    }
     forget(conn, record).await?;
     // The item can be gone since the record was read.
     let kept = sqlx::query(
@@ -103,6 +119,29 @@ async fn forget(conn: &mut PgConnection, record: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// The credits of this record are not what they were: look again at the artists
+/// of the items that are matched to it.
+async fn unsettle(conn: &mut PgConnection, record: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH artists AS (
+             SELECT CASE WHEN e.kind='track' THEN album.parent_id ELSE e.parent_id END AS id
+             FROM entity_metadata m
+             JOIN entities e ON e.id=m.entity_id AND e.kind IN ('album','track')
+             LEFT JOIN entities album ON album.id=e.parent_id AND e.kind='track'
+             WHERE m.provider_entity_key=$1
+         ), touched AS (
+             UPDATE entities SET changed_at=now() WHERE id IN (SELECT id FROM artists)
+         )
+         DELETE FROM background_checks
+         WHERE job=ANY($2) AND entity_id IN (SELECT id FROM artists)",
+    )
+    .bind(record)
+    .bind(Check::ALL.map(Check::job).to_vec())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The credits of a record that is published now.
 pub(super) struct Published {
     record: Uuid,
@@ -123,7 +162,10 @@ impl Published {
     pub(super) async fn write(&self, conn: &mut PgConnection, entity: Uuid) -> sqlx::Result<()> {
         match &self.credits {
             Some(credits) => keep(conn, entity, self.record, credits).await,
-            None => forget(conn, self.record).await,
+            None => {
+                unsettle(conn, self.record).await?;
+                forget(conn, self.record).await
+            }
         }
     }
 }
@@ -141,8 +183,6 @@ pub(super) struct Fill {
     settled: HashMap<(Check, Uuid), u64>,
     /// Settled since the last save.
     unsaved: Vec<(Check, Uuid, u64)>,
-    /// What earlier runs of the server settled is read.
-    resumed: bool,
     tried: HashMap<Uuid, Instant>,
     /// Credited artist records that were refused once, so that the credits
     /// that name them were read again.
@@ -185,9 +225,8 @@ impl Fill {
     }
 
     async fn load(&mut self, pool: &PgPool) -> sqlx::Result<()> {
-        if self.resumed {
-            return Ok(());
-        }
+        // A publish can unsettle an artist, so the table is the truth.
+        self.settled.clear();
         for check in Check::ALL {
             for (artist, (seen, _)) in checks::load(pool, check.job()).await? {
                 if let Ok(seen) = seen.parse() {
@@ -195,7 +234,6 @@ impl Fill {
                 }
             }
         }
-        self.resumed = true;
         Ok(())
     }
 
