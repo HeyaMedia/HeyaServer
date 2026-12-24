@@ -18,6 +18,7 @@ mod profile;
 mod server;
 mod session;
 mod settings;
+mod socket;
 mod speed;
 mod stream;
 mod subtitles;
@@ -150,6 +151,7 @@ fn routes() -> Router<PgPool> {
         .route("/userimage", get(around::no_picture))
         .route("/livestreams/close", post(session::capabilities))
         .route("/sessions", get(session::own))
+        .route("/socket", get(socket::open))
         .route("/users/{user}/items/latest", get(lists::latest))
         .route("/useritems/resume", get(lists::resume))
         .route("/users/{user}/items/resume", get(lists::resume))

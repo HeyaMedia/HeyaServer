@@ -13,6 +13,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_lists.py` | Checks lists, titles and pictures, and that they stay hidden without a right to the library |
 | `check_marks.py` | Checks watched marks, saved titles, reports of players and the answer before playing |
 | `check_apps.py` | Asks what the sources of five apps ask, and reads the answers as strictly as they do |
+| `check_live.py` | Checks the live connection of an app: what it says, to whom, and what ends it |
 | `kits.py` | Reads the data models in the kits that those apps use |
 | `check_age.py` | Checks that a title above the age limit stays hidden in every route, also through its files and people |
 | `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |
@@ -36,6 +37,7 @@ Run each `check_*.py` in the same way.
 `check_convert.py` needs a library of its own: `python3 samples.py /tmp/conversion --conversion`.
 `check_web.py` also needs the folder of a built web client in `HEYA_TEST_WEB`.
 `check_apps.py` needs the sources of the kits. Its first lines name the folders.
+Run `check_live.py` a second time with `HEYA_TEST_SLOW=1`. It then waits a minute for the message about a new film.
 It does not show that an app works. Only a run of the app does.
 `check_music.py` compares each answer with the OpenSubsonic description when `HEYA_OPENSUBSONIC` names its `openapi` folder.
 

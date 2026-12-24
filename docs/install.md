@@ -118,3 +118,4 @@ volumes:
 
 The image sets `HEYA_WEB_DIR` to the browser client. Set it to an empty value to serve the API only.
 Use HTTPS through a reverse proxy when you connect from another network.
+Do not keep the full addresses in the access log of the proxy. Jellyfin and Subsonic apps send their sign-in in some of them.

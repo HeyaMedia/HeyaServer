@@ -482,7 +482,7 @@ pub(super) fn parts(params: &Params) -> Parts {
 }
 
 /// The account's own list, which apps show as its favourites.
-async fn saved(pool: &PgPool, account: Uuid) -> Answer<Vec<Uuid>> {
+pub(super) async fn saved(pool: &PgPool, account: Uuid) -> Answer<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT m.entity_id FROM lists l JOIN list_items m ON m.list_id=l.id
          WHERE l.account_id=$1 AND l.type='saved'",

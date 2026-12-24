@@ -70,6 +70,11 @@ impl Caller {
         Self::of(rights::bearer_unused(pool, &digest).await?, digest)
     }
 
+    /// The same sign-in with the rights that it has now, while it lives.
+    pub(super) async fn again(&self, pool: &PgPool) -> Answer<Self> {
+        Self::with_digest(pool, self.digest.clone()).await
+    }
+
     fn of(bearer: Option<rights::Bearer>, digest: Vec<u8>) -> Answer<Self> {
         let bearer = bearer.ok_or(Refusal::SignedOut)?;
         Ok(Self {
