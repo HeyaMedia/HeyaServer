@@ -17,6 +17,7 @@ use super::{
     Pass, Song, base, key, recordings, unfeatured,
 };
 use anyhow::Result;
+use futures_util::future::join_all;
 use heya_metadata_client::{
     Client, Uuid,
     api::{Detail, Edition, Link, Record},
@@ -27,6 +28,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Albums checked side by side.
+const ALBUMS: usize = 8;
 const JOB: &str = "tagged_ids:2";
 /// The state of the song and its album says when to check again.
 const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -361,7 +364,44 @@ async fn renamed(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Match
     query.fetch_all(pool).await
 }
 
-/// Queue the matched songs whose tagged ID contradicts them, an album at a
+/// Check the songs of one album. Returns its rows as they are now, and what
+/// came of each song.
+async fn check_album(
+    pool: &PgPool,
+    client: &Client,
+    album: &[Matched],
+) -> Result<(Vec<Matched>, Vec<(Matched, Result<()>)>)> {
+    let mut lists = Lists::new();
+    // The kept rows only say where to look.
+    let current = renamed(pool, Some(&[album[0].album])).await?;
+    let mut checked = Vec::new();
+    for song in current
+        .iter()
+        .filter(|song| album.iter().any(|kept| kept.song == song.song))
+    {
+        let result = async {
+            let job = match Job::find(pool, song.song).await {
+                Ok(job) => job,
+                Err(sqlx::Error::RowNotFound) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            if job.match_state != "ready" {
+                return Ok(());
+            }
+            let edition: Edition =
+                serde_json::from_value(documents::document(&song.document).await?)?;
+            let record = &edition.record;
+            if let Some(refusal) = refusal(pool, client, &job, record, &mut lists).await? {
+                apply(pool, &job, record, refusal).await?;
+            }
+            anyhow::Ok(())
+        };
+        checked.push((song.clone(), result.await));
+    }
+    Ok((current, checked))
+}
+
+/// Queue the matched songs whose tagged ID contradicts them, some albums at a
 /// time. Each is read once for each state of the song and its album. False
 /// when some are left for the next run.
 pub(super) async fn repair(
@@ -393,49 +433,29 @@ pub(super) async fn repair(
     // Titles that have nothing in common come first, the wrong ones are there.
     let mut albums: Vec<_> = new.chunk_by(|a, b| a.album == b.album).collect();
     albums.sort_by_key(|songs| songs.iter().all(|song| alike(&song.title, &song.shown)));
-    for album in albums {
+    for together in albums.chunks(ALBUMS) {
         if Instant::now() > until {
             return Ok(false);
         }
-        let mut lists = Lists::new();
-        // The kept rows only say where to look.
-        let id = album[0].album;
-        let current = renamed(pool, Some(&[id])).await?;
-        state.matched.replace(id, current.clone());
-        for song in current
+        let read = together
             .iter()
-            .filter(|song| album.iter().any(|kept| kept.song == song.song))
-        {
-            let checked = async {
-                let job = match Job::find(pool, song.song).await {
-                    Ok(job) => job,
-                    Err(sqlx::Error::RowNotFound) => return Ok(()),
-                    Err(error) => return Err(error.into()),
-                };
-                if job.match_state != "ready" {
-                    return Ok(());
-                }
-                let edition: Edition =
-                    serde_json::from_value(documents::document(&song.document).await?)?;
-                let record = &edition.record;
-                if let Some(refusal) = refusal(pool, client, &job, record, &mut lists).await? {
-                    apply(pool, &job, record, refusal).await?;
-                }
-                anyhow::Ok(())
-            };
-            match checked.await {
-                Ok(()) => {
-                    state.later.remove(&song.song);
-                    let record = song.record.map_or_else(String::new, |id| id.to_string());
-                    let seen = format!("{} {record}", song.version);
-                    checks::save(pool, JOB, &[(song.song, seen)], AGE).await?;
-                    state
-                        .checked
-                        .insert(song.song, (song.version.clone(), song.record));
-                }
-                Err(error) => {
-                    tracing::warn!(%error, song=%song.song, "could not check a song's tagged ID");
-                    state.put_off(song.song);
+            .map(|album| check_album(pool, client, album));
+        for (album, found) in together.iter().zip(join_all(read).await) {
+            let (current, checked) = found?;
+            state.matched.replace(album[0].album, current);
+            for (song, checked) in checked {
+                match checked {
+                    Ok(()) => {
+                        state.later.remove(&song.song);
+                        let record = song.record.map_or_else(String::new, |id| id.to_string());
+                        let seen = format!("{} {record}", song.version);
+                        checks::save(pool, JOB, &[(song.song, seen)], AGE).await?;
+                        state.checked.insert(song.song, (song.version, song.record));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, song=%song.song, "could not check a song's tagged ID");
+                        state.put_off(song.song);
+                    }
                 }
             }
         }
