@@ -46,7 +46,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             get_with(announcement, |op| {
                 admin(op, "adminDiscovery")
                     .summary("Read whether the server is announced on the local network")
-                    .response::<200, Json<Discovery>>()
+                    .response::<200, Json<NetworkAnnouncement>>()
             })
             .put_with(set_announcement, |op| {
                 admin(op, "adminSetDiscovery")
@@ -245,7 +245,7 @@ async fn set_age_ratings(
 }
 
 #[derive(Serialize, JsonSchema)]
-struct Discovery {
+struct NetworkAnnouncement {
     /// Off by default.
     enabled: bool,
     /// False while off, and on a server that only its own computer reaches.
@@ -256,12 +256,12 @@ struct Discovery {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct DiscoveryChange {
+struct NetworkAnnouncementChange {
     enabled: bool,
 }
 
-async fn announcement(_: Admin, State(pool): State<PgPool>) -> Result<Json<Discovery>> {
-    Ok(Json(Discovery {
+async fn announcement(_: Admin, State(pool): State<PgPool>) -> Result<Json<NetworkAnnouncement>> {
+    Ok(Json(NetworkAnnouncement {
         enabled: discovery::enabled(&pool).await?,
         announcing: discovery::announcing(),
         name: discovery::name(),
@@ -271,7 +271,7 @@ async fn announcement(_: Admin, State(pool): State<PgPool>) -> Result<Json<Disco
 async fn set_announcement(
     actor: Admin,
     State(pool): State<PgPool>,
-    Json(data): Json<DiscoveryChange>,
+    Json(data): Json<NetworkAnnouncementChange>,
 ) -> Result<StatusCode> {
     save(
         &pool,
