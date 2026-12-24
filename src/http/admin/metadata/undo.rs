@@ -236,7 +236,7 @@ async fn take_back(
     // lookup takes it.
     let unchanged: Option<(bool, bool)> = sqlx::query_as(
         "SELECT m.review_choice_key IS NOT DISTINCT FROM u.choice_key
-                    AND m.dismissed_fingerprint IS NOT DISTINCT FROM u.dismissed_fingerprint,
+                    AND coalesce(m.dismissed_fingerprint,'undone')='undone',
                 m.match_state='ready' OR m.document_key IS NOT NULL
          FROM metadata_undo u JOIN entity_metadata m ON m.entity_id=u.entity_id
          WHERE u.batch_id=$1 AND u.root_id=$2 AND u.entity_id=$2 AND u.undone_at IS NULL
@@ -262,6 +262,13 @@ async fn take_back(
             .await?;
     }
     restore(tx, batch, root, root).await?;
+    // It waits again, and only a person accepts it from now on. The mark stays
+    // for good: the automatic matching leaves a dismissed item alone, and a
+    // value that is no fingerprint does not show it as rejected.
+    sqlx::query("UPDATE entity_metadata SET dismissed_fingerprint='undone' WHERE entity_id=$1")
+        .bind(root)
+        .execute(&mut **tx)
+        .await?;
     // What the publication bound along with the item: a row that was not
     // matched before, is matched now, and had no choice or lookup of its own.
     // An artist keeps its match while another album of theirs has one.

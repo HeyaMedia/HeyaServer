@@ -225,7 +225,11 @@ struct ReviewCounts {
     /// Items that need no choice of their own, by kind. They are in no other
     /// count.
     settles: std::collections::BTreeMap<String, i64>,
-    /// Items that no provider knows, by kind. They are in no other count.
+    /// Artists with a choice to make and no album here, by kind. The `settles`
+    /// group holds them too. They are in no other count.
+    guests: std::collections::BTreeMap<String, i64>,
+    /// Items that no provider knows, and songs of such an album, by kind.
+    /// They are in no other count.
     not_found: std::collections::BTreeMap<String, i64>,
 }
 
@@ -252,8 +256,8 @@ struct ReviewRow {
     /// or unread.
     #[sqlx(rename = "review_group")]
     group: Option<String>,
-    /// Why the item needs no choice of its own: `album`, `open_work` or
-    /// `guest`.
+    /// Why the item is not asked about: `album`, `open_work` or `guest`, or
+    /// `album_not_found` for a song of an album that no provider knows.
     settles: Option<String>,
     state: Option<String>,
     enabled: bool,
@@ -312,8 +316,11 @@ const CATALOG: &str = r#"
                          AND m.provider_entity_key IS NULL AND m.evidence_fingerprint IS NULL
                          AND m.lookup_request_key IS NULL THEN NULL
                     ELSE m.match_state END AS state,
+               -- What a person took back is never accepted in bulk again.
                CASE WHEN m.match_state = 'needs_review' THEN coalesce(CASE
-                    WHEN m.review_group_key = m.lookup_request_key THEN m.review_group END,
+                    WHEN m.review_group_key = m.lookup_request_key THEN
+                        CASE WHEN m.review_group = 'clear' AND m.dismissed_fingerprint = 'undone'
+                             THEN 'one' ELSE m.review_group END END,
                     'unread') END AS review_group,
                m.provider_entity_key AS entity_id, m.attempts, m.next_retry_at, m.last_error,
                m.lookup_request_key, m.review_choice_key, m.season_order, m.evidence_fingerprint,
@@ -488,7 +495,12 @@ async fn review_page(
         "CASE WHEN q.status IN ('pending','retryable','blocked') AND q.issue IS NULL
                    AND q.state IN ('needs_selection','no_match')
               THEN coalesce({}, CASE WHEN q.state='no_match' THEN 'not_found' END) END",
-        settles("q.id", "q.parent_id", "q.local_kind")
+        settles(
+            "q.id",
+            "q.parent_id",
+            "q.local_kind",
+            "q.state='needs_selection'"
+        )
     );
     let buckets =
         format!(", review_buckets AS (SELECT q.*, {bucket} AS bucket FROM review_queue q)");
@@ -519,15 +531,18 @@ async fn review_page(
     let chooses = group.is_none() && matches!(name, "attention" | "ambiguous");
     for tally in tallies {
         if let Some(bucket) = tally.bucket.as_deref() {
-            let of = if bucket == "not_found" {
+            let unknown = matches!(bucket, "not_found" | "album_not_found");
+            let of = if unknown {
                 &mut counts.not_found
+            } else if bucket == "guest" {
+                &mut counts.guests
             } else {
                 &mut counts.settles
             };
             *of.entry(tally.local_kind.clone()).or_default() += tally.count;
             let asked = match group {
-                Some("settles") => bucket != "not_found",
-                Some("not_found") => bucket == "not_found",
+                Some("settles") => !unknown,
+                Some("not_found") => unknown,
                 _ => false,
             };
             let shown = asked || (group.is_none() && !chooses);
@@ -567,7 +582,7 @@ async fn review_page(
     // whitelist and the audit lookup shares one scan across the page.
     let of_group = match group {
         Some("settles") => "q.bucket IN ('album','open_work','guest')",
-        Some("not_found") => "q.bucket='not_found'",
+        Some("not_found") => "q.bucket IN ('not_found','album_not_found')",
         Some(_) => "q.bucket IS NULL AND q.review_group = $8",
         None if chooses => "q.bucket IS NULL",
         None => "true",
@@ -824,7 +839,8 @@ async fn decide(
                 "INSERT INTO entity_metadata AS m(entity_id,match_state,review_choice_key,lookup_retry_key,next_retry_at)
                  VALUES ($1,'queued',$2,$3,now()) ON CONFLICT(entity_id) DO UPDATE SET
                     match_state='queued',review_choice_key=$2,lookup_retry_key=$3,next_retry_at=now(),
-                    last_error=NULL,attempts=0,lookup_request_key=NULL,refresh_request_key=NULL,dismissed_fingerprint=NULL
+                    last_error=NULL,attempts=0,lookup_request_key=NULL,refresh_request_key=NULL,
+                    dismissed_fingerprint=CASE WHEN dismissed_fingerprint='undone' THEN 'undone' END
                  WHERE m.provider_entity_key IS NULL AND m.document_key IS NULL",
             ).bind(id).bind(format!("fingerprint:{file}")).bind(Uuid::now_v7()).execute(&mut *tx).await?;
             if queued.rows_affected() != 1 {

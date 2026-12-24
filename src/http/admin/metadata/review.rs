@@ -693,7 +693,7 @@ async fn approve(
             WHERE id=m.entity_id AND library_id=$1 AND available OFFSET 0) e
         WHERE ($2::text IS NULL OR e.kind=$2) AND ($3::uuid[] IS NULL OR e.id=ANY($3))
           AND ($4::uuid IS NULL OR e.id>$4) AND ({}) IS NULL",
-        settles("e.id", "e.parent_id", "e.kind")
+        settles("e.id", "e.parent_id", "e.kind", "true")
     );
     // Compiling these statements takes longer than running them.
     let mut tx = pool.begin().await?;

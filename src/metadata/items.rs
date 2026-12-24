@@ -55,6 +55,8 @@ pub async fn enqueue_library(conn: &mut PgConnection, items: Vec<(Uuid, Discover
                 lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=NULL,dismissed_fingerprint=NULL
             WHERE m.evidence_fingerprint IS DISTINCT FROM excluded.evidence_fingerprint
               AND m.dismissed_fingerprint IS DISTINCT FROM excluded.evidence_fingerprint
+              -- A new lookup by itself could accept what a person took back.
+              AND m.dismissed_fingerprint IS DISTINCT FROM 'undone'
               AND m.review_choice_key IS NULL
             RETURNING m.entity_id, OLD.provider_entity_key IS NOT NULL OR OLD.document_key IS NOT NULL",
         )
@@ -120,7 +122,8 @@ pub async fn enqueue(
         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
           AND c.key='metadata_lookups' AND c.value='true' WHERE e.id=$1 AND e.available
         ON CONFLICT(entity_id) DO UPDATE SET match_state='queued',next_retry_at=now(),attempts=0,
-            language=excluded.language,last_error=NULL,review_choice_key=NULL,dismissed_fingerprint=NULL,
+            language=excluded.language,last_error=NULL,review_choice_key=NULL,
+            dismissed_fingerprint=CASE WHEN m.dismissed_fingerprint='undone' THEN 'undone' END,
             lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=$4
         WHERE $3 AND m.match_state NOT IN ('queued','pending')")
         .bind(id).bind(language).bind(retry).bind(Uuid::now_v7()).execute(&mut *tx).await?;
@@ -181,7 +184,8 @@ pub(crate) async fn retry_in(
         .filter(|id| !id.is_nil())
         .map(|id| format!("entity:{id}"));
     let result = sqlx::query("UPDATE entity_metadata m SET match_state='queued',review_choice_key=$2,
-        last_error=NULL,next_retry_at=now(),attempts=0,dismissed_fingerprint=NULL,
+        last_error=NULL,next_retry_at=now(),attempts=0,
+        dismissed_fingerprint=CASE WHEN m.dismissed_fingerprint='undone' THEN 'undone' END,
         lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=$3
         FROM entities e JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
@@ -211,7 +215,8 @@ pub(crate) async fn select_in(tx: &mut Tx<'_>, item: &str, selected: Uuid) -> sq
     }
     let result = sqlx::query(
         "UPDATE entity_metadata SET match_state='queued',review_choice_key=$2,
-        next_retry_at=now(),last_error=NULL,attempts=0,dismissed_fingerprint=NULL,
+        next_retry_at=now(),last_error=NULL,attempts=0,
+        dismissed_fingerprint=CASE WHEN dismissed_fingerprint='undone' THEN 'undone' END,
         refresh_request_key=NULL,lookup_retry_key=$3
         WHERE entity_id=$1 AND match_state='needs_review' AND lookup_request_key IS NOT NULL",
     )
@@ -231,7 +236,7 @@ pub(crate) async fn pin(conn: &mut PgConnection, id: Uuid, provider: Uuid) -> sq
          VALUES ($1,'queued',$2,$3,now()) ON CONFLICT(entity_id) DO UPDATE SET
             match_state='queued',review_choice_key=$2,lookup_retry_key=$3,next_retry_at=now(),
             attempts=0,last_error=NULL,lookup_request_key=NULL,refresh_request_key=NULL,
-            dismissed_fingerprint=NULL
+            dismissed_fingerprint=CASE WHEN m.dismissed_fingerprint='undone' THEN 'undone' END
          WHERE m.provider_entity_key IS DISTINCT FROM $4",
     )
     .bind(id)

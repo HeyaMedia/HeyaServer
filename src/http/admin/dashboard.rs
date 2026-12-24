@@ -141,7 +141,8 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
             WHERE match_state NOT IN ('queued','pending','needs_review') GROUP BY match_state
             UNION ALL
             SELECT 'needs_review',count(*) FROM (SELECT entity_id FROM entity_metadata
-                WHERE match_state='needs_review' AND dismissed_fingerprint IS NULL OFFSET 0) m
+                WHERE match_state='needs_review'
+                    AND coalesce(dismissed_fingerprint,'undone')='undone' OFFSET 0) m
             CROSS JOIN LATERAL (SELECT id,parent_id,kind FROM entities
                 WHERE id=m.entity_id AND available OFFSET 0) e
             WHERE ({}) IS NULL
@@ -166,7 +167,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
                 (SELECT coalesce(sum(n),0)::bigint FROM states WHERE match_state='failed') AS failed_snapshots,
                 (SELECT coalesce(json_object_agg(match_state,n),'{{}}') FROM states) AS lookup_counts
          FROM metadata_sync",
-            super::metadata::settles("e.id", "e.parent_id", "e.kind")
+            super::metadata::settles("e.id", "e.parent_id", "e.kind", "true")
         )),
     )
     ;

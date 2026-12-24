@@ -169,8 +169,45 @@ async fn accepted_matches_are_taken_back() {
     state(&db, artist, "no_match", None).await;
     state(&db, album, "needs_review", Some(receipt)).await;
     state(&db, unknown, "no_match", None).await;
+    // A song of an album that no provider knows, and a guest with a choice.
+    let lost = item(&db, library, "track", Some(unknown), "Lost").await;
+    let guest = item(&db, library, "artist", None, "Guest").await;
+    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+        .bind(guest)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO music_tracks(id) VALUES($1)")
+        .bind(lost)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO music_credits(entity_id,artist_id,role) VALUES($1,$2,'artist')")
+        .bind(lost)
+        .bind(guest)
+        .execute(&db)
+        .await
+        .unwrap();
+    state(&db, lost, "no_match", None).await;
+    state(&db, guest, "needs_review", Some(Uuid::new_v4())).await;
     state(&db, first, "no_match", None).await;
     state(&db, second_song, "ready", None).await;
+    // An album that no provider knows settles nothing for its artist.
+    let lone = item(&db, library, "artist", None, "Lone").await;
+    let obscure = item(&db, library, "album", Some(lone), "Tape").await;
+    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+        .bind(lone)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+        .bind(obscure)
+        .bind(lone)
+        .execute(&db)
+        .await
+        .unwrap();
+    state(&db, lone, "needs_review", Some(Uuid::new_v4())).await;
+    state(&db, obscure, "no_match", None).await;
 
     // The counts: the artist and the songs settle themselves, one album was
     // not found, and only the other album is a choice.
@@ -179,7 +216,17 @@ async fn accepted_matches_are_taken_back() {
         .await;
     assert_eq!(page["counts"]["settles"]["artist"], 1, "{page}");
     assert_eq!(page["counts"]["settles"]["track"], 1, "{page}");
-    assert_eq!(page["counts"]["not_found"]["album"], 1, "{page}");
+    assert_eq!(page["counts"]["not_found"]["album"], 2, "{page}");
+    assert!(
+        page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == json!(lone) && row["settles"].is_null()),
+        "{page}"
+    );
+    assert_eq!(page["counts"]["not_found"]["track"], 1, "{page}");
+    assert_eq!(page["counts"]["guests"]["artist"], 1, "{page}");
     let listed: Vec<&Value> = page["rows"]
         .as_array()
         .unwrap()
@@ -234,6 +281,35 @@ async fn accepted_matches_are_taken_back() {
     let report = take_back(batch).await;
     assert_eq!(report["restored"], json!([album]), "{report}");
     assert_eq!(row(&db, album).await, waiting);
+    // It is marked for good: it shows in the list, and no bulk approval takes
+    // it, however long ago the undo was.
+    sqlx::query("DELETE FROM metadata_undo WHERE batch_id=$1 AND entity_id<>root_id")
+        .bind(batch)
+        .execute(&db)
+        .await
+        .unwrap();
+    let approved = api
+        .request(
+            Method::POST,
+            &format!("{base}/review/approve"),
+            Some(&json!({"ids":[album]})),
+            200,
+        )
+        .await;
+    assert_eq!(approved["accepted"], json!([]), "{approved}");
+    assert_eq!(approved["skipped"], json!([]), "{approved}");
+    assert_eq!(row(&db, album).await, waiting);
+    let listed = api
+        .request(Method::GET, &format!("{base}/review?kind=album"), None, 200)
+        .await;
+    assert!(
+        listed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == json!(album) && row["status"] == "pending"),
+        "{listed}"
+    );
     let again = api
         .request(
             Method::POST,
