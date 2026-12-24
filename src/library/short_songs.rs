@@ -251,18 +251,19 @@ async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result
 /// Forget what was read of the files of `songs` that are not on the list. A
 /// file that is being rescanned, or that several songs share, keeps it.
 async fn drop_endings(pool: &PgPool, songs: &[Uuid], listed: &[Uuid]) -> sqlx::Result<()> {
+    // It starts from the few rows that hold an ending, so their keys are written
+    // as `library_files_details_endings` names them: ENDING and FAILED.
     sqlx::query(
         "DELETE FROM library_files_details d USING library_files f,entity_files x
-         WHERE d.file_id=f.id AND d.key IN ($3,$4) AND f.status='ok' AND NOT f.rescan_needed
-             AND x.file_id=f.id AND x.entity_id=ANY($1)
+         WHERE d.file_id=f.id AND d.key IN ('ending','ending_failed')
+             AND f.status='ok' AND NOT f.rescan_needed
+             AND x.file_id=f.id AND x.entity_id IN (SELECT unnest($1::uuid[]))
              AND d.file_id NOT IN (SELECT unnest($2::uuid[]))
              AND NOT EXISTS (SELECT FROM entity_files o
                  WHERE o.file_id=f.id AND o.entity_id<>x.entity_id)",
     )
     .bind(songs)
     .bind(listed)
-    .bind(ENDING)
-    .bind(FAILED)
     .execute(pool)
     .await?;
     Ok(())
