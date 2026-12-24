@@ -134,6 +134,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminMarkers"
             | "adminDownloadModels"
             | "adminWorkWindows"
+            | "adminWork"
             | "adminLogLevel"
             | "adminSupportBundle"
     ) {

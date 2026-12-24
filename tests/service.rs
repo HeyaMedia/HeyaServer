@@ -78,5 +78,7 @@ mod support;
 mod upcoming;
 #[path = "service/video_progress.rs"]
 mod video_progress;
+#[path = "service/work.rs"]
+mod work;
 #[path = "service/work_hours.rs"]
 mod work_hours;

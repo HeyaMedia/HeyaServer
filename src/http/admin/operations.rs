@@ -2,8 +2,11 @@ use super::*;
 use crate::scheduler::{self, window};
 use riverqueue::{Client, database::begin_postgres};
 
+mod work;
+
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
+        .merge(work::routes())
         .api_route(
             "/v1/admin/queues",
             get_with(list_queues, |op| {
@@ -140,6 +143,9 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 pub(super) struct Queue {
     name: String,
     paused: bool,
+    #[sqlx(skip)]
+    #[serde(flatten)]
+    pause: work::Paused,
     registered: bool,
     waiting: i64,
     running: i64,
@@ -150,7 +156,7 @@ pub(super) struct Queue {
 }
 
 pub(super) async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
-    Ok(sqlx::query_as("SELECT n.name,q.paused_at IS NOT NULL paused,q.name IS NOT NULL registered,
+    let mut queues: Vec<Queue> = sqlx::query_as("SELECT n.name,q.paused_at IS NOT NULL paused,q.name IS NOT NULL registered,
         count(*) FILTER(WHERE j.state IN ('available','scheduled','pending','retryable')) waiting,
         count(*) FILTER(WHERE j.state='running') running,count(*) FILTER(WHERE j.state='completed') completed,
         count(*) FILTER(WHERE j.state='discarded') discarded,count(*) FILTER(WHERE j.state='cancelled') cancelled,
@@ -158,7 +164,12 @@ pub(super) async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
             AND j.scheduled_at<now())))::bigint oldest_wait_seconds
         FROM (VALUES ('default'),('library'),('library_processing'),('audio_preparation'),('video_preparation'),('artwork'),('maintenance'),('sonic'),('markers')) n(name)
         LEFT JOIN river_queue q USING(name) LEFT JOIN river_job j ON j.queue=n.name
-        GROUP BY n.name,q.name,q.paused_at ORDER BY n.name").fetch_all(pool).await?)
+        GROUP BY n.name,q.name,q.paused_at ORDER BY n.name").fetch_all(pool).await?;
+    let mut paused = work::paused(pool).await?;
+    for queue in &mut queues {
+        queue.pause = paused.remove(&queue.name).unwrap_or_default();
+    }
+    Ok(queues)
 }
 
 async fn list_queues(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Queue>>> {
@@ -485,6 +496,8 @@ struct WorkKind {
     closes_at: Option<crate::Timestamp>,
     /// True when an administrator paused the queue.
     paused: bool,
+    #[serde(flatten)]
+    pause: work::Paused,
     waiting: i64,
     running: i64,
 }
@@ -504,7 +517,10 @@ struct Kind {
     kind: String,
 }
 
-async fn work_window_report(conn: &mut PgConnection) -> Result<WorkWindows> {
+async fn work_window_report(
+    conn: &mut PgConnection,
+    pauses: std::collections::HashMap<String, work::Paused>,
+) -> Result<WorkWindows> {
     let now: crate::Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *conn)
         .await?;
@@ -538,6 +554,7 @@ async fn work_window_report(conn: &mut PgConnection) -> Result<WorkWindows> {
                 opens_at: times.as_ref().map(|times| times.opens_at),
                 closes_at: times.as_ref().map(|times| times.closes_at),
                 paused: counts.is_some_and(|row| row.1),
+                pause: pauses.get(queue).cloned().unwrap_or_default(),
                 waiting: counts.map_or(0, |row| row.2),
                 running: counts.map_or(0, |row| row.3),
             }
@@ -551,8 +568,9 @@ async fn work_window_report(conn: &mut PgConnection) -> Result<WorkWindows> {
 }
 
 async fn work_windows(_: Admin, State(pool): State<PgPool>) -> Result<Json<WorkWindows>> {
+    let pauses = work::paused(&pool).await?;
     let mut conn = pool.acquire().await?;
-    Ok(Json(work_window_report(&mut conn).await?))
+    Ok(Json(work_window_report(&mut conn, pauses).await?))
 }
 
 async fn change_work_window(
@@ -582,7 +600,7 @@ async fn change_work_window(
         None => format!("{kind} any time"),
     };
     audit(&mut tx, &actor, "work_window.configured", subject).await?;
-    let report = work_window_report(&mut tx).await?;
+    let report = work_window_report(&mut tx, work::paused(&pool).await?).await?;
     tx.commit().await?;
     Ok(Json(report))
 }
@@ -675,13 +693,14 @@ async fn one_job(
     State(pool): State<PgPool>,
     Path(JobId { id }): Path<JobId>,
 ) -> Result<Json<Job>> {
-    find_jobs(&pool, JobFilter::default(), Some(id))
+    find_jobs(&pool, JobFilter::default(), Some(&[id]))
         .await?
         .pop()
         .map(Json)
         .ok_or_else(hidden)
 }
-async fn find_jobs(pool: &PgPool, q: JobFilter, id: Option<i64>) -> Result<Vec<Job>> {
+/// Jobs by the filter, or only the named ones.
+async fn find_jobs(pool: &PgPool, q: JobFilter, ids: Option<&[i64]>) -> Result<Vec<Job>> {
     Ok(sqlx::query_as("SELECT j.id,j.queue,j.kind,j.state::text,j.attempt::integer,j.max_attempts::integer,
         j.created_at,j.scheduled_at,j.attempted_at,j.finalized_at,
         t.task,l.id AS library_id,
@@ -704,14 +723,14 @@ async fn find_jobs(pool: &PgPool, q: JobFilter, id: Option<i64>) -> Result<Vec<J
         FROM (SELECT * FROM river_job j
             WHERE ($1::text IS NULL OR j.queue=$1) AND ($2::text IS NULL OR j.state::text=$2)
             AND ($3::text IS NULL OR j.kind=$3) AND ($4::bigint IS NULL OR j.id<$4)
-            AND ($6::bigint IS NULL OR j.id=$6)
+            AND ($6::bigint[] IS NULL OR j.id=ANY($6))
             ORDER BY j.id DESC LIMIT $5 OFFSET $7) j
         LEFT JOIN task_runs t ON t.job_key=j.id
         LEFT JOIN libraries l ON l.removed_at IS NULL AND (l.id=t.library_id OR (
             j.kind IN ('library_scan','library_identify','library_process','library_probe','sonic_analysis','detect_markers','track_loudness','track_fingerprint','video_keyframes','video_trickplay','artwork_warm')
             AND l.id::text=coalesce(j.args->>'library_id',j.args->>'id')))
         ORDER BY j.id DESC")
-        .bind(q.queue).bind(q.state).bind(q.kind).bind(q.before).bind(limit(q.limit)).bind(id).bind(offset(q.offset,q.before)?).fetch_all(pool).await?)
+        .bind(q.queue).bind(q.state).bind(q.kind).bind(q.before).bind(limit(q.limit)).bind(ids).bind(offset(q.offset,q.before)?).fetch_all(pool).await?)
 }
 
 #[derive(Deserialize, JsonSchema)]
