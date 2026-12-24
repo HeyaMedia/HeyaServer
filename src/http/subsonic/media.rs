@@ -18,6 +18,7 @@ use crate::{
     http::{
         client::{self, PictureFormat},
         files,
+        playback::{self, WholeSong},
     },
     rights,
 };
@@ -61,7 +62,7 @@ async fn allowed(pool: &PgPool, caller: &Caller, song: Uuid) -> Answer<Uuid> {
 }
 
 async fn send(pool: &PgPool, caller: &Caller, file: Uuid, headers: &HeaderMap) -> Answer<Response> {
-    let ticket = files::standing_ticket(pool, &caller.heya(), file).await?;
+    let ticket = files::standing_ticket(pool, &caller.heya(), file, files::Sends::Original).await?;
     // Turning the API off deletes the tickets. This one can be newer than that.
     if !SWITCH.enabled(pool).await? {
         return Err(Refusal::Unavailable);
@@ -69,16 +70,29 @@ async fn send(pool: &PgPool, caller: &Caller, file: Uuid, headers: &HeaderMap) -
     Ok(files::send(pool.clone(), file, ticket, true, headers).await?)
 }
 
-/// The original. Apps may ask for a smaller copy, and the protocol leaves it to
-/// the server whether it makes one.
+/// The original, or a smaller copy in M4A when the app or the music limit of the
+/// account asks for one. The protocol leaves the format to the server.
 pub(super) async fn stream(
     pool: &PgPool,
     caller: &Caller,
     params: &Params,
     headers: &HeaderMap,
 ) -> Answer<Response> {
-    let file = allowed(pool, caller, params.id("id")?).await?;
-    send(pool, caller, file, headers).await
+    let files = files_of(pool, caller, params.id("id")?).await?;
+    let most = params.number("maxBitRate", 0, 10_000)?;
+    let wish = u32::try_from(most)
+        .ok()
+        .filter(|most| *most > 0 && params.get("format") != Some("raw"));
+    match playback::whole_song(pool, &caller.heya(), &files, wish, headers).await? {
+        WholeSong::Original(file) => send(pool, caller, file, headers).await,
+        WholeSong::Copy(answer) => {
+            // As in `send`.
+            if !SWITCH.enabled(pool).await? {
+                return Err(Refusal::Unavailable);
+            }
+            Ok(answer)
+        }
+    }
 }
 
 /// To keep a file is another right than to play it.

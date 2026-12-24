@@ -92,7 +92,14 @@ pub(super) async fn ticket(
 ) -> Result<Json<Ticket>, ApiError> {
     let token = account::token();
     let mut tx = pool.begin().await?;
-    let expires_in_seconds = issue(&mut tx, &session, id, &account::digest(&token)).await?;
+    let expires_in_seconds = issue(
+        &mut tx,
+        &session,
+        id,
+        &account::digest(&token),
+        Sends::Original,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(Ticket {
         url: format!("/v1/files/{id}/content?ticket={token}"),
@@ -100,13 +107,23 @@ pub(super) async fn ticket(
     }))
 }
 
+/// What a ticket is for.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Sends {
+    Original,
+    /// A smaller copy, within the limits of the account.
+    Copy,
+}
+
 /// The digest of the ticket that this sign-in has for a file, or of a new one.
 /// It is for players that do not know tickets, and ask for many parts of a file
-/// at once. All of them share one.
+/// at once. All of them share one. The caller sends a smaller copy with `Copy`,
+/// also when the original is above the limits of the account.
 pub(super) async fn standing_ticket(
     pool: &PgPool,
     session: &Session,
     id: Uuid,
+    sends: Sends,
 ) -> Result<Vec<u8>, ApiError> {
     const FIND: &str = "SELECT p.ticket_hash FROM playback_sessions p
          JOIN library_files f ON f.id=p.file_id AND f.content_stamp=p.file_stamp
@@ -121,6 +138,11 @@ pub(super) async fn standing_ticket(
             .bind(session.user)
             .bind(id)
     };
+    if sends == Sends::Original {
+        // The ticket that is there can be the one of a copy.
+        let mut conn = pool.acquire().await?;
+        check_original(&mut conn, &session.rights, id).await?;
+    }
     if let Some(found) = find().fetch_optional(pool).await? {
         return Ok(found);
     }
@@ -137,18 +159,19 @@ pub(super) async fn standing_ticket(
         return Ok(found);
     }
     let digest = account::digest(&account::token());
-    issue(&mut tx, session, id, &digest).await?;
+    issue(&mut tx, session, id, &digest, sends).await?;
     tx.commit().await?;
     Ok(digest)
 }
 
-/// Store a ticket for the original of a file, within what the account may do
-/// now. Returns the seconds until it ends.
+/// Store a ticket for a file, within what the account may do now. Returns the
+/// seconds until it ends.
 async fn issue(
     tx: &mut sqlx::PgConnection,
     session: &Session,
     id: Uuid,
     digest: &[u8],
+    sends: Sends,
 ) -> Result<i32, ApiError> {
     if !crate::rights::stream_free(tx, &session.rights, session.id, id).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
@@ -180,8 +203,10 @@ async fn issue(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(hidden)?;
-    // The file is open to the account. Is the original within its limits?
-    check_original(tx, &session.rights, id).await?;
+    if sends == Sends::Original {
+        // The file is open to the account. Is the original within its limits?
+        check_original(tx, &session.rights, id).await?;
+    }
     Ok(expires_in_seconds)
 }
 

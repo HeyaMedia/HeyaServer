@@ -143,6 +143,15 @@ impl Profile {
         self.hls == Some(false) && !self.fragmented_mp4
     }
 
+    /// A player that reads whole files in any common format and tells no more.
+    pub(super) fn whole_files() -> Self {
+        Self {
+            preset: Preset::Native,
+            hls: Some(false),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn compatible_stream(&mut self) {
         self.decoder_failed = true;
     }

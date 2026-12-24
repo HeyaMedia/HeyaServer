@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import pathlib
+import subprocess
 import time
 import urllib.parse
 import xml.etree.ElementTree as xml
@@ -263,8 +264,22 @@ call("search2", ME, query="tone")
 where = f"/rest/stream?{ME}&id={songs[0]['id']}"
 status, whole, headers = ask(where)
 expect("a song", (status, len(whole), headers["Content-Type"]), (200, songs[0]["size"], songs[0]["contentType"]))
-status, part, headers = ask(where + "&maxBitRate=128&format=mp3", headers={"Range": "bytes=10-19"})
+status, part, headers = ask(where + "&maxBitRate=128&format=raw", headers={"Range": "bytes=10-19"})
 expect("a part", (status, part, headers["Content-Range"]), (206, whole[10:20], f"bytes 10-19/{len(whole)}"))
+status, small, headers = ask(where + "&maxBitRate=130")
+expect("a smaller copy", (status, headers["Content-Type"], small[4:8], small == whole), (200, "audio/mp4", b"ftyp", False))
+seen = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", "-"], input=small,
+                                 capture_output=True, check=True).stdout)
+expect("the copy is the whole song", (seen["streams"][0]["codec_name"], abs(float(seen["format"]["duration"]) - songs[0]["duration"]) < 1), ("aac", True))
+status, part, headers = ask(where + "&maxBitRate=130", headers={"Range": "bytes=10-19"})
+expect("a part of the copy", (status, part, headers["Content-Range"]), (206, small[10:20], f"bytes 10-19/{len(small)}"))
+lossy = next(song for song in songs if song["suffix"] == "mp3")
+expect("a small song stays as it is", len(ask(f"/rest/stream?{ME}&id={lossy['id']}&maxBitRate={lossy['bitRate'] + 1}")[1]), lossy["size"])
+kept = sql(BOX, f"UPDATE file_streams SET codec='mystery' WHERE kind='audio' AND file_id=(SELECT file_id FROM entity_files WHERE entity_id='{lossy['id']}') RETURNING 1")
+expect("an unknown format is changed", kept.split()[0], "1")
+for more in ("", "&maxBitRate=128"):
+    expect(f"a format that Heya does not know stays as it is {more}", len(ask(f"/rest/stream?{ME}&id={lossy['id']}{more}")[1]), lossy["size"])
+sql(BOX, "UPDATE file_streams SET codec='mp3' WHERE codec='mystery'")
 expect("only the head", ask(where, method="HEAD")[:2], (200, b""))
 expect("a download", ask(where.replace("stream", "download"))[2]["Content-Disposition"], "attachment")
 status, cover, headers = ask(f"/rest/getCoverArt?{ME}&id={album['id']}&size=100")
@@ -406,10 +421,20 @@ sql(BOX, "UPDATE accounts SET may_download=true,max_music_kbps=1; DELETE FROM pl
 refused("stream", 50)
 refused("download", 50)
 expect("the limit is told", call("getUser", ME)["user"]["maxBitRate"], 1)
+sql(BOX, "UPDATE accounts SET max_music_kbps=128")
+for more in ("", "&maxBitRate=320", "&format=raw"):
+    status, got, headers = ask(where + more)
+    expect(f"an account with a limit gets the copy {more}", (status, headers["Content-Type"], got == small), (200, "audio/mp4", True))
+refused("download", 50)
+sql(BOX, "UPDATE file_streams SET codec='mystery' WHERE codec='flac'")
+refused("stream", 50)
+sql(BOX, "UPDATE file_streams SET codec='flac' WHERE codec='mystery'")
+expect("Heya says that apps can come", heya("/v1/sessions/current", token=token)[1]["subsonic"], True)
 sql(BOX, "UPDATE accounts SET max_music_kbps=NULL,max_streams=1; DELETE FROM playback_sessions")
 second = salted(heya("/v1/account/app-passwords", {"name": "Tablet"}, token=token)[1]["password"])
 expect("the first device", ask(where)[0:2], (200, whole))
-expect("the second device", b'code="50"' in ask(f"/rest/stream?{second}&id={songs[0]['id']}")[1][:400], True)
+for more in ("", "&maxBitRate=128"):
+    expect(f"the second device {more}", b'code="50"' in ask(f"/rest/stream?{second}&id={songs[0]['id']}{more}")[1][:400], True)
 sql(BOX, "UPDATE accounts SET max_streams=NULL,max_age=0")
 expect("the age limit does not touch music", ask(where)[0:2], (200, whole))
 sql(BOX, "UPDATE accounts SET max_age=NULL")
@@ -427,6 +452,7 @@ sql(BOX, "INSERT INTO library_access SELECT * FROM kept; DROP TABLE kept")
 # The switch, the end of a password, and the log.
 switch(False)
 expect("off", ask(f"/rest/ping?{ME}")[0], 404)
+expect("Heya says so", heya("/v1/sessions/current", token=token)[1]["subsonic"], False)
 expect("no password while it is off", heya("/v1/account/app-passwords", {"name": "x"}, token=token)[1]["code"], "not_ready")
 switch(True)
 call("ping", ME)

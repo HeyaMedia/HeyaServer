@@ -11,6 +11,7 @@ use crate::http::{
     },
     profile::playback_queue,
 };
+use axum::http::HeaderMap;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -664,10 +665,16 @@ fn small_enough(probe: &Value, stream: &Value, codec: &str, kbps: u32) -> bool {
 
 /// The smaller copy a song needs at this bitrate, if it needs one.
 fn smaller_copy(selection: &Selection, candidate: &Candidate, kbps: u32) -> Option<encoded::Job> {
+    if selection.chapter.is_some() {
+        return None;
+    }
+    copy_of(candidate, kbps)
+}
+
+fn copy_of(candidate: &Candidate, kbps: u32) -> Option<encoded::Job> {
     let stream = candidate.stream();
     let plan = &candidate.plan;
-    if selection.chapter.is_some()
-        || plan.action != Action::Direct
+    if plan.action != Action::Direct
         || small_enough(&candidate.source.probe, stream, &plan.audio_codec, kbps)
     {
         return None;
@@ -680,6 +687,106 @@ fn smaller_copy(selection: &Selection, candidate: &Candidate, kbps: u32) -> Opti
         sample_rate: plan::positive(&stream["sample_rate"])?,
         kbps,
     })
+}
+
+/// What a player of another API gets for a song.
+pub(in crate::http) enum WholeSong {
+    /// This file as it is.
+    Original(Uuid),
+    /// A smaller copy in M4A, or the part that was asked for.
+    Copy(Response),
+}
+
+/// A song for a player that asks for whole files and knows no tickets. It gets
+/// a smaller copy when it wants one of at most `wish` kbps, or when the original
+/// is above the music limit of the account. `files` are those of the song that
+/// the account can open, the best first.
+pub(in crate::http) async fn whole_song(
+    pool: &PgPool,
+    session: &Session,
+    files: &[Uuid],
+    wish: Option<u32>,
+    headers: &HeaderMap,
+) -> Result<WholeSong> {
+    let limits = session.rights.limits;
+    if wish.is_none() && limits.max_music_kbps.is_none() {
+        return files
+            .first()
+            .map(|file| WholeSong::Original(*file))
+            .ok_or_else(hidden);
+    }
+    let profile = Profile::whole_files();
+    for &file in files {
+        let Ok(candidate) = consider(pool, session, file, false, &profile).await? else {
+            continue;
+        };
+        let allowed = limits.allows_original(&candidate.source.probe);
+        let kbps = copy_rate(wish, &limits, allowed);
+        let Some(job) = kbps.and_then(|kbps| copy_of(&candidate, kbps)) else {
+            if allowed {
+                return Ok(WholeSong::Original(file));
+            }
+            continue;
+        };
+        // The place among the streams of the account comes before the work.
+        let ticket = files::standing_ticket(pool, session, file, files::Sends::Copy).await?;
+        let patience = std::time::Duration::from_secs(if allowed { 30 } else { 60 });
+        let made = match encoded::start(pool, job) {
+            Some(task) => tokio::time::timeout(patience, task).await,
+            None => Ok(Ok(None)),
+        };
+        return match made {
+            Ok(Ok(Some((folder, _)))) => encoded::send(pool, file, &ticket, &folder, headers)
+                .await
+                .map(WholeSong::Copy),
+            // The copy is kept for later when it is done.
+            _ if allowed => Ok(WholeSong::Original(file)),
+            _ => Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy")),
+        };
+    }
+    // Heya cannot plan any of them, but the app may know the format.
+    for &file in files {
+        if crate::rights::original_allowed(pool, &session.rights, file)
+            .await
+            .map_err(ApiError::unavailable)?
+        {
+            return Ok(WholeSong::Original(file));
+        }
+    }
+    Err(super::refused("quality_not_allowed"))
+}
+
+/// The bitrate of the copy to make, or none for the original.
+fn copy_rate(wish: Option<u32>, limits: &crate::rights::Limits, allowed: bool) -> Option<u32> {
+    // Heya makes nothing smaller than the last one.
+    let wish = wish.map(|wish| {
+        let rates = [320, 256, 192, 128];
+        rates.into_iter().find(|kbps| *kbps <= wish).unwrap_or(128)
+    });
+    if limits.max_music_kbps.is_none() || allowed && wish.is_none() {
+        return wish;
+    }
+    let most = limits.music_copy()?;
+    Some(wish.map_or(most, |wish| wish.min(most)))
+}
+
+#[cfg(test)]
+#[test]
+fn a_copy_is_never_above_the_wish_or_the_limit() {
+    let limits = |most| crate::rights::Limits {
+        max_music_kbps: most,
+        ..crate::rights::Limits::NONE
+    };
+    let rate = |wish, most, allowed| copy_rate(wish, &limits(most), allowed);
+    assert_eq!(rate(None, None, true), None);
+    assert_eq!(rate(Some(200), None, true), Some(192));
+    assert_eq!(rate(Some(64), None, true), Some(128));
+    assert_eq!(rate(None, Some(256), true), None);
+    assert_eq!(rate(None, Some(256), false), Some(256));
+    assert_eq!(rate(Some(320), Some(200), true), Some(192));
+    assert_eq!(rate(Some(128), Some(320), false), Some(128));
+    // No copy is small enough.
+    assert_eq!(rate(Some(320), Some(96), false), None);
 }
 
 /// Start on the song after this one, so that the change of song does not wait.

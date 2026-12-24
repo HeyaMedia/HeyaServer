@@ -1,4 +1,5 @@
 mod audio;
+pub(in crate::http) use audio::{WholeSong, whole_song};
 mod cues;
 mod encoded;
 mod intent;

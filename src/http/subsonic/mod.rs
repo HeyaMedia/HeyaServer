@@ -36,8 +36,6 @@ pub(super) const SWITCH: Switch = Switch {
     // What has to be done and tried before anybody can turn the API on. Take a
     // line out when it is. Tests set the value in their own database.
     missing: &[
-        // The smaller copy of a song, for an account with a limit on music.
-        "smaller_copies",
         // One real app that has played from this server.
         "real_app",
     ],

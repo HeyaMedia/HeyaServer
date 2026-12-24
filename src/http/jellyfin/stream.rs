@@ -73,7 +73,8 @@ impl FromRequestParts<PgPool> for Opened {
 }
 
 async fn send(pool: PgPool, caller: &Caller, file: Uuid, headers: &HeaderMap) -> Answer<Response> {
-    let ticket = files::standing_ticket(&pool, &caller.heya(), file).await?;
+    let ticket =
+        files::standing_ticket(&pool, &caller.heya(), file, files::Sends::Original).await?;
     // Turning the API off deletes the tickets. This one can be newer than that.
     if !super::SWITCH.enabled(&pool).await? {
         return Err(Refusal::Missing);

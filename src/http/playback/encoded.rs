@@ -346,16 +346,50 @@ pub(super) async fn serve(
         .get(&id)
         .map(|entry| entry.0.clone())
         .ok_or_else(hidden)?;
-    let (response, sent) = deliver(&folder, &headers).await?;
+    read(&pool, id, &folder, &headers).await
+}
+
+/// The bytes that a session asks for, after its checks.
+async fn read(
+    pool: &PgPool,
+    playback: Uuid,
+    folder: &FsPath,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let (response, sent) = deliver(folder, headers).await?;
     if sent == 0 {
         return Ok(response);
     }
     sqlx::query("UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id=$1")
-        .bind(id)
-        .execute(&pool)
+        .bind(playback)
+        .execute(pool)
         .await?;
-    super::record_direct_bytes(id, sent as i64);
+    super::record_direct_bytes(playback, sent as i64);
     Ok(response)
+}
+
+/// A copy for a player that knows no tickets. `ticket` is the digest of the one
+/// that its sign-in has for the original, and is checked as for the original.
+pub(super) async fn send(
+    pool: &PgPool,
+    file: Uuid,
+    ticket: &[u8],
+    folder: &FsPath,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let found: Option<(Uuid, bool)> = sqlx::query_as(files::active_ticket!(
+        "SELECT p.id,a.max_streams IS NOT NULL AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds'",
+        "AND f.id=$1 AND p.ticket_hash=$2 AND p.mode='direct'"
+    ))
+    .bind(file)
+    .bind(ticket)
+    .fetch_optional(pool)
+    .await?;
+    let (playback, quiet) = found.ok_or_else(hidden)?;
+    if quiet && !crate::rights::resume_stream(pool, playback).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
+    }
+    read(pool, playback, folder, headers).await
 }
 
 #[derive(Deserialize)]
