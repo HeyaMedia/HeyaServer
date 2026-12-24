@@ -54,6 +54,26 @@ pub(super) enum MusicAlbumShelf {
 /// A shelf from listening history stays off the page below this many albums.
 pub(super) const HISTORY_MIN: i64 = 4;
 
+/// The artists beside the page: the last played ones, then the newest.
+async fn sidebar_artists(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    recent: &[Uuid],
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+                "SELECT id FROM (
+                    SELECT a.id,0 AS priority,max(p.last_played_at) AS played,NULL::bigint AS n
+                    FROM entity_progress p JOIN entities t ON t.id=p.entity_id
+                    JOIN entities b ON b.id=t.parent_id AND b.available
+                    JOIN entities a ON a.id=b.parent_id AND a.available
+                    WHERE p.account_id=$1 AND p.last_played_at IS NOT NULL
+                      AND t.available AND t.kind='track' AND t.library_id=ANY($2) GROUP BY a.id
+                    UNION ALL SELECT id,1,NULL,n FROM unnest($3::uuid[]) WITH ORDINALITY AS r(id,n)
+                 ) candidates GROUP BY id ORDER BY min(priority),max(played) DESC NULLS LAST,min(n),id LIMIT 4",
+            ).bind(user).bind(libs).bind(recent).fetch_all(pool).await
+}
+
 /// The genre with the most artists, and how many.
 async fn top_genre(
     pool: &PgPool,
@@ -461,17 +481,22 @@ impl Page {
         part: &str,
     ) -> Result<(), ApiError> {
         self.libraries.clear();
+        let mut genre = None;
         let section = if part == "artists" {
             let totals = catalog_totals(pool, libs, &f.copies).await?;
             let artists = totals
                 .iter()
                 .find(|row| row.0 == "artist")
                 .map_or(0, |row| row.1);
-            let (_, recent) =
-                super::home::recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW)
-                    .await?;
+            let (recent, top) = tokio::try_join!(
+                super::home::recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW),
+                top_genre(pool, libs, f.copies.hidden()),
+            )?;
+            genre = top;
+            let sidebar = sidebar_artists(pool, user, libs, &recent.1).await?;
+            self.put("sidebar_artists", sidebar);
             let row = self
-                .music_artists(pool, user, libs, f, artists, recent)
+                .music_artists(pool, user, libs, f, artists, recent.1)
                 .await?;
             (artists > 0).then_some(row)
         } else {
@@ -481,7 +506,10 @@ impl Page {
                 .ok_or_else(invalid)?;
             self.music_album_preview(pool, user, libs, f, shelf).await?
         };
+        let (top_genre, genre_artists) = genre.unzip();
         self.music = Some(Music {
+            top_genre,
+            genre_artists: genre_artists.unwrap_or(0),
             sections: section.into_iter().collect(),
             ..Default::default()
         });
@@ -515,7 +543,15 @@ impl Page {
                 .map_or(0, |row| row.1)
         };
         let (artists, albums, songs) = (count("artist"), count("album"), count("track"));
-        let (top_genre, genre_artists) = top_genre(pool, libs, f.copies.hidden()).await?.unzip();
+        // An outline says which rows there are. What takes reading the artists
+        // comes with their row.
+        let outline = f.part.is_some();
+        let (top_genre, genre_artists) = if outline {
+            None
+        } else {
+            top_genre(pool, libs, f.copies.hidden()).await?
+        }
+        .unzip();
         let shuffle: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM entities t JOIN entity_files s ON s.entity_id=t.id
              JOIN library_files file ON file.id=s.file_id
@@ -543,21 +579,16 @@ impl Page {
             }
         }
         if artists > 0 {
-            let (_, recent) =
-                super::home::recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW)
-                    .await?;
-            let sidebar = sqlx::query_scalar(
-                "SELECT id FROM (
-                    SELECT a.id,0 AS priority,max(p.last_played_at) AS played,NULL::bigint AS n
-                    FROM entity_progress p JOIN entities t ON t.id=p.entity_id
-                    JOIN entities b ON b.id=t.parent_id AND b.available
-                    JOIN entities a ON a.id=b.parent_id AND a.available
-                    WHERE p.account_id=$1 AND p.last_played_at IS NOT NULL
-                      AND t.available AND t.kind='track' AND t.library_id=ANY($2) GROUP BY a.id
-                    UNION ALL SELECT id,1,NULL,n FROM unnest($3::uuid[]) WITH ORDINALITY AS r(id,n)
-                 ) candidates GROUP BY id ORDER BY min(priority),max(played) DESC NULLS LAST,min(n),id LIMIT 4",
-            ).bind(user).bind(libs).bind(&recent).fetch_all(pool).await?;
-            self.put("sidebar_artists", sidebar);
+            let recent = if outline {
+                Vec::new()
+            } else {
+                let (_, recent) =
+                    super::home::recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW)
+                        .await?;
+                let sidebar = sidebar_artists(pool, user, libs, &recent).await?;
+                self.put("sidebar_artists", sidebar);
+                recent
+            };
             sections.push(
                 self.music_artists(pool, user, libs, f, artists, recent)
                     .await?,
