@@ -356,6 +356,8 @@ enum Compare {
     Loose,
     /// The same, or by title where the edition gives no length.
     OrTitle,
+    /// Both. Only for an album that has our name and a song that does not.
+    LooseOrTitle,
     /// By its title without a note. Only for an album that has our name.
     Names,
 }
@@ -408,7 +410,8 @@ async fn editions_hold(
                 .unwrap_or_default();
         }
         songs |= !tracks.is_empty();
-        if !matches!(how, Compare::Names | Compare::Loose) && tracks.len() > ours.len() * 2 {
+        let any_size = matches!(how, Compare::Names | Compare::Loose | Compare::LooseOrTitle);
+        if !any_size && tracks.len() > ours.len() * 2 {
             continue;
         }
         let mut used = vec![false; tracks.len()];
@@ -421,7 +424,7 @@ async fn editions_hold(
                     && plain(&track.title) == plain(title)
                     && match track.duration_ms.filter(|ms| *ms > 0) {
                         Some(theirs) => length.is_some_and(|ours| near(ours, theirs as i64)),
-                        None => how == Compare::OrTitle,
+                        None => matches!(how, Compare::OrTitle | Compare::LooseOrTitle),
                     }
             });
             if let Some(at) = at {
@@ -525,6 +528,9 @@ pub(super) async fn album_by_tracks(
     if alike.len() > ALIKE {
         return Ok(ByTracks::None);
     }
+    // A single and an album can share a name. A song with another title than
+    // the album tells that it is no single.
+    let part = ours.iter().any(|(song, _)| base(song) != base(title));
     let mut fitting = Vec::new();
     for (album, (store, unnamed)) in alike {
         let record = match client
@@ -548,6 +554,8 @@ pub(super) async fn album_by_tracks(
         }
         let how = if ours.len() >= MANY {
             Compare::OrTitle
+        } else if part {
+            Compare::LooseOrTitle
         } else if store {
             Compare::Loose
         } else {
