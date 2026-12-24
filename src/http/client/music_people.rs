@@ -56,7 +56,7 @@ macro_rules! credit {
     ($access:literal) => {
         concat!(
             "credit AS NOT MATERIALIZED (
-            SELECT c.entity_id,c.role,c.name,lower(btrim(c.name)) AS folded,
+            SELECT c.entity_id,c.role,c.name,lower(btrim(c.name)) AS folded,e.library_id,
                 c.musicbrainz_key AS mbid,c.artist_id,
                 CASE WHEN e.kind='track' THEN e.id END AS track_id,
                 CASE WHEN e.kind='track' THEN al.id ELSE e.id END AS album_id

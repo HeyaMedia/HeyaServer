@@ -57,13 +57,19 @@ async fn changes(pool: &PgPool) -> sqlx::Result<i64> {
 
 async fn pass(pool: &PgPool) -> sqlx::Result<()> {
     let started = Instant::now();
+    // Both statements group several hundred thousand credits. They would
+    // write their sorts to disk with the usual memory.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL work_mem = '256MB'")
+        .execute(&mut *tx)
+        .await?;
     let people = sqlx::query(concat!(
         "WITH ",
         credit!("JOIN libraries own ON own.id=e.library_id"),
         ",
         named AS MATERIALIZED (
-            SELECT e.library_id,c.role,c.name,c.folded,c.mbid,c.artist_id,c.track_id,c.album_id
-            FROM credit c JOIN entities e ON e.id=c.entity_id WHERE c.",
+            SELECT c.library_id,c.role,c.name,c.folded,c.mbid,c.artist_id,c.track_id,c.album_id
+            FROM credit c WHERE c.",
         any_role!(),
         "),
         alias AS (
@@ -101,7 +107,7 @@ async fn pass(pool: &PgPool) -> sqlx::Result<()> {
         SELECT library_id,fingerprint,role,key,name,spellings,mbid,artist_id,tracks,albums
         FROM fresh ON CONFLICT DO NOTHING"
     ))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     let works = sqlx::query(concat!(
@@ -137,9 +143,10 @@ async fn pass(pool: &PgPool) -> sqlx::Result<()> {
             recordings,movements
         FROM fresh ON CONFLICT DO NOTHING"
     ))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    tx.commit().await?;
     if people + works > 0 {
         tracing::info!(
             people,
