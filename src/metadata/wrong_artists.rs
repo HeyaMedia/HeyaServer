@@ -63,6 +63,12 @@ async fn keep(
     record: Uuid,
     credits: &[Credit],
 ) -> sqlx::Result<()> {
+    // A record that was read with no credits can get some.
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM artist_credit_reads WHERE record=$1)")
+            .bind(record)
+            .fetch_one(&mut *conn)
+            .await?;
     let before: Vec<(String, Option<Uuid>, Option<Uuid>, bool)> = sqlx::query_as(
         "SELECT name,mbid,artist_record,featured FROM artist_credits
          WHERE record=$1 ORDER BY position",
@@ -73,7 +79,7 @@ async fn keep(
     let now = credits
         .iter()
         .map(|c| (c.name.as_str(), c.mbid, c.record, c.featured));
-    if !before.is_empty()
+    if known
         && !before
             .iter()
             .map(|(name, mbid, record, featured)| (name.as_str(), *mbid, *record, *featured))
