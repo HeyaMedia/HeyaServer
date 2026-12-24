@@ -125,10 +125,10 @@ pub(super) async fn scan(
         .filter(|file| file.class == "primary")
         .filter_map(|file| Some(file.path.split_once('/')?.0))
         .collect();
-    // Folders where names were left out for differing only in case.
+    // Folders where the last scan left something out.
     let twins: HashSet<String> = sqlx::query_scalar(
         "SELECT DISTINCT branch_path FROM scan_checkpoints
-         WHERE library_path_id=$1 AND skip_reason='case_collision'",
+         WHERE library_path_id=$1 AND skip_reason IN ('case_collision','unopenable')",
     )
     .bind(root.id)
     .fetch_all(&mut *conn)
