@@ -39,7 +39,7 @@ pub(in crate::http) async fn artwork_of(
         account,
         &mut items,
         false,
-        display::Facts::Of(None),
+        display::Facts::Pictures,
         &mut Default::default(),
     )
     .await?;

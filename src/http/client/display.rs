@@ -499,12 +499,8 @@ struct CatalogDetails {
     overview: Option<String>,
 }
 
-/// Return the downloaded artwork of movies and series. The files beside the
-/// media come first, so the caller adds these images after them.
-async fn catalog_details(
-    pool: &PgPool,
-    items: &mut HashMap<Uuid, &mut Item>,
-) -> sqlx::Result<Vec<(Uuid, &'static str, String)>> {
+/// Fill what the catalog knows of each item in columns of its own.
+async fn catalog_fields(pool: &PgPool, items: &mut HashMap<Uuid, &mut Item>) -> sqlx::Result<()> {
     let ids: Vec<_> = items.keys().copied().collect();
     let fields = sqlx::query_as::<_, CatalogDetails>(
         "SELECT e.id,to_char(e.release_date,'YYYY-MM-DD') AS release_date,e.duration_ms,e.rating,
@@ -565,6 +561,16 @@ async fn catalog_details(
             item.content_rating_country = country;
         }
     }
+    Ok(())
+}
+
+/// Return the downloaded artwork of movies and series. The files beside the
+/// media come first, so the caller adds these images after them.
+async fn catalog_details(
+    pool: &PgPool,
+    items: &mut HashMap<Uuid, &mut Item>,
+) -> sqlx::Result<Vec<(Uuid, &'static str, String)>> {
+    let ids: Vec<_> = items.keys().copied().collect();
     let details = sqlx::query_as::<_, (Uuid, String, String, bool)>(
         "SELECT entity_id,key,value,ordinal<0 FROM (
             SELECT entity_id,key,value,ordinal FROM entities_details WHERE entity_id=ANY($1)
@@ -1055,6 +1061,8 @@ async fn display_sources(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Source
                AND track.kind='track' AND track.available
              UNION ALL
              -- One file of the first child that has any, without reading the rest.
+             -- LATERAL walks each sorted list row by row, so LIMIT 1 is the first in
+             -- that order. A plain join would read and sort whole seasons.
              (SELECT first.file_id,first.part_number FROM (
                  SELECT c.id FROM entities c
                  WHERE i.kind IN ('series','artist','season') AND c.parent_id=i.id
@@ -1062,17 +1070,21 @@ async fn display_sources(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Source
                  ORDER BY c.kind,c.id OFFSET 0) child
               CROSS JOIN LATERAL (
                  SELECT ef.file_id,ef.part_number FROM (
-                     SELECT l.id FROM entities l
-                     WHERE i.kind IN ('series','artist') AND l.parent_id=child.id
-                       AND l.library_id=i.library_id AND l.available
-                     UNION ALL SELECT child.id WHERE i.kind='season'
-                         OR NOT EXISTS(SELECT FROM entities l WHERE l.parent_id=child.id
-                             AND l.library_id=i.library_id AND l.available)
+                     SELECT x.id FROM (
+                         SELECT l.id FROM entities l
+                         WHERE i.kind IN ('series','artist') AND l.parent_id=child.id
+                           AND l.library_id=i.library_id AND l.available
+                         UNION ALL SELECT child.id WHERE i.kind='season'
+                             OR NOT EXISTS(SELECT FROM entities l WHERE l.parent_id=child.id
+                                 AND l.library_id=i.library_id AND l.available)
+                     ) x ORDER BY x.id OFFSET 0
                  ) leaf
-                 JOIN entity_files ef ON ef.entity_id=leaf.id
-                 JOIN library_files candidate ON candidate.id=ef.file_id AND candidate.status='ok'
-                 JOIN library_paths root ON root.id=candidate.library_path_id AND root.library_id=i.library_id
-                 ORDER BY leaf.id,ef.part_number,ef.file_id LIMIT 1) first
+                 CROSS JOIN LATERAL (
+                     SELECT own.file_id,own.part_number FROM entity_files own
+                     JOIN library_files candidate ON candidate.id=own.file_id AND candidate.status='ok'
+                     JOIN library_paths root ON root.id=candidate.library_path_id AND root.library_id=i.library_id
+                     WHERE own.entity_id=leaf.id ORDER BY own.part_number,own.file_id LIMIT 1) ef
+                 LIMIT 1) first
               LIMIT 1)
          ) s ON true
          JOIN library_files f ON f.id=s.file_id AND f.status<>'missing'
@@ -1189,6 +1201,9 @@ pub(super) enum Facts {
     All,
     /// One item and, when it is an album, its songs.
     Of(Option<Uuid>),
+    /// Nothing but the pictures of films, shows, seasons and episodes, for an
+    /// answer that reads the rest itself.
+    Pictures,
 }
 
 impl Facts {
@@ -1197,7 +1212,7 @@ impl Facts {
             // Few in number, and their page count and format come from the probe.
             _ if item.kind == "book" => true,
             Self::All => true,
-            Self::Of(None) => false,
+            Self::Of(None) | Self::Pictures => false,
             Self::Of(root) => {
                 Some(item.id) == root || (item.kind == "track" && item.parent_id == root)
             }
@@ -1272,8 +1287,11 @@ pub(super) async fn decorate_selection(
     if items.is_empty() {
         return Ok(());
     }
-    super::progress::decorate(pool, user, items).await?;
-    super::reading::decorate(pool, user, items, selection).await?;
+    let pictures = matches!(wanted, Facts::Pictures);
+    if !pictures {
+        super::progress::decorate(pool, user, items).await?;
+        super::reading::decorate(pool, user, items, selection).await?;
+    }
     let ids: Vec<_> = items.iter().map(|i| i.id).collect();
     let mut index: HashMap<_, _> = items.iter_mut().map(|i| (i.id, i)).collect();
     let parents: Vec<_> = index
@@ -1307,7 +1325,7 @@ pub(super) async fn decorate_selection(
         .filter(|i| i.kind == "episode")
         .map(|i| i.id)
         .collect();
-    if !episodes.is_empty() {
+    if !pictures && !episodes.is_empty() {
         let numbers: Vec<(Uuid, i32)> = sqlx::query_as(
             "SELECT id,absolute_number FROM tv_episodes
              WHERE id=ANY($1) AND absolute_number IS NOT NULL",
@@ -1320,6 +1338,9 @@ pub(super) async fn decorate_selection(
                 row.absolute_number = Some(number);
             }
         }
+    }
+    if !pictures {
+        catalog_fields(pool, &mut index).await?;
     }
     let downloaded = catalog_details(pool, &mut index).await?;
     book_credits(pool, &mut index).await?;
@@ -1350,7 +1371,7 @@ pub(super) async fn decorate_selection(
         }
         if wanted.wanted(item) {
             whole.insert(src.id);
-        } else if listed {
+        } else if listed && !pictures {
             cards.insert(src.id);
         }
     }
