@@ -268,6 +268,20 @@ impl<'a> Api<'a> {
         response.bytes().await.unwrap().to_vec()
     }
 
+    /// An answer that does not end, as an event stream, read part by part.
+    pub async fn open(&self, path: &str) -> reqwest::Response {
+        let response = self
+            .service
+            .client
+            .get(self.running.url(path))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "{path}");
+        response
+    }
+
     pub async fn range(&self, path: &str, bytes: &str) -> Vec<u8> {
         let response = self
             .service

@@ -4,6 +4,8 @@
 mod acoustic;
 #[path = "service/admin.rs"]
 mod admin;
+#[path = "service/ages.rs"]
+mod ages;
 #[path = "service/api_tokens.rs"]
 mod api_tokens;
 #[path = "service/artwork.rs"]

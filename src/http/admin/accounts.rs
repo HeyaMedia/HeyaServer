@@ -59,6 +59,8 @@ struct User {
     streaming: crate::rights::Streaming,
     #[sqlx(flatten)]
     permissions: crate::rights::Permissions,
+    #[sqlx(flatten)]
+    age: crate::rights::Age,
     sessions: i64,
     /// Time played in the last 30 days, without pauses and seeks.
     played_ms_30d: i64,
@@ -68,7 +70,7 @@ struct User {
 async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
     Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,all_libraries,
         max_video_height,max_video_kbps,max_music_kbps,may_convert_video,max_streams,
-        may_download,(is_admin OR may_edit_metadata) AS may_edit_metadata,
+        may_download,max_age,show_unrated,(is_admin OR may_edit_metadata) AS may_edit_metadata,
         (is_admin OR may_see_activity) AS may_see_activity,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
         (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
@@ -143,6 +145,10 @@ struct Change {
     /// Replace all three permissions. Omit to keep them. An administrator has
     /// them all.
     permissions: Option<crate::rights::Permissions>,
+    /// Replace the age limit. Omit to keep it. A stricter one ends the
+    /// account's running streams. An administrator cannot have one, and an
+    /// account with one cannot edit metadata.
+    age: Option<crate::rights::Age>,
     /// Making an account with limits an administrator lifts them. Without
     /// this the request is refused with `clears_limits`.
     #[serde(default)]
@@ -191,6 +197,32 @@ async fn change(
     if admin_after && input.permissions.is_some_and(|may| !may.may_download) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "admin_limit"));
     }
+    if let Some(age) = &input.age {
+        if !age.valid() {
+            return Err(invalid());
+        }
+        if admin_after && age.max_age.is_some() {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "admin_limit"));
+        }
+    }
+    // Editing shows every title of a library, so the two exclude each other.
+    // An administrator's right to edit is its own, not a stored permission.
+    if !admin_after {
+        let (edits, limited): (bool, bool) = sqlx::query_as(
+            "SELECT may_edit_metadata,max_age IS NOT NULL FROM accounts WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let edits = input.permissions.map_or(edits, |may| may.may_edit_metadata);
+        let limited = input.age.map_or(limited, |age| age.max_age.is_some());
+        if edits && limited {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "age_excludes_editing",
+            ));
+        }
+    }
     if admin_after && !current && crate::rights::has_limits(&mut tx, id).await? {
         if !input.clears_limits {
             return Err(conflict("clears_limits"));
@@ -218,9 +250,19 @@ async fn change(
         crate::rights::set_streaming(&mut tx, id, streaming).await?;
         audit(&mut tx, &actor, "user.limits", id).await?;
     }
+    // The limit first: lifting it frees the permission to edit, and the other
+    // way round the permission has to go first.
+    if let Some(age) = input.age.filter(|age| age.max_age.is_none()) {
+        crate::rights::set_age(&mut tx, id, age).await?;
+        audit(&mut tx, &actor, "user.limits", id).await?;
+    }
     if let Some(permissions) = input.permissions {
         crate::rights::set_permissions(&mut tx, id, permissions).await?;
         audit(&mut tx, &actor, "user.permissions", id).await?;
+    }
+    if let Some(age) = input.age.filter(|age| age.max_age.is_some()) {
+        crate::rights::set_age(&mut tx, id, age).await?;
+        audit(&mut tx, &actor, "user.limits", id).await?;
     }
     if let Some(all) = all {
         crate::rights::set_all_libraries(&mut tx, id, all).await?;

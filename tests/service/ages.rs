@@ -1,0 +1,462 @@
+//! An account with an age limit, per route family: no answer names a title
+//! that the limit closes.
+
+use std::{fs, io::Write, time::Duration};
+
+use flate2::{Compression, write::GzEncoder};
+use reqwest::Method;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::support::{Api, Postgres, Service};
+
+fn text(value: &Value) -> &str {
+    value.as_str().expect("string")
+}
+
+const MINE: &str = "list-90fe452f-889f-41a6-a4b4-9dc0ee3a208a";
+
+/// What an answer says of the closed titles: their IDs and their names. An
+/// answer to a search repeats what was searched for, so it goes by ID alone.
+fn named(path: &str, body: &str, closed: &[Uuid]) -> Vec<String> {
+    let mut found: Vec<String> = closed
+        .iter()
+        .map(Uuid::to_string)
+        .filter(|id| body.contains(id))
+        .collect();
+    if !path.contains("view=search") {
+        found.extend(
+            ["\"Grown", "\"Adults", "\"Unrated", "\"Closed Person"]
+                .into_iter()
+                .filter(|name| body.contains(name))
+                .map(str::to_owned),
+        );
+    }
+    found
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_age_limit_hides_titles_everywhere() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let data = tempfile::tempdir().unwrap();
+    let mut service = Service::new(url);
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let folder = tempfile::tempdir().unwrap();
+    let (films, shows, more) = (
+        folder.path().join("films"),
+        folder.path().join("shows"),
+        folder.path().join("more"),
+    );
+    for file in [
+        films.join("Young (2000)/Young (2000).mkv"),
+        films.join("Grown (2001)/Grown (2001).mkv"),
+        films.join("Grown (2001)/Behind The Scenes/Making.mkv"),
+        films.join("Unrated (2002)/Unrated (2002).mkv"),
+        films.join("Twin (2003)/Twin (2003).mkv"),
+        more.join("Twin (2003)/Twin (2003).mkv"),
+        shows.join("Adults/Season 01/Adults S01E01.mkv"),
+    ] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"not a video").unwrap();
+    }
+    for (name, kind, path) in [
+        ("films", "movies", &films),
+        ("shows", "tv", &shows),
+        ("more", "movies", &more),
+    ] {
+        service
+            .cli(&["library", "add", name, kind, path.to_str().unwrap()])
+            .await;
+        service.cli(&["library", "scan", name]).await;
+        service.cli(&["user", "grant", "viewer", name]).await;
+    }
+    let in_library = async |title: &str, kind: &str, library: &str| -> Uuid {
+        sqlx::query_scalar(
+            "SELECT e.id FROM entities e JOIN libraries l ON l.id=e.library_id
+             WHERE e.title=$1 AND e.kind=$2 AND l.name=$3",
+        )
+        .bind(title)
+        .bind(kind)
+        .bind(library)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let young = in_library("Young", "movie", "films").await;
+    let grown = in_library("Grown", "movie", "films").await;
+    let unrated = in_library("Unrated", "movie", "films").await;
+    let show = in_library("Adults", "series", "shows").await;
+    let twin_closed = in_library("Twin", "movie", "films").await;
+    let twin_open = in_library("Twin", "movie", "more").await;
+    let episode: Uuid = sqlx::query_scalar("SELECT id FROM entities WHERE kind='episode'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+    // The ages as ratings would give them: a show passes its age down.
+    for (id, age) in [
+        (young, 7_i16),
+        (grown, 17),
+        (show, 17),
+        (twin_closed, 17),
+        (twin_open, 7),
+    ] {
+        sqlx::query(
+            "WITH RECURSIVE tree AS (
+                SELECT id FROM entities WHERE id=$1
+                UNION ALL SELECT e.id FROM entities e JOIN tree t ON e.parent_id=t.id
+             ) UPDATE entities SET min_age=$2 WHERE id IN (SELECT id FROM tree)",
+        )
+        .bind(id)
+        .bind(age)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    // The show has a schedule: one episode that aired and is not here, and one
+    // to come.
+    let key = format!("{:032x}", 1);
+    let day = |days: i64| (chrono::Utc::now() + chrono::Duration::days(days)).date_naive();
+    let archive_folder = data.path().join("metadata").join(&key[30..]);
+    fs::create_dir_all(&archive_folder).unwrap();
+    let file = fs::File::create(archive_folder.join(format!("{key}.json.gz"))).unwrap();
+    let mut archive = GzEncoder::new(file, Compression::fast());
+    let document = json!({
+        "record": {"detail": {"data": {"broadcast": {
+            "previous": {"date": day(-4), "season": 1, "number": 2, "title": "Gone"},
+            "next": {"date": day(5), "season": 1, "number": 3, "title": "Next"}
+        }}}},
+        "season_lists": [{"number": 1, "episodes": [
+            {"number": 1, "date": day(-11), "title": "First", "id": null},
+            {"number": 2, "date": day(-4), "title": "Gone", "id": null},
+            {"number": 3, "date": day(5), "title": "Next", "id": null}
+        ]}]
+    });
+    archive.write_all(document.to_string().as_bytes()).unwrap();
+    archive.finish().unwrap();
+
+    // The same records as a provider would give them. The two Twins are copies.
+    let record = |n: u128| Uuid::from_u128(0xf000_0000 + n);
+    for (id, provider, document) in [
+        (young, record(1), None),
+        (grown, record(2), None),
+        (show, record(3), Some(&key)),
+        (twin_closed, record(4), None),
+        (twin_open, record(4), None),
+    ] {
+        sqlx::query(
+            "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,document_key,language)
+             VALUES($1,'ready',$2,$3,'en-US')
+             ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
+               provider_entity_key=excluded.provider_entity_key,document_key=excluded.document_key",
+        )
+        .bind(id)
+        .bind(provider)
+        .bind(document)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query("SELECT entity_copies_refresh($1)")
+        .bind(vec![twin_closed, twin_open])
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // A person in both kinds of film and one who is only in a closed one.
+    let both = Uuid::from_u128(0xa1);
+    let hidden_person = Uuid::from_u128(0xa2);
+    for (id, name) in [(both, "Both Person"), (hidden_person, "Closed Person")] {
+        sqlx::query("INSERT INTO people(id,name) VALUES($1,$2)")
+            .bind(id)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    for (title, person) in [(young, both), (grown, both), (grown, hidden_person)] {
+        sqlx::query("INSERT INTO credits(entity_id,person_id,role) VALUES($1,$2,'cast')")
+            .bind(title)
+            .bind(person)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+
+    // A collection with a viewing order, which names titles by their records.
+    let collection = Uuid::from_u128(0xc1);
+    let order = Uuid::from_u128(0xc2);
+    sqlx::query("INSERT INTO lists(id,type,name) VALUES($1,'collection','Both Ages')")
+        .bind(collection)
+        .execute(&db)
+        .await
+        .unwrap();
+    for (position, film) in [young, grown].into_iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO list_items(id,list_id,entity_id,position)
+             VALUES(gen_random_uuid(),$1,$2,$3)",
+        )
+        .bind(collection)
+        .bind(film)
+        .bind(position as i32)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO list_orders(id,list_id,position,name) VALUES($1,$2,0,'In order')")
+        .bind(order)
+        .bind(collection)
+        .execute(&db)
+        .await
+        .unwrap();
+    for (position, film, title) in [(0, record(1), "Young"), (1, record(2), "Grown")] {
+        sqlx::query(
+            "INSERT INTO list_order_items(order_id,position,record,kind,title)
+             VALUES($1,$2,$3,'movie',$4)",
+        )
+        .bind(order)
+        .bind(position)
+        .bind(film)
+        .bind(title)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let closed_files: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT f.id FROM library_files f JOIN libraries l ON l.id=f.library_id
+         WHERE f.path LIKE '%Grown%' OR f.path LIKE '%Adults%' OR f.path LIKE '%Unrated%'
+            OR (f.path LIKE '%Twin%' AND l.name='films')",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(closed_files.len(), 5);
+
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    let account = text(&viewer.get("/v1/sessions/current").await["id"]).to_owned();
+    let user = format!("/v1/admin/users/{account}");
+
+    // What the account did before it had a limit.
+    for id in [grown, episode, young] {
+        let body = json!({"position":5000,"unit":"ms"});
+        viewer
+            .send_status(
+                Method::PUT,
+                &format!("/v1/items/{id}/progress"),
+                Some(&body),
+            )
+            .await;
+        sqlx::query(
+            "INSERT INTO play_events(account_id,entity_id,started_at,last_at,played_ms,completed)
+             VALUES($1,$2,now(),now(),60000,true)",
+        )
+        .bind(Uuid::parse_str(&account).unwrap())
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let everything =
+        json!({young.to_string(): true, grown.to_string(): true, show.to_string(): true});
+    for (section, set) in [
+        ("saved", everything),
+        (
+            "lists",
+            json!({MINE:{"name":"Mine","items":[young, grown]}}),
+        ),
+    ] {
+        let path = format!("/v1/profile/{section}");
+        let body = json!({"revision":viewer.get(&path).await["revision"],"set":set});
+        viewer.request(Method::PATCH, &path, Some(&body), 200).await;
+    }
+
+    // An administrator and an account that edits cannot have a limit.
+    let owner_id = text(&owner.get("/v1/sessions/current").await["id"]).to_owned();
+    let limit = |show: bool| json!({"age":{"max_age":12,"show_unrated":show}});
+    let refused = owner
+        .request(
+            Method::PATCH,
+            &format!("/v1/admin/users/{owner_id}"),
+            Some(&limit(false)),
+            400,
+        )
+        .await;
+    assert_eq!(refused["code"], "admin_limit");
+    let editing = json!({"age":{"max_age":12,"show_unrated":false},
+        "permissions":{"may_download":true,"may_edit_metadata":true,"may_see_activity":false}});
+    let refused = owner
+        .request(Method::PATCH, &user, Some(&editing), 400)
+        .await;
+    assert_eq!(refused["code"], "age_excludes_editing");
+
+    let smart = "/v1/browse?view=smart&rules=%7B%22media%22%3A%22movies%22%7D";
+    let lists = [
+        "/v1/browse?view=library&group=movies".to_owned(),
+        "/v1/browse?view=library&group=tv".to_owned(),
+        "/v1/browse?view=dashboard&group=movies".to_owned(),
+        "/v1/browse?view=dashboard&group=tv".to_owned(),
+        "/v1/browse?view=home".to_owned(),
+        "/v1/browse?view=search&q=Grown".to_owned(),
+        "/v1/browse?view=search&q=Unrated".to_owned(),
+        "/v1/browse?view=search&q=Adults".to_owned(),
+        "/v1/browse?view=search&q=Both".to_owned(),
+        "/v1/browse?view=search&q=Person".to_owned(),
+        "/v1/browse?view=saved".to_owned(),
+        "/v1/browse?view=lists".to_owned(),
+        format!("/v1/browse?view=saved&list={MINE}"),
+        smart.to_owned(),
+        format!("/v1/browse?view=detail&id={young}"),
+        format!("/v1/browse?view=person&person={both}"),
+        format!("/v1/people/{both}"),
+        format!("/v1/collections/{collection}/orders"),
+        "/v1/items?limit=100".to_owned(),
+        "/v1/items?continuing=true".to_owned(),
+        "/v1/profile/history".to_owned(),
+        "/v1/profile/plays".to_owned(),
+        "/v1/profile/stats?days=30".to_owned(),
+        "/v1/profile/changes".to_owned(),
+        "/v1/profile/saved".to_owned(),
+        "/v1/profile/lists".to_owned(),
+        "/v1/upcoming".to_owned(),
+        format!("/v1/upcoming/calendar?from={}&to={}", day(-14), day(14)),
+        format!("/v1/libraries/{}/missing", {
+            let id: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='shows'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            id
+        }),
+    ];
+    let closed = [grown, unrated, show, episode, twin_closed];
+
+    // Which of them name a closed title without a limit: those prove something.
+    let mut blind = Vec::new();
+    for path in &lists {
+        let body = viewer.get(path).await.to_string();
+        if named(path, &body, &closed).is_empty() {
+            blind.push(path.clone());
+        }
+    }
+
+    owner
+        .request(Method::PATCH, &user, Some(&limit(false)), 204)
+        .await;
+
+    let mut open = Vec::new();
+    for path in &lists {
+        let body = viewer.get(path).await.to_string();
+        let found = named(path, &body, &closed);
+        if !found.is_empty() {
+            open.push(format!("{path} {found:?}"));
+        }
+    }
+    assert_eq!(open, Vec::<String>::new(), "routes that name closed titles");
+    println!("routes that named no closed title without a limit: {blind:#?}");
+
+    // Live events: a later event names the titles that were added.
+    let mut events = viewer.open("/v1/events?catalog=true").await;
+    events.chunk().await.unwrap().expect("the first event");
+    sqlx::query("UPDATE entities SET added_at=now() WHERE id=ANY($1)")
+        .bind(vec![young, grown])
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut added = String::new();
+    while !added.contains(&young.to_string()) {
+        let part = tokio::time::timeout(Duration::from_secs(20), events.chunk())
+            .await
+            .expect("an event in time");
+        added.push_str(&String::from_utf8_lossy(&part.unwrap().expect("an event")));
+    }
+    assert_eq!(named("events", &added, &closed), Vec::<String>::new());
+    drop(events);
+
+    // The open copy of a title stands for it.
+    let movies = viewer.get(&lists[0]).await.to_string();
+    assert!(movies.contains(&young.to_string()));
+    assert!(movies.contains(&twin_open.to_string()));
+    let libraries = viewer.get("/v1/libraries").await;
+    let mut roots: Vec<i64> = libraries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["roots"].as_i64().unwrap())
+        .collect();
+    roots.sort();
+    assert_eq!(roots, [0, 1, 1]);
+
+    // The same answer as for a title that does not exist.
+    let mut wrong = Vec::new();
+    let mut gone = Vec::new();
+    for id in closed {
+        for path in [
+            format!("/v1/items/{id}"),
+            format!("/v1/browse?view=detail&id={id}"),
+            format!("/v1/items/{id}/artwork/poster"),
+            format!("/v1/items/{id}/backdrops"),
+            format!("/v1/items/{id}/chapters"),
+            format!("/v1/items/{id}/similar"),
+            format!("/v1/items/{id}/subtitles"),
+        ] {
+            gone.push((Method::GET, path, None));
+        }
+        gone.push((
+            Method::PUT,
+            format!("/v1/items/{id}/watched"),
+            Some(json!({"finished":true})),
+        ));
+    }
+    for file in closed_files {
+        gone.push((Method::POST, format!("/v1/files/{file}/ticket"), None));
+        gone.push((Method::GET, format!("/v1/files/{file}/content"), None));
+        gone.push((
+            Method::POST,
+            format!("/v1/files/{file}/plan"),
+            Some(json!({})),
+        ));
+        gone.push((
+            Method::POST,
+            format!("/v1/files/{file}/playback"),
+            Some(json!({})),
+        ));
+    }
+    gone.push((
+        Method::PUT,
+        format!("/v1/items/{grown}/progress"),
+        Some(json!({"position":6000,"unit":"ms"})),
+    ));
+    gone.push((Method::GET, format!("/v1/series/{show}/missing"), None));
+    gone.push((Method::GET, format!("/v1/people/{hidden_person}"), None));
+    for (method, path, body) in gone {
+        let status = viewer
+            .send_status(method.clone(), &path, body.as_ref())
+            .await;
+        if status != 404 {
+            wrong.push(format!("{method} {path} {status}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new(), "answers other than 404");
+
+    // Unrated titles open on their own, without opening the rated ones.
+    owner
+        .request(Method::PATCH, &user, Some(&limit(true)), 204)
+        .await;
+    viewer.get(&format!("/v1/items/{unrated}")).await;
+    let path = format!("/v1/items/{grown}");
+    assert_eq!(viewer.send_status(Method::GET, &path, None).await, 404);
+
+    // Lifting it gives everything back.
+    let none = json!({"age":{"max_age":null,"show_unrated":false}});
+    owner.request(Method::PATCH, &user, Some(&none), 204).await;
+    viewer.get(&path).await;
+    server.stop().await;
+}
