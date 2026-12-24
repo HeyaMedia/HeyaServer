@@ -473,6 +473,7 @@ impl Query<'_> {
                 WHERE l.type='collection' AND l.name IS NOT NULL AND ",
         );
         self.terms.name_matches(&mut sql, "l.name");
+        sql.push(not_covered!());
         sql.push("), members AS (SELECT DISTINCT b.id,l.id AS collection_id,l.name,");
         sql.push(COLLECTION_KEY)
             .push(" AS collection_key,")

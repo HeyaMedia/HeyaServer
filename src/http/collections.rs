@@ -34,6 +34,8 @@ use super::{
     openapi::{media_types, request_header, response_header},
 };
 
+mod orders;
+
 /// The time that one request may spend on the metadata service.
 const DEADLINE: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_secs(3600);
@@ -54,6 +56,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                         "Read how much of a film collection this account has and watched, and the films it lacks",
                     )
                     .response::<200, Json<Missing>>()
+                    .response::<404, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/collections/{key}/orders",
+            get_with(orders::orders, |op| {
+                protected(op)
+                    .id("collectionOrders")
+                    .tag("Library")
+                    .summary(
+                        "Read the orders in which to watch a collection, across all libraries of this account",
+                    )
+                    .response::<200, Json<orders::Orders>>()
                     .response::<404, Json<Problem>>()
             }),
         )

@@ -28,7 +28,8 @@ pub(super) async fn apply(
     };
     sqlx::query(
         "DELETE FROM list_items i USING lists l WHERE i.list_id=l.id AND i.entity_id=$1
-        AND l.type='collection' AND l.collection_key IS NOT NULL AND l.id IS DISTINCT FROM $2",
+        AND l.type='collection' AND l.collection_key IS NOT NULL AND l.id IS DISTINCT FROM $2
+        AND NOT EXISTS(SELECT FROM list_orders o WHERE o.list_id=l.id)",
     )
     .bind(item)
     .bind(current)

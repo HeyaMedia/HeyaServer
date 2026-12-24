@@ -248,7 +248,7 @@ async fn collection_shelf(
         concat!("SELECT coalesce(l.collection_key,l.id::text),l.name,count(DISTINCT b.id),
          (array_agg(b.id ORDER BY ", "b.year", " NULLS LAST,b.id))[1],count(*) OVER ()
          FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
-         WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)
+         WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)", not_covered!(), "
          GROUP BY l.id ORDER BY count(DISTINCT b.id) DESC,l.name,l.id LIMIT $3 OFFSET $4"))
     .bind(libs).bind(roots).bind(limit).bind(offset).fetch_all(pool).await?;
     let total = rows.first().map_or(0, |r| r.4);

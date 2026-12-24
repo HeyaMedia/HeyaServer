@@ -384,6 +384,17 @@ impl Client {
         )
         .await
     }
+    /// Every collection with its viewing orders. Send the ETag of the last
+    /// answer, as they rarely change.
+    pub async fn viewing_orders(&self, etag: Option<&str>) -> Result<Read<ViewingOrders>> {
+        read(
+            self,
+            self.http.get(self.url("viewing-orders")),
+            etag,
+            self.base.path(),
+        )
+        .await
+    }
     pub async fn discography(&self, artist: Uuid) -> Result<Discography> {
         get(
             self,

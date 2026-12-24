@@ -3,12 +3,14 @@
 mod books;
 mod locales;
 mod lookup;
+mod orders;
 pub mod subtitles;
 pub use books::*;
 pub use locales::{LOCALES, locale};
 pub mod model;
 pub use lookup::*;
 pub use model::*;
+pub use orders::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

@@ -19,6 +19,7 @@ mod music_credits;
 mod snapshots;
 mod storefront;
 mod sync;
+mod viewing_orders;
 mod work;
 mod writer;
 mod wrong_artists;

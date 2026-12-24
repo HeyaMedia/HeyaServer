@@ -1,7 +1,7 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
 use super::{
     Tx, acoustic, ahead, episodes, hierarchy, items, joint_artists, listed, music_credits,
-    snapshots, wrong_artists,
+    snapshots, viewing_orders, wrong_artists,
 };
 use anyhow::{Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
@@ -181,6 +181,8 @@ async fn changes(
         )?;
         if !page.changes.is_empty() {
             state.invalidate();
+            let records: Vec<_> = page.changes.iter().map(|c| c.entity_id).collect();
+            viewing_orders::changed(pool, &records).await?;
         }
         let mut tx = pool.begin().await?;
         count += snapshots::change(&mut tx, &page.changes).await?;
@@ -424,6 +426,7 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         wrong_artists::run(pool, &client),
         listed::run(pool, &client),
         ahead::run(pool, &client),
+        viewing_orders::run(pool, &client),
         songs
     )
     .0

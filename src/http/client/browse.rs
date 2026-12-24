@@ -27,6 +27,19 @@ use std::sync::LazyLock;
 const YEAR: &str = "b.year";
 const DECADE: &str = concat!("(", "b.year", "/10*10)");
 const COLLECTION_KEY: &str = "coalesce(l.collection_key,l.id::text)";
+/// Leave out a collection `l` whose titles are all in one with viewing orders,
+/// so that Star Wars is there once.
+macro_rules! not_covered {
+    () => {
+        " AND l.id<>ALL(ARRAY(SELECT c.id FROM lists c WHERE c.type='collection'
+            AND NOT EXISTS(SELECT FROM list_orders o WHERE o.list_id=c.id)
+            AND EXISTS(SELECT FROM lists f WHERE f.type='collection'
+              AND EXISTS(SELECT FROM list_orders o WHERE o.list_id=f.id)
+              AND NOT EXISTS(SELECT FROM list_items i WHERE i.list_id=c.id
+                AND NOT EXISTS(SELECT FROM list_items g WHERE g.list_id=f.id AND g.entity_id=i.entity_id)))))"
+    };
+}
+use not_covered;
 const DETAIL_LIMIT: u32 = 200;
 /// Rows in a Home or dashboard section page that names no limit.
 const SECTION_PAGE: u32 = 24;
@@ -1422,7 +1435,10 @@ async fn facet_page(
         FacetField::Collection => (
             COLLECTION_KEY,
             "l.name",
-            " JOIN list_items m ON m.entity_id=b.id JOIN lists l ON l.id=m.list_id AND l.type='collection'",
+            concat!(
+                " JOIN list_items m ON m.entity_id=b.id JOIN lists l ON l.id=m.list_id AND l.type='collection'",
+                not_covered!()
+            ),
             None,
         ),
         FacetField::Country => (

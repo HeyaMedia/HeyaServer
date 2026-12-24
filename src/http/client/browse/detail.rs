@@ -198,7 +198,8 @@ pub(super) async fn catalog_links(pool: &PgPool, id: Uuid, links: &mut Value) ->
     let collection: Option<(String, String)> = sqlx::query_as(
         "SELECT coalesce(l.collection_key,l.id::text),l.name FROM lists l JOIN list_items m ON m.list_id=l.id
          WHERE l.type='collection' AND l.name IS NOT NULL AND m.entity_id=$1
-         ORDER BY l.collection_key IS NULL,l.id LIMIT 1",
+         ORDER BY NOT EXISTS(SELECT FROM list_orders o WHERE o.list_id=l.id),
+                  l.collection_key IS NULL,l.id LIMIT 1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -251,15 +252,14 @@ impl Page {
             let group = if kind == "movie" { "movies" } else { "tv" };
             let root_kind = if kind == "movie" { "movie" } else { "series" };
             if let Some(key) = links["collection"]["id"].as_str() {
-                let rows = sqlx::query_as::<_, (Uuid, i64)>(concat!(
-                    "SELECT b.id,count(*) OVER () FROM entities b
-                     WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2 AND EXISTS (
-                         SELECT FROM list_items m JOIN lists l ON l.id=m.list_id
-                         WHERE m.entity_id=b.id AND l.type='collection' AND coalesce(l.collection_key,l.id::text)=$3)
-                     ORDER BY ", "b.year", " NULLS LAST,b.id LIMIT 16"
-                ))
+                let rows = sqlx::query_as::<_, (Uuid, i64)>(
+                    "SELECT b.id,count(*) OVER () FROM lists l JOIN list_items m ON m.list_id=l.id
+                     JOIN entities b ON b.id=m.entity_id
+                     WHERE l.type='collection' AND coalesce(l.collection_key,l.id::text)=$2
+                       AND b.available AND b.library_id=ANY($1)
+                     ORDER BY m.position,b.id LIMIT 16",
+                )
                 .bind(libs)
-                .bind(root_kind)
                 .bind(key)
                 .fetch_all(pool)
                 .await?;
