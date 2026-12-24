@@ -196,6 +196,10 @@ struct Library {
     watch: bool,
     /// New and changed episodes are queued for intro and credit detection.
     detect_markers: bool,
+    /// Read NFO files and pictures beside the media. On unless turned off.
+    use_local_data: bool,
+    /// Build collections from provider data. On unless turned off.
+    auto_collections: bool,
     watch_status: WatchStatus,
     scanned_at: Option<crate::Timestamp>,
     last_scan: Option<Attempt>,
@@ -234,6 +238,8 @@ struct LibraryRow {
     metadata_language: Option<String>,
     watch: bool,
     detect_markers: bool,
+    use_local_data: bool,
+    auto_collections: bool,
     local: bool,
     scanned_at: Option<crate::Timestamp>,
 }
@@ -254,6 +260,10 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
                 AND c.key='watch' AND c.value='true') watch,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
                 AND c.key='marker_detection' AND c.value='true') detect_markers,
+            NOT EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
+                AND c.key='use_local_data' AND c.value='false') use_local_data,
+            NOT EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
+                AND c.key='auto_collections' AND c.value='false') auto_collections,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NOT NULL
                 AND c.key='share_type' AND c.value='file') AS local,
             (SELECT r.finished_at FROM task_runs r WHERE r.library_id=l.id
@@ -272,6 +282,8 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
         libraries.push(Library {
             watch: row.watch,
             detect_markers: row.detect_markers,
+            use_local_data: row.use_local_data,
+            auto_collections: row.auto_collections,
             watch_status: watch_status.into(),
             id: row.id,
             name: row.name,
@@ -394,6 +406,11 @@ struct Settings {
     /// Queue new and changed episodes for intro and credit detection. TV and
     /// anime libraries only.
     detect_markers: Option<bool>,
+    /// Read NFO files and pictures beside the media. Takes effect for NFO
+    /// files at the next scan of a changed file.
+    use_local_data: Option<bool>,
+    /// Add newly matched titles to provider collections.
+    auto_collections: Option<bool>,
     /// A language such as `de-DE`. `default` returns to the server's language.
     /// Omit to keep the current one.
     metadata_language: Option<String>,
@@ -473,6 +490,22 @@ async fn configure(
         library::markers::set_automatic(&mut tx, id, enabled)
             .await
             .map_err(mutation_error)?;
+    }
+    for (key, enabled) in [
+        ("use_local_data", data.use_local_data),
+        ("auto_collections", data.auto_collections),
+    ] {
+        if let Some(enabled) = enabled {
+            paths::set(
+                &mut tx,
+                id,
+                None,
+                key,
+                if enabled { "true" } else { "false" },
+            )
+            .await
+            .map_err(mutation_error)?;
+        }
     }
     library::audit(
         &mut tx,

@@ -15,6 +15,20 @@ pub(super) async fn apply(
         let label = clean(row.get("label")?.as_str()?)?;
         Some((key, label))
     });
+    // A library without automatic collections keeps the ones it has.
+    if desired.is_some() {
+        let off: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM entities e JOIN libraries_config c ON c.library_id=e.library_id
+             AND c.library_path_id IS NULL AND c.key='auto_collections' AND c.value='false'
+             WHERE e.id=$1)",
+        )
+        .bind(item)
+        .fetch_one(&mut **tx)
+        .await?;
+        if off {
+            return Ok(());
+        }
+    }
     let current = if let Some((key, label)) = desired {
         Some(sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO lists(id,type,name,collection_key) VALUES($1,'collection',$2,$3)

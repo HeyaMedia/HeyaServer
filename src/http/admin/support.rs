@@ -47,6 +47,8 @@ const LIBRARY_SETTINGS: &[&str] = &[
     "sonic_scheduled",
     "watch",
     "marker_detection",
+    "use_local_data",
+    "auto_collections",
     "metadata_refresh_days",
     "metadata_language",
 ];

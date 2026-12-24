@@ -620,6 +620,13 @@ The 75 television files contain 79 episode numbers.
 The fixture includes 269 eight-byte video placeholders and six malformed sidecars.
 These counts can overlap with recognized names.
 
+## Local data and collections
+
+Two library settings of `PATCH /v1/admin/libraries/{id}` are on unless turned off.
+
+- `use_local_data`: read NFO and `.plexmatch` files, and show the pictures beside the media. Turned off, the pictures are hidden at once. NFO values are dropped as their titles are scanned again.
+- `auto_collections`: add matched titles to provider collections. Turned off, existing collections stay and nothing is added.
+
 ## Failure modes
 
 A failed or interrupted walk keeps the previous catalog and any verified additions already published.

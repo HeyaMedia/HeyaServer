@@ -238,7 +238,10 @@ impl Item {
                    AND path < CASE WHEN dirs.folder='' THEN U&'\\+10FFFF' ELSE dirs.folder||'0' END
                    AND regexp_replace(path,'(^|/)[^/]*$','')=dirs.folder
                  OFFSET 0) f
-             WHERE f.library_id=$3 ORDER BY length(f.path),f.path,f.id",
+             WHERE f.library_id=$3 AND NOT EXISTS (SELECT FROM libraries_config c
+                 WHERE c.library_id=$3 AND c.library_path_id IS NULL
+                   AND c.key='use_local_data' AND c.value='false')
+             ORDER BY length(f.path),f.path,f.id",
         )
         .bind(paths)
         .bind(folders)

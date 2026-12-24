@@ -1090,6 +1090,8 @@ async fn local_artwork(
          FROM unnest($1::uuid[],$2::text[],$3::text[]) dirs(root_id,lo,hi)
          JOIN library_paths root ON root.id=dirs.root_id
          JOIN libraries lib ON lib.id=root.library_id AND lib.removed_at IS NULL
+             AND NOT EXISTS (SELECT FROM libraries_config c WHERE c.library_id=lib.id
+                 AND c.library_path_id IS NULL AND c.key='use_local_data' AND c.value='false')
          CROSS JOIN LATERAL (
              SELECT library_path_id,id,path,modified_at,size_bytes FROM library_files
              WHERE library_path_id=dirs.root_id AND status='ok' AND class='artwork'

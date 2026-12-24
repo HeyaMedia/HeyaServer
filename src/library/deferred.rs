@@ -260,6 +260,17 @@ pub(super) async fn sidecars(
     conn: &mut PgConnection,
     primary_ids: &[Uuid],
 ) -> Result<parse::Sidecars> {
+    let ignored: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM library_files f JOIN libraries_config c ON c.library_id=f.library_id
+         AND c.library_path_id IS NULL AND c.key='use_local_data' AND c.value='false'
+         WHERE f.id=$1)",
+    )
+    .bind(primary_ids.first())
+    .fetch_one(&mut *conn)
+    .await?;
+    if ignored {
+        return Ok(Default::default());
+    }
     let assets: HashMap<_, _> = facts::associations(conn, primary_ids)
         .await?
         .into_iter()
