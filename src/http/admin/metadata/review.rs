@@ -56,8 +56,12 @@ pub(super) struct Candidate {
     pub runtime_minutes: Option<i32>,
     /// Songs of the album here, for an album.
     pub songs_here: Option<i64>,
-    /// Songs of the candidate, where a stored record says.
+    /// Songs of the candidate, where stored data says. For a release group it
+    /// is the fewest songs of its editions.
     pub songs_there: Option<i32>,
+    /// The most songs of those editions, when they differ: the candidate has
+    /// from `songs_there` to this many.
+    pub songs_there_to: Option<i32>,
     /// Year of the files or folder, for an album.
     pub year_here: Option<i32>,
     /// Year of the candidate, for an album.
@@ -289,7 +293,10 @@ fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
                 runtime_minutes: minutes,
                 // The list adds what only its own rows know.
                 songs_here: None,
-                songs_there: details.as_ref().and_then(|d| d.songs),
+                songs_there: details.as_ref().and_then(|d| d.songs).or(hit.songs_min),
+                songs_there_to: hit.songs_max.filter(|most| {
+                    details.as_ref().and_then(|d| d.songs).is_none() && hit.songs_min != Some(*most)
+                }),
                 year_here: wanted.year.filter(|_| wanted.kind == "album"),
                 year_there: judged.year.filter(|_| wanted.kind == "album"),
                 sure: judged.title
@@ -472,9 +479,11 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
                     }
                     candidate.songs_here = songs.get(&row.id).copied();
                     let known = candidate.provider_id.map(|record| (row.id, record));
-                    candidate.songs_there = candidate
-                        .songs_there
-                        .or_else(|| known.and_then(|key| editions.get(&key).copied()));
+                    // The edition it was matched to says more than the range.
+                    if let Some(songs) = known.and_then(|key| editions.get(&key).copied()) {
+                        candidate.songs_there = Some(songs);
+                        candidate.songs_there_to = None;
+                    }
                 }
                 if let Some(first) = list.first() {
                     row.proposed = Some(first.title.clone());

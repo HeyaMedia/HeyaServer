@@ -205,6 +205,15 @@ pub struct Hit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "server", sqlx(default))]
     pub duration_ms: Option<i64>,
+    /// The smallest number of songs of an official edition of a release
+    /// group, or of any edition when none is official. Lookup candidates only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(skip))]
+    pub songs_min: Option<i32>,
+    /// The largest number of songs of the same editions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", sqlx(skip))]
+    pub songs_max: Option<i32>,
     /// The title or an alias equals the query.
     #[doc(hidden)]
     #[serde(skip)]
