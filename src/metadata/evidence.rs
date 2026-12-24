@@ -3,7 +3,8 @@ mod attached;
 use super::writer::{NFO_ORDINAL, clean};
 pub(crate) use attached::performer;
 use heya_metadata_client::api::{
-    BookDetails, BookFormat, BookIdentifiers, Claims, Detail, Discovery, Hints, Hit,
+    ALBUM_TRACKS, BookDetails, BookFormat, BookIdentifiers, Claims, Detail, Discovery, Hints, Hit,
+    StoreClue,
 };
 use sqlx::PgConnection;
 use unicode_normalization::UnicodeNormalization;
@@ -98,6 +99,85 @@ pub(super) async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Re
 /// "bbbbbbbb-bbbb-bbbb-bbbb-bbbbb5965558" for a Deezer album.
 fn issued(id: &str) -> bool {
     Uuid::parse_str(id.trim()).is_ok_and(|id| (1..=8).contains(&id.get_version_num()))
+}
+
+/// The number in such an ID: the whole of it is one letter but for the digits
+/// at its end. An album carries "b" or, for its release, "d", and a song "e".
+fn store_number(value: &str, letter: char) -> Option<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    let start = [8, 4, 4, 4]
+        .map(|n| letter.to_string().repeat(n) + "-")
+        .concat();
+    let digits = value.strip_prefix(&start)?.trim_start_matches(letter);
+    (value.len() == 36 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())?
+        .filter(|n| *n > 0)
+}
+
+/// What the metadata service may check a store's records with: the lengths of
+/// an album's songs and the store number in the tags. Only an unmatched album
+/// or song sends them, so a matched one is never asked about again.
+async fn store_hints(
+    conn: &mut PgConnection,
+    id: Uuid,
+    kind: &str,
+    ids: &Claims,
+    hints: &mut Hints,
+) -> sqlx::Result<()> {
+    if !matches!(kind, "release_group" | "recording") {
+        return Ok(());
+    }
+    let matched: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entity_metadata WHERE entity_id=$1
+           AND (match_state='ready' OR provider_entity_key IS NOT NULL))",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if matched {
+        return Ok(());
+    }
+    let album = kind == "release_group";
+    if album {
+        let lengths: Vec<Option<i64>> = sqlx::query_scalar(
+            "SELECT duration_ms FROM entities WHERE parent_id=$1 AND kind='track' AND available",
+        )
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
+        if lengths.len() <= ALBUM_TRACKS {
+            hints.track_seconds = lengths
+                .into_iter()
+                .flatten()
+                .filter_map(|ms| u32::try_from((ms + 500) / 1000).ok())
+                .filter(|seconds| *seconds > 0)
+                .collect();
+        }
+    }
+    // With another ID, no store is searched.
+    let measured = if album {
+        !hints.track_seconds.is_empty()
+    } else {
+        hints.duration_ms.is_some()
+    };
+    if !ids.is_empty() || !measured {
+        return Ok(());
+    }
+    let tags = local_details(conn, id).await?;
+    let number = |key: &str, letter| tags.get(key).and_then(|v| store_number(v, letter));
+    let found = if album {
+        match (
+            number("musicbrainz", 'b'),
+            number("musicbrainz_release", 'd'),
+        ) {
+            (Some(a), Some(b)) if a != b => None,
+            (a, b) => a.or(b),
+        }
+    } else {
+        number("musicbrainz", 'e')
+    };
+    hints.clue = found.map(|deezer| StoreClue { deezer });
+    Ok(())
 }
 
 /// Whether a folder or tag means a compilation of several artists.
@@ -535,6 +615,7 @@ pub(super) async fn load(
         .await?;
         hints.track_count = i32::try_from(tracks).ok().filter(|n| *n > 0);
     }
+    store_hints(conn, id, kind, &ids, &mut hints).await?;
     if matches!(kind, "book" | "audiobook") {
         let people: Vec<(String,String)> = sqlx::query_as(
             "SELECT c.role,p.name FROM credits c JOIN people p ON p.id=c.person_id
