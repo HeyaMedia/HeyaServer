@@ -591,6 +591,7 @@ async fn people(
     let pattern = pattern(query.q.as_deref())?;
     let (limit, offset) = page(query.limit, query.offset);
     let by_tracks = query.sort.unwrap_or_default() == MusicPeopleSort::Tracks;
+    let asked = query.q.as_deref().unwrap_or_default().trim().to_owned();
     // The single row of `count` keeps the total for a page past the end.
     let rows: Vec<PersonRow> = sqlx::query_as(
         "WITH found AS MATERIALIZED (
@@ -604,16 +605,24 @@ async fn people(
             JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
             WHERE p.role=$2 AND ($3='' OR p.spellings ILIKE $3 ESCAPE '!')
             GROUP BY p.key),
+        -- A search by tracks puts those who fit first: the words as whole words
+        -- of the name, then as the start of one, then the rest.
+        ranked AS (
+            SELECT found.*,CASE WHEN NOT $4 OR $7='' THEN 0
+                WHEN strpos(' '||heya_search_fold(name)||' ',' '||heya_search_fold($7)||' ')>0 THEN 0
+                WHEN strpos(' '||heya_search_fold(name),' '||heya_search_fold($7))>0 THEN 1
+                ELSE 2 END AS fit
+            FROM found),
         page AS (
-            SELECT * FROM found
-            ORDER BY CASE WHEN $4 THEN tracks END DESC,lower(name),key LIMIT $5 OFFSET $6)
+            SELECT * FROM ranked
+            ORDER BY fit,CASE WHEN $4 THEN tracks END DESC,lower(name),key LIMIT $5 OFFSET $6)
         SELECT count.total,page.key,page.name,page.mbid,a.id AS artist_id,page.tracks,page.albums
         FROM (SELECT count(*) AS total FROM found) count
         LEFT JOIN page ON true
         LEFT JOIN entities a ON a.id=page.artist_id AND a.available AND a.library_id IN (
             SELECT g.library_id FROM library_access g JOIN libraries l ON l.id=g.library_id
             WHERE g.account_id=$1 AND l.removed_at IS NULL)
-        ORDER BY CASE WHEN $4 THEN page.tracks END DESC,lower(page.name),page.key",
+        ORDER BY page.fit,CASE WHEN $4 THEN page.tracks END DESC,lower(page.name),page.key",
     )
     .bind(session.user)
     .bind(wanted)
@@ -621,6 +630,7 @@ async fn people(
     .bind(by_tracks)
     .bind(limit)
     .bind(offset)
+    .bind(asked)
     .fetch_all(&pool)
     .await?;
     let total = rows.first().map_or(0, |row| row.total);
