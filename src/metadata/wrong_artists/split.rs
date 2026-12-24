@@ -542,9 +542,9 @@ async fn matched(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Held>
     let narrow = only.map_or("", |_| " AND e.id=ANY($1)");
     let sql = artists(
         "a.id AS album,a.title,a.display_title AS shown,am.provider_entity_key AS record,
-         EXISTS (SELECT FROM entities t JOIN entity_files x ON x.entity_id=t.id
-             JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
-             WHERE t.parent_id=a.id) AS chosen",
+         a.id IN (SELECT t.parent_id FROM library_files_details d
+             JOIN entity_files x ON x.file_id=d.file_id JOIN entities t ON t.id=x.entity_id
+             WHERE d.key='assigned' AND t.parent_id IS NOT NULL) AS chosen",
         &format!(
             "JOIN entities a ON a.parent_id=e.id AND a.kind='album' AND a.available
              JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
