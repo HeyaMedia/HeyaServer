@@ -6,7 +6,8 @@ use std::collections::HashSet;
 
 /// Whether every file has its own song on this release, by title and by length.
 /// A version such as "(Extended Mix)" is part of the title, and a song without
-/// a length on either side proves nothing.
+/// a length on either side proves nothing. A single song proves less, so its
+/// length has to be closer.
 pub(crate) fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]) -> bool {
     let mut used = HashSet::new();
     !ours.is_empty()
@@ -20,7 +21,10 @@ pub(crate) fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]
                 .enumerate()
                 .filter(|(at, song)| !used.contains(at) && name(&song.title) == title)
                 .filter_map(|(at, song)| Some((song.duration_ms?, at)))
-                .filter(|(theirs, _)| near(length, *theirs))
+                .filter(|(theirs, _)| match ours.len() {
+                    1 => theirs.abs_diff(length) <= (length.unsigned_abs() * 3 / 100).max(3_000),
+                    _ => near(length, *theirs),
+                })
                 .min_by_key(|(theirs, _)| theirs.abs_diff(length))
                 .is_some_and(|(_, at)| used.insert(at))
         })

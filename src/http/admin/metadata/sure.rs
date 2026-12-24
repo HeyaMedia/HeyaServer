@@ -1,12 +1,15 @@
 //! Accepts, without a person, the suggestion of an album that nothing speaks
 //! against: the one candidate of the group "clear", by the same artist, of the
-//! same year, with every song on one release at its length. Each goes into
+//! same year, with every song on one release of that year at its length. Each goes into
 //! `metadata_undo` under [`BATCH`], so that the review page takes back one or
 //! all of them. What a person dismissed, chose or placed by hand stays.
 
 use std::{collections::HashMap, time::Duration};
 
-use heya_metadata_client::api::EditionSong;
+use heya_metadata_client::{
+    Client,
+    api::{EditionSong, LinkQuery},
+};
 use sqlx::postgres::PgAdvisoryLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -18,6 +21,8 @@ use crate::metadata::{checks, sure_album::on_release};
 const BATCH: Uuid = Uuid::from_u128(0x01a2_b000_0000_7000_8000_0000_5afe_0001);
 /// What was compared, with the files and the suggestion it was compared for.
 const JOB: &str = "album_sure:2";
+/// What an earlier form of the rule accepted is held against the present one.
+const AGAIN_JOB: &str = "album_sure_again:1";
 const ROUND: i64 = 20;
 const PAUSE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
@@ -29,6 +34,9 @@ pub(crate) async fn accept_sure(pool: PgPool, stop: CancellationToken) -> anyhow
     let work = async {
         let mut later: HashMap<Uuid, Instant> = HashMap::new();
         loop {
+            if let Err(error) = again(&pool).await {
+                tracing::warn!(%error, "could not look at accepted suggestions again");
+            }
             let pause = match pass(&pool, &mut later).await {
                 Ok(true) => PAUSE,
                 Ok(false) => IDLE,
@@ -134,13 +142,8 @@ async fn pass(pool: &PgPool, later: &mut HashMap<Uuid, Instant>) -> anyhow::Resu
                 .await?;
                 let releases = match hit.id {
                     Some(record) if !songs.is_empty() => {
-                        match client.editions(record, songs.len()).await {
-                            Ok(found) => found
-                                .editions
-                                .into_iter()
-                                .filter(|e| hit.kind == "release_group" || e.id == record)
-                                .map(|e| e.songs)
-                                .collect(),
+                        match releases(client, record, songs.len()).await {
+                            Ok(found) => found,
                             Err(error) => {
                                 tracing::warn!(%error, album = %id, "could not read a track list");
                                 later.insert(*id, Instant::now());
@@ -150,7 +153,13 @@ async fn pass(pool: &PgPool, later: &mut HashMap<Uuid, Instant>) -> anyhow::Resu
                     }
                     _ => Vec::new(),
                 };
-                let outcome = rule(judged.artist, wanted.year, judged.year, &songs, &releases);
+                let mut outcome = rule(judged.artist, wanted.year, judged.year, &songs, &releases);
+                if outcome == "takes"
+                    && let Some(record) = hit.id
+                    && namesake(pool, client, *id, record).await?.is_some()
+                {
+                    outcome = "namesake";
+                }
                 if outcome == "takes" {
                     let Some(choice) = hit.candidate.or(hit.id) else {
                         continue;
@@ -166,20 +175,156 @@ async fn pass(pool: &PgPool, later: &mut HashMap<Uuid, Instant>) -> anyhow::Resu
     Ok(true)
 }
 
+/// The releases of the record, or the record itself, each with its year.
+async fn releases(
+    client: &Client,
+    record: Uuid,
+    songs: usize,
+) -> anyhow::Result<Vec<(Option<i32>, Vec<EditionSong>)>> {
+    Ok(client
+        .editions(record, songs)
+        .await?
+        .editions
+        .into_iter()
+        .filter(|e| e.id == record || e.group == Some(record))
+        .map(|e| (review::year(e.date.as_deref()), e.songs))
+        .collect())
+}
+
+/// The record of the album's matched artist and those that the release names,
+/// when it is none of them: two artists of one name.
+async fn namesake(
+    pool: &PgPool,
+    client: &Client,
+    album: Uuid,
+    record: Uuid,
+) -> anyhow::Result<Option<String>> {
+    let ours: Option<Uuid> = sqlx::query_scalar(
+        "SELECT m.provider_entity_key FROM entities e
+         JOIN entity_metadata m ON m.entity_id=e.parent_id AND m.match_state='ready'
+         WHERE e.id=$1",
+    )
+    .bind(album)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(ours) = ours else {
+        return Ok(None);
+    };
+    let query = LinkQuery {
+        relation: Some("artist_credit".into()),
+        ..Default::default()
+    };
+    let theirs: Vec<Uuid> = client
+        .links(record, &query)
+        .await?
+        .links
+        .into_iter()
+        .filter_map(|link| link.entity_id)
+        .collect();
+    Ok((!theirs.is_empty() && !theirs.contains(&ours)).then(|| {
+        let theirs: Vec<_> = theirs.iter().map(Uuid::to_string).collect();
+        format!("{ours}/{}", theirs.join("+"))
+    }))
+}
+
+/// Look once at each accepted album with the present rule. A single song whose
+/// length no longer fits is taken back, and waits to be picked by hand. What
+/// else would now refuse an album is only noted.
+async fn again(pool: &PgPool) -> anyhow::Result<()> {
+    let Some(client) = unattended_client() else {
+        return Ok(());
+    };
+    let due: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT e.id,e.display_title,u.choice_key FROM metadata_undo u
+         JOIN entities e ON e.id=u.entity_id AND e.available
+         JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
+         WHERE u.batch_id=$1 AND u.entity_id=u.root_id AND u.undone_at IS NULL
+           AND NOT EXISTS (SELECT FROM background_checks b
+               WHERE b.job=$2 AND b.entity_id=e.id)
+         ORDER BY e.id LIMIT $3",
+    )
+    .bind(BATCH)
+    .bind(AGAIN_JOB)
+    .bind(ROUND)
+    .fetch_all(pool)
+    .await?;
+    for (id, title, choice) in due {
+        let Some(record) = choice.strip_prefix("select:").and_then(|c| c.parse().ok()) else {
+            continue;
+        };
+        let songs: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT title,duration_ms FROM entities
+             WHERE parent_id=$1 AND kind='track' AND available",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        let found = releases(client, record, songs.len()).await?;
+        let wanted = review::wanted_all(pool, vec![(id, "album".to_owned(), title)])
+            .await
+            .map_err(api)?;
+        let year = wanted.first().and_then(|(_, wanted)| wanted.year);
+        let holding: Vec<_> = found
+            .iter()
+            .filter(|(_, release)| on_release(&songs, release))
+            .map(|(year, _)| *year)
+            .collect();
+        let short = songs.len() == 1 && !found.is_empty() && holding.is_empty();
+        let other = namesake(pool, client, id, record).await?;
+        let years = if holding.contains(&year) {
+            String::new()
+        } else {
+            format!(" year={year:?}/{holding:?}")
+        };
+        let mut note = format!(
+            "{}{}{years}",
+            if short { "short" } else { "kept" },
+            other.map(|o| format!(" namesake={o}")).unwrap_or_default(),
+        );
+        if short {
+            let mut tx = pool.begin().await?;
+            match undo::take_back(&mut tx, BATCH, id).await.map_err(api)? {
+                None => {
+                    // Not a refusal of a person.
+                    sqlx::query(
+                        "UPDATE entity_metadata SET dismissed_fingerprint=NULL
+                         WHERE entity_id=$1 AND dismissed_fingerprint='undone'",
+                    )
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    tracing::info!(album = %id, "took back a suggestion of one song");
+                }
+                Some(reason) => note = format!("{note} not_taken_back={reason}"),
+            }
+        }
+        checks::save(pool, AGAIN_JOB, &[(id, note)], KEEP).await?;
+    }
+    Ok(())
+}
+
 /// `takes`, or what speaks against it.
 fn rule(
     artist: Option<bool>,
     ours: Option<i32>,
     theirs: Option<i32>,
     songs: &[(String, Option<i64>)],
-    releases: &[Vec<EditionSong>],
+    releases: &[(Option<i32>, Vec<EditionSong>)],
 ) -> &'static str {
+    let mut holding = releases
+        .iter()
+        .filter(|(_, release)| on_release(songs, release))
+        .peekable();
     if artist != Some(true) {
         "artist"
     } else if ours.is_none() || ours != theirs {
         "year"
-    } else if !releases.iter().any(|release| on_release(songs, release)) {
+    } else if holding.peek().is_none() {
         "songs"
+    } else if !holding.any(|(year, _)| *year == ours) {
+        "release_year"
     } else {
         "takes"
     }
@@ -233,8 +378,8 @@ mod tests {
     #[test]
     fn only_a_record_that_nothing_speaks_against() {
         let ours = files(&[("1am", 180)]);
-        let single = [release(&[("1am", 181)])];
         let year = Some(2024);
+        let single = [(year, release(&[("1am", 181)]))];
         assert_eq!(rule(Some(true), year, year, &ours, &single), "takes");
         let artist = same_artist("¥$", &["GeL".to_owned()], &[]);
         assert_eq!(rule(artist, year, year, &ours, &single), "artist");
@@ -247,7 +392,13 @@ mod tests {
         let guests = files(&[("1am (with Someone) ft. Another", 180)]);
         assert_eq!(rule(Some(true), year, year, &guests, &single), "takes");
 
-        let late = [release(&[("1am", 205)])];
+        // One song has to be closer in length than the songs of an album.
+        let close = [(year, release(&[("1am", 190)]))];
+        assert_eq!(rule(Some(true), year, year, &ours, &close), "songs");
+        let older = [(Some(2013), release(&[("1am", 181)]))];
+        assert_eq!(rule(Some(true), year, year, &ours, &older), "release_year");
+
+        let late = [(year, release(&[("1am", 205)]))];
         assert_eq!(rule(Some(true), year, year, &ours, &late), "songs");
     }
 }

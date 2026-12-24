@@ -212,7 +212,7 @@ async fn finish(tx: &mut Transaction<'_, Postgres>, batch: Uuid, root: Uuid) -> 
 
 /// Put one chosen item and what its choice changed back, all or nothing. A
 /// reason when the item stays as it is.
-async fn take_back(
+pub(super) async fn take_back(
     tx: &mut Transaction<'_, Postgres>,
     batch: Uuid,
     root: Uuid,
