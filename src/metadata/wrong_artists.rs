@@ -6,9 +6,9 @@
 //! `unmatched` an artist that only its albums can identify.
 //!
 //! The pass runs beside the metadata consumer, so matching does not wait for
-//! it. It reads the credits of an album record once, keeps them on the album as
-//! `artist_credits`, and looks at an artist again only when its albums or their
-//! matches changed.
+//! it. It keeps the credits of each record in `artist_credits`, which a
+//! publish of the record writes again, and looks at an artist again only when
+//! its albums or their matches changed.
 
 mod foreign;
 mod split;
@@ -27,8 +27,7 @@ use super::{
 use anyhow::Result;
 use futures_util::future::join_all;
 use heya_metadata_client::{Client, Error, Uuid, api::LinkQuery};
-use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, postgres::PgAdvisoryLock};
+use sqlx::{PgConnection, PgPool, postgres::PgAdvisoryLock};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
@@ -51,7 +50,6 @@ const PATIENCE: Duration = Duration::from_secs(15);
 const READS: usize = 32;
 
 /// One artist that an album record credits.
-#[derive(Serialize, Deserialize)]
 struct Credit {
     name: String,
     mbid: Option<Uuid>,
@@ -59,20 +57,83 @@ struct Credit {
     featured: bool,
 }
 
-/// The `artist_credits` detail of an album.
-#[derive(Serialize, Deserialize)]
-struct Stored<T> {
+/// Keep the credits of a record that `entity` is matched to, in place of any
+/// that are kept.
+async fn keep(
+    conn: &mut PgConnection,
+    entity: Uuid,
     record: Uuid,
-    credits: T,
+    credits: &[Credit],
+) -> sqlx::Result<()> {
+    forget(conn, record).await?;
+    // The item can be gone since the record was read.
+    let kept = sqlx::query(
+        "INSERT INTO artist_credit_reads(record,entity_id)
+         SELECT $1,id FROM entities WHERE id=$2
+         ON CONFLICT(record) DO NOTHING",
+    )
+    .bind(record)
+    .bind(entity)
+    .execute(&mut *conn)
+    .await?;
+    if kept.rows_affected() == 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO artist_credits(record,position,artist_record,name,mbid,featured)
+         SELECT $1,n-1,c.artist_record,c.name,c.mbid,c.featured
+         FROM unnest($2::uuid[],$3::text[],$4::uuid[],$5::boolean[])
+             WITH ORDINALITY c(artist_record,name,mbid,featured,n)",
+    )
+    .bind(record)
+    .bind(credits.iter().map(|c| c.record).collect::<Vec<_>>())
+    .bind(credits.iter().map(|c| c.name.as_str()).collect::<Vec<_>>())
+    .bind(credits.iter().map(|c| c.mbid).collect::<Vec<_>>())
+    .bind(credits.iter().map(|c| c.featured).collect::<Vec<_>>())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn forget(conn: &mut PgConnection, record: Uuid) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM artist_credit_reads WHERE record=$1")
+        .bind(record)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The credits of a record that is published now.
+pub(super) struct Published {
+    record: Uuid,
+    /// None when they could not be read, so that they are read later.
+    credits: Option<Vec<Credit>>,
+}
+
+/// Read the credits of a record before it is written, outside the transaction.
+pub(super) async fn published(client: &Client, record: Uuid) -> Published {
+    let read = tokio::time::timeout(PATIENCE, read(client, record)).await;
+    Published {
+        record,
+        credits: read.ok().and_then(Result::ok),
+    }
+}
+
+impl Published {
+    pub(super) async fn write(&self, conn: &mut PgConnection, entity: Uuid) -> sqlx::Result<()> {
+        match &self.credits {
+            Some(credits) => keep(conn, entity, self.record, credits).await,
+            None => forget(conn, self.record).await,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Fill {
     next: Option<Instant>,
-    /// The credits of each album record, read once.
+    /// The credits of the records that this run looks at, from
+    /// `artist_credits`.
     credits: HashMap<Uuid, Vec<Credit>>,
-    /// The kept credits are read.
-    loaded: bool,
     /// A read failed in this run.
     down: bool,
     /// What an artist looked like when a check last found nothing to do, by
@@ -156,6 +217,36 @@ impl Fill {
         self.settled.get(&(check, artist)) == Some(&stamp)
     }
 
+    /// Take the kept credits of these records.
+    async fn load_credits(&mut self, pool: &PgPool, records: &[Uuid]) -> sqlx::Result<()> {
+        let rows: Vec<(
+            Uuid,
+            Option<String>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<bool>,
+        )> = sqlx::query_as(
+            "SELECT r.record,c.name,c.mbid,c.artist_record,c.featured
+                 FROM artist_credit_reads r LEFT JOIN artist_credits c ON c.record=r.record
+                 WHERE r.record=ANY($1) ORDER BY r.record,c.position",
+        )
+        .bind(records)
+        .fetch_all(pool)
+        .await?;
+        for (record, name, mbid, artist, featured) in rows {
+            let credits = self.credits.entry(record).or_default();
+            if let (Some(name), Some(featured)) = (name, featured) {
+                credits.push(Credit {
+                    name,
+                    mbid,
+                    record: artist,
+                    featured,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Read the credits of these album records that are not known. False when
     /// some are still missing, at the deadline or after a failed read.
     async fn read_credits(
@@ -165,18 +256,13 @@ impl Fill {
         records: &[Uuid],
         until: Instant,
     ) -> Result<bool> {
-        if !self.loaded {
-            let kept: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT value FROM entities_details WHERE key='artist_credits'",
-            )
-            .fetch_all(pool)
-            .await?;
-            self.credits.extend(
-                kept.iter()
-                    .filter_map(|value| serde_json::from_str::<Stored<Vec<Credit>>>(value).ok())
-                    .map(|kept| (kept.record, kept.credits)),
-            );
-            self.loaded = true;
+        let unknown: Vec<Uuid> = records
+            .iter()
+            .filter(|record| !self.credits.contains_key(record))
+            .copied()
+            .collect();
+        if !unknown.is_empty() {
+            self.load_credits(pool, &unknown).await?;
         }
         // In the order of the caller, which puts what it can settle first.
         let mut listed = HashSet::new();
@@ -198,22 +284,19 @@ impl Fill {
             for (record, credits) in found {
                 match credits {
                     Ok(Ok(credits)) => {
-                        let kept = serde_json::to_string(&Stored {
-                            record,
-                            credits: &credits,
-                        })?;
-                        sqlx::query(
-                            "INSERT INTO entities_details AS d(entity_id,key,ordinal,value)
-                             SELECT m.entity_id,'artist_credits',0,$2 FROM entity_metadata m
+                        let entity: Option<Uuid> = sqlx::query_scalar(
+                            "SELECT m.entity_id FROM entity_metadata m
                              JOIN entities e ON e.id=m.entity_id AND e.kind IN ('album','track')
-                             WHERE m.provider_entity_key=$1
-                             ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value
-                             WHERE d.value<>excluded.value",
+                             WHERE m.provider_entity_key=$1 LIMIT 1",
                         )
                         .bind(record)
-                        .bind(kept)
-                        .execute(pool)
+                        .fetch_optional(pool)
                         .await?;
+                        if let Some(entity) = entity {
+                            let mut tx = pool.begin().await?;
+                            keep(&mut tx, entity, record, &credits).await?;
+                            tx.commit().await?;
+                        }
                         self.credits.insert(record, credits);
                     }
                     // The service can be restarting or busy.
@@ -364,6 +447,7 @@ pub(super) async fn pass(
     };
     state.next = Some(now + PAUSE);
     state.down = false;
+    state.credits.clear();
     state.load(pool).await?;
     // Each check has its own time, so a long one cannot starve the others.
     let until = || Instant::now() + BUDGET;

@@ -1260,6 +1260,13 @@ async fn publish(
     if job.document_key.is_none() && job.review_choice_key.is_none() && children.tracks_differ() {
         return super::items::reject_unproven(pool, job).await;
     }
+    // Albums and songs keep whom their record credits.
+    let credited = match evidence::detail_kind(&record.detail) {
+        "release" | "release_group" | "recording" => {
+            Some(super::wrong_artists::published(client, record.id).await)
+        }
+        _ => None,
+    };
     let mut doc = serde_json::to_value(&edition)?;
     doc["etag"] = Value::String(etag.to_owned());
     doc["display_links"] = display.clone();
@@ -1282,6 +1289,9 @@ async fn publish(
         unmark(&mut tx, job.id).await?;
     }
     writer::apply(&mut tx, job.id, record, artwork, &links).await?;
+    if let Some(credited) = &credited {
+        credited.write(&mut tx, job.id).await?;
+    }
     credits::apply(&mut tx, job.id, record, &display).await?;
     collections::apply(&mut tx, job.id, &display, &record.language).await?;
     sqlx::query("UPDATE entity_metadata SET provider_entity_key=$2,document_key=$3,

@@ -578,32 +578,44 @@ fn entry_stamp(entry: &[Held]) -> u64 {
     )
 }
 
-/// Every title that a library holds from each credited artist. None until the
-/// credits of all its matched albums are read.
-type Made = HashMap<(Uuid, Uuid), BTreeSet<String>>;
+/// The records of matched albums whose credits are not read, with their
+/// libraries.
+async fn without_credits(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    let sql = artists(
+        "am.provider_entity_key AS record",
+        "JOIN entities a ON a.parent_id=e.id AND a.kind='album' AND a.available
+         JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
+           AND am.provider_entity_key IS NOT NULL
+         WHERE l.kind='music' AND NOT EXISTS (SELECT FROM artist_credit_reads r
+             WHERE r.record=am.provider_entity_key)",
+    );
+    let sql = format!("SELECT DISTINCT library,record FROM ({sql}) unread");
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await
+}
 
-async fn titles_made(
-    pool: &PgPool,
-    client: &Client,
-    state: &mut Fill,
-    until: Instant,
-) -> Result<Option<Made>> {
-    let all = matched(pool, None).await?;
-    let records: Vec<Uuid> = all.iter().map(|album| album.record).collect();
-    if !state.read_credits(pool, client, &records, until).await? {
-        return Ok(None);
-    }
-    let mut made = Made::new();
-    for album in &all {
-        for credit in state.credits[&album.record].iter().filter(|c| !c.featured) {
-            if let Some(record) = credit.record {
-                made.entry((album.library, record))
-                    .or_default()
-                    .insert(title(&album.title));
-            }
-        }
-    }
-    Ok(Some(made))
+/// Every title of the matched albums in a library that credit this artist, as
+/// they are now.
+async fn titles_held(pool: &PgPool, library: Uuid, artist: Uuid) -> sqlx::Result<BTreeSet<String>> {
+    let titles: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT al.title FROM artist_credits c
+         JOIN entity_metadata m ON m.provider_entity_key=c.record AND m.match_state='ready'
+         JOIN entities al ON al.id=m.entity_id AND al.kind='album' AND al.available
+             AND al.library_id=$1
+         JOIN entities a ON a.id=al.parent_id AND a.kind='artist' AND a.available
+         JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
+             AND am.provider_entity_key IS NOT NULL AND am.review_choice_key IS NULL
+             AND am.dismissed_fingerprint IS NULL
+         WHERE c.artist_record=$2 AND NOT c.featured AND EXISTS (SELECT FROM entities_details b
+             WHERE b.entity_id=a.id AND b.key='musicbrainz' AND b.ordinal>=$3)",
+    )
+    .bind(library)
+    .bind(artist)
+    .bind(PROVIDER_ORDINAL)
+    .fetch_all(pool)
+    .await?;
+    Ok(titles.iter().map(|held| title(held)).collect())
 }
 
 /// Give the albums of a second artist their own entry. One entry in a pass.
@@ -631,27 +643,27 @@ async fn albums(
         return Ok(());
     }
     // A library whose credits are all read is checked; the others wait.
-    let mut libraries: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
-    for album in &held {
-        libraries
-            .entry(album.library)
-            .or_default()
-            .push(album.record);
+    let mut unread: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+    for (library, record) in without_credits(pool).await? {
+        unread.entry(library).or_default().push(record);
     }
-    let mut ready = HashSet::new();
-    for (library, records) in libraries {
-        if state.read_credits(pool, client, &records, until).await? {
-            ready.insert(library);
-        } else {
-            // The first read after a start is long. Go on soon.
+    let mut waiting = HashSet::new();
+    for (library, records) in unread {
+        if !state.read_credits(pool, client, &records, until).await? {
+            waiting.insert(library);
+            // The first read of a library is long. Go on soon.
             state.next = Some(Instant::now() + SOON);
         }
     }
     let held: Vec<Held> = held
         .into_iter()
-        .filter(|album| ready.contains(&album.library))
+        .filter(|album| changed.contains(&album.artist) && !waiting.contains(&album.library))
         .collect();
-    let mut made = None;
+    let records: Vec<Uuid> = held.iter().map(|album| album.record).collect();
+    if !state.read_credits(pool, client, &records, until).await? {
+        state.next = Some(Instant::now() + SOON);
+        return Ok(());
+    }
     let started = Instant::now();
     let mut entries: Vec<_> = held.chunk_by(|a, b| a.artist == b.artist).collect();
     entries.sort_by_key(|entry| state.tried.get(&entry[0].artist).copied());
@@ -695,15 +707,6 @@ async fn albums(
             state.next = Some(Instant::now() + SOON);
             break;
         }
-        // The titles are of all albums, also of artists that are not read this
-        // time. Read them once an entry needs them.
-        if made.is_none() {
-            made = titles_made(pool, client, state, until).await?;
-        }
-        let Some(made) = &made else {
-            state.next = Some(Instant::now() + SOON);
-            break;
-        };
         // An entry without an answer yet does not hold up the others.
         state.tried.insert(artist.artist, Instant::now() + PAUSE);
         let mut reader = Reader {
@@ -734,8 +737,7 @@ async fn albums(
             let owner = match asked.get(&record) {
                 Some(owner) => owner.clone(),
                 None => {
-                    let none = BTreeSet::new();
-                    let titles = made.get(&(album.library, record)).unwrap_or(&none);
+                    let titles = &titles_held(pool, album.library, record).await?;
                     let found = reader.owner(&artist.name, &bound, &credited, printed_id, titles);
                     let Some(owner) = found.await else {
                         continue;

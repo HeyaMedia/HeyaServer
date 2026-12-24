@@ -5,7 +5,7 @@
 //! accents, punctuation and a "the" in front, so two
 //! records, a joint credit or another name leave the artist for review.
 
-use super::{Check, Fill, RETRY, split, stamp};
+use super::{Check, Fill, RETRY, forget, split, stamp};
 use crate::metadata::{
     hierarchy,
     kept::{self, Kept},
@@ -217,6 +217,7 @@ pub(super) async fn pass(
                         credits.iter().any(|credit| credit.record == Some(target))
                     }) {
                         state.credits.remove(record);
+                        forget(&mut *pool.acquire().await?, *record).await?;
                     }
                 }
                 state.next = Some(Instant::now() + split::SOON);
