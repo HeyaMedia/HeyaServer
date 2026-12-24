@@ -470,12 +470,19 @@ impl Page {
             Some("new") => {
                 let kinds = ["movie", "tv", "anime"];
                 self.shelves
-                    .extend(home::newest(pool, libs, &kinds, copies.hidden(), 0, 16).await?);
+                    // Enough for five banner titles with a backdrop.
+                    .extend(home::newest(pool, libs, &kinds, copies.hidden(), 0, 8).await?);
                 self.put("playable", Vec::new());
             }
             _ => {
                 self.home_continuing(pool, user, libs).await?;
-                self.home_playable(pool, libs).await?;
+                // Rated titles only fill a banner that progress cannot, and
+                // reading them costs more than the rest of it.
+                if self.shelves["continuing"].len() < 12 {
+                    self.home_playable(pool, libs).await?;
+                } else {
+                    self.put("playable", Vec::new());
+                }
             }
         }
         Ok(())
