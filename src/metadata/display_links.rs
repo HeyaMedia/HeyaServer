@@ -33,10 +33,10 @@ pub async fn display_links(pool: &PgPool, item: Uuid) -> sqlx::Result<(Value, Va
     let Some(fields) = value.as_object_mut() else {
         return Ok((json!({}), Value::Null));
     };
-    Ok((
-        fields.remove("display_links").unwrap_or_else(|| json!({})),
-        fields.remove("record").unwrap_or_default(),
-    ))
+    let mut links = fields.remove("display_links").unwrap_or_else(|| json!({}));
+    // Saved links keep the provider's addresses. Clients get our own.
+    crate::http::item_pictures(item, &mut links);
+    Ok((links, fields.remove("record").unwrap_or_default()))
 }
 
 pub(super) async fn queue(

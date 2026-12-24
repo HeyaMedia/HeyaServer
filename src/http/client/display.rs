@@ -708,7 +708,12 @@ pub(super) async fn detail_credits(pool: &PgPool, item: &mut Item) -> sqlx::Resu
         }
         let mut row = json!({"person":credit.person_id,"name":credit.name});
         for (key, value) in [
-            ("photo", credit.photo),
+            (
+                "photo",
+                credit
+                    .photo
+                    .and_then(|source| super::artwork::person_portrait(credit.person_id, &source)),
+            ),
             ("character", credit.character),
             ("job", credit.job),
         ] {

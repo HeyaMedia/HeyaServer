@@ -1178,7 +1178,8 @@ async fn browse(
         .bind(Uuid::parse_str(person).map_err(|_| invalid())?)
         .fetch_all(&pool)
         .await?;
-        for (key, section, entries) in roles {
+        for (key, section, mut entries) in roles {
+            super::credit_portraits(&mut entries);
             if let Some(item) = page.items.iter_mut().find(|i| i.id == key) {
                 item.display.details[&section] = entries;
             }

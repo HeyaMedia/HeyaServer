@@ -194,7 +194,10 @@ pub(super) async fn catalog_links(pool: &PgPool, id: Uuid, links: &mut Value) ->
     for key in ["cast", "crew", "collection"] {
         details.remove(key);
     }
-    details.extend(rows);
+    details.extend(rows.into_iter().map(|(role, mut credits)| {
+        super::super::credit_portraits(&mut credits);
+        (role, credits)
+    }));
     let collection: Option<(String, String)> = sqlx::query_as(
         "SELECT coalesce(l.collection_key,l.id::text),l.name FROM lists l JOIN list_items m ON m.list_id=l.id
          WHERE l.type='collection' AND l.name IS NOT NULL AND m.entity_id=$1

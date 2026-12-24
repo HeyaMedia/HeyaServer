@@ -17,11 +17,14 @@ macro_rules! available_source {
 mod artwork;
 use artwork::extra_pictures;
 pub(crate) use artwork::sweep_uploads;
+pub(in crate::http) use artwork::{PictureQuery, credit_portraits, portrait};
 pub(in crate::http) use artwork::{
     PreviewQuery, cover_url, preview_url, prune_uploads, remote_poster, remote_poster_query,
     remote_poster_source, save_upload, upload_preview,
 };
-pub(crate) use artwork::{sweep as sweep_artwork, warm as warm_artwork};
+pub(crate) use artwork::{
+    item_pictures, person_portrait, sweep as sweep_artwork, warm as warm_artwork,
+};
 mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;

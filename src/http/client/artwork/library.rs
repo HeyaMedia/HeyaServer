@@ -114,6 +114,17 @@ impl Place {
         }
     }
 
+    /// A picture of no item, such as a person's portrait. Like a film in no
+    /// library, it keeps no original and the sweep leaves it alone.
+    pub(super) fn loose(id: Uuid) -> Self {
+        Self {
+            shelf: EXTERNAL,
+            levels: vec![(id.to_string(), id)],
+            stem: "portrait".to_owned(),
+            shared: false,
+        }
+    }
+
     fn owner(&self) -> Uuid {
         self.levels.last().map_or(Uuid::nil(), |(_, id)| *id)
     }
@@ -439,6 +450,7 @@ struct Found {
 /// Remove folders of deleted items and rename folders after title changes.
 /// Each run walks at most a few seconds and continues where it stopped.
 pub(crate) async fn sweep(pool: &PgPool) -> anyhow::Result<i64> {
+    super::pictures::sweep(pool).await?;
     let found =
         tokio::task::spawn_blocking(|| scan(Instant::now() + Duration::from_secs(4))).await?;
     if found.is_empty() {
@@ -466,7 +478,7 @@ fn scan(until: Instant) -> Vec<Found> {
     for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
         let path = entry.path();
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if entry.file_name() == EXTERNAL {
+            if entry.file_name() == EXTERNAL || path == super::pictures::directory() {
                 continue;
             }
             tops.extend(

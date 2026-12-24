@@ -573,6 +573,16 @@ impl Query<'_> {
         let (count, SqlJson(people)): (i64, SqlJson<Vec<PersonHit>>) =
             sql.build_query_as().fetch_one(&mut *tx).await?;
         tx.commit().await?;
+        let people = people
+            .into_iter()
+            .map(|mut hit| {
+                let id = Uuid::parse_str(&hit.id).ok();
+                hit.photo = id
+                    .zip(hit.photo)
+                    .and_then(|(id, source)| super::super::person_portrait(id, &source));
+                hit
+            })
+            .collect();
         Ok((count, people))
     }
 

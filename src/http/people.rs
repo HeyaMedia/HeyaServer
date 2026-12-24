@@ -32,8 +32,8 @@ use uuid::Uuid;
 use super::{
     ApiError, Problem,
     client::{
-        PreviewQuery, Session, hidden, protected, remote_poster, remote_poster_query,
-        remote_poster_source,
+        PictureQuery, PreviewQuery, Session, hidden, person_portrait, portrait, protected,
+        remote_poster, remote_poster_query, remote_poster_source,
     },
     openapi::{media_types, request_header, response_header},
 };
@@ -61,6 +61,26 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Library")
                     .summary("Read an actor’s or crew member’s biography and best known titles")
                     .response::<200, Json<Person>>()
+                    .response::<404, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/people/{id}/artwork/portrait",
+            get_with(picture, |op| {
+                request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
+                    .with(protected)
+                    .id("personPortrait")
+                    .tag("Library")
+                    .summary("Read a sized portrait of a credited person")
+                    .response_with::<200, Bytes, _>(|r| {
+                        response_header(r, "ETag", "Entity tag for the returned preview.")
+                            .with(|r| media_types(r, &["image/webp"]))
+                            .description("Sized WebP image")
+                    })
+                    .response_with::<304, (), _>(|r| {
+                        response_header(r, "ETag", "Entity tag for the matching preview.")
+                            .description("The preview matches If-None-Match")
+                    })
                     .response::<404, Json<Problem>>()
             }),
         )
@@ -594,7 +614,7 @@ async fn person(
         state,
         language,
         name: row.name,
-        photo: row.photo,
+        photo: row.photo.and_then(|source| person_portrait(id, &source)),
         born: date(&details.born),
         died: date(&details.died),
         known_for: details
@@ -670,6 +690,20 @@ async fn owned(pool: &PgPool, user: Uuid, titles: &[Title]) -> sqlx::Result<Vec<
                 .map(|row| row.0)
         })
         .collect())
+}
+
+async fn picture(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(PersonPath { id }): Path<PersonPath>,
+    Query(query): Query<PictureQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let row = visible(&pool, session.user, id).await?;
+    let source = row
+        .photo
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    portrait(id, &source, query, &headers).await
 }
 
 #[derive(Deserialize, JsonSchema)]

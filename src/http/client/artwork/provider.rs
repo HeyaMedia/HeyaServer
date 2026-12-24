@@ -56,8 +56,33 @@ fn allowed(url: &Url) -> bool {
                     | "cdn-images.dzcdn.net"
                     | "e-cdns-images.dzcdn.net"
                     | "coverartarchive.org"
+                    | "i.ytimg.com"
             ) || host.ends_with(".mzstatic.com")
         })
+}
+
+/// Whether the server downloads pictures from this address.
+pub(super) fn reads(source: &str) -> bool {
+    Url::parse(source).is_ok_and(|url| allowed(&url))
+}
+
+/// Download the provider's size for one width, for a picture that keeps no
+/// original.
+pub(super) async fn sized(identity: &str, role: Role, width: u32) -> Option<Original> {
+    let url = Url::parse(identity).ok()?;
+    if !allowed(&url) {
+        return None;
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    for candidate in variant(&url, width).into_iter().chain([url.clone()]) {
+        let Some(bytes) = timeout_at(deadline, fetch(candidate)).await.ok().flatten() else {
+            continue;
+        };
+        if let Some(original) = Original::new(bytes, role, width, false).await {
+            return Some(original);
+        }
+    }
+    None
 }
 
 // Cover Art Archive delivers its image bytes through the Internet Archive.

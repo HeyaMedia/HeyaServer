@@ -6,11 +6,14 @@ mod extras;
 #[macro_use]
 mod library;
 mod palette;
+mod pictures;
 mod provider;
 mod sources;
 mod upload;
 
 pub(in crate::http) use extras::extra_pictures;
+pub(in crate::http) use pictures::{PictureQuery, credit_portraits, portrait};
+pub(crate) use pictures::{item_pictures, person_portrait};
 pub(crate) use upload::sweep_uploads;
 pub(in crate::http) use upload::{prune_uploads, save_upload};
 
@@ -168,7 +171,8 @@ struct ItemQuery {
     v: Option<String>,
     /// A local extra of this movie or series, for the `still` role.
     extra: Option<Uuid>,
-    /// One picture of the backdrop list, for the `backdrop` role.
+    /// One further picture of the item, from the answer that named it, such as
+    /// a listed backdrop or a cast photo.
     pick: Option<String>,
 }
 
@@ -273,10 +277,15 @@ async fn preview(
         .await?
         .ok_or_else(hidden)?;
     let found = match query.extra {
-        None if let Some(pick) = &query.pick => match role {
-            Role::Backdrop => backdrops::read(&pool, &item, id, pick, width).await?,
-            _ => None,
-        },
+        None if let Some(pick) = &query.pick => {
+            match pictures::read(&item, id, role, pick, width).await {
+                Some(found) => Some(found),
+                None if matches!(role, Role::Backdrop) => {
+                    backdrops::read(&pool, &item, id, pick, width).await?
+                }
+                None => None,
+            }
+        }
         None => image_for(&pool, &item, id, role, width).await?,
         Some(extra) if matches!(role, Role::Still) => {
             let series = match item.kind.as_str() {

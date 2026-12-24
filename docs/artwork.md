@@ -28,6 +28,19 @@ The response contains WebP. Opaque artwork uses quality 82. Logos and images wit
 
 Send `If-None-Match` to revalidate an existing preview. A matching preview returns HTTP 304. Successful responses use `Cache-Control: private, max-age=604800`. The server adds `immutable` when `v` matches the source revision.
 
+## Pictures of providers
+
+Answers name a provider's picture with an address of this server. The request never contains the provider's address.
+
+| Picture | Address |
+| --- | --- |
+| Cast and crew of a credited person, search hits and the person page | `/v1/people/{id}/artwork/portrait?w=320&v={rev}` |
+| Other pictures in an item's details: cast, crew and similar artists from the provider, related titles, discography covers and trailer thumbnails | `/v1/items/{id}/artwork/{role}?w={width}&v={rev}&pick={rev}` |
+
+A portrait address reads the picture from the person, and needs a title of that person in a granted library. A `pick` address needs access to the item. When the server names such a picture, it writes the source to `addresses/{item id}/{rev}` in the artwork folder. The route reads that file and downloads nothing that the server did not write down.
+
+These pictures keep no original. The server downloads the provider's size nearest to the requested width and stores the preview, within the size limit. The previews of a `pick` address are in the item's folder, so `cleanup` removes them with the title. `cleanup` also removes the addresses of deleted items.
+
 ## Local extras
 
 Each entry in the `extras` of a movie, series or season has a `picture` path, or `null` while the server has no picture. The path is the `still` route of the movie or series with `extra={file_id}`. Access follows the library grant of that item.
