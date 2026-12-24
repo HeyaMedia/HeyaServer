@@ -260,7 +260,11 @@ impl Page {
                      JOIN entities b ON b.id=m.entity_id
                      WHERE l.type='collection' AND coalesce(l.collection_key,l.id::text)=$2
                        AND b.available AND b.library_id=ANY($1){}
-                     ORDER BY m.position,b.id LIMIT 16",
+                     -- A viewing order and a hand-made list say their order. An automatic
+                     -- collection is by year: its positions are the order of arrival.
+                     ORDER BY CASE WHEN l.collection_key IS NULL
+                             OR EXISTS(SELECT FROM list_orders o WHERE o.list_id=l.id) THEN m.position END,
+                         b.year NULLS LAST,m.position,b.id LIMIT 16",
                     f.copies.age_condition("b")
                 )))
                 .bind(libs)

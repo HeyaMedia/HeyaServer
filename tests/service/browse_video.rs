@@ -27,7 +27,7 @@ async fn fixtures(db: &PgPool, films: Uuid, private: Uuid, shows: Uuid, count: i
         INSERT INTO tv_seasons(id,season_number) VALUES(md5('season')::uuid,1);
         INSERT INTO tv_episodes(id,episode_number) VALUES(md5('episode1')::uuid,1),(md5('episode2')::uuid,2);
         INSERT INTO entity_metadata(entity_id,match_state) VALUES (md5('zoo')::uuid,'no_match');
-        UPDATE entities SET release_date='1999-03-31',rating=8.7,critic_rating=73,duration_ms=8160125,uhd=true,hdr=true WHERE entity_key='matrix';
+        UPDATE entities SET release_date='1999-03-31',rating=87,critic_rating=73,duration_ms=8160125,uhd=true,hdr=true,several_files=true WHERE entity_key='matrix';
         UPDATE entities SET release_date='2001-02-04' WHERE entity_key='eclair';
         INSERT INTO entities_details(entity_id,key,ordinal,value) SELECT md5(film)::uuid,key,n,value FROM (VALUES
            ('matrix','genre',0,'Action'),('matrix','genre',1,'Science Fiction'),('matrix','country',0,'US'),('matrix','country',1,'AU'),
@@ -430,6 +430,11 @@ async fn details(
         json!([matrix])
     );
     sqlx::query("UPDATE entity_files SET part_number=2 WHERE file_id=md5('matrixother')::uuid")
+        .execute(db)
+        .await
+        .unwrap();
+    // The scanner keeps this column: two files that are two parts are no copies.
+    sqlx::query("UPDATE entities SET several_files=false WHERE id=md5('matrix')::uuid")
         .execute(db)
         .await
         .unwrap();
