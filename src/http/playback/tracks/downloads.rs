@@ -133,6 +133,7 @@ pub(super) async fn listing(
         tracks.push((
             Track {
                 commentary: false,
+                channels: None,
                 id,
                 language,
                 label: name,

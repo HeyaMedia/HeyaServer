@@ -99,6 +99,9 @@ pub(super) struct Track {
     forced: bool,
     /// Its title or flags say that it is a commentary.
     commentary: bool,
+    /// The number of channels of an audio track, when the file names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channels: Option<u32>,
     external: bool,
     selected: bool,
     /// Present for a subtitle that was downloaded from a provider.
@@ -304,8 +307,13 @@ impl Track {
             Some(coverage) if kind == "subtitle" => coverage == signs::Coverage::Partial,
             _ => flagged,
         };
-        let commentary =
-            stream["disposition"]["comment"] == 1 || title.to_lowercase().contains("commentary");
+        let commentary = stream["disposition"]["comment"] == 1
+            || title.to_lowercase().contains("commentary")
+            || title.contains("コメンタリー");
+        let channels = stream["channels"]
+            .as_u64()
+            .filter(|n| kind == "audio" && *n > 0)
+            .and_then(|n| u32::try_from(n).ok());
         let name = if language == "und" {
             format!(
                 "{} {}",
@@ -333,6 +341,7 @@ impl Track {
             codec,
             forced,
             commentary,
+            channels,
             default: stream["disposition"]["default"] == 1,
             external: false,
             selected: false,
@@ -375,6 +384,7 @@ impl ScannedSubtitle {
             default: false,
             forced: self.forced,
             commentary: false,
+            channels: None,
             external: true,
             selected: false,
             downloaded: None,
