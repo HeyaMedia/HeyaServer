@@ -347,6 +347,9 @@ pub enum Missing {
         name: String,
         /// The count that `missing list` shows.
         count: i64,
+        /// The `as_of` time that `missing list` shows. Files held later stay.
+        #[arg(long)]
+        as_of: crate::Timestamp,
     },
 }
 
@@ -360,14 +363,8 @@ async fn missing(pool: &PgPool, action: Missing) -> Result<()> {
             let library = get(pool, &name).await?;
             crate::cli::json(&held_files(pool, library.id, limit, offset).await?)
         }
-        Missing::Confirm { name, count } => {
+        Missing::Confirm { name, count, as_of } => {
             let library = get(pool, &name).await?;
-            let (total, as_of) = held_files(pool, library.id, 0, 0).await?.seen();
-            let as_of = as_of.context("no files wait for a confirmation")?;
-            ensure!(
-                total == count,
-                "the count is not {count}: run `library missing list` again"
-            );
             let by = crate::db::By::CommandLine(&library.name);
             let done = actions::confirm_missing(pool, by, library.id, as_of, count)
                 .await
@@ -376,7 +373,7 @@ async fn missing(pool: &PgPool, action: Missing) -> Result<()> {
                 Ok(done) => crate::cli::json(&done),
                 Err(Refused::Busy) => bail!("a scan of this library is running"),
                 Err(Refused::Changed) => {
-                    bail!("the list changed: run `library missing list` again")
+                    bail!("the list is not as given: run `library missing list` again")
                 }
             }
         }

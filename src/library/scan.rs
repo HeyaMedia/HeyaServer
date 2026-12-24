@@ -754,15 +754,23 @@ async fn scan_path(
     lock_library(&mut tx, library.id).await?;
     apply(&mut tx, pool, library, root.id, &plan, run.local).await?;
     // Missing files are decided on after the commit, like on network storage.
-    sqlx::query("DELETE FROM scan_missing WHERE library_path_id=$1")
-        .bind(root.id)
-        .execute(&mut *tx)
-        .await?;
+    // A file that stays missing keeps the time at which it was first found so.
+    let missing = plan.missing.iter().copied().collect::<Vec<_>>();
+    sqlx::query(
+        "DELETE FROM scan_missing
+         WHERE library_path_id=$1 AND file_id NOT IN (SELECT unnest($2::uuid[]))",
+    )
+    .bind(root.id)
+    .bind(&missing)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO scan_missing(file_id,library_path_id,job_id,reason)
-         SELECT unnest($1::uuid[]),$2,$3,'gone'",
+         SELECT unnest($1::uuid[]),$2,$3,'gone'
+         ON CONFLICT(file_id) DO UPDATE
+         SET library_path_id=excluded.library_path_id,job_id=excluded.job_id,reason=excluded.reason",
     )
-    .bind(plan.missing.iter().copied().collect::<Vec<_>>())
+    .bind(&missing)
     .bind(root.id)
     .bind(run.job.unwrap_or(0))
     .execute(&mut *tx)

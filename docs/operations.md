@@ -49,10 +49,11 @@ These commands need the database and no sign-in. Each change appears in the acti
 | `heya library scan-status` | Show the latest scan of each library. |
 | `heya library scan-stop NAME` | Cancel the waiting and running scans of one library. |
 | `heya library missing list NAME` | Show the files that wait for a confirmation. |
-| `heya library missing confirm NAME COUNT` | Mark those files missing. |
+| `heya library missing confirm NAME COUNT --as-of TIME` | Mark those files missing. |
 | `heya queues list` | Show each queue with its job counts and whether it is paused. |
 
-Use the count from `missing list`. The command reads the storage again and marks only the files that are not there.
+Use `total` and `as_of` from `missing list`. Files held after that time stay held.
+The command reads the storage again and marks only the files that are not there.
 It changes nothing when the count differs, a scan is running, or a folder does not answer.
 With more than one folder, the folders before the failed one stay confirmed.
 No command pauses or resumes a queue.

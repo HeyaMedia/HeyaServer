@@ -25,7 +25,12 @@ async fn missing_files_are_confirmed_at_the_machine_only_as_shown() {
     let folder = base.join("Films");
     let away = base.join("Away");
     fs::create_dir(&folder).unwrap();
-    for name in ["Alpha (2001).mkv", "Beta (2002).mkv", "Gamma (2003).mkv"] {
+    for name in [
+        "Alpha (2001).mkv",
+        "Beta (2002).mkv",
+        "Gamma (2003).mkv",
+        "Delta (2004).mkv",
+    ] {
         fs::write(folder.join(name), name).unwrap();
     }
     let path = folder.to_str().unwrap();
@@ -47,9 +52,32 @@ async fn missing_files_are_confirmed_at_the_machine_only_as_shown() {
     }
     assert_eq!(held["total"], 2, "{held}");
 
-    let confirm = |count: &'static str| ["library", "missing", "confirm", "films", count];
-    service.failure(&confirm("3"), "the count is not 3").await;
+    let as_of = held["as_of"].as_str().unwrap().to_owned();
+    let confirm = |count: &'static str| {
+        [
+            "library", "missing", "confirm", "films", count, "--as-of", &as_of,
+        ]
+    };
+    service
+        .failure(&confirm("3"), "the list is not as given")
+        .await;
     assert_eq!(marked(&db).await, 0);
+
+    // A file that is held after the list was made is not confirmed with it.
+    fs::remove_file(folder.join("Gamma (2003).mkv")).unwrap();
+    let mut now = Value::Null;
+    for _ in 0..4 {
+        service.cli(&scan).await;
+        now = serde_json::from_str(&service.cli(&list).await).unwrap();
+        if now["total"] == 3 {
+            break;
+        }
+    }
+    assert_eq!(now["total"], 3, "{now}");
+    // The new count does not fit the old time.
+    service
+        .failure(&confirm("3"), "the list is not as given")
+        .await;
 
     // A disk that is gone leaves no folder, or an empty mount point.
     fs::rename(&folder, &away).unwrap();
