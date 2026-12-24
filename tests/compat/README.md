@@ -15,6 +15,8 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_age.py` | Checks that a title above the age limit stays hidden in every route, also through its files and people |
 | `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |
 | `check_subtitles.py` | Checks the subtitle files beside a film |
+| `check_music.py` | Checks the Subsonic API in XML and JSON: sign-in, lists, playing, marks, playlists, lyrics and rights |
+| `check_web.py` | Checks that Heya's own pages and the apps' addresses do not get in each other's way |
 | `record.py` | Runs a separate Heya server for a client in the home network and records it |
 | `proxy.py` | Records what a client asks. It replaces passwords, tokens, names and addresses |
 
