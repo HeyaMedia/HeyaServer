@@ -917,9 +917,7 @@ pub(in crate::http) async fn embedded_subtitle(
     }
     require_ffmpeg().await?;
     let input = files::input(pool, &found.file).await?;
-    let bytes = tracks::inside(file, &found.file.stamp, track, input)
-        .await
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "conversion_failed"))?;
+    let bytes = tracks::inside(file, &found.file.stamp, track, input).await?;
     // Reading takes a while. The account may have lost the file meanwhile.
     files::open(pool, &found.file).await?;
     if source(pool, session, file).await?.file.stamp != found.file.stamp {

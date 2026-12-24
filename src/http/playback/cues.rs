@@ -27,7 +27,15 @@ pub(super) async fn read(
         return Err(hidden());
     }
     let input = files::input(pool, &live.file).await?;
-    let bytes = tracks::vtt(pool, live.account_id, live.file_id, &live.plan, &input).await?;
+    let bytes = tracks::vtt(
+        pool,
+        live.account_id,
+        live.file_id,
+        &live.file.stamp,
+        &live.plan,
+        input,
+    )
+    .await?;
     let current = load(pool, id, key).await?;
     if current.runtime.revision != live.runtime.revision {
         return Err(playback_changed());

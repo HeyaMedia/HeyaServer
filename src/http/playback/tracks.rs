@@ -844,8 +844,9 @@ pub(super) async fn vtt(
     pool: &PgPool,
     account: Uuid,
     file: Uuid,
+    stamp: &str,
     plan: &Plan,
-    input: &MediaInput,
+    input: MediaInput,
 ) -> Result<Vec<u8>> {
     if !needs_vtt(plan) {
         return Err(hidden());
@@ -853,9 +854,9 @@ pub(super) async fn vtt(
     if let Some(selection) = &plan.external_subtitle {
         return external(pool, account, file, selection, true).await;
     }
-    render::subtitle(input, plan.subtitle.ok_or_else(hidden)?)
-        .await
-        .map_err(ApiError::unavailable)
+    let track = plan.subtitle.ok_or_else(hidden)?;
+    let bytes = inside(file, stamp, track, input).await?;
+    Ok(bytes.to_vec())
 }
 
 /// A subtitle that is a file of its own, as WebVTT or as it is. A download is
@@ -931,13 +932,13 @@ pub(super) async fn inside(
     stamp: &str,
     track: u32,
     input: MediaInput,
-) -> Option<axum::body::Bytes> {
+) -> Result<axum::body::Bytes> {
     static READINGS: LazyLock<Mutex<Readings>> = LazyLock::new(Mutex::default);
     static PLACES: Semaphore = Semaphore::const_new(2);
     let run = shared(&READINGS, (file, stamp.to_owned(), track), || {
         async move {
             let _place = PLACES.acquire().await.ok()?;
-            match render::long_subtitle(&input, track).await {
+            match render::subtitle(&input, track).await {
                 Ok(bytes) => Some(bytes.into()),
                 Err(error) => {
                     tracing::warn!(%file, track, %error, "could not read a subtitle");
@@ -948,6 +949,7 @@ pub(super) async fn inside(
         .boxed()
     });
     run.await
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "conversion_failed"))
 }
 
 /// The same for a player without a session of Heya's own. `track` is the
@@ -1024,6 +1026,43 @@ mod tests {
         assert_eq!(ENDED.load(SeqCst), 2);
         drop(run(2, true));
         assert_eq!(STARTED.load(SeqCst), 3);
+    }
+
+    /// A film over a slow network takes longer than the usual 15 seconds.
+    #[tokio::test]
+    #[ignore = "takes 20 seconds"]
+    async fn a_slow_file_gives_its_subtitle() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        std::fs::write(
+            path("a.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nLast line\n",
+        )
+        .unwrap();
+        let mut film = std::process::Command::new("ffmpeg");
+        film.args(["-v", "error", "-f", "lavfi", "-i", "sine=d=60", "-i"])
+            .arg(path("a.srt"))
+            .args(["-map", "0", "-map", "1", "-c:a", "flac"])
+            .arg(path("film.mkv"));
+        assert!(film.status().unwrap().success());
+        let pipe = path("slow.mkv");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (film, target) = (std::fs::read(path("film.mkv")).unwrap(), pipe.clone());
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut target = std::fs::File::create(target).unwrap();
+            for part in film.chunks(film.len().div_ceil(20)) {
+                std::thread::sleep(Duration::from_secs(1));
+                target.write_all(part).unwrap();
+            }
+        });
+        let started = std::time::Instant::now();
+        let bytes = inside(Uuid::nil(), "1", 1, MediaInput::Path(pipe)).await;
+        assert!(started.elapsed() > Duration::from_secs(18));
+        let text = String::from_utf8(bytes.ok().unwrap().to_vec()).unwrap();
+        assert!(text.starts_with("WEBVTT") && text.contains("Last line"));
+        writer.join().unwrap();
     }
 
     #[test]
