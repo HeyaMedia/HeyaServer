@@ -414,3 +414,269 @@ async fn accepted_matches_are_taken_back() {
     worker.stop().await;
     assert_eq!(row(&db, album).await, waiting);
 }
+
+/// A metadata service that waits for a choice between releases, and then has
+/// the chosen release with three songs.
+async fn publishing_stub(receipt: Uuid, album: Uuid, songs: [Uuid; 3]) -> String {
+    let ids = json!({});
+    let edition = move |id: Uuid, title: &str, kind: &str, data: Value| {
+        json!({"revision":1,"record":{
+            "id":id,"title":title,"language":"en-US","detail":{"kind":kind,"data":data},
+            "ids":ids.clone(),"aliases":[],"genres":["pop"],"ratings":[],"artwork":[],
+            "counts":{},"evidence":{},"policy":1,"date":"2001-02-03"
+        }})
+    };
+    let mut records = vec![(
+        album,
+        edition(album, "Record (Deluxe)", "release", json!({"media":[]})),
+    )];
+    let mut links = Vec::new();
+    for (n, id) in songs.into_iter().enumerate() {
+        let title = format!("Song {}", n + 1);
+        records.push((id, edition(id, &title, "recording", json!({"isrcs":[]}))));
+        links.push(json!({"entity_id":id,"title":title,"relation":"track",
+            "target":{"kind":"recording","scheme":"fixture","value":id},
+            "medium":1,"position":n + 1,
+            "credits":[{"name":"Band","join_phrase":"","id":null}]}));
+    }
+    let records = Arc::new(records);
+    let asked = json!({"request_id":receipt,"state":"needs_selection","candidates":[{
+        "id":album,"kind":"release","title":"Record (Deluxe)","date":"2001"
+    }]});
+    let waiting = asked.clone();
+    let app = Router::new()
+        .route(
+            "/v1/lookups/{id}",
+            routing::get(move || async move { Json(waiting) }),
+        )
+        .route(
+            "/v1/exchange",
+            routing::post(move |Json(sent): Json<Value>| async move {
+                let count = |key: &str| sent[key].as_array().map_or(0, Vec::len);
+                // Only the album is known. A song or an artist that is asked
+                // for by itself is not found.
+                let found = |lookup: &Value| {
+                    let release = lookup["evidence"]["kind"]
+                        .as_str()
+                        .is_some_and(|kind| kind.starts_with("release"));
+                    let state = if release { "ready" } else { "no_match" };
+                    json!({"status":200,"result":{
+                        "request_id":Uuid::new_v4(),"state":state,
+                        "entity_id":release.then_some(album),"candidates":[]
+                    }})
+                };
+                let lookups = sent["lookups"].as_array().cloned().unwrap_or_default();
+                let ready: Vec<Value> = lookups.iter().map(found).collect();
+                Json(json!({
+                    "receipts":vec![json!({"status":200,"result":asked}); count("receipts")],
+                    "lookups":ready,
+                    // Too large for a document: each is read by itself.
+                    "records":vec![json!({"status":413}); count("records")],
+                }))
+            }),
+        )
+        .route(
+            "/v1/catalog/{id}",
+            routing::get(
+                move |axum::extract::Path(id): axum::extract::Path<Uuid>| async move {
+                    let found = records.iter().find(|r| r.0 == id).map(|r| r.1.clone());
+                    match found {
+                        Some(record) => Ok((
+                            [("etag", "\"fixture\""), ("x-heya-freshness", "fresh")],
+                            Json(record),
+                        )),
+                        None => Err(axum::http::StatusCode::NOT_FOUND),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/catalog/{id}/links",
+            routing::get(
+                move |axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
+                    let tracks = query.is_some_and(|q| q.contains("relation=track"));
+                    let rows = if tracks { links } else { Vec::new() };
+                    Json(json!({"revision":1,"links":rows,"next":null}))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+/// What a choice and its publication are about: the items with their match
+/// rows. A retry key and the mark of the undo are new, and so are the sort and
+/// search forms that publication builds.
+async fn chosen(db: &PgPool, ids: &[Uuid]) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('match',
+             to_jsonb(m)-'{lookup_retry_key,dismissed_fingerprint}'::text[],
+             'title',e.title,'shown',e.display_title,'year',e.year,'date',e.release_date,
+             'parent',e.parent_id)
+         FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE e.id=ANY($1) ORDER BY e.id",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// Wait for a publication, which takes longer than most things do.
+async fn published(db: &PgPool, ids: &[Uuid]) {
+    for _ in 0..240 {
+        let ready: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM entity_metadata WHERE entity_id=ANY($1) AND match_state='ready'",
+        )
+        .bind(ids)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if ready == ids.len() as i64 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT e.kind||' '||e.title||' '||m.match_state||' '||coalesce(m.last_error,'-')||' '||coalesce(m.review_choice_key,'-')
+         FROM entity_metadata m JOIN entities e ON e.id=m.entity_id ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    panic!("{} of them not published: {rows:?}", ids.len());
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_accepted_album_comes_back_whole() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let receipt = Uuid::new_v4();
+    let release = Uuid::new_v4();
+    let records = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let origin = publishing_stub(receipt, release, records).await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_METADATA_URL", &origin);
+    service.setting("HEYA_METADATA_TOKEN", "fixture-undo");
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap();
+    service.setting("HEYA_LIBRARY_ROOTS", folder.to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let library = api
+        .request(
+            Method::POST,
+            "/v1/admin/libraries",
+            Some(&json!({"name":"music","kind":"music",
+                "paths":[{"storage":"local","path":folder}]})),
+            201,
+        )
+        .await["id"]
+        .take();
+    let library = Uuid::parse_str(library.as_str().unwrap()).unwrap();
+    let base = format!("/v1/admin/libraries/{library}");
+    api.request(Method::PATCH, &base, Some(&json!({"enrich":true})), 204)
+        .await;
+
+    let artist = item(&db, library, "artist", None, "Band").await;
+    let album = item(&db, library, "album", Some(artist), "Record").await;
+    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+        .bind(artist)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+        .bind(album)
+        .bind(artist)
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut songs = Vec::new();
+    for n in 1..=3 {
+        let song = item(&db, library, "track", Some(album), &format!("Song {n}")).await;
+        sqlx::query("INSERT INTO music_tracks(id,disc_number,track_number) VALUES($1,1,$2)")
+            .bind(song)
+            .bind(n)
+            .execute(&db)
+            .await
+            .unwrap();
+        state(&db, song, "no_match", None).await;
+        songs.push(song);
+    }
+    state(&db, artist, "no_match", None).await;
+    state(&db, album, "needs_review", Some(receipt)).await;
+    sqlx::query("DELETE FROM river_job")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let ids = [&songs[..], &[album]].concat();
+    let before = chosen(&db, &ids).await;
+    let batch = Uuid::now_v7();
+    let answer = api
+        .request(
+            Method::POST,
+            &format!("{base}/review/select"),
+            Some(&json!({"batch":batch,"choices":[{"id":album,"choice":release}]})),
+            200,
+        )
+        .await;
+    assert_eq!(answer["results"][0]["result"], "selected", "{answer}");
+    let worker = service.start("worker").await;
+    published(&db, &ids).await;
+    worker.stop().await;
+    let report = api
+        .request(
+            Method::POST,
+            &format!("{base}/review/undo"),
+            Some(&json!({"undo":batch})),
+            200,
+        )
+        .await;
+    assert_eq!(report["restored"], json!([album]), "{report}");
+    assert_eq!(chosen(&db, &ids).await, before);
+
+    // A year that a person typed after accepting stays, and so does the match.
+    let batch = Uuid::now_v7();
+    api.request(
+        Method::POST,
+        &format!("{base}/review/select"),
+        Some(&json!({"batch":batch,"choices":[{"id":album,"choice":release}]})),
+        200,
+    )
+    .await;
+    let worker = service.start("worker").await;
+    published(&db, &[album]).await;
+    worker.stop().await;
+    let edit = format!("/v1/admin/metadata/{album}/review");
+    let version = api.request(Method::GET, &edit, None, 200).await["version"].take();
+    api.request(
+        Method::POST,
+        &edit,
+        Some(&json!({"library_id":library,"version":version,"action":"edit_year","value":"1999"})),
+        204,
+    )
+    .await;
+    let report = api
+        .request(
+            Method::POST,
+            &format!("{base}/review/undo"),
+            Some(&json!({"undo":batch})),
+            200,
+        )
+        .await;
+    assert_eq!(report["kept"][0]["reason"], "edited_since", "{report}");
+    let year: i32 = sqlx::query_scalar("SELECT year FROM entities WHERE id=$1")
+        .bind(album)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(year, 1999);
+}

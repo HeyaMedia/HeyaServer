@@ -62,13 +62,14 @@ pub(super) async fn remember(
          INSERT INTO metadata_undo AS u (batch_id,root_id,entity_id,account_id,choice_key,had_row,
              match_state,provider_entity_key,language,refreshed_at,attempts,next_retry_at,
              last_error,review_choice_key,dismissed_fingerprint,document_key,lookup_request_key,
-             refresh_request_key,evidence_fingerprint,review_group,review_group_key)
+             refresh_request_key,evidence_fingerprint,review_group,review_group_key,no_year)
          SELECT $1,$3,ids.id,$2,$4,m.entity_id IS NOT NULL,
              m.match_state,m.provider_entity_key,m.language,m.refreshed_at,m.attempts,m.next_retry_at,
              m.last_error,m.review_choice_key,m.dismissed_fingerprint,m.document_key,
              m.lookup_request_key,m.refresh_request_key,m.evidence_fingerprint,m.review_group,
-             m.review_group_key
-         FROM ids LEFT JOIN entity_metadata m ON m.entity_id=ids.id
+             m.review_group_key,e.year IS NULL
+         FROM ids JOIN entities e ON e.id=ids.id
+         LEFT JOIN entity_metadata m ON m.entity_id=ids.id
          WHERE ids.id=$3 OR m.match_state IS DISTINCT FROM 'ready'
          ON CONFLICT (batch_id,root_id,entity_id) DO UPDATE SET
              accepted_at=now(),undone_at=NULL,choice_key=excluded.choice_key,
@@ -81,7 +82,8 @@ pub(super) async fn remember(
              document_key=excluded.document_key,lookup_request_key=excluded.lookup_request_key,
              refresh_request_key=excluded.refresh_request_key,
              evidence_fingerprint=excluded.evidence_fingerprint,
-             review_group=excluded.review_group,review_group_key=excluded.review_group_key
+             review_group=excluded.review_group,review_group_key=excluded.review_group_key,
+             no_year=excluded.no_year
          WHERE u.undone_at IS NOT NULL",
     )
     .bind(batch)
@@ -272,7 +274,9 @@ pub(super) async fn take_back(
         .execute(&mut **tx)
         .await?;
     // What the publication bound along with the item: a row that was not
-    // matched before, is matched now, and had no choice or lookup of its own.
+    // matched before, is matched now, and had no choice of its own and, unless
+    // it is below the item, no lookup either. A song of an album is often asked
+    // for by itself while the album is published.
     // An artist keeps its match while another album of theirs has one.
     let bound: Vec<(Uuid, bool)> = sqlx::query_as(
         "SELECT u.entity_id,u.had_row
@@ -281,7 +285,7 @@ pub(super) async fn take_back(
          WHERE u.batch_id=$1 AND u.root_id=$2 AND u.entity_id<>$2 AND u.undone_at IS NULL
            AND u.match_state IS DISTINCT FROM 'ready' AND m.match_state='ready'
            AND m.review_choice_key IS NULL
-           AND m.lookup_request_key IS NOT DISTINCT FROM u.lookup_request_key
+           AND (e.parent_id=$2 OR m.lookup_request_key IS NOT DISTINCT FROM u.lookup_request_key)
            AND NOT (e.kind='artist' AND EXISTS (SELECT FROM music_albums a
                JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
                WHERE a.primary_artist_id=e.id AND a.id<>$2))
@@ -299,14 +303,13 @@ pub(super) async fn take_back(
         crate::metadata::clear_match(tx, id)
             .await
             .map_err(ApiError::unavailable)?;
-        if had_row {
-            restore(tx, batch, root, id).await?;
-        } else {
+        if !had_row {
             sqlx::query("DELETE FROM entity_metadata WHERE entity_id=$1")
                 .bind(id)
                 .execute(&mut **tx)
                 .await?;
         }
+        restore(tx, batch, root, id).await?;
     }
     finish(tx, batch, root).await?;
     Ok(None)
@@ -333,7 +336,8 @@ async fn edited(
     .await?)
 }
 
-/// Write the stored row back. The new retry key and the new row version keep a
+/// Write the stored row back, and take out a year that the item did not have.
+/// The new retry key and the new row version keep a
 /// lookup that is under way from publishing.
 async fn restore(
     tx: &mut Transaction<'_, Postgres>,
@@ -358,6 +362,16 @@ async fn restore(
     .bind(root)
     .bind(id)
     .bind(Uuid::now_v7())
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE entities e SET year=NULL,changed_at=now() FROM metadata_undo u
+         WHERE u.batch_id=$1 AND u.root_id=$2 AND u.entity_id=$3 AND u.no_year
+           AND e.id=$3 AND e.year IS NOT NULL",
+    )
+    .bind(batch)
+    .bind(root)
+    .bind(id)
     .execute(&mut **tx)
     .await?;
     Ok(())
