@@ -15,12 +15,19 @@ type Tx<'a> = Transaction<'a, Postgres>;
 /// its last record. A redirect of something else than a person does nothing,
 /// and so does one that was applied before.
 pub(super) async fn redirected(tx: &mut Tx<'_>, changes: &[Change]) -> sqlx::Result<()> {
+    let started = std::time::Instant::now();
+    let mut redirects = 0;
     for event in changes {
         if event.action == "redirect"
             && let Some(target) = event.target
         {
             join(tx, event.entity_id, target).await?;
+            redirects += 1;
         }
+    }
+    if redirects > 0 {
+        let ms = started.elapsed().as_millis() as u64;
+        tracing::info!(redirects, ms, "followed redirects of people");
     }
     Ok(())
 }
