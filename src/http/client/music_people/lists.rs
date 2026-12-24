@@ -104,7 +104,12 @@ const FILL: &str = "music_credits_fill";
 const ROUND: i64 = 2_000;
 const SLICE: i64 = 5_000;
 const EVERY: Duration = Duration::from_secs(60);
-const BACKLOG: Duration = Duration::from_secs(3);
+const BACKLOG: Duration = Duration::from_secs(20);
+/// Off until the rounds are shown to hold no lock for long. The read of
+/// everything keeps the page.
+const ROUNDS: bool = false;
+/// More names than this are counted by the read of everything.
+const MANY: usize = 40_000;
 
 /// Someone changed the library by hand and expects to see it.
 pub(crate) fn edited() {
@@ -142,6 +147,10 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Res
 
 /// One step of whatever is to do. True: more is waiting.
 async fn step(pool: &PgPool, asked: bool) -> sqlx::Result<bool> {
+    if !ROUNDS {
+        look(pool, asked).await?;
+        return Ok(false);
+    }
     let fill: Option<(Option<Uuid>, i64)> =
         sqlx::query_as("SELECT sweep_after,changes FROM background_rounds WHERE job=$1")
             .bind(FILL)
@@ -389,10 +398,10 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         return Ok(false);
     }
     let started = Instant::now();
+    // The credits are stored in a short transaction of their own: it locks the
+    // rows that the stored credits refer to, which writers of the library wait
+    // for.
     let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL work_mem = '64MB'")
-        .execute(&mut *tx)
-        .await?;
     // What is deleted here is read below, in the same transaction.
     let items: Vec<Uuid> = sqlx::query_scalar(
         "DELETE FROM music_credits_due WHERE entity_id IN (
@@ -414,6 +423,18 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
     .bind(&items)
     .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    // The names stay listed until their count is committed.
+    let mut tx = pool.begin().await?;
+    // The planner expects one row from each step of the counts and would nest
+    // them, which takes minutes instead of seconds.
+    for setting in [
+        "SET LOCAL work_mem = '64MB'",
+        "SET LOCAL enable_nestloop = off",
+        "SET LOCAL statement_timeout = '90s'",
+    ] {
+        sqlx::query(setting).execute(&mut *tx).await?;
+    }
     let noted: Vec<(bool, Option<String>, Option<Uuid>)> =
         sqlx::query_as("DELETE FROM music_credit_names RETURNING work,folded,mbid")
             .fetch_all(&mut *tx)
@@ -433,7 +454,11 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
     }
     let names: Vec<String> = names.into_iter().collect();
     let ids: Vec<Uuid> = ids.into_iter().collect();
-    let people = count_people(&mut tx, &names, &ids).await?;
+    if names.len() + titles.len() > MANY {
+        tx.commit().await?;
+        pass(pool).await?;
+        return Ok(items.len() as i64 == ROUND);
+    }
     // A composer who changed changes the works that they wrote.
     let theirs: Vec<(Option<String>, Option<Uuid>)> = sqlx::query_as(
         "WITH composer AS MATERIALIZED (
@@ -456,7 +481,10 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
     }
     let titles: Vec<String> = titles.into_iter().collect();
     let work_ids: Vec<Uuid> = work_ids.into_iter().collect();
+    // Works first: each insert locks its library until the commit, and the
+    // count of the works takes the longest.
     let works = count_works(&mut tx, &titles, &work_ids).await?;
+    let people = count_people(&mut tx, &names, &ids).await?;
     tx.commit().await?;
     if people + works > 0 {
         tracing::debug!(
@@ -577,13 +605,14 @@ async fn count_works(
             GROUP BY key),",
         works_listed!(
             "all_names",
-            "WHERE i.mbid IN (SELECT mbid FROM m) OR (i.mbid IS NULL AND i.folded=ANY($1))"
+            "WHERE i.mbid IN (SELECT mbid FROM m)
+                OR (i.mbid IS NULL AND i.folded IN (SELECT unnest($1::text[])))"
         ),
         "
         gone AS (
             DELETE FROM music_work_titles w
-            WHERE (w.mbid=ANY(ARRAY(SELECT mbid FROM m))
-                    OR (w.mbid IS NULL AND lower(w.title)=ANY($1)))
+            WHERE (w.mbid IN (SELECT mbid FROM m)
+                    OR (w.mbid IS NULL AND lower(w.title) IN (SELECT unnest($1::text[]))))
                 AND NOT EXISTS (SELECT FROM fresh f
                     WHERE f.library_id=w.library_id AND f.fingerprint=w.fingerprint))
         INSERT INTO music_work_titles(library_id,fingerprint,key,title,spellings,mbid,
