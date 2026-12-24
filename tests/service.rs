@@ -20,6 +20,8 @@ mod dashboard;
 
 #[path = "service/edition_queue.rs"]
 mod edition_queue;
+#[path = "service/folder_albums.rs"]
+mod folder_albums;
 #[cfg(target_os = "macos")]
 #[path = "service/videotoolbox.rs"]
 mod hardware;

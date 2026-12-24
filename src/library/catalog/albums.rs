@@ -1,5 +1,7 @@
 //! Songs in one folder with the same album title and album artist are one
-//! album, even when their dates differ.
+//! album, even when their dates differ. Release IDs that differ do not part
+//! them either, when they are of one year and no two songs of different
+//! titles claim one disc and track.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -69,6 +71,49 @@ pub(super) async fn saved(
     Ok(read)
 }
 
+/// Whether songs can be one album: of one year, and no two of different titles
+/// at one disc and track.
+fn one_album(files: &[(Uuid, Entry)]) -> bool {
+    let mut places = HashMap::new();
+    files.iter().all(|(_, entry)| {
+        let title: String = entry
+            .title
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        entry.year == files[0].1.year
+            && entry.track.is_none_or(|track| {
+                let place = (entry.disc.unwrap_or(1), track);
+                *places.entry(place).or_insert_with(|| title.clone()) == title
+            })
+    })
+}
+
+/// The release IDs that most songs carry. A release is taken only from the
+/// songs of the chosen release group, or of none.
+fn shared_ids(files: &[(Uuid, Entry)]) -> Ids {
+    let mut ids = Ids::new();
+    for key in RELEASE_IDS {
+        let mut counts = BTreeMap::<&String, usize>::new();
+        for (_, entry) in files {
+            let group = entry.ids.get(RELEASE_IDS[0]);
+            if group.is_none() || ids.get(RELEASE_IDS[0]).is_none_or(|id| Some(id) == group) {
+                if let Some(value) = entry.ids.get(key) {
+                    *counts.entry(value).or_default() += 1;
+                }
+            }
+        }
+        if let Some((value, _)) = counts
+            .into_iter()
+            .max_by_key(|&(value, count)| (count, std::cmp::Reverse(value)))
+        {
+            ids.insert(key.to_owned(), value.clone());
+        }
+    }
+    ids
+}
+
 pub(super) async fn join(
     conn: &mut PgConnection,
     library_id: Uuid,
@@ -131,16 +176,12 @@ pub(super) async fn join(
 
     let mut joined = Joined::default();
     for files in albums.into_values() {
-        let mut ids = Ids::new();
-        let mut conflict = false;
-        for (_, entry) in &files {
-            for key in RELEASE_IDS {
-                if let Some(value) = entry.ids.get(key) {
-                    let shared = ids.entry(key.to_owned()).or_insert_with(|| value.clone());
-                    conflict |= !shared.eq_ignore_ascii_case(value);
-                }
-            }
-        }
+        let conflict = RELEASE_IDS.iter().any(|&key| {
+            let mut values = files.iter().filter_map(|(_, entry)| entry.ids.get(key));
+            values
+                .next()
+                .is_some_and(|first| values.any(|v| !v.eq_ignore_ascii_case(first)))
+        });
         // The parts of the catalog key. An album that has one key today keeps it.
         let keys: BTreeSet<_> = files
             .iter()
@@ -152,9 +193,12 @@ pub(super) async fn join(
                 (id, id.is_none().then_some(entry.year))
             })
             .collect();
-        if conflict || keys.len() < 2 {
+        // Release IDs that differ are two albums only with a second sign: two
+        // years, or two songs that claim one place.
+        if keys.len() < 2 || (conflict && !one_album(&files)) {
             continue;
         }
+        let ids = shared_ids(&files);
         let mut years = BTreeMap::<Option<i32>, usize>::new();
         for (_, entry) in &files {
             *years.entry(entry.year).or_default() += 1;

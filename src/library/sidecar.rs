@@ -101,7 +101,12 @@ impl Hints {
             }
             other => {
                 if let Some(key) = id_key(other) {
-                    if self.kind.is_empty() {
+                    // A store number that a tagger wrapped as a MusicBrainz
+                    // ID names no album.
+                    let padded = matches!(key, "musicbrainz_album" | "musicbrainz_release_group")
+                        && crate::metadata::tag_mbid(value).is_none();
+                    if padded {
+                    } else if self.kind.is_empty() {
                         self.ids.insert(key.to_owned(), value.to_owned());
                     } else if let Some(value) = validated_id(key, value) {
                         self.ids.insert(key.to_owned(), value);
