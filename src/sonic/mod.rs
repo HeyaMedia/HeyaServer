@@ -283,7 +283,18 @@ pub struct TextCoverage {
     with_text_embedding: i64,
 }
 
+/// For a question about every eligible file. The planner expects few of them and
+/// would look up the file link and the track of each one separately.
+async fn whole_library(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL enable_nestloop = off")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
+    let mut tx = whole_library(pool).await?;
     Ok(sqlx::query_as(concat!(
         "SELECT l.id AS library_id, l.name, count(f.file_id) AS tracks,
              count(p.file_id) AS with_text_embedding
@@ -296,7 +307,7 @@ pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
          WHERE l.kind = 'music' AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name",
     ))
     .bind(VERSION)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?)
 }
 
@@ -357,7 +368,7 @@ pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
     ))
     .bind(VERSION)
     .bind(queue::SCHEDULED_KEY)
-    .fetch_all(pool)
+    .fetch_all(&mut *whole_library(pool).await?)
     .await?;
 
     Ok(rows
