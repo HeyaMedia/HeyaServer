@@ -586,7 +586,10 @@ async fn albums(
     cache: &mut hierarchy::EditionCache,
     until: Instant,
 ) -> Result<()> {
-    let scope = state.albums.scope(pool, kept::ARTISTS).await?;
+    let scope = state
+        .albums
+        .scope(pool, "kept_split", kept::ARTISTS)
+        .await?;
     let rows = matched(pool, scope.only.as_deref()).await?;
     let held = state.albums.update(scope, rows, |album| album.artist);
     let changed: HashSet<Uuid> = held
@@ -594,6 +597,8 @@ async fn albums(
         .filter(|entry| !state.is_settled(Check::Albums, entry[0].artist, entry_stamp(entry)))
         .map(|entry| entry[0].artist)
         .collect();
+    let open: Vec<Uuid> = changed.iter().copied().collect();
+    state.albums.keep(pool, "kept_split", &open).await?;
     if changed.is_empty() {
         return Ok(());
     }

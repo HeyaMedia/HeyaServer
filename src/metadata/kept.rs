@@ -3,26 +3,29 @@
 //! A round reads again only the groups, artists or albums, whose entities have
 //! a new `changed_at`: a scan that publishes files, a record that is published
 //! or cleared, an edit by an administrator. Some changes leave `changed_at`
-//! alone, such as a lookup that ends without a record or a library whose
-//! lookups are switched off, so every [`FULL`] all rows are read again. A
-//! check therefore reads a group once more, on its own, before it changes
-//! anything, and leaves a group that no longer looks the same.
+//! alone, such as a lookup that ends without a record, so once every [`FULL`]
+//! all rows are read again. A check therefore reads a group once more, on its
+//! own, before it changes anything, and leaves a group that no longer looks
+//! the same.
+//!
+//! The mark is in `background_rounds`, and the groups that still wait for
+//! their check are in `background_checks`. A start reads those and what
+//! changed, not everything.
 
-use crate::Timestamp;
+use crate::{Timestamp, rounds};
 use heya_metadata_client::Uuid;
 use sqlx::PgPool;
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Duration};
 
-const FULL: Duration = Duration::from_secs(10 * 60);
+const FULL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What one round reads.
 pub(super) struct Scope {
     /// None for all groups.
     pub(super) only: Option<Vec<Uuid>>,
     since: Timestamp,
+    /// When all groups were last read.
+    full: Timestamp,
 }
 
 /// Artists of the music libraries whose own entry or one of whose albums
@@ -43,7 +46,7 @@ pub(super) const ALBUMS: &str =
 pub(super) struct Kept<T> {
     rows: BTreeMap<Uuid, Vec<T>>,
     since: Option<Timestamp>,
-    full: Option<Instant>,
+    full: Option<Timestamp>,
 }
 
 impl<T> Default for Kept<T> {
@@ -58,22 +61,87 @@ impl<T> Default for Kept<T> {
 
 impl<T: Clone> Kept<T> {
     /// What to read now. `changed` is [`ARTISTS`] or [`ALBUMS`].
-    pub(super) async fn scope(&self, pool: &PgPool, changed: &'static str) -> sqlx::Result<Scope> {
-        // `changed_at` is when a transaction began, and it can commit a while
-        // later, so each round looks back past the one before.
-        let since: Timestamp = sqlx::query_scalar("SELECT clock_timestamp()-interval '2 minutes'")
-            .fetch_one(pool)
-            .await?;
-        let only = match (self.since, self.full) {
-            (Some(last), Some(full)) if full.elapsed() < FULL => Some(
-                sqlx::query_scalar(changed)
-                    .bind(last)
-                    .fetch_all(pool)
-                    .await?,
-            ),
-            _ => None,
+    pub(super) async fn scope(
+        &self,
+        pool: &PgPool,
+        job: &str,
+        changed: &'static str,
+    ) -> sqlx::Result<Scope> {
+        let now = rounds::horizon(pool).await?;
+        let mark = match (self.since, self.full) {
+            (Some(since), Some(full)) => Some((since, full)),
+            _ => {
+                sqlx::query_as(
+                    "SELECT marked_at,sweep_started_at FROM background_rounds WHERE job=$1",
+                )
+                .bind(job)
+                .fetch_optional(pool)
+                .await?
+            }
         };
-        Ok(Scope { only, since })
+        let fresh = |full: Timestamp| (now - full).to_std().is_ok_and(|age| age < FULL);
+        let Some((last, full)) = mark.filter(|(_, full)| fresh(*full)) else {
+            return Ok(Scope {
+                only: None,
+                since: now,
+                full: now,
+            });
+        };
+        let mut only: Vec<Uuid> = sqlx::query_scalar(changed)
+            .bind(last - chrono::Duration::minutes(1))
+            .fetch_all(pool)
+            .await?;
+        // After a start nothing is kept yet, so read what still waits too.
+        if self.since.is_none() {
+            let open: Vec<Uuid> =
+                sqlx::query_scalar("SELECT entity_id FROM background_checks WHERE job=$1")
+                    .bind(job)
+                    .fetch_all(pool)
+                    .await?;
+            only.extend(open);
+            only.sort_unstable();
+            only.dedup();
+        }
+        Ok(Scope {
+            only: Some(only),
+            since: now,
+            full,
+        })
+    }
+
+    /// Save the mark of this round and the groups that still wait, which a
+    /// start reads again.
+    pub(super) async fn keep(&self, pool: &PgPool, job: &str, open: &[Uuid]) -> sqlx::Result<()> {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM background_checks
+             WHERE job=$1 AND entity_id NOT IN (SELECT unnest($2::uuid[]))",
+        )
+        .bind(job)
+        .bind(open)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
+             SELECT $1,e.id,'',now(),0 FROM entities e
+             WHERE e.id IN (SELECT unnest($2::uuid[]))
+             ON CONFLICT(job,entity_id) DO NOTHING",
+        )
+        .bind(job)
+        .bind(open)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO background_rounds(job,marked_at,sweep_started_at)
+             VALUES($1,$2,$3) ON CONFLICT(job) DO UPDATE
+             SET marked_at=excluded.marked_at,sweep_started_at=excluded.sweep_started_at",
+        )
+        .bind(job)
+        .bind(self.since)
+        .bind(self.full)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
     }
 
     /// Take in what was read for this scope, in order within each group, and
@@ -90,11 +158,9 @@ impl<T: Clone> Kept<T> {
                     self.rows.remove(id);
                 }
             }
-            None => {
-                self.rows.clear();
-                self.full = Some(Instant::now());
-            }
+            None => self.rows.clear(),
         }
+        self.full = Some(scope.full);
         self.since = Some(scope.since);
         for row in rows {
             self.rows.entry(group(&row)).or_default().push(row);

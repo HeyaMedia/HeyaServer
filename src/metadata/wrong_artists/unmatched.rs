@@ -94,9 +94,18 @@ pub(super) async fn pass(
     cache: &mut hierarchy::EditionCache,
     until: Instant,
 ) -> Result<()> {
-    let scope = state.unmatched.scope(pool, kept::ARTISTS).await?;
+    let scope = state
+        .unmatched
+        .scope(pool, "kept_unmatched", kept::ARTISTS)
+        .await?;
     let rows = unbound(pool, scope.only.as_deref()).await?;
     let albums = state.unmatched.update(scope, rows, |album| album.artist);
+    let open: Vec<Uuid> = albums
+        .chunk_by(|a, b| a.artist == b.artist)
+        .filter(|entry| !state.is_settled(Check::Unmatched, entry[0].artist, entry_stamp(entry)))
+        .map(|entry| entry[0].artist)
+        .collect();
+    state.unmatched.keep(pool, "kept_unmatched", &open).await?;
     // Read ahead for every artist that is due. An artist is settled when all of
     // their records are read, so those that miss the fewest go first.
     let mut due: Vec<Vec<Uuid>> = albums

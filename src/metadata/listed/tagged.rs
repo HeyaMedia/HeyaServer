@@ -421,9 +421,19 @@ pub(super) async fn repair(
             .collect();
         state.loaded = true;
     }
-    let scope = state.matched.scope(pool, kept::ALBUMS).await?;
+    let scope = state
+        .matched
+        .scope(pool, "kept_tagged", kept::ALBUMS)
+        .await?;
     let rows = renamed(pool, scope.only.as_deref()).await?;
     let matched = state.matched.update(scope, rows, |song| song.album);
+    let mut open: Vec<Uuid> = matched
+        .iter()
+        .filter(|m| state.checked.get(&m.song) != Some(&(m.version.clone(), m.record)))
+        .map(|m| m.album)
+        .collect();
+    open.dedup();
+    state.matched.keep(pool, "kept_tagged", &open).await?;
     let now = Instant::now();
     let new: Vec<Matched> = matched
         .into_iter()

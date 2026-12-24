@@ -40,6 +40,8 @@ const REST: Duration = Duration::from_secs(30);
 /// A credit can be corrected at the source.
 const AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60 * 60);
+/// The name under which the rows of the whole-entry check are kept.
+const WHOLE: &str = "kept_whole";
 /// A settled artist is checked again after a restart that comes later.
 const SETTLED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// What one run may spend on reads, so that the service has room for matching.
@@ -453,9 +455,15 @@ async fn whole(
     until: Instant,
 ) -> Result<()> {
     let now = Instant::now();
-    let scope = state.whole.scope(pool, kept::ARTISTS).await?;
+    let scope = state.whole.scope(pool, WHOLE, kept::ARTISTS).await?;
     let rows = credited_albums(pool, scope.only.as_deref()).await?;
     let albums = state.whole.update(scope, rows, |album| album.artist);
+    let open: Vec<Uuid> = albums
+        .chunk_by(|a, b| a.artist == b.artist)
+        .filter(|entry| !state.is_settled(Check::Whole, entry[0].artist, entry_stamp(entry)))
+        .map(|entry| entry[0].artist)
+        .collect();
+    state.whole.keep(pool, WHOLE, &open).await?;
     // The artists that still wait for their check.
     let mut artists: Vec<_> = albums
         .chunk_by(|a, b| a.artist == b.artist)
