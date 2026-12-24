@@ -852,7 +852,7 @@ pub(super) async fn submit(
     let cache = &*cache;
     let started = std::time::Instant::now();
     let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
-    let run = |jobs: Vec<Job>, parents: bool| async move {
+    let run = |jobs: Vec<Job>, ask: Ask| async move {
         let placeless = std::sync::Mutex::new(Vec::new());
         let deferred = &placeless;
         let runs = work::families(pool, jobs, |job| job.id)
@@ -865,13 +865,14 @@ pub(super) async fn submit(
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        let late = parents && started.elapsed() >= PARENT_TIME;
-                        if job.match_state == "queued" && (late || full.load(Ordering::Relaxed)) {
+                        let late = ask == Ask::Parents && started.elapsed() >= PARENT_TIME;
+                        let full_now = ask != Ask::KnownSongs && full.load(Ordering::Relaxed);
+                        if job.match_state == "queued" && (late || full_now) {
                             continue;
                         }
                         let id = job.id;
                         let step =
-                            Box::pin(submit_one(pool, client, &mut cache, lists, job)).await?;
+                            Box::pin(submit_one(pool, client, &mut cache, lists, job, ask)).await?;
                         if step.needs_place {
                             deferred
                                 .lock()
@@ -907,7 +908,7 @@ pub(super) async fn submit(
             let mut due = due;
             loop {
                 let none = due.is_empty();
-                let done = run(due, true).await;
+                let done = run(due, Ask::Parents).await;
                 parents_done.store(true, Ordering::Relaxed);
                 done?;
                 let refused = stop.load(Ordering::Relaxed) || full.load(Ordering::Relaxed);
@@ -930,15 +931,20 @@ pub(super) async fn submit(
                     let (count, mut rest) = from_lists(pool, client, cache, lists, waiting).await?;
                     finished.fetch_add(count, Ordering::Relaxed);
                     from_list.fetch_add(count, Ordering::Relaxed);
-                    rest.truncate(songs);
+                    // Without a place, the service still answers most songs from
+                    // what it holds. The others wait behind the rest.
+                    let known = rest.split_off(songs.min(rest.len()));
                     songs -= rest.len();
                     if !rest.is_empty() {
-                        let _ = ask.send(rest);
+                        let _ = ask.send((rest, Ask::Songs));
+                    }
+                    if !known.is_empty() {
+                        let _ = ask.send((known, Ask::KnownSongs));
                     }
                     if parents_done.load(Ordering::Relaxed) || seen.len() >= SEEN {
                         break;
                     }
-                    // Songs that need a lookup of their own stay in front.
+                    // Songs that are asked for now stay in front.
                     let next = LISTED_BATCH + seen.len() as i64;
                     waiting = Job::due_in_lane(pool, "queued", next, Lane::Track).await?;
                     waiting.retain(|job| !seen.contains(&job.id));
@@ -950,8 +956,8 @@ pub(super) async fn submit(
                 anyhow::Ok(seen.len())
             };
             let asking = async {
-                while let Some(rest) = asked.recv().await {
-                    run(rest, false).await?;
+                while let Some((songs, ask)) = asked.recv().await {
+                    run(songs, ask).await?;
                 }
                 anyhow::Ok(())
             };
@@ -972,6 +978,16 @@ pub(super) async fn submit(
         submitted.load(Ordering::Relaxed),
         finished.load(Ordering::Relaxed),
     ))
+}
+
+/// What a batch of lookups may take.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    /// Artists, albums and video, for a part of the pass.
+    Parents,
+    Songs,
+    /// Songs beyond their share of the queue: only what needs no provider.
+    KnownSongs,
 }
 
 #[derive(Default)]
@@ -1016,6 +1032,7 @@ async fn submit_one(
     cache: &mut hierarchy::EditionCache,
     lists: &TrackLists,
     mut job: Job,
+    ask: Ask,
 ) -> Result<Step> {
     let mut step = Step::default();
     if job.match_state == "pending"
@@ -1135,7 +1152,11 @@ async fn submit_one(
         client.lookup_fingerprint(&request).await
     } else {
         let request = input(&job, evidence, selection)?;
-        client.lookup(&request).await
+        if ask == Ask::KnownSongs {
+            client.lookup_known(&request).await
+        } else {
+            client.lookup(&request).await
+        }
     };
     // The item needs a provider and the queue is full. That is not an attempt.
     // Look at others meanwhile.
