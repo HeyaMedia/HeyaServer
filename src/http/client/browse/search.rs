@@ -4,7 +4,9 @@ use super::*;
 use futures_util::{StreamExt, TryStreamExt};
 
 mod matching;
+mod top;
 use matching::{Close, Terms};
+use top::{Candidate, TopHit};
 
 const PREVIEW: u32 = 12;
 const PAGE_SIZE: u32 = 60;
@@ -157,6 +159,10 @@ pub(super) struct Search {
     /// Nothing holds the words as typed: every result is a close spelling.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     close_only: bool,
+    /// The one result to show first: the best name that fits the question. Only
+    /// a search over all groups has one, and only when a name fits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top: Option<TopHit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     collections: Vec<CollectionHit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +174,9 @@ struct PlaylistResults {
     total: i64,
     items: Vec<PlaylistHit>,
     more: Option<SearchDestination>,
+    /// As the score of a section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<i32>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -218,6 +227,10 @@ struct SearchSection {
     shelf: Option<&'static str>,
     total: i64,
     more: Option<SearchDestination>,
+    /// How well the best name of the group fits the question; more is better.
+    /// A group without it has hits through other text only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<i32>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -251,7 +264,8 @@ struct Query<'a> {
 }
 
 enum Found {
-    Media(i64, Vec<Uuid>),
+    /// The last are the well known titles whose names may fit, for `top`.
+    Media(i64, Vec<Uuid>, Vec<Uuid>),
     People(i64, Vec<PersonHit>),
     Collections(i64, Vec<CollectionHit>),
 }
@@ -313,7 +327,12 @@ impl Query<'_> {
         }
     }
 
-    async fn find(&self, pool: &PgPool, group: &Group) -> Result<Option<Found>, ApiError> {
+    async fn find(
+        &self,
+        pool: &PgPool,
+        group: &Group,
+        ranked_groups: bool,
+    ) -> Result<Option<Found>, ApiError> {
         Ok(Some(match group.layout {
             SearchLayout::Collections if self.request.id.is_some() => return Ok(None),
             SearchLayout::Collections => {
@@ -325,13 +344,22 @@ impl Query<'_> {
                 Found::People(total, people)
             }
             _ => {
-                let (total, ids) = self.media(pool, group).await?;
-                Found::Media(total, ids)
+                // A first page in the default order can miss an old and well
+                // known title, so films, shows and artists name those too.
+                let famous = ranked_groups
+                    && matches!(group.layout, SearchLayout::Posters | SearchLayout::Artists);
+                let (total, ids, famous) = self.media(pool, group, famous).await?;
+                Found::Media(total, ids, famous)
             }
         }))
     }
 
-    async fn media(&self, pool: &PgPool, group: &Group) -> Result<(i64, Vec<Uuid>), ApiError> {
+    async fn media(
+        &self,
+        pool: &PgPool,
+        group: &Group,
+        famous: bool,
+    ) -> Result<(i64, Vec<Uuid>, Vec<Uuid>), ApiError> {
         let artists = group.layout == SearchLayout::Artists;
         let merge_hits = !self.request.copies.hidden().is_empty();
         let mut sql = QueryBuilder::new("WITH ");
@@ -353,7 +381,7 @@ impl Query<'_> {
         }
         sql.push(if merge_hits {
             "raw_matches AS (SELECT b.id,"
-        } else if artists {
+        } else if artists || famous {
             "hits AS MATERIALIZED (SELECT b.id,"
         } else {
             "hits AS NOT MATERIALIZED (SELECT b.id,"
@@ -455,15 +483,25 @@ impl Query<'_> {
         } else {
             ",true"
         });
+        // Ranks past 5 do not fit by name. Those of close spellings start at 100.
+        sql.push(if famous {
+            ",ARRAY(SELECT h.id FROM hits h JOIN entities e ON e.id=h.id WHERE h.rank<=5
+                ORDER BY h.rank<>0,(SELECT d.value::bigint FROM entities_details d
+                    WHERE d.entity_id=h.id AND d.key='rating_votes' AND d.ordinal=0
+                        AND d.value~'^[0-9]{1,15}$') DESC NULLS LAST,e.rating DESC NULLS LAST,h.id
+                LIMIT 20)"
+        } else {
+            ",'{}'::uuid[]"
+        });
         sql.push(" FROM hits");
         let mut tx = matching::planned(pool).await?;
-        let (total, ids, anchor_found): (i64, Vec<Uuid>, bool) =
+        let (total, ids, anchor_found, famous): (i64, Vec<Uuid>, bool, Vec<Uuid>) =
             sql.build_query_as().fetch_one(&mut *tx).await?;
         tx.commit().await?;
         if !anchor_found {
             return Err(invalid());
         }
-        Ok((total, ids))
+        Ok((total, ids, famous))
     }
 
     async fn collections(
@@ -764,6 +802,7 @@ impl Page {
             collections: Vec::new(),
             playlists: None,
             close_only: false,
+            top: None,
             filters: std::iter::once(if music { MUSIC_ALL } else { ALL })
                 .chain(
                     (if music { MUSIC_GROUPS } else { GROUPS })
@@ -790,6 +829,7 @@ impl Page {
             search.playlists = Some(PlaylistResults {
                 total,
                 items,
+                score: None,
                 more: (all && has_more).then(|| SearchDestination {
                     view: "search",
                     group: PLAYLISTS.id,
@@ -804,12 +844,18 @@ impl Page {
         }
         if !query.terms.is_empty() && !libs.is_empty() {
             // The groups are independent. Read a few at a time and keep their order.
-            let reads: Vec<_> = groups.iter().map(|g| query.find(pool, g)).collect();
+            let ranked_groups = all && f.offset == 0;
+            let reads: Vec<_> = groups
+                .iter()
+                .map(|g| query.find(pool, g, ranked_groups))
+                .collect();
             let found: Vec<Option<Found>> = futures_util::stream::iter(reads)
                 .buffered(4)
                 .try_collect()
                 .await?;
             let mut matched_collections = 0;
+            // What `top` and the scores are judged from, and the items of it.
+            let mut shown: Vec<(&'static str, Uuid)> = Vec::new();
             for (group, found) in groups.iter().zip(found) {
                 let Some(found) = found else {
                     continue;
@@ -828,7 +874,7 @@ impl Page {
                         self.people = people;
                         (total, self.people.len(), None)
                     }
-                    Found::Media(total, mut ids) => {
+                    Found::Media(total, mut ids, famous) => {
                         if ids.len() > limit as usize {
                             ids.truncate(limit as usize);
                             if !all {
@@ -836,6 +882,10 @@ impl Page {
                             }
                         }
                         let size = ids.len();
+                        if ranked_groups {
+                            let of_group = ids.iter().chain(&famous);
+                            shown.extend(of_group.map(|id| (group.filter.id, *id)));
+                        }
                         // Keep the original root shelf for existing clients. A
                         // single-group page always exposes its IDs as results.
                         if !all
@@ -880,7 +930,43 @@ impl Page {
                     shelf,
                     total,
                     more,
+                    score: None,
                 });
+            }
+            if ranked_groups {
+                let mut candidates: Vec<(&'static str, Candidate<'_>)> = shown
+                    .iter()
+                    .map(|(group, id)| (*group, Candidate::Item(*id)))
+                    .collect();
+                let people = self.people.iter().map(|p| ("people", Candidate::Person(p)));
+                candidates.extend(people);
+                candidates.extend(
+                    search
+                        .collections
+                        .iter()
+                        .map(|c| ("collections", Candidate::Collection(c))),
+                );
+                candidates.extend(
+                    search
+                        .playlists
+                        .iter()
+                        .flat_map(|p| &p.items)
+                        .map(|p| (PLAYLISTS.id, Candidate::Playlist(p))),
+                );
+                let ranking = top::rank(pool, &f.q, &candidates).await?;
+                for section in &mut search.sections {
+                    section.score = ranking.best(section.filter.id).map(|hit| hit.score);
+                }
+                if let Some(playlists) = &mut search.playlists {
+                    playlists.score = ranking.best(PLAYLISTS.id).map(|hit| hit.score);
+                }
+                search.top = ranking.top();
+                // A well known item can lie past the first page of its group.
+                if let Some(top) = &search.top
+                    && let Some((_, id)) = shown.iter().find(|(_, id)| id.to_string() == top.id)
+                {
+                    self.put("top", vec![*id]);
+                }
             }
             search.close_only = query.close.only
                 && search.total > 0

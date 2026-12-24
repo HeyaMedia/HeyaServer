@@ -13,7 +13,7 @@ const ELSEWHERE: i32 = 6;
 /// The characters `heya_search_loose` removes. Keep the two lists the same.
 const PUNCTUATION: [char; 11] = ['-', '.', '\'', '’', '/', '‐', ':', ',', '!', '?', '*'];
 
-fn loose(text: &str) -> String {
+pub(super) fn loose(text: &str) -> String {
     text.replace(PUNCTUATION, "")
 }
 
