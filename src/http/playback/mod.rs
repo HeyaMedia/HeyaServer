@@ -263,7 +263,8 @@ macro_rules! source_access {
             $($joins,)?
             " WHERE f.id=$1 AND s.id=$2 AND s.token_hash=$3 AND s.revoked_at IS NULL
               AND s.expires_at>clock_timestamp() AND NOT a.disabled AND l.removed_at IS NULL
-              AND f.status='ok' AND f.class IN ('primary','extra') ",
+              AND f.status='ok' AND f.class IN ('primary','extra')
+              AND (a.max_age IS NULL OR age_allows_file(a.id,f.id)) ",
             $filter,
         )
     };
@@ -1254,6 +1255,7 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<P
             (SELECT h.position FROM entity_progress h WHERE h.account_id=p.account_id
                AND h.entity_id=item.entity_id AND h.position_unit='ms') AS position_ms",
         "AND p.container IS NOT NULL AND ($1::uuid[] IS NULL OR l.id=ANY($1))
+           AND ($2::uuid IS NULL OR age_allows_file($2,f.id))
          ORDER BY p.created_at DESC LIMIT 200",
         "LEFT JOIN LATERAL (SELECT e.display_title AS title,e.id AS entity_id,e.kind AS entity_kind,
                 CASE WHEN e.kind IN ('episode','track') THEN coalesce(top.display_title,up.display_title)
@@ -1268,6 +1270,7 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<P
     ))
     // Others see only what plays from libraries that they can open.
     .bind((!session.rights.admin).then_some(&session.rights.libraries))
+    .bind(session.rights.age.max_age.map(|_| session.rights.account))
     .fetch_all(&pool).await?;
     let entries = rows
         .into_iter()

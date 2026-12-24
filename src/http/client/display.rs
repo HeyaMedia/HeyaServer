@@ -140,6 +140,7 @@ pub(super) async fn video_versions(
              WHERE s.file_id=f.id AND s.kind='video' ORDER BY width DESC NULLS LAST,stream_index LIMIT 1) v ON true
          WHERE i.available AND i.id=ANY($2) AND f.class='primary' AND ",
         available_source!("i.kind"),
+        crate::rights::age_open!("i", "$1"),
         " AND ef.part_number=(SELECT min(part_number) FROM entity_files WHERE entity_id=i.id)
          ORDER BY i.id=$3 DESC, v.height DESC NULLS LAST, f.size_bytes DESC, f.id",
     ))

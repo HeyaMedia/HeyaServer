@@ -421,6 +421,7 @@ const SIDECAR_FROM: &str = "
     JOIN file_streams c ON c.file_id=media.id AND c.source='sidecar' AND c.kind='subtitle'
     JOIN library_files s ON s.library_path_id=media.library_path_id AND s.path=c.external_path
     WHERE media.id=$1 AND a.account_id=$2 AND NOT u.disabled AND l.removed_at IS NULL
+        AND (u.max_age IS NULL OR age_allows_file(u.id,media.id))
         AND media.status='ok' AND media.class IN ('primary','extra')
         AND s.class='sidecar' AND s.status='ok'";
 

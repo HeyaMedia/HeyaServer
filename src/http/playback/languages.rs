@@ -66,7 +66,8 @@ const VISIBLE: &str = "
     UNION ALL
     SELECT e.id,e.kind,e.display_title FROM entities e JOIN libraries l ON l.id=e.library_id
     JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-    WHERE l.removed_at IS NULL AND e.kind IN ('series','movie')";
+    WHERE l.removed_at IS NULL AND e.kind IN ('series','movie')
+        AND coalesce(e.min_age,(SELECT age_unrated($1)))<=(SELECT age_ceiling($1))";
 
 async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<Rule>>> {
     let rules = sqlx::query_as(sqlx::AssertSqlSafe(format!(

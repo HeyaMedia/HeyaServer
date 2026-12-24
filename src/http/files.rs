@@ -47,6 +47,7 @@ macro_rules! active_ticket {
             " WHERE p.expires_at>clock_timestamp() AND p.file_stamp=f.content_stamp
               AND s.expires_at>clock_timestamp() AND s.revoked_at IS NULL AND NOT a.disabled
               AND l.removed_at IS NULL AND f.status='ok' AND f.class IN ('primary','extra')
+              AND (a.max_age IS NULL OR age_allows_file(a.id,f.id))
               AND (p.video_stream_id IS NULL OR v.id IS NOT NULL)
               AND (p.audio_stream_id IS NULL OR au.id IS NOT NULL)
               AND (p.subtitle_stream_id IS NULL OR sub.id IS NOT NULL)
@@ -111,6 +112,8 @@ pub(super) async fn standing_ticket(
          JOIN library_files f ON f.id=p.file_id AND f.content_stamp=p.file_stamp
          WHERE p.account_session_id=$1 AND p.account_id=$2 AND p.file_id=$3 AND p.mode='direct'
            AND p.container IS NULL AND p.expires_at>clock_timestamp()+interval '1 minute'
+           AND EXISTS (SELECT FROM accounts a WHERE a.id=p.account_id
+               AND (a.max_age IS NULL OR age_allows_file(a.id,f.id)))
          ORDER BY p.created_at DESC LIMIT 1";
     let find = || {
         sqlx::query_scalar::<_, Vec<u8>>(FIND)
@@ -166,6 +169,7 @@ async fn issue(
          WHERE f.id=$3 AND s.id=$4 AND s.token_hash=$5 AND s.revoked_at IS NULL
            AND s.expires_at>clock_timestamp() AND NOT a.disabled AND l.removed_at IS NULL
            AND f.status='ok' AND f.class IN ('primary','extra')
+           AND (a.max_age IS NULL OR age_allows_file(a.id,f.id))
          RETURNING floor(extract(epoch FROM expires_at-created_at))::integer",
     )
     .bind(Uuid::now_v7())
@@ -274,7 +278,8 @@ pub(super) async fn artwork(
          JOIN account_sessions s ON s.account_id=g.account_id JOIN accounts a ON a.id=s.account_id
          WHERE f.id=$1 AND s.id=$2 AND s.token_hash=$3 AND s.revoked_at IS NULL
            AND s.expires_at>clock_timestamp() AND NOT a.disabled AND l.removed_at IS NULL
-           AND f.class='artwork' AND f.status='ok'",
+           AND f.class='artwork' AND f.status='ok'
+           AND (a.max_age IS NULL OR age_allows_file(a.id,f.id))",
     )
     .bind(id)
     .bind(session.id)
@@ -390,7 +395,8 @@ pub(super) async fn send(
          JOIN accounts a ON a.id=g.account_id JOIN account_sessions s ON s.account_id=a.id
          WHERE f.id=$1 AND s.token_hash=$2 AND s.revoked_at IS NULL AND NOT a.disabled
            AND s.expires_at>clock_timestamp() AND l.removed_at IS NULL AND f.status='ok'
-           AND f.class IN ('primary','extra')"
+           AND f.class IN ('primary','extra')
+           AND (a.max_age IS NULL OR age_allows_file(a.id,f.id))"
     };
     let delivery: DeliveryFile = sqlx::query_as(query)
         .bind(id)

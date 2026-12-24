@@ -20,7 +20,7 @@ async fn catalog(
     items: &[Uuid],
     file: Option<Uuid>,
 ) -> sqlx::Result<Vec<Source>> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "WITH candidates AS (
             SELECT s.entity_id AS item_id,s.part_number,f.id AS file_id,f.duration_ms,
                 f.status='ok' AND f.probed_at IS NOT NULL AS available,
@@ -34,15 +34,16 @@ async fn catalog(
             JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=l.id
             LEFT JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=i.id
             LEFT JOIN entity_files chosen ON chosen.entity_id=i.id AND chosen.file_id=p.preferred_file_id
-            WHERE i.id=ANY($2) AND i.available AND f.class='primary'
-        ), chosen AS (
+            WHERE i.id=ANY($2) AND i.available AND f.class='primary'",
+        crate::rights::age_open!("i", "$1"),
+        "), chosen AS (
             SELECT DISTINCT ON (item_id,part_number) * FROM candidates
             ORDER BY item_id,part_number,available DESC,(file_id=$3) DESC NULLS LAST,
                 preferred DESC NULLS LAST,same_edition DESC NULLS LAST,file_id
         )
         SELECT item_id,file_id,available,CASE WHEN available THEN duration_ms END AS duration_ms,unknown_position
         FROM chosen ORDER BY item_id,part_number",
-    )
+    ))
     .bind(account)
     .bind(items)
     .bind(file)

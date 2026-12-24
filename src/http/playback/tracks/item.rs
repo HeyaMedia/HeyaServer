@@ -65,7 +65,7 @@ struct ItemSubtitles {
 
 /// The requested file of an item that this account can see.
 async fn file(pool: &PgPool, account: Uuid, item: Uuid, requested: Option<Uuid>) -> Result<Uuid> {
-    let (file, status): (Uuid, String) = sqlx::query_as(
+    let (file, status): (Uuid, String) = sqlx::query_as(concat!(
         "SELECT f.id,f.status FROM entities i
          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
          JOIN library_access g ON g.library_id=l.id
@@ -73,12 +73,13 @@ async fn file(pool: &PgPool, account: Uuid, item: Uuid, requested: Option<Uuid>)
          JOIN library_files f ON f.id=link.file_id AND f.class='primary'
          LEFT JOIN entity_progress p ON p.account_id=g.account_id AND p.entity_id=i.id
          WHERE g.account_id=$1 AND i.id=$2 AND i.kind IN ('movie','episode') AND i.available
-           AND ($3::uuid IS NULL OR f.id=$3)
-         ORDER BY f.status<>'ok',p.preferred_file_id=f.id DESC NULLS LAST,link.part_number,
+           AND ($3::uuid IS NULL OR f.id=$3)",
+        crate::rights::age_open!("i", "$1"),
+        "ORDER BY f.status<>'ok',p.preferred_file_id=f.id DESC NULLS LAST,link.part_number,
              (SELECT max(v.height) FROM file_streams v WHERE v.file_id=f.id AND v.kind='video')
                  DESC NULLS LAST,f.id
-         LIMIT 1",
-    )
+         LIMIT 1"
+    ))
     .bind(account)
     .bind(item)
     .bind(requested)

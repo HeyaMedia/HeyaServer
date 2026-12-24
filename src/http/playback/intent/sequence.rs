@@ -30,7 +30,7 @@ pub(super) struct Selection {
 /// What comes before and after a movie or an episode in a viewing order. Only
 /// what the account can play counts, and a file with several episodes once.
 async fn ordered(pool: &PgPool, user: Uuid, item: Uuid, order: Context) -> Result<Selection> {
-    let (following, preceding) = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+    let (following, preceding) = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(concat!(
         "WITH held AS (
             SELECT i.position,i.first_episode,i.last_episode,e.id,e.kind
             FROM list_order_items i
@@ -39,7 +39,9 @@ async fn ordered(pool: &PgPool, user: Uuid, item: Uuid, order: Context) -> Resul
               AND e.kind=CASE i.kind WHEN 'show' THEN 'series' ELSE i.kind END
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-            WHERE i.order_id=$2
+            WHERE i.order_id=$2",
+        crate::rights::age_open!("e", "$1"),
+        "
          ), members AS (
             SELECT position,0 AS season,0 AS episode,id FROM held WHERE kind='movie'
             UNION ALL
@@ -70,8 +72,8 @@ async fn ordered(pool: &PgPool, user: Uuid, item: Uuid, order: Context) -> Resul
                 (SELECT o.id FROM others o
                  WHERE (o.position,o.season,o.episode)<(h.position,h.season,h.episode)
                  ORDER BY o.position DESC,o.season DESC,o.episode DESC LIMIT 1)
-         FROM here h",
-    )
+         FROM here h"
+    ))
     .bind(user)
     .bind(order.id)
     .bind(item)
@@ -93,13 +95,15 @@ pub(super) async fn select(
     intent: Intent,
     context: Option<Context>,
 ) -> Result<Selection> {
-    let (kind, season, series, number) = sqlx::query_as::<_, (String,Option<Uuid>,Option<Uuid>,Option<i32>)>(
+    let (kind, season, series, number) = sqlx::query_as::<_, (String,Option<Uuid>,Option<Uuid>,Option<i32>)>(concat!(
         "SELECT i.kind,s.id,r.id,ts.season_number FROM entities i JOIN library_access a ON a.library_id=i.library_id
          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
          LEFT JOIN entities s ON s.id=i.parent_id AND s.kind='season' AND s.available AND s.library_id=i.library_id
          LEFT JOIN tv_seasons ts ON ts.id=s.id
          LEFT JOIN entities r ON r.id=s.parent_id AND r.kind='series' AND r.available AND r.library_id=i.library_id
-         WHERE i.available AND i.id=$1 AND a.account_id=$2")
+         WHERE i.available AND i.id=$1 AND a.account_id=$2",
+        crate::rights::age_open!("i", "$2")
+    ))
         .bind(item).bind(user).fetch_one(pool).await?;
     if let Some(order) = context.filter(|c| c.kind == Scope::Collection) {
         if !matches!(kind.as_str(), "movie" | "episode")
@@ -205,7 +209,9 @@ pub(super) async fn select(
          roots AS (SELECT e.id,e.library_id,e.kind FROM entities e
            JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
            JOIN library_access a ON a.library_id=e.library_id
-           WHERE a.account_id=$1 AND e.id=$2 AND e.available), ",
+           WHERE a.account_id=$1 AND e.id=$2 AND e.available",
+            crate::rights::age_open!("e", "$1"),
+            "), ",
             include_str!("../../client/episode_progress.sql"),
             ", grouped AS (
              SELECT m.root,m.id,(array_agg(o.id ORDER BY o.season,o.number,o.id))[1] AS first

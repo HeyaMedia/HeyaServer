@@ -8,12 +8,15 @@ pub(super) async fn target(
     kinds: &[&str],
 ) -> Result<(), ApiError> {
     sqlx::query_scalar::<_, Uuid>(
-        "SELECT a.id FROM accounts a JOIN account_sessions s ON s.account_id=a.id
-         JOIN entities i ON i.id=$3 JOIN libraries l ON l.id=i.library_id
-         JOIN library_access g ON g.library_id=l.id AND g.account_id=a.id
-         WHERE a.id=$1 AND s.id=$2 AND NOT a.disabled AND i.available AND i.kind=ANY($4)
-           AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp() AND l.removed_at IS NULL
-         FOR SHARE OF a,s,l,g,i",
+        concat!(
+            "SELECT a.id FROM accounts a JOIN account_sessions s ON s.account_id=a.id
+             JOIN entities i ON i.id=$3 JOIN libraries l ON l.id=i.library_id
+             JOIN library_access g ON g.library_id=l.id AND g.account_id=a.id
+             WHERE a.id=$1 AND s.id=$2 AND NOT a.disabled AND i.available AND i.kind=ANY($4)
+               AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp() AND l.removed_at IS NULL",
+            crate::rights::age_open!("i", "$1"),
+            "FOR SHARE OF a,s,l,g,i"
+        ),
     )
     .bind(session.user)
     .bind(session.id)

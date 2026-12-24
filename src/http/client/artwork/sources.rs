@@ -97,7 +97,9 @@ impl Item {
                 SELECT i.id,i.parent_id,i.library_id,0 FROM entities i
                 JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
                 JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$2
-                WHERE i.id=$1 AND i.available
+                WHERE i.id=$1 AND i.available",
+            crate::rights::age_open!("i", "$2"),
+            "
                 UNION ALL SELECT p.id,p.parent_id,p.library_id,h.depth+1
                 FROM chain h JOIN entities p ON p.id=h.parent_id AND p.library_id=h.library_id
                 WHERE h.depth<2

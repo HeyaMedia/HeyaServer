@@ -121,7 +121,7 @@ pub(super) async fn choose(
     limits: &Limits,
 ) -> Result<Work> {
     let mut conn = pool.acquire().await?;
-    let mut rows = sqlx::query_as::<_, Candidate>(
+    let mut rows = sqlx::query_as::<_, Candidate>(concat!(
         "SELECT f.id AS file_id,link.part_number AS position,f.size_bytes,link.edition_label,
                 lower(reverse(split_part(reverse(f.path),'.',1))) AS extension,
                 f.status<>'missing' AS present,f.duration_ms,
@@ -136,9 +136,10 @@ pub(super) async fn choose(
          JOIN library_paths path ON path.id=f.library_path_id AND path.library_id=i.library_id
          LEFT JOIN entity_progress p ON p.account_id=a.account_id AND p.entity_id=i.id
          LEFT JOIN entity_files chosen ON chosen.entity_id=i.id AND chosen.file_id=p.preferred_file_id
-         WHERE a.account_id=$1 AND i.id=$2 AND i.available AND f.class='primary'
-         ORDER BY link.part_number,f.id",
-    ).bind(user).bind(item).fetch_all(&mut *conn).await?;
+         WHERE a.account_id=$1 AND i.id=$2 AND i.available AND f.class='primary'",
+        crate::rights::age_open!("i", "$1"),
+        "ORDER BY link.part_number,f.id"
+    )).bind(user).bind(item).fetch_all(&mut *conn).await?;
     let ids: Vec<_> = rows
         .iter()
         .filter(|row| row.present)

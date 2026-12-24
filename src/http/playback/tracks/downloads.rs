@@ -83,6 +83,7 @@ const ROWS: &str = "
     JOIN library_paths root ON root.id=f.library_path_id JOIN libraries l ON l.id=root.library_id
     JOIN library_access g ON g.library_id=l.id JOIN accounts a ON a.id=g.account_id
     WHERE f.id=$1 AND a.id=$2 AND NOT a.disabled AND l.removed_at IS NULL AND f.status='ok'
+      AND (a.max_age IS NULL OR age_allows_file(a.id,f.id))
       AND f.class IN ('primary','extra') AND stream.kind='subtitle' AND stream.source='download'";
 
 /// A stored file, when it is a regular file within the sidecar limit.

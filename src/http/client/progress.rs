@@ -168,7 +168,7 @@ pub(super) async fn continuing(
           JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
           WHERE p.account_id=$1 AND a.account_id=$1 AND i.library_id=ANY($2) AND i.available
           AND (p.finished OR p.position>0 OR p.reading_progression>0)
-          AND i.kind=ANY($3)
+          AND i.kind=ANY($3)", crate::rights::age_open!("i", "$1"), "
         ), roots AS (
           SELECT DISTINCT r.id,r.library_id,r.kind FROM activity a
           JOIN entities s ON s.id=a.parent_id AND s.library_id=a.library_id AND s.kind='season' AND s.available
@@ -291,11 +291,12 @@ pub(super) async fn save(
     Query(query): Query<ReturnItem>,
     Json(mut p): Json<Progress>,
 ) -> Result<Response, ApiError> {
-    let kind: String = sqlx::query_scalar(
+    let kind: String = sqlx::query_scalar(concat!(
         "SELECT i.kind FROM entities i JOIN library_access a USING(library_id)
-        JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
-        WHERE i.id=$1 AND a.account_id=$2 AND i.available",
-    )
+             JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+             WHERE i.id=$1 AND a.account_id=$2 AND i.available",
+        crate::rights::age_open!("i", "$2")
+    ))
     .bind(id)
     .bind(session.user)
     .fetch_one(&pool)
