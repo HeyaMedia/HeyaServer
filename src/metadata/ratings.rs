@@ -44,12 +44,21 @@ pub(crate) const RATING: &str = " LEFT JOIN LATERAL (
     ) r
 ) certification ON true";
 
-/// The titles that [`RATING`] gives a value.
-pub(crate) const RATED: &str = "b.id IN (
-    SELECT entity_id FROM entities_details WHERE key='content_rating'
+macro_rules! rated_ids {
+    () => {
+        "SELECT entity_id FROM entities_details WHERE key='content_rating'
     UNION ALL SELECT entity_id FROM entities_details WHERE key='certification' AND value LIKE
         (SELECT value FROM config WHERE account_id IS NULL AND key='rating_country')||':%'
-    UNION ALL SELECT entity_id FROM entity_overrides WHERE key='content_rating' AND value<>'')";
+    UNION ALL SELECT entity_id FROM entity_overrides WHERE key='content_rating' AND value<>''"
+    };
+}
+
+/// The IDs of the titles that [`RATING`] gives a value. One title can appear
+/// more than once.
+pub(crate) const RATED_IDS: &str = rated_ids!();
+
+/// Whether [`RATING`] gives the title `b` a value.
+pub(crate) const RATED: &str = concat!("b.id IN (", rated_ids!(), ")");
 
 fn rating(text: &str) -> Option<&str> {
     writer::clean(text).filter(|text| text.len() <= 32 && !text.chars().any(char::is_control))

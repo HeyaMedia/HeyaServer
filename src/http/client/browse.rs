@@ -1952,13 +1952,21 @@ async fn library_options(
     }
     sql.push("]::bigint[] counts, array_remove(ARRAY[");
     let any = |sql: &mut QueryBuilder<Postgres>, id: &'static str, from: &str, condition: &str| {
-        sql.push("CASE WHEN EXISTS(SELECT FROM ").push(from);
-        scope(sql, libs, kinds, copies);
-        sql.push(" AND (")
-            .push(condition)
-            .push(")) THEN ")
-            .push_bind(id)
-            .push(" END,");
+        if condition == HAS_CONTENT_RATING {
+            // Start from the rated titles. Asked of each title, a library
+            // without any rating compared every song with every rating.
+            sql.push("CASE WHEN EXISTS(SELECT FROM (")
+                .push(crate::metadata::RATED_IDS)
+                .push(") rated CROSS JOIN LATERAL (SELECT FROM ")
+                .push(from);
+            scope(sql, libs, kinds, copies);
+            sql.push(" AND b.id=rated.entity_id OFFSET 0) b");
+        } else {
+            sql.push("CASE WHEN EXISTS(SELECT FROM ").push(from);
+            scope(sql, libs, kinds, copies);
+            sql.push(" AND (").push(condition).push(")");
+        }
+        sql.push(") THEN ").push_bind(id).push(" END,");
     };
     for (id, condition) in FIELD_AVAILABILITY {
         // The list of genres below answers this one.
