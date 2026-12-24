@@ -50,7 +50,7 @@ Keep passwords and tokens out of command arguments and logs.
 | `PUT /v1/items/{id}/continue` | Hide an existing position from Continue with `{"hidden":true}`. Restore it with `{"hidden":false}`. |
 | `PUT /v1/items/{id}/progress` | Stores `position`, `unit`, and `finished` for the current user. |
 | `POST /v1/play` | Start a video from a catalog item and the player's capabilities. |
-| `POST /v1/play/audio` | Start or preload a track or audiobook chapter. |
+| `POST /v1/play/audio` | Start or preload a track or audiobook chapter. Send `preload: true` for a song that starts later: the server then waits up to 5 seconds for its volume instead of 0.3. |
 | `POST /v1/play/audio/order` | Read the current member and neighbors without a ticket. |
 | `GET /v1/languages` | List audio and subtitle preference choices. |
 | `POST /v1/play/{id}/next` | Open the next part or episode in the current playback session. |
