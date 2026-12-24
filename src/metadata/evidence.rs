@@ -470,6 +470,17 @@ pub(super) async fn load(
     id: Uuid,
     language: Option<&str>,
 ) -> sqlx::Result<Option<Discovery>> {
+    load_with(conn, id, language, None).await
+}
+
+/// The same, with the store IDs of the song already read by
+/// [`super::storefront::song_claims`].
+pub(super) async fn load_with(
+    conn: &mut PgConnection,
+    id: Uuid,
+    language: Option<&str>,
+    claimed: Option<Claims>,
+) -> sqlx::Result<Option<Discovery>> {
     let Some(mut local) = sqlx::query_as::<_, Local>(
         "SELECT e.kind,e.title,e.year,e.duration_ms,
                 CASE e.kind WHEN 'album' THEN coalesce(
@@ -526,7 +537,10 @@ pub(super) async fn load(
             .iter()
             .any(|key| details.contains_key(*key))
     {
-        details.extend(super::storefront::claims(conn, id, &local.kind).await?);
+        details.extend(match claimed {
+            Some(claimed) => claimed,
+            None => super::storefront::claims(conn, id, &local.kind).await?,
+        });
     }
     let kind = match (local.kind.as_str(), local.anime) {
         ("series", true) => "anime",

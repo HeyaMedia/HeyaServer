@@ -719,11 +719,19 @@ async fn from_lists(
 ) -> Result<(usize, Vec<Job>)> {
     use futures_util::{StreamExt, TryStreamExt};
     let started = std::time::Instant::now();
+    let ids: Vec<Uuid> = jobs.iter().map(|job| job.id).collect();
+    let claims = super::storefront::song_claims(pool, &ids).await?;
+    let claims = &claims;
     let answers: Vec<_> = futures_util::stream::iter(jobs)
         .map(|job| async move {
-            let evidence =
-                evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref())
-                    .await?;
+            let claimed = claims.get(&job.id).cloned().unwrap_or_default();
+            let evidence = evidence::load_with(
+                &mut *pool.acquire().await?,
+                job.id,
+                job.language.as_deref(),
+                Some(claimed),
+            )
+            .await?;
             let id = match &evidence {
                 Some(evidence) => lists.answer(pool, client, &job, evidence).await?,
                 None => None,
@@ -1595,7 +1603,7 @@ pub(super) async fn seed_unlisted_songs(pool: &PgPool) {
 
 async fn seed_round(pool: &PgPool) -> sqlx::Result<u64> {
     // An album settles for ten minutes before its songs are queued.
-    let round = crate::rounds::begin(pool, "unlisted_songs", 15).await?;
+    let round = crate::rounds::begin(pool, "unlisted_songs", 1).await?;
     let seeded = sqlx::query(
         "WITH unlisted AS MATERIALIZED (
              SELECT t.id,t.parent_id,t.library_id FROM entities t

@@ -3,7 +3,8 @@ use heya_metadata_client::{
     Client, Read,
     api::{Claims, Detail, Discovery, Hit, Link, LinkQuery, Record, Search},
 };
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
+use std::collections::HashMap;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
 
@@ -92,8 +93,46 @@ pub(super) async fn claims(conn: &mut PgConnection, id: Uuid, kind: &str) -> sql
     .bind(keys)
     .fetch_all(conn)
     .await?;
+    Ok(agreed(rows))
+}
+
+/// The same for many songs, with one statement.
+pub(super) async fn song_claims(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, Claims>> {
+    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT t.id,d.key,min(d.value),max(d.value) FROM entities t
+         JOIN entities a ON a.id=t.parent_id AND a.kind='album' AND a.available
+         JOIN entities artist ON artist.id=a.parent_id AND artist.available
+         JOIN entity_files ef ON ef.entity_id=t.id
+         JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status='ok'
+             AND NOT f.rescan_needed AND NOT f.inspection_pending AND f.last_error IS NULL
+         JOIN library_files_details d ON d.file_id=f.id AND d.key IN
+             ('probe_music_tag_deezer_track_id','probe_music_tag_itunes_track_id')
+         WHERE t.id=ANY($1) AND t.kind='track' AND t.available
+           AND t.library_id=a.library_id AND artist.library_id=a.library_id
+           AND NOT EXISTS (SELECT FROM entity_metadata m
+               WHERE m.entity_id=t.id AND m.provider_entity_key IS NOT NULL)
+         GROUP BY t.id,d.key ORDER BY t.id,d.key",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut songs: HashMap<Uuid, Vec<(String, String, String)>> = HashMap::new();
+    for (id, key, lo, hi) in rows {
+        songs.entry(id).or_default().push((key, lo, hi));
+    }
+    Ok(songs
+        .into_iter()
+        .map(|(id, rows)| (id, agreed(rows)))
+        .collect())
+}
+
+/// The one store ID that the files agree on.
+fn agreed(rows: Vec<(String, String, String)>) -> Claims {
     if rows.iter().any(|(_, lo, hi)| lo != hi) {
-        return Ok(Claims::new());
+        return Claims::new();
     }
     // Ask one source for its own ID. File tags do not establish a crosswalk.
     let mut ids = Claims::new();
@@ -112,7 +151,7 @@ pub(super) async fn claims(conn: &mut PgConnection, id: Uuid, kind: &str) -> sql
             break;
         }
     }
-    Ok(ids)
+    ids
 }
 
 /// Why the record behind a store ID is not the file's own, as a review reason.
