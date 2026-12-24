@@ -80,6 +80,27 @@ beside = ask(f"/Shows/{show}/Episodes", adjacentTo=episodes[1]["Id"])[1]["Items"
 expect("neighbours", [e["Id"] for e in beside], [e["Id"] for e in episodes[:3]])
 expect("episodes of a season", names(parentId=season), [e["Name"] for e in episodes])
 
+# What is around the titles.
+drama = ask("/Genres", parentId=films)[1]["Items"]
+expect("genres", [(g["Name"], g["Type"]) for g in drama], [("Test", "Genre")])
+expect("titles of a genre", names(parentId=films, genreIds=drama[0]["Id"]), every)
+expect("no genre", ask("/Genres", searchTerm="nothing like it")[1]["TotalRecordCount"], 0)
+sql(BOX, f"INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES('{show}','network',0,'Card One')")
+studio = ask("/Studios", searchTerm="card")[1]["Items"]
+expect("a network is a studio", [s["Name"] for s in studio], ["Card One"])
+expect("titles of a network", [i["Id"] for i in ask("/Items", studioIds=studio[0]["Id"], recursive="true",
+                               includeItemTypes="Movie,Series")[1]["Items"]], [show])
+expect("years", bool(ask("/Items/Filters", parentId=films)[1]["Years"]), True)
+near = [i["Id"] for i in ask(f"/Items/{film['Id']}/Similar")[1]["Items"]]
+expect("films like a film", (len(near), film["Id"] in near, show in near), (len(every) - 1, False, False))
+expect("suggestions", {i["Type"] for i in ask("/Items/Suggestions", type="Movie", limit=2)[1]["Items"]}, {"Movie"})
+expect("the page of suggestions", len(ask("/Items/Suggestions", limit=2)[1]["Items"]), 2)
+expect("no song is suggested", ask("/Items/Suggestions", type="Audio")[1]["Items"], [])
+expect("where an episode is", [i["Id"] for i in ask(f"/Items/{episodes[0]['Id']}/Ancestors")[1]], [season, show, shows])
+expect("where a film is", [i["Id"] for i in ask(f"/Items/{film['Id']}/Ancestors")[1]], [films])
+own = ask("/Sessions")[1]
+expect("only its own sign-in", ([s["UserId"] for s in own], "LastPlaybackCheckIn" in own[0]), ([me], True))
+
 # Pictures.
 poster = f"/Items/{film['Id']}/Images/Primary"
 code, data, headers = ask(poster, maxWidth=100)
@@ -96,7 +117,8 @@ expect("another account in the path", ask(f"/Users/{other}/Items")[0], 403)
 expect("a bad account", ask("/Items", userId="x")[0], 400)
 expect("a bad limit", ask("/Items", limit="x")[0], 400)
 kept, token = token, None
-for path in (poster, "/Items", "/UserViews", f"/Items/{film['Id']}", "/Persons"):
+for path in (poster, "/Items", "/UserViews", f"/Items/{film['Id']}", "/Persons", "/Genres", "/Studios",
+             "/Items/Filters", "/Items/Suggestions", "/Shows/Upcoming", "/Sessions", f"/Items/{film['Id']}/Similar"):
     expect(f"{path} without a sign-in", ask(path)[0], 401)
 token = kept
 expect("no further parts", ask(f"/Videos/{film['Id']}/AdditionalParts")[1]["Items"], [])
@@ -109,6 +131,8 @@ expect("one library", [v["CollectionType"] for v in ask("/UserViews")[1]["Items"
 for path in (poster, f"/Items/{film['Id']}", f"/Items/{films}", f"/MediaSegments/{film['Id']}",
              f"/Items/{film['Id']}/SpecialFeatures"):
     expect(f"hidden {path}", ask(path)[0], 404)
+for path in ("/Genres", "/Studios", "/Items/Filters", "/Items/Suggestions"):
+    expect(f"hidden library in {path}", ask(path, parentId=films)[0], 404)
 expect("hidden library as parent", ask("/Items", parentId=films)[0], 404)
 expect("hidden by ID", names(ids=film["Id"]), [])
 expect("hidden parts", ask(f"/Videos/{film['Id']}/AdditionalParts")[0], 404)

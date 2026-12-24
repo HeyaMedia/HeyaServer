@@ -5,6 +5,7 @@
 
 mod address;
 mod answer;
+mod around;
 mod conversion;
 mod images;
 mod item;
@@ -128,6 +129,26 @@ fn routes() -> Router<PgPool> {
         .route("/items", get(lists::items))
         .route("/users/{user}/items", get(lists::items))
         .route("/items/latest", get(lists::latest))
+        .route("/items/suggestions", get(around::suggestions))
+        .route("/items/filters", get(around::filters))
+        .route("/items/filters2", get(around::filters2))
+        .route("/items/{item}/similar", get(around::similar))
+        .route("/items/{item}/ancestors", get(around::ancestors))
+        .route("/items/{item}/collections", get(around::no_list))
+        .route("/items/{item}/themesongs", get(around::theme))
+        .route("/items/{item}/themevideos", get(around::theme))
+        .route("/items/{item}/thememedia", get(around::themes))
+        .route("/movies/{item}/similar", get(around::similar))
+        .route("/shows/{item}/similar", get(around::similar))
+        .route("/shows/upcoming", get(around::upcoming))
+        .route("/genres", get(around::genres))
+        .route("/studios", get(around::studios))
+        .route("/localization/cultures", get(around::languages))
+        .route("/getutctime", get(around::clock))
+        .route("/branding/splashscreen", get(around::no_picture))
+        .route("/userimage", get(around::no_picture))
+        .route("/livestreams/close", post(session::capabilities))
+        .route("/sessions", get(session::own))
         .route("/users/{user}/items/latest", get(lists::latest))
         .route("/useritems/resume", get(lists::resume))
         .route("/users/{user}/items/resume", get(lists::resume))

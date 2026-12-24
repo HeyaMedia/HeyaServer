@@ -65,6 +65,28 @@ expect("the person of the film", "00000000000040008000000000000001" in people, T
 expect("is found", page("/Persons", searchTerm="only there")[1], 1)
 hidden = {film, show, season, episode}
 
+# Names that only the closed titles have, and an episode that airs today.
+for one, key, value in ((film, "genre", "Western"), (film, "studio", "Only Studio"),
+                        (show, "network", "Only Network"), (film, "content_rating", "Only-18")):
+    sql(BOX, "INSERT INTO entities_details(entity_id,key,ordinal,value) "
+             f"VALUES('{one}','{key}',90,'{value}')")
+sql(BOX, f"UPDATE entities SET year=1901 WHERE id='{film}'")
+sql(BOX, f"UPDATE entities SET release_date=current_date WHERE id='{episode}'")
+OWN = {"Western", "Only Studio", "Only Network", "Only-18", 1901}
+
+
+def words():
+    legacy, names = ask("/Items/Filters")[1], ask("/Items/Filters2")[1]["Genres"]
+    found = set(legacy["Genres"]) | set(legacy["OfficialRatings"]) | set(legacy["Years"])
+    for path in ("/Genres", "/Studios"):
+        names = names + ask(path)[1]["Items"]
+    return found | {one["Name"] for one in names}
+
+
+expect("all names before the limit", OWN - words(), set())
+expect("airs today", page("/Shows/Upcoming"), ([episode], 1))
+expect("like another film", film in page(f"/Items/{other}/Similar")[0], True)
+
 # Something to continue, before the limit.
 for one in (film, episode):
     report = {"ItemId": one, "PositionTicks": 20_000_000}
@@ -83,6 +105,8 @@ LISTS = {
 SHUT = [f"/Items/{one}" for one in hidden] + [f"/Items/{one}/Images/Primary" for one in hidden] + [
     f"/Items?parentId={show}", f"/Items?parentId={season}", f"/Shows/{show}/Seasons",
     f"/Shows/{show}/Episodes", f"/MediaSegments/{film}", f"/Items/{film}/SpecialFeatures", f"/Videos/{film}/AdditionalParts",
+    f"/Items/{film}/Similar", f"/Items/{episode}/Ancestors", f"/Items/{film}/Collections",
+    f"/Items/{film}/ThemeSongs", f"/Items/{film}/ThemeMedia",
     f"/UserItems/{film}/UserData", f"/Videos/{film}/stream?static=true", f"/Items/{film}/Download",
     f"/Videos/{film}/stream?static=true&mediaSourceId={sources[film]['Id']}",
 ]
@@ -104,7 +128,9 @@ def closed(what):
                                ("/Sessions/Playing/Progress",
                                 {"ItemId": film, "PositionTicks": 30_000_000}, "POST")):
         expect(f"{what}: {method} {path}", ask(path, body, method)[0], 404)
-    for path in ("/UserItems/Resume", "/Shows/NextUp"):
+    expect(f"{what}: names of genres, studios, ratings and years", OWN & words(), set())
+    for path in ("/UserItems/Resume", "/Shows/NextUp", "/Shows/Upcoming", "/Items/Suggestions",
+                 f"/Items/{other}/Similar"):
         found, total = page(path)
         expect(f"{what}: {path}", (hidden & set(found), total), (set(), len(found)))
     expect(f"{what}: latest", hidden & {one["Id"] for one in ask("/Items/Latest")[1]}, set())

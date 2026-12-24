@@ -213,6 +213,33 @@ struct Credentials {
     password: String,
 }
 
+fn described(caller: &Caller) -> Answer<Value> {
+    Ok(json!({
+        "Id": id(caller.session),
+        "UserId": id(caller.rights.account),
+        "UserName": caller.name,
+        "ServerId": server::id()?,
+        "IsActive": true,
+        "LastActivityDate": time(chrono::Utc::now()),
+        // The apps of Android refuse the whole sign-in without this one.
+        "LastPlaybackCheckIn": "0001-01-01T00:00:00.0000000Z",
+        "PlayState": {"CanSeek": false, "IsPaused": false, "IsMuted": false,
+            "RepeatMode": "RepeatNone", "PlaybackOrder": "Default"},
+        "AdditionalUsers": [],
+        "PlayableMediaTypes": [],
+        "SupportedCommands": [],
+        "NowPlayingQueue": [],
+        "SupportsMediaControl": false,
+        "SupportsRemoteControl": false,
+        "HasCustomDeviceName": false,
+    }))
+}
+
+/// The sign-in that asks. An app is not shown the others of the account.
+pub(super) async fn own(caller: Caller) -> Answer<Json<Value>> {
+    Ok(Json(json!([described(&caller)?])))
+}
+
 /// Some apps send no media type with the body, so it is read as it is.
 pub(super) async fn sign_in(
     peer: Peer,
@@ -255,25 +282,7 @@ pub(super) async fn sign_in(
     let server = server::id()?;
     Ok(Json(json!({
         "User": user(&caller)?,
-        "SessionInfo": {
-            "Id": id(caller.session),
-            "UserId": id(caller.rights.account),
-            "UserName": caller.name,
-            "ServerId": server,
-            "IsActive": true,
-            "LastActivityDate": time(chrono::Utc::now()),
-            // The apps of Android refuse the whole sign-in without this one.
-            "LastPlaybackCheckIn": "0001-01-01T00:00:00.0000000Z",
-            "PlayState": {"CanSeek": false, "IsPaused": false, "IsMuted": false,
-                "RepeatMode": "RepeatNone", "PlaybackOrder": "Default"},
-            "AdditionalUsers": [],
-            "PlayableMediaTypes": [],
-            "SupportedCommands": [],
-            "NowPlayingQueue": [],
-            "SupportsMediaControl": false,
-            "SupportsRemoteControl": false,
-            "HasCustomDeviceName": false,
-        },
+        "SessionInfo": described(&caller)?,
         "AccessToken": token,
         "ServerId": server,
     }))

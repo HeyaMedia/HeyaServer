@@ -12,6 +12,8 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_sign_in.py` | Checks how apps sign in: tokens, limits on wrong passwords and what ends a sign-in |
 | `check_lists.py` | Checks lists, titles and pictures, and that they stay hidden without a right to the library |
 | `check_marks.py` | Checks watched marks, saved titles, reports of players and the answer before playing |
+| `check_apps.py` | Asks what the sources of five apps ask, and reads the answers as strictly as they do |
+| `kits.py` | Reads the data models in the kits that those apps use |
 | `check_age.py` | Checks that a title above the age limit stays hidden in every route, also through its files and people |
 | `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |
 | `check_pictures.py` | Checks pictures that an app asks for without a token, and what ends that |
@@ -33,6 +35,8 @@ To check another server, set `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSW
 Run each `check_*.py` in the same way.
 `check_convert.py` needs a library of its own: `python3 samples.py /tmp/conversion --conversion`.
 `check_web.py` also needs the folder of a built web client in `HEYA_TEST_WEB`.
+`check_apps.py` needs the sources of the kits. Its first lines name the folders.
+It does not show that an app works. Only a run of the app does.
 `check_music.py` compares each answer with the OpenSubsonic description when `HEYA_OPENSUBSONIC` names its `openapi` folder.
 
 The walk changes the watched state of one episode. Do not run it against a server that people use.

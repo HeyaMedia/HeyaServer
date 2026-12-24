@@ -80,6 +80,15 @@ impl Library {
     }
 }
 
+/// One of the libraries.
+pub(super) async fn view(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Item> {
+    let mut found = libraries(pool, caller).await?.into_iter();
+    found
+        .find(|library| library.id == id)
+        .ok_or(Refusal::Missing)?
+        .view()
+}
+
 pub(super) async fn views(caller: Caller, State(pool): State<PgPool>) -> Answer<Json<Value>> {
     let items = libraries(&pool, &caller).await?;
     let items: Vec<Item> = items
@@ -89,7 +98,7 @@ pub(super) async fn views(caller: Caller, State(pool): State<PgPool>) -> Answer<
     json(&page(items, 0))
 }
 
-fn page<T>(items: Vec<T>, start: i64) -> Page<T> {
+pub(super) fn page<T>(items: Vec<T>, start: i64) -> Page<T> {
     Page {
         total_record_count: items.len() as i64 + start,
         start_index: start,
@@ -311,18 +320,19 @@ impl Filter {
                     AND w.account_id=viewer.id AND NOT w.finished AND w.position>0)",
             );
         }
-        for (key, digest, values) in [
-            ("genre", "genre:", &self.genre_ids),
-            ("studio", "studio:", &self.studio_ids),
+        // Apps see the network of a show as its studio.
+        for (keys, digest, values) in [
+            ("'genre'", "genre:", &self.genre_ids),
+            ("'studio','network'", "studio:", &self.studio_ids),
         ] {
             if values.is_empty() {
                 continue;
             }
             sql.push(
-                " AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key='",
+                " AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key IN (",
             )
-            .push(key)
-            .push("' AND substring(sha256(convert_to('")
+            .push(keys)
+            .push(") AND substring(sha256(convert_to('")
             .push(digest)
             .push("'||lower(d.value),'UTF8')) FROM 1 FOR 16)=ANY(")
             .push_bind(values.clone())
@@ -451,7 +461,7 @@ fn number(params: &Params, name: &'static str) -> Answer<Option<i64>> {
 }
 
 /// The first title and the number of titles of a page.
-fn window(params: &Params) -> Answer<(i64, i64)> {
+pub(super) fn window(params: &Params) -> Answer<(i64, i64)> {
     let start = number(params, "startindex")?.unwrap_or(0).min(10_000_000);
     Ok((start, number(params, "limit")?.unwrap_or(MOST).min(MOST)))
 }
@@ -483,13 +493,13 @@ async fn saved(pool: &PgPool, account: Uuid) -> Answer<Vec<Uuid>> {
 }
 
 /// What a parent is: one of the libraries, or a series or season.
-enum Parent {
+pub(super) enum Parent {
     Library(Uuid),
     Series(Uuid),
     Season(Uuid),
 }
 
-async fn parent(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Parent> {
+pub(super) async fn parent(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Parent> {
     if caller.rights.libraries.contains(&id) {
         return Ok(Parent::Library(id));
     }
@@ -942,12 +952,7 @@ pub(super) async fn one(
 ) -> Answer<Json<Value>> {
     let wanted = named(&names, "item")?;
     if caller.rights.libraries.contains(&wanted) {
-        let library = libraries(&pool, &caller)
-            .await?
-            .into_iter()
-            .find(|library| library.id == wanted)
-            .ok_or(Refusal::Missing)?;
-        return json(&library.view()?);
+        return json(&view(&pool, &caller, wanted).await?);
     }
     match item::one(&pool, &caller, wanted).await {
         Err(Refusal::Missing) => {}
