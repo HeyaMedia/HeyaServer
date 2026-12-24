@@ -367,7 +367,7 @@ An empty queue alone cannot establish successful synchronization.
 | --- | --- |
 | `GET /users` | Lists users, roles, enabled flags, library grants, and active sign-in counts |
 | `POST /users` | Creates a standard account with `username` and `password`. It starts with no grants. |
-| `PATCH /users/{id}` | Accepts `admin`, `enabled`, `password`, and `library_ids`. An explicit list replaces all grants. |
+| `PATCH /users/{id}` | Accepts `admin`, `enabled`, `password`, `library_ids`, `all_libraries`, `streaming` and `clears_limits`. An explicit list replaces all grants. |
 | `DELETE /users/{id}` | Deletes another account, grants, sessions, tickets and saved progress |
 | `GET /sessions` | Lists unexpired sign-ins and API tokens. `api_token` marks a token. |
 | `DELETE /sessions/{id}` | Revokes one sign-in or API token and its file tickets |
@@ -375,6 +375,37 @@ An empty queue alone cannot establish successful synchronization.
 A role change, password reset, or account disablement revokes existing sessions and [API tokens](profile.md#api-tokens).
 These routes require a password sign-in.
 An administrator cannot delete, disable, or demote their own account through HTTP.
+
+#### Libraries
+
+Set `all_libraries` to `true` to grant every library, including libraries that you add later.
+Sending `library_ids` turns it off.
+
+#### Streaming limits
+
+`streaming` replaces all five limits of an account. A null value means no limit.
+
+| Field | Limit |
+| --- | --- |
+| `max_video_height` | Picture height, 144 to 8640 |
+| `max_video_kbps` | Video bitrate, 500 to 200000 |
+| `max_music_kbps` | Music bitrate, 128 to 10000 |
+| `may_convert_video` | Whether the server may convert video for the account |
+| `max_streams` | Sign-ins that can play at the same time, 1 to 100 |
+
+The server picks a permitted version or converts the file. If neither is possible, it refuses the request.
+
+| Error | Meaning |
+| --- | --- |
+| `quality_not_allowed` | The file is over a limit and no permitted copy exists |
+| `conversion_not_allowed` | The file needs a video conversion that the account cannot have |
+| `stream_limit` | Too many other sign-ins are playing |
+
+- A stricter limit ends the running streams of the account. A raised limit does not.
+- A sign-in never counts against itself. A stream that reads nothing for 60 seconds stops counting.
+- Books are not limited.
+- An administrator cannot have limits (`admin_limit`). To make an account with limits an administrator, send `clears_limits: true`. Without it, the request is refused with `clears_limits`.
+- On the command line, `heya user promote NAME --clear-limits` does the same.
 
 ### Last.fm API key
 
