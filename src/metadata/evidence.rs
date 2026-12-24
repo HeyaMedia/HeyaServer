@@ -114,6 +114,41 @@ fn store_number(value: &str, letter: char) -> Option<u64> {
         .filter(|n| *n > 0)
 }
 
+/// The one barcode that an album's files name.
+async fn barcode(conn: &mut PgConnection, album: Uuid) -> sqlx::Result<Option<String>> {
+    let tags: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT d.value FROM entities t JOIN entity_files f ON f.entity_id=t.id
+         JOIN library_files_details d ON d.file_id=f.file_id AND d.key='probe_music_tag_barcode'
+         WHERE t.parent_id=$1 AND t.kind='track' AND t.available LIMIT 50",
+    )
+    .bind(album)
+    .fetch_all(conn)
+    .await?;
+    let mut codes: Vec<String> = tags.iter().filter_map(|tag| gtin(tag)).collect();
+    // One code is written with and without its leading zeros.
+    codes.sort_by(|a, b| a.trim_start_matches('0').cmp(b.trim_start_matches('0')));
+    codes.dedup_by(|a, b| a.trim_start_matches('0') == b.trim_start_matches('0'));
+    Ok(match codes.len() {
+        1 => codes.pop(),
+        _ => None,
+    })
+}
+
+/// The digits of a tag that is a barcode, with the right length and check digit.
+fn gtin(tag: &str) -> Option<String> {
+    let code: String = tag.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+    if !matches!(code.len(), 8 | 12 | 13 | 14) || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let sum: u32 = code
+        .bytes()
+        .rev()
+        .enumerate()
+        .map(|(i, b)| u32::from(b - b'0') * if i % 2 == 0 { 1 } else { 3 })
+        .sum();
+    (sum % 10 == 0 && code.bytes().any(|b| b != b'0')).then_some(code)
+}
+
 /// What the metadata service may check a store's records with: the lengths of
 /// an album's songs and the store number in the tags. Only an unmatched album
 /// or song sends them, so a matched one is never asked about again.
@@ -138,6 +173,9 @@ async fn store_hints(
         return Ok(());
     }
     let album = kind == "release_group";
+    if album && ids.is_empty() {
+        hints.barcode = barcode(conn, id).await?;
+    }
     if album {
         let lengths: Vec<Option<i64>> = sqlx::query_scalar(
             "SELECT duration_ms FROM entities WHERE parent_id=$1 AND kind='track' AND available",

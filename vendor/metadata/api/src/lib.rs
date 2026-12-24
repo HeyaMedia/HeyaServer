@@ -112,6 +112,10 @@ pub struct Hints {
     /// A store number found in the files. It is checked, never taken as identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clue: Option<StoreClue>,
+    /// The barcode that an album's files name. A MusicBrainz release with it
+    /// is the answer when its artist and its own title agree too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barcode: Option<String>,
 }
 
 /// Where to look first when a store would be searched.
@@ -136,6 +140,9 @@ impl Hints {
             && self.track_count.is_none_or(|n| n > 0)
             && self.track_seconds.len() <= ALBUM_TRACKS
             && self.clue.as_ref().is_none_or(|c| c.deezer > 0)
+            && self.barcode.as_ref().is_none_or(|code| {
+                (8..=14).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
+            })
     }
 }
 #[derive(Debug, Default, Serialize, JsonSchema, Clone, Deserialize)]
