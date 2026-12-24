@@ -1913,7 +1913,8 @@ async fn library_options(
     for (id, expression) in SORT_FIELDS {
         match *id {
             "resolution" | "bitrate" => {
-                if music && *id == "resolution" {
+                // Only songs hold files in music, and none of it has a picture.
+                if music && (*id == "resolution" || !kinds.contains(&"track")) {
                     continue;
                 }
                 sql.push("CASE WHEN (SELECT ");
@@ -1941,9 +1942,9 @@ async fn library_options(
         }
     }
     sql.push("CASE WHEN kinds.found IS NOT NULL THEN 'random' END],NULL) sorts, ");
-    if kinds == ["track"] {
-        // Songs share few genres. Step from one name to the next in the index,
-        // instead of reading the genres of every song.
+    if music {
+        // Music shares few genres. Step from one name to the next in the index,
+        // instead of reading the genres of every song or album.
         let step = |sql: &mut QueryBuilder<Postgres>, after: &str| {
             sql.push("SELECT g.value FROM entities_details g JOIN entities b ON b.id=g.entity_id");
             scope(sql, libs, kinds);
@@ -1966,8 +1967,7 @@ async fn library_options(
         );
         scope(&mut sql, libs, kinds);
         // Video has few genres. Start from its titles.
-        sql.push(if music { "" } else { " OFFSET 0" })
-            .push(") g ORDER BY value LIMIT 100) genres FROM kinds");
+        sql.push(" OFFSET 0) g ORDER BY value LIMIT 100) genres FROM kinds");
     }
     // A generic plan over many filter expressions can spend more time compiling
     // LLVM code than reading the catalog. Keep the setting local to this query.
