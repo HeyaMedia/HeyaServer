@@ -149,7 +149,8 @@ fn hide_random(word: &str) -> String {
     for run in word.split_inclusive(|c| !inside(c)) {
         let body = run.trim_end_matches(|c| !inside(c));
         let random = body.len() >= 32
-            && uuid::Uuid::try_parse(body).is_err()
+            // Identifiers of items are written with their dashes.
+            && !(body.len() == 36 && uuid::Uuid::try_parse(body).is_ok())
             && body.bytes().any(|b| b.is_ascii_digit())
             && body.bytes().any(|b| b.is_ascii_alphabetic());
         clean.push_str(if random { "***" } else { body });
