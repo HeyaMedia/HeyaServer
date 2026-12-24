@@ -23,6 +23,7 @@ mod ratings;
 pub(crate) use ratings::{RATED, RATING, SETTING as RATING_COUNTRY, country as rating_country};
 mod second_try;
 mod snapshots;
+mod song_version;
 mod storefront;
 mod sync;
 mod viewing_orders;

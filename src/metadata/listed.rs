@@ -135,7 +135,7 @@ fn letters(text: &str) -> String {
 
 /// The title to compare, and whether it named the original mix, which many
 /// stores leave out.
-fn key(title: &str) -> (String, bool) {
+pub(super) fn key(title: &str) -> (String, bool) {
     let mut text = unfeatured(title);
     let mut original = false;
     for mark in ["(original mix)", "- original mix"] {
