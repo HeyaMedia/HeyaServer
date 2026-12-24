@@ -1187,11 +1187,12 @@ async fn submit_one(
     step.submitted += 1;
     match submission {
         Ok(Submission::Pending(receipt)) => {
+            let first = fallback(&job).0;
             save_receipt(
                 pool,
                 &mut job,
                 receipt.id,
-                receipt.retry_after.as_secs_f64().clamp(120.0, 3600.0),
+                receipt.retry_after.as_secs_f64().clamp(first, 3600.0),
             )
             .await?;
         }
@@ -1213,6 +1214,18 @@ async fn submit_one(
         }
     }
     Ok(step)
+}
+
+/// When to ask about a lookup that is still open: the first time, and the
+/// pause that doubles from there. The feed of finished lookups answers within
+/// seconds, so asking is only for an answer that the feed did not bring. A
+/// match that a person chose is asked about sooner.
+fn fallback(job: &Job) -> (f64, f64) {
+    if choice(job).is_some() {
+        (120.0, 120.0)
+    } else {
+        (600.0, 600.0)
+    }
 }
 
 async fn save_receipt(pool: &PgPool, job: &mut Job, receipt: Uuid, delay: f64) -> Result<bool> {
@@ -1307,10 +1320,11 @@ async fn outcome(
             if job.lock(&mut tx).await? {
                 sqlx::query(
                     "UPDATE entity_metadata SET attempts=attempts+1,
-                    next_retry_at=now()+make_interval(secs=>least(1800,120*(1<<least(attempts,4))))
+                    next_retry_at=now()+make_interval(secs=>least(1800,$2*(1<<least(attempts,4))))
                     WHERE entity_id=$1",
                 )
                 .bind(job.id)
+                .bind(fallback(job).1)
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
