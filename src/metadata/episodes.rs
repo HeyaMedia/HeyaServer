@@ -2,7 +2,7 @@
 //! seasons without a file, for the calendar and the missing episodes. The
 //! metadata service returns a series with its seasons in one saved read. The
 //! sync consumer fills the lists a few series at a time.
-use super::{documents, work::ACTIVE};
+use super::{checks, documents, work::ACTIVE};
 use anyhow::Result;
 use heya_metadata_client::{
     Client,
@@ -48,12 +48,16 @@ pub(crate) struct ListedEpisode {
     pub id: Option<Uuid>,
 }
 
+const JOB: &str = "episode_lists:1";
+
 #[derive(Default)]
 pub(super) struct Fill {
     next: Option<Instant>,
     after: Uuid,
     /// When each series was read, and the document that the read produced.
     read: HashMap<Uuid, (String, Instant)>,
+    /// The reads of earlier runs of the server are in `read`.
+    loaded: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -252,6 +256,15 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         return Ok(());
     }
     state.next = Some(now + PAUSE);
+    if !state.loaded {
+        state.read = checks::load(pool, JOB)
+            .await?
+            .into_iter()
+            .map(|(series, (document, left))| (series, (document, now + left)))
+            .collect();
+        state.after = checks::last(pool, JOB).await?.unwrap_or_default();
+        state.loaded = true;
+    }
     // Anime and other episode orders are not compared, so they need no lists.
     let sql = format!(
         "SELECT m.entity_id AS id,m.provider_entity_key AS provider,m.language,m.document_key,
@@ -300,6 +313,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
             if key != series.document_key {
                 changed.push(series.id);
             }
+            checks::save(pool, JOB, &[(series.id, key.clone())], wait).await?;
             state.read.insert(series.id, (key, now + wait));
         }
         state.after = series.id;

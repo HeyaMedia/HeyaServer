@@ -665,7 +665,7 @@ async fn albums(
             })
             .collect();
         if other.is_empty() {
-            state.settled.insert((Check::Albums, artist.artist), seen);
+            state.settle(Check::Albums, artist.artist, seen);
             continue;
         }
         if Instant::now() > until {
@@ -728,7 +728,7 @@ async fn albums(
         }
         if owners.is_empty() {
             if !reader.unsure {
-                state.settled.insert((Check::Albums, artist.artist), seen);
+                state.settle(Check::Albums, artist.artist, seen);
             }
             continue;
         }

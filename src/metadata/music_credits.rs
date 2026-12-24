@@ -1,7 +1,7 @@
 //! Save the MusicBrainz credits that file tags do not give, a few albums at a time.
 //! Rows have the source `provider`. A tag or user credit for the same person
 //! and role takes their place.
-use super::work::ACTIVE_LIBRARIES;
+use super::{checks, work::ACTIVE_LIBRARIES};
 use anyhow::Result;
 use heya_metadata_client::{
     Client, Uuid,
@@ -27,12 +27,16 @@ const RECORDINGS: usize = 500;
 const RELEASES: usize = 16;
 const CREDITS: usize = 200;
 
+const JOB: &str = "music_credits:1";
+
 #[derive(Default)]
 pub(super) struct Fill {
     next: Option<Instant>,
     after: Uuid,
-    /// The IDs sent for each album, and when to send them again.
-    read: HashMap<Uuid, (CreditRequest, Instant)>,
+    /// A stamp of the IDs sent for each album, and when to send them again.
+    read: HashMap<Uuid, (String, Instant)>,
+    /// The reads of earlier runs of the server are in `read`.
+    loaded: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -346,6 +350,15 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         return Ok(());
     }
     state.next = Some(now + PAUSE);
+    if !state.loaded {
+        state.read = checks::load(pool, JOB)
+            .await?
+            .into_iter()
+            .map(|(album, (sent, left))| (album, (sent, now + left)))
+            .collect();
+        state.after = checks::last(pool, JOB).await?.unwrap_or_default();
+        state.loaded = true;
+    }
     let sql = format!(
         "SELECT e.id,e.library_id FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='album' AND e.available
@@ -370,10 +383,11 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
             recordings,
             releases: release.into_iter().collect(),
         };
+        let sent = checks::stamp((&request.recordings, &request.releases)).to_string();
         let fresh = state
             .read
             .get(&album.id)
-            .is_some_and(|(sent, until)| *sent == request && now < *until);
+            .is_some_and(|(before, until)| *before == sent && now < *until);
         if !fresh && request != CreditRequest::default() {
             if asked.len() == BATCH
                 || all.recordings.len() + request.recordings.len() > RECORDINGS
@@ -383,7 +397,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
             }
             all.recordings.extend(&request.recordings);
             all.releases.extend(&request.releases);
-            asked.push((album, tracks, release, request));
+            asked.push((album, tracks, release, sent));
         }
         after = album.id;
         examined += 1;
@@ -396,9 +410,10 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         }
         match tokio::time::timeout(Duration::from_secs(20), client.credits(&all)).await {
             Ok(Ok(page)) => {
-                for (album, tracks, release, request) in asked {
+                for (album, tracks, release, sent) in asked {
                     save(pool, album, &tracks, release, &page).await?;
-                    state.read.insert(album.id, (request, now + AGE));
+                    checks::save(pool, JOB, &[(album.id, sent.clone())], AGE).await?;
+                    state.read.insert(album.id, (sent, now + AGE));
                 }
             }
             // The service is busy, old or has no MusicBrainz copy yet.

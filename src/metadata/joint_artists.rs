@@ -3,7 +3,7 @@
 //! the file tags or the matched credit separate it with MusicBrainz IDs, or
 //! every part is a known artist. A known combined name always stays whole.
 
-use super::{work::ACTIVE_LIBRARIES, wrong_artists};
+use super::{checks, work::ACTIVE_LIBRARIES, wrong_artists};
 use crate::library::{Credited, alike, arrange, artist_key, is_joint, pieces};
 use anyhow::Result;
 use futures_util::{StreamExt, stream};
@@ -52,11 +52,7 @@ pub(super) struct Fill {
     next: Option<Instant>,
 }
 
-/// The detail that keeps when to check a name again and the wait that led
-/// there, so that a restart goes on where the last run ended.
-const CHECKED: &str = "joint_check";
-/// Counted up when the rules change, so that every name is checked again.
-const RULES: &str = "2";
+const JOB: &str = "joint_artists:2";
 
 #[derive(sqlx::FromRow)]
 struct Candidate {
@@ -591,22 +587,20 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                ) own JOIN entity_metadata o ON o.entity_id=own.id
                WHERE o.match_state IN ('queued','pending')) AS settled,
                m.match_state='needs_review' AS review,
-               coalesce(split_part(c.value,' ',3)::bigint,0) AS waited
+               coalesce(c.waited,0) AS waited
          FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
          JOIN entity_metadata m ON m.entity_id=e.id
            AND m.match_state IN ('no_match','needs_review') AND m.provider_entity_key IS NULL
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-         LEFT JOIN entities_details c ON c.entity_id=e.id AND c.key='{CHECKED}' AND c.ordinal=0
-           AND split_part(c.value,' ',1)='{RULES}'
+         LEFT JOIN background_checks c ON c.entity_id=e.id AND c.job='{JOB}'
          WHERE l.kind='music'
-           AND (c.value IS NULL
-                OR split_part(c.value,' ',2)::bigint<=extract(epoch FROM now())::bigint)
+           AND (c.due_at IS NULL OR c.due_at<=now())
            AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? | and | with | presents | pres\\.? )'
            -- A part of a recorded split is not split again.
            AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.artist_id=e.id
                AND k.source='local' AND k.label IN ('joint_artist','joint_album_artist'))
-         ORDER BY c.value IS NOT NULL,m.match_state<>'needs_review',e.id DESC LIMIT {RUN}"
+         ORDER BY c.due_at IS NOT NULL,m.match_state<>'needs_review',e.id DESC LIMIT {RUN}"
     );
     let due: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .fetch_all(pool)
@@ -649,18 +643,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                 break;
             }
         };
-        sqlx::query(
-            "INSERT INTO entities_details(entity_id,key,ordinal,value)
-             SELECT id,$2,0,concat_ws(' ',$3::text,extract(epoch FROM now())::bigint+$4,$4)
-             FROM entities WHERE id=$1
-             ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
-        )
-        .bind(artist.id)
-        .bind(CHECKED)
-        .bind(RULES)
-        .bind(again.as_secs() as i64)
-        .execute(pool)
-        .await?;
+        checks::save(pool, JOB, &[(artist.id, String::new())], again).await?;
     }
     drop(decisions);
     // Names are left when the time ran out, so the next run follows soon.

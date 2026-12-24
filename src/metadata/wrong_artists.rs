@@ -17,7 +17,9 @@ mod unmatched;
 pub(super) use split::{plain, profile};
 
 use super::{
-    PROVIDER_ORDINAL, hierarchy,
+    PROVIDER_ORDINAL,
+    checks::{self, stamp},
+    hierarchy,
     kept::{self, Kept},
     snapshots::{self, Proof},
     work::{self, ACTIVE_LIBRARIES},
@@ -29,7 +31,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
 
@@ -39,6 +40,8 @@ const REST: Duration = Duration::from_secs(30);
 /// A credit can be corrected at the source.
 const AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60 * 60);
+/// A settled artist is checked again after a restart that comes later.
+const SETTLED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// What one run may spend on reads, so that the service has room for matching.
 const BUDGET: Duration = Duration::from_secs(5);
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -73,6 +76,10 @@ pub(super) struct Fill {
     /// What an artist looked like when a check last found nothing to do, by
     /// check and artist.
     settled: HashMap<(Check, Uuid), u64>,
+    /// Settled since the last save.
+    unsaved: Vec<(Check, Uuid, u64)>,
+    /// What earlier runs of the server settled is read.
+    resumed: bool,
     tried: HashMap<Uuid, Instant>,
     /// Credited artist records that were refused once, so that the credits
     /// that name them were read again.
@@ -94,14 +101,56 @@ enum Check {
     Unmatched,
 }
 
-/// Changes when the facts that a check reads change.
-fn stamp(facts: impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    facts.hash(&mut hasher);
-    hasher.finish()
+impl Check {
+    const ALL: [Self; 4] = [Self::Whole, Self::Albums, Self::Foreign, Self::Unmatched];
+
+    /// The name in `background_checks`.
+    fn job(self) -> &'static str {
+        match self {
+            Self::Whole => "artist_entry:1",
+            Self::Albums => "artist_albums:1",
+            Self::Foreign => "artist_names:1",
+            Self::Unmatched => "artist_unmatched:1",
+        }
+    }
 }
 
 impl Fill {
+    /// Nothing to do for this artist until its facts change.
+    fn settle(&mut self, check: Check, artist: Uuid, stamp: u64) {
+        self.settled.insert((check, artist), stamp);
+        self.unsaved.push((check, artist, stamp));
+    }
+
+    async fn load(&mut self, pool: &PgPool) -> sqlx::Result<()> {
+        if self.resumed {
+            return Ok(());
+        }
+        for check in Check::ALL {
+            for (artist, (seen, _)) in checks::load(pool, check.job()).await? {
+                if let Ok(seen) = seen.parse() {
+                    self.settled.insert((check, artist), seen);
+                }
+            }
+        }
+        self.resumed = true;
+        Ok(())
+    }
+
+    async fn save(&mut self, pool: &PgPool) -> sqlx::Result<()> {
+        for check in Check::ALL {
+            let items: Vec<_> = self
+                .unsaved
+                .iter()
+                .filter(|(of, ..)| *of == check)
+                .map(|(_, artist, stamp)| (*artist, stamp.to_string()))
+                .collect();
+            checks::save(pool, check.job(), &items, SETTLED).await?;
+        }
+        self.unsaved.clear();
+        Ok(())
+    }
+
     fn is_settled(&self, check: Check, artist: Uuid, stamp: u64) -> bool {
         self.settled.get(&(check, artist)) == Some(&stamp)
     }
@@ -311,12 +360,19 @@ pub(super) async fn pass(
     };
     state.next = Some(now + PAUSE);
     state.down = false;
+    state.load(pool).await?;
     // Each check has its own time, so a long one cannot starve the others.
     let until = || Instant::now() + BUDGET;
-    whole(pool, client, state, cache, until()).await?;
-    foreign::pass(pool, client, state, until()).await?;
-    unmatched::pass(pool, client, state, cache, until()).await?;
-    split::pass(pool, client, state, cache, until()).await?;
+    let checked = async {
+        whole(pool, client, state, cache, until()).await?;
+        foreign::pass(pool, client, state, until()).await?;
+        unmatched::pass(pool, client, state, cache, until()).await?;
+        split::pass(pool, client, state, cache, until()).await
+    }
+    .await;
+    // What is settled stays so, also when a later check failed.
+    state.save(pool).await?;
+    checked?;
     // A service that fails reads gets the full pause.
     if state.down {
         state.next = Some(Instant::now() + PAUSE);
@@ -417,7 +473,7 @@ async fn whole(
             }
             // Most artists are settled by their first album.
             if state.credits[&record].iter().any(|c| c.mbid == Some(bound)) {
-                state.settled.insert((Check::Whole, artist.artist), seen);
+                state.settle(Check::Whole, artist.artist, seen);
                 continue 'artists;
             }
         }
@@ -426,7 +482,7 @@ async fn whole(
             Some((credits.as_slice(), album.tagged))
         });
         let Some(Move { mbid, record }) = instead(&fold(&artist.title), bound, credits) else {
-            state.settled.insert((Check::Whole, artist.artist), seen);
+            state.settle(Check::Whole, artist.artist, seen);
             continue;
         };
         let current = credited_albums(pool, Some(&[artist.artist])).await?;

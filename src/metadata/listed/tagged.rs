@@ -9,7 +9,7 @@
 
 use super::{
     super::{
-        PROVIDER_ORDINAL, documents, hierarchy,
+        PROVIDER_ORDINAL, checks, documents, hierarchy,
         kept::{self, Kept},
         snapshots,
         work::{ACTIVE_LIBRARIES, Job},
@@ -24,8 +24,12 @@ use heya_metadata_client::{
 use sqlx::PgPool;
 use std::{
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const JOB: &str = "tagged_ids";
+/// The state of the song and its album says when to check again.
+const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Track lists read for this check, by album.
 pub(super) type Lists = HashMap<Uuid, Vec<Link>>;
@@ -349,6 +353,17 @@ pub(super) async fn repair(
     state: &mut Pass,
     until: Instant,
 ) -> Result<bool> {
+    if !state.loaded {
+        state.checked = checks::load(pool, JOB)
+            .await?
+            .into_iter()
+            .map(|(song, (seen, _))| {
+                let (version, record) = seen.split_once(' ').unwrap_or((&seen, ""));
+                (song, (version.to_owned(), record.parse().ok()))
+            })
+            .collect();
+        state.loaded = true;
+    }
     let scope = state.matched.scope(pool, kept::ALBUMS).await?;
     let rows = renamed(pool, scope.only.as_deref()).await?;
     let matched = state.matched.update(scope, rows, |song| song.album);
@@ -391,6 +406,9 @@ pub(super) async fn repair(
             match checked.await {
                 Ok(()) => {
                     state.later.remove(&song.song);
+                    let record = song.record.map_or_else(String::new, |id| id.to_string());
+                    let seen = format!("{} {record}", song.version);
+                    checks::save(pool, JOB, &[(song.song, seen)], AGE).await?;
                     state
                         .checked
                         .insert(song.song, (song.version.clone(), song.record));

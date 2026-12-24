@@ -164,9 +164,7 @@ pub(super) async fn pass(
             _ => None,
         };
         let Some(target) = target else {
-            state
-                .settled
-                .insert((Check::Unmatched, artist.artist), seen);
+            state.settle(Check::Unmatched, artist.artist, seen);
             continue;
         };
         let current = unbound(pool, Some(&[artist.artist])).await?;
@@ -216,9 +214,7 @@ pub(super) async fn pass(
             }
             Proof::No => {
                 refused.push(artist.name.as_str());
-                state
-                    .settled
-                    .insert((Check::Unmatched, artist.artist), seen);
+                state.settle(Check::Unmatched, artist.artist, seen);
                 state.tried.insert(artist.artist, Instant::now() + RETRY);
             }
         }

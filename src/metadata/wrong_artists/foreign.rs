@@ -346,7 +346,7 @@ pub(super) async fn pass(
         };
         let member = record.member(&entry.name);
         if record.mbid != Some(wrong) || !member && record.close(&entry.name) {
-            state.settled.insert((Check::Foreign, entry.artist), seen);
+            state.settle(Check::Foreign, entry.artist, seen);
             continue;
         }
         // Partly alike: the entry's own albums and songs decide.
@@ -354,7 +354,7 @@ pub(super) async fn pass(
             match supported(pool, client, state, &entry, wrong, until).await? {
                 Some(false) => {}
                 Some(true) => {
-                    state.settled.insert((Check::Foreign, entry.artist), seen);
+                    state.settle(Check::Foreign, entry.artist, seen);
                     continue;
                 }
                 None => continue,

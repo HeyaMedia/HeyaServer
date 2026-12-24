@@ -682,6 +682,8 @@ struct Pass {
     seen: HashMap<Uuid, (String, Uuid)>,
     /// Matched songs whose tagged ID is checked, likewise.
     checked: HashMap<Uuid, (String, Option<Uuid>)>,
+    /// The checks of earlier runs of the server are read.
+    loaded: bool,
     /// The songs that the tagged ID check reads.
     matched: tagged::Rows,
     /// Songs and albums that gave no answer: not before when, and the pause
