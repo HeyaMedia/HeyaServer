@@ -1,9 +1,12 @@
 //! A song whose matched recording has another length than its file, mostly by a
 //! tag that names another version. It takes the recording that the edition
-//! chosen for its album has at its place, or one that was proposed for it.
+//! chosen for its album has at its place, or one that was proposed for it. One
+//! that is far off may also take the one other recording of its artist that is
+//! its title, version and length, on an album of the same title. A song with no
+//! such recording stays matched and gets the note `version_differs`.
 //!
 //! Only songs that are queued for the job in `background_checks` are looked at.
-//! The queued state names the proposed recording, or is empty for the edition.
+//! The queued state names the proposed recording, or is empty.
 
 use super::{checks, evidence, hierarchy, listed, snapshots, work::Job};
 use anyhow::Result;
@@ -20,7 +23,12 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
     loop {
         match pass(pool, client).await {
             Ok(true) => continue,
-            Ok(false) => {}
+            // New matches that are far off take their turn.
+            Ok(false) => {
+                if let Err(error) = enqueue_far(pool).await {
+                    tracing::warn!(%error, "could not queue songs of another version");
+                }
+            }
             Err(error) => tracing::warn!(%error, "could not move songs to their version"),
         }
         tokio::time::sleep(PAUSE).await;
@@ -71,9 +79,29 @@ pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Queue songs matched in the last hour whose record is more than a tenth and
+/// ten seconds off. Files of about thirty seconds are samples.
+async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
+         SELECT $1,t.id,'',now(),0 FROM entity_metadata m
+         JOIN entities t ON t.id=m.entity_id AND t.kind='track' AND t.available
+             AND t.duration_ms>0 AND t.duration_ms NOT BETWEEN 25000 AND 35000
+         JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
+         WHERE m.refreshed_at>now()-interval '1 hour' AND m.match_state='ready'
+           AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/10,10000)
+         ON CONFLICT(job,entity_id) DO NOTHING",
+    )
+    .bind(JOB)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct Song {
     album: Uuid,
+    album_title: String,
     title: String,
     duration_ms: i64,
     record_ms: i64,
@@ -93,9 +121,10 @@ async fn settle(
 ) -> Result<()> {
     // A song that a person placed or chose keeps its match.
     let song: Option<Song> = sqlx::query_as(
-        "SELECT t.parent_id AS album,t.title,t.duration_ms::bigint AS duration_ms,
+        "SELECT t.parent_id AS album,al.title AS album_title,t.title,t.duration_ms::bigint AS duration_ms,
                 l.value::bigint AS record_ms
          FROM entities t JOIN entity_metadata m ON m.entity_id=t.id
+         JOIN entities al ON al.id=t.parent_id
          JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
          WHERE t.id=$1 AND t.available AND t.duration_ms>0 AND m.match_state='ready'
            AND m.review_choice_key IS NULL AND NOT EXISTS (SELECT FROM entity_files x
@@ -108,14 +137,24 @@ async fn settle(
     let Some(song) = song.filter(|s| !fits(s.duration_ms, s.record_ms)) else {
         return Ok(());
     };
-    let target = match proposed {
-        Some(target) => target,
+    let job = Job::find(pool, id).await?;
+    let found = match proposed {
+        Some(target) => Some(target),
         None => match in_edition(pool, client, &song).await? {
-            Some(target) => target,
-            None => return Ok(()),
+            Some(target) => Some(target),
+            None => other_version(client, &song, job.provider).await?,
         },
     };
-    let job = Job::find(pool, id).await?;
+    let Some(target) = found else {
+        sqlx::query(
+            "INSERT INTO entities_details(entity_id,key,ordinal,value)
+             VALUES($1,'match_note',0,'version_differs') ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?;
+        return Ok(());
+    };
     if job.provider == Some(target) {
         return Ok(());
     }
@@ -165,6 +204,89 @@ async fn in_edition(pool: &PgPool, client: &Client, song: &Song) -> Result<Optio
         .collect();
     Ok(match found.len() {
         1 => found.into_iter().next(),
+        _ => None,
+    })
+}
+
+/// The title before its versions, and what those name. Guests and the words
+/// that stand for the usual version name none.
+fn parts(title: &str) -> (&str, Vec<String>) {
+    const USUAL: [&str; 6] = [
+        "originalmix",
+        "original",
+        "albumversion",
+        "explicit",
+        "clean",
+        "remastered",
+    ];
+    let mut stem = title.trim();
+    let mut versions = Vec::new();
+    loop {
+        let open = match stem.chars().last() {
+            Some(')') => stem.rfind('(').map(|at| (at, 1)),
+            Some(']') => stem.rfind('[').map(|at| (at, 1)),
+            _ => stem.rfind(" - ").map(|at| (at, 3)),
+        };
+        let Some((at, width)) = open.filter(|(at, _)| !stem[..*at].trim().is_empty()) else {
+            return (stem, versions);
+        };
+        let named = letters(&stem[at + width..]);
+        let guest = ["feat", "ft", "with"]
+            .iter()
+            .any(|word| named.starts_with(word));
+        if !named.is_empty() && !guest && !USUAL.contains(&named.as_str()) {
+            versions.push(named);
+        }
+        stem = stem[..at].trim_end();
+    }
+}
+
+fn letters(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The one other recording of the artist with the song's title, every version
+/// its title names and its length, on an album with the title of the song's.
+/// Only a song that is far off asks.
+async fn other_version(
+    client: &Client,
+    song: &Song,
+    present: Option<Uuid>,
+) -> Result<Option<Uuid>> {
+    let far = (song.duration_ms - song.record_ms).abs() > (song.duration_ms / 10).max(10_000);
+    let Some(present) = present.filter(|_| far) else {
+        return Ok(None);
+    };
+    let (stem, versions) = parts(&song.title);
+    let album = letters(parts(&song.album_title).0);
+    let found = client.versions(present, &song.title, stem).await?;
+    let mut fitting: Vec<_> = found
+        .recordings
+        .iter()
+        .filter(|r| r.length_ms.is_some_and(|ms| fits(song.duration_ms, ms)))
+        .filter(|r| {
+            let (theirs, _) = parts(&r.title);
+            let named = letters(&format!(
+                "{} {}",
+                r.title,
+                r.disambiguation.as_deref().unwrap_or_default()
+            ));
+            letters(theirs) == letters(stem) && versions.iter().all(|v| named.contains(v))
+        })
+        .collect();
+    // One recording entered twice counts once.
+    fitting.dedup_by_key(|r| {
+        (
+            letters(&r.title),
+            r.disambiguation.clone(),
+            r.length_ms.map(|ms| ms / 3_000),
+        )
+    });
+    Ok(match fitting.as_slice() {
+        [only] if only.albums.iter().any(|a| letters(parts(a).0) == album) => Some(only.id),
         _ => None,
     })
 }

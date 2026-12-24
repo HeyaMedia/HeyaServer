@@ -256,6 +256,16 @@ impl Client {
         )
         .await
     }
+    /// Other recordings of a recording's artist with one of the titles.
+    pub async fn versions(&self, id: Uuid, title: &str, also: &str) -> Result<RecordingVersions> {
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("catalog/{id}/versions")))
+                .query(&[("title", title), ("also", also)]),
+        )
+        .await
+    }
     /// The MusicBrainz releases with a barcode.
     pub async fn barcode(&self, code: &str) -> Result<BarcodeReleases> {
         get(
@@ -305,6 +315,11 @@ impl Client {
             request = request.header("heya-queue", "none");
         }
         submit(self, request).await
+    }
+    /// Ask only for what the service can answer without a new provider request.
+    /// The rest fails as `needs_place`, and no queue place is taken.
+    pub async fn lookup_known(&self, input: &Lookup) -> Result<Submission<LookupResult>> {
+        gather::lookup(self, input, true).await
     }
     /// Submit an edition or recording through the same private lookup and change feeds.
     pub async fn lookup_book(

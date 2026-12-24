@@ -643,6 +643,22 @@ pub struct BarcodeReleases {
     pub releases: Vec<BarcodeRelease>,
 }
 
+/// Another recording of a recording's artist with a given title.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct RecordingVersion {
+    pub id: Uuid,
+    pub title: String,
+    pub disambiguation: Option<String>,
+    pub length_ms: Option<i64>,
+    /// Titles of the albums whose releases hold it, at most 50.
+    pub albums: Vec<String>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct RecordingVersions {
+    pub recordings: Vec<RecordingVersion>,
+}
+
 /// How many editions one answer holds.
 pub const EDITIONS: usize = 60;
 
