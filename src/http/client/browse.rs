@@ -2376,18 +2376,24 @@ fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
 }
 
 fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genre: &str) {
-    // From the genre to its songs. Asking each song reads the whole library.
-    sql.push(
-        " AND b.id IN (WITH tagged AS (SELECT d.entity_id AS id FROM entities_details d
-            WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
-    )
-    .push_bind(genre.to_owned())
-    .push(
-        ")) SELECT id FROM tagged
-          UNION SELECT s.id FROM tagged t JOIN entities s ON s.parent_id=t.id
-          UNION SELECT s.id FROM tagged t JOIN entities a ON a.parent_id=t.id
-              JOIN entities s ON s.parent_id=a.id)",
-    );
+    // From the genre to its songs: asking each song reads the whole library. A
+    // song has it itself, from its album or from the album's artist. A union of
+    // the three took twice as long for a large genre.
+    let tagged = |sql: &mut QueryBuilder<Postgres>| {
+        sql.push(
+            "SELECT d.entity_id FROM entities_details d
+                WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
+        )
+        .push_bind(genre.to_owned())
+        .push(")");
+    };
+    sql.push(" AND (b.id=ANY(ARRAY(");
+    tagged(sql);
+    sql.push(")) OR b.parent_id=ANY(ARRAY(");
+    tagged(sql);
+    sql.push(")) OR b.parent_id=ANY(ARRAY(SELECT album.id FROM entities album WHERE album.parent_id IN (");
+    tagged(sql);
+    sql.push("))))");
 }
 
 fn parent_filter(sql: &mut QueryBuilder<Postgres>, ids: Vec<Uuid>) {
