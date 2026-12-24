@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
+use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
 use super::{
@@ -463,7 +463,7 @@ pub(super) async fn send(
         return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
     }
     let file = delivery.file;
-    let mut handle = open(&pool, &file).await?;
+    let handle = open(&pool, &file).await?;
     let size = handle.size();
     let etag = format!("\"{}\"", version(id, &file.stamp));
     let mut builder = Response::builder()
@@ -475,7 +475,7 @@ pub(super) async fn send(
             mime(&file.path, file.container.as_deref()),
         )
         .header("x-content-type-options", "nosniff");
-    let length = if let Some(raw) = requested_range(headers, &etag) {
+    let (start, length) = if let Some(raw) = requested_range(headers, &etag) {
         let Some((start, end)) = raw.to_str().ok().and_then(|v| range(v, size)) else {
             return Ok((
                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -483,19 +483,19 @@ pub(super) async fn send(
             )
                 .into_response());
         };
-        // The file was the scanned one when it was opened, so this is the storage.
-        handle
-            .seek(std::io::SeekFrom::Start(start))
-            .await
-            .map_err(ApiError::unavailable)?;
         builder = builder
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
-        end - start + 1
+        (start, end - start + 1)
     } else {
-        size
+        (0, size)
     };
-    let reader = super::traffic::Transfer::new(handle.take(length));
+    // The file was the scanned one when it was opened, so this is the storage.
+    let parts = handle
+        .stream(start, length)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let reader = super::traffic::Transfer::new(StreamReader::new(parts));
     let stream = ReaderStream::with_capacity(reader, 64 * 1024);
     // HEAD does not poll the stream. Count bytes as they leave the reader,
     // and stop a long response if the player or an administrator revokes it.

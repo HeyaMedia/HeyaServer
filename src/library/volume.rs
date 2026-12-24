@@ -635,19 +635,29 @@ impl File {
             Reader::Ranged(reader) => {
                 let end = start.saturating_add(len);
                 let handle = reader.handle;
-                Ok(stream::iter((start..end).step_by(AHEAD as usize))
-                    .map(move |at| {
-                        let handle = handle.clone();
-                        let n = AHEAD.min(end - at) as usize;
-                        async move {
-                            let bytes = handle.read_at(at, n).await?;
-                            if bytes.len() != n {
-                                return Err(io::ErrorKind::UnexpectedEof.into());
-                            }
-                            Ok(bytes)
+                let read = move |at: u64, n: u64| {
+                    let handle = handle.clone();
+                    async move {
+                        let bytes = handle.read_at(at, n as usize).await?;
+                        if bytes.len() as u64 != n {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
                         }
+                        Ok(bytes)
+                    }
+                };
+                // Players ask for the rest of a file only to look at its first
+                // bytes, so nothing is read ahead until those are taken.
+                let first = len.min(CHUNK as u64);
+                let rest = stream::iter((start + first..end).step_by(AHEAD as usize));
+                Ok(stream::iter((first > 0).then_some(start))
+                    .then({
+                        let read = read.clone();
+                        move |at| read(at, first)
                     })
-                    .buffered(4)
+                    .chain(
+                        rest.map(move |at| read(at, AHEAD.min(end - at)))
+                            .buffered(4),
+                    )
                     .boxed())
             }
             Reader::Local(mut file) => {
