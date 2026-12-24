@@ -124,6 +124,9 @@ pub(super) async fn more_in_genre(
          ), top AS (
             SELECT g.value FROM played
             JOIN entities_details g ON g.entity_id IN (played.id,played.artist) AND g.key='genre'
+            -- Listeners also file years and decades as genres.
+            WHERE g.value !~ '^[0-9]+s?$'
+              AND g.value NOT IN ('unknown','misc','miscellaneous','other','seen live')
             GROUP BY g.value ORDER BY sum(played.n) DESC,g.value LIMIT 5
          ) SELECT value FROM top ORDER BY hashtextextended(value,$3)",
     )
