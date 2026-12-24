@@ -382,7 +382,13 @@ async fn deliver(folder: &FsPath, headers: &HeaderMap) -> Result<(Response, usiz
         .await
         .map_err(|_| hidden())?;
     let size = file.metadata().await.map_err(ApiError::unavailable)?.len();
-    let (status, start, end) = match headers.get(header::RANGE) {
+    // The folder is named by the version of the bytes in it.
+    let name = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let etag = format!("\"{name}\"");
+    let (status, start, end) = match files::requested_range(headers, &etag) {
         None => (StatusCode::OK, 0, size.saturating_sub(1)),
         Some(raw) => match raw.to_str().ok().and_then(|v| range(v, size)) {
             Some((start, end)) => (StatusCode::PARTIAL_CONTENT, start, end),
@@ -412,6 +418,7 @@ async fn deliver(folder: &FsPath, headers: &HeaderMap) -> Result<(Response, usiz
             (header::ACCEPT_RANGES, "bytes"),
             (header::CACHE_CONTROL, "private, no-store"),
         ],
+        [(header::ETAG, etag)],
         bytes,
     )
         .into_response();

@@ -139,6 +139,9 @@ Each entry in `items` has a `status`:
 | `preparing` | A smaller copy is being made. Ask again in a few seconds |
 | `unavailable` | See `code`. `needs_conversion` means that this device cannot play the file as it is |
 
+Both kinds of `url` answer range requests and send `ETag`, which is `"` + `version` + `"`.
+To continue a download, send `Range` with `If-Range`. If the file changed, the answer is 200 with the whole new file.
+
 The server chooses the file as for playback. It makes one smaller copy at a time for these requests.
 It can remove an old copy to save space. Ask to prepare it again when its address answers 404.
 

@@ -5,7 +5,7 @@ use axum::{
     Json,
     body::Body,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use schemars::JsonSchema;
@@ -117,6 +117,15 @@ pub(super) struct LocalFile {
 /// Changes when the file's bytes do. It never shows the stamp it is made from.
 pub(super) fn version(file_id: Uuid, stamp: &str) -> String {
     hex::encode(account::digest(&format!("{file_id}:{stamp}")))
+}
+
+/// The range asked for, unless `If-Range` names another version. Then the
+/// client gets the whole file, so that it never joins parts of two.
+pub(super) fn requested_range<'a>(headers: &'a HeaderMap, etag: &str) -> Option<&'a HeaderValue> {
+    let current = headers
+        .get(header::IF_RANGE)
+        .is_none_or(|v| v.as_bytes() == etag.as_bytes());
+    headers.get(header::RANGE).filter(|_| current)
 }
 
 /// Open the file only while it matches the scanned stamp.
@@ -278,15 +287,17 @@ pub(super) async fn content(
     let file = delivery.file;
     let mut handle = open(&pool, &file).await?;
     let size = handle.size();
+    let etag = format!("\"{}\"", version(id, &file.stamp));
     let mut builder = Response::builder()
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, &etag)
         .header(header::CACHE_CONTROL, "private, no-store")
         .header(
             header::CONTENT_TYPE,
             mime(&file.path, file.container.as_deref()),
         )
         .header("x-content-type-options", "nosniff");
-    let length = if let Some(raw) = headers.get(header::RANGE) {
+    let length = if let Some(raw) = requested_range(&headers, &etag) {
         let Some((start, end)) = raw.to_str().ok().and_then(|v| range(v, size)) else {
             return Ok((
                 StatusCode::RANGE_NOT_SATISFIABLE,
