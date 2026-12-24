@@ -588,7 +588,7 @@ impl Page {
             .await?;
         let facts = display::Facts::Of(detail);
         display::decorate_selection(pool, user, &mut items, true, facts, &mut selection).await?;
-        copies.update(&mut items);
+        copies.update(pool, &mut items).await?;
         self.chapters = selection.records;
         // Preserve the server's sibling order when clients group these rows
         // into seasons, discographies and track lists. Shelf order is separate.

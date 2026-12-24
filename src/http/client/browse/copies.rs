@@ -7,7 +7,7 @@ use std::collections::HashMap;
 pub(super) struct Copies {
     aliases: HashMap<Uuid, Uuid>,
     groups: HashMap<Uuid, Vec<Uuid>>,
-    counts: HashMap<Uuid, i64>,
+    libraries: Vec<Uuid>,
     hidden: Vec<Uuid>,
 }
 
@@ -58,14 +58,14 @@ impl Copies {
                 *hidden = shown;
             }
         }
-        if let Some(count) = self.counts.remove(&shown) {
-            self.counts.insert(id, count);
-        }
         self.groups.insert(id, ids);
     }
 
     async fn read(pool: &PgPool, libs: &[Uuid], kinds: &[&str]) -> Result<Self, ApiError> {
-        let mut copies = Self::default();
+        let mut copies = Self {
+            libraries: libs.to_vec(),
+            ..Self::default()
+        };
         let groups: Vec<(String, Vec<Uuid>)> = sqlx::query_as(
             "SELECT e.kind,array_agg(e.id ORDER BY e.lossless DESC,(m.document_key IS NOT NULL) DESC,e.id)
              FROM entity_copies c JOIN entities e ON e.id=c.entity_id
@@ -77,39 +77,14 @@ impl Copies {
         .bind(kinds)
         .fetch_all(pool)
         .await?;
-        let mut parents = Vec::new();
-        for (kind, ids) in groups {
+        for (_, ids) in groups {
             // Playing a song finds its best copy by itself.
             let selected = ids[0];
-            if matches!(kind.as_str(), "series" | "season" | "artist" | "album") {
-                parents.extend_from_slice(&ids);
-                copies.counts.insert(selected, 0);
-            }
             for id in ids.iter().copied().filter(|id| *id != selected) {
                 copies.aliases.insert(id, selected);
                 copies.hidden.push(id);
             }
             copies.groups.insert(selected, ids);
-        }
-        if !copies.hidden.is_empty() {
-            // An album may contain two files tagged with the same recording
-            // and slot, even when the album itself has no duplicate.
-            let affected: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT DISTINCT parent_id FROM entities WHERE id=ANY($1) AND parent_id IS NOT NULL",
-            ).bind(&copies.hidden).fetch_all(pool).await?;
-            parents.extend(affected);
-            let counts: Vec<(Uuid, i64)> = sqlx::query_as(
-                "SELECT parent_id,count(*) FROM entities WHERE available AND library_id=ANY($1)
-                   AND parent_id=ANY($2) AND id<>ALL($3) GROUP BY parent_id",
-            )
-            .bind(libs)
-            .bind(parents)
-            .bind(&copies.hidden)
-            .fetch_all(pool)
-            .await?;
-            for (id, count) in counts {
-                *copies.counts.entry(copies.primary(id)).or_default() += count;
-            }
         }
         Ok(copies)
     }
@@ -161,17 +136,45 @@ impl Copies {
         });
     }
 
-    pub(super) fn update(&self, items: &mut Vec<Item>) {
+    pub(super) async fn update(&self, pool: &PgPool, items: &mut Vec<Item>) -> sqlx::Result<()> {
         if self.aliases.is_empty() {
-            return;
+            return Ok(());
         }
         items.retain(|item| !self.aliases.contains_key(&item.id));
+        // A title has the children of all its copies, each counted once. An album
+        // can also hold one song twice, so this is not only about copied titles.
+        let (mut owners, mut members) = (Vec::new(), Vec::new());
+        for item in items.iter().filter(|item| {
+            matches!(
+                item.kind.as_str(),
+                "tv" | "anime" | "season" | "artist" | "album"
+            )
+        }) {
+            for member in self.members(item.id) {
+                owners.push(item.id);
+                members.push(member);
+            }
+        }
+        let counts: HashMap<Uuid, i64> = sqlx::query_as(
+            "SELECT p.owner,sum(c.children)::bigint FROM unnest($1::uuid[],$2::uuid[]) p(owner,member)
+             CROSS JOIN LATERAL (SELECT count(*) AS children FROM entities e WHERE e.parent_id=p.member
+                 AND e.available AND e.library_id=ANY($3) AND e.id<>ALL($4)) c GROUP BY p.owner",
+        )
+        .bind(owners)
+        .bind(members)
+        .bind(&self.libraries)
+        .bind(&self.hidden)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
         for item in items {
             item.parent_id = item.parent_id.map(|id| self.primary(id));
-            if let Some(count) = self.counts.get(&item.id) {
+            if let Some(count) = counts.get(&item.id) {
                 item.children = *count;
             }
         }
+        Ok(())
     }
 
     // Match filters and alternate titles on every copy, then page the winning
