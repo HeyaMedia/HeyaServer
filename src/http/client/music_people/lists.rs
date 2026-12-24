@@ -17,6 +17,11 @@ pub(crate) fn edited() {
 
 pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
     let mut last: Option<(i64, Instant)> = None;
+    // A start has enough to do. The rows of the last run are still there.
+    tokio::select! {
+        () = stop.cancelled() => return Ok(()),
+        () = tokio::time::sleep(Duration::from_secs(60)) => {}
+    }
     loop {
         match changes(&pool).await {
             Ok(now) => {

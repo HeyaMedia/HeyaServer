@@ -6,7 +6,6 @@ mod diagnostics;
 mod http;
 mod jobs;
 mod journal;
-mod kept;
 mod keys;
 mod library;
 mod metadata;
@@ -174,12 +173,33 @@ async fn run(
     }
     if worker {
         tasks.spawn(jobs::work(pool.clone(), stop.clone()));
-        tasks.spawn(metadata::copies::follow(pool.clone(), stop.clone()));
-        tasks.spawn(http::list_credits(pool.clone(), stop.clone()));
-        tasks.spawn(http::sort_reviews(pool.clone(), stop.clone()));
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("copies of a title", || {
+                metadata::copies::follow(own.clone(), end.clone())
+            })
+            .await
+        });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("credits page", || {
+                http::list_credits(own.clone(), end.clone())
+            })
+            .await
+        });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("review groups", || {
+                http::sort_reviews(own.clone(), end.clone())
+            })
+            .await
+        });
     }
     if cron {
-        tasks.spawn(scheduler::run(pool.clone(), stop.clone()));
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("scheduler", || scheduler::run(own.clone(), end.clone())).await
+        });
     }
     tasks.spawn(runtime::heartbeat(
         pool.clone(),

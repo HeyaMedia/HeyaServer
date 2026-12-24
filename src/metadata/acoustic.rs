@@ -4,7 +4,6 @@
 mod rules;
 
 use super::{Tx, documents, evidence, hierarchy, items, snapshots, work, work::Job};
-use crate::kept::Kept;
 use anyhow::Result;
 use heya_metadata_client::{
     Client, Error, Read, Submission,
@@ -16,7 +15,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use uuid::Uuid;
 
 /// Errors that concern every lookup. None of them is a miss.
@@ -134,16 +132,12 @@ pub(crate) async fn summary(pool: &PgPool) -> sqlx::Result<FingerprintSummary> {
             JOIN entities e ON e.id=x.entity_id AND e.available
             WHERE s.acoustid_outcome IS NOT NULL) AS tried,
          (SELECT count(*) FROM entity_metadata m JOIN entities e ON e.id=m.entity_id AND e.available
-            WHERE m.acoustid_entity=m.provider_entity_key AND m.review_choice_key IS NULL) AS matched"
+            WHERE m.acoustid_entity IS NOT NULL AND m.acoustid_entity=m.provider_entity_key
+              AND m.review_choice_key IS NULL) AS matched"
     );
-    static KEPT: LazyLock<Kept<(), FingerprintSummary>> = LazyLock::new(Default::default);
-    let pool = pool.clone();
-    KEPT.get((), async move {
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .fetch_one(&pool)
-            .await
-    })
-    .await
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_one(pool)
+        .await
 }
 
 /// The fingerprint evidence of the items that a fingerprint still binds.

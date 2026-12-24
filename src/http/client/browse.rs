@@ -22,7 +22,6 @@ use crate::http::bulk;
 pub(in crate::http) use smart::SmartRules;
 use sqlx::{Postgres, QueryBuilder, types::Json as SqlJson};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
 
 const YEAR: &str = "b.year";
 const DECADE: &str = concat!("(", "b.year", "/10*10)");
@@ -1817,33 +1816,12 @@ fn row_type(id: &str) -> Option<(&'static [&'static str], &'static str)> {
     })
 }
 
-type Options = (LibraryOptions, Vec<String>);
-
 async fn library_options(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
-    kinds: &[&'static str],
-) -> Result<Options, ApiError> {
-    static KEPT: LazyLock<crate::kept::Kept<(Uuid, Vec<Uuid>, Vec<&'static str>), Options>> =
-        LazyLock::new(Default::default);
-    let mut libs = libs.to_vec();
-    libs.sort_unstable();
-    let key = (user, libs, kinds.to_vec());
-    let pool = pool.clone();
-    KEPT.get(key.clone(), async move {
-        let (user, libs, kinds) = key;
-        read_options(&pool, user, &libs, &kinds).await
-    })
-    .await
-}
-
-async fn read_options(
-    pool: &PgPool,
-    user: Uuid,
-    libs: &[Uuid],
     kinds: &[&str],
-) -> Result<Options, ApiError> {
+) -> Result<(LibraryOptions, Vec<String>), ApiError> {
     let mut sql = QueryBuilder::new("");
     start_history(&mut sql, user, libs, kinds);
     sql.push(", ");
@@ -1878,10 +1856,13 @@ async fn read_options(
             "in_progress" | "watched" => "history h JOIN entities b ON b.id=h.item_id",
             "unmatched" => {
                 sql.push(
-                    "(SELECT count(*) FROM entity_metadata m JOIN entities b ON b.id=m.entity_id",
+                    // Look up the few that wait, instead of reading every title.
+                    "(SELECT count(*) FROM (SELECT entity_id FROM entity_metadata
+                        WHERE match_state IN ('needs_review','no_match') OFFSET 0) m
+                      CROSS JOIN LATERAL (SELECT FROM entities b",
                 );
                 scope(&mut sql, libs, kinds);
-                sql.push(" AND m.match_state IN ('needs_review','no_match'))");
+                sql.push(" AND b.id=m.entity_id OFFSET 0) b)");
                 continue;
             }
             _ => "entities b",
@@ -1901,6 +1882,10 @@ async fn read_options(
             .push(" END,");
     };
     for (id, condition) in FIELD_AVAILABILITY {
+        // The list of genres below answers this one.
+        if *id == "genre" {
+            continue;
+        }
         if music
             && matches!(
                 *id,
@@ -1955,16 +1940,35 @@ async fn read_options(
             }
         }
     }
-    sql.push(
-        "CASE WHEN kinds.found IS NOT NULL THEN 'random' END],NULL) sorts,
-            ARRAY(SELECT DISTINCT value FROM (SELECT g.value FROM entities b
+    sql.push("CASE WHEN kinds.found IS NOT NULL THEN 'random' END],NULL) sorts, ");
+    if kinds == ["track"] {
+        // Songs share few genres. Step from one name to the next in the index,
+        // instead of reading the genres of every song.
+        let step = |sql: &mut QueryBuilder<Postgres>, after: &str| {
+            sql.push("SELECT g.value FROM entities_details g JOIN entities b ON b.id=g.entity_id");
+            scope(sql, libs, kinds);
+            sql.push(" AND g.key='genre' AND g.key IN ('genre','tmdb','imdb') AND octet_length(g.value)<=2500")
+                .push(after)
+                .push(" ORDER BY g.value LIMIT 1");
+        };
+        sql.push("ARRAY(WITH RECURSIVE names AS ((");
+        step(&mut sql, "");
+        sql.push(") UNION ALL SELECT (");
+        step(&mut sql, " AND g.value>names.value");
+        sql.push(
+            ") FROM names WHERE names.value IS NOT NULL)
+              SELECT value FROM names WHERE value IS NOT NULL LIMIT 100) genres FROM kinds",
+        );
+    } else {
+        sql.push(
+            "ARRAY(SELECT DISTINCT value FROM (SELECT g.value FROM entities b
               JOIN entities_details g ON g.entity_id=b.id AND g.key='genre' AND octet_length(g.value)<=2500",
-    );
-    scope(&mut sql, libs, kinds);
-    // Songs have more than 100 genres, so reading by name ends early. Video has
-    // fewer, and would read every song's genres that way: start from its titles.
-    sql.push(if music { "" } else { " OFFSET 0" })
-        .push(") g ORDER BY value LIMIT 100) genres FROM kinds");
+        );
+        scope(&mut sql, libs, kinds);
+        // Video has few genres. Start from its titles.
+        sql.push(if music { "" } else { " OFFSET 0" })
+            .push(") g ORDER BY value LIMIT 100) genres FROM kinds");
+    }
     // A generic plan over many filter expressions can spend more time compiling
     // LLVM code than reading the catalog. Keep the setting local to this query.
     let mut tx = pool.begin().await?;
@@ -1978,6 +1982,9 @@ async fn read_options(
     } = sql.build_query_as().fetch_one(&mut *tx).await?;
     tx.commit().await?;
     let mut fields = fields;
+    if !genres.is_empty() {
+        fields.insert(0, "genre".into());
+    }
     // A library with video heights has probed streams to filter on.
     if kinds
         .iter()
