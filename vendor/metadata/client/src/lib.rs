@@ -256,6 +256,31 @@ impl Client {
         )
         .await
     }
+    /// The editions of up to 50 albums in one request. An album whose hash
+    /// still holds is answered `unchanged`, and one that did not fit in the
+    /// answer has the status 413.
+    pub async fn editions_of(&self, albums: Vec<EditionsAsk>) -> Result<Vec<EditionsAnswer>> {
+        let asked = albums.len();
+        let request = self
+            .http
+            .post(self.url("exchange"))
+            .timeout(Duration::from_secs(120))
+            .json(&Exchange {
+                editions: albums,
+                ..Default::default()
+            });
+        let page: ExchangePage = get(self, request).await?;
+        if page.editions.len() != asked {
+            return Err(Error::Protocol);
+        }
+        Ok(page.editions)
+    }
+    /// Have Deezer searched for further editions of this album. Ask again
+    /// while the state is pending.
+    pub async fn search_editions(&self, id: Uuid) -> Result<EditionsSearch> {
+        let path = format!("catalog/{id}/editions/search");
+        get(self, self.http.post(self.url(&path))).await
+    }
     pub async fn discover(&self, query: &Discovery) -> Result<Submission> {
         submit(self, self.http.post(self.url("discoveries")).json(query)).await
     }

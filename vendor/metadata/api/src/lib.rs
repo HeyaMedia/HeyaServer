@@ -334,6 +334,10 @@ pub struct Exchange {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 64))]
     pub records: Vec<ExchangeRecord>,
+    /// Albums to compare editions of, as on /v1/catalog/{id}/editions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 50))]
+    pub editions: Vec<EditionsAsk>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -370,6 +374,51 @@ pub struct ExchangePage {
     pub searches: Vec<SearchAnswer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<RecordAnswer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editions: Vec<EditionsAnswer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditionsAsk {
+    /// A release or release group.
+    pub id: Uuid,
+    /// How many songs the caller has.
+    pub songs: u32,
+    /// The hash of the answer the caller has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct EditionsAnswer {
+    /// 200, or 413 when the answer was full: ask for this album again.
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// The editions are the ones of the hash that was sent, and are left out.
+    #[serde(default)]
+    pub unchanged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editions: Vec<ReleaseEdition>,
+    #[serde(default)]
+    pub more: bool,
+}
+
+/// Where a search for an album's editions at a store stands.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EditionsSearch {
+    /// pending: ask again later. done: what was found is among the editions.
+    /// unavailable: the store cannot be asked now.
+    pub state: EditionsSearchState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EditionsSearchState {
+    Pending,
+    Done,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
