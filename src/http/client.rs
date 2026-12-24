@@ -157,6 +157,8 @@ struct Profile {
     permissions: crate::rights::Permissions,
     /// When this sign-in ends. Use of it moves the end, so ask again later.
     expires_at: crate::Timestamp,
+    /// Music apps can use this server, so the account can make app passwords.
+    subsonic: bool,
 }
 
 async fn profile(session: Session, State(pool): State<PgPool>) -> Result<Json<Profile>, ApiError> {
@@ -170,6 +172,7 @@ async fn profile(session: Session, State(pool): State<PgPool>) -> Result<Json<Pr
         admin: session.admin,
         permissions: session.rights.permissions,
         expires_at,
+        subsonic: super::subsonic::SWITCH.enabled(&pool).await?,
     }))
 }
 
