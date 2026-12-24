@@ -18,6 +18,8 @@ mod kept;
 mod keywords;
 mod listed;
 mod music_credits;
+mod ratings;
+pub(crate) use ratings::{RATED, RATING, SETTING as RATING_COUNTRY, country as rating_country};
 mod second_try;
 mod snapshots;
 mod storefront;

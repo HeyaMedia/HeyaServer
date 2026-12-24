@@ -76,6 +76,7 @@ pub(crate) enum ValueKind {
     VideoEngine,
     SonicTracks,
     WorkWindow,
+    Country,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +103,7 @@ impl<'name> Key<'name> {
             (Server, "video_cache_bytes") => VideoCacheBytes,
             (Server, "video_jobs") => VideoJobs,
             (Server, "video_engine") => VideoEngine,
+            (Server, crate::metadata::RATING_COUNTRY) => Country,
             (Server, "video_prepare") => Choice(&["on_demand", "all"]),
             (Server, "online_markers") => Bool,
             (Server, "sonic_tracks") => SonicTracks,
@@ -132,6 +134,7 @@ impl<'name> Key<'name> {
                 | "tagline"
                 | "network"
                 | "content_rating"
+                | "certification"
                 | "publisher"
                 | "label"
                 | "language"
@@ -680,6 +683,7 @@ impl ValueKind {
             }
             Self::VideoJobs => Unsigned(positive_integer(raw, 16)?),
             // `auto`, `software` or a device ID such as `cuda:0`.
+            Self::Country => Text(crate::metadata::rating_country(raw).then_some(raw)?),
             Self::VideoEngine => Text(
                 (!raw.is_empty()
                     && raw.len() <= 40

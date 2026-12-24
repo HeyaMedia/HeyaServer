@@ -112,7 +112,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/libraries/{id}/markers",
             post_with(markers, |op| {
                 admin(op, "adminDetectMarkers")
-                    .summary("Compare episode audio to find repeated openings and closing credits")
+                    .summary("Find openings and closing credits of a TV, anime or movie library")
                     .response::<202, Json<Queued>>()
             }),
         )

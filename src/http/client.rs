@@ -528,6 +528,10 @@ pub(in crate::http) struct Item {
     viewed_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content_rating: Option<String>,
+    /// The country that the rating is from. Absent for one set by hand.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_rating_country: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resolution: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]

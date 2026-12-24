@@ -27,6 +27,20 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/age-ratings",
+            get_with(age_ratings, |op| {
+                admin(op, "adminAgeRatings")
+                    .summary("Read the country of the shown age ratings")
+                    .response::<200, Json<AgeRatings>>()
+            })
+            .put_with(set_age_ratings, |op| {
+                let op = admin(op, "adminSetAgeRatings")
+                    .summary("Choose the country of the shown age ratings")
+                    .response::<204, ()>();
+                errors::<400>(op, &["invalid_input"])
+            }),
+        )
+        .api_route(
             "/v1/admin/video-cache",
             get_with(video_cache, |op| {
                 admin(op, "adminVideoCache")
@@ -175,6 +189,42 @@ async fn set_markers(
         &actor,
         "markers.configured",
         &[(online::SETTING, Some(data.online_markers.to_string()))],
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AgeRatings {
+    /// ISO 3166-1 alpha-2 code. A title without a rating of this country
+    /// shows its US rating.
+    country: String,
+}
+
+async fn age_ratings(_: Admin, State(pool): State<PgPool>) -> Result<Json<AgeRatings>> {
+    let country = sqlx::query_scalar(
+        "SELECT value FROM config WHERE account_id IS NULL AND key='rating_country'",
+    )
+    .fetch_optional(&pool)
+    .await?
+    .unwrap_or_else(|| "US".to_owned());
+    Ok(Json(AgeRatings { country }))
+}
+
+async fn set_age_ratings(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<AgeRatings>,
+) -> Result<StatusCode> {
+    if !crate::metadata::rating_country(&data.country) {
+        return Err(invalid());
+    }
+    save(
+        &pool,
+        &actor,
+        "age_ratings.configured",
+        &[(crate::metadata::RATING_COUNTRY, Some(data.country))],
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

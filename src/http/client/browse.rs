@@ -1313,17 +1313,10 @@ const CREDIT_ROLE: &str = "CASE
     WHEN c.role='crew' AND lower(c.job) IN ('director','co-director','creator') THEN 'director'
     WHEN c.role='crew' AND (lower(c.department)='writing' OR lower(c.job) IN ('writer','screenplay','story','teleplay')) THEN 'writer'
     WHEN c.role='crew' AND lower(c.job) LIKE '%producer%' THEN 'producer' END";
-const CONTENT_RATING: &str = " LEFT JOIN LATERAL (
-    SELECT coalesce(
-        (SELECT nullif(value,'') FROM entity_overrides WHERE entity_id=b.id AND key='content_rating'),
-        (SELECT value FROM entities_details WHERE entity_id=b.id AND key='content_rating' ORDER BY ordinal LIMIT 1)
-    ) AS value
-) certification ON true";
+const CONTENT_RATING: &str = crate::metadata::RATING;
 // Each covers a whole library: one set per check, not one lookup per title.
 const HAS_YEAR: &str = "b.year IS NOT NULL";
-const HAS_CONTENT_RATING: &str = "b.id IN (
-    SELECT entity_id FROM entities_details WHERE key='content_rating'
-    UNION ALL SELECT entity_id FROM entity_overrides WHERE key='content_rating' AND value<>'')";
+const HAS_CONTENT_RATING: &str = crate::metadata::RATED;
 const FIELD_AVAILABILITY: &[(&str, &str)] = &[
     (
         "genre",

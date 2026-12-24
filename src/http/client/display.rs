@@ -543,6 +543,21 @@ async fn catalog_details(
             display.details["status"] = json!(status);
         }
     }
+    let ratings =
+        sqlx::query_as::<_, (Uuid, String, Option<String>)>(sqlx::AssertSqlSafe(format!(
+            "SELECT b.id,certification.value,certification.country FROM entities b{}
+             WHERE b.id=ANY($1) AND certification.value IS NOT NULL",
+            crate::metadata::RATING
+        )))
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?;
+    for (id, rating, country) in ratings {
+        if let Some(item) = items.get_mut(&id) {
+            item.content_rating = Some(rating);
+            item.content_rating_country = country;
+        }
+    }
     let details = sqlx::query_as::<_, (Uuid, String, String, bool)>(
         "SELECT entity_id,key,value,ordinal<0 FROM (
             SELECT entity_id,key,value,ordinal FROM entities_details WHERE entity_id=ANY($1)
@@ -550,7 +565,7 @@ async fn catalog_details(
             SELECT entity_id,key,value,-1 FROM entity_overrides WHERE entity_id=ANY($1)
                 AND key IN ('artwork_poster','artwork_backdrop','artwork_logo','artwork_still')
          ) fields WHERE key IN ('overview','original_title','country','studio',
-                     'genre','tagline','content_rating','network','publisher','label','pages','language',
+                     'genre','tagline','network','publisher','label','pages','language',
                      'rating_imdb','isbn','openlibrary','asin','artwork_poster','artwork_backdrop',
                      'artwork_logo','artwork_still','artwork_cover','artwork_portrait')
          ORDER BY entity_id,ordinal<0 DESC,key,ordinal",
@@ -584,9 +599,6 @@ async fn catalog_details(
             "genre" => display.genres.push(value.to_owned()),
             "tagline" => {
                 display.tagline.get_or_insert_with(|| value.to_owned());
-            }
-            "content_rating" => {
-                item.content_rating.get_or_insert_with(|| value.to_owned());
             }
             "pages" => {
                 display.pages = display.pages.or_else(|| value.parse().ok());

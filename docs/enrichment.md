@@ -269,6 +269,15 @@ A scan can also queue a scope when it adds or changes a child.
 Its `hierarchy.scopes` and `hierarchy.bound` fields show the scopes processed and the new child bindings.
 Use `heya metadata cached ITEM_ID` to inspect a completed child binding and its snapshot.
 
+## Age ratings
+
+Films and series keep one age rating per country. A film with several releases in a country uses the cinema rating first, then TV and digital, then premieres and discs.
+`PUT /v1/admin/age-ratings` chooses the country that viewers see. The default is `US`.
+A title without a rating of that country shows its US rating. A rating set by hand wins over both.
+`content_rating_country` names the country of the shown rating.
+Titles downloaded before this existed get their ratings once from the saved metadata documents, without a request to the metadata service.
+The server has no age limits for accounts.
+
 ## Failure modes
 
 ### Administrator recovery interface

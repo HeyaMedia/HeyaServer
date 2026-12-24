@@ -263,13 +263,6 @@ pub(super) async fn apply(
             values.extend(keywords(film.keywords.iter().map(String::as_str)));
             values.extend(film.tagline.clone().map(|v| ("tagline", v)));
             values.extend(film.original_language.clone().map(|v| ("language", v)));
-            values.extend(
-                film.releases
-                    .iter()
-                    .filter(|r| r.region == "US")
-                    .find_map(|r| clean(r.certification.as_deref()?))
-                    .map(|v| ("content_rating", v.to_owned())),
-            );
         }
         Detail::Tv(series) | Detail::Anime(series) => {
             sqlx::query("UPDATE tv_series SET status=$2 WHERE id=$1")
@@ -285,13 +278,6 @@ pub(super) async fn apply(
                     .as_ref()
                     .and_then(|b| b.network.clone().or_else(|| b.web_channel.clone()))
                     .map(|v| ("network", v)),
-            );
-            values.extend(
-                series
-                    .certifications
-                    .get("US")
-                    .cloned()
-                    .map(|v| ("content_rating", v)),
             );
         }
         Detail::ReleaseGroup(album) => {
@@ -323,6 +309,7 @@ pub(super) async fn apply(
         }
         _ => {}
     }
+    values.extend(super::ratings::values(&record.detail));
     details(tx, id, values).await
 }
 

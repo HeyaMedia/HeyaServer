@@ -30,6 +30,7 @@ const SERVER_SETTINGS: &[&str] = &[
     "video_prepare",
     "sonic_tracks",
     "online_markers",
+    "rating_country",
     "workers_default",
     "workers_markers",
     "workers_library",
