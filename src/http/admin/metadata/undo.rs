@@ -95,6 +95,7 @@ pub(super) async fn remember(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "ReviewUndo")]
 struct Undo {
     /// The `undo` that the accepting calls answered with.
     undo: Uuid,
@@ -113,6 +114,7 @@ struct Undone {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "NotUndone")]
 struct Kept {
     id: Uuid,
     /// changed_since, edited_since, unavailable or already_undone.

@@ -337,6 +337,7 @@ async fn known(key: &str, seeds: &[Seed]) -> (Availability, Option<Arc<Collectio
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "CollectionPosterPath")]
 struct PosterPath {
     /// The collection ID that browsing returns.
     key: String,

@@ -309,6 +309,7 @@ struct MusicPersonSummary {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "MusicCreditsQuery")]
 struct PersonQuery {
     key: String,
     /// Limits the albums and tracks, not the list of roles.

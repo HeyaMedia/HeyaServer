@@ -520,6 +520,7 @@ struct DailyWindow {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "JobKindPath")]
 struct Kind {
     kind: String,
 }

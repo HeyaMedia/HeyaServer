@@ -131,6 +131,7 @@ struct Level {
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "LevelSource")]
 enum Source {
     Tag,
     /// The server's own measurement, written as a ReplayGain value.

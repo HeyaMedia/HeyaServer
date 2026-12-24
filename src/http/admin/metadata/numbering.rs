@@ -886,6 +886,7 @@ async fn undo(
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "KeptNumbers")]
 struct Kept {
     /// Files whose numbers were recorded as right.
     files: u64,

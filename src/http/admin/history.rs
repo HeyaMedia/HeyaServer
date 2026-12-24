@@ -306,6 +306,7 @@ struct Asked {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServerHistory")]
 struct History {
     /// The time that each point covers. A time without a point had no
     /// server running.

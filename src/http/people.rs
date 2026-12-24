@@ -799,6 +799,7 @@ async fn picture(
 const PHOTOS: usize = 40;
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "PersonLanguage")]
 struct PersonQuery {
     /// The reader's language, such as `da-DK`. A missing biography uses
     /// English. Without it, the language of the person's titles.
@@ -849,6 +850,7 @@ async fn photo(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "PersonPosterPath")]
 struct PosterPath {
     id: Uuid,
     kind: Kind,

@@ -18,6 +18,7 @@ use crate::http::client::{PreviewQuery, prune_uploads, save_upload, upload_previ
 const MAX_UPLOAD: usize = 15 * 1024 * 1024;
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "PlaylistCoverPath")]
 struct PlaylistPath {
     /// The playlist ID, `playlist-<uuid>` or the bare UUID.
     id: String,

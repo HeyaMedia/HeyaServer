@@ -267,6 +267,7 @@ pub(super) async fn audit(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "RecordsPage")]
 struct Page {
     /// Return records older than this numeric ID.
     before: Option<i64>,

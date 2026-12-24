@@ -1302,6 +1302,7 @@ async fn retry(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "MatchChoice")]
 struct Choice {
     /// Use the provider candidate token when present, otherwise the catalog ID.
     choice: Uuid,

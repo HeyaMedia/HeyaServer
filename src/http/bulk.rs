@@ -32,6 +32,7 @@ pub(super) struct Change {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "PlayedUndo")]
 pub(super) struct Undo {
     undo: Uuid,
 }

@@ -41,6 +41,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "PlaylistFilePath")]
 struct PlaylistPath {
     /// The playlist ID, `playlist-<uuid>` or the bare UUID.
     id: String,

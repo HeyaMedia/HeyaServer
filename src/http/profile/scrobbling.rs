@@ -307,6 +307,7 @@ fn sync_failed(error: anyhow::Error) -> ApiError {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "ScrobblePlaylistPath")]
 struct PlaylistPath {
     id: Uuid,
 }

@@ -735,6 +735,7 @@ async fn cancel_scans(actor: Admin, State(pool): State<PgPool>) -> Result<Json<S
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "LibraryListPage")]
 struct Page {
     limit: Option<i64>,
     offset: Option<i64>,

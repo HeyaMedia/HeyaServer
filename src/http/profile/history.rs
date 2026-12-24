@@ -32,6 +32,7 @@ struct Progress {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ListeningHistory")]
 pub(super) struct History {
     entries: Vec<Progress>,
     next: Option<String>,

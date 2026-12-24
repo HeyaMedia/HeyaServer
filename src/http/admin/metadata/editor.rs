@@ -548,6 +548,7 @@ struct SlotPath {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "PictureChoice")]
 struct Choice {
     /// The `id` of a listed picture.
     picture: String,

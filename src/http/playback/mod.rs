@@ -1034,6 +1034,7 @@ async fn playlist(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "SegmentPath")]
 struct Part {
     id: Uuid,
     /// A zero-based segment number followed by .ts, or by .m4s for copied

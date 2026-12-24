@@ -481,6 +481,7 @@ pub(super) async fn series(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "MissingPage")]
 pub(super) struct Page {
     #[serde(default)]
     offset: u32,
