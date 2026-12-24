@@ -55,6 +55,32 @@ impl FromRequestParts<PgPool> for Admin {
     }
 }
 
+/// An administrator, or an account that may edit metadata. The routes of one
+/// item take it, and ask [`Editor::item`] for the item first.
+struct Editor(Session);
+
+impl OperationInput for Editor {}
+impl FromRequestParts<PgPool> for Editor {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Result<Self> {
+        let session = Session::from_request_parts(parts, pool).await?;
+        if !session.rights.permissions.may_edit_metadata {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "edit_not_allowed"));
+        }
+        Ok(Self(session))
+    }
+}
+
+impl Editor {
+    /// The acting account, once the item is one that it may edit.
+    async fn item(&self, pool: &PgPool, id: uuid::Uuid) -> Result<uuid::Uuid> {
+        if !crate::rights::may_edit(pool, &self.0.rights, id).await? {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found"));
+        }
+        Ok(self.0.user)
+    }
+}
+
 /// An administrator with a password sign-in. Every account and session route
 /// takes this, so that an API token cannot manage accounts.
 struct AccountAdmin(Admin);

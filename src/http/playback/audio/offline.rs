@@ -77,6 +77,9 @@ pub(super) async fn prepare_downloads(
     if req.items.len() > MAX {
         return Err(bad("too_many_items"));
     }
+    if !session.rights.permissions.may_download {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "download_not_allowed"));
+    }
     let quality = req.profile.take_music_quality();
     let mut items = Vec::with_capacity(req.items.len());
     // One song at a time, so that a long list never crowds out playback.

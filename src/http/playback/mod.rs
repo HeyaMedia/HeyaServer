@@ -1215,7 +1215,10 @@ struct PlaybackPlayer {
     paused: bool,
 }
 
-async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>>> {
+async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>>> {
+    if !session.rights.permissions.may_see_activity {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "activity_not_allowed"));
+    }
     #[derive(sqlx::FromRow)]
     struct Row {
         id: Uuid,
@@ -1239,7 +1242,8 @@ async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>
             item.title,item.entity_id,item.entity_kind,item.parent_title,item.art_id,
             (SELECT h.position FROM entity_progress h WHERE h.account_id=p.account_id
                AND h.entity_id=item.entity_id AND h.position_unit='ms') AS position_ms",
-        "AND p.container IS NOT NULL ORDER BY p.created_at DESC LIMIT 200",
+        "AND p.container IS NOT NULL AND ($1::uuid[] IS NULL OR l.id=ANY($1))
+         ORDER BY p.created_at DESC LIMIT 200",
         "LEFT JOIN LATERAL (SELECT e.display_title AS title,e.id AS entity_id,e.kind AS entity_kind,
                 CASE WHEN e.kind IN ('episode','track') THEN coalesce(top.display_title,up.display_title)
                      ELSE up.display_title END AS parent_title,
@@ -1250,7 +1254,10 @@ async fn list(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Playback>
              WHERE link.file_id=f.id AND e.library_id=l.id AND e.available
                AND (p.entity_id IS NULL OR e.id=p.entity_id)
              ORDER BY link.part_number,e.id LIMIT 1) item ON true"
-    )).fetch_all(&pool).await?;
+    ))
+    // Others see only what plays from libraries that they can open.
+    .bind((!session.rights.admin).then_some(&session.rights.libraries))
+    .fetch_all(&pool).await?;
     let entries = rows
         .into_iter()
         .filter_map(|row| {

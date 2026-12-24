@@ -381,6 +381,24 @@ An administrator cannot delete, disable, or demote their own account through HTT
 Set `all_libraries` to `true` to grant every library, including libraries that you add later.
 Sending `library_ids` turns it off.
 
+#### Permissions
+
+`permissions` replaces all three. An administrator has all of them, and `may_download` cannot be turned off for one.
+
+| Field | Default | What it allows |
+| --- | --- | --- |
+| `may_download` | On | Download files and keep songs on a device. Reading a book is not a download |
+| `may_edit_metadata` | Off | Correct the fields and pictures of items in libraries that the account can open |
+| `may_see_activity` | Off | See what plays now from those libraries, and pick from titles that nobody has started |
+
+| Error | Meaning |
+| --- | --- |
+| `download_not_allowed` | The account may not download |
+| `edit_not_allowed` | The account may not edit metadata |
+| `activity_not_allowed` | The account may not see what others play or have started |
+
+Matching by hand, review queues and playback commands stay with administrators.
+
 #### Streaming limits
 
 `streaming` replaces all five limits of an account. A null value means no limit.

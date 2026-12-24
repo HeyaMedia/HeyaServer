@@ -179,10 +179,11 @@ async fn lock(conn: &mut PgConnection, id: Uuid) -> Result<String> {
 }
 
 async fn read_fields(
-    _: Admin,
+    editor: Editor,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<ItemFields>> {
+    editor.item(&pool, id).await?;
     Ok(Json(load(&pool, id).await?))
 }
 
@@ -418,11 +419,12 @@ struct FieldEdits {
 }
 
 async fn write_fields(
-    actor: Admin,
+    editor: Editor,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Json(input): Json<FieldEdits>,
 ) -> Result<Json<ItemFields>> {
+    let actor = editor.item(&pool, id).await?;
     let mut tx = pool.begin().await?;
     let kind = lock(&mut tx, id).await?;
     let allowed = names(&kind);
@@ -456,7 +458,7 @@ async fn write_fields(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    audit(&mut tx, &actor, "metadata.fields_edited", id).await?;
+    crate::db::audit(&mut tx, Some(actor), "metadata.fields_edited", id).await?;
     tx.commit().await?;
     Ok(Json(load(&pool, id).await?))
 }
@@ -489,10 +491,11 @@ async fn kind_of(pool: &PgPool, id: Uuid) -> Result<String> {
 }
 
 async fn read_artwork(
-    _: Admin,
+    editor: Editor,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<ItemArtwork>> {
+    editor.item(&pool, id).await?;
     let kind = kind_of(&pool, id).await?;
     let edits: BTreeMap<String, String> = sqlx::query_as::<_, (String, String)>(
         "SELECT key,value FROM entity_overrides WHERE entity_id=$1 AND key LIKE 'artwork_%'",
@@ -553,7 +556,7 @@ struct Choice {
 /// Save or remove the choice of one slot, then delete an upload that it replaced.
 async fn save_slot(
     pool: &PgPool,
-    actor: &Admin,
+    actor: Uuid,
     id: Uuid,
     slot: &str,
     value: Option<&str>,
@@ -571,7 +574,7 @@ async fn save_slot(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    audit(&mut tx, actor, action, id).await?;
+    crate::db::audit(&mut tx, Some(actor), action, id).await?;
     tx.commit().await?;
     if let Err(error) = prune_uploads(pool, id).await {
         tracing::warn!(%error, item = %id, "could not delete a replaced upload");
@@ -580,11 +583,12 @@ async fn save_slot(
 }
 
 async fn choose(
-    actor: Admin,
+    editor: Editor,
     State(pool): State<PgPool>,
     Path(SlotPath { id, slot }): Path<SlotPath>,
     Json(input): Json<Choice>,
 ) -> Result<StatusCode> {
+    let actor = editor.item(&pool, id).await?;
     kind_of(&pool, id).await?;
     let mut conn = pool.acquire().await?;
     let record = record(&mut conn, id).await.map_err(ApiError::unavailable)?;
@@ -595,15 +599,16 @@ async fn choose(
         .find(|picture| picture.id == input.picture && picture.slot == slot)
         .ok_or_else(invalid)?;
     let action = "metadata.artwork_pinned";
-    save_slot(&pool, &actor, id, &slot, Some(&picture.preview), action).await
+    save_slot(&pool, actor, id, &slot, Some(&picture.preview), action).await
 }
 
 async fn upload(
-    actor: Admin,
+    editor: Editor,
     State(pool): State<PgPool>,
     Path(SlotPath { id, slot }): Path<SlotPath>,
     body: Bytes,
 ) -> Result<StatusCode> {
+    let actor = editor.item(&pool, id).await?;
     if !slots(&kind_of(&pool, id).await?).contains(&slot.as_str()) {
         return Err(invalid());
     }
@@ -612,13 +617,14 @@ async fn upload(
         .map_err(ApiError::unavailable)?
         .ok_or_else(invalid)?;
     let action = "metadata.artwork_uploaded";
-    save_slot(&pool, &actor, id, &slot, Some(&value), action).await
+    save_slot(&pool, actor, id, &slot, Some(&value), action).await
 }
 
 async fn remove(
-    actor: Admin,
+    editor: Editor,
     State(pool): State<PgPool>,
     Path(SlotPath { id, slot }): Path<SlotPath>,
 ) -> Result<StatusCode> {
-    save_slot(&pool, &actor, id, &slot, None, "metadata.artwork_reset").await
+    let actor = editor.item(&pool, id).await?;
+    save_slot(&pool, actor, id, &slot, None, "metadata.artwork_reset").await
 }

@@ -374,6 +374,9 @@ pub(super) async fn download(
     headers: HeaderMap,
 ) -> Result<Response> {
     let source = super::source(&pool, &session, id).await?;
+    if !crate::rights::download_allowed(&pool, &session.rights, id).await? {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "download_not_allowed"));
+    }
     let most = session.rights.limits.max_music_kbps;
     if most.is_some_and(|most| copy.kbps > u32::try_from(most).unwrap_or_default()) {
         return Err(super::refused("quality_not_allowed"));

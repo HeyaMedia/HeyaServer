@@ -22,7 +22,7 @@ fn native() -> Value {
     json!({"preset":"native","max_channels":32,"max_opus_channels":2,"hls":false,"exclusive":true})
 }
 
-async fn album(root: &Path) {
+pub(super) async fn album(root: &Path) {
     let folder = root.join("Sine/Waves");
     fs::create_dir_all(&folder).unwrap();
     for number in 1..=3 {

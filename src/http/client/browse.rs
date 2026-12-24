@@ -1052,6 +1052,7 @@ async fn browse(
         return Err(invalid());
     }
     let user = session.user;
+    let may_see_activity = session.rights.permissions.may_see_activity;
     let mut page = Page::default();
     let allowed: Vec<Uuid> = if matches!(f.view, View::Dashboard) {
         page.revision = Some(fingerprint(&pool, user).await?);
@@ -1086,6 +1087,13 @@ async fn browse(
             f.group = Some(group.into());
         }
         page.smart = Some(rules);
+    }
+    // What nobody has started tells what others have started.
+    if matches!(f.view, View::Shuffle)
+        && f.filter.as_deref() == Some("unwatched_everyone")
+        && !may_see_activity
+    {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "activity_not_allowed"));
     }
     f.copies = copies::Copies::load(&pool, &libs, &f).await?;
     let mut links = None;

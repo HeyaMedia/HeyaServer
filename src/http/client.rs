@@ -80,7 +80,6 @@ fn invalid() -> ApiError {
 #[derive(Clone)]
 pub(super) struct Session {
     /// What the account may do.
-    #[allow(dead_code)]
     pub rights: crate::rights::Rights,
     pub id: Uuid,
     pub user: Uuid,
@@ -154,14 +153,24 @@ struct Profile {
     id: Uuid,
     username: String,
     admin: bool,
+    /// What to offer: the server refuses the rest.
+    permissions: crate::rights::Permissions,
+    /// When this sign-in ends. Use of it moves the end, so ask again later.
+    expires_at: crate::Timestamp,
 }
 
-async fn profile(session: Session) -> Json<Profile> {
-    Json(Profile {
+async fn profile(session: Session, State(pool): State<PgPool>) -> Result<Json<Profile>, ApiError> {
+    let expires_at = sqlx::query_scalar("SELECT expires_at FROM account_sessions WHERE id=$1")
+        .bind(session.id)
+        .fetch_one(&pool)
+        .await?;
+    Ok(Json(Profile {
         id: session.user,
         username: session.username,
         admin: session.admin,
-    })
+        permissions: session.rights.permissions,
+        expires_at,
+    }))
 }
 
 pub fn routes() -> ApiRouter<PgPool> {

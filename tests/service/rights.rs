@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    reading_fixtures::make_audio,
+    play_audio::album,
     support::{Api, Postgres, Service},
 };
 
@@ -77,7 +77,7 @@ async fn streaming_limits_are_enforced() {
     let owner = service.create_account("owner", true).await;
     let viewer = service.create_account("viewer", false).await;
     let folder = tempfile::tempdir().unwrap();
-    make_audio(folder.path()).await;
+    album(folder.path()).await;
     let path = folder.path().to_str().unwrap().to_owned();
     service
         .cli(&["library", "add", "music", "music", &path])
@@ -92,7 +92,9 @@ async fn streaming_limits_are_enforced() {
     let account = text(&phone.get("/v1/sessions/current").await["id"]).to_owned();
     let user = format!("/v1/admin/users/{account}");
     let file: Uuid = sqlx::query_scalar(
-        "SELECT id FROM library_files WHERE status='ok' AND class='primary' ORDER BY path LIMIT 1",
+        "SELECT f.id FROM library_files f JOIN entity_files l ON l.file_id=f.id
+         JOIN entities e ON e.id=l.entity_id AND e.kind='track'
+         WHERE f.status='ok' AND f.class='primary' ORDER BY f.path LIMIT 1",
     )
     .fetch_one(&db)
     .await
@@ -110,7 +112,7 @@ async fn streaming_limits_are_enforced() {
     // The same sign-in never counts against itself.
     phone.request(Method::POST, &ticket, None, 200).await;
     let refused = desk.request(Method::POST, &ticket, None, 409).await;
-    assert_eq!(refused["error"], "stream_limit");
+    assert_eq!(refused["code"], "stream_limit");
 
     // A stricter limit ends what runs; the original is then over it.
     let low = limits(Some(128), Some(1));
@@ -126,7 +128,7 @@ async fn streaming_limits_are_enforced() {
         .await
         .unwrap();
     let refused = phone.request(Method::POST, &ticket, None, 403).await;
-    assert_eq!(refused["error"], "quality_not_allowed");
+    assert_eq!(refused["code"], "quality_not_allowed");
     assert_eq!(phone.send_status(Method::GET, &content, None).await, 403);
 
     // A player of whole files gets a smaller copy, and its ticket opens only that.
@@ -190,6 +192,103 @@ async fn streaming_limits_are_enforced() {
     .await
     .unwrap();
     assert!(!limited);
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn permissions_open_only_their_own_routes() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let folder = tempfile::tempdir().unwrap();
+    let (mine, other) = (folder.path().join("mine"), folder.path().join("other"));
+    for (name, path) in [("mine", &mine), ("other", &other)] {
+        std::fs::create_dir(path).unwrap();
+        album(path).await;
+        service
+            .cli(&["library", "add", name, "music", path.to_str().unwrap()])
+            .await;
+        service.cli(&["library", "scan", name]).await;
+    }
+    service.cli(&["user", "grant", "viewer", "mine"]).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    let account = text(&viewer.get("/v1/sessions/current").await["id"]).to_owned();
+    let user = format!("/v1/admin/users/{account}");
+    let one = async |library: &str| -> (Uuid, Uuid) {
+        sqlx::query_as(
+            "SELECT f.id,e.entity_id FROM library_files f
+             JOIN library_paths p ON p.id=f.library_path_id JOIN libraries l ON l.id=p.library_id
+             JOIN entity_files e ON e.file_id=f.id WHERE l.name=$1 ORDER BY f.path LIMIT 1",
+        )
+        .bind(library)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let (file, item) = one("mine").await;
+    let (_, hidden) = one("other").await;
+    let content = format!("/v1/files/{file}/content");
+    let fields = |item: Uuid| format!("/v1/admin/metadata/{item}/fields");
+    let roulette = "/v1/browse?view=shuffle&filter=unwatched_everyone";
+    let may = |download: bool, edit: bool, activity: bool| {
+        json!({"permissions":{"may_download":download,"may_edit_metadata":edit,
+            "may_see_activity":activity}})
+    };
+
+    // The defaults: download, and nothing else.
+    assert_eq!(viewer.send_status(Method::GET, &content, None).await, 200);
+    assert_eq!(
+        viewer.send_status(Method::GET, &fields(item), None).await,
+        403
+    );
+    let playing = "/v1/admin/playback";
+    assert_eq!(viewer.send_status(Method::GET, playing, None).await, 403);
+    assert_eq!(viewer.send_status(Method::GET, roulette, None).await, 403);
+
+    let turned = may(false, true, true);
+    owner
+        .request(Method::PATCH, &user, Some(&turned), 204)
+        .await;
+    let refused = viewer.request(Method::GET, &content, None, 403).await;
+    assert_eq!(refused["code"], "download_not_allowed");
+    viewer.get(&fields(item)).await;
+    // An item of a library without a grant does not exist for them.
+    assert_eq!(
+        viewer.send_status(Method::GET, &fields(hidden), None).await,
+        404
+    );
+    viewer.get(playing).await;
+    assert_ne!(viewer.send_status(Method::GET, roulette, None).await, 403);
+
+    // An administrator cannot lose a permission.
+    let body = json!({"admin":true});
+    owner.request(Method::PATCH, &user, Some(&body), 409).await;
+    let both = json!({"admin":true,"permissions":turned["permissions"]});
+    owner.request(Method::PATCH, &user, Some(&both), 400).await;
+
+    // A sign-in that is used moves its end, a year after its start at most.
+    sqlx::query(
+        "UPDATE account_sessions SET expires_at=now()+interval '2 days',
+            created_at=now()-interval '2 hours',last_seen_at=now()-interval '1 hour'
+         WHERE NOT api_token",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    viewer.get("/v1/sessions/current").await;
+    let moved: bool = sqlx::query_scalar(
+        "SELECT bool_or(expires_at>now()+interval '29 days') FROM account_sessions",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(moved);
     server.stop().await;
 }
 

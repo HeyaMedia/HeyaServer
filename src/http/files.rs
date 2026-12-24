@@ -349,6 +349,10 @@ pub(super) async fn content(
             .ok_or_else(unauthorized)?;
         let mut conn = pool.acquire().await?;
         check_original(&mut conn, &bearer.rights, id).await?;
+        drop(conn);
+        if !crate::rights::download_allowed(&pool, &bearer.rights, id).await? {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "download_not_allowed"));
+        }
         Some(bearer.rights.limits)
     };
     if let Some(playback) = playback_id.filter(|_| planned) {
@@ -458,8 +462,11 @@ pub(super) async fn content(
                         {
                             // A changed limit ends it only when the file is over it now.
                             Some(now) => {
-                                Some(now.rights.limits) == limits
+                                (Some(now.rights.limits) == limits
                                     || crate::rights::original_allowed(&pool, &now.rights, id)
+                                        .await
+                                        .map_err(std::io::Error::other)?)
+                                    && crate::rights::download_allowed(&pool, &now.rights, id)
                                         .await
                                         .map_err(std::io::Error::other)?
                             }

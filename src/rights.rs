@@ -13,8 +13,9 @@ pub(crate) struct Rights {
     pub account: Uuid,
     pub admin: bool,
     /// The libraries that the account can open.
-    #[allow(dead_code)]
     pub libraries: Vec<Uuid>,
+    #[sqlx(flatten)]
+    pub permissions: Permissions,
     #[sqlx(flatten)]
     pub limits: Limits,
     /// Devices that can play at once. None is no limit.
@@ -106,7 +107,9 @@ impl Limits {
 macro_rules! columns {
     () => {
         "a.id AS account,a.is_admin AS admin,a.max_video_height,a.max_video_kbps,a.max_music_kbps,
-         a.may_convert_video,a.max_streams,
+         a.may_convert_video,a.max_streams,a.may_download,
+         (a.is_admin OR a.may_edit_metadata) AS may_edit_metadata,
+         (a.is_admin OR a.may_see_activity) AS may_see_activity,
          ARRAY(SELECT g.library_id FROM library_access g
                JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
                WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries"
@@ -170,6 +173,66 @@ async fn is_book(conn: &mut PgConnection, file: Uuid) -> sqlx::Result<bool> {
     Ok(book == Some(true))
 }
 
+/// What an account may do besides playing. An administrator may do all of it.
+#[derive(
+    Clone, Copy, Debug, sqlx::FromRow, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Permissions {
+    /// Download files and keep songs on a device.
+    pub may_download: bool,
+    /// Correct the fields and pictures of items in its libraries.
+    pub may_edit_metadata: bool,
+    /// See what others play and have started.
+    pub may_see_activity: bool,
+}
+
+pub(crate) async fn set_permissions(
+    conn: &mut PgConnection,
+    account: Uuid,
+    permissions: Permissions,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE accounts SET may_download=$2,may_edit_metadata=$3,may_see_activity=$4 WHERE id=$1",
+    )
+    .bind(account)
+    .bind(permissions.may_download)
+    .bind(permissions.may_edit_metadata)
+    .bind(permissions.may_see_activity)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether the account may take this file away. A book is read through the same
+/// route, and reading is not downloading.
+pub(crate) async fn download_allowed(
+    pool: &PgPool,
+    rights: &Rights,
+    file: Uuid,
+) -> sqlx::Result<bool> {
+    if rights.permissions.may_download {
+        return Ok(true);
+    }
+    let mut conn = pool.acquire().await?;
+    is_book(&mut conn, file).await
+}
+
+/// Whether the account may edit this item: any item as an administrator,
+/// otherwise one in a library that it can open.
+pub(crate) async fn may_edit(pool: &PgPool, rights: &Rights, item: Uuid) -> sqlx::Result<bool> {
+    if rights.admin {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM entities WHERE id=$1 AND available AND library_id=ANY($2))",
+    )
+    .bind(item)
+    .bind(&rights.libraries)
+    .fetch_one(pool)
+    .await
+}
+
 /// A sign-in or API token that still opens the server.
 #[derive(sqlx::FromRow)]
 pub(crate) struct Bearer {
@@ -193,7 +256,18 @@ pub(crate) async fn bearer(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<
             WHERE s.token_hash=$1 AND NOT a.disabled AND s.revoked_at IS NULL
               AND s.expires_at>now()
          ), seen AS (
-            UPDATE account_sessions s SET last_seen_at=now() FROM active
+            -- A sign-in that is used stays: 30 days ahead, 90 for an app of
+            -- a compatible API, a year after it began at the most. The end
+            -- moves once a day. An API token keeps its own.
+            UPDATE account_sessions s SET last_seen_at=now(),
+              expires_at=CASE WHEN NOT s.api_token AND least(
+                  now()+CASE WHEN s.app IS NULL THEN interval '30 days' ELSE interval '90 days' END,
+                  s.created_at+interval '365 days') > s.expires_at+interval '1 day'
+                THEN least(
+                  now()+CASE WHEN s.app IS NULL THEN interval '30 days' ELSE interval '90 days' END,
+                  s.created_at+interval '365 days')
+                ELSE s.expires_at END
+            FROM active
             WHERE s.id=active.session AND s.revoked_at IS NULL
               AND (s.last_seen_at IS NULL OR s.last_seen_at < now() - interval '1 minute'
                    OR (s.api_token AND s.last_seen_at = s.created_at))
