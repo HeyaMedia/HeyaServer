@@ -83,6 +83,11 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/playback/{id}/audio.m4a",
             axum::routing::get(encoded::serve),
         )
+        // A download, for a client that keeps songs on its disk.
+        .route(
+            "/v1/files/{id}/audio.m4a",
+            axum::routing::get(encoded::download),
+        )
         .api_route(
             "/v1/files/{id}/plan",
             post_with(explain, |op| {

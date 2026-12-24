@@ -114,6 +114,11 @@ pub(super) struct LocalFile {
     container: Option<String>,
 }
 
+/// Changes when the file's bytes do. It never shows the stamp it is made from.
+pub(super) fn version(file_id: Uuid, stamp: &str) -> String {
+    hex::encode(account::digest(&format!("{file_id}:{stamp}")))
+}
+
 /// Open the file only while it matches the scanned stamp.
 pub(super) async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File, ApiError> {
     let opened = match Volume::for_path(pool, file.library_path_id, Purpose::Playback).await {

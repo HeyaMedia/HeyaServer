@@ -126,6 +126,22 @@ Resolve the returned URL against the server origin.
 Pass the complete URL to the player or reader.
 Treat that URL as a secret.
 
+### Keep songs on the client's disk
+
+`POST /v1/play/audio/prepare` describes up to 20 songs without opening a playback session.
+Send `items`, each with `item_id` and optionally the chosen `file_id` and `album: true`, and the same `profile` as for `POST /v1/play/audio`.
+
+Each entry in `items` has a `status`:
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | Download `url` with the account token. `version`, `size_bytes`, `kbps`, `duration_ms`, `loudness`, `gapless` and `audible` describe it |
+| `preparing` | A smaller copy is being made. Ask again in a few seconds |
+| `unavailable` | See `code`. `needs_conversion` means that this device cannot play the file as it is |
+
+The server chooses the file as for playback. It makes one smaller copy at a time for these requests.
+It can remove an old copy to save space. Ask to prepare it again when its address answers 404.
+
 ### Plays reported later
 
 `PUT /v1/listens` takes up to 100 plays of songs as `listens`. Send it for plays made while the server did not answer, or for every play.

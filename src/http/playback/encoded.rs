@@ -22,7 +22,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{Key, Result, hidden};
+use super::{Key, Result, Session, hidden};
 use crate::{
     account,
     http::{ApiError, client::Identity, files},
@@ -63,14 +63,77 @@ pub(super) struct Info {
     pub channels: u32,
 }
 
+/// The name of a copy's folder, which is also the version of its bytes.
+fn version(file_id: Uuid, stamp: &str, stream: u32, kbps: u32) -> String {
+    let key = format!("{file_id}:{stamp}:{stream}:{kbps}");
+    hex::encode(account::digest(&key))
+}
+
+fn folder_of(version: &str) -> PathBuf {
+    crate::storage::dir("music-quality").join(version)
+}
+
 impl Job {
-    fn folder(&self) -> PathBuf {
-        let key = format!(
-            "{}:{}:{}:{}",
-            self.file_id, self.file.stamp, self.stream, self.kbps
-        );
-        crate::storage::dir("music-quality").join(hex::encode(account::digest(&key)))
+    fn version(&self) -> String {
+        version(self.file_id, &self.file.stamp, self.stream, self.kbps)
     }
+
+    fn folder(&self) -> PathBuf {
+        folder_of(&self.version())
+    }
+}
+
+/// A copy that is made and can be downloaded.
+pub(super) struct Ready {
+    pub version: String,
+    pub size: u64,
+    pub info: Info,
+}
+
+/// Copies asked for ahead of playback are made one at a time. The other encoder
+/// stays free for what someone is about to hear.
+static AHEAD: Semaphore = Semaphore::const_new(1);
+/// Copies that failed, so that a client that asks again learns it.
+static FAILED: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Default::default);
+const RETRY: Duration = Duration::from_secs(600);
+
+/// The copy, when it exists. Otherwise start on it if no other one is being
+/// made ahead, and say that it is not ready.
+pub(super) async fn ready_or_start(pool: &PgPool, job: Job) -> Result<Option<Ready>> {
+    let folder = job.folder();
+    if let Some(info) = cached(&folder).await {
+        let size = tokio::fs::metadata(folder.join("audio.m4a"))
+            .await
+            .map_err(ApiError::unavailable)?
+            .len();
+        return Ok(Some(Ready {
+            version: job.version(),
+            size,
+            info,
+        }));
+    }
+    let failed = FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&folder)
+        .is_some_and(|at| at.elapsed() < RETRY);
+    if failed {
+        return Err(super::bad("copy_failed"));
+    }
+    if let Ok(slot) = AHEAD.try_acquire()
+        && let Some(task) = start(pool, job)
+    {
+        tokio::spawn(async move {
+            let _slot = slot;
+            let made = matches!(task.await, Ok(Some(_)));
+            let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+            failed.retain(|_, at| at.elapsed() < RETRY);
+            if !made {
+                failed.insert(folder, Instant::now());
+            }
+        });
+    }
+    Ok(None)
 }
 
 /// Encodes in the background unless the copy exists or too much is waiting.
@@ -280,6 +343,41 @@ pub(super) async fn serve(
         .get(&id)
         .map(|entry| entry.0.clone())
         .ok_or_else(hidden)?;
+    let (response, sent) = deliver(&folder, &headers).await?;
+    if sent == 0 {
+        return Ok(response);
+    }
+    sqlx::query("UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    super::record_direct_bytes(id, sent as i64);
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Copy {
+    stream: u32,
+    kbps: u32,
+}
+
+/// A copy for a client that keeps songs on its disk. The account token opens
+/// it, as it opens the original.
+pub(super) async fn download(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Query(copy): Query<Copy>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let source = super::source(&pool, &session, id).await?;
+    let folder = folder_of(&version(id, &source.file.stamp, copy.stream, copy.kbps));
+    cached(&folder).await.ok_or_else(hidden)?;
+    Ok(deliver(&folder, &headers).await?.0)
+}
+
+/// The requested bytes of a copy, and how many they are.
+async fn deliver(folder: &FsPath, headers: &HeaderMap) -> Result<(Response, usize)> {
     let mut file = tokio::fs::File::open(folder.join("audio.m4a"))
         .await
         .map_err(|_| hidden())?;
@@ -289,11 +387,12 @@ pub(super) async fn serve(
         Some(raw) => match raw.to_str().ok().and_then(|v| range(v, size)) {
             Some((start, end)) => (StatusCode::PARTIAL_CONTENT, start, end),
             None => {
-                return Ok((
+                let response = (
                     StatusCode::RANGE_NOT_SATISFIABLE,
                     [(header::CONTENT_RANGE, format!("bytes */{size}"))],
                 )
-                    .into_response());
+                    .into_response();
+                return Ok((response, 0));
             }
         },
     };
@@ -305,11 +404,7 @@ pub(super) async fn serve(
         .read_to_end(&mut bytes)
         .await
         .map_err(ApiError::unavailable)?;
-    sqlx::query("UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id=$1")
-        .bind(id)
-        .execute(&pool)
-        .await?;
-    super::record_direct_bytes(id, bytes.len() as i64);
+    let sent = bytes.len();
     let mut response = (
         status,
         [
@@ -325,5 +420,5 @@ pub(super) async fn serve(
     {
         response.headers_mut().insert(header::CONTENT_RANGE, value);
     }
-    Ok(response)
+    Ok((response, sent))
 }

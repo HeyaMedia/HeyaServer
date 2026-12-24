@@ -1,5 +1,7 @@
 //! Start one track or chapter. Reading a sequence and issuing a ticket does
 //! not select the queue entry. Both decks can stay live during a transition.
+mod offline;
+
 use super::encoded;
 use super::*;
 use crate::http::{
@@ -23,6 +25,17 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<409, Json<Problem>>()
                     .response::<422, Json<Problem>>()
                     .response::<503, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/play/audio/prepare",
+            post_with(offline::prepare_downloads, |op| {
+                protected(op)
+                    .id("prepareSongs")
+                    .tag("Playback")
+                    .summary("Describe up to 20 songs to keep on the client's disk")
+                    .response::<200, Json<offline::PreparedSongs>>()
+                    .response::<422, Json<Problem>>()
             }),
         )
         .api_route(
