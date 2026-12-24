@@ -205,6 +205,39 @@ pub(super) async fn sources(
     Ok(found)
 }
 
+/// The file that an app names among those of a title. None when it leaves the
+/// choice to Heya.
+pub(super) async fn chosen(
+    pool: &PgPool,
+    caller: &Caller,
+    title: Uuid,
+    named: Option<&str>,
+) -> Answer<Option<Uuid>> {
+    let Some(named) = named else {
+        return Ok(None);
+    };
+    let files: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT f.id FROM entity_files m JOIN library_files f ON f.id=m.file_id
+         WHERE m.entity_id=$1 AND f.library_id=ANY($2) AND f.class='primary' AND f.status='ok'",
+    )
+    .bind(title)
+    .bind(&caller.rights.libraries)
+    .fetch_all(pool)
+    .await?;
+    pick(&files, title, Uuid::parse_str(named).ok())
+}
+
+/// Apps keep IDs for long, so an old one still names the only file. Some send
+/// the ID of the title when they know no other.
+fn pick(files: &[Uuid], title: Uuid, named: Option<Uuid>) -> Answer<Option<Uuid>> {
+    match named {
+        Some(named) if files.contains(&named) => Ok(Some(named)),
+        Some(named) if named == title => Ok(None),
+        _ if files.len() == 1 => Ok(None),
+        _ => Err(Refusal::Missing),
+    }
+}
+
 fn source(file: FileRow, probe: &Value, external: Vec<External>) -> MediaSource {
     let name = file.path.rsplit('/').next().unwrap_or(&file.path);
     let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
@@ -494,6 +527,17 @@ mod tests {
             of(json!({"color_transfer": "smpte2084", "side_data_list": [{"dv_profile": 8}]})),
             "DOVIWithHDR10"
         );
+    }
+
+    #[test]
+    fn an_unknown_file_is_never_guessed_among_several() {
+        let [title, one, two, old] = [1, 2, 3, 4].map(Uuid::from_u128);
+        assert_eq!(pick(&[one, two], title, Some(two)).unwrap(), Some(two));
+        assert_eq!(pick(&[one, two], title, Some(title)).unwrap(), None);
+        assert_eq!(pick(&[one], title, Some(old)).unwrap(), None);
+        assert_eq!(pick(&[one], title, None).unwrap(), None);
+        assert!(pick(&[one, two], title, Some(old)).is_err());
+        assert!(pick(&[], title, Some(old)).is_err());
     }
 
     #[test]

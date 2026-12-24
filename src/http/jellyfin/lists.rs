@@ -452,6 +452,17 @@ pub(super) fn parts(params: &Params) -> Parts {
     if files { Parts::Files } else { Parts::Card }
 }
 
+/// The account's own list, which apps show as its favourites.
+async fn saved(pool: &PgPool, account: Uuid) -> Answer<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT m.entity_id FROM lists l JOIN list_items m ON m.list_id=l.id
+         WHERE l.account_id=$1 AND l.type='saved'",
+    )
+    .bind(account)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// What a parent is: one of the libraries, or a series or season.
 enum Parent {
     Library(Uuid),
@@ -557,9 +568,8 @@ pub(super) async fn items(
         })
         .map(|(kind, _)| kind)
         .collect();
-    filter.played = params
-        .get("isplayed")
-        .map(|value| value.eq_ignore_ascii_case("true"));
+    filter.played = params.flag("isplayed");
+    let mut favorite = params.flag("isfavorite");
     for name in params.list("filters") {
         match name.to_ascii_lowercase().as_str() {
             "isplayed" => filter.played = Some(true),
@@ -571,13 +581,22 @@ pub(super) async fn items(
             "isnotfolder" => filter
                 .kinds
                 .retain(|kind| matches!(*kind, "movie" | "episode")),
-            // Heya keeps no favourites for these yet, so none match.
-            "isfavorite" | "isfavoriteorlikes" | "likes" => filter.kinds.clear(),
+            "isfavorite" | "isfavoriteorlikes" => favorite = Some(true),
+            // Heya keeps no thumbs for films and shows, so none match.
+            "likes" | "dislikes" => filter.kinds.clear(),
             _ => {}
         }
     }
-    if params.is("isfavorite") || params.is("ismissing") {
+    if params.is("ismissing") {
         filter.kinds.clear();
+    }
+    if let Some(favorite) = favorite {
+        let saved = saved(&pool, caller.rights.account).await?;
+        match (favorite, &mut filter.ids) {
+            (true, Some(ids)) => ids.retain(|id| saved.contains(id)),
+            (true, None) => filter.ids = Some(saved),
+            (false, _) => filter.without.extend(saved),
+        }
     }
     let sort = Sort::read(&params);
     let account = caller.rights.account;
@@ -921,7 +940,17 @@ pub(super) async fn no_extras(
     Ok(Json(json!([])))
 }
 
-async fn exists(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<()> {
+/// Nothing plays before a title.
+pub(super) async fn no_intros(
+    caller: Caller,
+    State(pool): State<PgPool>,
+    names: Names,
+) -> Answer<Json<Value>> {
+    exists(&pool, &caller, named(&names, "item")?).await?;
+    json(&page(Vec::<Item>::new(), 0))
+}
+
+pub(super) async fn exists(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<()> {
     let found: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM entities WHERE id=$1 AND library_id=ANY($2) AND available)",
     )

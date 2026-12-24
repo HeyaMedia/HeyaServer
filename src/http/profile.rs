@@ -497,6 +497,29 @@ async fn page(
     })
 }
 
+/// Put a title on the account's own list, or take it off.
+pub(super) async fn set_saved(
+    pool: &PgPool,
+    user: Uuid,
+    item: Uuid,
+    saved: bool,
+) -> Result<(), ApiError> {
+    let (section, key) = (Section::Saved, item.to_string());
+    let mut tx = read_committed(pool).await?;
+    lock_revision(&mut tx, user, section).await?;
+    let changed = if saved {
+        let entry = section.entry(&key, Value::Bool(true))?;
+        lists::save(&mut tx, user, section, &key, entry).await?
+    } else {
+        lists::remove(&mut tx, user, section, &key).await?
+    };
+    if changed {
+        bump_revision(&mut tx, user, section).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn change(
     session: Session,
     State(pool): State<PgPool>,

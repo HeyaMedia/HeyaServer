@@ -196,6 +196,7 @@ struct Row {
     finished: bool,
     play_count: i32,
     last_played_at: Option<crate::Timestamp>,
+    saved: bool,
     seasons: Option<i64>,
     episodes: Option<i64>,
     watched: Option<i64>,
@@ -207,6 +208,8 @@ const ROWS: &str = "SELECT e.id,e.library_id,e.kind,e.parent_id,e.display_title 
         coalesce(se.season_number,ep.episode_number) AS number,ps.season_number AS parent_number,
         tv.status,CASE WHEN g.position_unit='ms' THEN g.position ELSE 0 END AS position,
         coalesce(g.finished,false) AS finished,coalesce(g.play_count,0) AS play_count,g.last_played_at,
+        EXISTS (SELECT FROM list_items m JOIN lists own ON own.id=m.list_id
+            WHERE m.entity_id=e.id AND own.account_id=$3 AND own.type='saved') AS saved,
         c.seasons,c.episodes,c.watched
     FROM unnest($1::uuid[]) WITH ORDINALITY o(id,n)
     JOIN entities e ON e.id=o.id AND e.available AND e.library_id=ANY($2)
@@ -328,6 +331,12 @@ pub(super) async fn one(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Item
         .ok_or(Refusal::Missing)
 }
 
+/// What the account has done with one title.
+pub(super) async fn user_data(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Json<Value>> {
+    let item = read(pool, caller, &[id], Parts::Card).await?.pop();
+    json(&item.ok_or(Refusal::Missing)?.user_data)
+}
+
 fn ticks(ms: i64) -> i64 {
     ms.saturating_mul(TICKS_PER_MS)
 }
@@ -391,7 +400,8 @@ fn card(
         },
         unplayed_item_count: unwatched,
         playback_position_ticks: ticks(row.position),
-        play_count: row.play_count,
+        // Some apps take a title without plays for one that was not watched.
+        play_count: row.play_count.max(row.finished.into()),
         last_played_date: row.last_played_at.map(time),
         played: match unwatched {
             Some(left) => left == 0 && row.episodes != Some(0),
@@ -399,7 +409,7 @@ fn card(
         },
         key: row.id.to_string(),
         item_id: id(row.id),
-        is_favorite: false,
+        is_favorite: row.saved,
     };
     let source = sources.as_ref().and_then(|sources| sources.first());
     let more = (parts == Parts::All).then(|| {

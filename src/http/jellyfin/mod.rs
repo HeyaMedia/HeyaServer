@@ -7,8 +7,10 @@ mod answer;
 mod images;
 mod item;
 mod lists;
+mod marks;
 mod media;
 mod params;
+mod playback;
 mod server;
 mod session;
 
@@ -115,6 +117,11 @@ fn routes() -> Router<PgPool> {
         .route("/users/{user}/items/{item}", get(lists::one))
         .route("/items/{item}/localtrailers", get(lists::no_extras))
         .route("/items/{item}/specialfeatures", get(lists::no_extras))
+        .route("/items/{item}/intros", get(lists::no_intros))
+        .route(
+            "/items/{item}/playbackinfo",
+            get(playback::info).post(playback::info),
+        )
         .route("/items/{item}/images/{kind}", get(images::read))
         .route("/items/{item}/images/{kind}/{index}", get(images::read))
         .route("/shows/nextup", get(lists::next_up))
@@ -123,6 +130,42 @@ fn routes() -> Router<PgPool> {
         .route("/persons", get(lists::persons))
         .route("/mediasegments/{item}", get(lists::segments))
         .route("/displaypreferences/{name}", get(lists::display))
+        .route(
+            "/userplayeditems/{item}",
+            post(marks::watched).delete(marks::not_watched),
+        )
+        .route(
+            "/users/{user}/playeditems/{item}",
+            post(marks::watched).delete(marks::not_watched),
+        )
+        .route(
+            "/userfavoriteitems/{item}",
+            post(marks::saved).delete(marks::not_saved),
+        )
+        .route(
+            "/users/{user}/favoriteitems/{item}",
+            post(marks::saved).delete(marks::not_saved),
+        )
+        .route(
+            "/useritems/{item}/userdata",
+            get(marks::read).post(marks::change),
+        )
+        .route(
+            "/users/{user}/items/{item}/userdata",
+            get(marks::read).post(marks::change),
+        )
+        .route("/sessions/playing", post(marks::started))
+        .route("/sessions/playing/progress", post(marks::moved))
+        .route("/sessions/playing/stopped", post(marks::moved))
+        .route("/sessions/playing/ping", post(marks::still_there))
+        .route(
+            "/users/{user}/playingitems/{item}",
+            post(marks::started).delete(marks::moved),
+        )
+        .route(
+            "/users/{user}/playingitems/{item}/progress",
+            post(marks::moved),
+        )
         .method_not_allowed_fallback(unsupported)
         .fallback(unsupported)
 }

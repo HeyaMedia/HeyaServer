@@ -262,6 +262,28 @@ pub(super) struct Progress {
     pub(super) locator: Option<reading::Locator>,
 }
 
+/// The position of a player that has no playback session.
+pub(super) async fn save_position(
+    pool: &PgPool,
+    session: &Session,
+    item: Uuid,
+    file: Option<Uuid>,
+    position: i64,
+) -> Result<(), ApiError> {
+    let progress = Progress {
+        position,
+        unit: "ms".into(),
+        finished: false,
+        observed_at: None,
+        file_id: file,
+        playback_id: None,
+        listened_ms: None,
+        chapter_id: None,
+        locator: None,
+    };
+    video::legacy_save(pool, session, item, &progress).await
+}
+
 pub(super) async fn save(
     session: Session,
     State(pool): State<PgPool>,

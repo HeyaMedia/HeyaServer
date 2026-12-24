@@ -8,6 +8,8 @@ use axum::{
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::http::ApiError;
+
 /// Why a request gets no result.
 #[derive(Debug)]
 pub(super) enum Refusal {
@@ -46,6 +48,19 @@ impl From<sqlx::Error> for Refusal {
     fn from(error: sqlx::Error) -> Self {
         tracing::error!(%error, "a Jellyfin request failed");
         Self::Unavailable
+    }
+}
+
+/// A refusal by a function behind Heya's own routes.
+impl From<ApiError> for Refusal {
+    fn from(error: ApiError) -> Self {
+        match error.into_problem().0 {
+            StatusCode::UNAUTHORIZED => Self::SignedOut,
+            StatusCode::FORBIDDEN => Self::Forbidden,
+            StatusCode::NOT_FOUND => Self::Missing,
+            status if status.is_client_error() => Self::Invalid("request"),
+            _ => Self::Unavailable,
+        }
     }
 }
 

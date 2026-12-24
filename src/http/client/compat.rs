@@ -6,7 +6,22 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 pub(in crate::http) use super::artwork::{Picture, PictureFormat, picture, portrait_picture};
-use super::{Item, display, progress};
+use super::{Item, Session, display, progress};
+use crate::http::ApiError;
+
+impl Session {
+    /// Save how far a player of another API is in a film or an episode. Heya
+    /// decides whether that finishes it.
+    pub(in crate::http) async fn save_position(
+        &self,
+        pool: &PgPool,
+        item: Uuid,
+        file: Option<Uuid>,
+        position_ms: i64,
+    ) -> Result<(), ApiError> {
+        progress::save_position(pool, self, item, file, position_ms).await
+    }
+}
 
 /// The addresses of the pictures of these items, by role.
 pub(in crate::http) async fn artwork_of(

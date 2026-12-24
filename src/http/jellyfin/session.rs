@@ -29,6 +29,7 @@ use crate::{
 /// The account behind a request.
 pub(super) struct Caller {
     session: Uuid,
+    digest: Vec<u8>,
     name: String,
     pub(super) rights: Rights,
 }
@@ -43,14 +44,7 @@ impl FromRequestParts<PgPool> for Caller {
             &parts.headers,
         )
         .ok_or(Refusal::SignedOut)?;
-        let bearer = rights::bearer(pool, &App::Jellyfin.digest(&token))
-            .await?
-            .ok_or(Refusal::SignedOut)?;
-        let caller = Self {
-            session: bearer.session,
-            name: bearer.username,
-            rights: bearer.rights,
-        };
+        let caller = Self::find(pool, &token).await?;
         // Apps name the account in the query, and older ones in the path.
         let params = Params::read(parts.uri.query().unwrap_or_default());
         caller.is(params.id("userid")?)?;
@@ -65,6 +59,37 @@ impl FromRequestParts<PgPool> for Caller {
 }
 
 impl Caller {
+    async fn find(pool: &PgPool, token: &str) -> Answer<Self> {
+        let digest = App::Jellyfin.digest(token);
+        let bearer = rights::bearer(pool, &digest)
+            .await?
+            .ok_or(Refusal::SignedOut)?;
+        Ok(Self {
+            session: bearer.session,
+            name: bearer.username,
+            rights: bearer.rights,
+            digest,
+        })
+    }
+
+    /// The same sign-in for the functions behind Heya's own routes. It can play
+    /// and mark, and has no power of an administrator or an editor.
+    pub(super) fn heya(&self) -> client::Session {
+        let mut rights = self.rights.clone();
+        rights.admin = false;
+        rights.permissions.may_edit_metadata = false;
+        rights.permissions.may_see_activity = false;
+        client::Session {
+            rights,
+            id: self.session,
+            user: self.rights.account,
+            admin: false,
+            username: self.name.clone(),
+            digest: self.digest.clone(),
+            api_token: false,
+        }
+    }
+
     /// Apps name the account in many requests. It must be their own.
     pub(super) fn is(&self, account: Option<Uuid>) -> Answer<()> {
         match account {
@@ -215,14 +240,7 @@ pub(super) async fn sign_in(
             });
         }
     };
-    let bearer = rights::bearer(&pool, &App::Jellyfin.digest(&token))
-        .await?
-        .ok_or(Refusal::SignedOut)?;
-    let caller = Caller {
-        session: bearer.session,
-        name: bearer.username,
-        rights: bearer.rights,
-    };
+    let caller = Caller::find(&pool, &token).await?;
     let server = server::id()?;
     Ok(Json(json!({
         "User": user(&caller)?,
