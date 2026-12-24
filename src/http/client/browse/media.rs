@@ -329,26 +329,6 @@ async fn played_artists(
     Ok(copies.page(ids, offset, limit))
 }
 
-/// The newest artists. They fill the artist shelf until the account has played one.
-async fn recent_artists(
-    pool: &PgPool,
-    libs: &[Uuid],
-    hidden: &[Uuid],
-    offset: i64,
-    limit: i64,
-) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT id FROM entities WHERE available AND kind='artist' AND library_id=ANY($1)
-           AND id<>ALL($2) ORDER BY added_at DESC,id DESC LIMIT $3 OFFSET $4",
-    )
-    .bind(libs)
-    .bind(hidden)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await
-}
-
 impl Page {
     async fn music_album_preview(
         &mut self,
@@ -426,16 +406,8 @@ impl Page {
         let (mut ids, mut total) =
             played_artists(pool, user, libs, &f.copies, offset, take).await?;
         if total == 0 {
-            let hidden = f.copies.hidden();
-            ids = recent_artists(pool, libs, hidden, offset, take).await?;
-            total = sqlx::query_scalar(
-                "SELECT count(*) FROM entities WHERE available AND kind='artist'
-                   AND library_id=ANY($1) AND id<>ALL($2)",
-            )
-            .bind(libs)
-            .bind(hidden)
-            .fetch_one(pool)
-            .await?;
+            (total, ids) =
+                super::home::recent_artists(pool, libs, f.copies.hidden(), offset, take).await?;
         }
         self.section_page(f, limit, total, ids);
         Ok(())
@@ -495,7 +467,9 @@ impl Page {
                 .iter()
                 .find(|row| row.0 == "artist")
                 .map_or(0, |row| row.1);
-            let recent = recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW).await?;
+            let (_, recent) =
+                super::home::recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW)
+                    .await?;
             let row = self
                 .music_artists(pool, user, libs, f, artists, recent)
                 .await?;
@@ -569,7 +543,9 @@ impl Page {
             }
         }
         if artists > 0 {
-            let recent = recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW).await?;
+            let (_, recent) =
+                super::home::recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW)
+                    .await?;
             let sidebar = sqlx::query_scalar(
                 "SELECT id FROM (
                     SELECT a.id,0 AS priority,max(p.last_played_at) AS played,NULL::bigint AS n

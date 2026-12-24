@@ -115,7 +115,7 @@ pub(super) async fn recent_shows_by_library(
 }
 
 /// Artists by their newest album, the order of the albums row, after their count.
-async fn recent_artists(
+pub(super) async fn recent_artists(
     pool: &PgPool,
     libs: &[Uuid],
     hidden: &[Uuid],
