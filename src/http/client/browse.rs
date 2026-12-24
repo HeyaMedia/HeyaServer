@@ -1200,15 +1200,22 @@ async fn catalog_totals(
     libs: &[Uuid],
     copies: &copies::Copies,
 ) -> sqlx::Result<Vec<(String, i64)>> {
-    let hidden = copies.hidden();
-    let mut sql = QueryBuilder::new("SELECT ");
-    sql.push(BROWSE_KIND)
-        .push(",count(*) FROM entities b WHERE b.available AND b.library_id=ANY(")
-        .push_bind(libs)
-        .push(") AND b.id<>ALL(")
-        .push_bind(hidden)
-        .push(") GROUP BY 1");
-    sql.build_query_as().fetch_all(pool).await
+    // Series are few, and only their record tells which are anime.
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT kind,sum(n)::bigint FROM (
+            SELECT kind,items AS n FROM library_counts
+            WHERE kind<>'series' AND library_id=ANY($1)
+            UNION ALL
+            SELECT kind,-1 FROM entity_copies WHERE kind<>'series' AND entity_id=ANY($2)
+         ) counted GROUP BY kind HAVING sum(n)>0
+         UNION ALL SELECT {BROWSE_KIND},count(*) FROM entities b
+         WHERE b.kind='series' AND b.available AND b.library_id=ANY($1) AND b.id<>ALL($2)
+         GROUP BY 1"
+    )))
+    .bind(libs)
+    .bind(copies.hidden())
+    .fetch_all(pool)
+    .await
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]

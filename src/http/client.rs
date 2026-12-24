@@ -423,10 +423,17 @@ async fn libraries(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<Library>>, ApiError> {
-    sqlx::query_as("SELECT l.id,l.name,l.kind,count(i.id) roots FROM library_access g JOIN libraries l ON l.id=g.library_id
-        LEFT JOIN entities i ON i.library_id=l.id AND i.parent_id IS NULL AND i.available
-        WHERE g.account_id=$1 AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name")
-        .bind(session.user).fetch_all(&pool).await.map(Json).map_err(ApiError::unavailable)
+    sqlx::query_as(
+        "SELECT l.id,l.name,l.kind,coalesce(sum(c.roots),0)::bigint AS roots
+        FROM library_access g JOIN libraries l ON l.id=g.library_id
+        LEFT JOIN library_counts c ON c.library_id=l.id
+        WHERE g.account_id=$1 AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name",
+    )
+    .bind(session.user)
+    .fetch_all(&pool)
+    .await
+    .map(Json)
+    .map_err(ApiError::unavailable)
 }
 
 #[derive(Deserialize, JsonSchema, Default)]

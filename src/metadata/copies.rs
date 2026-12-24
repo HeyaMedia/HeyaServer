@@ -1,6 +1,7 @@
 //! Keep `entity_copies` true: the items that are the same title in several
 //! libraries. Triggers note an item when its record, parent or number changes,
-//! and this task works out only the groups of those.
+//! and this task works out only the groups of those. It also adds up
+//! `library_counts`, where every item that comes or goes leaves a row.
 use anyhow::Result;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -12,6 +13,9 @@ const BATCH: i64 = 500;
 
 pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
     loop {
+        if let Err(error) = fold_counts(&pool).await {
+            tracing::warn!(%error, "could not add up the library counts");
+        }
         let more = match pass(&pool).await {
             Ok(items) => items as i64 == BATCH,
             Err(error) => {
@@ -28,6 +32,28 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+/// Turn the changes in `library_counts` into one row for each library and kind.
+async fn fold_counts(pool: &PgPool) -> sqlx::Result<()> {
+    const MANY: i64 = 500;
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM (SELECT FROM library_counts LIMIT $1) x")
+            .bind(MANY)
+            .fetch_one(pool)
+            .await?;
+    if rows < MANY {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH old AS (DELETE FROM library_counts RETURNING library_id,kind,items,roots)
+         INSERT INTO library_counts(library_id,kind,items,roots)
+         SELECT library_id,kind,sum(items),sum(roots) FROM old GROUP BY library_id,kind
+         HAVING sum(items)<>0 OR sum(roots)<>0",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn pass(pool: &PgPool) -> sqlx::Result<usize> {

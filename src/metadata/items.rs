@@ -973,7 +973,7 @@ async fn submit_one(
         }
         Some(("select", id)) => {
             let Some(receipt) = job.lookup_request_key else {
-                terminal(pool, &job, "needs_review", Some("request_expired")).await?;
+                search_again(pool, &job).await?;
                 return Ok(step);
             };
             match client.lookup_status(receipt).await {
@@ -994,7 +994,7 @@ async fn submit_one(
                 Err(Error::Service {
                     status: 404 | 410, ..
                 }) => {
-                    terminal(pool, &job, "needs_review", Some("request_expired")).await?;
+                    search_again(pool, &job).await?;
                     return Ok(step);
                 }
                 Err(error) => {
@@ -1407,6 +1407,26 @@ async fn later(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
         )
         .bind(job.id)
         .bind(error)
+        .bind(Uuid::now_v7())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// The answer that a choice was made from is gone. Nobody has to look at that:
+/// a new search matches the item or brings new suggestions.
+async fn search_again(pool: &PgPool, job: &Job) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if job.lock(&mut tx).await? {
+        sqlx::query(
+            "UPDATE entity_metadata SET match_state='queued',attempts=0,last_error=NULL,
+                review_choice_key=NULL,lookup_request_key=NULL,refresh_request_key=NULL,
+                lookup_retry_key=$2,next_retry_at=now()
+             WHERE entity_id=$1",
+        )
+        .bind(job.id)
         .bind(Uuid::now_v7())
         .execute(&mut *tx)
         .await?;

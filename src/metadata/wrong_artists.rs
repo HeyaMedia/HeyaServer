@@ -152,7 +152,7 @@ impl Fill {
                         sqlx::query(
                             "INSERT INTO entities_details AS d(entity_id,key,ordinal,value)
                              SELECT m.entity_id,'artist_credits',0,$2 FROM entity_metadata m
-                             JOIN entities e ON e.id=m.entity_id AND e.kind='album'
+                             JOIN entities e ON e.id=m.entity_id AND e.kind IN ('album','track')
                              WHERE m.provider_entity_key=$1
                              ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value
                              WHERE d.value<>excluded.value",
