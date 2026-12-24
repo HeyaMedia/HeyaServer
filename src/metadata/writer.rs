@@ -52,12 +52,27 @@ fn date(value: &str) -> Option<NaiveDate> {
     (1..=9999).contains(&day.year()).then_some(day)
 }
 
+/// What a record says of an item besides its names.
+#[derive(Default)]
+struct Facts {
+    year: Option<i32>,
+    release_date: Option<NaiveDate>,
+    rating: Option<f32>,
+    critic_rating: Option<f32>,
+    audience_rating: Option<f32>,
+}
+
+/// Write the names of an item, and the facts of a record in the same update.
+/// Without facts the item is left alone unless its names change.
 async fn title(
     conn: &mut PgConnection,
     id: Uuid,
     provider: Option<&str>,
     aliases: &[String],
+    facts: Option<Facts>,
 ) -> sqlx::Result<()> {
+    let write_facts = facts.is_some();
+    let facts = facts.unwrap_or_default();
     sqlx::query(
         "WITH chosen AS (
             SELECT e.id, e.title, coalesce(o.value,
@@ -76,13 +91,25 @@ async fn title(
                    coalesce(nullif(heya_search_fold(ordering),''),heya_search_fold(display)) AS sort,
                    heya_search_fold(concat_ws(' ',display,title,creator,original,$3::text)) AS search
             FROM chosen
-         ) UPDATE entities e SET display_title=p.display,sort_title=p.sort,search_terms=p.search,changed_at=now()
-         FROM projection p WHERE e.id=p.id AND (e.display_title,e.sort_title,e.search_terms)
-            IS DISTINCT FROM (p.display,p.sort,p.search)",
+         ) UPDATE entities e SET display_title=p.display,sort_title=p.sort,search_terms=p.search,
+            year=coalesce(e.year,$4),
+            release_date=CASE WHEN $9 THEN $5 ELSE e.release_date END,
+            rating=CASE WHEN $9 THEN $6 ELSE e.rating END,
+            critic_rating=CASE WHEN $9 THEN $7 ELSE e.critic_rating END,
+            audience_rating=CASE WHEN $9 THEN $8 ELSE e.audience_rating END,
+            changed_at=now()
+         FROM projection p WHERE e.id=p.id AND ($9 OR (e.display_title,e.sort_title,e.search_terms)
+            IS DISTINCT FROM (p.display,p.sort,p.search))",
     )
     .bind(id)
     .bind(provider.and_then(clean).filter(|title| title.len() <= 500))
     .bind(aliases.iter().filter_map(|alias| clean(alias)).take(100).collect::<Vec<_>>().join(" "))
+    .bind(facts.year)
+    .bind(facts.release_date)
+    .bind(facts.rating)
+    .bind(facts.critic_rating)
+    .bind(facts.audience_rating)
+    .bind(write_facts)
     .execute(conn)
     .await?;
     Ok(())
@@ -151,7 +178,6 @@ pub(super) async fn apply(
     // the search index keeps.
     let mut aliases: Vec<_> = record.original_title.clone().into_iter().collect();
     aliases.extend(record.aliases.iter().cloned());
-    title(tx, id, Some(&record.title), &aliases).await?;
     let rating = record.ratings.iter().filter(|r| imdb(r)).find_map(scale);
     let audience = record
         .ratings
@@ -171,12 +197,14 @@ pub(super) async fn apply(
         .and_then(|value| value.get(..4))
         .and_then(|value| value.parse::<i32>().ok())
         .filter(|year| (1..=9999).contains(year));
-    sqlx::query("UPDATE entities SET
-        year=coalesce(year,$2),release_date=$3,rating=$4,critic_rating=$5,audience_rating=$6,changed_at=now()
-        WHERE id=$1")
-        .bind(id).bind(year).bind(release_date)
-        .bind(rating.or_else(||record.ratings.iter().find_map(scale))).bind(critic).bind(audience)
-        .execute(&mut **tx).await?;
+    let facts = Facts {
+        year,
+        release_date,
+        rating: rating.or_else(|| record.ratings.iter().find_map(scale)),
+        critic_rating: critic,
+        audience_rating: audience,
+    };
+    title(tx, id, Some(&record.title), &aliases, Some(facts)).await?;
 
     let mut values = artwork;
     for (key, value) in [
@@ -299,9 +327,7 @@ pub(super) async fn apply(
 }
 
 pub(super) async fn clear(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
-    title(tx, id, None, &[]).await?;
-    sqlx::query("UPDATE entities SET release_date=NULL,rating=NULL,critic_rating=NULL,audience_rating=NULL,changed_at=now() WHERE id=$1")
-        .bind(id).execute(&mut **tx).await?;
+    title(tx, id, None, &[], Some(Facts::default())).await?;
     details(tx, id, Vec::new()).await
 }
 
@@ -368,7 +394,7 @@ pub(super) async fn refresh_title(conn: &mut PgConnection, id: Uuid) -> Result<(
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    title(conn, id, record["title"].as_str(), &aliases).await?;
+    title(conn, id, record["title"].as_str(), &aliases, None).await?;
     Ok(())
 }
 
