@@ -273,9 +273,19 @@ async fn missing(
     let seeds = visible(&pool, session.user, &key).await?;
     let (state, collection) = known(&key, &seeds).await;
     let mut answer = answer(&pool, session.user, &key, state, collection.as_deref()).await?;
-    if session.rights.age.hides_unheld() {
-        answer.parts.clear();
-        answer.total = if answer.total == 0 { 0 } else { answer.owned };
+    if session.rights.age.max_age.is_some() {
+        let all = answer.parts.len();
+        if session.rights.age.hides_unheld() {
+            answer.parts.clear();
+        } else {
+            let closed = crate::rights::Closed::load(&pool, &session.rights).await?;
+            let films = collection.as_deref().map_or(&[][..], |c| &c.films);
+            answer.parts.retain(|part| {
+                let record = films.iter().find(|film| film.tmdb == part.tmdb_id);
+                !closed.holds(true, part.tmdb_id, record.and_then(|film| film.entity))
+            });
+        }
+        answer.total = answer.total.saturating_sub(all - answer.parts.len());
     }
     Ok(Json(answer))
 }
@@ -342,12 +352,18 @@ async fn poster(
         return Err(hidden());
     }
     let entry = (key, language.map(str::to_owned));
-    let source = held(&entry)
+    let (source, record) = held(&entry)
         .and_then(|collection| {
             let film = collection.films.iter().find(|film| film.tmdb == tmdb_id)?;
-            film.poster.clone()
+            Some((film.poster.clone()?, film.entity))
         })
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    if crate::rights::Closed::load(&pool, &session.rights)
+        .await?
+        .holds(true, tmdb_id, record)
+    {
+        return Err(hidden());
+    }
     remote_poster(tmdb_id, &source, query, &headers).await
 }
 

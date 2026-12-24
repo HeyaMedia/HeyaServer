@@ -485,11 +485,14 @@ pub(in crate::http) async fn picture(
 /// Use the same source preference, provider allowlist, download limits and
 /// coalescing as the authenticated endpoint. Jobs contain no URLs or tokens.
 pub(crate) async fn warm(pool: &PgPool, library: Uuid, id: Uuid) -> anyhow::Result<usize> {
-    let viewer: Option<Uuid> = sqlx::query_scalar(
+    // One who may see the title, or nothing is found for it.
+    let viewer: Option<Uuid> = sqlx::query_scalar(concat!(
         "SELECT a.account_id FROM entities e JOIN library_access a ON a.library_id=e.library_id
          JOIN accounts u ON u.id=a.account_id AND NOT u.disabled
-         WHERE e.id=$1 AND e.library_id=$2 AND e.available LIMIT 1",
-    )
+         WHERE e.id=$1 AND e.library_id=$2 AND e.available",
+        crate::rights::age_open!("e", "a.account_id"),
+        "LIMIT 1"
+    ))
     .bind(id)
     .bind(library)
     .fetch_optional(pool)

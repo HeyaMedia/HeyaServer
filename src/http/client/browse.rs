@@ -3249,7 +3249,7 @@ async fn resolve_related(
         .await?
         .into_iter()
         .collect();
-        for link in links {
+        for link in links.iter_mut() {
             if let Some(key) = link["id"]
                 .as_str()
                 .and_then(|s| Uuid::parse_str(s).ok())
@@ -3260,6 +3260,19 @@ async fn resolve_related(
                     ids.push(*key);
                 }
             }
+        }
+        // A link also carries the name of its title, so one that the age
+        // limit closes is left out whole.
+        if field == "related" && copies.age_limited() {
+            let closed = copies.closed_records(pool, libs, links).await?;
+            links.retain(|link| {
+                link.get("owned").is_some()
+                    || !copies.hides_unheld()
+                        && !link["id"]
+                            .as_str()
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                            .is_some_and(|id| closed.contains(&id))
+            });
         }
     }
     Ok(ids)

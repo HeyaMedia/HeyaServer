@@ -494,13 +494,26 @@ async fn libraries(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<Library>>, ApiError> {
+    // A title counts once in its library, as browsing that library shows it.
+    let libraries: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT g.library_id FROM library_access g JOIN libraries l ON l.id=g.library_id
+         WHERE g.account_id=$1 AND l.removed_at IS NULL",
+    )
+    .bind(session.user)
+    .fetch_all(&pool)
+    .await
+    .map_err(ApiError::unavailable)?;
+    let copies = left_out(&pool, &libraries, session.rights.age).await?;
     sqlx::query_as(
         // The kept counts know nothing of ages.
         concat!(
             "SELECT l.id,l.name,l.kind,
                 CASE WHEN (SELECT age_ceiling($1))=32767 THEN coalesce(sum(c.roots),0)::bigint
+                    -(SELECT count(*) FROM entities h
+                      WHERE h.id=ANY($2) AND h.library_id=l.id AND h.parent_id IS NULL)
                 ELSE (SELECT count(*) FROM entities b
-                      WHERE b.library_id=l.id AND b.parent_id IS NULL AND b.available",
+                      WHERE b.library_id=l.id AND b.parent_id IS NULL AND b.available
+                        AND b.id NOT IN (SELECT unnest($2::uuid[]))",
             age_open!("b", "$1"),
             ") END AS roots
              FROM library_access g JOIN libraries l ON l.id=g.library_id
@@ -509,6 +522,7 @@ async fn libraries(
         ),
     )
     .bind(session.user)
+    .bind(&copies)
     .fetch_all(&pool)
     .await
     .map(Json)

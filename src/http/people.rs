@@ -657,6 +657,7 @@ async fn person(
         },
     };
     let owned = owned(&pool, session.user, &details.known_for).await?;
+    let closed = crate::rights::Closed::load(&pool, &session.rights).await?;
     let date = |date: &Option<String>| date.as_deref().and_then(|d| d.parse::<NaiveDate>().ok());
     let photos = details
         .photos
@@ -680,7 +681,11 @@ async fn person(
             .known_for
             .into_iter()
             .zip(owned)
-            .filter(|(_, item)| item.is_some() || !session.rights.age.hides_unheld())
+            .filter(|(title, item)| {
+                item.is_some()
+                    || !session.rights.age.hides_unheld()
+                        && !closed.holds(title.kind == Kind::Movie, title.tmdb, title.entity)
+            })
             .map(|(title, item_id)| Known {
                 year: date(&title.date).map(|d| d.year()),
                 image: title.poster.as_deref().map(|source| {
@@ -844,8 +849,12 @@ async fn poster(
         .flat_map(|details| details.known_for)
         .find(|title| title.kind == kind && title.tmdb == tmdb_id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
-    if session.rights.age.hides_unheld()
+    if session.rights.age.max_age.is_some()
         && owned(&pool, session.user, std::slice::from_ref(&source)).await?[0].is_none()
+        && (session.rights.age.hides_unheld()
+            || crate::rights::Closed::load(&pool, &session.rights)
+                .await?
+                .holds(source.kind == Kind::Movie, source.tmdb, source.entity))
     {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"));
     }

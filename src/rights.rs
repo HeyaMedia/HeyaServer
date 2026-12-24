@@ -194,6 +194,43 @@ macro_rules! age_open {
 }
 pub(crate) use age_open;
 
+/// The films and shows of the account's libraries that its age limit closes, as
+/// a metadata provider names them. A list of provider titles leaves them out.
+#[derive(Default)]
+pub(crate) struct Closed(Vec<(String, Vec<String>, Option<Uuid>)>);
+
+impl Closed {
+    pub(crate) async fn load(pool: &PgPool, rights: &Rights) -> sqlx::Result<Self> {
+        if rights.age.max_age.is_none() {
+            return Ok(Self::default());
+        }
+        sqlx::query_as(concat!(
+            "SELECT e.kind,
+                ARRAY(SELECT d.value FROM entities_details d WHERE d.entity_id=e.id AND d.key='tmdb'),
+                m.provider_entity_key
+             FROM entities e JOIN library_access a ON a.library_id=e.library_id AND a.account_id=$1
+             LEFT JOIN entity_metadata m ON m.entity_id=e.id
+             WHERE e.available AND e.kind IN ('movie','series') AND NOT (true",
+            age_open!("e", "$1"),
+            ")"
+        ))
+        .bind(rights.account)
+        .fetch_all(pool)
+        .await
+        .map(Self)
+    }
+
+    /// Whether a provider title is one of them. Films and shows number their
+    /// TMDB records separately.
+    pub(crate) fn holds(&self, film: bool, tmdb: u64, record: Option<Uuid>) -> bool {
+        let tmdb = tmdb.to_string();
+        self.0.iter().any(|(kind, numbers, key)| {
+            (kind == "movie") == film
+                && (numbers.contains(&tmdb) || record.is_some() && *key == record)
+        })
+    }
+}
+
 /// Whether the age limit of the account lets it have this file.
 pub(crate) async fn file_allowed(
     conn: impl sqlx::PgExecutor<'_>,

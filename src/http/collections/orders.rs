@@ -137,7 +137,15 @@ pub(super) async fn orders(
                 coalesce(b.parts,0) AS parts,coalesce(b.watched,0) AS watched
          FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
          LEFT JOIN best b ON b.order_id=i.order_id AND b.position=i.position
-         WHERE o.list_id=$2 ORDER BY o.position,i.position",
+         WHERE o.list_id=$2
+           -- An order names titles that no library has to hold. The name of one
+           -- that the age limit closes is left out whole.
+           AND (b.id IS NOT NULL OR NOT EXISTS(
+               SELECT FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+               JOIN library_access a ON a.library_id=e.library_id AND a.account_id=$1
+               WHERE m.provider_entity_key=i.record AND e.available
+                 AND NOT coalesce(e.min_age,(SELECT age_unrated($1)))<=(SELECT age_ceiling($1))))
+         ORDER BY o.position,i.position",
     ))
     .bind(session.user)
     .bind(list)

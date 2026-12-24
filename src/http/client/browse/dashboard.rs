@@ -252,10 +252,13 @@ async fn collection_shelf(
     copies: &copies::Copies,
 ) -> sqlx::Result<(i64, Vec<CollectionRow>)> {
     let age = copies.age_condition("b");
+    // The length of a viewing order counts titles that the limit may close.
+    let ordered = !copies.age_limited();
     let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(sqlx::AssertSqlSafe(format!(
-        "{}{age}{}",
-        concat!("SELECT coalesce(l.collection_key,l.id::text),l.name,coalesce((SELECT nullif(count(*),0) FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
-             WHERE o.list_id=l.id AND o.position=0),count(DISTINCT b.id)),
+        "{}{ordered}{}{age}{}",
+        "SELECT coalesce(l.collection_key,l.id::text),l.name,coalesce((SELECT nullif(count(*),0) FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
+             WHERE o.list_id=l.id AND o.position=0 AND ",
+        concat!("),count(DISTINCT b.id)),
          (array_agg(b.id ORDER BY ", "b.year", " NULLS LAST,b.id))[1],count(*) OVER ()
          FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
          WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)", not_covered!()),

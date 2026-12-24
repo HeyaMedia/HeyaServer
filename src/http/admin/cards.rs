@@ -100,7 +100,8 @@ async fn cards(_: Admin, State(pool): State<PgPool>) -> Result<Json<Cards>> {
     .await?;
     // A title counts once in its library, as browsing that library shows it.
     let libraries: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
-    let copies = crate::http::client::left_out(&pool, &libraries).await?;
+    // The cards are for administrators, who have no age limit.
+    let copies = crate::http::client::left_out(&pool, &libraries, Default::default()).await?;
     let counts: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT library_id,kind,sum(n)::bigint FROM (
              SELECT library_id,kind,items AS n FROM library_counts
