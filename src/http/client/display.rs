@@ -1028,15 +1028,26 @@ async fn display_sources(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Source
              WHERE i.kind='album' AND track.parent_id=i.id AND track.library_id=i.library_id
                AND track.kind='track' AND track.available
              UNION ALL
-             (SELECT ef.file_id,ef.part_number FROM entities child
-              LEFT JOIN entities leaf ON i.kind IN ('series','artist') AND leaf.parent_id=child.id
-                  AND leaf.library_id=i.library_id AND leaf.available
-              JOIN entity_files ef ON ef.entity_id=coalesce(leaf.id,child.id)
-              JOIN library_files candidate ON candidate.id=ef.file_id AND candidate.status='ok'
-              JOIN library_paths root ON root.id=candidate.library_path_id AND root.library_id=i.library_id
-              WHERE i.kind IN ('series','artist','season') AND child.parent_id=i.id
-                AND child.library_id=i.library_id AND child.available
-              ORDER BY child.id,leaf.id,ef.part_number,ef.file_id LIMIT 1)
+             -- One file of the first child that has any, without reading the rest.
+             (SELECT first.file_id,first.part_number FROM (
+                 SELECT c.id FROM entities c
+                 WHERE i.kind IN ('series','artist','season') AND c.parent_id=i.id
+                   AND c.library_id=i.library_id AND c.available
+                 ORDER BY c.kind,c.id OFFSET 0) child
+              CROSS JOIN LATERAL (
+                 SELECT ef.file_id,ef.part_number FROM (
+                     SELECT l.id FROM entities l
+                     WHERE i.kind IN ('series','artist') AND l.parent_id=child.id
+                       AND l.library_id=i.library_id AND l.available
+                     UNION ALL SELECT child.id WHERE i.kind='season'
+                         OR NOT EXISTS(SELECT FROM entities l WHERE l.parent_id=child.id
+                             AND l.library_id=i.library_id AND l.available)
+                 ) leaf
+                 JOIN entity_files ef ON ef.entity_id=leaf.id
+                 JOIN library_files candidate ON candidate.id=ef.file_id AND candidate.status='ok'
+                 JOIN library_paths root ON root.id=candidate.library_path_id AND root.library_id=i.library_id
+                 ORDER BY leaf.id,ef.part_number,ef.file_id LIMIT 1) first
+              LIMIT 1)
          ) s ON true
          JOIN library_files f ON f.id=s.file_id AND f.status<>'missing'
          JOIN library_paths root ON root.id=f.library_path_id AND root.library_id=i.library_id
