@@ -210,10 +210,13 @@ fn start(pool: PgPool, file_id: Uuid, stamp: String, path: PathBuf) {
         .await;
         if let Err(error) = result {
             tracing::debug!(%file_id, %error, "no waveform");
-            FAILED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(path.clone(), Instant::now());
+            // Storage that went away says nothing about the file.
+            if !crate::library::volume::unreachable(&error) {
+                FAILED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(path.clone(), Instant::now());
+            }
         }
         ASKED
             .lock()
@@ -267,8 +270,9 @@ async fn decode(input: &MediaInput) -> Result<Vec<u8>> {
         .args(["-f", "f32le", "pipe:1"]);
     let bytes =
         probe::output_with_timeout(ffmpeg, (LONGEST * RATE * 4) as u64, Duration::from_secs(90))
-            .await?
-            .context("audio decode failed")?;
+            .await;
+    input.reached()?;
+    let bytes = bytes?.context("audio decode failed")?;
     tokio::task::spawn_blocking(move || {
         // The measure that sonic analysis stores: the loudest 10 ms in each part.
         let energy: Vec<f32> = bytes

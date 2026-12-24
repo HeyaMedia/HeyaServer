@@ -69,7 +69,11 @@ pub(super) async fn library(pool: &PgPool, library: Uuid, run: &Run) -> Result<(
             .named(&movie.title, None)
             .count(done, total, Unit::Files);
         progress::report(pool, update).await;
-        let result = one(pool, &movie.file).await;
+        // Storage that went away ends the run here, to be taken up again.
+        let result = match one(pool, &movie.file).await {
+            Err(error) if crate::library::volume::unreachable(&error) => return Err(error),
+            result => result,
+        };
         run.processed(pool, matches!(result, Ok((_, true))), result.is_err())
             .await?;
         match result {
@@ -127,7 +131,9 @@ async fn one(pool: &PgPool, movie: &Episode) -> Result<(Option<(i64, i64)>, bool
                 ])
                 .arg("blackframe=amount=0:threshold=32,metadata=print:file=-")
                 .args(["-f", "null", "-"]);
-            let report = audio::decode(ffmpeg, input.as_ref()).await?;
+            let report = audio::decode(ffmpeg, input.as_ref()).await;
+            input.reached()?;
+            let report = report?;
             let frames = frames(&String::from_utf8_lossy(&report), start);
             ensure!(!frames.is_empty(), "missing video");
             ensure!(

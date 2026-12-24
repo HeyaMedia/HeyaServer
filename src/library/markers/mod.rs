@@ -315,7 +315,11 @@ async fn season(pool: &PgPool, season: Uuid, run: &Run) -> Result<i32> {
     let mut evidence = Evidence::new();
     let mut failed = 0;
     for episode in &rows {
-        let result = audio::signature(pool, episode).await;
+        // Storage that went away ends the run here, to be taken up again.
+        let result = match audio::signature(pool, episode).await {
+            Err(error) if super::volume::unreachable(&error) => return Err(error),
+            result => result,
+        };
         run.processed(pool, matches!(result, Ok((_, true))), result.is_err())
             .await?;
         let signature = match result {
@@ -432,6 +436,11 @@ impl Worker<Detect> for Detector {
             }
             result = detect(&self.0, job.args.id, job.args.season, &run) => match result {
                 Ok(()) => ("completed", Ok(WorkOutcome::Complete)),
+                // No failed attempt.
+                Err(error) if super::volume::unreachable(&error) => (
+                    "interrupted",
+                    Ok(WorkOutcome::Snooze(std::time::Duration::from_secs(60))),
+                ),
                 Err(error) => ("failed", Err(error)),
             }
         };

@@ -476,7 +476,9 @@ async fn process(
             clap = Some(super::semantic::audio(&file, duration as u64, dir).await?);
         }
         if missing_mix {
-            mix = super::mix::measure(&file.input().await?, None, None, None).await;
+            let input = file.input().await?;
+            mix = super::mix::measure(&input, None, None, None).await;
+            input.reached()?;
         }
     } else {
         profile = Some(analyze(&file, metered).await?);
@@ -569,6 +571,10 @@ impl Worker<Analyze> for Analyzer {
         match result {
             Ok(outcome) => Ok(outcome),
             Err(err) if err.to_string() == "no audible signal" => Ok(WorkOutcome::Discard),
+            // Storage that went away is no failed attempt.
+            Err(err) if crate::library::volume::unreachable(&err) => {
+                Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
+            }
             Err(err) => {
                 let code = match err.to_string().as_str() {
                     "source_unavailable" => "source_unavailable",

@@ -485,3 +485,115 @@ async fn store(pool: &PgPool, id: Uuid, key: &str, document: &Value) -> Result<(
     tx.commit().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod dropout_tests {
+    use std::{path::Path, sync::Arc};
+
+    use axum::body::Bytes;
+    use futures_util::future::BoxFuture;
+
+    use super::*;
+    use crate::library::volume::{
+        Entry, Error, Handle, Identity, Opened, Remote, Stat, Volume, unreachable,
+    };
+
+    /// Storage that reads a file up to `limit` bytes and then goes away.
+    struct Breaking {
+        inner: Arc<dyn Remote>,
+        limit: u64,
+    }
+
+    struct Half(Arc<dyn Handle>, u64);
+
+    impl Handle for Half {
+        fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, Result<Bytes, Error>> {
+            if offset + len as u64 > self.1 {
+                let gone = std::io::ErrorKind::ConnectionReset;
+                return Box::pin(async move { Err(Error::Unreachable(gone.into())) });
+            }
+            self.0.read_at(offset, len)
+        }
+    }
+
+    impl Remote for Breaking {
+        fn list<'a>(&'a self, dir: &'a Path) -> BoxFuture<'a, Result<Vec<Entry>, Error>> {
+            self.inner.list(dir)
+        }
+        fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat, Error>> {
+            self.inner.stat(path)
+        }
+        fn open<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Opened, Error>> {
+            Box::pin(async move {
+                let (handle, stat) = self.inner.open(path).await?;
+                Ok((Arc::new(Half(handle, self.limit)) as Arc<dyn Handle>, stat))
+            })
+        }
+        fn stamp(&self, path: &Path, stat: &Stat) -> String {
+            self.inner.stamp(path, stat)
+        }
+        fn object_key(&self, stat: &Stat) -> Option<String> {
+            self.inner.object_key(stat)
+        }
+        fn identity(&self) -> BoxFuture<'_, Result<Identity, Error>> {
+            self.inner.identity()
+        }
+    }
+
+    /// Mono 16-bit silence, about 47 seconds.
+    fn wave() -> Vec<u8> {
+        let data = 4_u32 << 20;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + data).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16_u32.to_le_bytes());
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(44_100_u32.to_le_bytes());
+        bytes.extend(88_200_u32.to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(b"data");
+        bytes.extend(data.to_le_bytes());
+        bytes.resize(44 + data as usize, 0);
+        bytes
+    }
+
+    async fn open(root: &Path, name: &str, limit: u64) -> crate::library::volume::File {
+        let Volume::Remote(inner) = Volume::fixture(root) else {
+            panic!("the fixture reads as network storage");
+        };
+        let volume = Volume::Remote(Arc::new(Breaking { inner, limit }));
+        let path = Path::new(name);
+        let stat = volume.stat(path).await.unwrap();
+        let stamp = volume.stamp(path, &stat);
+        volume.checked(path, &stamp).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_that_goes_away_is_not_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // Links in the temporary directory would lead outside the root.
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["probed.wav", "decoded.wav", "whole.wav"] {
+            std::fs::write(root.join(name), wave()).unwrap();
+        }
+        std::fs::write(root.join("broken.wav"), [7; 4096]).unwrap();
+
+        let file = open(&root, "probed.wav", 20).await;
+        let error = probe::read(&file).await.unwrap_err();
+        assert!(unreachable(&error), "{error:#}");
+
+        // The check of a short song keeps nothing when this fails.
+        let file = open(&root, "decoded.wav", 2 << 20).await;
+        let input = file.input().await.unwrap();
+        let error = decode(&input, false).await.unwrap_err();
+        assert!(unreachable(&error), "{error:#}");
+
+        let file = open(&root, "whole.wav", u64::MAX).await;
+        let input = file.input().await.unwrap();
+        assert!(decode(&input, false).await.unwrap().is_some());
+
+        let file = open(&root, "broken.wav", u64::MAX).await;
+        let read = probe::read(&file).await.unwrap();
+        assert_eq!(read["error"], "invalid_media");
+    }
+}

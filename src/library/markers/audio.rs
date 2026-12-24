@@ -126,8 +126,15 @@ pub(super) async fn signature(pool: &PgPool, episode: &Episode) -> Result<(Signa
     }
 
     let input = file.input().await?;
-    let opening = window(&input, 0, (duration / 4).min(600_000)).await?;
-    let ending = window(&input, tail_ms, duration - tail_ms).await?;
+    let windows = async {
+        anyhow::Ok((
+            window(&input, 0, (duration / 4).min(600_000)).await?,
+            window(&input, tail_ms, duration - tail_ms).await?,
+        ))
+    }
+    .await;
+    input.reached()?;
+    let (opening, ending) = windows?;
     ensure!(
         volume.checked(path, &episode.content_stamp).await?.target() == file.target(),
         "source changed"

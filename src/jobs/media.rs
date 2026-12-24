@@ -87,6 +87,10 @@ macro_rules! worker {
                     Err(error) if error.is::<crate::library::probe::Stopped>() => {
                         Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
                     }
+                    // Neither is storage that went away.
+                    Err(error) if crate::library::volume::unreachable(&error) => {
+                        Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
+                    }
                     Err(error) => {
                         let cause = cause(&error);
                         tracing::warn!(job = $name, file_id = %target.item_id, %cause, "job failed");

@@ -70,9 +70,9 @@ async fn window(input: &MediaInput, start: usize, expected: usize) -> Result<Vec
             offset + CLIP
         ))
         .args(["-ac", "1", "-f", "f32le", "pipe:1"]);
-    let bytes = probe::output(ffmpeg, (CLIP * 4) as u64)
-        .await?
-        .context("CLAP audio decode failed")?;
+    let bytes = probe::output(ffmpeg, (CLIP * 4) as u64).await;
+    input.reached()?;
+    let bytes = bytes?.context("CLAP audio decode failed")?;
     ensure!(
         !bytes.is_empty()
             && bytes.len() % 4 == 0

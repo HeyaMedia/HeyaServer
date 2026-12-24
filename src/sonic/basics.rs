@@ -72,6 +72,7 @@ pub(crate) async fn prepare(
             .transpose()?;
         let path = pcm.as_ref().map(|file| file.path());
         result.meter = mix::measure(&input, None, row.duration_ms, path).await;
+        input.reached()?;
         if let (Some(_), Some(path)) = (&result.meter, path) {
             result.fingerprint = print(tokio::fs::read(path).await?).await.ok();
         }
@@ -121,9 +122,9 @@ async fn recover(input: &MediaInput, duration_ms: Option<i64>) -> Result<mix::Me
     let ms = duration_ms
         .filter(|ms| *ms > 0)
         .context("unknown duration")?;
-    mix::measure(input, Some(ms as f64 / 1000.0), duration_ms, None)
-        .await
-        .context("loudness measurement failed")
+    let meter = mix::measure(input, Some(ms as f64 / 1000.0), duration_ms, None).await;
+    input.reached()?;
+    meter.context("loudness measurement failed")
 }
 
 const PRINTED: f64 = 120.0;
@@ -168,7 +169,9 @@ async fn opening(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
             "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-t", "120", "-f", "s16le",
             "pipe:1",
         ]);
-    probe::output(ffmpeg, 4 << 20).await
+    let bytes = probe::output(ffmpeg, 4 << 20).await;
+    input.reached()?;
+    bytes
 }
 
 async fn print(bytes: Vec<u8>) -> Result<Vec<u8>> {

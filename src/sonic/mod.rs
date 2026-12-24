@@ -148,7 +148,9 @@ async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
             "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-t", "600", "-f", "s16le",
             "pipe:1",
         ]);
-    probe::output(ffmpeg, 20 << 20).await
+    let bytes = probe::output(ffmpeg, 20 << 20).await;
+    input.reached()?;
+    bytes
 }
 
 fn complete_audio(duration: f64, bytes: usize) -> bool {
@@ -215,6 +217,7 @@ async fn analyze(file: &File, metered: bool) -> Result<Profile> {
         let ms = recovered.map(|seconds| (seconds * 1000.0) as i64);
         mix::measure(&input, recovered, ms, None).await
     };
+    input.reached()?;
     details["mix"] = json!(meter.as_ref().map(|meter| meter.mix));
     Ok(Profile {
         details,
