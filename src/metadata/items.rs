@@ -775,6 +775,34 @@ async fn from_lists(
     Ok((finished, rest))
 }
 
+/// An item that found the queue full waits for those before it, by a guess of
+/// how fast a store answers. When places are free and few items are due, the
+/// guess was too long: the next ones take their turn now.
+async fn bring_forward(pool: &PgPool, places: u32) -> Result<()> {
+    if places == 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE entity_metadata SET next_retry_at=now() WHERE entity_id IN (
+             SELECT next.entity_id FROM unnest(ARRAY['album','track']) k(kind)
+             CROSS JOIN LATERAL (
+                 SELECT w.entity_id FROM entity_metadata w
+                 WHERE w.match_state='queued' AND w.kind=k.kind
+                   AND w.next_retry_at>now()+interval '3 minutes'
+                   AND w.attempts=0 AND w.last_error IS NULL AND w.lookup_request_key IS NULL
+                 ORDER BY w.next_retry_at LIMIT $1) next
+             WHERE (SELECT count(*) FROM (SELECT FROM entity_metadata d
+                 WHERE d.match_state='queued' AND d.kind=k.kind AND d.next_retry_at<=now()
+                   AND EXISTS (SELECT FROM entities e WHERE e.id=d.entity_id AND e.available)
+                 LIMIT $1) due)<$1)
+           AND match_state='queued'",
+    )
+    .bind(i64::from(places))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn submit(
     pool: &PgPool,
     client: &Client,
@@ -794,6 +822,7 @@ pub(super) async fn submit(
     .bind(share)
     .fetch_one(pool)
     .await?;
+    bring_forward(pool, client.lookup_places().await).await?;
     let found = Job::due_in_lane(pool, "queued", PARENT_BATCH, Lane::Parent).await?;
     // Most lookups are answered at once and never use a place in the queue.
     let songs = if tracks < share { SONG_BATCH } else { 0 };
