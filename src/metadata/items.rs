@@ -15,15 +15,8 @@ use sqlx::{Connection, PgConnection, PgPool};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use uuid::Uuid;
 
-/// Changes when the item has to be looked up again. The hints that only an
-/// unmatched item sends are left out: a match would lose them and look changed.
 fn fingerprint(input: &Discovery) -> Result<String> {
-    let mut input = input.clone();
-    if let Some(hints) = &mut input.hints {
-        hints.track_seconds.clear();
-        hints.clue = None;
-    }
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&input)?)))
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(input)?)))
 }
 
 pub async fn enqueue_library(conn: &mut PgConnection, items: Vec<(Uuid, Discovery)>) -> Result<()> {
