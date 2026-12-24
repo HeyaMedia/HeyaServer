@@ -163,8 +163,20 @@ async fn store_hints(
     if !ids.is_empty() || !measured {
         return Ok(());
     }
-    let tags = local_details(conn, id).await?;
-    let number = |key: &str, letter| tags.get(key).and_then(|v| store_number(v, letter));
+    // Not local_details: that one leaves out the very values looked for here.
+    let tags: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (key) key,value FROM entities_details
+         WHERE entity_id=$1 AND ordinal<$2 AND key IN ('musicbrainz','musicbrainz_release')
+         ORDER BY key,ordinal",
+    )
+    .bind(id)
+    .bind(NFO_ORDINAL)
+    .fetch_all(conn)
+    .await?;
+    let number = |key: &str, letter| {
+        let (_, value) = tags.iter().find(|(k, _)| k == key)?;
+        store_number(value, letter)
+    };
     let found = if album {
         match (
             number("musicbrainz", 'b'),
