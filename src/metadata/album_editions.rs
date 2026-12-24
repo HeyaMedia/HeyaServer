@@ -28,7 +28,7 @@ const JOB: &str = "album_edition:1";
 const PAUSE: Duration = Duration::from_secs(60);
 const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Changes when the rules below do, so that every album is judged again.
-const RULES: u8 = 3;
+const RULES: u8 = 4;
 const RETRY: Duration = Duration::from_secs(60 * 60);
 /// A search at Deezer waits its turn in the provider queue.
 const SEARCHING: Duration = Duration::from_secs(10 * 60);
@@ -83,8 +83,25 @@ impl Score {
     }
 }
 
+/// Whether two titles name one song. A version such as "(extended mix)" that
+/// only one side has says nothing here: the length is compared beside it.
 pub(super) fn same_title(ours: &str, theirs: &str) -> bool {
-    plain(ours) == plain(theirs) || unguested(ours) == unguested(theirs)
+    let (mine, other) = (unguested(ours), unguested(theirs));
+    plain(ours) == plain(theirs)
+        || mine == other
+        || unversioned(ours).is_some_and(|stem| stem == other)
+        || unversioned(theirs).is_some_and(|stem| stem == mine)
+}
+
+/// The title before its version, when it ends in one.
+fn unversioned(title: &str) -> Option<String> {
+    let title = title.trim();
+    let end = if title.ends_with([')', ']']) {
+        title.rfind([if title.ends_with(')') { '(' } else { '[' }])?
+    } else {
+        title.rfind(" - ")?
+    };
+    Some(unguested(&title[..end])).filter(|stem| !stem.is_empty())
 }
 
 /// A song fits at its length within three seconds or 2%, whichever is more.

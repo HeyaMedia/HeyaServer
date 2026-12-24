@@ -647,7 +647,8 @@ pub(super) async fn prepare(
 const LISTED_EDITIONS: usize = 8;
 
 /// The tracks of the record an album is matched to. For a release group they
-/// are those of the tagged edition, or of the few editions that fit the album's files best, one list each.
+/// are those of the edition chosen for the files, else of the tagged one, or of
+/// the few editions that fit the files best, one list each.
 pub(super) async fn track_list(
     pool: &PgPool,
     client: &Client,
@@ -698,6 +699,21 @@ pub(super) async fn track_list(
                     .filter_map(|link| link.entity_id)
                     .collect()
             };
+            // The edition that was compared with all the files, when it is
+            // theirs, says more than one tag.
+            let chosen: Option<Uuid> = sqlx::query_scalar(
+                "SELECT record_id FROM album_editions
+                 WHERE album_id=$1 AND state IN ('all','most')",
+            )
+            .bind(album_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+            if let Some(id) = chosen
+                && releases.iter().any(|link| link.entity_id == Some(id))
+            {
+                return Ok(vec![tracks(id).await?]);
+            }
             // A tag can name an edition that the record does not have.
             let mut wanted = editions(tagged_release);
             if wanted.is_empty() {
