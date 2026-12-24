@@ -17,7 +17,7 @@ use crate::metadata::{
 };
 use futures_util::{StreamExt, stream};
 pub(crate) use grouping::sort_reviews;
-use heya_metadata_client::api::{Hit, subtitles::SubtitleAccount};
+use heya_metadata_client::api::{Hit, StoppedProvider, subtitles::SubtitleAccount};
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -31,6 +31,15 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminSubtitleAccount")
                     .summary("Check the OpenSubtitles account of the metadata service")
                     .response::<200, Json<SubtitleAccount>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/metadata/providers",
+            get_with(stopped_providers, |op| {
+                admin(op, "adminStoppedProviders")
+                    .summary("Name the metadata providers that are not asked at the moment")
+                    .description("Empty while everything runs. Items that need one of them wait and go on by themselves.")
+                    .response::<200, Json<Vec<StoppedProvider>>>()
             }),
         )
         .api_route(
@@ -146,6 +155,15 @@ async fn subtitle_account(_: Admin) -> Result<Json<SubtitleAccount>> {
         .await
         .map_err(|error| ApiError::unavailable(anyhow::Error::from(error)))?;
     Ok(Json(account))
+}
+
+async fn stopped_providers(_: Admin) -> Result<Json<Vec<StoppedProvider>>> {
+    let client = crate::metadata::review_client().map_err(ApiError::unavailable)?;
+    let stopped = client
+        .stopped_providers()
+        .await
+        .map_err(|error| ApiError::unavailable(anyhow::Error::from(error)))?;
+    Ok(Json(stopped))
 }
 
 #[derive(Deserialize, JsonSchema)]

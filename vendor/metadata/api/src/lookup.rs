@@ -68,6 +68,20 @@ pub struct ClientLimits {
     pub request_limit: u32,
 }
 
+/// A provider that the service does not ask at the moment. Items that need it
+/// wait, and go on by themselves when it is asked again.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct StoppedProvider {
+    pub provider: String,
+    /// `key_rejected`, `operator`, `requests_refused`, `rate_limited`,
+    /// `provider_quota`, `mapping_unavailable` or `banned`. Null when unknown.
+    pub reason: Option<String>,
+    /// When this stop began, in RFC 3339.
+    pub since: Option<String>,
+    /// When it is asked again, in RFC 3339. Null when an operator has to act.
+    pub until: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct CompletionPage {
     pub stream_id: Uuid,
