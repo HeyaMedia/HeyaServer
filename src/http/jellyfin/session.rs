@@ -262,6 +262,8 @@ pub(super) async fn sign_in(
             "ServerId": server,
             "IsActive": true,
             "LastActivityDate": time(chrono::Utc::now()),
+            // The apps of Android refuse the whole sign-in without this one.
+            "LastPlaybackCheckIn": "0001-01-01T00:00:00.0000000Z",
             "PlayState": {"CanSeek": false, "IsPaused": false, "IsMuted": false,
                 "RepeatMode": "RepeatNone", "PlaybackOrder": "Default"},
             "AdditionalUsers": [],
