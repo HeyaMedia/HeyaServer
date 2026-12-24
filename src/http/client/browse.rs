@@ -221,6 +221,7 @@ struct Browse {
     #[serde(rename = "type")]
     row_type: Option<String>,
     /// Song lists support title, artist, album, year, duration and added.
+    /// view=facets takes name (the default) or count, the largest first.
     sort: Option<String>,
     order: Option<Direction>,
     seed: Option<i64>,
@@ -1403,10 +1404,21 @@ struct FacetValue {
     count: i64,
 }
 
+#[derive(sqlx::FromRow)]
+struct Counted {
+    #[sqlx(flatten)]
+    value: FacetValue,
+    total: i64,
+}
+
 #[derive(Default, Serialize, JsonSchema)]
 struct FacetPage {
     values: Vec<FacetValue>,
     next_offset: Option<u32>,
+    /// How many values there are, for the fields that are counted whole. Absent
+    /// past the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<i64>,
     /// Mood and tempo facets: the songs in scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     songs: Option<i64>,
@@ -1546,8 +1558,13 @@ async fn facet_page(
             )
         }
     };
+    let by_count = match f.sort.as_deref() {
+        None | Some("name") => false,
+        Some("count") => true,
+        Some(_) => return Err(invalid()),
+    };
     let single = join.is_empty() || matches!(field, FacetField::Genre);
-    let mut sql = QueryBuilder::new("SELECT id,label,count FROM (");
+    let mut sql = QueryBuilder::new("SELECT id,label,count,count(*) OVER () AS total FROM (");
     if single {
         sql.push(
             "SELECT id,min(label) AS label,
@@ -1606,10 +1623,13 @@ async fn facet_page(
         sql.push(",heya_search_fold(").push_bind(&f.q).push("))>0");
     }
     sql.push(" ORDER BY ");
-    if matches!(field, FacetField::Year | FacetField::Decade) {
-        sql.push("id::int DESC,");
-    } else if role.is_some() {
+    let years = matches!(field, FacetField::Year | FacetField::Decade);
+    // People are listed by their number of titles either way.
+    if by_count || role.is_some() {
         sql.push("count DESC,");
+    }
+    if years {
+        sql.push("id::int DESC,");
     }
     fold_sql(&mut sql, "label");
     sql.push(" COLLATE \"C\",label,id LIMIT ")
@@ -1626,13 +1646,16 @@ async fn facet_page(
         .execute(&mut *tx)
         .await?;
     }
-    let mut values: Vec<FacetValue> = sql.build_query_as().fetch_all(&mut *tx).await?;
+    let counted: Vec<Counted> = sql.build_query_as().fetch_all(&mut *tx).await?;
     tx.commit().await?;
+    let total = counted.first().map(|row| row.total);
+    let mut values: Vec<FacetValue> = counted.into_iter().map(|row| row.value).collect();
     let next_offset = (values.len() > limit as usize).then_some(f.offset + limit);
     values.truncate(limit as usize);
     Ok(FacetPage {
         values,
         next_offset,
+        total,
         ..FacetPage::default()
     })
 }

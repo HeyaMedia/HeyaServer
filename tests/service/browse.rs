@@ -48,6 +48,38 @@ async fn assets(db: &PgPool, library: Uuid, count: i32) {
     .unwrap();
 }
 
+/// Genres by their number of songs, and by name.
+async fn genre_counts(api: &Api<'_>, db: &PgPool, count: i32) {
+    // Every song is "Zouk", the first two are also "Ambient".
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+        SELECT md5(n::text)::uuid,'genre',g.ordinal,g.value FROM generate_series(1,$1) n
+        CROSS JOIN (VALUES(0,'Zouk'),(1,'Ambient')) g(ordinal,value) WHERE g.ordinal=0 OR n<=2",
+    )
+    .bind(count)
+    .execute(db)
+    .await
+    .unwrap();
+    for (sort, expected) in [
+        ("", ["Ambient", "Zouk"]),
+        ("&sort=count", ["Zouk", "Ambient"]),
+    ] {
+        let found = page(api, &format!("?view=facets&group=songs&field=genre{sort}")).await;
+        assert_eq!(found["total"], 2);
+        assert_eq!(
+            rows(&found["values"])
+                .iter()
+                .map(|value| text(&value["id"]))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    sqlx::query("DELETE FROM entities_details WHERE key='genre'")
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 async fn library(service: &Service, label: &str, kind: &str, root: &Path) -> Uuid {
     let path = root.join(label);
     std::fs::create_dir(&path).unwrap();
@@ -418,6 +450,7 @@ async fn explore(count: i32, storage: &str) {
     let api = Api::login(&service, &server, &credentials).await;
     let remote = Api::login(&service, &server, &credentials).await;
     let (artist, album, track) = music(&api, &remote, &db, count).await;
+    genre_counts(&api, &db, count).await;
     let (film, person) = credits_and_progress(&service, &api, &db, root, &artist).await;
     for lib in ["songs", "films"] {
         service.cli(&["user", "revoke", "listener", lib]).await;

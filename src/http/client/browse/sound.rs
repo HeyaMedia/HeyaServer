@@ -243,5 +243,6 @@ pub(super) async fn facets(
         next_offset: None,
         songs: Some(songs.map_or(0, |(_, count)| *count)),
         measured: count(""),
+        ..FacetPage::default()
     })
 }
