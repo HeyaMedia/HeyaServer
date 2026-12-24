@@ -203,7 +203,7 @@ pub(super) async fn join(
         }
     }
 
-    let existing: HashMap<Uuid, String> = sqlx::query_as(
+    let mut existing: HashMap<Uuid, String> = sqlx::query_as(
         "SELECT x.file_id,a.entity_key FROM entity_files x
          JOIN entities t ON t.id=x.entity_id AND t.kind='track'
          JOIN entities a ON a.id=t.parent_id AND a.kind='album'
@@ -214,6 +214,34 @@ pub(super) async fn join(
     .await?
     .into_iter()
     .collect();
+
+    // An album that was joined from several folders holds songs of each.
+    // Reading a folder again leaves them there while the album title agrees.
+    let marked: HashMap<Uuid, (String, String)> = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT x.file_id,a.entity_key,a.title FROM entity_files x
+         JOIN entities t ON t.id=x.entity_id AND t.kind='track'
+         JOIN entities a ON a.id=t.parent_id AND a.kind='album'
+         JOIN entities_details d ON d.entity_id=a.id AND d.key='joined_folders' AND d.ordinal=0
+         WHERE x.file_id=ANY($1)",
+    )
+    .bind(&incoming)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(file, key, title)| (file, (key, crate::metadata::name_key(&title))))
+    .collect();
+    for (id, entry) in albums.values().flatten() {
+        if let Some((key, title)) = marked.get(id)
+            && entry
+                .album
+                .as_deref()
+                .map(crate::metadata::name_key)
+                .as_ref()
+                == Some(title)
+        {
+            existing.insert(*id, key.clone());
+        }
+    }
 
     let mut joined = Joined::default();
     for files in albums.into_values() {

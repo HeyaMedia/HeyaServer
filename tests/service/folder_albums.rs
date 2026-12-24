@@ -160,3 +160,50 @@ async fn a_name_written_in_two_ways_is_one_artist() {
         assert_eq!(artists, [2 + round], "one artist holds every album");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
+async fn an_album_joined_from_two_folders_stays_one() {
+    let pg = Postgres::with_storage("512m").await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("Music");
+    let folders = root.join("Folder Artist");
+    song(&folders.join("Album - 2004 - Y"), "Y", 2004, 1, None).await;
+    song(&folders.join("Y"), "Y", 2005, 2, None).await;
+    let path = root.to_str().unwrap();
+    service
+        .json(&["library", "add", "apart", "music", path])
+        .await;
+    service
+        .json(&["library", "scan", "apart", "--probe-limit", "0"])
+        .await;
+    service
+        .json(&["library", "probe", "apart", "--limit", "10"])
+        .await;
+    assert_eq!(
+        albums(&db).await,
+        [("Y".to_owned(), 1), ("Y".to_owned(), 1)]
+    );
+    // Join them as the maintenance join does, and mark the album that stays.
+    for statement in [
+        "CREATE TABLE kept AS SELECT id FROM entities WHERE kind='album' ORDER BY id LIMIT 1",
+        "UPDATE entities SET parent_id=(SELECT id FROM kept) WHERE kind='track'",
+        "DELETE FROM entities WHERE kind='album' AND id<>(SELECT id FROM kept)",
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+             SELECT id,'joined_folders',0,'1' FROM kept",
+    ] {
+        sqlx::query(statement).execute(&db).await.unwrap();
+    }
+    for _ in 0..2 {
+        service
+            .json(&["library", "scan", "apart", "--reprobe"])
+            .await;
+        service
+            .json(&["library", "probe", "apart", "--limit", "10"])
+            .await;
+        assert_eq!(albums(&db).await, [("Y".to_owned(), 2)]);
+    }
+}
