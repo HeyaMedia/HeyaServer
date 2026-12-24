@@ -469,6 +469,8 @@ pub(in crate::http) async fn picture(
         "backdrop" => Role::Backdrop,
         "logo" => Role::Logo,
         "still" => Role::Still,
+        "cover" => Role::Cover,
+        "portrait" => Role::Portrait,
         _ => return Ok(None),
     };
     note_browsing();

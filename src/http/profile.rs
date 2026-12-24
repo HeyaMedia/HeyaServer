@@ -1,3 +1,4 @@
+mod app_passwords;
 mod changes;
 mod covers;
 mod dj;
@@ -63,6 +64,18 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Revoke one session of the current account and its file tickets")
                     .response::<204, ()>()
                     .response::<400, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/account/app-passwords",
+            post_with(app_passwords::create, |op| {
+                use super::admin::errors;
+                let op = errors::<400>(signed_in(op), &["invalid_input"]);
+                errors::<409>(op, &["name_taken", "not_ready", "password_limit"])
+                    .id("createAppPassword")
+                    .tag("Sessions")
+                    .summary("Create a password for one music app and return it once")
+                    .response::<201, Json<app_passwords::CreatedAppPassword>>()
             }),
         )
         .api_route(

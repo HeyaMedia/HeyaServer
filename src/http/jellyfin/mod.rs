@@ -16,7 +16,6 @@ mod server;
 mod session;
 mod stream;
 mod subtitles;
-mod switch;
 
 use axum::{
     Router,
@@ -28,9 +27,21 @@ use axum::{
 };
 use sqlx::PgPool;
 
-use super::{ApiError, Web};
+use super::{ApiError, Web, apps::Switch};
 use answer::Refusal;
-pub(super) use switch::{enabled, missing, set};
+
+pub(super) const SWITCH: Switch = Switch {
+    setting: "jellyfin_api",
+    app: "jellyfin",
+    // What has to be done and tried before anybody can turn the API on. Take a
+    // line out when it is. Tests set the value in their own database.
+    missing: &[
+        // The age limit of an account in every list, picture, stream, subtitle and mark.
+        "age_limits",
+        // `FAMILIES` compared with the addresses of a real web package.
+        "web_addresses",
+    ],
+};
 
 /// First parts of the addresses that Jellyfin's apps ask for.
 const FAMILIES: [&str; 51] = [
@@ -203,7 +214,7 @@ pub(super) fn or_web(pool: PgPool, web: Option<Web>) -> Router {
 
 async fn gate(State(gate): State<Gate>, mut request: Request, next: Next) -> Response {
     let ours = match claimed(&request) {
-        Some(uri) => match enabled(&gate.pool).await {
+        Some(uri) => match SWITCH.enabled(&gate.pool).await {
             Ok(true) => Some(uri),
             Ok(false) => None,
             Err(error) => return ApiError::unavailable(error).into_response(),

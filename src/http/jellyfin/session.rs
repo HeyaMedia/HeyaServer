@@ -80,22 +80,14 @@ impl Caller {
         })
     }
 
-    /// The same sign-in for the functions behind Heya's own routes. It can play
-    /// and mark, and has no power of an administrator or an editor.
+    /// The same sign-in for the functions behind Heya's own routes.
     pub(super) fn heya(&self) -> client::Session {
-        let mut rights = self.rights.clone();
-        rights.admin = false;
-        rights.permissions.may_edit_metadata = false;
-        rights.permissions.may_see_activity = false;
-        client::Session {
-            rights,
-            id: self.session,
-            user: self.rights.account,
-            admin: false,
-            username: self.name.clone(),
-            digest: self.digest.clone(),
-            api_token: false,
-        }
+        client::Session::of_app(
+            self.rights.clone(),
+            self.session,
+            self.name.clone(),
+            self.digest.clone(),
+        )
     }
 
     /// Apps name the account in many requests. It must be their own.

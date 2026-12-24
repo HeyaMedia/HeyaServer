@@ -313,7 +313,7 @@ pub(super) async fn artwork(
         .map_err(ApiError::unavailable)
 }
 
-fn mime(path: &str, container: Option<&str>) -> &'static str {
+pub(super) fn mime(path: &str, container: Option<&str>) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match (
         container.unwrap_or("").split(',').next().unwrap_or(""),

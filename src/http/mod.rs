@@ -1,4 +1,5 @@
 mod admin;
+mod apps;
 pub(crate) use admin::{measure_folders, sort_reviews};
 pub(crate) use client::{artwork_address, list_credits};
 mod bulk;
@@ -21,6 +22,7 @@ mod players;
 mod profile;
 mod sign_in;
 mod sonic;
+mod subsonic;
 mod traffic;
 mod upcoming;
 mod web;
@@ -149,7 +151,7 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
         })
-        .fallback_service(jellyfin::or_web(pool, web))
+        .fallback_service(subsonic::or(pool.clone(), jellyfin::or_web(pool, web)))
         .layer(middleware::from_fn(|request: Request, next: Next| {
             limit_changes(Duration::from_secs(55), request, next)
         }))

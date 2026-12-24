@@ -358,15 +358,17 @@ pub fn digest(token: &str) -> Vec<u8> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum App {
     Jellyfin,
+    Subsonic,
 }
 
 impl App {
-    /// The length of its tokens, in hexadecimal digits.
+    /// The length of a token that a sign-in gives, in hexadecimal digits.
     pub(crate) const TOKEN_DIGITS: usize = 32;
 
     fn name(self) -> &'static str {
         match self {
             Self::Jellyfin => "jellyfin",
+            Self::Subsonic => "subsonic",
         }
     }
 

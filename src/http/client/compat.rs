@@ -10,6 +10,28 @@ use super::{Item, Session, display, progress};
 use crate::http::ApiError;
 
 impl Session {
+    /// The sign-in of an app for the functions behind Heya's own routes. It can
+    /// play and mark, and has no power of an administrator or an editor.
+    pub(in crate::http) fn of_app(
+        mut rights: crate::rights::Rights,
+        id: Uuid,
+        username: String,
+        digest: Vec<u8>,
+    ) -> Self {
+        rights.admin = false;
+        rights.permissions.may_edit_metadata = false;
+        rights.permissions.may_see_activity = false;
+        Self {
+            user: rights.account,
+            rights,
+            id,
+            admin: false,
+            username,
+            digest,
+            api_token: false,
+        }
+    }
+
     /// Save how far a player of another API is in a film or an episode. Heya
     /// decides whether that finishes it.
     pub(in crate::http) async fn save_position(

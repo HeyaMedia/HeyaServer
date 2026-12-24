@@ -68,7 +68,7 @@ def main():
                 run("library", "configure", name, "--enrich", "false")
                 run("user", "grant", user, name)
                 run("library", "scan", name)
-            sql(box, "INSERT INTO config(key,value) VALUES ('jellyfin_api','true')")
+            sql(box, "INSERT INTO config(key,value) VALUES ('jellyfin_api','true'),('subsonic_api','true')")
             log = open(folder / "log", "w+")
             server = subprocess.Popen([heya, "serve", "--listen", "127.0.0.1:0"], env=env,
                                       stdout=log, stderr=subprocess.STDOUT)

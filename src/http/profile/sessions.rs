@@ -15,6 +15,8 @@ use crate::http::client::SignedIn;
 pub(super) struct DeviceSession {
     id: Uuid,
     client_name: Option<String>,
+    /// The kind of app: `jellyfin` or `subsonic`. Null for Heya's own clients.
+    app: Option<String>,
     current: bool,
     created_at: crate::Timestamp,
     expires_at: crate::Timestamp,
@@ -27,7 +29,7 @@ pub(super) async fn list(
 ) -> Result<Json<Vec<DeviceSession>>, ApiError> {
     Ok(Json(
         sqlx::query_as(
-            "SELECT s.id, s.device_name AS client_name, s.id = $2 AS current, s.created_at, s.expires_at,
+            "SELECT s.id, s.device_name AS client_name, s.app, s.id = $2 AS current, s.created_at, s.expires_at,
                 (SELECT count(*) FROM playback_sessions t
                  WHERE t.account_session_id = s.id AND t.expires_at > now()) AS valid_tickets
              FROM account_sessions s

@@ -33,6 +33,8 @@ const ACCOUNT: Limit = Limit {
 };
 const TRACKED: usize = 4096;
 const RECENT: usize = 50;
+/// Apps repeat a wrong password with each request. It is noted once in this time.
+const REPEAT: Duration = Duration::from_secs(60);
 
 /// The address on the other end of the connection. Forwarding headers are not
 /// used, because any client can write them.
@@ -98,6 +100,8 @@ impl Bucket {
 struct State {
     failures: HashMap<String, Bucket>,
     seen: SignIns,
+    /// When a wrong password of an app was last noted, by address and name.
+    apps: HashMap<[String; 2], Instant>,
 }
 static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Mutex::default);
 fn state() -> MutexGuard<'static, State> {
@@ -122,6 +126,19 @@ impl State {
                 (over > 0.0).then(|| (over * limit.refill.as_secs_f64()).ceil() as u64)
             })
             .max()
+    }
+
+    fn first_of_app(&mut self, keys: &[String; 2]) -> bool {
+        if self.apps.len() >= TRACKED {
+            self.apps.retain(|_, at| at.elapsed() < REPEAT);
+        }
+        if self.apps.len() >= TRACKED || self.apps.get(keys).is_some_and(|at| at.elapsed() < REPEAT)
+        {
+            return false;
+        }
+        self.apps.insert(keys.clone(), Instant::now());
+        self.seen.failed += 1;
+        true
     }
 
     fn fail(&mut self, keys: &[String]) {
@@ -158,6 +175,14 @@ impl Attempt {
             address: peer.0,
             client_name: client_name.map(str::to_owned),
         }
+    }
+
+    /// A wrong password of an app that sends one with each request. It never
+    /// makes anybody wait: an old phone would lock its owner out of Heya. None
+    /// when the same one was noted just now.
+    pub fn of_app(peer: &Peer, username: &str, app: Option<&str>) -> Option<Self> {
+        let attempt = Self::new(peer, username, app);
+        state().first_of_app(&attempt.keys).then_some(attempt)
     }
 
     /// Seconds to wait when there were too many failures.
@@ -230,6 +255,18 @@ mod tests {
         let old = Instant::now().checked_sub(Duration::from_secs(60));
         state.failures.get_mut("account:alice").unwrap().at = old.unwrap();
         assert_eq!(state.wait(&keys("192.0.2.2", "alice")), None);
+    }
+
+    #[test]
+    fn a_wrong_password_of_an_app_makes_nobody_wait() {
+        let mut state = State::default();
+        let phone = keys("192.0.2.1", "alice");
+        assert!(state.first_of_app(&phone));
+        for _ in 0..300 {
+            assert!(!state.first_of_app(&phone));
+        }
+        assert!(state.first_of_app(&keys("192.0.2.2", "alice")));
+        assert_eq!((state.wait(&phone), state.seen.failed), (None, 2));
     }
 
     #[test]
