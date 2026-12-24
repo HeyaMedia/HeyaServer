@@ -254,6 +254,7 @@ struct SeasonIssue {
     season_id: Uuid,
     season_number: i32,
     season_title: String,
+    #[serde(serialize_with = "crate::http::poster_address")]
     poster: Option<String>,
     /// Files that disagree with their numbers.
     disagreeing: usize,
@@ -379,6 +380,7 @@ struct Episode {
     number: Option<i32>,
     title: Option<String>,
     overview: Option<String>,
+    #[serde(serialize_with = "crate::http::still_address")]
     still: Option<String>,
     duration_ms: Option<i64>,
     /// `tvdb` when the numbers are TVDB's and may differ from the library's.
@@ -416,6 +418,7 @@ struct Numbering {
     series_id: Uuid,
     series_title: String,
     season_number: i32,
+    #[serde(serialize_with = "crate::http::poster_address")]
     poster: Option<String>,
     reason: Option<String>,
     /// The metadata service had not answered everything. Ask again.

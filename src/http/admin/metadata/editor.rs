@@ -532,7 +532,7 @@ async fn read_artwork(
     pictures.retain(|picture| slots.contains(&picture.slot.as_str()));
     Ok(Json(ItemArtwork {
         slots: current,
-        pictures,
+        pictures: fields::addressed(pictures),
     }))
 }
 

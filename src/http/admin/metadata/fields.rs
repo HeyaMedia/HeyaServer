@@ -63,6 +63,16 @@ pub(super) fn artwork(record: &Value, edits: &BTreeMap<String, String>) -> Vec<R
     images
 }
 
+/// Name each listed picture by its address of this server. A choice is sent
+/// back as its `id`.
+pub(super) fn addressed(mut images: Vec<ReviewArtwork>) -> Vec<ReviewArtwork> {
+    images.retain_mut(|image| {
+        let url = crate::http::slot_address(&image.slot, &image.preview);
+        url.map(|url| image.preview = url).is_some()
+    });
+    images
+}
+
 pub(super) async fn read(
     _: Admin,
     State(pool): State<PgPool>,
@@ -104,7 +114,7 @@ pub(super) async fn read(
         overview_source: source("overview"),
         local_year: edits.get("year").cloned(),
         local_overview: edits.get("overview").cloned(),
-        artwork: artwork(record, &edits),
+        artwork: addressed(artwork(record, &edits)),
         pinned: edits
             .keys()
             .filter_map(|k| k.strip_prefix("artwork_").map(str::to_owned))

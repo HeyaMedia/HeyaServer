@@ -12,7 +12,10 @@ mod sources;
 mod upload;
 
 pub(in crate::http) use extras::extra_pictures;
-pub(in crate::http) use pictures::{PictureQuery, credit_portraits, portrait};
+pub(in crate::http) use pictures::{
+    PictureQuery, address_source, cover_address, credit_portraits, portrait, poster_address,
+    slot_address, still_address, still_text_address,
+};
 pub(crate) use pictures::{item_pictures, person_portrait};
 pub(crate) use upload::sweep_uploads;
 pub(in crate::http) use upload::{prune_uploads, save_upload};
@@ -243,6 +246,25 @@ pub fn routes() -> ApiRouter<PgPool> {
         .merge(palette::routes())
         .merge(backdrops::routes())
         .api_route(
+            "/v1/pictures/artwork/{role}",
+            get_with(pictures::read_shared, |op| {
+                request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
+                    .with(protected)
+                    .id("pictureArtwork")
+                    .tag("Library")
+                    .summary("Read a sized picture that belongs to no library title")
+                    .response_with::<200, Bytes, _>(|r| {
+                        response_header(r, "ETag", "Entity tag for the returned preview.")
+                            .with(|r| media_types(r, &["image/webp"]))
+                            .description("Sized WebP image")
+                    })
+                    .response_with::<304, (), _>(|r| {
+                        response_header(r, "ETag", "Entity tag for the matching preview.")
+                            .description("The preview matches If-None-Match")
+                    })
+            }),
+        )
+        .api_route(
             "/v1/items/{id}/artwork/{role}",
             get_with(preview, |op| {
                 request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
@@ -444,6 +466,7 @@ fn encode(input: &[u8], role: Role, width: u32) -> Option<Bytes> {
             | ImageFormat::Gif
             | ImageFormat::WebP
             | ImageFormat::Bmp
+            | ImageFormat::Ico
     ) {
         return None;
     }

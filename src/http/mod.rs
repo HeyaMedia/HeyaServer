@@ -39,6 +39,7 @@ use crate::stats::{self, Stats};
 pub(crate) use client::{
     choose_artwork, item_pictures, sweep_artwork, sweep_uploads, warm_artwork,
 };
+use client::{cover_address, poster_address, slot_address, still_address, still_text_address};
 use error::{ApiError, Problem};
 pub(crate) use events::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
 pub(crate) use playback::{prepared, sweep_subtitles};

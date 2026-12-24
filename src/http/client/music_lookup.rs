@@ -257,6 +257,7 @@ struct MusicVideoClip {
     title: String,
     /// Always `Music Video`.
     kind: &'static str,
+    #[serde(serialize_with = "crate::http::still_text_address")]
     thumb: String,
     /// The artist appears on a recording credited to another first.
     featured: bool,

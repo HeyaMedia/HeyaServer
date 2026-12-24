@@ -51,6 +51,7 @@ pub(super) struct Candidate {
     pub artist: Option<String>,
     /// What tells records of one name apart, such as type, country or comment.
     pub note: Option<String>,
+    #[serde(serialize_with = "crate::http::poster_address")]
     pub poster: Option<String>,
     pub runtime_minutes: Option<i32>,
     /// Title, and year, runtime or artist agree and no other candidate has

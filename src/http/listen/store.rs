@@ -29,6 +29,7 @@ pub(super) struct Podcast {
     pub feed_url: String,
     publisher: String,
     summary: String,
+    #[serde(serialize_with = "crate::http::cover_address")]
     image_url: Option<String>,
     language: Option<String>,
     subscribed: bool,

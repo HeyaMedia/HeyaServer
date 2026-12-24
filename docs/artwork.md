@@ -41,6 +41,16 @@ A portrait address reads the picture from the person, and needs a title of that 
 
 These pictures keep no original. The server downloads the provider's size nearest to the requested width and stores the preview, within the size limit. The previews of a `pick` address are in the item's folder, so `cleanup` removes them with the title. `cleanup` also removes the addresses of deleted items.
 
+### Pictures of no title
+
+Match candidates, artwork choices, season numbering, music videos, radio stations and podcasts use `/v1/pictures/artwork/{role}?w={width}&v={rev}&pick={rev}`.
+Any signed-in account can read these public pictures. The server writes each source to `addresses/00000000-0000-0000-0000-000000000000` when an answer names it.
+`cleanup` removes an address that no answer has named for 30 days.
+
+A provider's picture comes from the provider list. A station logo or a podcast cover comes from any public HTTPS host, with the address checks of the [feed importer](listen.md#failure-modes).
+The server reads at most 12 MiB in five seconds. It can't resize SVG, so such a logo answers 404.
+`POST /v1/radio` accepts one of these addresses as `image_url` and saves the source behind it.
+
 ## Local extras
 
 Each entry in the `extras` of a movie, series or season has a `picture` path, or `null` while the server has no picture. The path is the `still` route of the movie or series with `extra={file_id}`. Access follows the library grant of that item.

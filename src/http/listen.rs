@@ -27,8 +27,9 @@ use uuid::Uuid;
 
 use super::{
     ApiError, bulk,
-    client::{Identity, Session, hidden, protected},
+    client::{Identity, Session, address_source, hidden, protected},
 };
+pub(super) use net::{picture, picture_host};
 use radio::Station;
 use store::{Episode, Podcast, Progress};
 pub(super) use store::{EpisodeRef, episode_id, episode_ref, podcast_id};
@@ -344,8 +345,12 @@ fn text(value: String, max: usize) -> Result<String> {
     Ok(value.into())
 }
 
+fn invalid_source() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_source_url")
+}
+
 fn source_url(raw: &str) -> Result<Url> {
-    net::url(raw).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_source_url"))
+    net::url(raw).map_err(|_| invalid_source())
 }
 
 async fn load_feed(user: Uuid, url: Url) -> Result<feed::Feed> {
@@ -419,10 +424,17 @@ async fn add_station(
         .filter(|v| !v.trim().is_empty())
         .map(|value| text(value, 120))
         .transpose()?;
+    // An answer of ours may come back. Keep the source behind it.
     input.image_url = input
         .image_url
         .take()
-        .map(|value| source_url(&value).map(Into::into))
+        .map(|value| {
+            let value = match address_source(&value) {
+                Some(source) => source.ok_or_else(invalid_source)?,
+                None => value,
+            };
+            source_url(&value).map(String::from)
+        })
         .transpose()?;
     let url = source_url(&input.stream_url)?;
     net::public(&url)

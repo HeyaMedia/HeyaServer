@@ -4,26 +4,38 @@
 //! request only picks one of those notes and never says what is downloaded.
 //! The notes are small files in `addresses`, one folder for each owner: the
 //! item that shows the picture, or the account that was shown it.
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 
 use axum::{
     body::Bytes,
+    extract::{Path, Query},
     http::{HeaderMap, StatusCode},
     response::Response,
 };
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serializer};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    Original, Role, cache, library::Place, preview_url, provider, respond, revision, snap,
+    Original, Role, Session, cache, library::Place, preview_url, provider, respond, revision, snap,
     sources::Item,
 };
 use crate::http::ApiError;
 
 const FOLDER: &str = "addresses";
+/// The owner of the pictures that belong to no item, such as a station's logo
+/// or a candidate for a match.
+const SHARED: Uuid = Uuid::nil();
+const SHARED_PATH: &str = "/v1/pictures/artwork/";
+/// A shared note that no answer has named for this long is removed.
+const SHARED_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 pub(super) fn directory() -> PathBuf {
     cache::directory().join(FOLDER)
@@ -39,7 +51,16 @@ fn note(owner: Uuid, pick: &str) -> Option<PathBuf> {
 fn remember(owner: Uuid, role: Role, source: &str) -> Option<String> {
     let pick = revision(role.name(), source);
     let path = note(owner, &pick)?;
-    if !path.is_file() {
+    if let Ok(found) = fs::metadata(&path) {
+        // Keep the age of a shared note below the limit of the sweep.
+        let old = |at: SystemTime| at.elapsed().is_ok_and(|age| age > SHARED_AGE / 4);
+        if owner == SHARED && found.modified().is_ok_and(old) {
+            _ = fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(SystemTime::now()));
+        }
+    } else {
         let folder = path.parent()?;
         fs::create_dir_all(folder)
             .and_then(|()| {
@@ -156,9 +177,117 @@ fn missing() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "artwork_missing")
 }
 
+/// The address of a picture that belongs to no item. Only the server calls
+/// this, with a source that a provider, a feed or a saved station named.
+fn shared(role: Role, source: &str) -> Option<String> {
+    if source.starts_with("/v1/") {
+        return Some(source.to_owned());
+    }
+    if !provider::reads(source) && !crate::http::listen::picture_host(source) {
+        return None;
+    }
+    let pick = remember(SHARED, role, source)?;
+    Some(format!(
+        "{SHARED_PATH}{}?w={}&v={pick}&pick={pick}",
+        role.name(),
+        role.default_width()
+    ))
+}
+
+/// The address of an artwork choice, by its slot.
+pub(in crate::http) fn slot_address(slot: &str, source: &str) -> Option<String> {
+    let role = match slot {
+        "backdrop" => Role::Backdrop,
+        "logo" => Role::Logo,
+        "still" => Role::Still,
+        _ => Role::Poster,
+    };
+    shared(role, source)
+}
+
+/// What one of its own addresses stands for, when a client sends it back.
+/// `None` when the text is not such an address.
+pub(in crate::http) fn address_source(address: &str) -> Option<Option<String>> {
+    let (_, rest) = address.split_once(SHARED_PATH)?;
+    let source = || {
+        let (role, query) = rest.split_once('?')?;
+        let pick = query.split('&').find_map(|p| p.strip_prefix("pick="))?;
+        let role = [Role::Poster, Role::Cover, Role::Logo, Role::Still]
+            .into_iter()
+            .find(|found| found.name() == role)?;
+        recall(SHARED, role, pick)
+    };
+    Some(source())
+}
+
+macro_rules! addresses {
+    ($($name:ident $text:ident $role:ident),*) => {$(
+        /// Write a picture's source as its address of this server.
+        pub(in crate::http) fn $name<S: Serializer>(
+            source: &Option<String>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let url = source.as_deref().and_then(|source| shared(Role::$role, source));
+            serde::Serialize::serialize(&url, serializer)
+        }
+
+        /// The same for a picture that is always there.
+        #[allow(dead_code)]
+        pub(in crate::http) fn $text<S: Serializer>(
+            source: &str,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&shared(Role::$role, source).unwrap_or_default())
+        }
+    )*};
+}
+addresses!(
+    poster_address poster_text_address Poster,
+    cover_address cover_text_address Cover,
+    still_address still_text_address Still
+);
+
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct SharedPath {
+    role: Role,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SharedQuery {
+    /// Requested width in pixels. The server selects the nearest preview size.
+    w: Option<u32>,
+    /// Source revision from the answer that named the picture.
+    v: Option<String>,
+    /// The picture, from the answer that named it.
+    pick: String,
+}
+
+pub(super) async fn read_shared(
+    _: Session,
+    Path(SharedPath { role }): Path<SharedPath>,
+    Query(query): Query<SharedQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let source = recall(SHARED, role, &query.pick).ok_or_else(missing)?;
+    let width = snap(query.w.unwrap_or_else(|| role.default_width()));
+    let digest = Sha256::digest(format!("{}\n{source}", role.name()));
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    let place = Place::loose(Uuid::from_bytes(id));
+    let bytes = sized(&place, &source, role, width)
+        .await
+        .ok_or_else(missing)?;
+    respond(bytes, &source, role, query.v.as_deref(), &headers)
+}
+
 /// Only resized copies are kept, within the size budget.
 async fn sized(place: &Place, source: &str, role: Role, width: u32) -> Option<Bytes> {
     let render = || async {
+        if !provider::reads(source) {
+            let data = crate::http::listen::picture(source).await?;
+            return Original::new(data, role, width, false).await;
+        }
         let original = provider::sized(source, role, width).await?;
         Some(Original {
             copy: false,
@@ -203,6 +332,20 @@ pub(super) async fn sweep(pool: &PgPool) -> anyhow::Result<()> {
             .collect()
     })
     .await?;
+    tokio::task::spawn_blocking(|| {
+        let folder = directory().join(SHARED.to_string());
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|found| found.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > SHARED_AGE));
+            if old {
+                _ = fs::remove_file(entry.path());
+            }
+        }
+    })
+    .await?;
+    let owners: Vec<_> = owners.into_iter().filter(|id| *id != SHARED).collect();
     if owners.is_empty() {
         return Ok(());
     }

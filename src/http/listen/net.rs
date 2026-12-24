@@ -17,6 +17,7 @@ const MAX_ADDRESSES: usize = 16;
 const MAX_REDIRECTS: usize = 3;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) static IMPORTS: Semaphore = Semaphore::const_new(8);
+static PICTURES: Semaphore = Semaphore::const_new(8);
 static DNS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(16)));
 
 #[derive(Debug, PartialEq, Eq)]
@@ -242,6 +243,38 @@ pub(super) async fn open(
         return Ok((target, response));
     }
     Err(Error::Unreachable)
+}
+
+/// Whether the text is an address that a picture can be read from.
+pub(in crate::http) fn picture_host(source: &str) -> bool {
+    url(source).is_ok()
+}
+
+/// Read a picture that a feed or a station directory named. Every address on
+/// the way is checked.
+pub(in crate::http) async fn picture(source: &str) -> Option<Vec<u8>> {
+    const MAX: usize = 12 * 1024 * 1024;
+    let target = url(source).ok()?;
+    let _slot = PICTURES.acquire().await.ok()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let headers = [(header::ACCEPT_ENCODING, "identity")];
+        let (_, mut response) = open(target, &headers).await.ok()?;
+        if response.status() != StatusCode::OK
+            || response.content_length().is_some_and(|n| n > MAX as u64)
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > MAX {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Some(bytes)
+    })
+    .await
+    .ok()?
 }
 
 pub(super) async fn fetch(target: Url) -> Result<(Url, Vec<u8>), Error> {

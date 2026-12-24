@@ -33,6 +33,7 @@ pub(super) struct PreviewFeed {
     publisher: String,
     summary: String,
     feed_url: String,
+    #[serde(serialize_with = "crate::http::cover_address")]
     image_url: Option<String>,
     language: Option<String>,
     /// The account's show with the same feed.

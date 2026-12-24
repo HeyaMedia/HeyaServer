@@ -133,6 +133,7 @@ pub(super) struct DirectoryStation {
     language: Option<String>,
     codec: Option<String>,
     bitrate_kbps: Option<u32>,
+    #[serde(serialize_with = "crate::http::cover_address")]
     image_url: Option<String>,
     /// The account's station with the same stream.
     saved: Option<Uuid>,
@@ -391,6 +392,7 @@ pub(super) struct DirectoryPodcast {
     title: String,
     publisher: Option<String>,
     feed_url: String,
+    #[serde(serialize_with = "crate::http::cover_address")]
     image_url: Option<String>,
     genre: Option<String>,
     episodes: Option<u32>,

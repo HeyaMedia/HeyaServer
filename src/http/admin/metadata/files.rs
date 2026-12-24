@@ -257,6 +257,7 @@ struct Found {
     title: String,
     year: Option<i32>,
     artist: Option<String>,
+    #[serde(serialize_with = "crate::http::poster_address")]
     poster: Option<String>,
     runtime_minutes: Option<i32>,
     /// The item of this library that already has this record.

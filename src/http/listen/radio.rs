@@ -16,6 +16,7 @@ pub(super) struct Station {
     genre: Option<String>,
     description: Option<String>,
     country: Option<String>,
+    #[serde(serialize_with = "crate::http::cover_address")]
     image_url: Option<String>,
     favorite: bool,
 }
