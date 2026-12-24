@@ -206,3 +206,19 @@ impl Copies {
         sql.push("a.winner IS NULL DESC,r.id)");
     }
 }
+
+/// What browsing each of these libraries on its own leaves out as a copy of
+/// another of its titles. A count of one library takes these off.
+pub(in crate::http) async fn left_out(
+    pool: &PgPool,
+    libraries: &[Uuid],
+) -> Result<Vec<Uuid>, ApiError> {
+    const KINDS: [&str; 7] = [
+        "artist", "album", "track", "movie", "series", "season", "episode",
+    ];
+    let mut left_out = Vec::new();
+    for library in libraries {
+        left_out.extend(Copies::read(pool, &[*library], &KINDS).await?.hidden);
+    }
+    Ok(left_out)
+}

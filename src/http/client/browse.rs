@@ -4,6 +4,7 @@
 // Few items have an edited year. Asking for the edit of each item would cost
 // more than the rest of a list of every song.
 mod copies;
+pub(in crate::http) use copies::left_out;
 mod dashboard;
 mod detail;
 mod filters;
