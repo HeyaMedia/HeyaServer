@@ -72,6 +72,20 @@ impl File<'_> {
         differ(self, self.record_title, self.record_note)
     }
 
+    /// Whether the record is of another version, so that its place on an album
+    /// is not the file's. A live recording has its place on a live album whose
+    /// title does not say so.
+    pub(super) fn holds_other(&self) -> bool {
+        let ours = named(self.title);
+        let known = among(&format!("{} {}", self.title, self.album), &WORDS);
+        let mut theirs = named(self.record_title);
+        theirs.extend(among(self.record_note, &WORDS));
+        let (mine, held) = (mixes(self.title), mixes(self.record_title));
+        theirs.iter().any(|w| *w != "live" && !known.contains(w))
+            || ours.iter().any(|w| !theirs.contains(w))
+            || (!mine.is_empty() && !held.is_empty() && mine != held)
+    }
+
     /// Whether a recording fits the file and is clearly better than the one it
     /// has: the same title, version and mix, a length that fits and is at
     /// least three seconds and half nearer.

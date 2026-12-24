@@ -3,8 +3,11 @@
 //! for it, or else the first of these that [`rules`] call clearly better: the
 //! one at its place on the edition of its album; the one of its title there;
 //! the one of the file's Deezer ID; the one other recording of its artist with
-//! its title and length, on an album of the same title. A song with no such
-//! recording stays matched and gets the note `version_differs`.
+//! its title and length, on an album of the same title, or the one that
+//! [`takes`] finds by the version that both name. A song with no such recording
+//! stays matched and gets the note `version_differs`.
+//!
+//! No way leads a song off the album of its file, see [`may_move`].
 //!
 //! A tag is taken as wrong only with a second sign: the record names another
 //! version than the file, or a Deezer ID stands beside the recording ID (those
@@ -14,6 +17,7 @@
 //! The queued state names the proposed recording, or is empty.
 
 mod rules;
+mod takes;
 
 use super::{
     checks, evidence, hierarchy, snapshots,
@@ -24,7 +28,7 @@ use crate::rounds;
 use anyhow::Result;
 use heya_metadata_client::{
     Client, Read, Submission, Uuid,
-    api::{Detail, Link, LinkQuery},
+    api::{Detail, Link, LinkQuery, RecordingVersion},
 };
 use sqlx::PgPool;
 use std::{
@@ -181,7 +185,7 @@ fn fits(ours: i64, theirs: i64) -> bool {
 
 impl Song {
     async fn read(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Self>> {
-        // A song that a person placed or chose keeps its match.
+        // A song that a person placed, chose or took back keeps its match.
         sqlx::query_as(
             "WITH tags AS (
                 SELECT k.key,k.value FROM entity_files x
@@ -217,13 +221,22 @@ impl Song {
              LEFT JOIN album_editions a ON a.album_id=t.parent_id
              JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
              WHERE t.id=$1 AND t.available AND t.duration_ms>0 AND m.match_state='ready'
-               AND m.review_choice_key IS NULL AND NOT EXISTS (SELECT FROM entity_files x
+               AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
+               AND NOT EXISTS (SELECT FROM entity_files x
                    JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
                    WHERE x.entity_id=t.id)",
         )
         .bind(id)
         .fetch_optional(pool)
         .await
+    }
+
+    /// The tracks of the edition that the album was compared with.
+    async fn tracks(&self, client: &Client) -> Result<Vec<Link>> {
+        match self.edition {
+            Some(release) => tracks(client, release).await,
+            None => Ok(Vec::new()),
+        }
     }
 
     fn file(&self) -> rules::File<'_> {
@@ -265,7 +278,12 @@ async fn settle(
     };
     let job = Job::find(pool, id).await?;
     let found = match proposed {
-        Some(target) => Some(target),
+        Some(target) => {
+            let listed = song.tracks(client).await?;
+            may_move(client, &song, &listed, target, &job)
+                .await?
+                .then_some(target)
+        }
         None => better(pool, client, &song, &job).await?,
     };
     let Some(target) = found else {
@@ -317,8 +335,21 @@ async fn tracks(client: &Client, release: Uuid) -> Result<Vec<Link>> {
     Ok(links)
 }
 
-/// Whether the recording itself, with its version note, is better for the file.
-async fn holds(client: &Client, song: &Song, id: Uuid, job: &Job) -> Result<bool> {
+/// Whether a song may move to a recording. Each way that finds one asks this.
+///
+/// An album in order is worth more than the exact take: a song whose record is
+/// on the album of its file moves only to another one there. A record that
+/// names another version than the file has no such place to keep.
+async fn may_move(
+    client: &Client,
+    song: &Song,
+    listed: &[Link],
+    id: Uuid,
+    job: &Job,
+) -> Result<bool> {
+    let Some(present) = job.provider else {
+        return Ok(false);
+    };
     let language = heya_metadata_client::api::locale(job.language.as_deref());
     let Read::Found { value, .. } = client.record(id, language, None).await? else {
         return Ok(false);
@@ -326,11 +357,27 @@ async fn holds(client: &Client, song: &Song, id: Uuid, job: &Job) -> Result<bool
     let Detail::Recording(record) = &value.record.detail else {
         return Ok(false);
     };
+    let title = &value.record.title;
     let note = record.disambiguation.as_deref().and_then(writer::clean);
-    Ok(record.duration_ms.is_some_and(|ms| {
-        song.file()
-            .better(&value.record.title, note.unwrap_or_default(), ms)
-    }))
+    if !record
+        .duration_ms
+        .is_some_and(|ms| song.file().better(title, note.unwrap_or_default(), ms))
+    {
+        return Ok(false);
+    }
+    if song.file().holds_other() {
+        return Ok(true);
+    }
+    let place = |id: Uuid, found: Option<&RecordingVersion>| takes::Place {
+        listed: listed.iter().any(|link| link.entity_id == Some(id)),
+        titled: found.map(|one| takes::on_album(one, &song.album_title)),
+    };
+    let to = client.versions(present, title, parts(title).0).await?;
+    let to = place(id, to.recordings.iter().find(|r| r.id == id));
+    let held = &song.record_title;
+    let from = client.versions(id, held, parts(held).0).await?;
+    let from = place(present, from.recordings.iter().find(|r| r.id == present));
+    Ok(!takes::leaves(from, to))
 }
 
 /// The first recording that is clearly better for the file than the one it has.
@@ -348,10 +395,7 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
         return Ok(None);
     }
     let mut tried: HashSet<Uuid> = job.provider.into_iter().collect();
-    let listed = match song.edition {
-        Some(release) => tracks(client, release).await?,
-        None => Vec::new(),
-    };
+    let listed = song.tracks(client).await?;
     let recordings = || {
         listed
             .iter()
@@ -363,7 +407,7 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
         })
     });
     for id in at_place.filter_map(|link| link.entity_id) {
-        if tried.insert(id) && holds(client, song, id, job).await? {
+        if tried.insert(id) && may_move(client, song, &listed, id, job).await? {
             return Ok(Some(id));
         }
     }
@@ -381,7 +425,7 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
             .collect();
         let mut fitting = Vec::new();
         for id in named {
-            if tried.insert(id) && holds(client, song, id, job).await? {
+            if tried.insert(id) && may_move(client, song, &listed, id, job).await? {
                 fitting.push(id);
             }
         }
@@ -393,14 +437,15 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
         && let Some(id) = by_deezer(pool, client, song, job).await?
         && tried.insert(id)
         && same_artist(client, song, job.provider, id).await?
-        && holds(client, song, id, job).await?
+        && may_move(client, song, &listed, id, job).await?
     {
         return Ok(Some(id));
     }
-    if (differs || (far && !searched))
-        && let Some(id) = other_version(client, song, job.provider).await?
+    let usual = differs || (far && !searched);
+    if (usual || far)
+        && let Some(id) = other_version(client, song, job.provider, usual).await?
         && tried.insert(id)
-        && holds(client, song, id, job).await?
+        && may_move(client, song, &listed, id, job).await?
     {
         return Ok(Some(id));
     }
@@ -492,18 +537,19 @@ fn letters(text: &str) -> String {
 
 /// The one other recording of the artist with the song's title, every version
 /// its title names and its length, on an album with the title of the song's.
+/// Else, or when the `usual` way is closed, the one that [`takes`] finds.
 async fn other_version(
     client: &Client,
     song: &Song,
     present: Option<Uuid>,
+    usual: bool,
 ) -> Result<Option<Uuid>> {
     let Some(present) = present else {
         return Ok(None);
     };
     let (stem, versions) = parts(&song.title);
-    let album = letters(parts(&song.album_title).0);
     let found = client.versions(present, &song.title, stem).await?;
-    let mut fitting: Vec<_> = found
+    let fitting = found
         .recordings
         .iter()
         .filter(|r| r.length_ms.is_some_and(|ms| fits(song.duration_ms, ms)))
@@ -517,16 +563,39 @@ async fn other_version(
             letters(theirs) == letters(stem) && versions.iter().all(|v| named.contains(v))
         })
         .collect();
-    // One recording entered twice counts once.
-    fitting.dedup_by_key(|r| {
-        (
-            letters(&r.title),
-            r.disambiguation.clone(),
-            r.length_ms.map(|ms| ms / 3_000),
-        )
-    });
-    Ok(match fitting.as_slice() {
-        [only] if only.albums.iter().any(|a| letters(parts(a).0) == album) => Some(only.id),
-        _ => None,
-    })
+    if usual
+        && let [only] = takes::joined(fitting).as_slice()
+        && let Some(one) = only.iter().find(|r| takes::on_album(r, &song.album_title))
+    {
+        return Ok(Some(one.id));
+    }
+    let Some(one) = takes::take(&song.file(), &found.recordings) else {
+        return Ok(None);
+    };
+    Ok(shares_artist(client, present, one.id)
+        .await?
+        .then_some(one.id))
+}
+
+/// Whether two recordings have an artist in common who has a name. The
+/// stand-ins of MusicBrainz, such as `[unknown]`, are nobody.
+async fn shares_artist(client: &Client, one: Uuid, other: Uuid) -> Result<bool> {
+    let (one, other) = (artists(client, one).await?, artists(client, other).await?);
+    Ok(!one.is_disjoint(&other))
+}
+
+async fn artists(client: &Client, recording: Uuid) -> Result<HashSet<Uuid>> {
+    let query = LinkQuery {
+        relation: Some("artist_credit".into()),
+        limit: Some(100),
+        ..Default::default()
+    };
+    Ok(client
+        .links(recording, &query)
+        .await?
+        .links
+        .into_iter()
+        .filter(|link| !link.title.starts_with('[') && link.title != "Various Artists")
+        .filter_map(|link| link.entity_id)
+        .collect())
 }
