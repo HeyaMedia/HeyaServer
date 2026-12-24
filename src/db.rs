@@ -12,6 +12,16 @@ use uuid::Uuid;
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
 pub async fn connect() -> Result<PgPool> {
+    connect_up_to(32).await
+}
+
+/// Connections for pages alone. Matching can use all of the others at once,
+/// and a page would wait for seconds until one is free.
+pub async fn connect_for_pages() -> Result<PgPool> {
+    connect_up_to(24).await
+}
+
+async fn connect_up_to(most: u32) -> Result<PgPool> {
     let url = env::var("HEYA_DATABASE_URL")
         .context("set HEYA_DATABASE_URL to a dedicated PostgreSQL database")?;
     // JIT compiles a statement on every run. Planner overestimates trigger it on
@@ -21,7 +31,7 @@ pub async fn connect() -> Result<PgPool> {
         .context("read HEYA_DATABASE_URL")?
         .options([("jit", "off")]);
     PgPoolOptions::new()
-        .max_connections(32)
+        .max_connections(most)
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await

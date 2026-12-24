@@ -884,11 +884,11 @@ impl Page {
         let scope = |sql: &mut QueryBuilder<Postgres>| {
             sql.push(" WHERE b.available AND b.kind='track' AND b.library_id=ANY(")
                 .push_bind(libs.to_vec())
-                .push(") AND b.id<>ALL(")
+                .push(") AND b.id NOT IN (SELECT unnest(")
                 .push_bind(f.copies.hidden().to_vec())
-                .push(") AND b.id<>ALL(")
+                .push(")) AND b.id NOT IN (SELECT unnest(")
                 .push_bind(shunned.clone())
-                .push(")");
+                .push("))");
         };
         let playable = |sql: &mut QueryBuilder<Postgres>| {
             sql.push(

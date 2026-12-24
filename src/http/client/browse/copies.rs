@@ -156,7 +156,7 @@ impl Copies {
         let counts: HashMap<Uuid, i64> = sqlx::query_as(
             "SELECT p.owner,sum(c.children)::bigint FROM unnest($1::uuid[],$2::uuid[]) p(owner,member)
              CROSS JOIN LATERAL (SELECT count(*) AS children FROM entities e WHERE e.parent_id=p.member
-                 AND e.available AND e.library_id=ANY($3) AND e.id<>ALL($4)) c GROUP BY p.owner",
+                 AND e.available AND e.library_id=ANY($3) AND e.id NOT IN (SELECT unnest($4::uuid[]))) c GROUP BY p.owner",
         )
         .bind(owners)
         .bind(members)

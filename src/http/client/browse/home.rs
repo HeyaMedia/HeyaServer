@@ -66,7 +66,7 @@ macro_rules! ranked_shows {
                 SELECT b.id,b.library_id,coalesce(a.at,b.added_at) AS at,
                     EXISTS(SELECT FROM tv_series t WHERE t.id=b.id AND t.anime) AS anime
                 FROM entities b LEFT JOIN arrived a ON a.id=b.id
-                WHERE b.available AND b.kind='series' AND b.library_id=ANY($1) AND b.id<>ALL($2)
+                WHERE b.available AND b.kind='series' AND b.library_id=ANY($1) AND b.id NOT IN (SELECT unnest($2::uuid[]))
              ) "
         )
     };
@@ -126,11 +126,11 @@ pub(super) async fn recent_artists(
         "WITH arrived AS MATERIALIZED (
             SELECT e.parent_id AS id,max(e.added_at) AS at FROM entities e
             WHERE e.kind='album' AND e.available AND e.library_id=ANY($1)
-              AND e.id<>ALL($2)
+              AND e.id NOT IN (SELECT unnest($2::uuid[]))
             GROUP BY e.parent_id
          ), shown AS MATERIALIZED (
             SELECT a.id,a.at FROM arrived a JOIN entities b ON b.id=a.id
-            WHERE b.available AND b.kind='artist' AND b.library_id=ANY($1) AND b.id<>ALL($2))
+            WHERE b.available AND b.kind='artist' AND b.library_id=ANY($1) AND b.id NOT IN (SELECT unnest($2::uuid[])))
          SELECT (SELECT count(*) FROM shown),
             ARRAY(SELECT id FROM shown ORDER BY at DESC,id DESC LIMIT $3 OFFSET $4)",
     )
@@ -140,6 +140,34 @@ pub(super) async fn recent_artists(
     .bind(offset.max(0))
     .fetch_one(pool)
     .await
+}
+
+/// The first of `recent_artists` alone. The newest albums name them, so the
+/// rest of the catalog is read only when these belong to too few artists.
+pub(super) async fn newest_artists(
+    pool: &PgPool,
+    libs: &[Uuid],
+    hidden: &[Uuid],
+    limit: i64,
+) -> sqlx::Result<Vec<Uuid>> {
+    let found: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT n.id FROM (
+            SELECT e.parent_id AS id,e.added_at AS at FROM entities e
+            WHERE e.kind='album' AND e.available AND e.library_id=ANY($1) AND e.id NOT IN (SELECT unnest($2::uuid[]))
+            ORDER BY e.added_at DESC,e.id DESC LIMIT 1000) n
+         JOIN entities b ON b.id=n.id AND b.available AND b.kind='artist'
+            AND b.library_id=ANY($1) AND b.id NOT IN (SELECT unnest($2::uuid[]))
+         GROUP BY n.id ORDER BY max(n.at) DESC,n.id DESC LIMIT $3",
+    )
+    .bind(libs)
+    .bind(hidden)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    if found.len() as i64 >= limit {
+        return Ok(found);
+    }
+    Ok(recent_artists(pool, libs, hidden, 0, limit).await?.1)
 }
 
 /// Whether a library list holds titles that are as new as their contents.
@@ -160,12 +188,12 @@ pub(super) fn arrival_key(sql: &mut QueryBuilder<Postgres>, order: Direction, hi
                 ORDER BY e.id DESC LIMIT 1) n
             WHERE s.parent_id=b.id AND s.kind='season' AND s.available),b.added_at)
          WHEN 'artist' THEN coalesce((SELECT max(r.added_at) FROM entities r
-            WHERE r.parent_id=b.id AND r.kind='album' AND r.available AND r.id<>ALL(",
+            WHERE r.parent_id=b.id AND r.kind='album' AND r.available AND r.id NOT IN (SELECT unnest(",
     )
     .push_bind(hidden.to_vec())
     .push(match order {
-        Direction::Asc => ")),'infinity')",
-        Direction::Desc => ")),'-infinity')",
+        Direction::Asc => "))),'infinity')",
+        Direction::Desc => "))),'-infinity')",
     })
     .push(" ELSE b.added_at END");
 }
@@ -225,7 +253,7 @@ pub(super) async fn newest(
     if !others.is_empty() {
         rows = sqlx::query_as(concat!(
             "SELECT k,ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
-             AND b.kind=k AND b.id<>ALL($5)
+             AND b.kind=k AND b.id NOT IN (SELECT unnest($5::uuid[]))
              ORDER BY b.added_at DESC,",
             "b.year",
             " DESC NULLS LAST,b.id LIMIT $3 OFFSET $4)
@@ -268,7 +296,7 @@ pub(super) async fn top_rated(
 ) -> sqlx::Result<(i64, Vec<Uuid>)> {
     sqlx::query_as(
         "WITH rated AS NOT MATERIALIZED (SELECT id,rating FROM entities WHERE available AND library_id=ANY($1)
-           AND kind IN ('series','movie') AND rating IS NOT NULL AND id<>ALL($4))
+           AND kind IN ('series','movie') AND rating IS NOT NULL AND id NOT IN (SELECT unnest($4::uuid[])))
          SELECT (SELECT count(*) FROM rated),
            ARRAY(SELECT id FROM rated ORDER BY rating DESC NULLS LAST,id LIMIT $2 OFFSET $3)",
     )
@@ -674,7 +702,7 @@ impl Page {
                      AND b.kind=CASE WHEN $2 IN ('tv','anime') THEN 'series' ELSE $2 END
                      AND (b.kind<>'series' OR ($2='anime')=EXISTS(
                          SELECT FROM tv_series s WHERE s.id=b.id AND s.anime))
-                     AND b.id<>ALL($3)",
+                     AND b.id NOT IN (SELECT unnest($3::uuid[]))",
                 )
                 .bind(libs)
                 .bind(kind)

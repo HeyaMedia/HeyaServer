@@ -714,7 +714,7 @@ impl Page {
              LEFT JOIN music_tracks tr ON tr.id=b.id
              LEFT JOIN tv_seasons se ON se.id=b.id
              LEFT JOIN tv_episodes ep ON ep.id=b.id
-             WHERE b.available AND b.parent_id=ANY($1) AND b.library_id=ANY($2) AND b.id<>ALL($5)
+             WHERE b.available AND b.parent_id=ANY($1) AND b.library_id=ANY($2) AND b.id NOT IN (SELECT unnest($5::uuid[]))
              ORDER BY CASE WHEN b.kind='album' THEN ", "b.year", " END DESC NULLS LAST,
                  tr.disc_number,coalesce(tr.track_number,se.season_number,ep.episode_number),b.display_title,b.id
              LIMIT $3 OFFSET $4"),
@@ -740,7 +740,7 @@ impl Page {
                      SELECT b.id,tr.disc_number AS disc,coalesce(tr.track_number,ep.episode_number) AS number,
                             b.display_title AS title FROM entities b
                      LEFT JOIN music_tracks tr ON tr.id=b.id LEFT JOIN tv_episodes ep ON ep.id=b.id
-                     WHERE b.available AND b.parent_id=root AND b.library_id=ANY($2) AND b.id<>ALL($4)
+                     WHERE b.available AND b.parent_id=root AND b.library_id=ANY($2) AND b.id NOT IN (SELECT unnest($4::uuid[]))
                      ORDER BY disc,number,title,b.id LIMIT $3
                  ) c ORDER BY r.rank,c.disc,c.number,c.title,c.id",
             )
@@ -1223,7 +1223,7 @@ async fn catalog_totals(
             SELECT kind,-1 FROM entity_copies WHERE kind<>'series' AND entity_id=ANY($2)
          ) counted GROUP BY kind HAVING sum(n)>0
          UNION ALL SELECT {BROWSE_KIND},count(*) FROM entities b
-         WHERE b.kind='series' AND b.available AND b.library_id=ANY($1) AND b.id<>ALL($2)
+         WHERE b.kind='series' AND b.available AND b.library_id=ANY($1) AND b.id NOT IN (SELECT unnest($2::uuid[]))
          GROUP BY 1"
     )))
     .bind(libs)
@@ -1957,11 +1957,14 @@ async fn read_options(
     }
     sql.push(
         "CASE WHEN kinds.found IS NOT NULL THEN 'random' END],NULL) sorts,
-            ARRAY(SELECT DISTINCT g.value FROM entities b
+            ARRAY(SELECT DISTINCT value FROM (SELECT g.value FROM entities b
               JOIN entities_details g ON g.entity_id=b.id AND g.key='genre' AND octet_length(g.value)<=2500",
     );
     scope(&mut sql, libs, kinds);
-    sql.push(" ORDER BY g.value LIMIT 100) genres FROM kinds");
+    // Songs have more than 100 genres, so reading by name ends early. Video has
+    // fewer, and would read every song's genres that way: start from its titles.
+    sql.push(if music { "" } else { " OFFSET 0" })
+        .push(") g ORDER BY value LIMIT 100) genres FROM kinds");
     // A generic plan over many filter expressions can spend more time compiling
     // LLVM code than reading the catalog. Keep the setting local to this query.
     let mut tx = pool.begin().await?;
@@ -2199,9 +2202,9 @@ async fn whole_totals(
     );
     scope(&mut sql, libs, kinds);
     if !copies.hidden().is_empty() {
-        sql.push(" AND b.id<>ALL(")
+        sql.push(" AND b.id NOT IN (SELECT unnest(")
             .push_bind(copies.hidden())
-            .push(")");
+            .push("))");
     }
     sql.push(")");
     if let Some(order) = letters {
@@ -2523,9 +2526,9 @@ impl Page {
         library_filters(&mut sql, f, quick)?;
         combined.apply(&mut sql);
         if !merge_hits && !f.copies.hidden().is_empty() {
-            sql.push(" AND b.id<>ALL(")
+            sql.push(" AND b.id NOT IN (SELECT unnest(")
                 .push_bind(f.copies.hidden())
-                .push(")");
+                .push("))");
         }
         if !words.is_empty() {
             sql.push(" AND b.search_terms LIKE ")
@@ -2804,7 +2807,7 @@ impl Page {
                         SELECT b.id,CASE WHEN $3::bigint IS NULL THEN random() END AS chance,
                             hashtextextended(b.id::text,coalesce($3,0)) AS place
                         FROM entities b WHERE b.available AND b.kind='track' AND b.library_id=ANY($1)
-                          AND b.id<>ALL($4) AND b.id<>ALL($6) AND b.id<>ALL(ARRAY(
+                          AND b.id NOT IN (SELECT unnest($4::uuid[])) AND b.id NOT IN (SELECT unnest($6::uuid[])) AND b.id<>ALL(ARRAY(
                             SELECT m.entity_id FROM lists l JOIN list_items m ON m.list_id=l.id
                             WHERE l.type='disliked' AND l.account_id=$7 AND m.entity_id IS NOT NULL))
                         ORDER BY chance,place,b.id LIMIT $8)
@@ -2937,14 +2940,17 @@ impl Page {
         restrict(&mut builder, f);
         if !f.copies.hidden().is_empty() {
             builder
-                .push(" AND b.id<>ALL(")
+                .push(" AND b.id NOT IN (SELECT unnest(")
                 .push_bind(f.copies.hidden())
-                .push(")");
+                .push("))");
         }
         // Shuffling a turned-down artist or album by hand still plays it.
         let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
         if !f.id.is_some_and(|id| shunned.contains(&id)) {
-            builder.push(" AND b.id<>ALL(").push_bind(shunned).push(")");
+            builder
+                .push(" AND b.id NOT IN (SELECT unnest(")
+                .push_bind(shunned)
+                .push("))");
         }
         if let Some(first) = words.first() {
             builder

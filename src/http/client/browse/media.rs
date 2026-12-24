@@ -81,10 +81,13 @@ async fn top_genre(
     hidden: &[Uuid],
 ) -> sqlx::Result<Option<(String, i64)>> {
     sqlx::query_as(
-        "SELECT g.value,count(DISTINCT b.id) n FROM entities b
-         JOIN entities_details g ON g.entity_id=b.id AND g.key='genre'
-            AND octet_length(g.value)<=2500
-         WHERE b.available AND b.library_id=ANY($1) AND b.kind='artist' AND b.id<>ALL($2)
+        // From each artist to its genres. Read by itself, the list of genres
+        // is mostly that of songs.
+        "SELECT g.value,count(*) n FROM entities b CROSS JOIN LATERAL (
+            SELECT d.value FROM entities_details d WHERE d.entity_id=b.id AND d.key='genre'
+               AND octet_length(d.value)<=2500 OFFSET 0) g
+         WHERE b.available AND b.library_id=ANY($1) AND b.kind='artist'
+            AND b.id NOT IN (SELECT unnest($2::uuid[]))
          GROUP BY g.value ORDER BY n DESC,g.value LIMIT 1",
     )
     .bind(libs)
@@ -201,7 +204,7 @@ impl MusicAlbumShelf {
                 "SELECT album.id FROM entities album
                 JOIN entities artist ON artist.id=album.parent_id AND artist.available
                 WHERE album.library_id=ANY($1) AND album.kind='album' AND album.available
-                  AND album.id<>ALL($2)
+                  AND album.id NOT IN (SELECT unnest($2::uuid[]))
                 ORDER BY album.release_date DESC NULLS LAST,album.year DESC NULLS LAST,album.id
                 LIMIT $3 OFFSET $4",
             ),
@@ -209,7 +212,7 @@ impl MusicAlbumShelf {
                 "SELECT album.id FROM entities album
                 JOIN entities artist ON artist.id=album.parent_id AND artist.available
                 WHERE album.library_id=ANY($1) AND album.kind='album' AND album.available
-                  AND album.id<>ALL($2)
+                  AND album.id NOT IN (SELECT unnest($2::uuid[]))
                 ORDER BY album.added_at DESC,album.id DESC
                 LIMIT $3 OFFSET $4",
             ),
@@ -489,14 +492,14 @@ impl Page {
                 .find(|row| row.0 == "artist")
                 .map_or(0, |row| row.1);
             let (recent, top) = tokio::try_join!(
-                super::home::recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW),
+                super::home::newest_artists(pool, libs, f.copies.hidden(), MUSIC_PREVIEW),
                 top_genre(pool, libs, f.copies.hidden()),
             )?;
             genre = top;
-            let sidebar = sidebar_artists(pool, user, libs, &recent.1).await?;
+            let sidebar = sidebar_artists(pool, user, libs, &recent).await?;
             self.put("sidebar_artists", sidebar);
             let row = self
-                .music_artists(pool, user, libs, f, artists, recent.1)
+                .music_artists(pool, user, libs, f, artists, recent)
                 .await?;
             (artists > 0).then_some(row)
         } else {
@@ -582,8 +585,8 @@ impl Page {
             let recent = if outline {
                 Vec::new()
             } else {
-                let (_, recent) =
-                    super::home::recent_artists(pool, libs, f.copies.hidden(), 0, MUSIC_PREVIEW)
+                let recent =
+                    super::home::newest_artists(pool, libs, f.copies.hidden(), MUSIC_PREVIEW)
                         .await?;
                 let sidebar = sidebar_artists(pool, user, libs, &recent).await?;
                 self.put("sidebar_artists", sidebar);

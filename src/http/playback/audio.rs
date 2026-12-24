@@ -200,7 +200,7 @@ impl Sequence {
              JOIN music_tracks t ON t.id=i.id
              LEFT JOIN entity_progress p ON p.account_id=a.account_id AND p.entity_id=i.id
              WHERE root.id=ANY($1) AND a.account_id=$2 AND root.kind='album' AND root.available
-               AND i.id<>ALL($3) AND i.available AND i.kind='track' AND EXISTS (
+               AND i.id NOT IN (SELECT unnest($3::uuid[])) AND i.available AND i.kind='track' AND EXISTS (
                  SELECT FROM entity_files link JOIN library_files f ON f.id=link.file_id
                  JOIN library_paths path ON path.id=f.library_path_id AND path.library_id=i.library_id
                  WHERE link.entity_id=i.id AND f.class='primary' AND f.status='ok')

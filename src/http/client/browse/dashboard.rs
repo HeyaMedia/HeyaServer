@@ -689,7 +689,7 @@ impl Page {
                 "recent" | "audiobooks" => (
                     sqlx::query_scalar(
                         "SELECT count(*) FROM entities WHERE available AND library_id=ANY($1) AND kind=ANY($2)
-                         AND id<>ALL($3)",
+                         AND id NOT IN (SELECT unnest($3::uuid[]))",
                     )
                     .bind(libs)
                     .bind(roots)

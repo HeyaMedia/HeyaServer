@@ -127,9 +127,9 @@ pub(super) async fn facets(
     );
     let (copies, shown) = f.copies.pairs();
     sql.push_bind(libs)
-        .push(") AND b.id<>ALL(")
+        .push(") AND b.id NOT IN (SELECT unnest(")
         .push_bind(f.copies.hidden())
-        .push(") AND b.id<>ALL(")
+        .push(")) AND b.id<>ALL(")
         .push_bind(shunned)
         .push(
             ") AND EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
