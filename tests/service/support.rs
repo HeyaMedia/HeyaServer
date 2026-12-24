@@ -282,6 +282,20 @@ impl<'a> Api<'a> {
         response
     }
 
+    /// The status and the whole answer, to compare one refusal with another.
+    pub async fn answer(&self, method: reqwest::Method, path: &str) -> (u16, Vec<u8>) {
+        let response = self
+            .service
+            .client
+            .request(method, self.running.url(path))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.bytes().await.unwrap().to_vec())
+    }
+
     pub async fn range(&self, path: &str, bytes: &str) -> Vec<u8> {
         let response = self
             .service

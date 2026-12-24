@@ -746,3 +746,261 @@ async fn an_age_limit_holds_while_playing() {
     drop(socket);
     server.stop().await;
 }
+
+/// The same request for a closed ID and for one that does not exist.
+async fn as_unknown(
+    api: &Api<'_>,
+    method: Method,
+    path: &str,
+    closed: &str,
+    wrong: &mut Vec<String>,
+) {
+    let unknown = path.replace(closed, &Uuid::new_v4().to_string());
+    let (got, expected) = (
+        api.answer(method.clone(), path).await,
+        api.answer(method.clone(), &unknown).await,
+    );
+    if got != expected {
+        wrong.push(format!(
+            "{method} {path}: {} {} and for no such ID {} {}",
+            got.0,
+            String::from_utf8_lossy(&got.1),
+            expected.0,
+            String::from_utf8_lossy(&expected.1)
+        ));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, and FFmpeg"]
+async fn a_closed_title_is_as_one_that_does_not_exist() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let data = tempfile::tempdir().unwrap();
+    let mut service = Service::new(url);
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let limited = service.create_account("limited", false).await;
+    let free = service.create_account("free", false).await;
+    let folder = tempfile::tempdir().unwrap();
+    let sample = folder.path().join("sample.mp4");
+    media(&sample).await;
+    let (films, shows) = (folder.path().join("films"), folder.path().join("shows"));
+    for file in [
+        films.join("Young (2000)/Young (2000).mp4"),
+        films.join("Grown (2001)/Grown (2001).mp4"),
+        shows.join("Adults/Season 01/Adults S01E01.mp4"),
+        shows.join("Kids/Season 01/Kids S01E01.mp4"),
+    ] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::copy(&sample, file).unwrap();
+    }
+    fs::write(
+        films.join("Grown (2001)/Grown (2001).en.srt"),
+        "1\n00:00:00,000 --> 00:00:02,000\nHello\n",
+    )
+    .unwrap();
+    for (name, kind, path) in [("films", "movies", &films), ("shows", "tv", &shows)] {
+        service
+            .cli(&["library", "add", name, kind, path.to_str().unwrap()])
+            .await;
+        service.cli(&["library", "scan", name]).await;
+        service.cli(&["user", "grant", "limited", name]).await;
+        service.cli(&["user", "grant", "free", name]).await;
+    }
+    let entity = async |title: &str, kind: &str| -> Uuid {
+        sqlx::query_scalar("SELECT id FROM entities WHERE title=$1 AND kind=$2")
+            .bind(title)
+            .bind(kind)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let young = entity("Young", "movie").await;
+    let grown = entity("Grown", "movie").await;
+    let adults = entity("Adults", "series").await;
+    let kids = entity("Kids", "series").await;
+    for (id, age) in [(young, 7_i16), (kids, 7), (grown, 17), (adults, 17)] {
+        sqlx::query(
+            "WITH RECURSIVE tree AS (
+                SELECT id FROM entities WHERE id=$1
+                UNION ALL SELECT e.id FROM entities e JOIN tree t ON e.parent_id=t.id
+             ) UPDATE entities SET min_age=$2 WHERE id IN (SELECT id FROM tree)",
+        )
+        .bind(id)
+        .bind(age)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    // Both shows miss the second episode.
+    let day = |days: i64| (chrono::Utc::now() + chrono::Duration::days(days)).date_naive();
+    for (n, show) in [(1, adults), (2, kids)] {
+        let key = format!("{n:032x}");
+        let folder = data.path().join("metadata").join(&key[30..]);
+        fs::create_dir_all(&folder).unwrap();
+        let file = fs::File::create(folder.join(format!("{key}.json.gz"))).unwrap();
+        let mut archive = GzEncoder::new(file, Compression::fast());
+        let document = json!({
+            "record": {"detail": {"data": {"seasons": 1, "broadcast": {
+                "previous": {"date": day(-4), "season": 1, "number": 2, "title": "Gone"}
+            }}}},
+            "season_lists": [{"number": 1, "episodes": [
+                {"number": 1, "date": day(-11), "title": "First", "id": null},
+                {"number": 2, "date": day(-4), "title": "Gone", "id": null}
+            ]}]
+        });
+        archive.write_all(document.to_string().as_bytes()).unwrap();
+        archive.finish().unwrap();
+        sqlx::query(
+            "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,document_key,language)
+             VALUES($1,'ready',$2,$3,'en-US')
+             ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
+               provider_entity_key=excluded.provider_entity_key,document_key=excluded.document_key",
+        )
+        .bind(show)
+        .bind(Uuid::from_u128(0xf000 + n))
+        .bind(&key)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let person = Uuid::from_u128(0xa2);
+    sqlx::query("INSERT INTO people(id,name) VALUES($1,'Closed Person')")
+        .bind(person)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO credits(entity_id,person_id,role) VALUES($1,$2,'cast')")
+        .bind(grown)
+        .bind(person)
+        .execute(&db)
+        .await
+        .unwrap();
+    let shows_library: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='shows'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let file: Uuid = sqlx::query_scalar("SELECT file_id FROM entity_files WHERE entity_id=$1")
+        .bind(grown)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let limited = Api::login(&service, &server, &limited).await;
+    let free = Api::login(&service, &server, &free).await;
+    let account = text(&limited.get("/v1/sessions/current").await["id"]).to_owned();
+
+    // Both watched the closed film before the limit, and hold its addresses.
+    for (api, name) in [(&limited, "limited"), (&free, "free")] {
+        let body = json!({"position":2000,"unit":"ms"});
+        api.send_status(
+            Method::PUT,
+            &format!("/v1/items/{grown}/progress"),
+            Some(&body),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO play_events(account_id,entity_id,started_at,last_at,played_ms,completed)
+             SELECT id,$1,now(),now(),60000,true FROM accounts WHERE username=$2",
+        )
+        .bind(grown)
+        .bind(name)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let play = json!({"item":grown,"intent":"start",
+        "profile":{"preset":"native","hdr":false,"hls":true}});
+    let playing = limited
+        .request(Method::POST, "/v1/play", Some(&play), 201)
+        .await;
+    let session = text(&playing["playback"]["id"]).to_owned();
+    let stream = text(&playing["playback"]["url"]).to_owned();
+    let ticket = stream.split_once("ticket=").expect("a ticket").1.to_owned();
+    assert_eq!(limited.answer(Method::GET, &stream).await.0, 200);
+
+    let limit = json!({"age":{"max_age":12,"show_unrated":false}});
+    owner
+        .request(
+            Method::PATCH,
+            &format!("/v1/admin/users/{account}"),
+            Some(&limit),
+            204,
+        )
+        .await;
+
+    // History, person search and the library's missing list, each with a
+    // closed title that the account without a limit gets.
+    let lists = [
+        ("/v1/profile/plays".to_owned(), grown),
+        ("/v1/browse?view=search&q=Closed".to_owned(), person),
+        (format!("/v1/libraries/{shows_library}/missing"), adults),
+    ];
+    for (path, closed) in &lists {
+        let all = free.get(path).await.to_string();
+        assert!(
+            all.contains(&closed.to_string()),
+            "{path} without a limit: {all}"
+        );
+        let own = limited.get(path).await.to_string();
+        assert!(
+            !own.contains(&closed.to_string()),
+            "{path} names a closed one: {own}"
+        );
+    }
+    let own = limited.get(&lists[2].0).await.to_string();
+    assert!(own.contains(&kids.to_string()), "the open show: {own}");
+    // The listening history holds no films or episodes for anybody.
+    for api in [&limited, &free] {
+        let history = api.get("/v1/profile/history").await;
+        assert_eq!(history["entries"], json!([]));
+    }
+
+    // Every direct address answers as for an ID that does not exist.
+    let mut wrong = Vec::new();
+    let item = grown.to_string();
+    for path in [
+        format!("/v1/items/{item}"),
+        format!("/v1/browse?view=detail&id={item}"),
+        format!("/v1/items/{item}/artwork/poster"),
+        format!("/v1/items/{item}/artwork/poster/palette"),
+        format!("/v1/items/{item}/backdrops"),
+        format!("/v1/items/{item}/subtitles"),
+        format!("/v1/items/{item}/subtitles?file={file}"),
+        format!("/v1/items/{item}/chapters"),
+    ] {
+        as_unknown(&limited, Method::GET, &path, &item, &mut wrong).await;
+    }
+    let address = file.to_string();
+    for (method, path) in [
+        (Method::POST, format!("/v1/files/{address}/ticket")),
+        (Method::GET, format!("/v1/files/{address}/content")),
+        (
+            Method::GET,
+            format!("/v1/files/{address}/content?ticket={ticket}"),
+        ),
+        (Method::GET, format!("/v1/files/{address}/artwork")),
+        (Method::GET, format!("/v1/files/{address}/preview?at_ms=0")),
+    ] {
+        as_unknown(&limited, method, &path, &address, &mut wrong).await;
+    }
+    // The stream and its subtitles, asked for with the address from before.
+    for path in [
+        format!("/v1/playback/{session}"),
+        format!("/v1/playback/{session}/index.m3u8?ticket={ticket}"),
+        format!("/v1/playback/{session}/stream.mp4?ticket={ticket}"),
+        format!("/v1/playback/{session}/subtitles.vtt?ticket={ticket}"),
+        format!("/v1/playback/{session}/subtitles.json?ticket={ticket}"),
+    ] {
+        as_unknown(&limited, Method::GET, &path, &session, &mut wrong).await;
+    }
+    let gone = limited.answer(Method::GET, &stream).await.0;
+    assert_eq!(gone, 404, "the stream from before the limit");
+    assert_eq!(wrong, Vec::<String>::new());
+    server.stop().await;
+}
