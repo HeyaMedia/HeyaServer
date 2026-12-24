@@ -25,7 +25,11 @@ use axum::{
 };
 use sqlx::PgPool;
 
-use super::{ApiError, apps::Switch, sign_in::Peer};
+use super::{
+    ApiError,
+    apps::{self, Switch},
+    sign_in::Peer,
+};
 use answer::{Answer, Form, Node, Refusal};
 use params::Params;
 use session::Caller;
@@ -56,6 +60,7 @@ async fn gate(State(pool): State<PgPool>, peer: Peer, request: Request, next: Ne
     let call = call.strip_suffix(".view").unwrap_or(&call).to_owned();
     let mut params = Params::read(request.uri().query().unwrap_or_default());
     let headers = request.headers().clone();
+    let gzip = apps::reads_gzip(&headers);
     // The answer to a form that cannot be read still has the form that was asked for.
     let result = match read_form(request).await {
         Ok(form) => {
@@ -78,7 +83,7 @@ async fn gate(State(pool): State<PgPool>, peer: Peer, request: Request, next: Ne
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    response
+    apps::compress(gzip, response).await
 }
 
 /// Apps may send the values as a form, which keeps them out of the address.

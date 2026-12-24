@@ -18,6 +18,25 @@ Each app has its own password, which ends after 365 days.
 Choose **Remove** for the app in Heya to end its access at once.
 The password opens music only. It does not open Heya, films or the settings.
 
+## Large libraries
+
+Some apps copy the names of all songs, albums and artists at the first start. Music files are not part of this copy.
+Amperfy, substreamer, Supersonic and Tempus can copy page by page. According to its documentation, Symfonium does so too.
+DSub, Tempo and Ultrasonic copy nothing and ask as you browse.
+
+With 374,000 songs on 85,000 albums, a script needed about 5 minutes for this copy next to the server.
+It read about 80 MB, because Heya compresses long lists for apps that can read that. Without compression it was 445 MB.
+Over the internet, expect 5 to 10 minutes on a line with 5 to 20 Mbit/s. This is calculated, not measured.
+An app that asks for each album by itself sends 85,000 requests. Over the internet that can take hours.
+
+An app can take much longer, because it also has to store what it reads. No phone app was measured yet.
+
+For the first start with a large library:
+
+- Use Wi-Fi, connect the phone to power and keep the app open.
+- Let the app load covers when you open an album, if it has that setting. In this example all covers together are 1 to 2 GB.
+- To copy less, choose a single library in the app, if it offers this.
+
 ## What works
 
 - Browse artists, albums, genres and folders, and search

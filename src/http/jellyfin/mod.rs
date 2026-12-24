@@ -30,7 +30,10 @@ use axum::{
 };
 use sqlx::PgPool;
 
-use super::{ApiError, Web, apps::Switch};
+use super::{
+    ApiError, Web,
+    apps::{self, Switch},
+};
 use answer::Refusal;
 
 pub(super) const SWITCH: Switch = Switch {
@@ -235,6 +238,7 @@ async fn gate(State(gate): State<Gate>, mut request: Request, next: Next) -> Res
         };
     };
     *request.uri_mut() = uri;
+    let gzip = apps::reads_gzip(request.headers());
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers
@@ -244,7 +248,7 @@ async fn gate(State(gate): State<Gate>, mut request: Request, next: Next) -> Res
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    response
+    apps::compress(gzip, response).await
 }
 
 /// The address in lower case when it can be one of an app. A browser that opens
