@@ -106,7 +106,7 @@ async fn music(
             .iter()
             .map(|row| text(&row["id"]))
             .collect::<Vec<_>>(),
-        ["albums"]
+        ["albums", "artists"]
     );
     assert_eq!(home["totals"]["artist"], 1);
     assert_eq!(sections[0]["total"], 1);
@@ -119,18 +119,19 @@ async fn music(
     let revision = patch(api, "preferences", "0", json!({"homeRows":[{"id":"albums","shown":true},{"id":"summary","shown":true},{"id":"retired","shown":true}]})).await;
     let updated = page(remote, "?view=home").await;
     assert_ne!(updated["revision"]["content"], home["revision"]["content"]);
+    // A saved order from before a row existed gets the row next to its neighbor.
     assert_eq!(
         rows(&updated["home"]["sections"])
             .iter()
             .map(|row| text(&row["id"]))
             .collect::<Vec<_>>(),
-        ["albums"]
+        ["albums", "artists"]
     );
     let revision = patch(
         api,
         "preferences",
         text(&revision["revision"]),
-        json!({"homeRows":[{"id":"albums","shown":false}]}),
+        json!({"homeRows":[{"id":"albums","shown":false},{"id":"artists","shown":false}]}),
     )
     .await;
     assert_eq!(
@@ -154,9 +155,13 @@ async fn music(
         );
     }
     let found = page(api, &format!("?view=search&q=song%20{count:07}")).await;
-    assert_eq!(rows(&found["shelves"]["track"]).len(), 1);
-    assert_eq!(rows(&found["items"]).len(), 3);
+    // A long word also finds its close spellings, after the song named.
     let track = text(&found["shelves"]["track"][0]).to_owned();
+    let title = rows(&found["items"])
+        .iter()
+        .find(|item| item["id"] == track.as_str())
+        .map(|item| text(&item["title"]).to_owned());
+    assert_eq!(title, Some(format!("Song {count:07}")));
     let songs = page(api, "?view=search&q=song").await;
     assert_eq!(rows(&songs["search"]["sections"]).len(), 1);
     let section = &songs["search"]["sections"][0];
