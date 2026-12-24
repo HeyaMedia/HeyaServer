@@ -582,7 +582,12 @@ async fn whole(
     let albums = state.whole.update(scope, rows, |album| album.artist);
     let open: Vec<Uuid> = albums
         .chunk_by(|a, b| a.artist == b.artist)
-        .filter(|entry| !state.is_settled(Check::Whole, entry[0].artist, entry_stamp(entry)))
+        // An entry with an album that is still being matched comes back when
+        // that changes.
+        .filter(|entry| {
+            entry.iter().all(|album| album.record.is_some())
+                && !state.is_settled(Check::Whole, entry[0].artist, entry_stamp(entry))
+        })
         .map(|entry| entry[0].artist)
         .collect();
     state.whole.keep(pool, WHOLE, &open).await?;

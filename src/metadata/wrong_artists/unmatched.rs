@@ -102,7 +102,13 @@ pub(super) async fn pass(
     let albums = state.unmatched.update(scope, rows, |album| album.artist);
     let open: Vec<Uuid> = albums
         .chunk_by(|a, b| a.artist == b.artist)
-        .filter(|entry| !state.is_settled(Check::Unmatched, entry[0].artist, entry_stamp(entry)))
+        // Without a record, or with an album that is still being matched, an
+        // entry comes back when that changes.
+        .filter(|entry| {
+            entry.iter().any(|item| item.record.is_some())
+                && !entry.iter().any(|item| item.album && item.waiting)
+                && !state.is_settled(Check::Unmatched, entry[0].artist, entry_stamp(entry))
+        })
         .map(|entry| entry[0].artist)
         .collect();
     state.unmatched.keep(pool, "kept_unmatched", &open).await?;
