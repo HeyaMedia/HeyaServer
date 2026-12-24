@@ -75,6 +75,7 @@ async fn join_all(conn: &mut PgConnection, saved: &Path) -> Result<()> {
                 });
         }
     }
+    let mut joined = 0;
     for ((library, record, _), mut entries) in groups {
         // A match made by hand joins only another made by hand.
         if entries.len() < 2 || entries.iter().any(|e| e.by_hand != entries[0].by_hand) {
@@ -86,17 +87,24 @@ async fn join_all(conn: &mut PgConnection, saved: &Path) -> Result<()> {
         let gone: Vec<Uuid> = entries[1..].iter().map(|e| e.id).collect();
         // One artist that cannot be joined now does not hold back the others.
         match join(conn, library, &record, keep, &gone, saved).await {
-            Ok(true) => tracing::info!(
-                name = %entries[0].title,
-                kept = %keep,
-                joined = ?gone,
-                "joined artist entries of one record"
-            ),
+            Ok(true) => {
+                joined += 1;
+                tracing::info!(
+                    name = %entries[0].title,
+                    kept = %keep,
+                    joined = ?gone,
+                    "joined artist entries of one record"
+                );
+            }
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!(%error, kept = %keep, "could not join artist entries");
             }
         }
+    }
+    // So many at once is unusual and worth a look.
+    if joined > 20 {
+        tracing::warn!(joined, "joined many artist entries in one pass");
     }
     Ok(())
 }
@@ -157,6 +165,12 @@ async fn join(
              'details',(SELECT jsonb_agg(to_jsonb(d)) FROM entities_details d WHERE entity_id=ANY($1)),
              'edits',(SELECT jsonb_agg(to_jsonb(o)) FROM entity_overrides o WHERE entity_id=ANY($1)),
              'credits',(SELECT jsonb_agg(to_jsonb(c)) FROM music_credits c WHERE artist_id=ANY($2)),
+             'person_credits',(SELECT jsonb_agg(to_jsonb(c)) FROM music_person_credits c
+                 WHERE artist_id=ANY($2)),
+             'contributors',(SELECT jsonb_agg(to_jsonb(c)) FROM music_contributors c
+                 WHERE artist_id=ANY($2)),
+             'role_people',(SELECT jsonb_agg(to_jsonb(c)) FROM music_role_people c
+                 WHERE artist_id=ANY($2)),
              'albums',(SELECT jsonb_agg(jsonb_build_object('album',id,'artist',parent_id))
                  FROM entities WHERE parent_id=ANY($1)),
              'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM entity_progress p WHERE entity_id=ANY($1)),
