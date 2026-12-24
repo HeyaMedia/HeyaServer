@@ -69,6 +69,55 @@ pub(crate) fn keeps_an_administrator(administrators: &[Uuid], leaving: Uuid) -> 
     !administrators.contains(&leaving) || administrators.len() > 1
 }
 
+/// Held until the transaction ends by whatever creates a library or changes
+/// which libraries an account takes, so that an account set to all libraries
+/// cannot miss one made at the same moment. Take it before any account row.
+pub(crate) async fn lock_library_grants(conn: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('heya.library_grants',0))")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Give a new library to every account that takes all of them. Call it in the
+/// transaction that creates the library.
+pub(crate) async fn grant_new_library(conn: &mut PgConnection, library: Uuid) -> sqlx::Result<()> {
+    lock_library_grants(conn).await?;
+    sqlx::query(
+        "INSERT INTO library_access(account_id,library_id)
+         SELECT id,$1 FROM accounts WHERE all_libraries ON CONFLICT DO NOTHING",
+    )
+    .bind(library)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Set whether an account takes all libraries, also later ones. Setting it
+/// grants the current ones; clearing it keeps the grants. The caller holds
+/// [`lock_library_grants`].
+pub(crate) async fn set_all_libraries(
+    conn: &mut PgConnection,
+    account: Uuid,
+    all: bool,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE accounts SET all_libraries=$2 WHERE id=$1")
+        .bind(account)
+        .bind(all)
+        .execute(&mut *conn)
+        .await?;
+    if all {
+        sqlx::query(
+            "INSERT INTO library_access(account_id,library_id)
+             SELECT $1,id FROM libraries WHERE removed_at IS NULL ON CONFLICT DO NOTHING",
+        )
+        .bind(account)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

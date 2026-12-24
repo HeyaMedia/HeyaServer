@@ -12,6 +12,7 @@ mod parse;
 pub(crate) mod probe;
 pub(crate) mod progress;
 mod scan;
+pub(crate) use scan::{Confirmation, HeldFile, confirm as confirm_held, held as held_files};
 pub(crate) mod short_songs;
 pub(crate) use catalog::{
     Credited, absolute_only, alike, arrange, artist_key, is_joint, pieces, place_episodes,
@@ -347,6 +348,7 @@ pub(crate) async fn create(
     for path in paths {
         volume::paths::add(conn, id, path).await?;
     }
+    crate::rights::grant_new_library(conn, id).await?;
     Ok(id)
 }
 

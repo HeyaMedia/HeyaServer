@@ -53,6 +53,8 @@ struct User {
     admin: bool,
     enabled: bool,
     library_ids: Vec<Uuid>,
+    /// The account gets every library, also the ones added later.
+    all_libraries: bool,
     sessions: i64,
     /// Time played in the last 30 days, without pauses and seeks.
     played_ms_30d: i64,
@@ -60,7 +62,7 @@ struct User {
 }
 
 async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
-    Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,
+    Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,all_libraries,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
         (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
         (SELECT coalesce(sum(played_ms),0)::bigint FROM play_events WHERE account_id=a.id AND started_at>now()-interval '30 days') played_ms_30d,
@@ -123,7 +125,11 @@ struct Change {
     enabled: Option<bool>,
     admin: Option<bool>,
     /// Replace the complete set of library grants. Omit to keep existing grants.
+    /// A list ends `all_libraries`.
     library_ids: Option<Vec<Uuid>>,
+    /// Grant every library, also the ones added later. `false` keeps the
+    /// libraries the account has now. Do not send `true` with a list.
+    all_libraries: Option<bool>,
     /// Resetting the password revokes all current sessions.
     password: Option<String>,
 }
@@ -137,11 +143,20 @@ async fn change(
     if id == actor.0.user && (input.enabled == Some(false) || input.admin == Some(false)) {
         return Err(conflict("cannot_remove_own_admin_access"));
     }
+    if input.all_libraries == Some(true) && input.library_ids.is_some() {
+        return Err(invalid());
+    }
     let hash = match input.password {
         Some(p) => Some(password_hash(p).await?),
         None => None,
     };
     let mut tx = pool.begin().await?;
+    let all = input
+        .all_libraries
+        .or(input.library_ids.as_ref().map(|_| false));
+    if all.is_some() {
+        crate::rights::lock_library_grants(&mut tx).await?;
+    }
     check_actor(&mut tx, &actor).await?;
     let current: bool = sqlx::query_scalar("SELECT is_admin FROM accounts WHERE id=$1 FOR UPDATE")
         .bind(id)
@@ -162,6 +177,12 @@ async fn change(
         || input.admin.is_some_and(|admin| admin != current)
     {
         crate::account::revoke(&mut *tx, crate::account::Revoke::All(id)).await?;
+    }
+    if let Some(all) = all {
+        crate::rights::set_all_libraries(&mut tx, id, all).await?;
+        if input.library_ids.is_none() {
+            audit(&mut tx, &actor, "user.grants", id).await?;
+        }
     }
     if let Some(grants) = input.library_ids {
         sqlx::query("DELETE FROM library_access WHERE account_id=$1 AND NOT(library_id=ANY($2))")

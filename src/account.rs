@@ -29,7 +29,8 @@ pub enum Command {
     },
     /// Allow read and playback access to one library.
     Grant { name: String, library: String },
-    /// Remove access immediately, including outstanding file tickets.
+    /// Remove access immediately, including outstanding file tickets. The
+    /// account stops getting new libraries by itself.
     Revoke { name: String, library: String },
     /// Disable sign-in and revoke all sessions and API tokens.
     Disable { name: String },
@@ -227,6 +228,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             ref name,
             ref library,
         } => {
+            crate::rights::lock_library_grants(&mut tx).await?;
             let (user, library): (Uuid, Uuid) = sqlx::query_as(
                 "SELECT a.id,l.id FROM accounts a, libraries l
                  WHERE a.username=$1 AND l.name=$2 AND l.removed_at IS NULL
@@ -244,6 +246,8 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                     .execute(&mut *tx)
                     .await?;
             } else {
+                // Taking one library away ends "all libraries".
+                crate::rights::set_all_libraries(&mut tx, user, false).await?;
                 sqlx::query("DELETE FROM library_access WHERE account_id=$1 AND library_id=$2")
                     .bind(user)
                     .bind(library)
