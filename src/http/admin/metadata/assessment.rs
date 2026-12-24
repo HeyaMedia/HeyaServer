@@ -103,6 +103,7 @@ pub(super) async fn shared_conflicts(
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "WITH shared AS MATERIALIZED (
             SELECT file_id FROM entity_files WHERE library_id=$1
+              AND EXISTS (SELECT FROM libraries WHERE id=$1 AND kind IN ('tv','anime'))
             GROUP BY file_id HAVING count(*) BETWEEN 2 AND 16
          ) SELECT DISTINCT e.id,e.display_title FROM shared s
            JOIN entity_files l ON l.file_id=s.file_id AND l.library_id=$1

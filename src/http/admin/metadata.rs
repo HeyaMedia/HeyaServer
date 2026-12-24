@@ -8,6 +8,7 @@ mod files;
 mod grouping;
 mod numbering;
 mod review;
+mod waiting;
 
 use super::*;
 use crate::metadata::{
@@ -218,6 +219,7 @@ struct ReviewRow {
     /// The title, year and numbers that the names and tags gave.
     #[sqlx(skip)]
     parsed: crate::library::assigned::Parsed,
+    /// Why the item waits, in plain words to show to a person.
     #[sqlx(skip)]
     reason_text: String,
     /// Filled while the item waits for a selection.
@@ -256,6 +258,7 @@ const CATALOG: &str = r#"
                m.lookup_request_key, m.review_choice_key, m.season_order, m.evidence_fingerprint,
                m.dismissed_fingerprint, m.refreshed_at, m.document_key
         FROM entities e JOIN libraries l ON l.id = e.library_id AND l.removed_at IS NULL
+            AND ($1::uuid IS NULL OR l.id = $1)
         LEFT JOIN libraries_config cfg ON cfg.library_id = l.id AND cfg.library_path_id IS NULL
             AND cfg.key = 'metadata_lookups'
         LEFT JOIN entity_metadata m ON m.entity_id = e.id
@@ -311,6 +314,26 @@ const REVIEW_QUEUE: &str = r#",
     FROM review_facts r
     )"#;
 
+// The items that can wait for anything: `review_queue` calls every other item
+// matched. Keep the condition as in the index `entity_metadata_open`.
+const REVIEW_OPEN: &str = r#",
+    open AS MATERIALIZED (
+        SELECT m.entity_id AS id FROM entity_metadata m
+        WHERE NOT (m.match_state = 'ready' AND m.last_error IS NULL
+                   AND m.dismissed_fingerprint IS NULL)
+        UNION SELECT e.id FROM entities e
+        WHERE e.library_id = $1 AND e.available
+          AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id = e.id)
+        UNION SELECT link.entity_id FROM library_files f
+        JOIN entity_files link ON link.file_id = f.id
+        WHERE f.library_id = $1 AND f.status <> 'missing'
+          AND f.last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
+        UNION SELECT unnest($4::uuid[])
+    ), selected AS (
+        SELECT q.*, q.id = ANY($4::uuid[]) AS part_conflict FROM catalog q
+        WHERE $3::text IS NULL AND q.id IN (SELECT id FROM open)
+    )"#;
+
 const DUPLICATE_KEYS: &str = r#",
     duplicate_keys AS MATERIALIZED (
         SELECT kind, lower(title) AS title, year, parent_id
@@ -346,7 +369,8 @@ async fn review_page(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-    let scope = match filter.scope.as_deref().unwrap_or("attention") {
+    let name = filter.scope.as_deref().unwrap_or("attention");
+    let scope = match name {
         "attention" => "q.status IN ('pending','retryable','blocked')",
         "all" => "true",
         "pending" => "q.status='pending'",
@@ -381,6 +405,11 @@ async fn review_page(
            OR q.parent_id IN (SELECT p.id FROM entities p JOIN names n ON p.parent_id=n.id
                               WHERE p.library_id=$1 AND p.available)
     )"#;
+    // A search finds few items, and these scopes also hold matched ones.
+    let open = search.is_none()
+        && item.is_none()
+        && !matches!(name, "all" | "matched" | "duplicates" | "seasons");
+    let selected = if open { REVIEW_OPEN } else { selected };
     // OFFSET 0 computes each status once. Folded into the counts, every
     // filter would hash every row again. The page stays folded, so it can stop
     // after the rows it shows.
@@ -399,6 +428,14 @@ async fn review_page(
         .fetch_all(&mut *tx)
         .await?;
     let mut counts = ReviewCounts::default();
+    if open {
+        let items: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM entities WHERE library_id=$1 AND available")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        counts.matched = items - tallies.iter().map(|tally| tally.count).sum::<i64>();
+    }
     for tally in tallies {
         let status = match tally.status.as_str() {
             "pending" => &mut counts.pending,
@@ -500,6 +537,7 @@ async fn review_page(
     tx.commit().await?;
 
     review::describe(&pool, &mut rows).await?;
+    waiting::explain(&pool, &mut rows).await?;
     Ok(Json(ReviewPage { counts, rows }))
 }
 

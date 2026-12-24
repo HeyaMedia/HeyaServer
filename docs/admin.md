@@ -664,6 +664,9 @@ Each row that waits for a selection has a `group`:
 | `none` | No candidates |
 | `unread` | The server has not read the candidates yet |
 
+`reason_text` says in plain words why the item waits, for example that its matched album lists no song of this length. Show it to the person as it is.
+The first entry of `candidates` is the best one, and its `why` lists what agrees and what doesn't.
+
 `counts.kinds` counts the rows of the scope and group by kind. `counts.groups` counts the rows of the scope and kind by group. `counts.total` follows the scope, kind and group.
 The server sorts waiting items in the background, only while matching leaves the metadata service free places. It never accepts an item by itself.
 
