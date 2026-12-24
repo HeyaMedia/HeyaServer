@@ -1185,9 +1185,10 @@ pub(super) async fn subtitle(path: &MediaInput, stream: u32) -> Result<Vec<u8>> 
     let budget = Duration::from_secs(30 * 60);
     let mut command = input(Path::new("ffmpeg"), path, 0, None, None, false);
     command.args(["-map", &format!("0:{stream}"), "-f", "webvtt", "pipe:1"]);
-    probe::output_with_timeout(command, MAX_VTT, budget)
-        .await?
-        .filter(|data| data.starts_with(b"WEBVTT"))
+    let text = probe::output_with_timeout(command, MAX_VTT, budget).await?;
+    path.reached()?;
+    ensure!(path.unbroken(), "the file broke off");
+    text.filter(|data| data.starts_with(b"WEBVTT"))
         .context("subtitle conversion failed")
 }
 

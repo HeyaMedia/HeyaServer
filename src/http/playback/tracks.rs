@@ -855,7 +855,7 @@ pub(super) async fn vtt(
         return external(pool, account, file, selection, true).await;
     }
     let track = plan.subtitle.ok_or_else(hidden)?;
-    let bytes = inside(file, stamp, track, input).await?;
+    let bytes = text(file, stamp, track, input).await?;
     Ok(bytes.to_vec())
 }
 
@@ -924,10 +924,30 @@ fn shared(
     new
 }
 
-/// A text track inside a file, as WebVTT. FFmpeg reads the whole file for it,
+/// A text track inside a file, as WebVTT. The finished text stays on disk beside
+/// the styled subtitles, because it can take minutes to read. The caller checks
+/// that the file is still this version.
+pub(super) async fn text(
+    file: Uuid,
+    stamp: &str,
+    track: u32,
+    input: MediaInput,
+) -> Result<axum::body::Bytes> {
+    if let Some(bytes) = styled::text(file, stamp, track).await {
+        return Ok(bytes.into());
+    }
+    let bytes = inside(file, stamp, track, input).await?;
+    // A track without lines is not kept.
+    if bytes.windows(3).any(|part| part == b"-->") {
+        styled::keep_text(file, stamp, track, bytes.to_vec()).await;
+    }
+    Ok(bytes)
+}
+
+/// The text read from the file. FFmpeg reads the whole file for it,
 /// which takes long over a network. Requests that come together share one run,
 /// and it has places of its own, so that no player waits for it.
-pub(super) async fn inside(
+async fn inside(
     file: Uuid,
     stamp: &str,
     track: u32,

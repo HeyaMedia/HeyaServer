@@ -68,6 +68,19 @@ for track, line in zip(inner, (b"Line 6", b"Styled 6")):
     expect(f"{line.decode()} from inside", (status, data[:6], line in data, headers["Content-Type"]),
            (200, b"WEBVTT", True, "text/vtt; charset=utf-8"))
     expect("not as it is", ask(track["DeliveryUrl"].replace(".vtt", ".srt"))[0], 501)
+# The finished text stays on disk for this version of the file, and only for it.
+kept = sorted(pathlib.Path(os.environ["HEYA_TEST_DATA"], "styled-subtitles").glob("*/*.vtt"))
+expect("one text for each track", len(kept), len(inner))
+for text in kept:
+    text.write_bytes(b"WEBVTT\n\nfrom disk")
+stored = inner[0]["DeliveryUrl"]
+expect("the second time from disk", ask(stored)[1], b"WEBVTT\n\nfrom disk")
+video = "(SELECT file_id FROM file_streams WHERE source='sidecar' AND codec='subrip')"
+stamp = sql(BOX, f"SELECT content_stamp FROM library_files WHERE id={video}")
+sql(BOX, f"UPDATE library_files SET content_stamp='another' WHERE id={video}")
+status, data, _ = ask(stored)
+expect("not for a file that changed", (status == 200, b"from disk" in data), (False, False))
+sql(BOX, f"UPDATE library_files SET content_stamp='{stamp}' WHERE id={video}")
 vtt = info("vtt", "ass")[1][0]["DeliveryUrl"]
 status, data, headers = ask(vtt)
 expect("as WebVTT", (status, data[:6], b"Line 6" in data, headers["Content-Type"]),
@@ -118,5 +131,6 @@ expect("above the limits", (ask(own)[0], ask(own, token)[0]), (404, 404))
 sql(BOX, "UPDATE accounts SET max_video_height=NULL,may_convert_video=true")
 sql(BOX, "DELETE FROM library_access")
 expect("without the library", (ask(own)[0], ask(own, token)[0]), (404, 404))
+expect("the text on disk without the library", ask(stored)[0], 404)
 print(f"failed: {len(failed)}")
 raise SystemExit(bool(failed))

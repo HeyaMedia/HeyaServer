@@ -83,7 +83,7 @@ def main():
                 time.sleep(0.25)
             if not address:
                 raise SystemExit("Heya did not start:\n" + (folder / "log").read_text()[-2000:])
-            result = subprocess.run(sys.argv[4:], env={
+            result = subprocess.run(sys.argv[4:], env={"HEYA_TEST_DATA": str(folder / "data"),
                 **os.environ, "JELLYFIN_URL": f"http://{address[0]}", "JELLYFIN_USER": user,
                 "JELLYFIN_PASSWORD": password, "HEYA_TEST_DATABASE": box,
                 "HEYA_TEST_LOG": str(folder / "log")}).returncode

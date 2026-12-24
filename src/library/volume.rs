@@ -820,6 +820,12 @@ impl MediaInput {
             _ => Ok(()),
         }
     }
+
+    /// Whether every read of a program succeeded. FFmpeg can end without an error
+    /// after a file broke off, so its answer may be only a part.
+    pub(crate) fn unbroken(&self) -> bool {
+        !matches!(self, Self::Url(lease) if lease.failed())
+    }
 }
 
 impl AsRef<OsStr> for MediaInput {
@@ -978,6 +984,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), 206);
         assert_eq!(response.bytes().await.unwrap(), data[10..20]);
+        assert!(input.unbroken());
+        let later = file.input().await.unwrap();
         let parts: Vec<_> = file
             .stream(5, (1 << 20) + 100)
             .await
@@ -992,6 +1000,10 @@ mod tests {
         let gone = reqwest::get(&url).await.unwrap();
         assert_eq!(gone.status(), 404);
         std::fs::write(root.join("a.mkv"), b"changed").unwrap();
+        // Not an outage, but FFmpeg may have seen only the first part.
+        let url = AsRef::<OsStr>::as_ref(&later).to_str().unwrap().to_owned();
+        assert_eq!(reqwest::get(&url).await.unwrap().status(), 404);
+        assert!(later.reached().is_ok() && !later.unbroken());
         assert!(matches!(
             volume.checked(path, &stamp).await,
             Err(Error::Changed)

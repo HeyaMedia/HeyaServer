@@ -48,6 +48,8 @@ struct Grant {
     stamp: String,
     /// The storage went away while something read the file.
     lost: AtomicBool,
+    /// Any read failed, so a program may have seen only a part.
+    failed: AtomicBool,
 }
 
 impl Drop for Grant {
@@ -72,6 +74,10 @@ impl Lease {
 
     pub(super) fn lost(&self) -> bool {
         self.grant.lost.load(Relaxed)
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.grant.failed.load(Relaxed)
     }
 }
 
@@ -109,6 +115,7 @@ pub(super) async fn lease(volume: Volume, path: PathBuf, stamp: String) -> Resul
         path,
         stamp,
         lost: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
     });
     let mut grants = server.grants.lock().unwrap();
     grants.retain(|_, grant| grant.strong_count() > 0);
@@ -137,11 +144,14 @@ async fn serve(
     };
     let file = match grant.volume.handy(&grant.path, &grant.stamp).await {
         Ok(file) => file,
-        Err(Error::Unreachable(_)) => {
-            grant.lost.store(true, Relaxed);
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        Err(error) => {
+            grant.failed.store(true, Relaxed);
+            if matches!(error, Error::Unreachable(_)) {
+                grant.lost.store(true, Relaxed);
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            return StatusCode::NOT_FOUND.into_response();
         }
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
     let size = file.size();
     let mut response = Response::builder().header(header::ACCEPT_RANGES, "bytes");
@@ -162,13 +172,17 @@ async fn serve(
         None => (0, size),
     };
     let Ok(stream) = file.cached_stream(start, len).await else {
+        grant.failed.store(true, Relaxed);
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Hold the slot and the grant until the transfer ends.
     let body = stream.map(move |chunk| {
         let _ = &slot;
-        if chunk.as_ref().is_err_and(|error| outage(error.kind())) {
-            grant.lost.store(true, Relaxed);
+        if let Err(error) = &chunk {
+            grant.failed.store(true, Relaxed);
+            if outage(error.kind()) {
+                grant.lost.store(true, Relaxed);
+            }
         }
         chunk
     });

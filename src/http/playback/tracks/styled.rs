@@ -197,6 +197,15 @@ fn inspector(program: &str, input: &MediaInput) -> Command {
     command
 }
 
+/// FFmpeg can end without an error after the file broke off. What it wrote by
+/// then is only a part and must not stay on disk.
+fn whole(input: &MediaInput) -> Result<()> {
+    if input.unbroken() {
+        return Ok(());
+    }
+    Err(ApiError::unavailable("the file broke off"))
+}
+
 async fn extract(input: &MediaInput, stream: u32) -> Result<Vec<u8>> {
     let mut command = inspector("ffmpeg", input);
     command.args(["-nostdin", "-i"]).arg(input).args([
@@ -208,16 +217,33 @@ async fn extract(input: &MediaInput, stream: u32) -> Result<Vec<u8>> {
         "ass",
         "pipe:1",
     ]);
-    probe::output_with_timeout(command, MAX_ASS, EXTRACT)
+    let text = probe::output_with_timeout(command, MAX_ASS, EXTRACT)
         .await
-        .map_err(ApiError::unavailable)?
-        .filter(|data| !data.is_empty())
+        .map_err(ApiError::unavailable)?;
+    whole(input)?;
+    text.filter(|data| !data.is_empty())
         .ok_or_else(|| bad("unsupported_subtitle"))
 }
 
 fn folder(live: &Live) -> PathBuf {
-    let key = format!("{}:{}", live.file_id, live.file.stamp);
+    place(live.file_id, &live.file.stamp)
+}
+
+/// What was read from this version of a file. A new version has its own folder.
+fn place(file: Uuid, stamp: &str) -> PathBuf {
+    let key = format!("{file}:{stamp}");
     crate::storage::dir("styled-subtitles").join(hex::encode(crate::account::digest(&key)))
+}
+
+/// The finished text of a track, when it was read before.
+pub(super) async fn text(file: Uuid, stamp: &str, track: u32) -> Option<Vec<u8>> {
+    let path = place(file, stamp).join(format!("{track}.vtt"));
+    tokio::fs::read(path).await.ok()
+}
+
+pub(super) async fn keep_text(file: Uuid, stamp: &str, track: u32, bytes: Vec<u8>) {
+    let folder = place(file, stamp);
+    keep(&folder, folder.join(format!("{track}.vtt")), bytes).await;
 }
 
 /// A failed cache write only costs the next request another extraction.
@@ -371,6 +397,7 @@ async fn attachments(pool: PgPool, live: Arc<Live>) -> Result<Vec<Attachment>> {
             .map_err(ApiError::unavailable)?
             .map_err(ApiError::unavailable)?;
     }
+    whole(&input)?;
     files::open(&pool, &live.file).await?;
     let mut fonts = Vec::new();
     for (font, size) in wanted {
