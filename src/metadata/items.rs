@@ -574,7 +574,9 @@ const LISTS: usize = 1024;
 
 /// An album, the document it is matched to and its tagged release.
 type ListKey = (Uuid, String, Option<String>);
-type List = std::sync::Arc<Vec<heya_metadata_client::api::Link>>;
+/// The tracks of an album's editions, one list each and all in one.
+type List = std::sync::Arc<(Vec<Links>, Links)>;
+type Links = Vec<heya_metadata_client::api::Link>;
 
 /// Track lists of matched albums.
 #[derive(Default)]
@@ -593,7 +595,7 @@ impl TrackLists {
     /// that they are read again.
     fn prune(&self) {
         if let Ok(mut map) = self.0.lock() {
-            map.retain(|_, (read, links)| !links.is_empty() && read.elapsed() < LIST_AGE);
+            map.retain(|_, (read, links)| !links.1.is_empty() && read.elapsed() < LIST_AGE);
             if map.len() > LISTS {
                 map.clear();
             }
@@ -657,8 +659,11 @@ impl TrackLists {
         let links = match known {
             Some(links) => links,
             None => {
-                let read = hierarchy::track_list(client, &document, release.as_deref()).await;
-                let links = std::sync::Arc::new(read.unwrap_or_default().concat());
+                let read =
+                    hierarchy::track_list(pool, client, album, &document, release.as_deref()).await;
+                let editions = read.unwrap_or_default();
+                let all = editions.concat();
+                let links = std::sync::Arc::new((editions, all));
                 if let Ok(mut map) = self.0.lock() {
                     map.insert(key, (std::time::Instant::now(), links.clone()));
                 }
@@ -666,9 +671,9 @@ impl TrackLists {
             }
         };
         if ids.contains_key("musicbrainz") {
-            return Ok(hierarchy::listed_recording(ids, &links));
+            return Ok(hierarchy::listed_recording(ids, &links.1));
         }
-        listed::unasked(pool, song, &links).await
+        listed::unasked(pool, song, &links.1, &links.0).await
     }
 }
 

@@ -7,7 +7,7 @@ mod resolve;
 mod sequence;
 
 use super::{
-    Tx, documents, evidence, snapshots,
+    Tx, documents, evidence, listed, snapshots,
     writer::{NFO_ORDINAL, PROVIDER_ORDINAL, drop_superseded_nfo},
 };
 use anyhow::{Result, bail};
@@ -643,13 +643,15 @@ pub(super) async fn prepare(
     })
 }
 
-/// Editions of a release group whose track lists are read for one album.
+/// Editions of a release group that songs are compared with.
 const LISTED_EDITIONS: usize = 8;
 
 /// The tracks of the record an album is matched to. For a release group they
-/// are those of the tagged edition, or of the first few editions, one list each.
+/// are those of the tagged edition, or of the few editions that fit the album's files best, one list each.
 pub(super) async fn track_list(
+    pool: &PgPool,
     client: &Client,
+    album_id: Uuid,
     document: &str,
     tagged_release: Option<&str>,
 ) -> Result<Vec<Vec<Link>>> {
@@ -682,23 +684,35 @@ pub(super) async fn track_list(
     match album.record.detail {
         Detail::Release(_) => Ok(vec![tracks(album.record.id).await?]),
         Detail::ReleaseGroup(_) => {
-            let editions: BTreeSet<Uuid> = read(album.record.id, "release")
-                .await?
-                .into_iter()
-                .filter(|link| {
-                    link.target.as_ref().is_some_and(|t| {
-                        t.kind == "release"
-                            && tagged_release
-                                .is_none_or(|id| t.scheme == "musicbrainz" && t.value == id)
+            let releases = read(album.record.id, "release").await?;
+            let editions = |tagged: Option<&str>| -> BTreeSet<Uuid> {
+                releases
+                    .iter()
+                    .filter(|link| {
+                        link.target.as_ref().is_some_and(|t| {
+                            t.kind == "release"
+                                && tagged
+                                    .is_none_or(|id| t.scheme == "musicbrainz" && t.value == id)
+                        })
                     })
-                })
-                .filter_map(|link| link.entity_id)
-                .collect();
-            let mut listed = Vec::new();
-            for id in editions.into_iter().take(LISTED_EDITIONS) {
-                listed.push(tracks(id).await?);
+                    .filter_map(|link| link.entity_id)
+                    .collect()
+            };
+            // A tag can name an edition that the record does not have.
+            let mut wanted = editions(tagged_release);
+            if wanted.is_empty() {
+                wanted = editions(None);
             }
-            Ok(listed)
+            let mut lists = Vec::new();
+            for id in wanted {
+                lists.push(tracks(id).await?);
+            }
+            if lists.len() > LISTED_EDITIONS {
+                let songs = listed::songs(pool, album_id).await?;
+                lists.sort_by_cached_key(|list| std::cmp::Reverse(listed::agreement(&songs, list)));
+                lists.truncate(LISTED_EDITIONS);
+            }
+            Ok(lists)
         }
         _ => Ok(Vec::new()),
     }

@@ -112,7 +112,7 @@ async fn album_list<'a>(
         .await?;
         let links = match row {
             Some((document, release)) => {
-                hierarchy::track_list(client, &document, release.as_deref())
+                hierarchy::track_list(pool, client, album, &document, release.as_deref())
                     .await?
                     .concat()
             }
