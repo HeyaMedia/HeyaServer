@@ -118,9 +118,18 @@ pub(super) async fn facets(
     // Start from the measured files. They can be few among all songs.
     let (copies, shown) = f.copies.pairs();
     let mut sql = QueryBuilder::new(
-        "WITH files AS MATERIALIZED (
-            SELECT coalesce(c.shown,s.entity_id) AS id,s.file_id FROM entity_files s
-            JOIN library_files f ON f.id=s.file_id AND f.status='ok'
+        "WITH files AS MATERIALIZED (SELECT coalesce(c.shown,s.entity_id) AS id,",
+    );
+    // A tag is read once and carried along. The index on it holds the value.
+    sql.push(if tempo {
+        "d.value FROM entity_files s
+            JOIN library_files_details d ON d.file_id=s.file_id AND d.key='probe_music_tag_bpm'
+                AND d.ordinal=0 AND octet_length(d.value)<=64"
+    } else {
+        "s.file_id FROM entity_files s"
+    })
+    .push(
+        " JOIN library_files f ON f.id=s.file_id AND f.status='ok'
             JOIN entities e ON e.id=s.entity_id AND e.kind='track' AND e.available
                 AND e.library_id=ANY(",
     );
@@ -129,18 +138,17 @@ pub(super) async fn facets(
         .push_bind(copies)
         .push("::uuid[],")
         .push_bind(shown)
-        .push("::uuid[]) c(copy,shown) ON c.copy=s.entity_id WHERE s.file_id IN (");
-    if tempo {
+        .push("::uuid[]) c(copy,shown) ON c.copy=s.entity_id WHERE ");
+    if !tempo {
         sql.push(
-            "SELECT file_id FROM library_files_details
-                WHERE key='probe_music_tag_bpm' AND ordinal=0",
-        );
-    } else {
-        sql.push("SELECT file_id FROM sonic_analysis WHERE tags IS NOT NULL AND model_version=")
-            .push_bind(VERSION);
+            "s.file_id IN (SELECT file_id FROM sonic_analysis
+                WHERE tags IS NOT NULL AND model_version=",
+        )
+        .push_bind(VERSION)
+        .push(") AND ");
     }
     sql.push(
-        ") AND coalesce(c.shown,s.entity_id) NOT IN (SELECT entity_id FROM (
+        "coalesce(c.shown,s.entity_id) NOT IN (SELECT entity_id FROM (
                 SELECT m.entity_id FROM lists l JOIN list_items m ON m.list_id=l.id
                 WHERE l.type='disliked' AND l.account_id=",
     )
@@ -150,10 +158,9 @@ pub(super) async fn facets(
     .push("::uuid[])) unwanted WHERE entity_id IS NOT NULL)), found AS MATERIALIZED (");
     let mut values = Vec::new();
     if tempo {
-        sql.push("SELECT files.id,").push(BPM).push(
-            " AS value FROM files JOIN library_files_details d ON d.file_id=files.file_id
-                    AND d.key='probe_music_tag_bpm' AND d.ordinal=0",
-        );
+        sql.push("SELECT d.id,")
+            .push(BPM)
+            .push(" AS value FROM files d");
         let (mut from, mut to) = (Vec::new(), Vec::new());
         for &(low, high, label) in TEMPOS {
             values.push((format!("{low}-{high}"), label));
@@ -204,10 +211,18 @@ pub(super) async fn facets(
     }
     // An empty ID carries the number of measured songs.
     sql.push(" SELECT id,count FROM counted UNION ALL SELECT '',count FROM measured");
+    let mut tx = pool.begin().await?;
+    if tempo {
+        // Hundreds of thousands of files have tags. Read each table once.
+        sqlx::query("SET LOCAL enable_nestloop = off")
+            .execute(&mut *tx)
+            .await?;
+    }
     let (rows, totals): (Vec<(String, i64)>, _) = tokio::try_join!(
-        sql.build_query_as().fetch_all(pool),
+        sql.build_query_as().fetch_all(&mut *tx),
         catalog_totals(pool, libs, &f.copies)
     )?;
+    tx.commit().await?;
     let songs = totals.iter().find(|(kind, _)| kind == "track");
     let count = |wanted: &str| {
         rows.iter()
