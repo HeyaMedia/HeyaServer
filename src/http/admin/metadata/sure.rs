@@ -18,7 +18,7 @@ use super::{cache, grouping::unattended_client, review, settles::settles, undo, 
 use crate::metadata::{checks, sure_album::on_release};
 
 /// The undo of everything that was accepted here.
-const BATCH: Uuid = Uuid::from_u128(0x01a2_b000_0000_7000_8000_0000_5afe_0001);
+pub(super) const BATCH: Uuid = Uuid::from_u128(0x01a2_b000_0000_7000_8000_0000_5afe_0001);
 /// What was compared, with the files and the suggestion it was compared for.
 const JOB: &str = "album_sure:2";
 /// What an earlier form of the rule accepted is held against the present one.
@@ -173,6 +173,68 @@ async fn pass(pool: &PgPool, later: &mut HashMap<Uuid, Instant>) -> anyhow::Resu
         checks::save(pool, JOB, &[(*id, state)], KEEP).await?;
     }
     Ok(true)
+}
+
+/// Add the accepted record and the time to the rows of the accepted list.
+pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()> {
+    let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+    let accepted: Vec<(Uuid, crate::Timestamp, String, i64, Option<i32>)> = sqlx::query_as(
+        "SELECT u.root_id,u.accepted_at,u.choice_key,
+                (SELECT count(*) FROM entities t
+                 WHERE t.parent_id=u.root_id AND t.kind='track' AND t.available),
+                (SELECT x.record_songs FROM album_editions x
+                 WHERE x.album_id=u.root_id AND x.record_songs IS NOT NULL)
+         FROM metadata_undo u
+         WHERE u.batch_id=$1 AND u.entity_id=u.root_id AND u.root_id=ANY($2)
+           AND u.undone_at IS NULL",
+    )
+    .bind(BATCH)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let record = |choice: &str| choice.strip_prefix("select:").and_then(|c| c.parse().ok());
+    let keys: Vec<_> = accepted
+        .iter()
+        .filter_map(|(_, _, choice, ..)| record(choice).map(cache::Key::Record))
+        .collect();
+    for key in &keys {
+        cache::want(pool, key.clone());
+    }
+    cache::wait(&keys, Instant::now() + Duration::from_millis(600)).await;
+    for row in rows {
+        let Some((_, at, choice, here, there)) = accepted.iter().find(|found| found.0 == row.id)
+        else {
+            continue;
+        };
+        row.accepted_at = Some(*at);
+        let Some(id) = record(choice) else {
+            continue;
+        };
+        let Some(details) = cache::record(id).flatten() else {
+            row.candidates_pending = cache::record(id).is_none();
+            continue;
+        };
+        row.candidates = vec![review::Candidate {
+            choice: id,
+            provider_id: Some(id),
+            kind: "release_group".into(),
+            title: details.title.clone(),
+            year: details.year,
+            artist: (!details.artists.is_empty()).then(|| details.artists.join(", ")),
+            note: details.note.clone(),
+            poster: details.poster.clone(),
+            runtime_minutes: None,
+            songs_here: Some(*here),
+            songs_there: there.or(details.songs),
+            songs_there_to: None,
+            year_here: row.year,
+            year_there: details.year,
+            sure: true,
+            why: Vec::new(),
+            details_pending: false,
+        }];
+    }
+    Ok(())
 }
 
 /// The releases of the record, or the record itself, each with its year.

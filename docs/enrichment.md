@@ -284,6 +284,8 @@ The server has no age limits for accounts.
 
 In **Match review**, search the current list by title, series, artist or local item ID. The `q` parameter on `GET /v1/admin/libraries/{id}/review` filters the list before pagination. Use **Conflicting evidence** to find disagreements, including embedded titles in files with several episodes.
 
+The server accepts some albums by itself. `accepted=automatic` on the same route lists those that were not taken back, newest first, with `accepted_at`, the accepted record and `batch`. Send `batch` to `POST /v1/admin/libraries/{id}/review/undo` to take rows back.
+
 Open **Review** to compare titles, provider IDs and local evidence. `GET /v1/admin/metadata/{id}/match` returns confidence, reasons and the item that needs review. A conflict can mean that the sidecar is wrong. Verify the file before replacing a match.
 
 Use **Search catalog** to find saved records of the same kind. `GET /v1/admin/metadata/{id}/matches?q=...` restricts episode and season results to the same series. Check the episode number and any warning that another item already uses the record. Select a result or enter a catalog ID. Choose **Request new match** to submit the decision.

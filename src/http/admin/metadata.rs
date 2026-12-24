@@ -185,6 +185,9 @@ struct ReviewFilter {
     /// `not_found` for items that no provider knows. Without a group, the
     /// `attention` and `ambiguous` scopes hold neither.
     group: Option<String>,
+    /// `automatic`: only the albums that the server accepted by itself and
+    /// that were not taken back, newest first. `scope` is then ignored.
+    accepted: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
@@ -295,12 +298,17 @@ struct ReviewRow {
     /// The candidates are still being read. Ask again.
     #[sqlx(skip)]
     candidates_pending: bool,
+    /// When the server accepted it, in the `accepted=automatic` list.
+    #[sqlx(skip)]
+    accepted_at: Option<crate::Timestamp>,
 }
 
 #[derive(Serialize, JsonSchema)]
 struct ReviewPage {
     counts: ReviewCounts,
     rows: Vec<ReviewRow>,
+    /// With `accepted`, send this to the library's undo to take rows back.
+    batch: Option<Uuid>,
 }
 
 // Shared projection for both admin metadata lists. A row that only carries a
@@ -447,7 +455,15 @@ async fn review_page(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-    let name = filter.scope.as_deref().unwrap_or("attention");
+    let accepted = match filter.accepted.as_deref() {
+        None => None,
+        Some("automatic") => Some(sure::BATCH),
+        Some(_) => return Err(invalid()),
+    };
+    let name = match accepted {
+        Some(_) => "all",
+        None => filter.scope.as_deref().unwrap_or("attention"),
+    };
     let scope = match name {
         "attention" => "q.status IN ('pending','retryable','blocked')",
         "all" => "true",
@@ -478,16 +494,32 @@ async fn review_page(
           AND (strpos(lower(title),lower($3))>0 OR strpos(lower(display_title),lower($3))>0)
     ), selected AS (
         SELECT q.*, q.id=ANY($4::uuid[]) AS part_conflict FROM catalog q
-        WHERE $3::text IS NULL OR q.id IN (SELECT id FROM names)
+        WHERE ($3::text IS NULL OR q.id IN (SELECT id FROM names)
            OR q.parent_id IN (SELECT id FROM names)
            OR q.parent_id IN (SELECT p.id FROM entities p JOIN names n ON p.parent_id=n.id
-                              WHERE p.library_id=$1 AND p.available)
-    )"#;
+                              WHERE p.library_id=$1 AND p.available))
+    "#;
+    // The batch is a constant of the server, so it can be part of the text.
+    let (only, order) = match accepted {
+        Some(batch) => {
+            let kept = format!(
+                "FROM metadata_undo u WHERE u.batch_id='{batch}' AND u.entity_id=u.root_id
+                 AND u.undone_at IS NULL"
+            );
+            (
+                format!("AND q.id IN (SELECT u.root_id {kept})"),
+                format!("(SELECT u.accepted_at {kept} AND u.root_id=q.id) DESC, q.id"),
+            )
+        }
+        None => (String::new(), "q.id".to_owned()),
+    };
+    let searched = format!("{selected}{only})");
     // A search finds few items, and these scopes also hold matched ones.
     let open = search.is_none()
         && item.is_none()
+        && accepted.is_none()
         && !matches!(name, "all" | "matched" | "duplicates" | "seasons");
-    let selected = if open { REVIEW_OPEN } else { selected };
+    let selected = if open { REVIEW_OPEN } else { &searched };
     // OFFSET 0 computes each status once. Folded into the counts, every
     // filter would hash every row again. The page stays folded, so it can stop
     // after the rows it shows.
@@ -594,7 +626,7 @@ async fn review_page(
             SELECT * FROM review_buckets q WHERE ({scope})
                 AND ($7::text IS NULL OR q.local_kind = $7)
                 AND ($8::text IS NULL OR true) AND ({of_group})
-            ORDER BY id LIMIT $5 OFFSET $6
+            ORDER BY {order} LIMIT $5 OFFSET $6
         ), duplicate_rows AS (
             SELECT q.id AS item, d.title, d.year, d.id,
                    row_number() OVER (PARTITION BY q.id ORDER BY d.id) AS position
@@ -650,7 +682,7 @@ async fn review_page(
                 WHERE entity_id = q.id AND ordinal < 10000 AND key IN ('tmdb', 'imdb', 'tvdb',
                     'tvmaze', 'anidb', 'musicbrainz', 'musicbrainz_release', 'apple', 'isbn', 'openlibrary', 'asin')
                 ORDER BY key, ordinal) d
-        ) ids ON true ORDER BY q.id"#
+        ) ids ON true ORDER BY {order}"#
     );
     let mut rows = sqlx::query_as::<_, ReviewRow>(sqlx::AssertSqlSafe(page))
         .bind(id)
@@ -667,7 +699,14 @@ async fn review_page(
 
     review::describe(&pool, &mut rows).await?;
     waiting::explain(&pool, &mut rows).await?;
-    Ok(Json(ReviewPage { counts, rows }))
+    if accepted.is_some() {
+        sure::describe(&pool, &mut rows).await?;
+    }
+    Ok(Json(ReviewPage {
+        counts,
+        rows,
+        batch: accepted,
+    }))
 }
 
 #[derive(Deserialize, JsonSchema)]
