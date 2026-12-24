@@ -12,6 +12,7 @@ use super::{
     media::{self, MediaSource},
     params::Params,
     session::Caller,
+    subtitles,
 };
 
 #[derive(Serialize)]
@@ -23,7 +24,7 @@ struct PlaybackInfo {
 }
 
 /// The files that the app can open. Heya gives them as they are, so what the
-/// app says about its own abilities changes nothing.
+/// app says about its own abilities changes only the format of subtitles.
 pub(super) async fn info(
     caller: Caller,
     State(pool): State<PgPool>,
@@ -42,6 +43,10 @@ pub(super) async fn info(
     let wanted = said.get("mediasourceid");
     if let Some(file) = media::chosen(&pool, &caller, item, wanted).await? {
         sources.retain(|source| source.file == file);
+    }
+    let profile = Params::nested(&body, "deviceprofile");
+    for source in &mut sources {
+        subtitles::place(item, source, &profile);
     }
     let playable = !sources.is_empty();
     json(&PlaybackInfo {

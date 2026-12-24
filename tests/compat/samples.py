@@ -29,9 +29,9 @@ Format: Name, Fontname, Fontsize, PrimaryColour, Alignment, Encoding
 Style: Default,Arial,48,&H0000FFFF,8,1
 
 [Events]
-Format: Layer, Start, End, Style, Text
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """ + "".join(
-    f"Dialogue: 0,0:00:{n * 10:02}.00,0:00:{n * 10 + 5:02}.00,Default,{{\\i1}}Styled {n + 1}\n"
+    f"Dialogue: 0,0:00:{n * 10:02}.00,0:00:{n * 10 + 5:02}.00,Default,,0,0,0,,{{\\i1}}Styled {n + 1}\n"
     for n in range(6)
 )
 
@@ -85,6 +85,7 @@ def build(root):
            "colormatrix=bt2020nc:max-cll=1000,400:master-display="
            "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)",
            f"{name}.mkv")
+    write(name.parent / f"{name.name}.en.ass", ASS)
 
     show = root / "shows/Test Signals (2019)"
     write(show / "tvshow.nfo", """<?xml version="1.0" encoding="UTF-8"?>

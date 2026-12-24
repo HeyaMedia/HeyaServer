@@ -63,6 +63,18 @@ impl Params {
         ))
     }
 
+    /// One part of a JSON body with values of its own, or null.
+    pub(super) fn nested(body: &[u8], name: &str) -> Value {
+        let Ok(Value::Object(fields)) = serde_json::from_slice(body) else {
+            return Value::Null;
+        };
+        let mut fields = fields.into_iter();
+        fields
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+            .unwrap_or_default()
+    }
+
     /// These values, and those of `other` for names that are not here.
     pub(super) fn or(mut self, other: Self) -> Self {
         self.0.extend(other.0);

@@ -844,41 +844,84 @@ pub(super) async fn vtt(
         return Err(hidden());
     }
     if let Some(selection) = &plan.external_subtitle {
-        static READERS: Semaphore = Semaphore::const_new(4);
-        let _slot = READERS
-            .try_acquire()
-            .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
-        if let Some(bytes) = downloads::delivery(pool, account, file, selection).await? {
-            return Ok(bytes);
-        }
-        let row = checked_sidecar(pool, account, file, selection).await?;
-        let codec = sidecar_codec(&row.file.path).ok_or_else(hidden)?;
-        let reader = files::open(pool, &row.file).await?;
-        let len = reader.size();
-        if !(1..=render::MAX_SIDECAR).contains(&len) {
-            return Err(bad("unsupported_subtitle"));
-        }
-        let mut bytes = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            reader.take(render::MAX_SIDECAR + 1).read_to_end(&mut bytes),
-        )
-        .await
-        .map_err(ApiError::unavailable)?
-        .map_err(ApiError::unavailable)?;
-        if bytes.len() as u64 != len {
-            return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
-        }
-        let vtt = render::sidecar_subtitle(&bytes, codec)
-            .await
-            .map_err(ApiError::unavailable)?;
-        files::open(pool, &row.file).await?;
-        checked_sidecar(pool, account, file, selection).await?;
-        return Ok(vtt);
+        return external(pool, account, file, selection, true).await;
     }
     render::subtitle(input, plan.subtitle.ok_or_else(hidden)?)
         .await
         .map_err(ApiError::unavailable)
+}
+
+/// A subtitle that is a file of its own, as WebVTT or as it is. A download is
+/// always WebVTT.
+async fn external(
+    pool: &PgPool,
+    account: Uuid,
+    file: Uuid,
+    selection: &ExternalSubtitle,
+    as_vtt: bool,
+) -> Result<Vec<u8>> {
+    static READERS: Semaphore = Semaphore::const_new(4);
+    let _slot = READERS
+        .try_acquire()
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
+    if let Some(bytes) = downloads::delivery(pool, account, file, selection).await? {
+        return Ok(bytes);
+    }
+    let row = checked_sidecar(pool, account, file, selection).await?;
+    let codec = sidecar_codec(&row.file.path).ok_or_else(hidden)?;
+    let reader = files::open(pool, &row.file).await?;
+    let len = reader.size();
+    if !(1..=render::MAX_SIDECAR).contains(&len) {
+        return Err(bad("unsupported_subtitle"));
+    }
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        reader.take(render::MAX_SIDECAR + 1).read_to_end(&mut bytes),
+    )
+    .await
+    .map_err(ApiError::unavailable)?
+    .map_err(ApiError::unavailable)?;
+    if bytes.len() as u64 != len {
+        return Err(ApiError::new(StatusCode::CONFLICT, "rescan_required"));
+    }
+    if as_vtt {
+        bytes = render::sidecar_subtitle(&bytes, codec)
+            .await
+            .map_err(ApiError::unavailable)?;
+    }
+    files::open(pool, &row.file).await?;
+    checked_sidecar(pool, account, file, selection).await?;
+    Ok(bytes)
+}
+
+/// The same for a player without a session of Heya's own. `track` is the
+/// subtitle's row among the tracks of the file.
+pub(super) async fn stored(
+    pool: &PgPool,
+    account: Uuid,
+    file: Uuid,
+    track: Uuid,
+    as_vtt: bool,
+) -> Result<Vec<u8>> {
+    // The version that is there now. The reader checks that it stays so.
+    let revision = sqlx::query_scalar(
+        "SELECT coalesce(s.content_stamp,f.content_stamp) FROM file_streams c
+         JOIN library_files f ON f.id=c.file_id
+         LEFT JOIN library_files s ON c.source='sidecar' AND s.library_path_id=f.library_path_id
+           AND s.path=c.external_path
+         WHERE c.id=$1 AND c.file_id=$2 AND c.kind='subtitle' AND c.source<>'embedded'",
+    )
+    .bind(track)
+    .bind(file)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(hidden)?;
+    let selection = ExternalSubtitle {
+        file_id: track,
+        revision,
+    };
+    external(pool, account, file, &selection, as_vtt).await
 }
 
 #[cfg(test)]

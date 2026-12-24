@@ -63,6 +63,8 @@ impl From<ApiError> for Refusal {
             StatusCode::UNAUTHORIZED => Self::SignedOut,
             StatusCode::FORBIDDEN => Self::Forbidden,
             StatusCode::NOT_FOUND => Self::Missing,
+            // Too much at once. The app can ask again.
+            StatusCode::TOO_MANY_REQUESTS => Self::Unavailable,
             status if status.is_client_error() => Self::Invalid("request"),
             _ => Self::Unavailable,
         }

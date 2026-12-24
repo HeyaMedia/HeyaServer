@@ -26,8 +26,9 @@ use crate::{http::files, rights};
 /// A file of a title that the request may open. A player shows either a token,
 /// or the ID that its app got for the file.
 pub(super) struct Opened {
-    caller: Caller,
-    file: Uuid,
+    pub(super) caller: Caller,
+    pub(super) title: Uuid,
+    pub(super) file: Uuid,
 }
 
 impl FromRequestParts<PgPool> for Opened {
@@ -37,7 +38,11 @@ impl FromRequestParts<PgPool> for Opened {
             .await
             .map_err(|_| Refusal::Invalid("itemId"))?;
         let params = Params::read(parts.uri.query().unwrap_or_default());
-        let source = params.get("mediasourceid");
+        // The address of a subtitle has the file in its path.
+        let source = match names.get("source") {
+            Some(source) => Some(source.as_str()),
+            None => params.get("mediasourceid"),
+        };
         // A token that is no longer valid is never replaced by the ID.
         if says_token(parts) {
             let caller = Caller::from_request_parts(parts, pool).await?;
@@ -47,7 +52,11 @@ impl FromRequestParts<PgPool> for Opened {
                 Some(file) => file,
                 None => media::best(pool, &caller, title).await?,
             };
-            return Ok(Self { caller, file });
+            return Ok(Self {
+                caller,
+                title,
+                file,
+            });
         }
         let source = source.and_then(|text| Uuid::parse_str(text).ok());
         let (Ok(title), Some(source)) = (named(&names, "item"), source) else {
@@ -55,7 +64,11 @@ impl FromRequestParts<PgPool> for Opened {
         };
         let (caller, file) = address::open(pool, title, source).await?;
         caller.is(params.id("userid")?)?;
-        Ok(Self { caller, file })
+        Ok(Self {
+            caller,
+            title,
+            file,
+        })
     }
 }
 

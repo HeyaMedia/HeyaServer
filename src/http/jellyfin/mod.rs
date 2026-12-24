@@ -15,6 +15,7 @@ mod playback;
 mod server;
 mod session;
 mod stream;
+mod subtitles;
 
 use axum::{
     Router,
@@ -126,6 +127,14 @@ fn routes() -> Router<PgPool> {
         )
         .route("/items/{item}/download", get(stream::download))
         .route("/videos/{item}/{name}", get(stream::stream))
+        .route(
+            "/videos/{item}/{source}/subtitles/{index}/{name}",
+            get(subtitles::read),
+        )
+        .route(
+            "/videos/{item}/{source}/subtitles/{index}/{start}/{name}",
+            get(subtitles::read),
+        )
         .route("/items/{item}/images/{kind}", get(images::read))
         .route("/items/{item}/images/{kind}/{index}", get(images::read))
         .route("/shows/nextup", get(lists::next_up))

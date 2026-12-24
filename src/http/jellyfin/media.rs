@@ -62,8 +62,11 @@ pub(super) struct MediaSource {
 pub(super) struct MediaStream {
     #[serde(rename = "Type")]
     kind: &'static str,
-    index: usize,
-    codec: Option<String>,
+    /// The row of a subtitle that is a file of its own.
+    #[serde(skip)]
+    pub stored: Option<Uuid>,
+    pub index: usize,
+    pub codec: Option<String>,
     language: Option<String>,
     title: Option<String>,
     display_title: String,
@@ -100,9 +103,18 @@ pub(super) struct MediaStream {
     is_text_subtitle_stream: bool,
     supports_external_stream: bool,
     path: Option<String>,
+    pub delivery_method: Option<&'static str>,
+    pub delivery_url: Option<String>,
+    pub is_external_url: Option<bool>,
 }
 
 impl MediaSource {
+    pub(super) fn subtitles(&mut self) -> impl Iterator<Item = &mut MediaStream> {
+        self.media_streams
+            .iter_mut()
+            .filter(|stream| stream.kind == "Subtitle")
+    }
+
     pub(super) fn has_subtitles(&self) -> bool {
         self.media_streams.iter().any(|s| s.kind == "Subtitle")
     }
@@ -139,6 +151,7 @@ struct FileRow {
 
 #[derive(sqlx::FromRow)]
 struct External {
+    id: Uuid,
     file_id: Uuid,
     codec: Option<String>,
     language: Option<String>,
@@ -176,7 +189,7 @@ pub(super) async fn sources(
     })?;
     let mut external: HashMap<Uuid, Vec<External>> = HashMap::new();
     for row in sqlx::query_as::<_, External>(
-        "SELECT file_id,codec,language,title,is_forced,hearing_impaired,external_path
+        "SELECT id,file_id,codec,language,title,is_forced,hearing_impaired,external_path
          FROM file_streams WHERE file_id=ANY($1) AND source<>'embedded' AND kind='subtitle'
          ORDER BY file_id,external_path,stream_index",
     )
@@ -510,6 +523,7 @@ fn subtitle_file(row: External, folder: &str) -> MediaStream {
     ];
     MediaStream {
         kind: "Subtitle",
+        stored: Some(row.id),
         display_title: words.into_iter().flatten().collect::<Vec<_>>().join(" - "),
         time_base: "1/1000",
         video_range: "Unknown",

@@ -762,6 +762,17 @@ pub(super) fn active() -> u32 {
     live::active()
 }
 
+/// A subtitle file of a video, for the apps of a compatible API.
+pub(super) async fn subtitle_file(
+    pool: &PgPool,
+    account: Uuid,
+    file: Uuid,
+    track: Uuid,
+    as_vtt: bool,
+) -> Result<Vec<u8>> {
+    tracks::stored(pool, account, file, track, as_vtt).await
+}
+
 pub(super) fn record_direct_bytes(id: Uuid, bytes: i64) {
     if let Some(runtime) = live::get(id) {
         runtime.record(|stats| stats.delivered_bytes = stats.delivered_bytes.saturating_add(bytes));
