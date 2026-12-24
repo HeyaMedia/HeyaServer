@@ -368,7 +368,7 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 | `loudnessTarget` | Number, -23 to -11 LUFS |
 | `crossfeed` | Boolean |
 | `subtitleSize` | `Small`, `Medium`, `Large` |
-| `subtitleFormat` | `any`, `text`, `styled`, `image` |
+| `subtitleFormat` | `any`, or `text`, `styled` and `image` in order of preference, separated by commas |
 | `subtitleStyle` | `None`, `Outline`, `Box` |
 | `paperName` | `dark`, `light`, `sepia` |
 | `typeface` | `serif`, `sans` |

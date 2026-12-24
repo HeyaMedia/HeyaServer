@@ -29,6 +29,7 @@ pub(crate) enum ValueKind {
     Text,
     PreferenceText(usize),
     Choice(&'static [&'static str]),
+    SubtitleOrder,
     MusicTag,
     Bool,
     Integer,
@@ -223,7 +224,7 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         "language" | "audio_language" | "subtitles" | "eq_preset" => PreferenceText(40),
         "preferred_edition" => PreferenceText(120),
         "subtitle_size" => SubtitleSize,
-        "subtitle_format" => Choice(&["any", "text", "styled", "image"]),
+        "subtitle_format" => SubtitleOrder,
         "subtitle_style" => Choice(&["None", "Outline", "Box"]),
         "accent" => Accent,
         "home_banner" => Choice(&["mixed", "new", "for-you", "off"]),
@@ -542,6 +543,17 @@ pub(crate) enum ParsedValue<'value> {
     Secret,
 }
 
+/// `any`, or the subtitle kinds to prefer, best first and separated by commas.
+pub(crate) fn subtitle_order(raw: &str) -> bool {
+    let mut seen = Vec::new();
+    raw == "any"
+        || raw.split(',').all(|kind| {
+            let new = matches!(kind, "styled" | "text" | "image") && !seen.contains(&kind);
+            seen.push(kind);
+            new
+        })
+}
+
 /// A named accent color or any other as `#rrggbb` in lower case.
 pub(crate) fn accent(raw: &str) -> bool {
     ["violet", "blue", "teal", "green", "amber", "rose", "red"].contains(&raw)
@@ -562,6 +574,7 @@ impl ValueKind {
             ),
             Self::Choice(choices) => ParsedValue::Choice(choices.contains(&raw).then_some(raw)?),
             Self::Accent => ParsedValue::Choice(accent(raw).then_some(raw)?),
+            Self::SubtitleOrder => ParsedValue::Choice(subtitle_order(raw).then_some(raw)?),
             Self::MusicTag => {
                 Text((!raw.trim().is_empty() && raw.len() <= MAX_MUSIC_TAG_BYTES).then_some(raw)?)
             }

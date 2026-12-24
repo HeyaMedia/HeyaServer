@@ -73,7 +73,9 @@ Without an explicit track, the server follows the `audioLanguage` and `subtitles
 A series or a library can have its own languages. The series comes first, then the library, then the account.
 See [library and series rules](#library-and-series-rules).
 With `subtitlesForeignOnly`, audio in the subtitle language shows only forced subtitles.
-`subtitleFormat` decides between several subtitles in the same language.
+`subtitleFormat` decides between several subtitles in the same language. It is
+`any`, or up to three kinds (`styled`, `text`, `image`) separated by commas, best
+first, such as `styled,text`. Kinds that are not listed come last.
 The server picks a commentary audio track only for a `commentary` rule, or when the file has no other audio.
 It picks commentary subtitles only with commentary audio. A track is a commentary when its title says so.
 

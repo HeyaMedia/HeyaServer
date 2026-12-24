@@ -499,14 +499,23 @@ impl<'a> From<&'a super::languages::Wanted> for SubtitleWish<'a> {
     }
 }
 impl SubtitleWish<'_> {
-    fn likes(&self, codec: &str) -> bool {
+    /// Where this codec stands in the preferred kinds. Lower is better, and
+    /// kinds that the account did not name come last.
+    fn rank(&self, codec: &str) -> usize {
+        let order = match self.format {
+            None | Some("any") => return 0,
+            Some(order) => order,
+        };
         let styled = matches!(codec, "ass" | "ssa");
-        match self.format {
-            Some("styled") => styled,
-            Some("text") => plan::text_subtitle(codec) && !styled,
-            Some("image") => plan::bitmap_subtitle(codec),
-            _ => true,
-        }
+        order
+            .split(',')
+            .position(|kind| match kind {
+                "styled" => styled,
+                "text" => plan::text_subtitle(codec) && !styled,
+                "image" => plan::bitmap_subtitle(codec),
+                _ => false,
+            })
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -543,7 +552,7 @@ fn preferred_subtitle<'a>(
                 !audio.is_some_and(|audio| {
                     audio.language != "und" && audio.language == track.language
                 }),
-                !wish.likes(&track.codec),
+                wish.rank(&track.codec),
                 !track.default,
                 track.external,
             )
@@ -561,7 +570,7 @@ fn preferred_subtitle<'a>(
             (
                 track.commentary != commented,
                 track.forced,
-                !wish.likes(&track.codec),
+                wish.rank(&track.codec),
                 !track.default,
                 track.external,
             )

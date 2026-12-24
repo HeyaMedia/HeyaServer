@@ -613,6 +613,7 @@ struct Equalizer {
 }
 
 enum Preference {
+    SubtitleOrder,
     Boolean,
     Text(usize),
     Number(f64, f64),
@@ -648,7 +649,7 @@ fn preference(key: &str) -> Option<Preference> {
         "loudnessTarget" => Number(-23., -11.),
         "textSize" => Number(14., 30.),
         "leading" => Number(1.4, 1.9),
-        "subtitleFormat" => Choice(&["any", "text", "styled", "image"]),
+        "subtitleFormat" => SubtitleOrder,
         "subtitleSize" => Choice(&["Small", "Medium", "Large"]),
         "subtitleStyle" => Choice(&["None", "Outline", "Box"]),
         "paperName" => Choice(&["dark", "light", "sepia"]),
@@ -669,6 +670,7 @@ impl Preference {
             Self::Text(max) => value.as_str().is_some_and(|s| text(s, max)),
             Self::Number(min, max) => value.as_f64().is_some_and(|n| (min..=max).contains(&n)),
             Self::Choice(choices) => value.as_str().is_some_and(|s| choices.contains(&s)),
+            Self::SubtitleOrder => value.as_str().is_some_and(crate::keys::subtitle_order),
             Self::Accent => value.as_str().is_some_and(crate::keys::accent),
             Self::HomeRows => decode::<Vec<HomeRow>>(value.clone()).is_ok_and(|rows| {
                 rows.len() <= 32
