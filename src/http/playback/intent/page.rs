@@ -4,6 +4,7 @@
 use super::*;
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "ItemTracksQuery")]
 struct Version {
     /// One of the item's files. Without it: the one that playback would take.
     file_id: Option<Uuid>,
@@ -11,6 +12,7 @@ struct Version {
 
 /// What the account has chosen for this film, or for the show of this episode.
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ItemTracksRemembered")]
 struct Remembered {
     audio: bool,
     subtitles: bool,
@@ -31,6 +33,7 @@ struct ItemTracks {
 /// A choice on the page. A missing field leaves what is kept, null drops it.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "ItemTracksChoice")]
 struct Choice {
     /// The version of this film or episode. The tracks are of this file.
     #[serde(default, deserialize_with = "sent")]
