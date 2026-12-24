@@ -1,0 +1,57 @@
+//! What the compatible APIs read, so that they follow the same rules.
+
+use std::collections::{BTreeMap, HashMap};
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+pub(in crate::http) use super::artwork::{Picture, PictureFormat, picture, portrait_picture};
+use super::{Item, display, progress};
+
+/// The addresses of the pictures of these items, by role.
+pub(in crate::http) async fn artwork_of(
+    pool: &PgPool,
+    account: Uuid,
+    ids: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, BTreeMap<String, String>>> {
+    let mut items: Vec<Item> = sqlx::query_as(visible!("AND i.id=ANY($2)"))
+        .bind(account)
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    display::decorate_selection(
+        pool,
+        account,
+        &mut items,
+        false,
+        display::Facts::Of(None),
+        &mut Default::default(),
+    )
+    .await?;
+    Ok(items
+        .into_iter()
+        .map(|item| (item.id, item.display.into_artwork()))
+        .collect())
+}
+
+/// The episode to watch next in each show with progress, and how many there are.
+pub(in crate::http) async fn next_episodes(
+    pool: &PgPool,
+    account: Uuid,
+    libraries: &[Uuid],
+    offset: i64,
+    limit: i64,
+) -> sqlx::Result<(Vec<Uuid>, i64)> {
+    let mut totals = BTreeMap::new();
+    let ids = progress::continuing(
+        pool,
+        account,
+        libraries,
+        &mut totals,
+        &["episode"],
+        offset,
+        limit,
+    )
+    .await?;
+    Ok((ids, totals.values().sum()))
+}

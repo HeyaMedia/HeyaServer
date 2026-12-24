@@ -4,6 +4,10 @@
 //! `crate::rights` alone. A route that Heya does not have answers 501.
 
 mod answer;
+mod images;
+mod item;
+mod lists;
+mod media;
 mod params;
 mod server;
 mod session;
@@ -96,6 +100,29 @@ fn routes() -> Router<PgPool> {
         .route("/sessions/logout", post(session::sign_out))
         .route("/sessions/capabilities", post(session::capabilities))
         .route("/sessions/capabilities/full", post(session::capabilities))
+        .route("/userviews", get(lists::views))
+        .route("/users/{user}/views", get(lists::views))
+        .route("/userviews/groupingoptions", get(lists::grouping))
+        .route("/users/{user}/groupingoptions", get(lists::grouping))
+        .route("/library/virtualfolders", get(lists::folders))
+        .route("/items", get(lists::items))
+        .route("/users/{user}/items", get(lists::items))
+        .route("/items/latest", get(lists::latest))
+        .route("/users/{user}/items/latest", get(lists::latest))
+        .route("/useritems/resume", get(lists::resume))
+        .route("/users/{user}/items/resume", get(lists::resume))
+        .route("/items/{item}", get(lists::one))
+        .route("/users/{user}/items/{item}", get(lists::one))
+        .route("/items/{item}/localtrailers", get(lists::no_extras))
+        .route("/items/{item}/specialfeatures", get(lists::no_extras))
+        .route("/items/{item}/images/{kind}", get(images::read))
+        .route("/items/{item}/images/{kind}/{index}", get(images::read))
+        .route("/shows/nextup", get(lists::next_up))
+        .route("/shows/{item}/seasons", get(lists::seasons))
+        .route("/shows/{item}/episodes", get(lists::episodes))
+        .route("/persons", get(lists::persons))
+        .route("/mediasegments/{item}", get(lists::segments))
+        .route("/displaypreferences/{name}", get(lists::display))
         .method_not_allowed_fallback(unsupported)
         .fallback(unsupported)
 }

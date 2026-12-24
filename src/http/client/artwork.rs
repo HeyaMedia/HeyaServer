@@ -14,8 +14,8 @@ mod vector;
 
 pub(in crate::http) use extras::extra_pictures;
 pub(in crate::http) use pictures::{
-    PictureQuery, address_source, cover_address, credit_portraits, portrait, poster_address,
-    slot_address, still_address, still_text_address,
+    PictureQuery, address_source, cover_address, credit_portraits, portrait, portrait_picture,
+    poster_address, slot_address, still_address, still_text_address,
 };
 pub(crate) use pictures::{item_pictures, person_portrait};
 pub(crate) use upload::sweep_uploads;
@@ -399,6 +399,87 @@ async fn image_for(
         return Ok(download().await);
     }
     Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::http) enum PictureFormat {
+    Webp,
+    /// JPEG, or PNG for a picture that one can see through.
+    Older,
+}
+
+/// A sized picture for a compatible API.
+pub(in crate::http) struct Picture {
+    pub data: Bytes,
+    pub mime: &'static str,
+}
+
+impl Picture {
+    pub(in crate::http) fn etag(&self) -> String {
+        format!("\"{}\"", hex::encode(Sha256::digest(&self.data)))
+    }
+
+    async fn new(data: Bytes, format: PictureFormat) -> Option<Self> {
+        if format == PictureFormat::Webp {
+            return Some(Self {
+                data,
+                mime: "image/webp",
+            });
+        }
+        let slot = RESIZERS.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            Self::older(&data)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn older(webp: &[u8]) -> Option<Self> {
+        let image = image::load_from_memory_with_format(webp, ImageFormat::WebP).ok()?;
+        let clear = image.color().has_alpha() && image.pixels().any(|(_, _, pixel)| pixel[3] < 255);
+        let mut output = Cursor::new(Vec::new());
+        let mime = if clear {
+            image.write_to(&mut output, ImageFormat::Png).ok()?;
+            "image/png"
+        } else {
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 88);
+            image.into_rgb8().write_with_encoder(encoder).ok()?;
+            "image/jpeg"
+        };
+        Some(Self {
+            data: output.into_inner().into(),
+            mime,
+        })
+    }
+}
+
+/// The picture of an item that the account can open, by the name of its role.
+pub(in crate::http) async fn picture(
+    pool: &PgPool,
+    account: Uuid,
+    id: Uuid,
+    role: &str,
+    width: Option<u32>,
+    format: PictureFormat,
+) -> sqlx::Result<Option<Picture>> {
+    let role = match role {
+        "poster" => Role::Poster,
+        "backdrop" => Role::Backdrop,
+        "logo" => Role::Logo,
+        "still" => Role::Still,
+        _ => return Ok(None),
+    };
+    note_browsing();
+    let Some(item) = sources::Item::get(pool, id, account).await? else {
+        return Ok(None);
+    };
+    let width = snap(width.unwrap_or_else(|| role.default_width()));
+    Ok(match image_for(pool, &item, id, role, width).await? {
+        Some((data, _)) => Picture::new(data, format).await,
+        None => None,
+    })
 }
 
 /// Use the same source preference, provider allowlist, download limits and

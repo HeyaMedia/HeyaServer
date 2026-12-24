@@ -744,10 +744,14 @@ pub(in crate::http) async fn song_items(
 }
 
 mod browse;
+mod compat;
 pub(super) use artwork::{
     address_source, cover_address, poster_address, slot_address, still_address, still_text_address,
 };
 pub(super) use browse::{SmartRules, SongPage, album_copies, queue_page};
+pub(super) use compat::{
+    Picture, PictureFormat, artwork_of, next_episodes, picture, portrait_picture,
+};
 pub(crate) use display::choose as choose_artwork;
 mod progress;
 pub(in crate::http) mod reading;

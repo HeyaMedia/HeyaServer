@@ -173,6 +173,19 @@ pub(in crate::http) async fn portrait(
     respond(bytes, source, role, query.v.as_deref(), headers)
 }
 
+/// The same portrait for a compatible API.
+pub(in crate::http) async fn portrait_picture(
+    person: Uuid,
+    source: &str,
+    width: Option<u32>,
+    format: super::PictureFormat,
+) -> Option<super::Picture> {
+    let role = Role::Portrait;
+    let width = snap(width.unwrap_or_else(|| role.default_width()));
+    let data = sized(&Place::loose(person), source, role, width).await?;
+    super::Picture::new(data, format).await
+}
+
 fn missing() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "artwork_missing")
 }

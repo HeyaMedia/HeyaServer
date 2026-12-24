@@ -58,6 +58,13 @@ pub(super) struct Display {
     has_lyrics: bool,
 }
 
+impl Display {
+    /// The addresses of its pictures, by role.
+    pub(super) fn into_artwork(self) -> BTreeMap<String, String> {
+        self.artwork
+    }
+}
+
 /// The artwork of an item, for answers that list something else.
 #[derive(Default, Serialize, JsonSchema)]
 pub(super) struct Art {

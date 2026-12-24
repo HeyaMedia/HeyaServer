@@ -30,7 +30,7 @@ use crate::{
 pub(super) struct Caller {
     session: Uuid,
     name: String,
-    rights: Rights,
+    pub(super) rights: Rights,
 }
 
 impl FromRequestParts<PgPool> for Caller {
@@ -46,11 +46,21 @@ impl FromRequestParts<PgPool> for Caller {
         let bearer = rights::bearer(pool, &App::Jellyfin.digest(&token))
             .await?
             .ok_or(Refusal::SignedOut)?;
-        Ok(Self {
+        let caller = Self {
             session: bearer.session,
             name: bearer.username,
             rights: bearer.rights,
-        })
+        };
+        // Apps name the account in the query, and older ones in the path.
+        let params = Params::read(parts.uri.query().unwrap_or_default());
+        caller.is(params.id("userid")?)?;
+        if let Some(rest) = parts.uri.path().strip_prefix("/users/")
+            && let Some((account, _)) = rest.split_once('/')
+        {
+            let account = Uuid::parse_str(account).map_err(|_| Refusal::Invalid("userId"))?;
+            caller.is(Some(account))?;
+        }
+        Ok(caller)
     }
 }
 

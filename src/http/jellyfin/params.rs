@@ -50,6 +50,32 @@ impl Params {
         self.all(name).next()
     }
 
+    /// The parts of every value of a name, which commas separate.
+    pub(super) fn list<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.all(name)
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+    }
+
+    /// The same for names of genres and such, which can contain a comma.
+    pub(super) fn piped(&self, name: &str) -> Vec<String> {
+        self.all(name)
+            .flat_map(|value| value.split('|'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(super) fn ids(&self, name: &'static str) -> impl Iterator<Item = Answer<Uuid>> {
+        self.list(name)
+            .map(move |value| Uuid::parse_str(value).map_err(|_| Refusal::Invalid(name)))
+    }
+
+    pub(super) fn is(&self, name: &str) -> bool {
+        self.all(name)
+            .any(|value| value.eq_ignore_ascii_case("true"))
+    }
+
     pub(super) fn id(&self, name: &'static str) -> Answer<Option<Uuid>> {
         self.get(name)
             .map(|value| Uuid::parse_str(value).map_err(|_| Refusal::Invalid(name)))
@@ -69,5 +95,12 @@ mod tests {
         assert_eq!(params.get("searchterm"), Some("a b&c"));
         assert_eq!((params.get("x"), params.get("y")), (None, None));
         assert!(Params::read("userId=xyz").id("userid").is_err());
+        let lists = Params::read("fields=Path,%20Genres&fields=Tags&genres=A,b|C&recursive=True");
+        assert_eq!(
+            lists.list("fields").collect::<Vec<_>>(),
+            ["Path", "Genres", "Tags"]
+        );
+        assert_eq!(lists.piped("genres"), ["A,b", "C"]);
+        assert!(lists.is("recursive") && !lists.is("other"));
     }
 }

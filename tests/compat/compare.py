@@ -227,8 +227,16 @@ def differences(want, got):
 def main():
     if len(sys.argv) != 3 or sys.argv[1] not in ("save", "check"):
         raise SystemExit(__doc__)
-    seen = Walk(*(os.environ[f"JELLYFIN_{k}"] for k in ("URL", "USER", "PASSWORD"))).run()
+    walk, stopped = Walk(*(os.environ[f"JELLYFIN_{k}"] for k in ("URL", "USER", "PASSWORD"))), None
+    try:
+        walk.run()
+    except (KeyError, IndexError, TypeError) as error:
+        # A later request needs something that an earlier answer does not have.
+        stopped = f"stopped after {list(walk.seen)[-1]!r}: no {error}"
+    seen = walk.seen
     if sys.argv[1] == "save":
+        if stopped:
+            raise SystemExit(stopped)
         text = json.dumps(seen, indent=1, ensure_ascii=False)
         text = re.sub(r'(ApiKey=|"AccessToken": ")[0-9a-f]{32}', r"\g<1>" + "0" * 32, text)
         with open(sys.argv[2], "w", encoding="utf-8") as out:
@@ -239,8 +247,10 @@ def main():
         found = differences(json.load(saved), seen)
     for name, what in found:
         print(f"{name}: {what}")
+    if stopped:
+        print(stopped)
     print(f"{len(found)} differences in {len({n for n, _ in found})} of {len(seen)} answers")
-    return bool(found)
+    return bool(found or stopped)
 
 
 if __name__ == "__main__":

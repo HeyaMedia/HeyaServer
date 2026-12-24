@@ -10,6 +10,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `compare.py` | Walks a server as Infuse does. Saves the answers, or reports what differs from saved ones |
 | `heya_server.py` | Runs a command beside a separate Heya server with an empty database, then removes both |
 | `check_sign_in.py` | Checks how apps sign in: tokens, limits on wrong passwords and what ends a sign-in |
+| `check_lists.py` | Checks lists, titles and pictures, and that they stay hidden without a right to the library |
 | `proxy.py` | Records what a client asks. It replaces passwords, tokens, names and addresses |
 
 ## Compare Heya with Jellyfin
@@ -20,7 +21,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 
 To check another server, set `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` and run `compare.py` alone.
 
-Run the sign-in checks in the same way, with `python3 check_sign_in.py` as the command.
+Run `python3 check_sign_in.py` and `python3 check_lists.py` in the same way.
 
 The walk changes the watched state of one episode. Do not run it against a server that people use.
 
