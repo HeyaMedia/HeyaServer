@@ -1,14 +1,18 @@
 //! An account with an age limit, per route family: no answer names a title
 //! that the limit closes.
 
-use std::{fs, io::Write, time::Duration};
+use std::{fs, io::Write, path::Path, time::Duration};
 
 use flate2::{Compression, write::GzEncoder};
 use reqwest::Method;
 use serde_json::{Value, json};
+use tokio::process::Command;
 use uuid::Uuid;
 
-use super::support::{Api, Postgres, Service};
+use super::{
+    profile::ops::{event, socket},
+    support::{Api, Postgres, Service, command_output, stdout},
+};
 
 fn text(value: &Value) -> &str {
     value.as_str().expect("string")
@@ -458,5 +462,287 @@ async fn an_age_limit_hides_titles_everywhere() {
     let none = json!({"age":{"max_age":null,"show_unrated":false}});
     owner.request(Method::PATCH, &user, Some(&none), 204).await;
     viewer.get(&path).await;
+    server.stop().await;
+}
+
+/// Five seconds of test picture and tone, so that the files can be played.
+async fn media(sample: &Path) {
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x240:r=10:d=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(sample);
+    stdout(
+        command_output(ffmpeg, Duration::from_secs(20)).await,
+        "generate video fixture",
+        true,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, and FFmpeg"]
+async fn an_age_limit_holds_while_playing() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let folder = tempfile::tempdir().unwrap();
+    let sample = folder.path().join("sample.mp4");
+    media(&sample).await;
+    let (films, shows) = (folder.path().join("films"), folder.path().join("shows"));
+    for file in [
+        films.join("Young (2000)/Young (2000).mp4"),
+        films.join("Grown (2001)/Grown (2001).mp4"),
+        films.join("Open (2002)/Open (2002).mp4"),
+        shows.join("Adults/Season 01/Adults S01E01.mp4"),
+        shows.join("Adults/Season 01/Adults S01E02.mp4"),
+    ] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::copy(&sample, file).unwrap();
+    }
+    for (name, kind, path) in [("films", "movies", &films), ("shows", "tv", &shows)] {
+        service
+            .cli(&["library", "add", name, kind, path.to_str().unwrap()])
+            .await;
+        service.cli(&["library", "scan", name]).await;
+        service.cli(&["user", "grant", "viewer", name]).await;
+        service.cli(&["user", "grant", "owner", name]).await;
+    }
+    let entity = async |title: &str, kind: &str| -> Uuid {
+        sqlx::query_scalar("SELECT id FROM entities WHERE title=$1 AND kind=$2")
+            .bind(title)
+            .bind(kind)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let young = entity("Young", "movie").await;
+    let grown = entity("Grown", "movie").await;
+    let open = entity("Open", "movie").await;
+    let show = entity("Adults", "series").await;
+    let episodes: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM entities WHERE kind='episode'")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(episodes.len(), 2);
+    for (id, age) in [(young, 7_i16), (open, 7), (grown, 17), (show, 17)] {
+        sqlx::query(
+            "WITH RECURSIVE tree AS (
+                SELECT id FROM entities WHERE id=$1
+                UNION ALL SELECT e.id FROM entities e JOIN tree t ON e.parent_id=t.id
+             ) UPDATE entities SET min_age=$2 WHERE id IN (SELECT id FROM tree)",
+        )
+        .bind(id)
+        .bind(age)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    // A viewing order with a closed film and a closed show between two open
+    // films.
+    let collection = Uuid::from_u128(0xc1);
+    let order = Uuid::from_u128(0xc2);
+    sqlx::query("INSERT INTO lists(id,type,name) VALUES($1,'collection','All Ages')")
+        .bind(collection)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO list_orders(id,list_id,position,name) VALUES($1,$2,0,'In order')")
+        .bind(order)
+        .bind(collection)
+        .execute(&db)
+        .await
+        .unwrap();
+    for (position, (id, kind)) in [
+        (young, "movie"),
+        (grown, "movie"),
+        (show, "show"),
+        (open, "movie"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = Uuid::from_u128(0xf000 + position as u128);
+        sqlx::query(
+            "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,language)
+             VALUES($1,'ready',$2,'en-US')
+             ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
+               provider_entity_key=excluded.provider_entity_key",
+        )
+        .bind(id)
+        .bind(record)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO list_items(id,list_id,entity_id,position)
+             VALUES(gen_random_uuid(),$1,$2,$3)",
+        )
+        .bind(collection)
+        .bind(id)
+        .bind(position as i32)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO list_order_items(order_id,position,record,kind,title)
+             VALUES($1,$2,$3,$4,'Entry')",
+        )
+        .bind(order)
+        .bind(position as i32)
+        .bind(record)
+        .bind(kind)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    let account = text(&viewer.get("/v1/sessions/current").await["id"]).to_owned();
+    let play = |item: Uuid, extra: Value| {
+        let mut body = json!({"item":item,"intent":"start",
+            "profile":{"preset":"native","hdr":false,"hls":true}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let in_order = json!({"context":{"kind":"collection","id":order}});
+    let start = async |api: &Api<'_>, item: Uuid, extra: Value| {
+        api.request(Method::POST, "/v1/play", Some(&play(item, extra)), 201)
+            .await
+    };
+
+    // Without a limit the closed film comes next.
+    let first = start(&viewer, young, in_order.clone()).await;
+    assert_eq!(first["up_next"]["item"]["id"], json!(grown));
+
+    let limit = json!({"age":{"max_age":12,"show_unrated":false},
+        "permissions":{"may_download":true,"may_edit_metadata":false,"may_see_activity":true}});
+    owner
+        .request(
+            Method::PATCH,
+            &format!("/v1/admin/users/{account}"),
+            Some(&limit),
+            204,
+        )
+        .await;
+    let closed: Vec<Uuid> = [grown, show]
+        .into_iter()
+        .chain(episodes.iter().copied())
+        .collect();
+    let none = |answer: &Value| {
+        let answer = answer.to_string();
+        for id in &closed {
+            assert!(!answer.contains(&id.to_string()), "{id} in {answer}");
+        }
+        assert!(
+            !answer.contains("Grown") && !answer.contains("Adults"),
+            "{answer}"
+        );
+    };
+
+    // Next skips the closed film and the closed show.
+    let first = start(&viewer, young, in_order).await;
+    assert_eq!(first["up_next"]["item"]["id"], json!(open));
+    none(&first);
+    let next = viewer
+        .request(
+            Method::POST,
+            &format!("/v1/play/{}/next", text(&first["playback"]["id"])),
+            Some(&json!({"automatic":false})),
+            201,
+        )
+        .await;
+    assert_eq!(next["item"]["id"], json!(open));
+    none(&next);
+    // A closed title does not start, on its own or as a part of an open one.
+    for body in [
+        play(grown, json!({})),
+        play(show, json!({})),
+        play(episodes[0], json!({})),
+    ] {
+        viewer
+            .request(Method::POST, "/v1/play", Some(&body), 404)
+            .await;
+    }
+    let foreign: Uuid = sqlx::query_scalar("SELECT file_id FROM entity_files WHERE entity_id=$1")
+        .bind(grown)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    viewer
+        .request(
+            Method::POST,
+            "/v1/play",
+            Some(&play(young, json!({"file_id":foreign}))),
+            404,
+        )
+        .await;
+
+    // What others play: a closed title is left out of the activity.
+    start(&owner, grown, json!({})).await;
+    start(&owner, open, json!({})).await;
+    let activity = viewer.get("/v1/admin/playback").await;
+    assert!(activity.to_string().contains("Open"), "{activity}");
+    none(&activity);
+
+    // Live events carry open titles only.
+    let mut socket = socket(&viewer).await;
+    event(&mut socket, "resync").await;
+    // The listener starts with the first socket and asks for one more resync,
+    // which covers what changed before it.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let account = Uuid::parse_str(&account).unwrap();
+    let mut change = db.begin().await.unwrap();
+    sqlx::query("UPDATE entities SET changed_at=now() WHERE id=ANY($1)")
+        .bind(vec![young, grown])
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    for id in [young, grown] {
+        sqlx::query(
+            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,shelf_changed_at)
+             VALUES($1,$2,2000,'ms',now())
+             ON CONFLICT(account_id,entity_id) DO UPDATE SET position=2000,
+               updated_at=now(),shelf_changed_at=now()",
+        )
+        .bind(account)
+        .bind(id)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    }
+    change.commit().await.unwrap();
+    for kind in ["catalog", "watch"] {
+        let delta = event(&mut socket, kind).await;
+        assert!(delta.to_string().contains(&young.to_string()), "{delta}");
+        none(&delta);
+    }
+    drop(socket);
     server.stop().await;
 }
