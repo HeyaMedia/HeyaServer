@@ -1,0 +1,31 @@
+# Checks for the compatible APIs
+
+These tools show how Jellyfin clients behave and whether Heya answers like a real Jellyfin server.
+They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
+
+| File | Purpose |
+| --- | --- |
+| `samples.py` | Builds a small invented library, about 36 MB |
+| `reference.py` | Runs a command beside a real Jellyfin 12.4, then removes that server |
+| `compare.py` | Walks a server as Infuse does. Saves the answers, or reports what differs from saved ones |
+| `proxy.py` | Records what a client asks. It replaces passwords, tokens, names and addresses |
+
+## Compare Heya with Jellyfin
+
+1. Build the library: `python3 samples.py /tmp/samples`
+2. Save the real answers: `python3 reference.py /tmp/samples -- python3 compare.py save /tmp/real.json`
+3. Start a separate Heya server with an empty database and the same library.
+4. Set `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` for that server.
+5. Compare: `python3 compare.py check /tmp/real.json`
+
+The walk changes the watched state of one episode. Do not run it against a server that people use.
+
+## Record a client
+
+1. Start the proxy: `python3 proxy.py http://127.0.0.1:8096 --listen 0.0.0.0:8097 --out infuse.jsonl`
+2. Add the server in the client with the address of this computer and port 8097.
+3. Read the file before you share it. A secret in an unexpected place can remain.
+
+## Verification
+
+Run `python3 -m unittest` in this folder.
