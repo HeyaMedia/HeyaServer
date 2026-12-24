@@ -29,6 +29,8 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 To check another server, set `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` and run `compare.py` alone.
 
 Run each `check_*.py` in the same way.
+`check_web.py` also needs the folder of a built web client in `HEYA_TEST_WEB`.
+`check_music.py` compares each answer with the OpenSubsonic description when `HEYA_OPENSUBSONIC` names its `openapi` folder.
 
 The walk changes the watched state of one episode. Do not run it against a server that people use.
 
