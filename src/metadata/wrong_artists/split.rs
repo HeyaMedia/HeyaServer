@@ -581,18 +581,28 @@ fn entry_stamp(entry: &[Held]) -> u64 {
 /// The records of matched albums whose credits are not read, with their
 /// libraries.
 async fn without_credits(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
-    let sql = artists(
-        "am.provider_entity_key AS record",
-        "JOIN entities a ON a.parent_id=e.id AND a.kind='album' AND a.available
-         JOIN entity_metadata am ON am.entity_id=a.id AND am.match_state='ready'
-           AND am.provider_entity_key IS NOT NULL
-         WHERE l.kind='music' AND NOT EXISTS (SELECT FROM artist_credit_reads r
-             WHERE r.record=am.provider_entity_key)",
-    );
-    let sql = format!("SELECT DISTINCT library,record FROM ({sql}) unread");
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .fetch_all(pool)
-        .await
+    // The unread records are few, so find them first. They are of albums that
+    // [`matched`] returns.
+    sqlx::query_as(
+        "WITH unread AS MATERIALIZED (
+             SELECT entity_id,provider_entity_key AS record FROM entity_metadata
+             WHERE kind='album' AND match_state='ready' AND provider_entity_key IS NOT NULL
+               AND provider_entity_key NOT IN (SELECT record FROM artist_credit_reads))
+         SELECT DISTINCT a.library_id,u.record FROM unread u
+         CROSS JOIN LATERAL (
+             SELECT a.library_id FROM entities a
+             JOIN libraries l ON l.id=a.library_id AND l.kind='music' AND l.removed_at IS NULL
+             JOIN entities e ON e.id=a.parent_id AND e.kind='artist' AND e.available
+             JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
+                 AND m.provider_entity_key IS NOT NULL AND m.review_choice_key IS NULL
+                 AND m.dismissed_fingerprint IS NULL
+             WHERE a.id=u.entity_id AND a.available AND EXISTS (SELECT FROM entities_details b
+                 WHERE b.entity_id=e.id AND b.key='musicbrainz' AND b.ordinal>=$1)
+             OFFSET 0) a",
+    )
+    .bind(PROVIDER_ORDINAL)
+    .fetch_all(pool)
+    .await
 }
 
 /// Every title of the matched albums in a library that credit this artist, as
@@ -616,6 +626,30 @@ async fn titles_held(pool: &PgPool, library: Uuid, artist: Uuid) -> sqlx::Result
     .fetch_all(pool)
     .await?;
     Ok(titles.iter().map(|held| title(held)).collect())
+}
+
+/// Albums whose only main artist has another record than the entry, with that
+/// record and the name and ID that they print.
+fn others<'a>(
+    credits: &HashMap<Uuid, Vec<Credit>>,
+    entry: &'a [Held],
+    mbid: Uuid,
+) -> Vec<(&'a Held, Uuid, String, Option<Uuid>)> {
+    entry
+        .iter()
+        .filter(|album| !album.chosen)
+        .filter_map(|album| {
+            let credits = &credits[&album.record];
+            if credits
+                .iter()
+                .any(|c| c.record == Some(album.bound_record) || c.mbid == Some(mbid))
+            {
+                return None;
+            }
+            let (record, credit) = sole(credits)?;
+            Some((album, record, credit.name.clone(), credit.mbid))
+        })
+        .collect()
 }
 
 /// Give the albums of a second artist their own entry. One entry in a pass.
@@ -667,6 +701,21 @@ async fn albums(
     let started = Instant::now();
     let mut entries: Vec<_> = held.chunk_by(|a, b| a.artist == b.artist).collect();
     entries.sort_by_key(|entry| state.tried.get(&entry[0].artist).copied());
+    // Most entries have no album of another artist. That needs no read, so say
+    // so for all of them before the time goes to the others.
+    let clear: Vec<(Uuid, u64)> = entries
+        .iter()
+        .filter(|entry| {
+            tag_mbid(&entry[0].bound)
+                .is_some_and(|mbid| others(&state.credits, entry, mbid).is_empty())
+        })
+        .map(|entry| (entry[0].artist, entry_stamp(entry)))
+        .collect();
+    for &(artist, seen) in &clear {
+        state.settle(Check::Albums, artist, seen);
+    }
+    let clear: HashSet<Uuid> = clear.into_iter().map(|(artist, _)| artist).collect();
+    entries.retain(|entry| !clear.contains(&entry[0].artist));
     for entry in entries {
         let artist = &entry[0];
         let Some(mbid) = tag_mbid(&artist.bound) else {
@@ -683,22 +732,7 @@ async fn albums(
         {
             continue;
         }
-        // Albums whose only main artist has another record than the entry.
-        let other: Vec<(&Held, Uuid, String, Option<Uuid>)> = entry
-            .iter()
-            .filter(|album| !album.chosen)
-            .filter_map(|album| {
-                let credits = &state.credits[&album.record];
-                if credits
-                    .iter()
-                    .any(|c| c.record == Some(artist.bound_record) || c.mbid == Some(mbid))
-                {
-                    return None;
-                }
-                let (record, credit) = sole(credits)?;
-                Some((album, record, credit.name.clone(), credit.mbid))
-            })
-            .collect();
+        let other = others(&state.credits, entry, mbid);
         if other.is_empty() {
             state.settle(Check::Albums, artist.artist, seen);
             continue;
