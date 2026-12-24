@@ -14,6 +14,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_marks.py` | Checks watched marks, saved titles, reports of players and the answer before playing |
 | `check_age.py` | Checks that a title above the age limit stays hidden in every route, also through its files and people |
 | `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |
+| `check_pictures.py` | Checks pictures that an app asks for without a token, and what ends that |
 | `check_subtitles.py` | Checks the subtitles beside a film and the text tracks inside it |
 | `check_convert.py` | Checks the streams that Heya converts for an app: quality, tracks, limits, and what ends them |
 | `check_music.py` | Checks the Subsonic API in XML and JSON: sign-in, lists, playing, marks, playlists, lyrics and rights |

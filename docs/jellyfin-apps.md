@@ -36,10 +36,20 @@ Music, live TV, and watching together are missing.
 | App | Result |
 | --- | --- |
 | [jftui](https://github.com/Aanok/jftui) 0.7.7, for a terminal | Films and series: signing in, browsing, search, playing, seeking, a subtitle file, resuming, marks and the next episode work |
-| [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) 12.4, in Chrome | Films and shows work: signing in, the home page, search, watched marks, favorites, playing a file as it is and a converted one, seeking, resuming, the next episode, another audio track, both kinds of subtitle and a lower quality. Three people with different rights played at once. Pictures do not show, and music does not appear |
+| [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) 12.4, in Chrome | Films and shows work: signing in, the home page, search, watched marks, favorites, playing a file as it is and a converted one, seeking, resuming, the next episode, another audio track, both kinds of subtitle and a lower quality. Three people with different rights played at once. Pictures show, and music does not appear |
 
-Jellyfin Web asks for pictures without signing in, and Heya refuses that.
 After a change from a text subtitle to a picture subtitle, Jellyfin Web can show the old line once more.
 No app for a phone or a television was tried yet.
 Dolby Vision, and HEVC video that an app gets without conversion of the picture, were not tried with an app either.
 Text subtitles from inside a file were tried with a slow source, and not with a large film.
+
+## Pictures
+
+Many apps ask for a picture without saying who is signed in.
+So Heya gives each picture a tag with a secret code, and the app sends the tag back.
+An app that drops the tag gets no pictures. By their source, Kodi, Feishin and Finamp do that.
+
+Whoever gets such an address from somebody can see the pictures of that one title or person, and nothing else.
+The address works for one to two weeks.
+To end it at once, sign the app out.
+It also ends when the account is disabled, its password changes, or it may no longer see the title.

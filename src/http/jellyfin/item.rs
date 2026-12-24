@@ -9,6 +9,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
+    address,
     answer::{Answer, Refusal, id, time},
     media::{self, MediaSource, MediaStream},
     server,
@@ -308,6 +309,7 @@ pub(super) async fn read(
         }
     }
     let server = server::id()?;
+    let codes = address::Pictures::of(caller.session)?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let Some(kind) = kind(&row.kind) else {
@@ -316,13 +318,13 @@ pub(super) async fn read(
         let details = known.remove(&row.id).unwrap_or_default();
         let pictures = pictures.remove(&row.id).unwrap_or_default();
         let sources = files.remove(&row.id);
-        let mut item = card(row, kind, details, &pictures, sources, parts);
+        let mut item = card(row, kind, details, &pictures, &codes, sources, parts);
         item.server_id.clone_from(&server);
         items.push(item);
     }
     if parts == Parts::All {
         for item in &mut items {
-            people(pool, item).await?;
+            people(pool, &codes, item).await?;
         }
     }
     Ok(items)
@@ -346,14 +348,14 @@ fn ticks(ms: i64) -> i64 {
 }
 
 /// The tag of a person's portrait.
-pub(super) fn portrait_tag(person: Uuid, photo: &str) -> Option<String> {
-    revision(&client::person_portrait(person, photo)?)
+pub(super) fn portrait_tag(codes: &address::Pictures, person: Uuid, photo: &str) -> Option<String> {
+    let address = client::person_portrait(person, photo)?;
+    Some(codes.tag(person, revision(&address)?))
 }
 
 /// The revision in one of Heya's picture addresses. It changes with the picture.
-fn revision(address: &str) -> Option<String> {
-    let (_, revision) = address.split_once("&v=")?;
-    Some(revision.split('&').next()?.to_owned())
+fn revision(address: &str) -> Option<&str> {
+    address.split_once("&v=")?.1.split('&').next()
 }
 
 fn card(
@@ -361,6 +363,7 @@ fn card(
     kind: &'static str,
     mut details: HashMap<String, Vec<String>>,
     pictures: &BTreeMap<String, String>,
+    codes: &address::Pictures,
     sources: Option<Vec<MediaSource>>,
     parts: Parts,
 ) -> Item {
@@ -378,7 +381,8 @@ fn card(
         found => found,
     };
     let folder = matches!(row.kind.as_str(), "series" | "season");
-    let tag = |role: &str| pictures.get(role).and_then(|address| revision(address));
+    let shown = row.id;
+    let tag = |role: &str| Some(codes.tag(shown, revision(pictures.get(role)?)?));
     let mut image_tags = BTreeMap::new();
     for (name, role) in [
         ("Primary", "poster"),
@@ -540,7 +544,7 @@ type Credit = (
 
 /// The first cast and the main crew of one title. An episode has those of its
 /// series when it has none.
-async fn people(pool: &PgPool, item: &mut Item) -> Answer<()> {
+async fn people(pool: &PgPool, codes: &address::Pictures, item: &mut Item) -> Answer<()> {
     let Some(more) = &mut item.more else {
         return Ok(());
     };
@@ -563,7 +567,7 @@ async fn people(pool: &PgPool, item: &mut Item) -> Answer<()> {
             .into_iter()
             .map(|(person, name, role, character, job, photo)| Person {
                 name,
-                primary_image_tag: photo.and_then(|photo| portrait_tag(person, &photo)),
+                primary_image_tag: photo.and_then(|photo| portrait_tag(codes, person, &photo)),
                 id: id(person),
                 kind: match (role.as_str(), job.as_deref()) {
                     ("cast", _) => "Actor",

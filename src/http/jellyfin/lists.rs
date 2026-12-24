@@ -11,6 +11,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use super::{
+    address,
     answer::{Answer, Refusal, id},
     item::{self, Item, Page, Parts, json},
     params::Params,
@@ -869,9 +870,14 @@ pub(super) async fn episodes(
     })
 }
 
-fn person(id_: Uuid, name: String, photo: Option<String>) -> Answer<Item> {
+fn person(
+    codes: &address::Pictures,
+    id_: Uuid,
+    name: String,
+    photo: Option<String>,
+) -> Answer<Item> {
     let mut item = item::plain("Person", id(id_), name)?;
-    if let Some(tag) = photo.and_then(|photo| item::portrait_tag(id_, &photo)) {
+    if let Some(tag) = photo.and_then(|photo| item::portrait_tag(codes, id_, &photo)) {
         item.image_tags.insert("Primary", tag);
     }
     Ok(item)
@@ -917,9 +923,10 @@ pub(super) async fn persons(
         .bind(caller.rights.account)
         .fetch_all(&pool)
         .await?;
+    let codes = address::Pictures::of(caller.session)?;
     let items = found
         .into_iter()
-        .map(|(id, name, photo)| person(id, name, photo))
+        .map(|(id, name, photo)| person(&codes, id, name, photo))
         .collect::<Answer<Vec<Item>>>()?;
     json(&page(items, start))
 }
@@ -955,7 +962,8 @@ pub(super) async fn one(
     .fetch_optional(&pool)
     .await?;
     if let Some((name, photo)) = found {
-        return json(&person(wanted, name, photo)?);
+        let codes = address::Pictures::of(caller.session)?;
+        return json(&person(&codes, wanted, name, photo)?);
     }
     // Some apps look up a version before they play it. They get its title, which
     // is what every other request then names.

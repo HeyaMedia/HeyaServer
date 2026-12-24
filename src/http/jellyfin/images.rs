@@ -1,22 +1,24 @@
 //! Pictures of titles and people.
 //!
-//! Every picture needs a sign-in until the owner of the server decides
-//! otherwise.
+//! Many apps ask for a picture without saying who they are. They send back the
+//! tag that they got for it, and that names the sign-in. Without either, there
+//! is no picture.
 
 use axum::{
     body::Body,
-    extract::State,
-    http::{HeaderMap, StatusCode, header},
+    extract::{FromRequestParts, State},
+    http::{HeaderMap, StatusCode, header, request::Parts},
     response::Response,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
+    address,
     answer::{Answer, Refusal},
     lists::{Names, exists, named},
     params::Params,
-    session::Caller,
+    session::{Caller, says_token},
 };
 use crate::{
     http::client::{self, PictureFormat},
@@ -52,8 +54,31 @@ fn format(params: &Params, headers: &HeaderMap) -> PictureFormat {
     }
 }
 
+/// Who asks for a picture. This opens nothing else.
+pub(super) struct Viewer(Caller);
+
+impl FromRequestParts<PgPool> for Viewer {
+    type Rejection = Refusal;
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Answer<Self> {
+        // A token that is no longer valid is never replaced by the tag.
+        if says_token(parts) {
+            return Caller::from_request_parts(parts, pool).await.map(Self);
+        }
+        let names = Names::from_request_parts(parts, pool)
+            .await
+            .map_err(|_| Refusal::SignedOut)?;
+        let params = Params::read(parts.uri.query().unwrap_or_default());
+        let (Ok(shown), Some(tag)) = (named(&names, "item"), params.get("tag")) else {
+            return Err(Refusal::SignedOut);
+        };
+        let caller = address::viewer(pool, shown, tag).await?;
+        caller.is(params.id("userid")?)?;
+        Ok(Self(caller))
+    }
+}
+
 pub(super) async fn read(
-    caller: Caller,
+    Viewer(caller): Viewer,
     State(pool): State<PgPool>,
     names: Names,
     params: Params,
