@@ -25,18 +25,22 @@ pub(super) async fn redirected(pool: &PgPool, changes: &[Change]) -> sqlx::Resul
         .filter(|event| event.action == "redirect")
         .filter_map(|event| Some((event.entity_id, event.target?)))
         .collect();
+    let mut longest = 0;
     for together in redirects.chunks(TOGETHER) {
+        let began = std::time::Instant::now();
         let mut tx = pool.begin().await?;
         for &(old, new) in together {
             join(&mut tx, old, new).await?;
         }
         tx.commit().await?;
+        longest = longest.max(began.elapsed().as_millis() as u64);
     }
     if !redirects.is_empty() {
         let ms = started.elapsed().as_millis() as u64;
         tracing::info!(
             redirects = redirects.len(),
             ms,
+            longest,
             "followed redirects of people"
         );
     }
