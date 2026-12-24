@@ -103,7 +103,11 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(collections::routes())
         .merge(people::routes())
         .layer(middleware::from_fn(|request: Request, next: Next| {
-            limit_changes(Duration::from_secs(10), request, next)
+            // Confirming held files asks the storage for each one, which takes
+            // longer than other changes on a slow share.
+            let slow = request.uri().path().ends_with("/missing/held");
+            let limit = Duration::from_secs(if slow { 55 } else { 10 });
+            limit_changes(limit, request, next)
         }))
         .merge(playback::routes())
         .finish_api_with(&mut spec, |mut api| {
