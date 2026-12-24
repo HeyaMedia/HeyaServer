@@ -53,6 +53,9 @@ const OTHERS: [&str; 15] = [
     "video",
 ];
 
+/// Words that make a bracket of an album's title another album.
+const SOUNDS: [&str; 4] = ["live", "acoustic", "instrumental", "demos"];
+
 /// The words of a text, each between spaces.
 fn words(text: &str) -> String {
     let mut words = String::from(" ");
@@ -109,10 +112,40 @@ pub(super) fn joined(mut found: Vec<&RecordingVersion>) -> Vec<Vec<&RecordingVer
     takes
 }
 
+/// An album's title without the brackets at its end, and those of them that say
+/// what it sounds like. "(Deluxe)" is the same album, "(Remixes)" is another.
+fn album(title: &str) -> (String, BTreeSet<String>) {
+    let mut stem = title.trim();
+    let mut sounds = BTreeSet::new();
+    loop {
+        let open = match stem.chars().last() {
+            Some(')') => stem.rfind('('),
+            Some(']') => stem.rfind('['),
+            _ => None,
+        };
+        let Some(at) = open.filter(|at| !stem[..*at].trim().is_empty()) else {
+            return (plain(stem), sounds);
+        };
+        let sound = words(&stem[at..]).split(' ').any(|word| {
+            word.ends_with("mix") || word.starts_with("remix") || SOUNDS.contains(&word)
+        });
+        if sound {
+            sounds.insert(plain(&stem[at..]));
+        }
+        stem = stem[..at].trim_end();
+    }
+}
+
 /// Whether a recording is on an album with this title.
-pub(super) fn on_album(one: &RecordingVersion, album: &str) -> bool {
-    let album = plain(parts(album).0);
-    one.albums.iter().any(|a| plain(parts(a).0) == album)
+pub(super) fn on_album(one: &RecordingVersion, title: &str) -> bool {
+    let wanted = album(title);
+    one.albums.iter().any(|a| album(a) == wanted)
+}
+
+/// The same, where the titles need only agree before a dash or a bracket.
+pub(super) fn near_album(one: &RecordingVersion, title: &str) -> bool {
+    let wanted = plain(parts(title).0);
+    on_album(one, title) || one.albums.iter().any(|a| plain(parts(a).0) == wanted)
 }
 
 /// Where a recording stands: on the compared edition of the file's album, and on
@@ -191,7 +224,7 @@ pub(super) fn take<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{File, Place, RecordingVersion, joined, leaves, on_album, take};
+    use super::{File, Place, RecordingVersion, joined, leaves, near_album, on_album, take};
 
     fn other(title: &str, note: &str, length_ms: i64) -> RecordingVersion {
         RecordingVersion {
@@ -304,6 +337,29 @@ mod tests {
             ..file("Sandstorm", "Sandstorm", PART)
         };
         assert_eq!(at(&concert, &[other("Sandstorm", "", 428_000)]), None);
+    }
+
+    #[test]
+    fn tells_an_album_from_another_that_starts_like_it() {
+        let on = |album: &str, title| {
+            let one = RecordingVersion {
+                albums: vec![album.into()],
+                ..Default::default()
+            };
+            (on_album(&one, title), near_album(&one, title))
+        };
+        let part = "Foo Fighters - Toronto FM Broadcast";
+        assert_eq!(on("Foo Fighters", part), (false, true));
+        assert_eq!(on(part, part), (true, true));
+        let remixed = "Warm on a Cold Night (Remixed)";
+        assert_eq!(on("Warm on a Cold Night", remixed), (false, true));
+        assert_eq!(on("Warm on a Cold Night (remixed)", remixed), (true, true));
+        assert_eq!(
+            on("Lover", "Lover (Deluxe Edition) [Remastered]"),
+            (true, true)
+        );
+        assert_eq!(on("Lover (Live)", "Lover"), (false, true));
+        assert_eq!(on("Evermore", "Lover"), (false, false));
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::rounds;
 use anyhow::Result;
 use heya_metadata_client::{
     Client, Read, Submission, Uuid,
-    api::{Detail, Link, LinkQuery, RecordingVersion},
+    api::{Detail, Link, LinkQuery},
 };
 use sqlx::PgPool;
 use std::{
@@ -161,6 +161,9 @@ async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
 #[derive(sqlx::FromRow)]
 struct Song {
     album_title: String,
+    /// The title that the record of the album has.
+    album_record: String,
+    album_matched: bool,
     title: String,
     duration_ms: i64,
     record_title: String,
@@ -192,7 +195,11 @@ impl Song {
                 JOIN library_files_details k ON k.file_id=x.file_id AND k.ordinal=0
                 WHERE x.entity_id=$1
              )
-             SELECT al.title AS album_title,t.title,
+             SELECT al.title AS album_title,
+                coalesce(al.display_title,al.title) AS album_record,
+                EXISTS (SELECT FROM entity_metadata am WHERE am.entity_id=al.id
+                    AND am.match_state='ready' AND am.provider_entity_key IS NOT NULL)
+                    AS album_matched,t.title,
                 t.duration_ms::bigint AS duration_ms,l.value::bigint AS record_ms,
                 coalesce(t.display_title,t.title) AS record_title,
                 coalesce((SELECT v.value FROM entities_details v
@@ -368,16 +375,24 @@ async fn may_move(
     if song.file().holds_other() {
         return Ok(true);
     }
-    let place = |id: Uuid, found: Option<&RecordingVersion>| takes::Place {
+    // Nobody knows what stands on an album without a match.
+    if !song.album_matched {
+        return Ok(false);
+    }
+    // The album has the title of its files and that of its record.
+    let titles = [&song.album_title, &song.album_record];
+    let place = |id: Uuid, titled: Option<bool>| takes::Place {
         listed: listed.iter().any(|link| link.entity_id == Some(id)),
-        titled: found.map(|one| takes::on_album(one, &song.album_title)),
+        titled,
     };
     let to = client.versions(present, title, parts(title).0).await?;
-    let to = place(id, to.recordings.iter().find(|r| r.id == id));
+    let to = to.recordings.iter().find(|r| r.id == id);
+    let to = to.map(|r| titles.iter().any(|title| takes::on_album(r, title)));
     let held = &song.record_title;
     let from = client.versions(id, held, parts(held).0).await?;
-    let from = place(present, from.recordings.iter().find(|r| r.id == present));
-    Ok(!takes::leaves(from, to))
+    let from = from.recordings.iter().find(|r| r.id == present);
+    let from = from.map(|r| titles.iter().any(|title| takes::near_album(r, title)));
+    Ok(!takes::leaves(place(present, from), place(id, to)))
 }
 
 /// The first recording that is clearly better for the file than the one it has.
