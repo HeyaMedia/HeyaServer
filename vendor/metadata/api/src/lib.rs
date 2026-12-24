@@ -105,7 +105,24 @@ pub struct Hints {
     pub cast: Option<String>,
     pub duration_ms: Option<i64>,
     pub track_count: Option<i32>,
+    /// A store number found in the files. It is checked, never taken as identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clue: Option<StoreClue>,
 }
+
+/// Where to look first when a store would be searched.
+#[derive(Default, Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoreClue {
+    /// The Deezer album of an album, or the Deezer track of a song.
+    pub deezer: u64,
+    /// The lengths of an album's songs, which the answer must have too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_seconds: Vec<u32>,
+}
+
+/// The longest album that a clue is checked for.
+pub const CLUE_TRACKS: usize = 200;
 
 impl Hints {
     pub fn valid(&self) -> bool {
@@ -116,6 +133,10 @@ impl Hints {
                 .all(|v| !v.trim().is_empty() && v.len() <= 256 && !v.contains('\0'))
             && self.duration_ms.is_none_or(|n| n > 0)
             && self.track_count.is_none_or(|n| n > 0)
+            && self
+                .clue
+                .as_ref()
+                .is_none_or(|c| c.deezer > 0 && c.track_seconds.len() <= CLUE_TRACKS)
     }
 }
 #[derive(Debug, Default, Serialize, JsonSchema, Clone, Deserialize)]
