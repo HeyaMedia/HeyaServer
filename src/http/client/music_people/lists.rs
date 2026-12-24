@@ -6,9 +6,10 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 static EDITED: Notify = Notify::const_new();
-const PAUSE: Duration = Duration::from_secs(10 * 60);
-/// Items also come and go without a change to their credits.
-const LONGEST: Duration = Duration::from_secs(3600);
+const LOOK: Duration = Duration::from_secs(5 * 60);
+/// While credits keep changing, a pass runs this often at most.
+const BETWEEN: Duration = Duration::from_secs(30 * 60);
+const JOB: &str = "music_credits_page";
 
 /// Someone changed the library by hand and expects to see it.
 pub(crate) fn edited() {
@@ -16,28 +17,22 @@ pub(crate) fn edited() {
 }
 
 pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
-    let mut last: Option<(i64, Instant)> = None;
-    // A start has enough to do. The rows of the last run are still there.
+    let mut asked = false;
+    // A start has enough to do. The rows of the last pass are still there.
     tokio::select! {
         () = stop.cancelled() => return Ok(()),
         () = tokio::time::sleep(Duration::from_secs(60)) => {}
     }
     loop {
-        match changes(&pool).await {
-            Ok(now) => {
-                if last.is_none_or(|(old, at)| old != now || at.elapsed() > LONGEST) {
-                    match pass(&pool).await {
-                        Ok(()) => last = Some((now, Instant::now())),
-                        Err(error) => tracing::warn!(%error, "could not list the music credits"),
-                    }
-                }
-            }
-            Err(error) => tracing::warn!(%error, "could not look for changed music credits"),
+        if let Err(error) = look(&pool, asked).await {
+            tracing::warn!(%error, "could not list the music credits");
         }
+        asked = false;
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
-            () = tokio::time::sleep(PAUSE) => {}
+            () = tokio::time::sleep(LOOK) => {}
             () = EDITED.notified() => {
+                asked = true;
                 // One edit is often followed by more.
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -45,14 +40,49 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Res
     }
 }
 
-/// A number that grows with every change to the credits and works.
-async fn changes(pool: &PgPool) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
-        "SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint
-         FROM pg_stat_user_tables WHERE relname IN ('music_contributors','music_works')",
+/// Run a pass if someone asked, or if something changed and the last pass is
+/// old enough. One runs each day whatever the counts say.
+async fn look(pool: &PgPool, asked: bool) -> sqlx::Result<()> {
+    // Grows or shrinks with the credits, the works and what can be played.
+    let changes: i64 = sqlx::query_scalar(
+        "SELECT (SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::bigint
+                 FROM pg_stat_user_tables
+                 WHERE relname IN ('music_contributors','music_works'))
+             +(SELECT count(*) FROM entities WHERE NOT available AND kind IN ('album','track'))
+             +(SELECT count(*) FROM libraries WHERE removed_at IS NOT NULL)",
     )
     .fetch_one(pool)
-    .await
+    .await?;
+    let due: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM background_rounds WHERE job=$1
+             AND marked_at>now()-interval '1 day'
+             AND (changes=$2 OR marked_at>now()-make_interval(secs=>$3)))",
+    )
+    .bind(JOB)
+    .bind(changes)
+    // A pass must not miss its turn by the seconds that the last one took.
+    .bind((BETWEEN - LOOK / 2).as_secs_f64())
+    .fetch_one(pool)
+    .await?;
+    if !(asked || due) {
+        return Ok(());
+    }
+    let started: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await?;
+    pass(pool).await?;
+    sqlx::query(
+        "INSERT INTO background_rounds(job,marked_at,sweep_started_at,changes)
+         VALUES($1,$2,$2,$3) ON CONFLICT(job) DO UPDATE
+         SET marked_at=excluded.marked_at,sweep_started_at=excluded.sweep_started_at,
+             changes=excluded.changes",
+    )
+    .bind(JOB)
+    .bind(started)
+    .bind(changes)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn pass(pool: &PgPool) -> sqlx::Result<()> {
