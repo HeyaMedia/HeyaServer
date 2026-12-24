@@ -85,7 +85,6 @@ pub(super) struct Fill {
     /// that name them were read again.
     reread: HashSet<Uuid>,
     /// Artists with an album whose tags name another ID. They go first.
-    doubted: Option<(Instant, HashSet<Uuid>)>,
     seen: split::Seen,
     /// The rows of the checks, see [`kept`].
     whole: Kept<Album>,
@@ -283,7 +282,8 @@ fn instead<'a>(
     (others.next().is_none() && (count > 1 || tagged)).then_some(Move { mbid, record })
 }
 
-async fn doubted(pool: &PgPool) -> sqlx::Result<HashSet<Uuid>> {
+/// Those of these artists that a file tag already speaks against.
+async fn doubted(pool: &PgPool, artists: &[Uuid]) -> sqlx::Result<HashSet<Uuid>> {
     let found: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT a.parent_id FROM library_files_details d
          JOIN entity_files x ON x.file_id=d.file_id
@@ -291,9 +291,11 @@ async fn doubted(pool: &PgPool) -> sqlx::Result<HashSet<Uuid>> {
          JOIN entities a ON a.id=t.parent_id
          JOIN entities_details b ON b.entity_id=a.parent_id AND b.key='musicbrainz'
            AND b.ordinal>=$1
-         WHERE d.key='probe_music_tag_musicbrainz_albumartistid' AND lower(d.value)<>lower(b.value)",
+         WHERE d.key='probe_music_tag_musicbrainz_albumartistid' AND lower(d.value)<>lower(b.value)
+           AND a.parent_id=ANY($2) AND b.entity_id=ANY($2)",
     )
     .bind(PROVIDER_ORDINAL)
+    .bind(artists)
     .fetch_all(pool)
     .await?;
     Ok(found.into_iter().collect())
@@ -454,15 +456,19 @@ async fn whole(
     let scope = state.whole.scope(pool, kept::ARTISTS).await?;
     let rows = credited_albums(pool, scope.only.as_deref()).await?;
     let albums = state.whole.update(scope, rows, |album| album.artist);
-    if state
-        .doubted
-        .as_ref()
-        .is_none_or(|(until, _)| *until <= now)
-    {
-        state.doubted = Some((now + AGE, doubted(pool).await?));
-    }
-    let mut artists: Vec<_> = albums.chunk_by(|a, b| a.artist == b.artist).collect();
-    if let Some((_, doubted)) = &state.doubted {
+    // The artists that still wait for their check.
+    let mut artists: Vec<_> = albums
+        .chunk_by(|a, b| a.artist == b.artist)
+        .filter(|albums| {
+            let artist = albums[0].artist;
+            albums.iter().all(|album| album.record.is_some())
+                && !state.is_settled(Check::Whole, artist, entry_stamp(albums))
+                && state.tried.get(&artist).is_none_or(|at| *at <= now)
+        })
+        .collect();
+    if !artists.is_empty() {
+        let open: Vec<Uuid> = artists.iter().map(|albums| albums[0].artist).collect();
+        let doubted = doubted(pool, &open).await?;
         artists.sort_by_key(|albums| !doubted.contains(&albums[0].artist));
     }
     // Fetch what is missing several at a time, before the checks ask one by one.
@@ -474,12 +480,6 @@ async fn whole(
             continue;
         };
         let seen = entry_stamp(albums);
-        if albums.iter().any(|album| album.record.is_none())
-            || state.is_settled(Check::Whole, artist.artist, seen)
-            || state.tried.get(&artist.artist).is_some_and(|at| *at > now)
-        {
-            continue;
-        }
         for record in albums.iter().filter_map(|album| album.record) {
             if !state.read_credits(pool, client, &[record], until).await? {
                 return Ok(());
