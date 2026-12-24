@@ -17,6 +17,7 @@ mod playback;
 mod profile;
 mod server;
 mod session;
+mod settings;
 mod speed;
 mod stream;
 mod subtitles;
@@ -182,7 +183,10 @@ fn routes() -> Router<PgPool> {
         .route("/shows/{item}/episodes", get(lists::episodes))
         .route("/persons", get(lists::persons))
         .route("/mediasegments/{item}", get(lists::segments))
-        .route("/displaypreferences/{name}", get(lists::display))
+        .route(
+            "/displaypreferences/{name}",
+            get(settings::read).post(settings::keep),
+        )
         .route(
             "/userplayeditems/{item}",
             post(marks::watched).delete(marks::not_watched),

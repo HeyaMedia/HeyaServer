@@ -101,6 +101,24 @@ expect("where a film is", [i["Id"] for i in ask(f"/Items/{film['Id']}/Ancestors"
 own = ask("/Sessions")[1]
 expect("only its own sign-in", ([s["UserId"] for s in own], "LastPlaybackCheckIn" in own[0]), ([me], True))
 
+# What an app keeps on the server.
+place = f"/DisplayPreferences/{films}"
+usual = ask(place, client="tv")[1]
+expect("usual settings", (usual["SortBy"], usual["CustomPrefs"]), ("SortName", {}))
+kept = {**usual, "SortBy": "DateCreated", "CustomPrefs": {"PosterSize": "MED", "empty": None}}
+expect("settings are kept", ask(place, kept, client="tv")[0], 204)
+expect("and come back", ask(place, client="tv")[1], {**kept, "CustomPrefs": {"PosterSize": "MED"}})
+expect("not for another app", ask(place, client="web")[1]["CustomPrefs"], {})
+expect("not for another page", ask(f"/DisplayPreferences/{shows}", client="tv")[1]["CustomPrefs"], {})
+expect("a second time", ask(place, {**kept, "CustomPrefs": {"rows": "3"}}, client="tv")[0], 204)
+expect("the last one stands", ask(place, client="tv")[1]["CustomPrefs"], {"rows": "3"})
+expect("not for another account", ask(place, kept, client="tv", userId="0" * 31 + "1")[0], 403)
+expect("too many values", ask(place, {"CustomPrefs": {str(n): "" for n in range(201)}}, client="tv")[0], 400)
+page = {"CustomPrefs": {str(n): "" for n in range(200)}}
+expect("pages fill up", [ask(f"/DisplayPreferences/{n}", page, client="tv")[0] for n in range(11)],
+       [204] * 9 + [400] * 2)
+expect("a full account keeps what it had", ask(place, client="tv")[1]["CustomPrefs"], {"rows": "3"})
+
 # Pictures.
 poster = f"/Items/{film['Id']}/Images/Primary"
 code, data, headers = ask(poster, maxWidth=100)
@@ -117,7 +135,7 @@ expect("another account in the path", ask(f"/Users/{other}/Items")[0], 403)
 expect("a bad account", ask("/Items", userId="x")[0], 400)
 expect("a bad limit", ask("/Items", limit="x")[0], 400)
 kept, token = token, None
-for path in (poster, "/Items", "/UserViews", f"/Items/{film['Id']}", "/Persons", "/Genres", "/Studios",
+for path in (poster, place, "/Items", "/UserViews", f"/Items/{film['Id']}", "/Persons", "/Genres", "/Studios",
              "/Items/Filters", "/Items/Suggestions", "/Shows/Upcoming", "/Sessions", f"/Items/{film['Id']}/Similar"):
     expect(f"{path} without a sign-in", ask(path)[0], 401)
 token = kept

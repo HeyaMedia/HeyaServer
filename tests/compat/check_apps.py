@@ -26,7 +26,6 @@ URL, token = os.environ["JELLYFIN_URL"], None
 # What Heya refuses on purpose, with the reason.
 REFUSED = {
     "POST /devices/options -> 501": "an app cannot rename itself",
-    "POST /displaypreferences/{} -> 501": "Heya does not keep the settings of an app yet",
 }
 problems, counts = collections.defaultdict(set), collections.Counter()
 

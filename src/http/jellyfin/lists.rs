@@ -1076,25 +1076,6 @@ pub(super) async fn segments(
     json(&page(items, 0))
 }
 
-/// Heya keeps no such settings for apps, so each one gets the usual values.
-pub(super) async fn display(_: Caller, names: Names, params: Params) -> Json<Value> {
-    let name = names.get("name").cloned().unwrap_or_default();
-    Json(json!({
-        "Id": name,
-        "SortBy": "SortName",
-        "RememberIndexing": false,
-        "PrimaryImageHeight": 250,
-        "PrimaryImageWidth": 250,
-        "CustomPrefs": {},
-        "ScrollDirection": "Horizontal",
-        "ShowBackdrop": true,
-        "RememberSorting": false,
-        "SortOrder": "Ascending",
-        "ShowSidebar": false,
-        "Client": params.get("client").unwrap_or("emby"),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
