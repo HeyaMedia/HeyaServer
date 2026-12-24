@@ -59,7 +59,7 @@ pub(crate) use items::{
     start_root,
 };
 pub(crate) use keywords::fill_keywords;
-pub(crate) use snapshots::{Recheck, recheck, relanguage};
+pub(crate) use snapshots::{Recheck, clear_projection as clear_match, recheck, relanguage};
 pub(crate) use storefront::queue as queue_store_tags;
 pub use sync::consume;
 pub(crate) use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};

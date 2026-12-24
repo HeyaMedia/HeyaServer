@@ -133,11 +133,19 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
     )
     .fetch_one(&pool)
     .await?;
-    let synchronization = sqlx::query_as::<_, Synchronization>(
-        // A title without files keeps its place, but nobody asks for it.
-        "WITH states AS (
+    let statement = sqlx::query_as::<_, Synchronization>(
+        // A title without files keeps its place, but nobody asks for it. The
+        // items to choose for are those that the review list asks about.
+        sqlx::AssertSqlSafe(format!("WITH states AS (
             SELECT match_state,count(*) AS n FROM entity_metadata
-            WHERE match_state NOT IN ('queued','pending') GROUP BY match_state
+            WHERE match_state NOT IN ('queued','pending','needs_review') GROUP BY match_state
+            UNION ALL
+            SELECT 'needs_review',count(*) FROM (SELECT entity_id FROM entity_metadata
+                WHERE match_state='needs_review' AND dismissed_fingerprint IS NULL OFFSET 0) m
+            CROSS JOIN LATERAL (SELECT id,parent_id,kind FROM entities
+                WHERE id=m.entity_id AND available OFFSET 0) e
+            WHERE ({}) IS NULL
+            HAVING count(*)>0
             UNION ALL
             SELECT m.match_state,count(*) FROM entity_metadata m
             WHERE m.match_state IN ('queued','pending')
@@ -156,10 +164,20 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
                 (SELECT coalesce(sum(n),0)::bigint FROM states
                  WHERE match_state IN ('queued','pending')) AS pending_snapshots,
                 (SELECT coalesce(sum(n),0)::bigint FROM states WHERE match_state='failed') AS failed_snapshots,
-                (SELECT coalesce(json_object_agg(match_state,n),'{}') FROM states) AS lookup_counts
+                (SELECT coalesce(json_object_agg(match_state,n),'{{}}') FROM states) AS lookup_counts
          FROM metadata_sync",
+            super::metadata::settles("e.id", "e.parent_id", "e.kind")
+        )),
     )
-    .fetch_one(&pool);
+    ;
+    // Compiling this first takes longer than running it.
+    let synchronization = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL jit=off").execute(&mut *tx).await?;
+        let row = statement.fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(row)
+    };
     // Each of these reads much of a large table, so they run side by side.
     let (mut metadata, fingerprints, stats) = tokio::try_join!(
         synchronization,
@@ -186,7 +204,7 @@ struct Event {
     occurred_at: crate::Timestamp,
     actor_id: Option<Uuid>,
     username: Option<String>,
-    #[schemars(extend("enum" = ["scan.started","scan.requested","scan.completed","scan.failed","scan.cancelled","scan.interrupted","task.queued","task.requested","task.completed","task.cancelled","task.interrupted","task.failed","library.created","library.configured","library.relocated","library.path_added","library.path_updated","library.path_deleted","library.deleted","library.markers","probe.requested","user.created","user.deleted","user.password","user.grants","user.status","user.role","user.limits","user.permissions","session.revoked","sonic.requested","queue.paused","queue.resumed","job.retried","job.cancel_requested","metadata.refreshed","library.refreshed","metadata.retried","metadata.selected","metadata.rejected","metadata.reopened","metadata.title_edited","metadata.title_reset","metadata.rematched","metadata.original_requested","metadata.season_order","metadata.absolute_order","schedule.configured","logging.configured","playback.stopped","account.password_changed","account.sessions_revoked","account.sign_in_failed"]))]
+    #[schemars(extend("enum" = ["scan.started","scan.requested","scan.completed","scan.failed","scan.cancelled","scan.interrupted","task.queued","task.requested","task.completed","task.cancelled","task.interrupted","task.failed","library.created","library.configured","library.relocated","library.path_added","library.path_updated","library.path_deleted","library.deleted","library.markers","probe.requested","user.created","user.deleted","user.password","user.grants","user.status","user.role","user.limits","user.permissions","session.revoked","sonic.requested","queue.paused","queue.resumed","job.retried","job.cancel_requested","metadata.refreshed","library.refreshed","metadata.retried","metadata.selected","metadata.rejected","metadata.reopened","metadata.undone","metadata.title_edited","metadata.title_reset","metadata.rematched","metadata.original_requested","metadata.season_order","metadata.absolute_order","schedule.configured","logging.configured","playback.stopped","account.password_changed","account.sessions_revoked","account.sign_in_failed"]))]
     action: String,
     subject: String,
     subject_name: Option<String>,

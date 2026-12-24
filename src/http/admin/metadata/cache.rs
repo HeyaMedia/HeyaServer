@@ -42,6 +42,8 @@ pub(super) struct Details {
     pub year: Option<i32>,
     pub poster: Option<String>,
     pub runtime: Option<i32>,
+    /// The songs of one release. A release group lists none.
+    pub songs: Option<i32>,
     pub note: Option<String>,
     /// The credited artists of a music record.
     pub artists: Vec<String>,
@@ -286,6 +288,15 @@ async fn details(client: &Client, record: Record) -> Details {
             .and_then(|images| crate::http::choose_artwork(&images, "poster")),
         runtime: match &record.detail {
             Detail::Movie(film) => film.runtime.filter(|minutes| *minutes > 0),
+            _ => None,
+        },
+        songs: match &record.detail {
+            Detail::Release(release) => release
+                .media
+                .iter()
+                .map(|medium| medium.track_count)
+                .sum::<Option<i32>>()
+                .filter(|songs| *songs > 0),
             _ => None,
         },
         note: note(&record),

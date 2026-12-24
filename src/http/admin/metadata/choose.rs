@@ -18,6 +18,9 @@ pub(super) struct ItemChoice {
 pub(super) struct Choices {
     /// At most 200.
     choices: Vec<ItemChoice>,
+    /// Names these choices for an undo. Calls of one action share it. The
+    /// server makes one when it is left out.
+    batch: Option<Uuid>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -40,6 +43,8 @@ pub(super) struct ChoiceResult {
 #[derive(Serialize, JsonSchema)]
 pub(super) struct ChoiceResults {
     results: Vec<ChoiceResult>,
+    /// Send this to the library's undo to take the choices back.
+    undo: Uuid,
 }
 
 pub(super) async fn choose(
@@ -52,6 +57,7 @@ pub(super) async fn choose(
         return Err(invalid());
     }
     library_takes_choices(&pool, id).await?;
+    let batch = undo::batch(&pool, &actor, input.batch).await?;
     // Reading the candidates is the slow part, so several items share it.
     let checked: Vec<_> = stream::iter(input.choices)
         .map(|item| check(&pool, id, item))
@@ -61,7 +67,7 @@ pub(super) async fn choose(
     let mut results = Vec::with_capacity(checked.len());
     for (item, found) in checked {
         let result = match found {
-            Ok(Some(receipt)) => apply(&pool, &actor, &item, receipt).await,
+            Ok(Some(receipt)) => apply(&pool, &actor, &item, receipt, batch).await,
             Ok(None) => Ok(Outcome::NotFound),
             Err(error) => Err(error),
         };
@@ -71,7 +77,10 @@ pub(super) async fn choose(
             result: result.unwrap_or(Outcome::ReviewChanged),
         });
     }
-    Ok(Json(ChoiceResults { results }))
+    Ok(Json(ChoiceResults {
+        results,
+        undo: batch,
+    }))
 }
 
 /// The lookup whose candidates hold the choice, or `None` for an item that the
@@ -111,7 +120,13 @@ async fn receipt(pool: &PgPool, library: Uuid, item: &ItemChoice) -> Result<Opti
     Ok(Some(receipt))
 }
 
-async fn apply(pool: &PgPool, actor: &Admin, item: &ItemChoice, receipt: Uuid) -> Result<Outcome> {
+async fn apply(
+    pool: &PgPool,
+    actor: &Admin,
+    item: &ItemChoice,
+    receipt: Uuid,
+    batch: Uuid,
+) -> Result<Outcome> {
     let mut tx = pool.begin().await?;
     let current: Option<Uuid> = sqlx::query_scalar(
         "SELECT lookup_request_key FROM entity_metadata
@@ -121,7 +136,11 @@ async fn apply(pool: &PgPool, actor: &Admin, item: &ItemChoice, receipt: Uuid) -
     .fetch_optional(&mut *tx)
     .await?
     .flatten();
-    if current != Some(receipt) || !select_in(&mut tx, &item.id.to_string(), item.choice).await? {
+    if current != Some(receipt) {
+        return Ok(Outcome::ReviewChanged);
+    }
+    undo::remember(&mut tx, batch, actor, item.id, item.choice).await?;
+    if !select_in(&mut tx, &item.id.to_string(), item.choice).await? {
         return Ok(Outcome::ReviewChanged);
     }
     audit(&mut tx, actor, "metadata.selected", item.id).await?;

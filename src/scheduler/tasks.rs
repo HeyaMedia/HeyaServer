@@ -145,6 +145,10 @@ async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
             )
             .execute(pool)
             .await?;
+            // An accepted match can be taken back for 30 days.
+            sqlx::query("DELETE FROM metadata_undo WHERE accepted_at < now() - interval '30 days'")
+                .execute(pool)
+                .await?;
             sqlx::query("DELETE FROM playback_sessions WHERE expires_at <= now()")
                 .execute(pool)
                 .await?;

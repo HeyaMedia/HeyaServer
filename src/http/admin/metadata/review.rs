@@ -32,7 +32,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Accept the items whose only candidate agrees, or count them")
                     .response::<200, Json<Approval>>()
                     .response::<404, Json<Problem>>(),
-                &["enrichment_disabled"],
+                &["enrichment_disabled", "undo_taken"],
             )
         }),
     )
@@ -54,6 +54,14 @@ pub(super) struct Candidate {
     #[serde(serialize_with = "crate::http::poster_address")]
     pub poster: Option<String>,
     pub runtime_minutes: Option<i32>,
+    /// Songs of the album here, for an album.
+    pub songs_here: Option<i64>,
+    /// Songs of the candidate, where a stored record says.
+    pub songs_there: Option<i32>,
+    /// Year of the files or folder, for an album.
+    pub year_here: Option<i32>,
+    /// Year of the candidate, for an album.
+    pub year_there: Option<i32>,
     /// Title, and year, runtime or artist agree and no other candidate has
     /// this title.
     pub sure: bool,
@@ -279,6 +287,11 @@ fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
                 note: details.as_ref().and_then(|d| d.note.clone()),
                 poster: details.as_ref().and_then(|d| d.poster.clone()),
                 runtime_minutes: minutes,
+                // The list adds what only its own rows know.
+                songs_here: None,
+                songs_there: details.as_ref().and_then(|d| d.songs),
+                year_here: wanted.year.filter(|_| wanted.kind == "album"),
+                year_there: judged.year.filter(|_| wanted.kind == "album"),
                 sure: judged.title
                     && same == 1
                     && judged.artist != Some(false)
@@ -412,6 +425,31 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
         .collect();
     let waiting = wanted_all(pool, items).await?;
     let found = gather(pool, &waiting, until).await?;
+    let albums: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| row.kind == "album")
+        .map(|row| row.id)
+        .collect();
+    let songs: HashMap<Uuid, i64> = sqlx::query_as(
+        "SELECT parent_id,count(*) FROM entities
+         WHERE parent_id=ANY($1) AND kind='track' AND available GROUP BY parent_id",
+    )
+    .bind(&albums)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    // An album that was matched before knows the songs of that release.
+    let editions: HashMap<(Uuid, Uuid), i32> = sqlx::query_as(
+        "SELECT album_id,record_id,record_songs FROM album_editions
+         WHERE album_id=ANY($1) AND record_id IS NOT NULL AND record_songs IS NOT NULL",
+    )
+    .bind(&albums)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(album, record, songs): (Uuid, Uuid, i32)| ((album, record), songs))
+    .collect();
     let mut candidates: HashMap<Uuid, Option<Vec<Candidate>>> = waiting
         .iter()
         .zip(found)
@@ -427,7 +465,17 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
     for row in rows {
         row.reason_text = reason_text(&row.reason).to_owned();
         match candidates.remove(&row.id) {
-            Some(Some(list)) => {
+            Some(Some(mut list)) => {
+                for candidate in &mut list {
+                    if row.kind != "album" {
+                        break;
+                    }
+                    candidate.songs_here = songs.get(&row.id).copied();
+                    let known = candidate.provider_id.map(|record| (row.id, record));
+                    candidate.songs_there = candidate
+                        .songs_there
+                        .or_else(|| known.and_then(|key| editions.get(&key).copied()));
+                }
                 if let Some(first) = list.first() {
                     row.proposed = Some(first.title.clone());
                 }
@@ -476,6 +524,9 @@ struct Approve {
     limit: Option<i64>,
     /// Continue after the `next` of an earlier response.
     after: Option<Uuid>,
+    /// Names what is accepted for an undo. Calls of one action share it. The
+    /// server makes one when it is left out.
+    batch: Option<Uuid>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -501,6 +552,9 @@ struct Skipped {
 #[derive(Serialize, JsonSchema)]
 struct Approval {
     dry_run: bool,
+    /// Send this to the library's undo to take back what was accepted. Null
+    /// with `dry_run`.
+    undo: Option<Uuid>,
     /// Queued for matching, or with `dry_run` what would be.
     accepted: Vec<Accepted>,
     skipped: Vec<Skipped>,
@@ -623,35 +677,51 @@ async fn approve(
     let until = Instant::now() + APPROVE_WAIT;
     library_takes_choices(&pool, id).await?;
     let size = input.limit.unwrap_or(100).clamp(1, 200);
+    let batch = if input.dry_run {
+        None
+    } else {
+        Some(undo::batch(&pool, &actor, input.batch).await?)
+    };
     // A dismissed item stays dismissed.
-    const WAITING: &str =
-        "FROM entity_metadata m JOIN entities e ON e.id=m.entity_id AND e.available
-        WHERE e.library_id=$1 AND m.match_state='needs_review' AND m.dismissed_fingerprint IS NULL
-          AND ($2::text IS NULL OR e.kind=$2) AND ($3::uuid[] IS NULL OR e.id=ANY($3))
-          AND ($4::uuid IS NULL OR e.id>$4)";
+    // Nor is one accepted that needs no choice, so that the count of clear
+    // ones is the count accepted.
+    // It starts from the few that wait, not from every title.
+    let waiting = format!(
+        "FROM (SELECT entity_id FROM entity_metadata
+            WHERE match_state='needs_review' AND dismissed_fingerprint IS NULL OFFSET 0) m
+        CROSS JOIN LATERAL (SELECT id,parent_id,kind,display_title FROM entities
+            WHERE id=m.entity_id AND library_id=$1 AND available OFFSET 0) e
+        WHERE ($2::text IS NULL OR e.kind=$2) AND ($3::uuid[] IS NULL OR e.id=ANY($3))
+          AND ($4::uuid IS NULL OR e.id>$4) AND ({}) IS NULL",
+        settles("e.id", "e.parent_id", "e.kind")
+    );
+    // Compiling these statements takes longer than running them.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL jit=off").execute(&mut *tx).await?;
     let items: Vec<(Uuid, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT e.id,e.kind,e.display_title {WAITING} ORDER BY e.id LIMIT $5"
+        "SELECT e.id,e.kind,e.display_title {waiting} ORDER BY e.id LIMIT $5"
     )))
     .bind(id)
     .bind(&input.kind)
     .bind(&input.ids)
     .bind(input.after)
     .bind(size)
-    .fetch_all(&pool)
+    .fetch_all(&mut *tx)
     .await?;
     let next = items.last().map(|item| item.0);
     let remaining: i64 = match next {
         Some(last) => {
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {WAITING}")))
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {waiting}")))
                 .bind(id)
                 .bind(&input.kind)
                 .bind(&input.ids)
                 .bind(last)
-                .fetch_one(&pool)
+                .fetch_one(&mut *tx)
                 .await?
         }
         None => 0,
     };
+    tx.commit().await?;
 
     let titles: Vec<_> = items.iter().map(|item| item.2.clone()).collect();
     let waiting = wanted_all(&pool, items).await?;
@@ -659,6 +729,7 @@ async fn approve(
 
     let mut report = Approval {
         dry_run: input.dry_run,
+        undo: batch,
         accepted: Vec::new(),
         skipped: Vec::new(),
         remaining,
@@ -670,9 +741,10 @@ async fn approve(
             Err(reason) => Err(reason),
             Ok((hit, judged)) => {
                 let mut changed = false;
-                if !input.dry_run {
+                if let Some(batch) = batch {
                     let choice = hit.candidate.or(hit.id).ok_or_else(invalid)?;
                     let mut tx = pool.begin().await?;
+                    undo::remember(&mut tx, batch, &actor, item, choice).await?;
                     if select_in(&mut tx, &item.to_string(), choice).await? {
                         audit(&mut tx, &actor, "metadata.selected", item).await?;
                         tx.commit().await?;

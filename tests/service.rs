@@ -33,6 +33,8 @@ mod library;
 mod listen;
 #[path = "service/markers.rs"]
 mod markers;
+#[path = "service/match_undo.rs"]
+mod match_undo;
 #[path = "service/missing_films.rs"]
 mod missing_films;
 #[path = "service/music_people.rs"]

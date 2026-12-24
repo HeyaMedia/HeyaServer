@@ -1331,7 +1331,7 @@ async fn unmark(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
+pub(crate) async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     unmark(tx, id).await?;
     writer::clear(tx, id).await?;
     credits::clear(tx, id).await?;

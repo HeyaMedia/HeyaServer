@@ -8,6 +8,8 @@ mod files;
 mod grouping;
 mod numbering;
 mod review;
+mod settles;
+mod undo;
 mod waiting;
 
 use super::*;
@@ -18,6 +20,7 @@ use crate::metadata::{
 use futures_util::{StreamExt, stream};
 pub(crate) use grouping::sort_reviews;
 use heya_metadata_client::api::{Hit, StoppedProvider, subtitles::SubtitleAccount};
+pub(super) use settles::settles;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -25,6 +28,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(files::routes())
         .merge(numbering::routes())
         .merge(review::routes())
+        .merge(undo::routes())
         .api_route(
             "/v1/admin/subtitles/account",
             get_with(subtitle_account, |op| {
@@ -59,7 +63,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                         .summary("Accept the chosen candidates of up to 200 items")
                         .response::<200, Json<choose::ChoiceResults>>()
                         .response::<404, Json<Problem>>(),
-                    &["enrichment_disabled"],
+                    &["enrichment_disabled", "undo_taken"],
                 )
             }),
         )
@@ -141,7 +145,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             post_with(select, |op| {
                 admin(op, "adminSelectLookup")
                     .summary("Choose a candidate from this item's current result")
-                    .response::<202, ()>()
+                    .response::<202, Json<Selected>>()
             }),
         )
 }
@@ -175,7 +179,9 @@ struct ReviewFilter {
     /// artist, album, track, movie, series, season, episode, book or audiobook.
     kind: Option<String>,
     /// Why an item waits for a selection: clear, one, same_name, several, none
-    /// or unread.
+    /// or unread. Or `settles` for items that need no choice of their own and
+    /// `not_found` for items that no provider knows. Without a group, the
+    /// `attention` and `ambiguous` scopes hold neither.
     group: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -192,7 +198,16 @@ const KINDS: [&str; 9] = [
     "book",
     "audiobook",
 ];
-const GROUPS: [&str; 6] = ["clear", "one", "same_name", "several", "none", "unread"];
+const GROUPS: [&str; 8] = [
+    "clear",
+    "one",
+    "same_name",
+    "several",
+    "none",
+    "unread",
+    "settles",
+    "not_found",
+];
 
 #[derive(Default, Serialize, JsonSchema)]
 struct ReviewCounts {
@@ -207,6 +222,11 @@ struct ReviewCounts {
     kinds: std::collections::BTreeMap<String, i64>,
     /// Rows of the scope and kind that wait for a selection, by why they do.
     groups: std::collections::BTreeMap<String, i64>,
+    /// Items that need no choice of their own, by kind. They are in no other
+    /// count.
+    settles: std::collections::BTreeMap<String, i64>,
+    /// Items that no provider knows, by kind. They are in no other count.
+    not_found: std::collections::BTreeMap<String, i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -214,6 +234,7 @@ struct Tally {
     status: String,
     local_kind: String,
     review_group: Option<String>,
+    bucket: Option<String>,
     scoped: bool,
     count: i64,
 }
@@ -231,6 +252,9 @@ struct ReviewRow {
     /// or unread.
     #[sqlx(rename = "review_group")]
     group: Option<String>,
+    /// Why the item needs no choice of its own: `album`, `open_work` or
+    /// `guest`.
+    settles: Option<String>,
     state: Option<String>,
     enabled: bool,
     has_lookup: bool,
@@ -407,6 +431,9 @@ async fn review_page(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
+    // These statements read a library once. Compiling them first takes
+    // seconds, several times what it saves.
+    sqlx::query("SET LOCAL jit=off").execute(&mut *tx).await?;
     sqlx::query("SELECT id FROM libraries WHERE id = $1 AND removed_at IS NULL")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -455,12 +482,23 @@ async fn review_page(
     // OFFSET 0 computes each status once. Folded into the counts, every
     // filter would hash every row again. The page stays folded, so it can stop
     // after the rows it shows.
+    // An item that settles itself or was not found is counted there and in no
+    // other place.
+    let bucket = format!(
+        "CASE WHEN q.status IN ('pending','retryable','blocked') AND q.issue IS NULL
+                   AND q.state IN ('needs_selection','no_match')
+              THEN coalesce({}, CASE WHEN q.state='no_match' THEN 'not_found' END) END",
+        settles("q.id", "q.parent_id", "q.local_kind")
+    );
+    let buckets =
+        format!(", review_buckets AS (SELECT q.*, {bucket} AS bucket FROM review_queue q)");
     let summary = format!(
-        "{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}
-        SELECT status, local_kind, review_group, scoped, count(*) AS count
-        FROM (SELECT status, local_kind, review_group, coalesce(({scope}), false) AS scoped
-              FROM (SELECT * FROM review_queue OFFSET 0) q) t
-        GROUP BY status, local_kind, review_group, scoped"
+        "{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}{buckets}
+        SELECT status, local_kind, CASE WHEN bucket IS NULL THEN review_group END AS review_group,
+               bucket, scoped, count(*) AS count
+        FROM (SELECT status, local_kind, review_group, bucket, coalesce(({scope}), false) AS scoped
+              FROM (SELECT * FROM review_buckets OFFSET 0) q) t
+        GROUP BY 1, 2, 3, 4, 5"
     );
     let tallies: Vec<Tally> = sqlx::query_as(sqlx::AssertSqlSafe(summary))
         .bind(id)
@@ -478,7 +516,29 @@ async fn review_page(
                 .await?;
         counts.matched = items - tallies.iter().map(|tally| tally.count).sum::<i64>();
     }
+    let chooses = group.is_none() && matches!(name, "attention" | "ambiguous");
     for tally in tallies {
+        if let Some(bucket) = tally.bucket.as_deref() {
+            let of = if bucket == "not_found" {
+                &mut counts.not_found
+            } else {
+                &mut counts.settles
+            };
+            *of.entry(tally.local_kind.clone()).or_default() += tally.count;
+            let asked = match group {
+                Some("settles") => bucket != "not_found",
+                Some("not_found") => bucket == "not_found",
+                _ => false,
+            };
+            let shown = asked || (group.is_none() && !chooses);
+            if tally.scoped && shown {
+                if kind.is_none_or(|v| v == tally.local_kind) {
+                    counts.total += tally.count;
+                }
+                *counts.kinds.entry(tally.local_kind).or_default() += tally.count;
+            }
+            continue;
+        }
         let status = match tally.status.as_str() {
             "pending" => &mut counts.pending,
             "matched" => &mut counts.matched,
@@ -505,11 +565,18 @@ async fn review_page(
 
     // Expand display evidence only for paged IDs. The sidecar fields are a
     // whitelist and the audit lookup shares one scan across the page.
+    let of_group = match group {
+        Some("settles") => "q.bucket IN ('album','open_work','guest')",
+        Some("not_found") => "q.bucket='not_found'",
+        Some(_) => "q.bucket IS NULL AND q.review_group = $8",
+        None if chooses => "q.bucket IS NULL",
+        None => "true",
+    };
     let page = format!(
-        r#"{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}, page AS MATERIALIZED (
-            SELECT * FROM review_queue q WHERE ({scope})
+        r#"{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}{buckets}, page AS MATERIALIZED (
+            SELECT * FROM review_buckets q WHERE ({scope})
                 AND ($7::text IS NULL OR q.local_kind = $7)
-                AND ($8::text IS NULL OR q.review_group = $8)
+                AND ($8::text IS NULL OR true) AND ({of_group})
             ORDER BY id LIMIT $5 OFFSET $6
         ), duplicate_rows AS (
             SELECT q.id AS item, d.title, d.year, d.id,
@@ -523,7 +590,9 @@ async fn review_page(
             FROM audit_log a JOIN page q ON a.object_key = q.id::text
             WHERE a.object_type = 'metadata' ORDER BY a.object_key, a.created_at DESC, a.id DESC
         )
-        SELECT q.id, q.title, q.kind, q.year, q.status, q.review_group, q.state, q.enabled, q.has_lookup, q.version,
+        SELECT q.id, q.title, q.kind, q.year, q.status,
+               CASE WHEN q.bucket IS NULL THEN q.review_group END AS review_group,
+               nullif(q.bucket, 'not_found') AS settles, q.state, q.enabled, q.has_lookup, q.version,
                nullif(concat_ws(' · ', g.title, p.title), '') AS context,
                q.entity_id, q.absolute_order, q.number, q.local_title,
                coalesce(q.issue, CASE WHEN q.no_edition THEN 'no_edition_fits'
@@ -1179,6 +1248,15 @@ async fn retry(
 struct Choice {
     /// Use the provider candidate token when present, otherwise the catalog ID.
     choice: Uuid,
+    /// Names this choice for an undo. Calls of one action share it. The
+    /// server makes one when it is left out.
+    batch: Option<Uuid>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Selected {
+    /// Send this to the library's undo to take the choice back.
+    undo: Uuid,
 }
 
 async fn select(
@@ -1186,7 +1264,8 @@ async fn select(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Json(data): Json<Choice>,
-) -> Result<StatusCode> {
+) -> Result<(StatusCode, Json<Selected>)> {
+    let batch = undo::batch(&pool, &actor, data.batch).await?;
     let current = read(pool.clone(), Filter::default(), Some(id))
         .await?
         .pop()
@@ -1214,13 +1293,16 @@ async fn select(
     .fetch_optional(&mut *tx)
     .await?
     .flatten();
-    if current_receipt != Some(receipt) || !select_in(&mut tx, &id.to_string(), data.choice).await?
-    {
+    if current_receipt != Some(receipt) {
+        return Err(conflict("invalid_candidate"));
+    }
+    undo::remember(&mut tx, batch, &actor, id, data.choice).await?;
+    if !select_in(&mut tx, &id.to_string(), data.choice).await? {
         return Err(conflict("invalid_candidate"));
     }
     audit(&mut tx, &actor, "metadata.selected", id).await?;
     tx.commit().await?;
-    Ok(StatusCode::ACCEPTED)
+    Ok((StatusCode::ACCEPTED, Json(Selected { undo: batch })))
 }
 
 #[derive(Serialize, JsonSchema)]
