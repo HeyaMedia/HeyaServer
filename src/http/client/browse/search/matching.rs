@@ -116,13 +116,13 @@ impl Terms {
     /// punctuation to remove and read many rows, so they only drop the dots of
     /// names such as "E.T.".
     fn key(&self, sql: &mut QueryBuilder<Postgres>, expression: &str) {
-        sql.push(if self.short() {
-            "replace(lower("
+        if self.short() {
+            sql.push("replace(lower(")
+                .push(expression)
+                .push("),'.','')");
         } else {
-            "heya_search_title("
-        })
-        .push(expression)
-        .push(if self.short() { "),'.','')" } else { ")" });
+            sql.push(folded(expression));
+        }
     }
 
     /// True when the row `b` holds every word.
@@ -154,24 +154,21 @@ impl Terms {
         } else if word.literal || word.chars() < 3 {
             sql.push("b.search_terms LIKE ").push_bind(word.contains());
         } else {
-            sql.push("heya_search_loose(b.search_terms) LIKE ")
-                .push_bind(word.contains());
+            sql.push("b.search_loose LIKE ").push_bind(word.contains());
         }
     }
 
     /// True when a word of the text starts with each Latin word. A word found
     /// only inside another, as "pice" in "spice", says little.
-    fn starts_words(&self, sql: &mut QueryBuilder<Postgres>, key: &str, expression: &str) {
+    fn starts_words(&self, sql: &mut QueryBuilder<Postgres>, column: &str) {
         for word in self
             .words
             .iter()
             .filter(|w| !w.literal && w.text.is_ascii())
         {
             sql.push(" AND (' '||")
-                .push(key)
-                .push("(")
-                .push(expression)
-                .push(")) LIKE ")
+                .push(column)
+                .push(") LIKE ")
                 .push_bind(format!("% {}%", escape(&word.text)));
         }
     }
@@ -179,9 +176,9 @@ impl Terms {
     /// True when the folded name in `expression` holds every word.
     pub(super) fn name_matches(&self, sql: &mut QueryBuilder<Postgres>, expression: &str) {
         let patterns: Vec<String> = self.words.iter().map(Word::in_name).collect();
-        sql.push("(' '||heya_search_title(")
-            .push(expression)
-            .push(")) LIKE ALL(")
+        sql.push("(' '||")
+            .push(folded(expression))
+            .push(") LIKE ALL(")
             .push_bind(patterns)
             .push(")");
     }
@@ -211,8 +208,7 @@ impl Terms {
                     .push_bind(word.contains())
                     .push(",NFC)");
             } else {
-                sql.push("heya_search_title(p.name) LIKE ")
-                    .push_bind(word.contains());
+                sql.push("p.search_name LIKE ").push_bind(word.contains());
             }
         }
         sql.push(")");
@@ -279,12 +275,21 @@ impl Terms {
                 .iter()
                 .map(|w| format!("% {} %", escape(&w.text)))
                 .collect();
-            sql.push("CASE WHEN (' '||heya_search_loose(b.search_terms)||' ') LIKE ALL(")
+            sql.push("CASE WHEN (' '||b.search_loose||' ') LIKE ALL(")
                 .push_bind(whole)
                 .push(") THEN 5 ELSE ")
                 .push(ELSEWHERE.to_string())
                 .push(" END");
         });
+    }
+}
+
+/// A name as it is compared. Titles and people have theirs stored.
+fn folded(expression: &str) -> String {
+    match expression {
+        "b.display_title" => "b.search_title".into(),
+        "p.name" => "p.search_name".into(),
+        other => format!("heya_search_title({other})"),
     }
 }
 
@@ -327,14 +332,14 @@ pub(super) async fn close(
     // With the LIMIT in sight the planner reads rows until enough match, which
     // for a rare word is the whole table. MATERIALIZED keeps it on the index.
     let mut sql = QueryBuilder::new(
-        "WITH hits AS MATERIALIZED (SELECT b.search_terms FROM entities b
+        "WITH hits AS MATERIALIZED (SELECT b.search_loose AS terms FROM entities b
             WHERE b.available AND b.kind<>'season' AND b.library_id=ANY(",
     );
     sql.push_bind(libs).push(") AND ");
     terms.matches(&mut sql);
     restrict(&mut sql, request);
     sql.push(") SELECT (SELECT count(*) FROM (SELECT FROM hits h WHERE true");
-    terms.starts_words(&mut sql, "heya_search_loose", "h.search_terms");
+    terms.starts_words(&mut sql, "h.terms");
     sql.push(" LIMIT ")
         .push(ENOUGH.to_string())
         .push(") s),EXISTS(SELECT FROM hits)");
@@ -342,8 +347,9 @@ pub(super) async fn close(
     if titles >= ENOUGH as i64 {
         return Ok(Close::default());
     }
-    let mut sql =
-        QueryBuilder::new("WITH hits AS MATERIALIZED (SELECT p.name FROM people p WHERE ");
+    let mut sql = QueryBuilder::new(
+        "WITH hits AS MATERIALIZED (SELECT p.search_name AS name FROM people p WHERE ",
+    );
     terms.person_matches(&mut sql);
     sql.push(
         " AND EXISTS(SELECT FROM credits c JOIN entities b ON b.id=c.entity_id
@@ -353,7 +359,7 @@ pub(super) async fn close(
     .push(")");
     restrict(&mut sql, request);
     sql.push(")) SELECT (SELECT count(*) FROM (SELECT FROM hits h WHERE true");
-    terms.starts_words(&mut sql, "heya_search_title", "h.name");
+    terms.starts_words(&mut sql, "h.name");
     sql.push(" LIMIT ")
         .push(ENOUGH.to_string())
         .push(") s),EXISTS(SELECT FROM hits)");
@@ -426,13 +432,12 @@ fn any_alike(sql: &mut QueryBuilder<Postgres>, terms: &Terms, long: &[usize], ex
             sql.push(" OR ");
         }
         sql.push_bind(terms.words[i].text.clone())
-            .push(" <% heya_search_title(")
-            .push(expression)
-            .push(")");
+            .push(" <% ")
+            .push(folded(expression));
     }
-    sql.push(" OR heya_search_title(")
-        .push(expression)
-        .push(") LIKE ANY(")
+    sql.push(" OR ")
+        .push(folded(expression))
+        .push(" LIKE ANY(")
         .push_bind(
             long.iter()
                 .flat_map(|&i| swaps(&terms.words[i].text))
@@ -447,9 +452,8 @@ async fn close_entities(
     terms: &Terms,
     long: &[usize],
 ) -> sqlx::Result<Vec<Candidate>> {
-    const CANDIDATE: &str =
-        "SELECT b.id,b.parent_id,b.kind,heya_search_title(b.display_title) AS title,
-        heya_search_loose(b.search_terms) AS terms FROM entities b
+    const CANDIDATE: &str = "SELECT b.id,b.parent_id,b.kind,b.search_title AS title,
+        b.search_loose AS terms FROM entities b
         WHERE b.available AND b.kind<>'season' AND b.library_id=ANY(";
     let mut tx = alike(pool).await?;
     // Titles that look like one of the longer words.
@@ -488,7 +492,7 @@ async fn close_names(
     long: &[usize],
 ) -> sqlx::Result<Vec<(Uuid, String)>> {
     let mut tx = alike(pool).await?;
-    let mut sql = QueryBuilder::new("SELECT p.id,heya_search_title(p.name) FROM people p WHERE ");
+    let mut sql = QueryBuilder::new("SELECT p.id,p.search_name FROM people p WHERE ");
     any_alike(&mut sql, terms, long, "p.name");
     sql.push(" LIMIT 5000");
     let people = sql.build_query_as().fetch_all(&mut *tx).await?;

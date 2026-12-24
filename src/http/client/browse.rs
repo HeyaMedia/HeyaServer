@@ -1481,8 +1481,8 @@ async fn facet_page(
         .push(") AS label,");
     // Copies of one title count once, as the lists show them.
     let (mut copies, mut shown) = f.copies.pairs();
-    if join.is_empty() {
-        // One row for each item, so only copies and the titles in their place
+    if join.is_empty() || matches!(field, FacetField::Genre) {
+        // One row for each item (and genre, which no item lists twice), so only copies and the titles in their place
         // need a comparison. The rest are counted as they come.
         let titles: std::collections::BTreeSet<Uuid> = shown.iter().copied().collect();
         copies.extend(&titles);
@@ -2774,29 +2774,44 @@ impl Page {
             && f.sort.is_none()
         {
             let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
-            let mut rows: Vec<Uuid> = sqlx::query_scalar(
-                // Shuffled first, so that only the songs drawn are looked up in the files.
-                "SELECT drawn.id FROM (
-                    SELECT b.id,CASE WHEN $3::bigint IS NULL THEN random() END AS chance,
-                        hashtextextended(b.id::text,coalesce($3,0)) AS place
-                    FROM entities b WHERE b.available AND b.kind='track' AND b.library_id=ANY($1)
-                      AND b.id<>ALL($4) AND b.id<>ALL($6)
-                      AND NOT EXISTS (SELECT FROM lists l JOIN list_items m ON m.list_id=l.id
-                        WHERE m.entity_id=b.id AND l.type='disliked' AND l.account_id=$7)
-                    ORDER BY chance,place,b.id OFFSET 0) drawn
-                 WHERE EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
-                     WHERE s.entity_id=drawn.id AND f.status='ok')
-                 ORDER BY drawn.chance,drawn.place,drawn.id LIMIT $2 OFFSET $5",
-            )
-            .bind(libs)
-            .bind(i64::from(limit + 1))
-            .bind(f.seed)
-            .bind(f.copies.hidden())
-            .bind(i64::from(f.offset))
-            .bind(shunned)
-            .bind(user)
-            .fetch_all(pool)
-            .await?;
+            // Shuffled first, so that only the songs drawn are looked up in the
+            // files. Nearly every song has one, so a few to spare are enough.
+            let wanted = i64::from(f.offset) + i64::from(limit) + 1;
+            let mut spare = Some(wanted * 2 + 100);
+            let mut rows: Vec<Uuid> = loop {
+                let rows: Vec<(Option<Uuid>, i64)> = sqlx::query_as(
+                    "WITH drawn AS MATERIALIZED (
+                        SELECT b.id,CASE WHEN $3::bigint IS NULL THEN random() END AS chance,
+                            hashtextextended(b.id::text,coalesce($3,0)) AS place
+                        FROM entities b WHERE b.available AND b.kind='track' AND b.library_id=ANY($1)
+                          AND b.id<>ALL($4) AND b.id<>ALL($6) AND b.id<>ALL(ARRAY(
+                            SELECT m.entity_id FROM lists l JOIN list_items m ON m.list_id=l.id
+                            WHERE l.type='disliked' AND l.account_id=$7 AND m.entity_id IS NOT NULL))
+                        ORDER BY chance,place,b.id LIMIT $8)
+                     SELECT page.id,n FROM (SELECT count(*) AS n FROM drawn) total LEFT JOIN LATERAL (
+                        SELECT d.id,d.chance,d.place FROM drawn d
+                        WHERE EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
+                            WHERE s.entity_id=d.id AND f.status='ok')
+                        ORDER BY d.chance,d.place,d.id LIMIT $2 OFFSET $5) page ON true
+                     ORDER BY page.chance,page.place,page.id",
+                )
+                .bind(libs)
+                .bind(i64::from(limit + 1))
+                .bind(f.seed)
+                .bind(f.copies.hidden())
+                .bind(i64::from(f.offset))
+                .bind(&shunned)
+                .bind(user)
+                .bind(spare)
+                .fetch_all(pool)
+                .await?;
+                let drawn = rows.first().map_or(0, |(_, drawn)| *drawn);
+                let songs: Vec<Uuid> = rows.into_iter().filter_map(|(id, _)| id).collect();
+                if songs.len() > limit as usize || spare.is_none_or(|spare| drawn < spare) {
+                    break songs;
+                }
+                spare = None;
+            };
             if rows.len() > limit as usize {
                 rows.pop();
                 // Without a seed the next page would draw new random songs.
