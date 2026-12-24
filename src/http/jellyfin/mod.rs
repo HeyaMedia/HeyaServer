@@ -5,6 +5,7 @@
 
 mod address;
 mod answer;
+mod conversion;
 mod images;
 mod item;
 mod lists;
@@ -24,7 +25,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use sqlx::PgPool;
 
@@ -136,6 +137,7 @@ fn routes() -> Router<PgPool> {
         )
         .route("/items/{item}/download", get(stream::download))
         .route("/videos/{item}/additionalparts", get(lists::further_parts))
+        .route("/videos/activeencodings", delete(conversion::stopped))
         .route("/videos/{item}/{name}", get(stream::stream))
         .route(
             "/videos/{item}/{source}/subtitles/{index}/{name}",
@@ -179,11 +181,11 @@ fn routes() -> Router<PgPool> {
         )
         .route("/sessions/playing", post(marks::started))
         .route("/sessions/playing/progress", post(marks::moved))
-        .route("/sessions/playing/stopped", post(marks::moved))
+        .route("/sessions/playing/stopped", post(marks::stopped))
         .route("/sessions/playing/ping", post(marks::still_there))
         .route(
             "/users/{user}/playingitems/{item}",
-            post(marks::started).delete(marks::moved),
+            post(marks::started).delete(marks::stopped),
         )
         .route(
             "/users/{user}/playingitems/{item}/progress",

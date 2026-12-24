@@ -106,7 +106,7 @@ expect("one ticket for all of these", rows(f"file_id='{file}'"), 1)
 expect("with an ending", ask(f"/videos/{item}/stream.mkv", token, headers={"Range": "bytes=0-9"})[0], 206)
 expect("token in the address", ask(f"/Videos/{item}/stream", ApiKey=token, headers={"Range": "bytes=0-9"})[0], 206)
 expect("no conversion", ask(f"/Videos/{item}/stream", token, static="false")[0], 501)
-for name in ("master.m3u8", "stream.m3u8", "stream.mpd"):
+for name in ("stream.m3u8", "stream.mpd"):
     expect(f"no {name}", ask(f"/Videos/{item}/{name}", token)[0], 501)
 
 # Only the token keeps a sign-in alive. The ID alone does not.

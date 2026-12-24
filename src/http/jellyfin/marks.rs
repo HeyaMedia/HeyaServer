@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     answer::{Answer, Refusal},
-    item,
+    conversion, item,
     lists::{Names, exists, named},
     media,
     params::Params,
@@ -160,6 +160,21 @@ pub(super) async fn moved(
             .await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The same, and a stream that Heya makes for the player ends with it.
+pub(super) async fn stopped(
+    caller: Caller,
+    state: State<PgPool>,
+    names: Names,
+    query: Params,
+    body: Bytes,
+) -> Answer<StatusCode> {
+    let said = Params::body(&body)?.or(query.clone());
+    let ended = conversion::stop(&state, &caller, &said).await;
+    // The place is saved, whatever became of the stream.
+    let saved = moved(caller, state, names, query, body).await?;
+    ended.map(|()| saved)
 }
 
 /// A paused player says that it is still there.

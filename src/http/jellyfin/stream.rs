@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use axum::{
     extract::{FromRequestParts, Path, State},
-    http::{HeaderMap, StatusCode, request::Parts},
+    http::{HeaderMap, Method, StatusCode, request::Parts},
     response::Response,
 };
 use sqlx::PgPool;
@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::{
     address,
     answer::{Answer, Refusal},
+    conversion,
     lists::{Names, exists, named},
     media,
     params::Params,
@@ -102,16 +103,20 @@ pub(super) async fn stream(
     State(pool): State<PgPool>,
     names: Names,
     params: Params,
+    method: Method,
     headers: HeaderMap,
 ) -> Answer<Response> {
     let name = names.get("name").map(String::as_str).unwrap_or_default();
+    if matches!(name, "master.m3u8" | "main.m3u8") {
+        return conversion::playlist(&pool, opened, &params, method == Method::HEAD).await;
+    }
     let known = match name.strip_prefix("stream") {
-        // These ask for a playlist, not for the file.
+        // These ask for a playlist, which has another name here.
         Some(".m3u8" | ".mpd") => false,
         Some(ending) => ending.is_empty() || ending.starts_with('.'),
         None => false,
     };
-    // Heya does not convert for these apps.
+    // Heya converts only for a player that takes HLS.
     if !known || params.flag("static") == Some(false) {
         return Err(Refusal::Unsupported);
     }

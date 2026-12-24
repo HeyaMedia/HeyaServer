@@ -19,7 +19,10 @@ pub(super) struct Runtime {
     pub video: Option<intent::StateData>,
     /// The account may hear the smaller copy of this file, not the file.
     copy_only: bool,
-    expires: crate::Timestamp,
+    /// An app of a compatible API plays it. Such an app cannot ask for more time,
+    /// so reading moves the end.
+    app: bool,
+    expires: Arc<Mutex<crate::Timestamp>>,
     stats: Arc<Mutex<Stats>>,
     pub mutation: Arc<tokio::sync::Mutex<()>>,
     pub revision: Uuid,
@@ -41,7 +44,7 @@ pub(super) struct Stats {
 
 fn prune(entries: &mut HashMap<Uuid, Arc<Runtime>>) {
     let now = chrono::Utc::now();
-    entries.retain(|_, entry| entry.expires > now);
+    entries.retain(|_, entry| entry.expires() > now);
 }
 
 pub(super) fn reserve() -> Result<SemaphorePermit<'static>> {
@@ -56,7 +59,7 @@ pub(super) fn register(
     plan: Plan,
     boundaries: Vec<i64>,
     video: Option<intent::StateData>,
-    copy_only: bool,
+    (copy_only, app): (bool, bool),
     expires: crate::Timestamp,
     slot: SemaphorePermit<'static>,
 ) {
@@ -67,7 +70,8 @@ pub(super) fn register(
             boundaries,
             video,
             copy_only,
-            expires,
+            app,
+            expires: Arc::new(Mutex::new(expires)),
             stats: Arc::new(Mutex::new(Stats::default())),
             mutation: Arc::new(tokio::sync::Mutex::new(())),
             revision: Uuid::now_v7(),
@@ -94,7 +98,7 @@ pub(super) fn get(id: Uuid) -> Option<Arc<Runtime>> {
     let mut entries = PLANS.lock().unwrap();
     if entries
         .get(&id)
-        .is_some_and(|entry| entry.expires <= chrono::Utc::now())
+        .is_some_and(|entry| entry.expires() <= chrono::Utc::now())
     {
         entries.remove(&id);
     }
@@ -135,7 +139,8 @@ pub(super) fn drop_subtitle(subtitle: Uuid) {
                 boundaries: entry.boundaries.clone(),
                 video: entry.video.clone(),
                 copy_only: entry.copy_only,
-                expires: entry.expires,
+                app: entry.app,
+                expires: entry.expires.clone(),
                 stats: entry.stats.clone(),
                 mutation: entry.mutation.clone(),
                 revision: Uuid::now_v7(),
@@ -153,7 +158,8 @@ pub(super) fn revise(id: Uuid, previous: &Runtime, plan: Plan, video: intent::St
             boundaries: previous.boundaries.clone(),
             video: Some(video),
             copy_only: previous.copy_only,
-            expires: previous.expires,
+            app: previous.app,
+            expires: previous.expires.clone(),
             stats: previous.stats.clone(),
             mutation: previous.mutation.clone(),
             revision: Uuid::now_v7(),
@@ -163,6 +169,20 @@ pub(super) fn revise(id: Uuid, previous: &Runtime, plan: Plan, video: intent::St
 }
 
 impl Runtime {
+    fn expires(&self) -> crate::Timestamp {
+        *self.expires.lock().unwrap()
+    }
+
+    /// Whether reading should move the end now. The row is asked for this once
+    /// in five minutes, not with each segment.
+    pub fn wants_more_time(&self) -> bool {
+        self.app && gains(self.expires(), chrono::Utc::now())
+    }
+
+    pub fn lives_until(&self, expires: crate::Timestamp) {
+        *self.expires.lock().unwrap() = expires;
+    }
+
     pub fn subtitle_stamp(&self) -> Option<&str> {
         self.plan
             .external_subtitle
@@ -186,4 +206,17 @@ impl Runtime {
         stats.last_read = Some(std::time::Instant::now());
         update(&mut stats);
     }
+}
+
+fn gains(expires: crate::Timestamp, now: crate::Timestamp) -> bool {
+    expires < now + chrono::Duration::minutes(4 * 60 - 5)
+}
+
+#[cfg(test)]
+#[test]
+fn the_end_moves_once_in_five_minutes() {
+    let now = chrono::Utc::now();
+    let left = |minutes| now + chrono::Duration::minutes(minutes);
+    assert!(!gains(left(240), now) && !gains(left(236), now));
+    assert!(gains(left(234), now) && gains(left(1), now));
 }

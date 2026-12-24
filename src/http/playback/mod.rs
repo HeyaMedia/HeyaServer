@@ -418,6 +418,86 @@ pub(in crate::http) async fn plan_for_app(
     })
 }
 
+/// The ticket of a stream for an app. The server can say it again at any time, so
+/// it is not kept.
+fn app_ticket(playback: Uuid) -> Result<String> {
+    crate::smb::secret::mac("heya.jellyfin.ticket.1", playback.as_bytes())
+        .map(hex::encode)
+        .map_err(ApiError::unavailable)
+}
+
+/// Where the player of the app finds its stream.
+pub(in crate::http) fn app_address(playback: Uuid) -> Result<String> {
+    let ticket = app_ticket(playback)?;
+    Ok(format!(
+        "/v1/playback/{playback}/index.m3u8?ticket={ticket}"
+    ))
+}
+
+/// Plan the stream and give it a ticket. The first segment starts the work.
+pub(in crate::http) async fn play_for_app(
+    pool: &PgPool,
+    session: &Session,
+    title: Uuid,
+    file: Uuid,
+    player: &AppPlayer,
+) -> Result<Uuid> {
+    let source = source(pool, session, file).await?;
+    let profile = app_profile(&source, player);
+    let mut prepared = prepare(pool, file, source, &profile).await?;
+    if prepared.plan.action == Action::Direct {
+        return Err(bad("no_compatible_output"));
+    }
+    prepared.app = true;
+    let started = prepared
+        .issue(pool, session, PlayScope::App(title), None)
+        .await?;
+    Ok(started.id)
+}
+
+/// Whether a stream is there still, from memory alone.
+pub(in crate::http) fn lives(playback: Uuid) -> bool {
+    live::get(playback).is_some()
+}
+
+/// Whether this sign-in can go on with a stream of this file.
+pub(in crate::http) async fn plays_for_app(
+    pool: &PgPool,
+    session: &Session,
+    playback: Uuid,
+    file: Uuid,
+) -> Result<bool> {
+    if !lives(playback) {
+        return Ok(false);
+    }
+    let found: Option<Uuid> = sqlx::query_scalar(files::active_ticket!(
+        "SELECT p.id",
+        "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND f.id=$4 AND p.container IS NOT NULL"
+    ))
+    .bind(playback)
+    .bind(session.id)
+    .bind(&session.digest)
+    .bind(file)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// End a stream of this sign-in. One that has ended already is no mistake.
+pub(in crate::http) async fn end_for_app(
+    pool: &PgPool,
+    session: &Session,
+    playback: Uuid,
+) -> Result<()> {
+    match end(pool, playback, Some(&session.digest), None).await {
+        Err(error) if error.status() == StatusCode::NOT_FOUND => {
+            clear(playback);
+            Ok(())
+        }
+        ended => ended.map(|_| ()),
+    }
+}
+
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackSession")]
 struct Started {
@@ -455,6 +535,8 @@ struct Prepared {
     boundaries: Vec<i64>,
     /// The ticket opens the smaller copy and no other route.
     copy_only: bool,
+    /// For an app of a compatible API, whose ticket is not kept anywhere.
+    app: bool,
 }
 
 type Observation = Option<crate::Timestamp>;
@@ -476,6 +558,8 @@ impl Snapshot {
 
 enum PlayScope<'a> {
     File,
+    /// A title that an app of a compatible API plays.
+    App(Uuid),
     Video(&'a intent::StateData),
     Quality(&'a intent::StateData, Uuid, &'a Snapshot),
     Audio {
@@ -540,6 +624,7 @@ async fn prepare_video(
     files::open(pool, &src.file).await?;
     Ok(Prepared {
         copy_only: false,
+        app: false,
         file_id: id,
         stamp: src.file.stamp,
         plan,
@@ -563,9 +648,11 @@ impl Prepared {
             markers,
             boundaries,
             copy_only,
+            app,
         } = self;
         let (video, item, stage, (part_start, part_duration, next)) = match scope {
             PlayScope::File => (None, None, None, (None, None, None)),
+            PlayScope::App(item) => (None, Some(item), None, (None, None, None)),
             PlayScope::Video(state) => (Some(state), Some(state.item_id), None, state.issued()),
             PlayScope::Quality(state, old, snapshot) => (
                 Some(state),
@@ -581,8 +668,12 @@ impl Prepared {
             } => (None, Some(item), None, (start, duration, next)),
         };
         let slot = live::reserve()?;
-        let token = account::token();
         let playback = Uuid::now_v7();
+        let token = if app {
+            app_ticket(playback)?
+        } else {
+            account::token()
+        };
         let previous = stage.or_else(|| replacing.as_ref().map(|(old, snapshot)| (*old, snapshot)));
         let _mutation = if let Some((old, snapshot)) = previous {
             let guard = snapshot.runtime.mutation.clone().lock_owned().await;
@@ -685,7 +776,7 @@ impl Prepared {
             plan.clone(),
             boundaries,
             video.cloned(),
-            copy_only,
+            (copy_only, app),
             expires,
             slot,
         );
@@ -817,20 +908,30 @@ async fn touch(pool: &PgPool, id: Uuid, digest: &[u8]) -> sqlx::Result<bool> {
     let Some(runtime) = live::get(id) else {
         return Ok(false);
     };
-    let updated = sqlx::query(concat!(
-        "UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id IN (",
+    let more_time = runtime.wants_more_time();
+    let expires: Option<crate::Timestamp> = sqlx::query_scalar(concat!(
+        "UPDATE playback_sessions own SET last_read_at=clock_timestamp(),
+            expires_at=CASE WHEN $4 THEN greatest(own.expires_at,
+                (SELECT least(signed.expires_at,now()+interval '4 hours')
+                 FROM account_sessions signed WHERE signed.id=own.account_session_id))
+                ELSE own.expires_at END
+         WHERE own.id IN (",
         files::active_ticket!(
             "SELECT p.id",
             "AND p.id=$1 AND p.ticket_hash=$2 AND subtitle.stamp IS NOT DISTINCT FROM $3"
         ),
-        ")"
+        ") RETURNING own.expires_at"
     ))
     .bind(id)
     .bind(digest)
     .bind(runtime.subtitle_stamp())
-    .execute(pool)
+    .bind(more_time)
+    .fetch_optional(pool)
     .await?;
-    Ok(updated.rows_affected() != 0)
+    if let Some(expires) = expires.filter(|_| more_time) {
+        runtime.lives_until(expires);
+    }
+    Ok(expires.is_some())
 }
 
 async fn load(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
