@@ -108,3 +108,55 @@ async fn one_folder_is_one_album() {
         .await;
     assert_eq!(albums(&db).await, expected(6));
 }
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
+async fn a_name_written_in_two_ways_is_one_artist() {
+    let pg = Postgres::with_storage("512m").await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("Music");
+    let tagged = async |folder: &str, artist: &str, track: u8| {
+        let folder = root.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        let tags = [
+            format!("title=Song {track}"),
+            format!("artist={artist}"),
+            format!("album={folder}", folder = folder.display()),
+            format!("track={track}"),
+        ];
+        let mut args = vec!["-f", "lavfi", "-i", "sine=440", "-t", "1"];
+        for tag in &tags {
+            args.extend(["-metadata", tag]);
+        }
+        ffmpeg(&args, &folder.join(format!("{track:02}.flac"))).await;
+    };
+    // Two spellings in one scan, then a third in a later one.
+    tagged("a", "Dr. Phunk", 1).await;
+    tagged("b", "Dr Phunk", 2).await;
+    let path = root.to_str().unwrap();
+    service
+        .json(&["library", "add", "names", "music", path])
+        .await;
+    for round in 0..2 {
+        if round == 1 {
+            tagged("c", "DR  PHUNK!", 3).await;
+        }
+        service
+            .json(&["library", "scan", "names", "--probe-limit", "0"])
+            .await;
+        service
+            .json(&["library", "probe", "names", "--limit", "10"])
+            .await;
+        let artists: Vec<i64> = sqlx::query_scalar(
+            "SELECT count(a.id) FROM entities r JOIN entities a ON a.parent_id=r.id AND a.available
+             WHERE r.kind='artist' AND r.available GROUP BY r.id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(artists, [2 + round], "one artist holds every album");
+    }
+}

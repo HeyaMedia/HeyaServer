@@ -1,3 +1,4 @@
+use super::spellings::Spellings;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use heya_metadata_client::api::{Discovery, Hints};
@@ -105,6 +106,7 @@ pub(super) struct Plan(
     pub HashMap<Uuid, Namesake>,
     /// The ID of each planned artist that shares its name with another.
     pub BTreeMap<String, Option<Uuid>>,
+    pub Spellings,
 );
 
 pub(super) fn sort_title(title: &str) -> String {
@@ -598,6 +600,10 @@ impl Plan {
         Some((songs, old))
     }
 
+    fn spelled(&self, name: &str) -> Option<&(String, String)> {
+        self.5.get(&name.to_lowercase())
+    }
+
     pub(super) fn observe(
         &mut self,
         kind: Kind,
@@ -693,7 +699,9 @@ impl Plan {
                             id: Some(id),
                             split: true,
                         }) => mbid_key(creator, id),
-                        _ => artist_key(key_artist),
+                        _ => self
+                            .spelled(key_artist)
+                            .map_or_else(|| artist_key(key_artist), |(key, _)| key.clone()),
                     });
                 let album_artists = if entry.anchor.artist.is_some() {
                     Vec::new()
@@ -701,7 +709,9 @@ impl Plan {
                     self.add_parts(&album_credit, file)
                 };
                 if album_artists.is_empty() {
-                    let mut artist = Item::new(Layout::Artist, None, creator);
+                    // The artist of another spelling keeps its own name.
+                    let named = self.spelled(creator).map_or(creator, |(_, name)| name);
+                    let mut artist = Item::new(Layout::Artist, None, named);
                     artist.derived = entry.anchor.artist.is_some();
                     artist.chosen = artist.derived;
                     artist.details = details(
@@ -809,10 +819,13 @@ impl Plan {
                     && track_credit != album_credit
                     && !abbreviated(&track_credit, &album_credit)
                 {
-                    let performer_key = self::artist_key(track_artist);
+                    let (performer_key, named) = self.spelled(track_artist).map_or_else(
+                        || (self::artist_key(track_artist), track_artist.to_owned()),
+                        Clone::clone,
+                    );
                     self.add(
                         performer_key.clone(),
-                        Item::new(Layout::Artist, None, track_artist),
+                        Item::new(Layout::Artist, None, &named),
                         file,
                     );
                     track.performers.push(performer_key);

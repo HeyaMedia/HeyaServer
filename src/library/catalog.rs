@@ -7,6 +7,7 @@ mod namesakes;
 mod order;
 mod plan;
 mod project;
+mod spellings;
 mod store;
 
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
@@ -264,6 +265,7 @@ async fn apply_batch(
             .map(|name| name.trim().to_lowercase())
             .collect();
         plan.1 = joint::load(conn, library_id, &credits).await?;
+        plan.5 = spellings::load(conn, library_id, batch).await?;
         plan.2.clone_from(shared);
         plan.2.retain(|id, _| !assigned.contains_key(id));
         plan.3.clone_from(namesakes);
