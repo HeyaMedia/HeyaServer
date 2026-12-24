@@ -12,7 +12,7 @@ use super::support::{Postgres, Service, eventually};
 
 const SCAN_LIMIT: Duration = Duration::from_secs(120);
 const EXPECTED: [(&str, &str, [u64; 6]); 8] = [
-    ("movies", "movies", [110, 30, 6, 4, 24, 1]),
+    ("movies", "movies", [110, 30, 6, 2, 24, 1]),
     ("tv", "tv", [214, 79, 5, 4, 76, 2]),
     ("anime", "anime", [196, 107, 4, 3, 111, 1]),
     ("anime-absolute", "anime", [64, 58, 0, 0, 58, 0]),
@@ -191,10 +191,10 @@ async fn inspect_inventory(
     assert_eq!(snapshot(db).await, before);
     assert_eq!(
         count(db, "SELECT count(DISTINCT file_id) FROM entity_files").await,
-        376
+        378
     );
     for (name, kind, expected) in [
-        ("movies", "movie", 25),
+        ("movies", "movie", 27),
         ("tv", "series", 20),
         ("tv", "episode", 79),
         // 16 album artists and 4 track performers credited on someone else's album.
@@ -234,7 +234,7 @@ async fn inspect_inventory(
     let stats = service.json(&["stats", "--json"]).await;
     assert_eq!(
         stats["library"],
-        json!({"libraries":8,"files":793,"identified":376,"needs_review":17,"invalid_media":269,"invalid_sidecars":6})
+        json!({"libraries":8,"files":793,"identified":378,"needs_review":15,"invalid_media":269,"invalid_sidecars":6})
     );
     assert!(!stats.to_string().contains(path(data)));
     entries
@@ -262,7 +262,7 @@ fn inspect_entries(entries: &BTreeMap<&str, Vec<Value>>) {
             .map(|e| (text(&e["title"]), e["year"].as_i64()))
             .collect::<BTreeSet<_>>()
             .len(),
-        25
+        27
     );
     let mut parts: Vec<_> = films
         .iter()

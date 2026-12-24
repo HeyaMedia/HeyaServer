@@ -110,6 +110,8 @@ fn wrap_tools(service: &mut Service, tools: &Path) {
             &tools.join(name),
             &format!(
                 r#"#!/bin/sh
+# A question about what the tool can do reads no file.
+case "$*" in *"-h filter="*) exec "${env}" "$@";; esac
 printf '%s\n' '{name}' >>"$SCAN_TEST_TOOLS/reads"
 for target; do :; done
 case "$target" in *"A Change (2020).mp4")
@@ -339,7 +341,11 @@ impl Scanner<'_> {
         assert!(titles(&library(service, &["items", "screen"]).await).contains("A Change"));
         fs::remove_file(change).unwrap();
         fs::remove_file(movie.join(SIDECARS[0])).unwrap();
-        assert_eq!(library(service, &["scan", "screen"]).await["missing"], 2);
+        // A vanished file waits for an administrator before it counts as missing.
+        assert_eq!(
+            library(service, &["scan", "screen"]).await["missing_held"],
+            2
+        );
         let updated = library(service, &["files", "screen"]).await;
         let updated = rows(&updated)
             .iter()
