@@ -1379,6 +1379,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "hmac",
  "heya-metadata-client",
  "image",
  "imagesize",

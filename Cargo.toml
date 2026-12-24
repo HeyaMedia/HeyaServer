@@ -18,6 +18,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 ebur128 = "0.1.11"
 flate2 = "1"
 hex = "0.4"
+hmac = "0.13"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 imagesize = "0.15"

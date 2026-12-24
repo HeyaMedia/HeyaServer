@@ -12,6 +12,7 @@ mod error;
 mod events;
 mod files;
 mod health;
+mod jellyfin;
 mod listen;
 mod openapi;
 mod people;
@@ -35,7 +36,7 @@ use axum::{
     extract::{MatchedPath, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{Redirect, Response},
+    response::Response,
     routing::get,
 };
 use sqlx::PgPool;
@@ -142,20 +143,13 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
             "showDeveloperTools": "never", "agent": { "disabled": true },
         }),
     );
-    let router = api
-        .with_state(pool)
+    api.with_state(pool.clone())
         .route("/openapi.json", get(move || async move { Json(spec) }))
         .merge(docs)
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
-        });
-    let router = match web {
-        Some(web) => router.fallback(move |request: Request| web.clone().serve(request)),
-        None => router
-            .route("/", get(|| async { Redirect::temporary("/docs") }))
-            .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "route_not_found") }),
-    };
-    router
+        })
+        .fallback_service(jellyfin::or_web(pool, web))
         .layer(middleware::from_fn(|request: Request, next: Next| {
             limit_changes(Duration::from_secs(55), request, next)
         }))

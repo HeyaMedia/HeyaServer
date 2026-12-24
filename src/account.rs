@@ -353,11 +353,70 @@ pub fn digest(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-pub async fn login(
+/// A compatible API that a sign-in belongs to. Such a sign-in opens the routes
+/// of that API only.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum App {
+    Jellyfin,
+}
+
+impl App {
+    /// The length of its tokens, in hexadecimal digits.
+    pub(crate) const TOKEN_DIGITS: usize = 32;
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "jellyfin",
+        }
+    }
+
+    fn token(self) -> String {
+        let mut bytes = [0; Self::TOKEN_DIGITS / 2];
+        OsRng.fill_bytes(&mut bytes);
+        hex::encode(bytes)
+    }
+
+    /// What is stored for a token. The prefix makes it differ from [`digest`],
+    /// so no query for one kind of token can find the other.
+    pub(crate) fn digest(self, token: &str) -> Vec<u8> {
+        digest(&format!("heya.{}:{token}", self.name()))
+    }
+}
+
+/// End the older sign-ins that an app left behind on one device. Some apps
+/// sign in several times at once, so the newest ten stay, and so does each one
+/// used in the last week.
+async fn end_left_behind(
+    conn: &mut sqlx::PgConnection,
+    account: Uuid,
+    app: App,
+    device: Option<&str>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH old AS (
+             SELECT id FROM account_sessions
+             WHERE account_id=$1 AND app=$2 AND device_name IS NOT DISTINCT FROM $3
+               AND revoked_at IS NULL AND expires_at>now()
+             ORDER BY last_seen_at DESC, id DESC OFFSET 10
+         ), revoked AS (
+             UPDATE account_sessions s SET revoked_at=clock_timestamp() FROM old
+             WHERE s.id=old.id AND s.last_seen_at<now()-interval '7 days' RETURNING s.id
+         ) DELETE FROM playback_sessions p USING revoked r WHERE p.account_session_id=r.id",
+    )
+    .bind(account)
+    .bind(app.name())
+    .bind(device)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn login(
     pool: &PgPool,
     name: &str,
     password: String,
     client_name: Option<String>,
+    app: Option<App>,
 ) -> Result<Option<String>> {
     if name.len() > 400 || password.len() > MAX_PASSWORD_BYTES {
         return Ok(None);
@@ -382,17 +441,37 @@ pub async fn login(
     let Some((id, encoded)) = credentials else {
         return Ok(None);
     };
-    let token = token();
+    let (token, hash) = match app {
+        Some(app) => {
+            let token = app.token();
+            let hash = app.digest(&token);
+            (token, hash)
+        }
+        None => {
+            let token = token();
+            let hash = digest(&token);
+            (token, hash)
+        }
+    };
+    let mut tx = pool.begin().await?;
+    // A television is used rarely, and typing a password there is tedious.
     let result = sqlx::query(
-        "INSERT INTO account_sessions(token_hash,account_id,device_name)
-         SELECT $1,id,$4 FROM accounts WHERE id=$2 AND password_hash=$3 AND NOT disabled FOR SHARE",
+        "INSERT INTO account_sessions(token_hash,account_id,device_name,app,expires_at)
+         SELECT $1,id,$4,$5,now()+CASE WHEN $5::text IS NULL THEN interval '30 days'
+             ELSE interval '90 days' END
+         FROM accounts WHERE id=$2 AND password_hash=$3 AND NOT disabled FOR SHARE",
     )
-    .bind(digest(&token))
+    .bind(hash)
     .bind(id)
     .bind(encoded)
-    .bind(client_name)
-    .execute(pool)
+    .bind(&client_name)
+    .bind(app.map(App::name))
+    .execute(&mut *tx)
     .await?;
+    if let Some(app) = app {
+        end_left_behind(&mut tx, id, app, client_name.as_deref()).await?;
+    }
+    tx.commit().await?;
     Ok((result.rows_affected() == 1).then_some(token))
 }
 

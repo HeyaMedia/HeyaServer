@@ -57,6 +57,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use super::{
@@ -276,24 +277,59 @@ async fn login(
     }) {
         return Err(invalid());
     }
-    let attempt = Attempt::new(&peer, &input.username, input.client_name.as_deref());
-    let limited = attempt.wait().is_some();
-    let token = if limited {
+    let token = sign_in(
+        &pool,
+        &peer,
+        input.username,
+        input.password,
+        input.client_name,
+        None,
+    )
+    .await?;
+    Ok(Json(Login { token }))
+}
+
+/// Check a password and start a sign-in, within the limits on wrong attempts.
+pub(super) async fn sign_in(
+    pool: &PgPool,
+    peer: &Peer,
+    username: String,
+    password: String,
+    client_name: Option<String>,
+    app: Option<account::App>,
+) -> Result<String, ApiError> {
+    let attempt = Attempt::new(peer, &username, client_name.as_deref());
+    // No account has such a name, and PostgreSQL refuses to look for some.
+    let impossible = username.chars().any(char::is_control);
+    let mut limited = attempt.wait().is_some();
+    let mut slot = None;
+    if !limited {
+        slot = Some(match app {
+            Some(_) => app_slot().await?,
+            None => (password_slot()?, None),
+        });
+        // Others can have failed while this one waited for its place.
+        limited = attempt.wait().is_some();
+    }
+    let token = if limited || impossible {
         None
     } else {
-        let _slot = password_slot()?;
-        account::login(&pool, &input.username, input.password, input.client_name)
+        account::login(pool, &username, password, client_name, app)
             .await
             .map_err(ApiError::unavailable)?
     };
     if let Some(token) = token {
         attempt.accepted();
-        return Ok(Json(Login { token }));
+        return Ok(token);
     }
+    // Counted before the place is free, so that the next one sees it.
     attempt.refused(limited);
+    drop(slot);
+    let username = (!impossible).then_some(username);
     // Afterwards, so the answer takes as long for a name that does not exist.
+    let pool = pool.clone();
     tokio::spawn(async move {
-        if let Err(error) = note_refusal(&pool, &input.username, attempt, limited).await {
+        if let Err(error) = note_refusal(&pool, username.as_deref(), attempt, limited).await {
             tracing::warn!(%error, "could not record a refused sign-in");
         }
     });
@@ -306,15 +342,19 @@ async fn login(
 
 async fn note_refusal(
     pool: &PgPool,
-    name: &str,
+    name: Option<&str>,
     attempt: Attempt,
     limited: bool,
 ) -> sqlx::Result<()> {
-    let account: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id,username FROM accounts WHERE username=$1")
-            .bind(name)
-            .fetch_optional(pool)
-            .await?;
+    let account: Option<(Uuid, String)> = match name {
+        Some(name) => {
+            sqlx::query_as("SELECT id,username FROM accounts WHERE username=$1")
+                .bind(name)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => None,
+    };
     if let (Some((id, _)), false) = (&account, limited) {
         let mut conn = pool.acquire().await?;
         crate::db::audit(&mut conn, Some(*id), "account.sign_in_failed", id).await?;
@@ -324,11 +364,33 @@ async fn note_refusal(
 }
 
 /// Sign-in and password changes share this limit on password checks.
-fn password_slot() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    SLOTS
-        .try_acquire()
-        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))
+static SLOTS: Semaphore = Semaphore::const_new(4);
+
+fn busy() -> ApiError {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy")
+}
+
+fn password_slot() -> Result<SemaphorePermit<'static>, ApiError> {
+    SLOTS.try_acquire().map_err(|_| busy())
+}
+
+/// Some apps sign in several times at once, so theirs wait for a place. Only
+/// two of them reach the shared places, so that Heya's own sign-ins get one.
+async fn app_slot() -> Result<(SemaphorePermit<'static>, Option<SemaphorePermit<'static>>), ApiError>
+{
+    static WAITING: Semaphore = Semaphore::const_new(16);
+    static APPS: Semaphore = Semaphore::const_new(2);
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let _waiting = WAITING.try_acquire().map_err(|_| busy())?;
+    let places = async {
+        let app = APPS.acquire().await.ok()?;
+        Some((SLOTS.acquire().await.ok()?, Some(app)))
+    };
+    tokio::time::timeout(WAIT, places)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(busy)
 }
 
 #[derive(Deserialize, JsonSchema)]

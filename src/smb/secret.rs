@@ -13,8 +13,10 @@ use aes_gcm::{
     aead::{Aead, Nonce, Payload},
 };
 use anyhow::{Context, Result, anyhow, ensure};
+use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Deserializer};
+use sha2::Sha256;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -176,13 +178,36 @@ fn open_with(
     ))
 }
 
+/// Sign `message` with a key that is derived from the server's for this
+/// `purpose` alone. The same input gives the same result in this data directory.
+pub(crate) fn mac(purpose: &str, message: &[u8]) -> Result<[u8; 32]> {
+    Ok(mac_with(server_key()?, purpose, message))
+}
+
+fn mac_with(key: &[u8; 32], purpose: &str, message: &[u8]) -> [u8; 32] {
+    let sign = |key: &[u8], text: &[u8]| -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("any key length");
+        mac.update(text);
+        mac.finalize().into_bytes().into()
+    };
+    sign(&*Zeroizing::new(sign(key, purpose.as_bytes())), message)
+}
+
+fn server_key() -> Result<&'static [u8; 32]> {
+    static SERVER: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
+    if let Some(key) = SERVER.get() {
+        return Ok(key);
+    }
+    let key = key(&crate::storage::dir("keys"))?;
+    Ok(SERVER.get_or_init(|| key))
+}
+
 fn cipher() -> Result<&'static Aes256Gcm> {
     static CIPHER: OnceLock<Aes256Gcm> = OnceLock::new();
     if let Some(cipher) = CIPHER.get() {
         return Ok(cipher);
     }
-    let key = key(&crate::storage::dir("keys"))?;
-    let cipher = Aes256Gcm::new_from_slice(&key[..]).expect("32-byte key");
+    let cipher = Aes256Gcm::new_from_slice(server_key()?).expect("32-byte key");
     Ok(CIPHER.get_or_init(|| cipher))
 }
 
@@ -313,6 +338,15 @@ mod tests {
             "000102030405060708090a0b6ae48814787bd93a12d197f996d6355ca7d70d348a3f2e77c7521ea165";
         let (user, pass) = open_with(&cipher, id, id, sealed).unwrap();
         assert_eq!((user.expose(), pass.expose()), ("reader", "secret"));
+    }
+
+    #[test]
+    fn a_signature_depends_on_the_key_the_purpose_and_the_message() {
+        let first = mac_with(&[7; 32], "one", b"text");
+        assert_eq!(first, mac_with(&[7; 32], "one", b"text"));
+        assert_ne!(first, mac_with(&[8; 32], "one", b"text"));
+        assert_ne!(first, mac_with(&[7; 32], "two", b"text"));
+        assert_ne!(first, mac_with(&[7; 32], "one", b"other"));
     }
 
     #[test]

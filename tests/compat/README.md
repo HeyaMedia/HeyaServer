@@ -8,15 +8,19 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `samples.py` | Builds a small invented library, about 36 MB |
 | `reference.py` | Runs a command beside a real Jellyfin 12.4, then removes that server |
 | `compare.py` | Walks a server as Infuse does. Saves the answers, or reports what differs from saved ones |
+| `heya_server.py` | Runs a command beside a separate Heya server with an empty database, then removes both |
+| `check_sign_in.py` | Checks how apps sign in: tokens, limits on wrong passwords and what ends a sign-in |
 | `proxy.py` | Records what a client asks. It replaces passwords, tokens, names and addresses |
 
 ## Compare Heya with Jellyfin
 
 1. Build the library: `python3 samples.py /tmp/samples`
 2. Save the real answers: `python3 reference.py /tmp/samples -- python3 compare.py save /tmp/real.json`
-3. Start a separate Heya server with an empty database and the same library.
-4. Set `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` for that server.
-5. Compare: `python3 compare.py check /tmp/real.json`
+3. Compare a built Heya: `python3 heya_server.py ../../../target/debug/heya /tmp/samples -- python3 compare.py check /tmp/real.json`
+
+To check another server, set `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` and run `compare.py` alone.
+
+Run the sign-in checks in the same way, with `python3 check_sign_in.py` as the command.
 
 The walk changes the watched state of one episode. Do not run it against a server that people use.
 

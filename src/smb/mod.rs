@@ -2,7 +2,7 @@
 //! this module. Paths are relative to the share root and keep the spelling the
 //! server lists, with no Unicode normalization.
 mod client;
-mod secret;
+pub(crate) mod secret;
 mod server;
 mod url;
 

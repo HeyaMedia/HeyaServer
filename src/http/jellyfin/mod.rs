@@ -1,0 +1,204 @@
+//! The part of Jellyfin's API that its apps need, so that they can use Heya.
+//!
+//! It is off by default and separate from Heya's own API. Rights come from
+//! `crate::rights` alone. A route that Heya does not have answers 501.
+
+mod answer;
+mod params;
+mod server;
+mod session;
+
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::{HeaderValue, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use sqlx::PgPool;
+
+use super::{ApiError, Web};
+use answer::Refusal;
+
+/// The server setting. `true` answers the apps.
+const SETTING: &str = "jellyfin_api";
+
+/// First parts of the addresses that Jellyfin's apps ask for.
+const FAMILIES: [&str; 51] = [
+    "albums",
+    "artists",
+    "audio",
+    "auth",
+    "backup",
+    "branding",
+    "channels",
+    "clientlog",
+    "collections",
+    "devices",
+    "displaypreferences",
+    "environment",
+    "fallbackfont",
+    "genres",
+    "getutctime",
+    "items",
+    "libraries",
+    "library",
+    "livestreams",
+    "livetv",
+    "localization",
+    "mediasegments",
+    "movies",
+    "musicgenres",
+    "packages",
+    "persons",
+    "playback",
+    "playlists",
+    "plugins",
+    "providers",
+    "quickconnect",
+    "repositories",
+    "scheduledtasks",
+    "search",
+    "sessions",
+    "shows",
+    "socket",
+    "songs",
+    "startup",
+    "studios",
+    "syncplay",
+    "system",
+    "trailers",
+    "userfavoriteitems",
+    "userimage",
+    "useritems",
+    "userplayeditems",
+    "users",
+    "userviews",
+    "videos",
+    "years",
+];
+
+fn routes() -> Router<PgPool> {
+    // The gate writes the path in lower case, because apps differ in it.
+    Router::new()
+        .route("/system/info/public", get(server::public_info))
+        .route("/system/info", get(server::info))
+        .route("/system/ping", get(server::ping).post(server::ping))
+        .route("/branding/configuration", get(server::branding))
+        .route("/quickconnect/enabled", get(server::quick_connect))
+        .route("/plugins", get(server::none))
+        .route("/packages", get(server::none))
+        .route("/users/public", get(server::no_accounts))
+        .route("/users/authenticatebyname", post(session::sign_in))
+        .route("/users/me", get(session::me))
+        .route("/users/{id}", get(session::by_id))
+        .route("/sessions/logout", post(session::sign_out))
+        .route("/sessions/capabilities", post(session::capabilities))
+        .route("/sessions/capabilities/full", post(session::capabilities))
+        .method_not_allowed_fallback(unsupported)
+        .fallback(unsupported)
+}
+
+/// Asked only of someone who is signed in, so that a stranger learns nothing.
+async fn unsupported(_: session::Caller) -> Refusal {
+    Refusal::Unsupported
+}
+
+#[derive(Clone)]
+struct Gate {
+    pool: PgPool,
+    web: Option<Web>,
+}
+
+/// Every address that Heya's own API does not have: the apps' requests while
+/// the setting is on, and the browser client for all others.
+pub(super) fn or_web(pool: PgPool, web: Option<Web>) -> Router {
+    Router::new()
+        .fallback_service(routes().with_state(pool.clone()))
+        .layer(middleware::from_fn_with_state(Gate { pool, web }, gate))
+}
+
+async fn gate(State(gate): State<Gate>, mut request: Request, next: Next) -> Response {
+    let ours = match claimed(&request) {
+        Some(uri) => match enabled(&gate.pool).await {
+            Ok(true) => Some(uri),
+            Ok(false) => None,
+            Err(error) => return ApiError::unavailable(error).into_response(),
+        },
+        None => None,
+    };
+    let Some(uri) = ours else {
+        return match gate.web {
+            Some(web) => web.serve(request).await,
+            None if request.uri().path() == "/" => Redirect::temporary("/docs").into_response(),
+            None => ApiError::new(StatusCode::NOT_FOUND, "route_not_found").into_response(),
+        };
+    };
+    *request.uri_mut() = uri;
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("private, no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
+/// Whether the apps are answered now. Asked with each request, so that turning
+/// the setting off closes the routes at once.
+async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM config WHERE account_id IS NULL AND key=$1 AND value='true')",
+    )
+    .bind(SETTING)
+    .fetch_one(pool)
+    .await
+}
+
+/// The address in lower case when it can be one of an app. A browser that opens
+/// a page asks for HTML, and gets Heya's own client.
+fn claimed(request: &Request) -> Option<Uri> {
+    let path = request.uri().path().to_ascii_lowercase();
+    let family = path.split('/').nth(1)?;
+    let page = request.method() == Method::GET
+        && request
+            .headers()
+            .get(header::ACCEPT)
+            .is_some_and(|accept| accept.as_bytes().starts_with(b"text/html"));
+    if page || !FAMILIES.contains(&family) {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    match request.uri().query() {
+        Some(query) => format!("{path}?{query}").parse().ok(),
+        None => path.parse().ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn ask(path: &str, accept: &str) -> Option<String> {
+        let request = Request::get(path).header("accept", accept);
+        claimed(&request.body(Body::empty()).unwrap()).map(|uri| uri.to_string())
+    }
+
+    #[test]
+    fn only_addresses_of_the_apps_are_claimed() {
+        assert_eq!(
+            ask("/Users/Me/?UserId=A%20b", "*/*").as_deref(),
+            Some("/users/me?UserId=A%20b")
+        );
+        assert_eq!(ask("/movies", "text/html,*/*"), None);
+        assert_eq!(ask("/", "*/*"), None);
+        assert_eq!(ask("/index.html", "*/*"), None);
+        assert_eq!(ask("/v1/items", "*/*"), None);
+        assert!(FAMILIES.is_sorted());
+    }
+}

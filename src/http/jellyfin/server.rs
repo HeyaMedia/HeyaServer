@@ -1,0 +1,101 @@
+//! What the server says about itself.
+
+use axum::{
+    Json,
+    http::{HeaderMap, header},
+};
+use serde_json::{Value, json};
+
+use super::{
+    answer::{Answer, Refusal},
+    session::Caller,
+};
+
+/// The Jellyfin release whose public API these routes follow. Apps refuse a
+/// server that is too old, and choose their requests by this number.
+const VERSION: &str = "12.4.0";
+/// Apps look for this text to know that they found a server for them.
+const PRODUCT: &str = "Jellyfin Server";
+
+/// Stays the same for this data directory. Apps keep their data under it.
+pub(super) fn id() -> Answer<String> {
+    let mac = crate::smb::secret::mac("heya.jellyfin.server", &[]).map_err(|error| {
+        tracing::error!(%error, "could not read the server key");
+        Refusal::Unavailable
+    })?;
+    Ok(hex::encode(&mac[..16]))
+}
+
+/// The address that the app itself used.
+fn address(headers: &HeaderMap) -> Option<String> {
+    let text = |name| headers.get(name)?.to_str().ok();
+    let host = text(header::HOST.as_str())?;
+    let secure = text("x-forwarded-proto").is_some_and(|scheme| scheme == "https");
+    Some(format!("http{}://{host}", if secure { "s" } else { "" }))
+}
+
+/// Anyone can read this, so it names neither the computer nor an account.
+pub(super) async fn public_info(headers: HeaderMap) -> Answer<Json<Value>> {
+    Ok(Json(json!({
+        "LocalAddress": address(&headers).unwrap_or_default(),
+        "ServerName": "Heya",
+        "Version": VERSION,
+        "ProductName": PRODUCT,
+        "OperatingSystem": "",
+        "Id": id()?,
+        "StartupWizardCompleted": true,
+    })))
+}
+
+/// The folders of the server are not shown to an app.
+pub(super) async fn info(_: Caller, headers: HeaderMap) -> Answer<Json<Value>> {
+    let Json(mut info) = public_info(headers).await?;
+    let more = json!({
+        "OperatingSystemDisplayName": "",
+        "HasPendingRestart": false,
+        "IsShuttingDown": false,
+        "SupportsLibraryMonitor": true,
+        "WebSocketPortNumber": 0,
+        "CompletedInstallations": [],
+        "CanSelfRestart": false,
+        "CanLaunchWebBrowser": false,
+        "ProgramDataPath": "",
+        "WebPath": "",
+        "ItemsByNamePath": "",
+        "CachePath": "",
+        "LogPath": "",
+        "InternalMetadataPath": "",
+        "TranscodingTempPath": "",
+        "CastReceiverApplications": [],
+        "HasUpdateAvailable": false,
+        "EncoderLocation": "System",
+        "SystemArchitecture": "X64",
+    });
+    if let (Value::Object(info), Value::Object(more)) = (&mut info, more) {
+        info.extend(more);
+    }
+    Ok(Json(info))
+}
+
+pub(super) async fn ping() -> Json<&'static str> {
+    Json(PRODUCT)
+}
+
+/// Names of accounts are not shown before the sign-in.
+pub(super) async fn no_accounts() -> Json<[(); 0]> {
+    Json([])
+}
+
+/// Heya has neither plugins nor packages.
+pub(super) async fn none(_: Caller) -> Json<[(); 0]> {
+    Json([])
+}
+
+/// Sign-in with a code from another device.
+pub(super) async fn quick_connect() -> Json<bool> {
+    Json(false)
+}
+
+pub(super) async fn branding() -> Json<Value> {
+    Json(json!({"SplashscreenEnabled": false}))
+}

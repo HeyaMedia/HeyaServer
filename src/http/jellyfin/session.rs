@@ -1,0 +1,446 @@
+//! Sign-ins of Jellyfin's apps, and who sends a request.
+//!
+//! A token of an app opens these routes only. Its digest is made in another
+//! way than that of Heya's own tokens, so neither finds the other.
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{FromRequestParts, Path, State},
+    http::{HeaderMap, Method, StatusCode, request::Parts},
+    response::IntoResponse,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{
+    answer::{Answer, Refusal, id, time},
+    params::{Params, decode},
+    server,
+};
+use crate::{
+    account::{self, App},
+    http::{client, sign_in::Peer},
+    rights::{self, Rights},
+};
+
+/// The account behind a request.
+pub(super) struct Caller {
+    session: Uuid,
+    name: String,
+    rights: Rights,
+}
+
+impl FromRequestParts<PgPool> for Caller {
+    type Rejection = Refusal;
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Answer<Self> {
+        let token = token(
+            &parts.method,
+            parts.uri.path(),
+            parts.uri.query(),
+            &parts.headers,
+        )
+        .ok_or(Refusal::SignedOut)?;
+        let bearer = rights::bearer(pool, &App::Jellyfin.digest(&token))
+            .await?
+            .ok_or(Refusal::SignedOut)?;
+        Ok(Self {
+            session: bearer.session,
+            name: bearer.username,
+            rights: bearer.rights,
+        })
+    }
+}
+
+impl Caller {
+    /// Apps name the account in many requests. It must be their own.
+    pub(super) fn is(&self, account: Option<Uuid>) -> Answer<()> {
+        match account {
+            Some(account) if account != self.rights.account => Err(Refusal::Forbidden),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What an app says about itself: `MediaBrowser Client="…", Token="…"`.
+#[derive(Default)]
+struct Device {
+    client: Option<String>,
+    device: Option<String>,
+    token: Option<String>,
+}
+
+impl Device {
+    fn read(text: &str) -> Self {
+        let mut found = Self::default();
+        let Some((scheme, mut rest)) = text.trim().split_once(' ') else {
+            return found;
+        };
+        if !["mediabrowser", "emby"].contains(&scheme.to_ascii_lowercase().as_str()) {
+            return found;
+        }
+        while let Some((name, after)) = rest.split_once('=') {
+            // A value in quotation marks can contain commas.
+            let after = after.trim_start();
+            let (value, left) = match after.strip_prefix('"') {
+                Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+                None => after.split_once(',').unwrap_or((after, "")),
+            };
+            let slot = match name.trim_matches([',', ' ']).to_ascii_lowercase().as_str() {
+                "client" => Some(&mut found.client),
+                "device" => Some(&mut found.device),
+                "token" => Some(&mut found.token),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                *slot = Some(decode(value.trim())).filter(|value| !value.is_empty());
+            }
+            rest = left;
+        }
+        found
+    }
+
+    fn headers(headers: &HeaderMap) -> impl Iterator<Item = Self> {
+        ["authorization", "x-emby-authorization"]
+            .into_iter()
+            .flat_map(move |name| headers.get_all(name))
+            .filter_map(|value| value.to_str().ok())
+            .map(Self::read)
+    }
+
+    /// The name in the list of devices, such as `Infuse, Living Room`. It comes
+    /// from outside, so it has no control characters and a limited length.
+    fn label(&self) -> Option<String> {
+        let text = [&self.client, &self.device]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let short: String = clean.trim().chars().take(80).collect();
+        Some(short.trim_end().to_owned()).filter(|label| !label.is_empty())
+    }
+}
+
+/// Players and picture loaders cannot always send headers. Nothing else takes
+/// a token from the address, because addresses end up in logs and histories.
+fn token_in_address(method: &Method, path: &str) -> bool {
+    (method == Method::GET || method == Method::HEAD)
+        && (["/videos/", "/audio/"].iter().any(|p| path.starts_with(p))
+            || path.starts_with("/items/") && path.contains("/images/")
+            || path == "/socket")
+}
+
+/// The token of a request. None without one, and when two differ.
+fn token(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap) -> Option<String> {
+    let mut tokens: Vec<String> = Device::headers(headers).filter_map(|d| d.token).collect();
+    tokens.extend(
+        ["x-emby-token", "x-mediabrowser-token"]
+            .into_iter()
+            .flat_map(|name| headers.get_all(name))
+            .filter_map(|value| Some(value.to_str().ok()?.to_owned())),
+    );
+    let sent = tokens.len();
+    let params = Params::read(query.unwrap_or_default());
+    tokens.extend(
+        ["apikey", "api_key"]
+            .iter()
+            .flat_map(|n| params.all(n))
+            .map(str::to_owned),
+    );
+    let first = tokens.first()?;
+    if tokens.iter().any(|token| token != first) || sent == 0 && !token_in_address(method, path) {
+        return None;
+    }
+    (first.len() == App::TOKEN_DIGITS && first.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| first.clone())
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    #[serde(rename = "Username", alias = "username")]
+    username: String,
+    #[serde(rename = "Pw", alias = "pw", default)]
+    password: String,
+}
+
+/// Some apps send no media type with the body, so it is read as it is.
+pub(super) async fn sign_in(
+    peer: Peer,
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Answer {
+    // The error could quote the password.
+    let input: Credentials =
+        serde_json::from_slice(&body).map_err(|_| Refusal::Invalid("request"))?;
+    let device = Device::headers(&headers).find_map(|device| device.label());
+    let signed_in = client::sign_in(
+        &pool,
+        &peer,
+        input.username,
+        input.password,
+        device,
+        Some(App::Jellyfin),
+    )
+    .await;
+    let token = match signed_in {
+        Ok(token) => token,
+        // An app can forget a password that is refused, so only a wrong one is.
+        Err(error) => {
+            return Err(match error.into_problem().1.code {
+                "invalid_credentials" => Refusal::SignedOut,
+                "too_many_attempts" => {
+                    tracing::warn!("refused a Jellyfin app's sign-in after too many attempts");
+                    Refusal::SignedOut
+                }
+                "busy" => {
+                    tracing::warn!("too many Jellyfin apps sign in at once");
+                    Refusal::Unavailable
+                }
+                _ => Refusal::Unavailable,
+            });
+        }
+    };
+    let bearer = rights::bearer(&pool, &App::Jellyfin.digest(&token))
+        .await?
+        .ok_or(Refusal::SignedOut)?;
+    let caller = Caller {
+        session: bearer.session,
+        name: bearer.username,
+        rights: bearer.rights,
+    };
+    let server = server::id()?;
+    Ok(Json(json!({
+        "User": user(&caller)?,
+        "SessionInfo": {
+            "Id": id(caller.session),
+            "UserId": id(caller.rights.account),
+            "UserName": caller.name,
+            "ServerId": server,
+            "IsActive": true,
+            "LastActivityDate": time(chrono::Utc::now()),
+            "PlayState": {"CanSeek": false, "IsPaused": false, "IsMuted": false,
+                "RepeatMode": "RepeatNone", "PlaybackOrder": "Default"},
+            "AdditionalUsers": [],
+            "PlayableMediaTypes": [],
+            "SupportedCommands": [],
+            "NowPlayingQueue": [],
+            "SupportsMediaControl": false,
+            "SupportsRemoteControl": false,
+            "HasCustomDeviceName": false,
+        },
+        "AccessToken": token,
+        "ServerId": server,
+    }))
+    .into_response())
+}
+
+pub(super) async fn sign_out(caller: Caller, State(pool): State<PgPool>) -> Answer<StatusCode> {
+    account::revoke(
+        &pool,
+        account::Revoke::One {
+            id: caller.session,
+            owner: Some(caller.rights.account),
+        },
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Heya does not control other devices, so what an app can do is not kept.
+pub(super) async fn capabilities(_: Caller) -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+pub(super) async fn me(caller: Caller) -> Answer<Json<Value>> {
+    user(&caller).map(Json)
+}
+
+pub(super) async fn by_id(caller: Caller, Path(account): Path<String>) -> Answer<Json<Value>> {
+    let account = Uuid::parse_str(&account).map_err(|_| Refusal::Invalid("userId"))?;
+    caller.is(Some(account))?;
+    user(&caller).map(Json)
+}
+
+/// Heya does not offer these to an app, or not yet. An administrator is an
+/// ordinary account here: no route changes the server.
+const NOT_ALLOWED: [&str; 20] = [
+    "IsAdministrator",
+    "IsDisabled",
+    "EnableCollectionManagement",
+    "EnableSubtitleManagement",
+    "EnableLyricManagement",
+    "EnableRemoteControlOfOtherUsers",
+    "EnableSharedDeviceControl",
+    "EnableLiveTvManagement",
+    "EnableLiveTvAccess",
+    "EnableAudioPlaybackTranscoding",
+    "EnableVideoPlaybackTranscoding",
+    "EnablePlaybackRemuxing",
+    "ForceRemoteSourceTranscoding",
+    "EnableContentDeletion",
+    "EnableContentDownloading",
+    "EnableSyncTranscoding",
+    "EnableMediaConversion",
+    "EnableAllChannels",
+    "EnableAllFolders",
+    "EnablePublicSharing",
+];
+const EMPTY: [&str; 9] = [
+    "BlockedTags",
+    "AllowedTags",
+    "AccessSchedules",
+    "BlockUnratedItems",
+    "EnableContentDeletionFromFolders",
+    "EnabledDevices",
+    "EnabledChannels",
+    "BlockedMediaFolders",
+    "BlockedChannels",
+];
+
+fn policy(caller: &Caller) -> Value {
+    let libraries: Vec<String> = caller.rights.libraries.iter().copied().map(id).collect();
+    let mut policy = json!({
+        "IsHidden": true,
+        "EnableUserPreferenceAccess": true,
+        "EnableRemoteAccess": true,
+        "EnableMediaPlayback": true,
+        "EnableAllDevices": true,
+        "EnabledFolders": libraries,
+        "InvalidLoginAttemptCount": 0,
+        "LoginAttemptsBeforeLockout": -1,
+        "MaxActiveSessions": 0,
+        "RemoteClientBitrateLimit": 0,
+        "AuthenticationProviderId": "Heya",
+        "PasswordResetProviderId": "Heya",
+        "SyncPlayAccess": "None",
+    });
+    for name in NOT_ALLOWED {
+        policy[name] = json!(false);
+    }
+    for name in EMPTY {
+        policy[name] = json!([]);
+    }
+    policy
+}
+
+fn user(caller: &Caller) -> Answer<Value> {
+    let configuration = json!({
+        "PlayDefaultAudioTrack": true,
+        "SubtitleLanguagePreference": "",
+        "DisplayMissingEpisodes": false,
+        "GroupedFolders": [],
+        "SubtitleMode": "Default",
+        "DisplayCollectionsView": false,
+        "EnableLocalPassword": false,
+        "OrderedViews": [],
+        "LatestItemsExcludes": [],
+        "MyMediaExcludes": [],
+        "HidePlayedInLatest": true,
+        "RememberAudioSelections": true,
+        "RememberSubtitleSelections": true,
+        "EnableNextEpisodeAutoPlay": true,
+    });
+    Ok(json!({
+        "Name": caller.name,
+        "ServerId": server::id()?,
+        "Id": id(caller.rights.account),
+        "HasPassword": true,
+        "HasConfiguredPassword": true,
+        "HasConfiguredEasyPassword": false,
+        "EnableAutoLogin": false,
+        "Configuration": configuration,
+        "Policy": policy(caller),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "ffffffffffffffffffffffffffffffff";
+
+    fn headers(pairs: &[(&'static str, String)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(*name, value.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn reads_what_an_app_says_about_itself() {
+        let device = Device::read(&format!(
+            "MediaBrowser Client=\"Infuse, Direct\", Device=\"Living%20Room\", DeviceId=\"x=1\", Token=\"{TOKEN}\""
+        ));
+        assert_eq!(device.label().unwrap(), "Infuse, Direct, Living Room");
+        assert_eq!(device.token.unwrap(), TOKEN);
+        let bare = Device::read(&format!("Emby Token={TOKEN}, Client=App"));
+        assert_eq!(
+            (bare.token.as_deref(), bare.client.as_deref()),
+            (Some(TOKEN), Some("App"))
+        );
+        assert!(Device::read(&format!("Bearer {TOKEN}")).token.is_none());
+        assert!(Device::read("MediaBrowser Client=\"").label().is_none());
+    }
+
+    #[test]
+    fn a_device_name_is_cleaned_and_cut_by_characters() {
+        let device = Device {
+            client: Some("A\u{7}pp\r\n".into()),
+            device: Some("ø".repeat(200)),
+            token: None,
+        };
+        let label = device.label().unwrap();
+        assert!(label.starts_with("App, ø"));
+        assert_eq!(label.chars().count(), 80);
+    }
+
+    #[test]
+    fn a_token_in_the_address_opens_media_only() {
+        let none = HeaderMap::new();
+        for name in ["api_key", "ApiKey"] {
+            let query = format!("{name}={TOKEN}");
+            let read = |method, path| token(&method, path, Some(&query), &none);
+            assert!(read(Method::GET, "/videos/1/stream").is_some());
+            assert!(read(Method::HEAD, "/audio/1/universal").is_some());
+            assert!(read(Method::GET, "/items/1/images/primary").is_some());
+            assert!(read(Method::GET, "/socket").is_some());
+            assert!(read(Method::POST, "/videos/1/stream").is_none());
+            assert!(read(Method::GET, "/items").is_none());
+            assert!(read(Method::GET, "/users/me").is_none());
+            assert!(read(Method::POST, "/sessions/logout").is_none());
+        }
+    }
+
+    #[test]
+    fn two_different_tokens_are_refused() {
+        let read = |sent: &str, query: &str| {
+            let headers = headers(&[
+                ("authorization", format!("MediaBrowser Token=\"{TOKEN}\"")),
+                ("x-emby-token", sent.to_owned()),
+            ]);
+            token(&Method::GET, "/users/me", Some(query), &headers)
+        };
+        assert_eq!(read(TOKEN, "").as_deref(), Some(TOKEN));
+        assert_eq!(
+            read(TOKEN, &format!("api_key={TOKEN}")).as_deref(),
+            Some(TOKEN)
+        );
+        assert!(read(OTHER, "").is_none());
+        assert!(read(TOKEN, &format!("api_key={OTHER}")).is_none());
+    }
+
+    #[test]
+    fn a_token_of_heya_itself_is_not_one_of_an_app() {
+        let own = account::token();
+        let headers = headers(&[("x-emby-token", own.clone())]);
+        assert!(token(&Method::GET, "/users/me", None, &headers).is_none());
+        assert_ne!(App::Jellyfin.digest(TOKEN), account::digest(TOKEN));
+    }
+}
