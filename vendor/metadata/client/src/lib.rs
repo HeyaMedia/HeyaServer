@@ -256,6 +256,14 @@ impl Client {
         )
         .await
     }
+    /// The MusicBrainz releases with a barcode.
+    pub async fn barcode(&self, code: &str) -> Result<BarcodeReleases> {
+        get(
+            self,
+            self.http.get(self.url(&format!("catalog/barcode/{code}"))),
+        )
+        .await
+    }
     /// The editions of up to 50 albums in one request. An album whose hash
     /// still holds is answered `unchanged`, and one that did not fit in the
     /// answer has the status 413.

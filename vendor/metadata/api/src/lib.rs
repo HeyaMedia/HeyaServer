@@ -627,6 +627,22 @@ pub struct ReleaseEditions {
     pub more: bool,
 }
 
+/// A MusicBrainz release with a barcode.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct BarcodeRelease {
+    pub id: Uuid,
+    /// Its release group.
+    pub group: Option<Uuid>,
+    pub title: String,
+    /// The credited names, in order.
+    pub artists: Vec<String>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct BarcodeReleases {
+    pub releases: Vec<BarcodeRelease>,
+}
+
 /// How many editions one answer holds.
 pub const EDITIONS: usize = 60;
 

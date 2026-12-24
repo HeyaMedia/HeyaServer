@@ -83,7 +83,7 @@ impl Score {
     }
 }
 
-fn same_title(ours: &str, theirs: &str) -> bool {
+pub(super) fn same_title(ours: &str, theirs: &str) -> bool {
     plain(ours) == plain(theirs) || unguested(ours) == unguested(theirs)
 }
 
@@ -278,7 +278,12 @@ async fn store(pool: &PgPool, album: Uuid, version: &str, row: Row<'_>) -> sqlx:
 }
 
 /// Bind the album to another release, the way a first match does.
-async fn rebind(pool: &PgPool, client: &Client, job: &Job, target: Uuid) -> Result<bool> {
+pub(super) async fn rebind(
+    pool: &PgPool,
+    client: &Client,
+    job: &Job,
+    target: Uuid,
+) -> Result<bool> {
     let Some(mut wanted) =
         evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
     else {

@@ -115,7 +115,7 @@ fn store_number(value: &str, letter: char) -> Option<u64> {
 }
 
 /// The one barcode that an album's files name.
-async fn barcode(conn: &mut PgConnection, album: Uuid) -> sqlx::Result<Option<String>> {
+pub(super) async fn barcode(conn: &mut PgConnection, album: Uuid) -> sqlx::Result<Option<String>> {
     let tags: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT d.value FROM entities t JOIN entity_files f ON f.entity_id=t.id
          JOIN library_files_details d ON d.file_id=f.file_id AND d.key='probe_music_tag_barcode'

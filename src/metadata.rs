@@ -2,6 +2,7 @@
 mod acoustic;
 mod ahead;
 mod album_editions;
+mod barcode;
 pub(crate) mod checks;
 mod collections;
 pub mod copies;
