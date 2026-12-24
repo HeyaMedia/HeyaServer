@@ -178,7 +178,7 @@ pub(super) async fn read(
     let totals = sqlx::query_as(plays!(
         "SELECT \"group\",count(*) FILTER (WHERE completed AND now) AS plays,
             coalesce(sum(played_ms) FILTER (WHERE now),0)::bigint AS played_ms,
-            count(DISTINCT entity_id) FILTER (WHERE now) AS titles,
+            count(DISTINCT entity_id) FILTER (WHERE completed AND now) AS titles,
             count(*) FILTER (WHERE completed AND NOT now) AS previous_plays,
             coalesce(sum(played_ms) FILTER (WHERE NOT now),0)::bigint AS previous_ms
          FROM (SELECT *,$5::timestamptz IS NULL OR started_at>=$5 AS now FROM plays) p
