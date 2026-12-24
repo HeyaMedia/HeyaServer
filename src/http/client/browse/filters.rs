@@ -309,8 +309,9 @@ impl LibraryFilters {
         sql: &mut QueryBuilder<Postgres>,
         libs: &[Uuid],
         kinds: &[&str],
+        copies: &copies::Copies,
     ) {
-        title_files(sql, libs, kinds);
+        title_files(sql, libs, kinds, copies);
         self.stream_cte(sql, "stream_matches");
     }
 
@@ -551,10 +552,15 @@ fn dts_profile(sql: &mut QueryBuilder<Postgres>, pattern: &'static str) {
 }
 
 /// Each scoped title with its playable files. A series has those of its episodes.
-fn title_files(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], kinds: &[&str]) {
+fn title_files(
+    sql: &mut QueryBuilder<Postgres>,
+    libs: &[Uuid],
+    kinds: &[&str],
+    copies: &copies::Copies,
+) {
     // `history` already has a `roots` CTE.
     sql.push("scoped AS MATERIALIZED (SELECT b.id,b.kind FROM entities b");
-    scope(sql, libs, kinds);
+    scope(sql, libs, kinds, copies);
     sql.push("), ");
     scoped_files(sql);
 }
@@ -618,7 +624,7 @@ pub(super) async fn stream_facets(
         media_flags(&mut sql, libs);
         sql.push(", ");
     }
-    title_files(&mut sql, libs, kinds);
+    title_files(&mut sql, libs, kinds, &f.copies);
     sql.push(
         "found AS (SELECT t.title,v.id FROM title_files t JOIN file_streams s ON s.file_id=t.file_id",
     );

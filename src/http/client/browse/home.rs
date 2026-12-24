@@ -389,11 +389,12 @@ async fn list_titles(
     if let Some(rules) = &list.rules {
         return rules.titles(pool, user, libs, copies, Vec::new()).await;
     }
-    let mut ids: Vec<Uuid> = sqlx::query_scalar(
+    let mut ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT b.id FROM list_items m JOIN entities b ON b.id=m.entity_id
-         WHERE m.list_id=$1 AND b.available AND b.library_id=ANY($2)
+         WHERE m.list_id=$1 AND b.available AND b.library_id=ANY($2){}
          ORDER BY m.position,b.id",
-    )
+        copies.age_condition("b")
+    )))
     .bind(list.id)
     .bind(libs)
     .fetch_all(pool)

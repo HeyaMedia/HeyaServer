@@ -16,5 +16,8 @@ WITH activity AS (
     SELECT b.id,b.rating,b.added_at
     FROM entities b
     WHERE b.available AND b.library_id=ANY($2) AND b.kind=ANY($3)
+      -- The age limit, as `rights::age_open!` states it.
+      AND ($1::uuid IS NULL
+           OR coalesce(b.min_age,(SELECT age_unrated($1)))<=(SELECT age_ceiling($1)))
       AND NOT EXISTS (SELECT FROM activity a WHERE a.id=b.id)
 )

@@ -111,6 +111,7 @@ async fn export(
             view: View::Smart,
             list: Some(id),
             limit: Some(100),
+            age: session.rights.age,
             ..Browse::default()
         };
         f.copies = copies::Copies::load(&pool, &libs, &f).await?;

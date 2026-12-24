@@ -68,16 +68,17 @@ impl<'a> Recommend<'a> {
         copies: &'a copies::Copies,
         movies: bool,
     ) -> sqlx::Result<Recommend<'a>> {
-        let mut roots: Vec<Root> = sqlx::query_as(
+        let mut roots: Vec<Root> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT b.id,b.display_title AS title,b.rating,
                     coalesce(b.release_date<=current_date,false) AS released,
                     coalesce(s.anime,false) AS anime,
                     ARRAY(SELECT d.value FROM entities_details d
                           WHERE d.entity_id=b.id AND d.key='genre' ORDER BY d.ordinal) AS genres
              FROM entities b LEFT JOIN tv_series s ON s.id=b.id
-             WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2
+             WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2{}
              ORDER BY b.release_date DESC NULLS LAST,b.id DESC",
-        )
+            copies.age_condition("b")
+        )))
         .bind(libs)
         .bind(if movies { "movie" } else { "series" })
         .fetch_all(pool)
@@ -169,7 +170,7 @@ impl<'a> Recommend<'a> {
             return Ok(Vec::new());
         };
         let (mut links, _) = crate::metadata::display_links(self.pool, seed).await?;
-        let linked = resolve_related(self.pool, self.libs, &mut links).await?;
+        let linked = resolve_related(self.pool, self.libs, self.copies, &mut links).await?;
         let mut used = HashSet::from([seed]);
         let mut ids: Vec<Uuid> = linked
             .into_iter()

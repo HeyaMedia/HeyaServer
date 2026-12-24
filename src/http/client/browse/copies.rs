@@ -9,6 +9,8 @@ pub(super) struct Copies {
     groups: HashMap<Uuid, Vec<Uuid>>,
     libraries: Vec<Uuid>,
     hidden: Vec<Uuid>,
+    /// The age limit of the account that the lists are for.
+    age: crate::rights::Age,
 }
 
 impl Copies {
@@ -21,7 +23,9 @@ impl Copies {
             || matches!(request.view, View::Playlist | View::Saved | View::Lists)
             || matches!(request.group.as_deref(), Some("books" | "audiobooks"))
         {
-            return Ok(Self::default());
+            let mut copies = Self::default();
+            copies.limit(pool, libs, request.age).await?;
+            return Ok(copies);
         }
         let kinds = match request.group.as_deref() {
             Some("music") => vec!["artist", "album"],
@@ -41,7 +45,76 @@ impl Copies {
         if let Some(id) = request.id {
             copies.show(id);
         }
+        copies.limit(pool, libs, request.age).await?;
         Ok(copies)
+    }
+
+    /// Keep what the age limit closes out of the lists. Films and shows are
+    /// hidden by ID, which the lists leave out already; seasons and episodes
+    /// have the age of their show.
+    async fn limit(
+        &mut self,
+        pool: &PgPool,
+        libs: &[Uuid],
+        age: crate::rights::Age,
+    ) -> Result<(), ApiError> {
+        self.age = age;
+        if age.max_age.is_none() {
+            return Ok(());
+        }
+        let closed: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
+             AND b.kind IN ('movie','series') AND NOT (true{})",
+            age.condition("b")
+        )))
+        .bind(libs)
+        .fetch_all(pool)
+        .await?;
+        self.show_allowed(pool, age).await?;
+        self.hidden.extend(closed);
+        Ok(())
+    }
+
+    /// Where the limit closes the copy that was picked, show one that it lets
+    /// through, so that the title does not drop out of the lists.
+    async fn show_allowed(
+        &mut self,
+        pool: &PgPool,
+        age: crate::rights::Age,
+    ) -> Result<(), ApiError> {
+        if self.groups.is_empty() {
+            return Ok(());
+        }
+        let members: Vec<Uuid> = self.groups.values().flatten().copied().collect();
+        let closed: HashSet<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT b.id FROM entities b WHERE b.id=ANY($1) AND NOT (true{})",
+            age.condition("b")
+        )))
+        .bind(members)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+        let allowed: Vec<Uuid> = self
+            .groups
+            .iter()
+            .filter(|(shown, _)| closed.contains(shown))
+            .filter_map(|(_, ids)| ids.iter().copied().find(|id| !closed.contains(id)))
+            .collect();
+        for id in allowed {
+            self.show(id);
+        }
+        Ok(())
+    }
+
+    /// The age limit as a condition on `item`, for a list that is put
+    /// together. It is empty without a limit.
+    pub(super) fn age_condition(&self, item: &str) -> String {
+        self.age.condition(item)
+    }
+
+    pub(super) fn age_limited(&self) -> bool {
+        self.age.max_age.is_some()
     }
 
     /// Show this copy in place of the one that was picked for its group.

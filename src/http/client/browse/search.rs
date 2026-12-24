@@ -342,7 +342,12 @@ impl Query<'_> {
                 "matching_artists AS (SELECT DISTINCT CASE WHEN b.kind='album'
                 THEN b.parent_id ELSE b.id END AS artist_id FROM entities b",
             );
-            scope(&mut sql, self.libraries, &["artist", "album"]);
+            scope(
+                &mut sql,
+                self.libraries,
+                &["artist", "album"],
+                &self.request.copies,
+            );
             self.match_terms(&mut sql);
             sql.push("), ");
         }
@@ -374,7 +379,7 @@ impl Query<'_> {
             },
         );
         sql.push(" AS rank FROM entities b");
-        scope(&mut sql, self.libraries, group.kinds);
+        scope(&mut sql, self.libraries, group.kinds, &self.request.copies);
         restrict(&mut sql, self.request);
         if artists {
             sql.push(" AND b.id IN (SELECT artist_id FROM matching_artists)");
@@ -490,7 +495,7 @@ impl Query<'_> {
             ") AS matched FROM entities b JOIN list_items m ON m.entity_id=b.id
                   JOIN named l ON l.id=m.list_id",
         );
-        scope(&mut sql, self.libraries, group.kinds);
+        scope(&mut sql, self.libraries, group.kinds, &self.request.copies);
         sql.push("), hits AS (
               SELECT collection_id,collection_key,family,name,
                      coalesce((SELECT nullif(count(*),0) FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
@@ -557,7 +562,12 @@ impl Query<'_> {
                        max(", "b.year", ") AS last_year,max(b.rating) AS best
                 FROM named p JOIN credits c ON c.person_id=p.id JOIN entities b ON b.id=c.entity_id"
         ));
-        scope(&mut sql, self.libraries, &["movie", "tv", "anime"]);
+        scope(
+            &mut sql,
+            self.libraries,
+            &["movie", "tv", "anime"],
+            &self.request.copies,
+        );
         sql.push(" AND c.role IN ('cast','crew')");
         restrict(&mut sql, self.request);
         sql.push(

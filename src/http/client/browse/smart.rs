@@ -564,7 +564,7 @@ impl SmartRules {
             if history {
                 sql.push(" LEFT JOIN history h ON h.item_id=b.id");
             }
-            scope(sql, libs, &kinds);
+            scope(sql, libs, &kinds, copies);
         };
         // Every rule, or only those that need no files.
         let matching = |sql: &mut QueryBuilder<Postgres>, files: bool| {

@@ -144,7 +144,9 @@ macro_rules! page {
              FROM play_events e JOIN entities i ON i.id=e.entity_id AND i.available
              JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$1
              JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
-             WHERE e.account_id=$1 AND i.kind=ANY($4)
+             WHERE e.account_id=$1 AND i.kind=ANY($4)",
+            crate::rights::age_open!("i", "$1"),
+            "
                AND e.started_at<=coalesce($2::timestamptz,'infinity')
                AND (e.started_at,e.id)<(coalesce($2::timestamptz,'infinity'),
                    coalesce($3::uuid,'ffffffff-ffff-ffff-ffff-ffffffffffff')) ",

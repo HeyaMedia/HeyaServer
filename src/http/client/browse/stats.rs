@@ -118,8 +118,9 @@ macro_rules! plays {
                 JOIN library_access a ON a.library_id=i.library_id AND a.account_id=e.account_id
                 JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
                 WHERE e.account_id=$1 AND i.available AND ($3::timestamptz IS NULL OR e.started_at>=$3)
-                    AND ($4::text IS NULL OR i.kind=$4)
-             ) ",
+                    AND ($4::text IS NULL OR i.kind=$4)",
+            crate::rights::age_open!("i", "$1"),
+            ") ",
             $rest
         )
     };

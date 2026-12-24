@@ -173,15 +173,17 @@ async fn saved_shelf(
     if roots.contains(&"series") {
         kinds.extend(["season", "episode"]);
     }
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "WITH kept AS NOT MATERIALIZED (
             SELECT b.id,b.added_at FROM entities b
             WHERE b.available AND b.library_id=ANY($1) AND b.kind=ANY($2) AND EXISTS(
                 SELECT FROM lists l JOIN list_items m ON m.list_id=l.id
-                WHERE l.account_id=$3 AND l.type='saved' AND m.entity_id=b.id)
+                WHERE l.account_id=$3 AND l.type='saved' AND m.entity_id=b.id)",
+            crate::rights::age_open!("b", "$3"),
+            "
          ) SELECT count(*),ARRAY(SELECT id FROM kept ORDER BY added_at DESC,id DESC LIMIT $4 OFFSET $5)
-         FROM kept",
-    )
+         FROM kept"
+    ))
     .bind(libs)
     .bind(kinds)
     .bind(user)
@@ -206,12 +208,14 @@ async fn recent_shelf(
     }
     sqlx::query_scalar(
         "SELECT id FROM entities WHERE available AND library_id=ANY($1) AND kind=ANY($2)
+         AND id NOT IN (SELECT unnest($5::uuid[]))
          ORDER BY added_at DESC,id DESC LIMIT $3 OFFSET $4",
     )
     .bind(libs)
     .bind(roots)
     .bind(limit)
     .bind(offset)
+    .bind(hidden)
     .fetch_all(pool)
     .await
 }
@@ -222,13 +226,15 @@ async fn library_shelves(
     ids: &[Uuid],
     offset: i64,
     limit: i64,
+    copies: &copies::Copies,
 ) -> sqlx::Result<Vec<Vec<Uuid>>> {
-    sqlx::query_scalar(
-        "SELECT ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=l.id
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=l.id{}
          AND b.kind IN ('movie','series','book','audiobook')
          ORDER BY b.added_at DESC,b.id DESC LIMIT $2 OFFSET $3)
          FROM unnest($1::uuid[]) WITH ORDINALITY l(id,n) ORDER BY n",
-    )
+        copies.age_condition("b")
+    )))
     .bind(ids)
     .bind(limit)
     .bind(offset)
@@ -243,14 +249,18 @@ async fn collection_shelf(
     roots: &[&str],
     offset: i64,
     limit: i64,
+    copies: &copies::Copies,
 ) -> sqlx::Result<(i64, Vec<CollectionRow>)> {
-    let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(
+    let age = copies.age_condition("b");
+    let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(sqlx::AssertSqlSafe(format!(
+        "{}{age}{}",
         concat!("SELECT coalesce(l.collection_key,l.id::text),l.name,coalesce((SELECT nullif(count(*),0) FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
              WHERE o.list_id=l.id AND o.position=0),count(DISTINCT b.id)),
          (array_agg(b.id ORDER BY ", "b.year", " NULLS LAST,b.id))[1],count(*) OVER ()
          FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
-         WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)", not_covered!(), "
-         GROUP BY l.id ORDER BY count(DISTINCT b.id) DESC,l.name,l.id LIMIT $3 OFFSET $4"))
+         WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)", not_covered!()),
+        " GROUP BY l.id ORDER BY count(DISTINCT b.id) DESC,l.name,l.id LIMIT $3 OFFSET $4"
+    )))
     .bind(libs).bind(roots).bind(limit).bind(offset).fetch_all(pool).await?;
     let total = rows.first().map_or(0, |r| r.4);
     Ok((
@@ -267,12 +277,13 @@ pub(super) async fn libraries(
     f: &Browse,
 ) -> Result<Vec<Library>, ApiError> {
     let group = DashboardGroup::read(f)?;
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(concat!(
         "SELECT l.id,l.name,l.kind,count(b.id) AS roots FROM library_access g
          JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
-         LEFT JOIN entities b ON b.library_id=l.id AND b.parent_id IS NULL AND b.available
-         WHERE g.account_id=$1 AND l.kind=ANY($2) GROUP BY l.id ORDER BY lower(l.name),l.id",
-    )
+         LEFT JOIN entities b ON b.library_id=l.id AND b.parent_id IS NULL AND b.available",
+        age_open!("b", "$1"),
+        "WHERE g.account_id=$1 AND l.kind=ANY($2) GROUP BY l.id ORDER BY lower(l.name),l.id"
+    ))
     .bind(user)
     .bind(group.libraries())
     .fetch_all(pool)
@@ -452,8 +463,9 @@ impl Dashboard {
         page: &mut Page,
         pool: &PgPool,
         libs: &[Uuid],
+        copies: &copies::Copies,
     ) -> sqlx::Result<()> {
-        let (total, rows) = collection_shelf(pool, libs, self.group.roots(), 0, 16).await?;
+        let (total, rows) = collection_shelf(pool, libs, self.group.roots(), 0, 16, copies).await?;
         for row in rows {
             self.collections
                 .push(DashboardCollection::new(self.group, self.library_id, row));
@@ -608,7 +620,9 @@ impl Page {
                 .recommendation_rows(self, pool, user, libs, f, recommendations.personalized)
                 .await?;
         }
-        dashboard.collection_rows(self, pool, libs).await?;
+        dashboard
+            .collection_rows(self, pool, libs, &f.copies)
+            .await?;
         // Do not repeat the combined shelf when there is only one source.
         let mut rows = Vec::new();
         if f.library_id.is_none() {
@@ -644,7 +658,7 @@ impl Page {
             let shelves = if group == DashboardGroup::Tv {
                 home::recent_shows_by_library(pool, &ids, f.copies.hidden(), 0, 12).await?
             } else {
-                library_shelves(pool, &ids, 0, 12).await?
+                library_shelves(pool, &ids, 0, 12, &f.copies).await?
             };
             for ((_, row), items) in rows.into_iter().zip(shelves) {
                 dashboard.add(self, row, items);
@@ -699,7 +713,7 @@ impl Page {
                     recent_shelf(pool, libs, roots, f.copies.hidden(), offset, take).await?,
                 ),
                 "collections" => {
-                    let (total, rows) = collection_shelf(pool, libs, roots, offset, take).await?;
+                    let (total, rows) = collection_shelf(pool, libs, roots, offset, take, &f.copies).await?;
                     let collections: Vec<_> = rows
                         .into_iter()
                         .map(|row| DashboardCollection::new(group, f.library_id, row))
@@ -734,7 +748,7 @@ impl Page {
                         home::recent_shows_by_library(pool, &[key], f.copies.hidden(), offset, take)
                             .await?
                     } else {
-                        library_shelves(pool, &[key], offset, take).await?
+                        library_shelves(pool, &[key], offset, take, &f.copies).await?
                     };
                     (total, rows.pop().unwrap_or_default())
                 }

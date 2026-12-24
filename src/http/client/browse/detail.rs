@@ -255,13 +255,14 @@ impl Page {
             let group = if kind == "movie" { "movies" } else { "tv" };
             let root_kind = if kind == "movie" { "movie" } else { "series" };
             if let Some(key) = links["collection"]["id"].as_str() {
-                let rows = sqlx::query_as::<_, (Uuid, i64)>(
+                let rows = sqlx::query_as::<_, (Uuid, i64)>(sqlx::AssertSqlSafe(format!(
                     "SELECT b.id,count(*) OVER () FROM lists l JOIN list_items m ON m.list_id=l.id
                      JOIN entities b ON b.id=m.entity_id
                      WHERE l.type='collection' AND coalesce(l.collection_key,l.id::text)=$2
-                       AND b.available AND b.library_id=ANY($1)
+                       AND b.available AND b.library_id=ANY($1){}
                      ORDER BY m.position,b.id LIMIT 16",
-                )
+                    f.copies.age_condition("b")
+                )))
                 .bind(libs)
                 .bind(key)
                 .fetch_all(pool)
@@ -298,15 +299,15 @@ impl Page {
                             .then_some((person, c["name"].as_str()?))
                     })
             {
-                let rows = sqlx::query_as(concat!(
+                let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                     "SELECT b.id,count(*) OVER () FROM entities b
-                     WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2 AND b.id<>$3
+                     WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2 AND b.id<>$3{}
                      AND EXISTS (SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=$4
                          AND c.role='crew' AND lower(c.job) IN ('director','co-director','creator'))
-                     ORDER BY ",
+                     ORDER BY {} DESC NULLS LAST,b.id DESC LIMIT 16",
+                    f.copies.age_condition("b"),
                     "b.year",
-                    " DESC NULLS LAST,b.id DESC LIMIT 16"
-                ))
+                )))
                 .bind(libs)
                 .bind(root_kind)
                 .bind(id)
@@ -329,12 +330,13 @@ impl Page {
             related.retain(|key| *key != id);
             related.truncate(16);
             if related.is_empty() {
-                *related = sqlx::query_scalar(
+                *related = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                     "SELECT b.id FROM entities b JOIN entities_details d ON d.entity_id=b.id AND d.key='genre'
-                     WHERE b.available AND b.id<>$1 AND b.library_id=ANY($2) AND b.kind=$3
+                     WHERE b.available AND b.id<>$1 AND b.library_id=ANY($2) AND b.kind=$3{}
                        AND d.value IN (SELECT value FROM entities_details WHERE entity_id=$1 AND key='genre')
                      GROUP BY b.id ORDER BY count(DISTINCT d.value) DESC,b.rating DESC NULLS LAST,b.id LIMIT 16",
-                ).bind(id).bind(libs).bind(root_kind).fetch_all(pool).await?;
+                    f.copies.age_condition("b")
+                ))).bind(id).bind(libs).bind(root_kind).fetch_all(pool).await?;
             }
             if !related.is_empty() {
                 detail.sections.push(DetailSection {

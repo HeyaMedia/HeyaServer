@@ -176,6 +176,10 @@ impl Direction {
 struct Browse {
     #[serde(skip)]
     copies: copies::Copies,
+    /// The age limit of the viewer. It comes from the sign-in, never from the
+    /// request.
+    #[serde(skip)]
+    age: crate::rights::Age,
     view: View,
     /// movies, tv, series, anime, video (movies, series and anime), music, albums, songs, books or audiobooks.
     /// Search also accepts episodes, collections, people, playlists and music_all.
@@ -429,7 +433,7 @@ impl Page {
             self.home_continuing(pool, user, libs).await?;
         }
         if part.is_none() {
-            self.home_playable(pool, libs).await?;
+            self.home_playable(pool, libs, copies).await?;
             if let Some(choice) = home::banner_choice(pool, user).await? {
                 self.banner_picks(pool, user, libs, copies, &choice).await?;
             }
@@ -480,7 +484,7 @@ impl Page {
                 // Rated titles only fill a banner that progress cannot, and
                 // reading them costs more than the rest of it.
                 if self.shelves["continuing"].len() < 12 {
-                    self.home_playable(pool, libs).await?;
+                    self.home_playable(pool, libs, copies).await?;
                 } else {
                     self.put("playable", Vec::new());
                 }
@@ -497,24 +501,28 @@ impl Page {
         libs: &[Uuid],
         copies: &copies::Copies,
     ) -> Result<(), ApiError> {
-        let counts: Vec<(String, i64)> = sqlx::query_as(
+        let counts: Vec<(String, i64)> = sqlx::query_as(concat!(
             "SELECT 'saved_'||CASE WHEN b.kind IN ('series','season','episode') THEN 'tv' ELSE b.kind END,count(DISTINCT b.id)
              FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
-             WHERE l.account_id=$1 AND l.type='saved' AND b.available AND b.library_id=ANY($2) GROUP BY 1",
-        )
+             WHERE l.account_id=$1 AND l.type='saved' AND b.available AND b.library_id=ANY($2)",
+            age_open!("b", "$1"),
+            "GROUP BY 1"
+        ))
         .bind(user)
         .bind(libs)
         .fetch_all(pool)
         .await?;
         self.totals.extend(counts);
         self.home_shows(pool, libs, copies.hidden()).await?;
-        let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
-            "SELECT l.id::text,ARRAY(SELECT id FROM entities b WHERE b.available AND b.library_id=l.id
+        let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT l.id::text,ARRAY(SELECT id FROM entities b WHERE b.available AND b.library_id=l.id{}
              AND b.kind=CASE l.kind WHEN 'movies' THEN 'movie' ELSE 'book' END
-             ORDER BY b.added_at DESC,", "b.year", " DESC NULLS LAST,b.id LIMIT 12)
+             ORDER BY b.added_at DESC,{} DESC NULLS LAST,b.id LIMIT 12)
              FROM libraries l WHERE l.removed_at IS NULL AND l.id=ANY($1)
-             AND l.kind IN ('movies','books') ORDER BY l.name LIMIT 36"
-        ))
+             AND l.kind IN ('movies','books') ORDER BY l.name LIMIT 36",
+            copies.age_condition("b"),
+            "b.year",
+        )))
         .bind(libs)
         .fetch_all(pool)
         .await?;
@@ -547,18 +555,23 @@ impl Page {
         Ok(())
     }
 
-    async fn home_playable(&mut self, pool: &PgPool, libs: &[Uuid]) -> sqlx::Result<()> {
+    async fn home_playable(
+        &mut self,
+        pool: &PgPool,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+    ) -> sqlx::Result<()> {
         // Pending files get inspected at playback. For a series return one
         // actual episode, so opening Home never loads the entire episode guide.
-        let features = sqlx::query_scalar(concat!(
-            "SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
+        let features = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1){}
             AND b.kind IN ('movie','episode') AND EXISTS (
               SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
               WHERE s.entity_id=b.id AND f.status='ok')
-            ORDER BY b.rating DESC NULLS LAST,",
+            ORDER BY b.rating DESC NULLS LAST,{} DESC NULLS LAST,b.id LIMIT 12",
+            copies.age_condition("b"),
             "b.year",
-            " DESC NULLS LAST,b.id LIMIT 12"
-        ))
+        )))
         .bind(libs)
         .fetch_all(pool)
         .await?;
@@ -717,7 +730,7 @@ impl Page {
         if matches!(kind.as_str(), "movie" | "tv" | "anime") {
             detail::catalog_links(pool, id, &mut links).await?;
         }
-        let related = resolve_related(pool, libs, &mut links).await?;
+        let related = resolve_related(pool, libs, &f.copies, &mut links).await?;
         self.put("related", related);
         self.video_sections(pool, libs, f, &kind, &links).await?;
         if !matches!(
@@ -1033,6 +1046,8 @@ fn sound_filters(sql: &mut QueryBuilder<Postgres>, f: &Browse) {
     }
 }
 
+use crate::rights::age_open;
+
 async fn browse(
     session: Session,
     State(pool): State<PgPool>,
@@ -1054,6 +1069,7 @@ async fn browse(
     }
     let user = session.user;
     let may_see_activity = session.rights.permissions.may_see_activity;
+    let age = session.rights.age;
     let mut page = Page::default();
     let allowed: Vec<Uuid> = if matches!(f.view, View::Dashboard) {
         page.revision = Some(fingerprint(&pool, user).await?);
@@ -1081,6 +1097,7 @@ async fn browse(
         allowed
     };
     let mut f = f;
+    f.age = age;
     // The rules say which copies to merge.
     if matches!(f.view, View::Smart) {
         let rules = smart::SmartRules::of(&pool, user, &f).await?;
@@ -1250,16 +1267,25 @@ async fn catalog_totals(
     libs: &[Uuid],
     copies: &copies::Copies,
 ) -> sqlx::Result<Vec<(String, i64)>> {
-    // Series are few, and only their record tells which are anime.
+    // Series are few, and only their record tells which are anime. The kept
+    // counts know nothing of ages, so an account with a limit counts every
+    // video title itself.
+    let counted_live = if copies.age_limited() {
+        "('series','movie','season','episode')"
+    } else {
+        "('series')"
+    };
+    let age = copies.age_condition("b");
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT kind,sum(n)::bigint FROM (
             SELECT kind,items AS n FROM library_counts
-            WHERE kind<>'series' AND library_id=ANY($1)
+            WHERE kind NOT IN {counted_live} AND library_id=ANY($1)
             UNION ALL
-            SELECT kind,-1 FROM entity_copies WHERE kind<>'series' AND entity_id=ANY($2)
+            SELECT kind,-1 FROM entity_copies WHERE kind NOT IN {counted_live} AND entity_id=ANY($2)
          ) counted GROUP BY kind HAVING sum(n)>0
          UNION ALL SELECT {BROWSE_KIND},count(*) FROM entities b
-         WHERE b.kind='series' AND b.available AND b.library_id=ANY($1) AND b.id NOT IN (SELECT unnest($2::uuid[]))
+         WHERE b.kind IN {counted_live} AND b.available AND b.library_id=ANY($1){age}
+           AND b.id NOT IN (SELECT unnest($2::uuid[]))
          GROUP BY 1"
     )))
     .bind(libs)
@@ -1387,8 +1413,10 @@ const BROWSE_KIND: &str = "CASE WHEN b.kind='series' THEN CASE WHEN EXISTS (
     SELECT FROM tv_series s WHERE s.id=b.id AND s.anime) THEN 'anime' ELSE 'tv' END
     ELSE b.kind END";
 
-fn scope(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], kinds: &[&str]) {
-    sql.push(" WHERE b.available AND b.library_id=");
+fn scope(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], kinds: &[&str], copies: &copies::Copies) {
+    sql.push(" WHERE b.available")
+        .push(copies.age_condition("b"))
+        .push(" AND b.library_id=");
     if let [library] = libs {
         sql.push_bind(*library);
     } else {
@@ -1543,7 +1571,7 @@ async fn facet_page(
         .push("::uuid[],")
         .push_bind(shown)
         .push("::uuid[]) AS copy(id,shown) ON copy.id=b.id");
-    scope(&mut sql, libs, &kinds);
+    scope(&mut sql, libs, &kinds, &f.copies);
     sql.push(" AND ")
         .push(id)
         .push(" IS NOT NULL AND ")
@@ -1806,7 +1834,9 @@ fn start_history(sql: &mut QueryBuilder<Postgres>, user: Uuid, libs: &[Uuid], ki
             least(1.0,p.position::double precision/b.duration_ms)
         END progress, p.updated_at viewed
         FROM entity_progress p JOIN entities b ON b.id=p.entity_id CROSS JOIN viewer v
-        WHERE p.account_id=v.account_id AND b.available AND b.kind<>'series'
+        WHERE p.account_id=v.account_id AND b.available AND b.kind<>'series'")
+        .push(crate::rights::age_open!("b", "v.account_id"))
+        .push("
         AND (p.finished OR p.position>0 OR p.reading_progression>0)
         AND b.library_id=ANY(")
         .push_bind(libs).push(")), ");
@@ -1862,6 +1892,7 @@ async fn library_options(
     user: Uuid,
     libs: &[Uuid],
     kinds: &[&str],
+    copies: &copies::Copies,
 ) -> Result<(LibraryOptions, Vec<String>), ApiError> {
     let mut sql = QueryBuilder::new("");
     start_history(&mut sql, user, libs, kinds);
@@ -1876,7 +1907,7 @@ async fn library_options(
         sql.push(" UNION ALL SELECT ")
             .push_bind(*kind)
             .push(" WHERE EXISTS(SELECT FROM entities b");
-        scope(&mut sql, libs, &[*kind]);
+        scope(&mut sql, libs, &[*kind], copies);
         sql.push(")");
     }
     sql.push(") k) SELECT coalesce(kinds.found,'{}') kinds, ARRAY[");
@@ -1902,20 +1933,20 @@ async fn library_options(
                         WHERE match_state IN ('needs_review','no_match') OFFSET 0) m
                       CROSS JOIN LATERAL (SELECT FROM entities b",
                 );
-                scope(&mut sql, libs, kinds);
+                scope(&mut sql, libs, kinds, copies);
                 sql.push(" AND b.id=m.entity_id OFFSET 0) b)");
                 continue;
             }
             _ => "entities b",
         };
         sql.push("(SELECT count(*) FROM ").push(from);
-        scope(&mut sql, libs, kinds);
+        scope(&mut sql, libs, kinds, copies);
         sql.push(" AND (").push(*condition).push("))");
     }
     sql.push("]::bigint[] counts, array_remove(ARRAY[");
     let any = |sql: &mut QueryBuilder<Postgres>, id: &'static str, from: &str, condition: &str| {
         sql.push("CASE WHEN EXISTS(SELECT FROM ").push(from);
-        scope(sql, libs, kinds);
+        scope(sql, libs, kinds, copies);
         sql.push(" AND (")
             .push(condition)
             .push(")) THEN ")
@@ -1940,7 +1971,7 @@ async fn library_options(
     if !music {
         for role in CREDIT_ROLES {
             sql.push("CASE WHEN EXISTS(SELECT FROM entities b JOIN credits c ON c.entity_id=b.id");
-            scope(&mut sql, libs, kinds);
+            scope(&mut sql, libs, kinds, copies);
             sql.push(" AND ")
                 .push(CREDIT_ROLE)
                 .push("=")
@@ -1967,7 +1998,7 @@ async fn library_options(
                 } else {
                     container_bitrate!()
                 };
-                stream_sort_option(&mut sql, libs, kinds, sources, "found");
+                stream_sort_option(&mut sql, libs, kinds, sources, "found", copies);
                 sql.push(") THEN ").push_bind(*id).push(" END,");
             }
             "year" => any(&mut sql, id, "entities b", HAS_YEAR),
@@ -1988,7 +2019,7 @@ async fn library_options(
         // instead of reading the genres of every song or album.
         let step = |sql: &mut QueryBuilder<Postgres>, after: &str| {
             sql.push("SELECT g.value FROM entities_details g JOIN entities b ON b.id=g.entity_id");
-            scope(sql, libs, kinds);
+            scope(sql, libs, kinds, copies);
             sql.push(" AND g.key='genre' AND g.key IN ('genre','tmdb','imdb') AND octet_length(g.value)<=2500")
                 .push(after)
                 .push(" ORDER BY g.value LIMIT 1");
@@ -2006,7 +2037,7 @@ async fn library_options(
             "ARRAY(SELECT DISTINCT value FROM (SELECT g.value FROM entities b
               JOIN entities_details g ON g.entity_id=b.id AND g.key='genre' AND octet_length(g.value)<=2500",
         );
-        scope(&mut sql, libs, kinds);
+        scope(&mut sql, libs, kinds, copies);
         // Video has few genres. Start from its titles.
         sql.push(" OFFSET 0) g ORDER BY value LIMIT 100) genres FROM kinds");
     }
@@ -2096,9 +2127,10 @@ fn stream_sort_option(
     kinds: &[&str],
     match_sources: &str,
     alias: &str,
+    copies: &copies::Copies,
 ) {
     sql.push("EXISTS(SELECT FROM entities b");
-    scope(sql, libs, kinds);
+    scope(sql, libs, kinds, copies);
     sql.push(" AND EXISTS(SELECT")
         .push(available_sources!())
         .push(match_sources)
@@ -2248,7 +2280,7 @@ async fn whole_totals(
     let mut sql = QueryBuilder::new(
         "WITH matches AS NOT MATERIALIZED (SELECT b.sort_title AS sort_key FROM entities b",
     );
-    scope(&mut sql, libs, kinds);
+    scope(&mut sql, libs, kinds, copies);
     if !copies.hidden().is_empty() {
         sql.push(" AND b.id NOT IN (SELECT unnest(")
             .push_bind(copies.hidden())
@@ -2441,7 +2473,7 @@ impl Page {
             sql.push(", ");
         }
         if combined.needs_streams() {
-            combined.stream_matches(&mut sql, libs, roots);
+            combined.stream_matches(&mut sql, libs, roots, &f.copies);
         }
         if sort == "plays" {
             sql.push("listens AS (")
@@ -2553,7 +2585,7 @@ impl Page {
                 LEFT JOIN entities album ON album.id=b.parent_id AND album.available",
             );
         }
-        scope(&mut sql, libs, roots);
+        scope(&mut sql, libs, roots, &f.copies);
         if top != "b" {
             sql.push(" AND ")
                 .push(top)
@@ -2697,7 +2729,7 @@ impl Page {
         };
         let options = async {
             Ok(match first {
-                true => Some(library_options(pool, user, libs, &group).await?),
+                true => Some(library_options(pool, user, libs, &group, &f.copies).await?),
                 false => None,
             })
         };
@@ -2984,7 +3016,7 @@ impl Page {
         }
         let (_, words) = search_words(pool, &f.q).await?;
         let mut builder = QueryBuilder::new("SELECT b.id FROM entities b");
-        scope(&mut builder, libs, &kinds);
+        scope(&mut builder, libs, &kinds, &f.copies);
         restrict(&mut builder, f);
         if !f.copies.hidden().is_empty() {
             builder
@@ -3048,7 +3080,8 @@ async fn fingerprint(pool: &PgPool, user: Uuid) -> Result<Revision, ApiError> {
             (SELECT b.changed_at FROM entities b WHERE b.library_id=l.id ORDER BY b.changed_at DESC LIMIT 1)),
             ',' ORDER BY l.id),
             (SELECT max(p.shelf_changed_at) FROM entity_progress p WHERE p.account_id=$1),
-            (SELECT profile_revision FROM accounts WHERE id=$1))) AS content
+            (SELECT profile_revision FROM accounts WHERE id=$1),
+            (SELECT concat_ws(',',max_age,show_unrated) FROM accounts WHERE id=$1))) AS content
         FROM library_access a JOIN libraries l ON l.id=a.library_id
         WHERE a.account_id=$1 AND l.removed_at IS NULL")
         .bind(user).fetch_one(pool).await?)
@@ -3074,15 +3107,16 @@ async fn set_continue(
 ) -> Result<StatusCode, ApiError> {
     // A visibility change does not add a play or move a title in history.
     let mut tx = pool.begin().await?;
-    sqlx::query(
+    sqlx::query(concat!(
         "WITH target AS (
             SELECT b.id,CASE WHEN b.kind='series' THEN b.id ELSE s.parent_id END AS series
             FROM entities b JOIN library_access a USING(library_id)
             JOIN libraries l ON l.id=b.library_id AND l.removed_at IS NULL
             LEFT JOIN entities s ON b.kind='episode' AND s.kind='season' AND s.id=b.parent_id
             WHERE b.available AND b.id=$1 AND a.account_id=$2
-              AND b.kind IN ('movie','episode','book','audiobook','series')
-            FOR SHARE OF l
+              AND b.kind IN ('movie','episode','book','audiobook','series')",
+        age_open!("b", "$2"),
+        "FOR SHARE OF l
         ), affected AS (
             SELECT id FROM target
             UNION ALL SELECT e.id FROM target t JOIN entities s ON s.parent_id=t.series AND s.kind='season'
@@ -3091,8 +3125,8 @@ async fn set_continue(
         UPDATE entity_progress p SET continue_hidden=$3,
           shelf_changed_at=CASE WHEN p.continue_hidden IS DISTINCT FROM $3
                                 THEN clock_timestamp() ELSE p.shelf_changed_at END
-        WHERE p.account_id=$2 AND p.entity_id IN (SELECT id FROM affected) RETURNING p.entity_id",
-    )
+        WHERE p.account_id=$2 AND p.entity_id IN (SELECT id FROM affected) RETURNING p.entity_id"
+    ))
     .bind(id)
     .bind(session.user)
     .bind(value.hidden)
@@ -3152,13 +3186,13 @@ impl Page {
             .as_deref()
             .filter(|s| !s.is_empty() && s.len() <= 256)
             .ok_or_else(invalid)?;
-        let mut keys: Vec<Uuid> = sqlx::query_scalar(concat!(
-            "SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
+        let mut keys: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1){}
              AND EXISTS (SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=$2)
-             ORDER BY ",
+             ORDER BY {} DESC NULLS LAST,b.id LIMIT 61 OFFSET $3",
+            f.copies.age_condition("b"),
             "b.year",
-            " DESC NULLS LAST,b.id LIMIT 61 OFFSET $3"
-        ))
+        )))
         .bind(libs)
         .bind(Uuid::parse_str(id).map_err(|_| invalid())?)
         .bind(i64::from(f.offset))
@@ -3181,6 +3215,7 @@ impl Page {
 async fn resolve_related(
     pool: &PgPool,
     libs: &[Uuid],
+    copies: &copies::Copies,
     details: &mut Value,
 ) -> Result<Vec<Uuid>, ApiError> {
     let mut ids = Vec::new();
@@ -3196,12 +3231,13 @@ async fn resolve_related(
         if candidates.is_empty() {
             continue;
         }
-        let local: std::collections::HashMap<Uuid, Uuid> = sqlx::query_as(
+        let local: std::collections::HashMap<Uuid, Uuid> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT DISTINCT ON (m.provider_entity_key) m.provider_entity_key,b.id FROM entity_metadata m
              JOIN entities b ON b.id=m.entity_id
-             WHERE m.provider_entity_key=ANY($1) AND b.available AND b.library_id=ANY($2) AND b.kind=ANY($3)
+             WHERE m.provider_entity_key=ANY($1) AND b.available AND b.library_id=ANY($2) AND b.kind=ANY($3){}
              ORDER BY m.provider_entity_key,b.id",
-        )
+            copies.age_condition("b")
+        )))
         .bind(candidates)
         .bind(libs)
         .bind(if field == "similar" {

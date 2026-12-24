@@ -338,6 +338,7 @@ pub(super) async fn close(
     sql.push_bind(libs).push(") AND ");
     terms.matches(&mut sql);
     restrict(&mut sql, request);
+    sql.push(request.copies.age_condition("b"));
     sql.push(") SELECT (SELECT count(*) FROM (SELECT FROM hits h WHERE true");
     terms.starts_words(&mut sql, "h.terms");
     sql.push(" LIMIT ")
@@ -358,6 +359,7 @@ pub(super) async fn close(
     .push_bind(libs)
     .push(")");
     restrict(&mut sql, request);
+    sql.push(request.copies.age_condition("b"));
     sql.push(")) SELECT (SELECT count(*) FROM (SELECT FROM hits h WHERE true");
     terms.starts_words(&mut sql, "h.name");
     sql.push(" LIMIT ")

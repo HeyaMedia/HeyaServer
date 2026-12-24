@@ -261,7 +261,7 @@ impl Page {
                     GROUP BY i.entity_id
                 ) a JOIN entities b ON b.id=a.entity_id
                 WHERE b.available AND b.library_id=ANY($2)
-                    AND b.kind IN ('movie','series','season','episode','artist','book','audiobook')
+                    AND b.kind IN ('movie','series','season','episode','artist','book','audiobook')", age_open!("b", "$1"), "
             ) m ORDER BY c.id IS NOT NULL,lower(c.name),c.id"),
         )
         .bind(user).bind(libs).bind(i64::from(limit)).bind(i64::from(f.offset))
@@ -270,6 +270,7 @@ impl Page {
         if rows.iter().any(|row| row.5.is_some()) {
             let request = Browse {
                 group: Some("video".into()),
+                age: f.age,
                 ..Browse::default()
             };
             let copies = copies::Copies::load(pool, libs, &request).await?;
