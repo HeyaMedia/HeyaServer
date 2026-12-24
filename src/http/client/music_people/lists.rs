@@ -105,9 +105,8 @@ const ROUND: i64 = 500;
 const SLICE: i64 = 1_000;
 const EVERY: Duration = Duration::from_secs(60);
 const BACKLOG: Duration = Duration::from_secs(20);
-/// Off until the rounds are shown to hold no lock for long. The read of
-/// everything keeps the page.
-const ROUNDS: bool = false;
+/// Off, the page is kept by reading everything, for when a round misbehaves.
+const ROUNDS: bool = true;
 /// Noted names and works that one count takes at most.
 const NAMES: i64 = 3_000;
 
