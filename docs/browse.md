@@ -459,6 +459,10 @@ Works from tags replace the provider's works for a track.
 | `GET /v1/music/work?key=KEY` | Title, `composers` and the tracks of each album in `recordings` |
 
 A person `key` is `mbid:ID` with a MusicBrainz ID, or else `name:` with the lowercase name.
+The role counts, the people lists and the works are lists that the server builds. It looks for changes every
+five minutes and builds them at most every 30 minutes, so they can be 30 minutes old. An edit by hand builds them
+right away. The page of one person or work reads the credits themselves.
+
 A name without an ID counts under an ID when the visible credits give that name exactly one.
 A key with such a name returns the `mbid:` key. Two different IDs never merge.
 A work without an ID is identified by its title and its composers. Treat a work key as opaque.
