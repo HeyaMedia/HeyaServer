@@ -664,7 +664,7 @@ The response has `entries` and `next`. A `null` value of `next` marks the last p
 The list omits plays of items that the account cannot see.
 
 Each entry has `id`, `item_id`, `kind`, `title`, `started_at`, `played_ms`, `duration_ms`, `completed` and `device`.
-It also has `poster`, `backdrop`, `logo` and `artwork`, like other browse answers.
+It also has `artwork`, like other browse answers.
 A song uses album artwork that it lacks. An episode uses series artwork that it lacks.
 The following fields appear when they apply.
 

@@ -109,11 +109,9 @@ The `lyrics-source` response header is `sidecar`, `embedded`, `catalog` or `lrcl
 One request waits at most four seconds for the lookup.
 `has_lyrics` is also `true` for a track that the server can still look up.
 
-`poster`, `backdrop` and `logo` each hold a public HTTPS image URL, a relative artwork path or null.
-Fetch a public URL without credentials.
-Use your session header only for the relative artwork path on your Heya server.
-The server verifies the grant and the scanned file identity on each read and allows up to 16 MiB per image.
-The `v` query parameter changes when the local image changes.
+`artwork` maps each role of an item, such as `poster` or `backdrop`, to a sized address on your Heya server.
+An answer never names a provider's address. A role without a picture is absent.
+Send your session header with the address. See [artwork previews](artwork.md) for widths and caching.
 
 List and detail results include `parent_title` and the episode field `series_title` when available.
 Episodes include `absolute_number`, their position across all regular seasons, when one is known.

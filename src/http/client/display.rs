@@ -29,8 +29,12 @@ pub(super) struct Display {
     genres: Vec<String>,
     ratings: Vec<DisplayRating>,
     rating: Option<f64>,
+    /// The chosen sources. Answers name only the sized addresses in `artwork`.
+    #[serde(skip)]
     poster: Option<String>,
+    #[serde(skip)]
     pub(super) backdrop: Option<String>,
+    #[serde(skip)]
     logo: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     artwork: BTreeMap<String, String>,
@@ -57,8 +61,11 @@ pub(super) struct Display {
 /// The artwork of an item, for answers that list something else.
 #[derive(Default, Serialize, JsonSchema)]
 pub(super) struct Art {
+    #[serde(skip)]
     poster: Option<String>,
+    #[serde(skip)]
     backdrop: Option<String>,
+    #[serde(skip)]
     logo: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     artwork: BTreeMap<String, String>,
