@@ -487,7 +487,13 @@ async fn decide(
     .bind(fold(credit))
     .fetch_one(pool)
     .await?;
-    if !is_joint(credit) || matched || !named(client, credit).await?.is_empty() {
+    if !is_joint(credit) || matched {
+        return Ok(None);
+    }
+    // A store can file two artists under their joint name, so an entry without
+    // a MusicBrainz ID does not outweigh tags or a credit that separate them.
+    let whole = named(client, credit).await?;
+    if whole.iter().any(Option::is_some) {
         return Ok(None);
     }
     let tracks: Vec<Uuid> = sqlx::query_scalar(
@@ -513,7 +519,7 @@ async fn decide(
         (parts, "tags")
     } else if let Some(parts) = credited(pool, client, &entities, credit).await? {
         (parts, "credit")
-    } else if artist.review {
+    } else if artist.review || !whole.is_empty() {
         return Ok(None);
     } else if !artist.settled {
         // Only a guest needs no matched song.

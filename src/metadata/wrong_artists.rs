@@ -14,7 +14,7 @@ mod foreign;
 mod split;
 mod unmatched;
 
-pub(super) use split::profile;
+pub(super) use split::{plain, profile};
 
 use super::{
     PROVIDER_ORDINAL, hierarchy,
@@ -74,6 +74,9 @@ pub(super) struct Fill {
     /// check and artist.
     settled: HashMap<(Check, Uuid), u64>,
     tried: HashMap<Uuid, Instant>,
+    /// Credited artist records that were refused once, so that the credits
+    /// that name them were read again.
+    reread: HashSet<Uuid>,
     /// Artists with an album whose tags name another ID. They go first.
     doubted: Option<(Instant, HashSet<Uuid>)>,
     seen: split::Seen,

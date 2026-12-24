@@ -1,10 +1,11 @@
 //! Bind an artist without a match to the artist record that its albums and
 //! songs credit. Of all credits of the matched ones, exactly one record must be
 //! under our name. When none is, every matched album must credit the same
-//! single main artist. The record's title or alias must be our name, so two
+//! single main artist. The record's title or alias must be our name, but for
+//! accents, punctuation and a "the" in front, so two
 //! records, a joint credit or another name leave the artist for review.
 
-use super::{Check, Fill, RETRY, fold, split, stamp};
+use super::{Check, Fill, RETRY, split, stamp};
 use crate::metadata::{
     hierarchy,
     kept::{self, Kept},
@@ -37,7 +38,7 @@ pub(super) struct Album {
 /// What a run may spend on reading, also when the checks before took long.
 const READING: Duration = Duration::from_secs(10);
 /// A few artists in a run, as each one is written.
-const BOUND: usize = 16;
+const BOUND: usize = 48;
 
 /// The unmatched artists with their albums and songs, of all or of the `only`
 /// artists.
@@ -119,6 +120,7 @@ pub(super) async fn pass(
         state.next = Some(Instant::now() + split::SOON);
     }
     let mut bound = 0;
+    let (mut waiting, mut refused) = (Vec::new(), Vec::new());
     for entry in albums.chunk_by(|a, b| a.artist == b.artist) {
         let artist = &entry[0];
         let records: Vec<Uuid> = entry.iter().filter_map(|item| item.record).collect();
@@ -139,11 +141,11 @@ pub(super) async fn pass(
         {
             continue;
         }
-        let name = fold(&artist.name);
+        let name = split::plain(&artist.name);
         let named: BTreeSet<Uuid> = records
             .iter()
             .flat_map(|record| &state.credits[record])
-            .filter(|credit| credit.name == name)
+            .filter(|credit| !name.is_empty() && split::plain(&credit.name) == name)
             .filter_map(|credit| credit.record)
             .collect();
         let target = match named.len() {
@@ -194,17 +196,45 @@ pub(super) async fn pass(
             }
             // The service is still fetching the record. Ask again later.
             Proof::Waiting => {
+                waiting.push(artist.name.as_str());
                 state
                     .tried
                     .insert(artist.artist, Instant::now() + super::PAUSE);
             }
+            // The record can have been merged since the credits were read. Read
+            // them again once.
+            Proof::No if state.reread.insert(target) => {
+                for record in &records {
+                    // Several items can share a record, which is gone by then.
+                    if state.credits.get(record).is_some_and(|credits| {
+                        credits.iter().any(|credit| credit.record == Some(target))
+                    }) {
+                        state.credits.remove(record);
+                    }
+                }
+                state.next = Some(Instant::now() + split::SOON);
+            }
             Proof::No => {
+                refused.push(artist.name.as_str());
                 state
                     .settled
                     .insert((Check::Unmatched, artist.artist), seen);
                 state.tried.insert(artist.artist, Instant::now() + RETRY);
             }
         }
+    }
+    if bound + waiting.len() + refused.len() > 0 {
+        let (held, no) = (waiting.len(), refused.len());
+        waiting.truncate(5);
+        refused.truncate(5);
+        tracing::info!(
+            bound,
+            held,
+            no,
+            ?waiting,
+            ?refused,
+            "linked artists that their albums credit"
+        );
     }
     // More are waiting than one run binds.
     if bound == BOUND {

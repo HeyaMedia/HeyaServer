@@ -849,8 +849,8 @@ pub(super) async fn confirm_artist(
 }
 
 /// Bind an artist without a match to the one record that its matched albums
-/// credit. The record must be an artist of exactly this name, and every ID that
-/// the tags give must be its own.
+/// credit. The record must be an artist of this name, but for accents and
+/// punctuation, and when the tags give IDs, its own must be among them.
 pub(super) async fn bind_credited(
     pool: &PgPool,
     client: &Client,
@@ -865,7 +865,9 @@ pub(super) async fn bind_credited(
         Err(proof) => return Ok(proof),
     };
     let record = &value.record;
-    let canonical = |s: &str| s.trim().replace(['‐', '‑'], "-").to_lowercase();
+    // The caller found this record in the credits of the artist's own work, so
+    // accents and punctuation make no other artist of it.
+    let canonical = super::wrong_artists::plain;
     if record.id != target
         || value.revision <= 0
         || record.language.is_empty()
@@ -899,7 +901,8 @@ pub(super) async fn bind_credited(
         if key == "musicbrainz_rejected" {
             own == Some(id)
         } else {
-            own != Some(id)
+            // An album by several artists carries the ID of each.
+            own != Some(id) && !tagged.iter().any(|(k, id)| k == key && own == Some(id))
         }
     });
     // The one performer that the tags of its songs name, if they name one.
