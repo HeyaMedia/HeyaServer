@@ -524,7 +524,11 @@ fn candidate<'a>(result: &'a LookupResult, id: Uuid, kind: &str) -> Option<&'a H
     result
         .candidates
         .iter()
-        .find(|hit| hit.kind == kind && hit.candidate.or(hit.id) == Some(id))
+        // A store release can be the record of an album.
+        .find(|hit| {
+            (hit.kind == kind || (kind == "release_group" && hit.kind == "release"))
+                && hit.candidate.or(hit.id) == Some(id)
+        })
 }
 
 fn choice(job: &Job) -> Option<(&str, Uuid)> {
@@ -1101,7 +1105,13 @@ async fn submit_one(
             match client.lookup_status(receipt).await {
                 Ok(result) if result.request_id == receipt => {
                     match candidate(&result, id, &evidence.kind) {
-                        Some(hit) => Some((id, hit.candidate.is_some())),
+                        Some(hit) => {
+                            let token = hit.candidate.is_some();
+                            if evidence.kind == "release_group" && hit.kind == "release" {
+                                evidence.kind = "release".into();
+                            }
+                            Some((id, token))
+                        }
                         None => {
                             terminal(pool, &job, "needs_review", Some("candidate_not_found"))
                                 .await?;
