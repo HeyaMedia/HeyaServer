@@ -28,7 +28,7 @@ const JOB: &str = "album_edition:1";
 const PAUSE: Duration = Duration::from_secs(60);
 const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Changes when the rules below do, so that every album is judged again.
-const RULES: u8 = 2;
+const RULES: u8 = 3;
 const RETRY: Duration = Duration::from_secs(60 * 60);
 /// A search at Deezer waits its turn in the provider queue.
 const SEARCHING: Duration = Duration::from_secs(10 * 60);
@@ -441,10 +441,15 @@ async fn prepare(pool: &PgPool, album: Uuid) -> Result<Option<Album>> {
     let tags = Tags(
         sqlx::query_as(
             "SELECT key,value FROM entities_details
-             WHERE entity_id=$1 AND ordinal<$2 AND (key='musicbrainz_release'
-                 OR key IN ('probe_music_tag_barcode','probe_music_tag_catalognumber',
-                     'probe_music_tag_label','probe_music_tag_releasecountry',
-                     'probe_music_tag_media','probe_music_tag_date','probe_format_tag_date'))",
+             WHERE entity_id=$1 AND ordinal<$2 AND key='musicbrainz_release'
+             UNION
+             SELECT d.key,d.value FROM entities e
+             JOIN entity_files ef ON ef.entity_id=e.id
+             JOIN library_files_details d ON d.file_id=ef.file_id
+             WHERE e.parent_id=$1 AND d.key IN ('probe_music_tag_barcode',
+                 'probe_music_tag_catalognumber','probe_music_tag_label',
+                 'probe_music_tag_releasecountry','probe_music_tag_media',
+                 'probe_music_tag_date','probe_format_tag_date')",
         )
         .bind(album)
         .bind(super::NFO_ORDINAL)
