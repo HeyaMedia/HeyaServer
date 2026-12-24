@@ -326,11 +326,18 @@ async fn inventory(
     failed.map_or(Ok(()), Err)
 }
 
+/// What did not open stays listed until a scan reads it, or no longer has its
+/// top folder.
 async fn clear_checkpoints(conn: &mut PgConnection, path_id: Uuid) -> Result<()> {
-    sqlx::query("DELETE FROM scan_checkpoints WHERE library_path_id=$1")
-        .bind(path_id)
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "DELETE FROM scan_checkpoints c WHERE library_path_id=$1
+           AND (skip_reason IS DISTINCT FROM 'unopenable' OR NOT EXISTS (
+                SELECT FROM scan_checkpoints h WHERE h.library_path_id=c.library_path_id
+                  AND h.branch_path=c.branch_path AND h.relative_path=''))",
+    )
+    .bind(path_id)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
