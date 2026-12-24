@@ -36,7 +36,7 @@ Music, live TV, and watching together are missing.
 | App | Result |
 | --- | --- |
 | [jftui](https://github.com/Aanok/jftui) 0.7.7, for a terminal | Films and series: signing in, browsing, search, playing, seeking, a subtitle file, resuming, marks and the next episode work |
-| [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) 12.4, in Chrome | Films: signing in, the home page, playing a file as it is and a converted one, seeking, resuming, another audio track, both kinds of subtitle and a lower quality work. Pictures do not show |
+| [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) 12.4, in Chrome | Films and shows work: signing in, the home page, search, watched marks, favorites, playing a file as it is and a converted one, seeking, resuming, the next episode, another audio track, both kinds of subtitle and a lower quality. Three people with different rights played at once. Pictures do not show, and music does not appear |
 
 Jellyfin Web asks for pictures without signing in, and Heya refuses that.
 After a change from a text subtitle to a picture subtitle, Jellyfin Web can show the old line once more.
