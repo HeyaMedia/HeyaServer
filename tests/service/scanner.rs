@@ -622,11 +622,17 @@ impl Scanner<'_> {
             .unwrap();
         let endpoint = format!("/v1/items/{}/lyrics", text(&track["id"]));
         assert_eq!(api.get(&endpoint).await[0]["text"], "Sidecar line");
+        // Reading does not wait for the file to be marked as missing.
+        fs::write(&lyrics, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(api.get(&endpoint).await[0]["text"], "Embedded line");
         fs::remove_file(lyrics).unwrap();
+        assert_eq!(api.get(&endpoint).await[0]["text"], "Embedded line");
+        let scan = library(service, &["scan", "synthetic-tags"]).await;
         assert_eq!(
-            library(service, &["scan", "synthetic-tags"]).await["probes"],
-            0
+            (&scan["probes"], &scan["missing_held"]),
+            (&json!(0), &json!(1))
         );
+        service.confirm_missing("synthetic-tags", 1).await;
         assert_eq!(api.get(&endpoint).await[0]["text"], "Embedded line");
         running.stop().await;
     }

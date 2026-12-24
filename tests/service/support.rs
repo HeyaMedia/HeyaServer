@@ -133,6 +133,34 @@ impl Service {
         serde_json::json!({"username": username, "password": password})
     }
 
+    /// Scan until `count` files that are gone are held, then confirm them as
+    /// at the machine. Only that marks them as missing.
+    pub async fn confirm_missing(&self, library: &str, count: u64) {
+        let mut held = Value::Null;
+        for _ in 0..4 {
+            self.cli(&["library", "scan", library]).await;
+            held = self.json(&["library", "missing", "list", library]).await;
+            if held["total"] == count {
+                break;
+            }
+        }
+        assert_eq!(held["total"], count, "{held}");
+        let as_of = held["as_of"].as_str().unwrap();
+        let count_text = count.to_string();
+        let done = self
+            .json(&[
+                "library",
+                "missing",
+                "confirm",
+                library,
+                &count_text,
+                "--as-of",
+                as_of,
+            ])
+            .await;
+        assert_eq!(done["marked"], count, "{done}");
+    }
+
     pub async fn json(&self, args: &[&str]) -> Value {
         serde_json::from_str(&self.cli(args).await).expect("JSON from service CLI")
     }

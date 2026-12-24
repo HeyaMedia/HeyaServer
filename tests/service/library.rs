@@ -528,7 +528,14 @@ async fn lifecycle(service: &Service, database: &str, db: &PgPool, workspace: &P
     // Keep the file itself: a different file at the same path gets a new ID.
     let parked = workspace.join("parked.mkv");
     fs::rename(&first, &parked).unwrap();
-    assert_eq!(library(service, &["scan", "new"]).await["missing"], 2);
+    // Gone files wait for an administrator before they count as missing.
+    let result = library(service, &["scan", "new"]).await;
+    assert_eq!(
+        (&result["missing"], &result["missing_held"]),
+        (&json!(0), &json!(2))
+    );
+    assert_eq!(rows(&library(service, &["files", "new"]).await).len(), 3);
+    service.confirm_missing("new", 2).await;
     assert_eq!(rows(&library(service, &["files", "new"]).await).len(), 1);
     assert_eq!(
         rows(&library(service, &["files", "new", "--missing"]).await).len(),
@@ -564,13 +571,16 @@ async fn lifecycle(service: &Service, database: &str, db: &PgPool, workspace: &P
     fs::create_dir(&root).unwrap();
     rejected(service, &["scan", "new"]).await;
     assert_eq!(library(service, &["files", "new"]).await, before);
+    // Even an allowed empty folder marks nothing: an empty mount point looks
+    // the same.
+    let result = library(service, &["scan", "new", "--allow-empty"]).await;
     assert_eq!(
-        library(service, &["scan", "new", "--allow-empty"]).await["missing"],
-        2
+        (&result["missing"], &result["missing_held"]),
+        (&json!(0), &json!(2))
     );
     fs::remove_dir(&root).unwrap();
     fs::rename(offline, &root).unwrap();
-    assert_eq!(library(service, &["scan", "new"]).await["restored"], 2);
+    assert_eq!(library(service, &["scan", "new"]).await["restored"], 0);
     let files = library(service, &["files", "new"]).await;
     assert_eq!(
         without_probe_time(files),
