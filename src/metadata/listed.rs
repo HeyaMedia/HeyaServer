@@ -9,6 +9,8 @@
 //! - No candidate of the lookup answers, or it had none, and one recording on
 //!   the list has the song's title and length. Where no edition gives a
 //!   length, the title alone must name one recording.
+//! - The list holds nothing of it, and one candidate of the song's artist has
+//!   its title and length. That is the song on another release.
 //!
 //! A new song is compared before its lookup. The other songs are compared by a
 //! pass beside the metadata consumer, once for each state of the song and its
@@ -685,6 +687,46 @@ impl Pass {
 }
 
 /// An answer that settling a song needs is missing. Ask again later.
+/// The one candidate of our artist with the song's title and length. The song
+/// did not refuse it before.
+async fn alone(
+    pool: &PgPool,
+    song: &Song,
+    artist: Option<&str>,
+    candidates: &[Hit],
+) -> sqlx::Result<Option<Uuid>> {
+    let wanted = key(&song.title);
+    let Some((artist, ours)) = artist.zip(song.duration_ms.filter(|ms| *ms > 0)) else {
+        return Ok(None);
+    };
+    let refused: Vec<String> = sqlx::query_scalar(
+        "SELECT lower(value) FROM entities_details
+         WHERE entity_id=$1 AND key='musicbrainz_rejected'",
+    )
+    .bind(song.id)
+    .fetch_all(pool)
+    .await?;
+    let fitting: BTreeSet<Uuid> = candidates
+        .iter()
+        .filter(|hit| {
+            hit.kind == "recording"
+                && !wanted.0.is_empty()
+                && key(&hit.title) == wanted
+                && hit
+                    .artist
+                    .as_deref()
+                    .is_some_and(|credit| evidence::leads(artist, credit))
+                && hit
+                    .duration_ms
+                    .is_some_and(|theirs| (ours - theirs).abs() <= SLACK_MS)
+        })
+        .filter_map(|hit| hit.id)
+        .collect();
+    let mut fitting = fitting.into_iter();
+    let one = fitting.next().filter(|_| fitting.next().is_none());
+    Ok(one.filter(|id| !refused.contains(&id.to_string())))
+}
+
 const UNREAD: &str = "unread";
 
 /// Compare one song, and bind it. Returns why it stays as it is, if it does.
@@ -759,12 +801,24 @@ async fn settle(
         }
         offer => offer,
     };
+    // Off the list, the one candidate of our artist with the title and length
+    // is the song on another release.
+    let (offer, elsewhere) = match offer {
+        Offer::Nothing | Offer::Unlisted => {
+            let artist = wanted.hints.as_ref().and_then(|h| h.artist.as_deref());
+            match alone(pool, &song, artist, &candidates).await? {
+                Some(id) => (Offer::Only(id), true),
+                None => (Offer::Nothing, false),
+            }
+        }
+        offer => (offer, false),
+    };
     let ids = match &offer {
         Offer::Nothing | Offer::Unlisted => return Ok("not on the list at this length"),
         Offer::Only(id) => std::slice::from_ref(id),
         Offer::Several(ids) => ids.as_slice(),
     };
-    if !borne_out(pool, song.album, links, editions).await? {
+    if !elsewhere && !borne_out(pool, song.album, links, editions).await? {
         return Ok("album not borne out");
     }
     // Publishing an unread record would leave the song to wait for it.
@@ -784,7 +838,14 @@ async fn settle(
     }
     let choice = match offer {
         Offer::Several(_) => chosen(&found, advisory(pool, &song).await?, editions),
-        _ => found.first().map(|read| (read.id, "album_track")),
+        _ => {
+            let rule = if elsewhere {
+                "only_candidate"
+            } else {
+                "album_track"
+            };
+            found.first().map(|read| (read.id, rule))
+        }
     };
     let Some((id, rule)) = choice else {
         return Ok("several fit");
@@ -802,7 +863,7 @@ async fn settle(
     wanted.ids.clear();
     snapshots::initial(pool, client, &job, id, &wanted, cache).await?;
     mark(pool, song.id, id, rule).await?;
-    tracing::info!(song=%song.title, recording=%id, rule, "on its album's list");
+    tracing::info!(song=%song.title, recording=%id, rule, "settled a song under its album");
     Ok("matched")
 }
 

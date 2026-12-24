@@ -284,7 +284,8 @@ Heya reads the tagged edition, or at most eight editions.
 A file says it in the `itunesadvisory` tag, or in brackets in its title or name.
 A recording whose version note says more than the file does, such as "live", is not chosen.
 A version word from the album's own title does not count.
-Heya keeps the rule as `recording_choice` on the song: `album_track`, `most_editions` or `advisory`. When the list does not settle a song, the reason is kept as `album_list_reason`.
+Heya keeps the rule as `recording_choice` on the song: `album_track`, `most_editions`, `advisory` or `only_candidate`.
+The last one means that the list does not hold the song, and one candidate of its artist has its title and length. When the list does not settle a song, the reason is kept as `album_list_reason`.
 Songs without a length stay in review.
 The album must have a tag for its record, or at least half of its songs on the list.
 A new song without a store ID or ISRC is compared before its lookup.
