@@ -48,7 +48,7 @@ pub(super) async fn last(pool: &PgPool, job: &str) -> sqlx::Result<Option<Uuid>>
 
 /// Remember these items and their states. They are due again after `wait`. An
 /// item that is gone is left out.
-pub(super) async fn save(
+pub(crate) async fn save(
     pool: &PgPool,
     job: &str,
     items: &[(Uuid, String)],

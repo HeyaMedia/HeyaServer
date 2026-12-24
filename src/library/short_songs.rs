@@ -18,10 +18,15 @@ use super::{
     probe,
     volume::{self, MediaInput, Purpose},
 };
-use crate::{metadata::PROVIDER_ORDINAL, rounds};
+use crate::{
+    metadata::{PROVIDER_ORDINAL, checks},
+    rounds,
+};
 
 pub(crate) const HIDDEN: &str = "short_hidden";
 const ENDING: &str = "ending";
+/// Songs whose file was out of reach, in `background_checks`.
+const UNREACHED: &str = "short_ending";
 
 // A file is listed when it is at least this much shorter than its record.
 const SHORTER_PERCENT: i64 = 15;
@@ -193,16 +198,22 @@ pub(crate) async fn check_endings(pool: &PgPool) -> Result<()> {
 }
 
 async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result<()> {
-    let round = rounds::begin(pool, "short_songs", 5).await?;
-    // A file that is out of reach now keeps the mark where it is.
-    let mut reached = true;
-    for row in candidates(pool, None, Some(&round.songs)).await? {
+    let round = rounds::begin(pool, "short_songs", 1).await?;
+    let retries: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now()",
+    )
+    .bind(UNREACHED)
+    .fetch_all(pool)
+    .await?;
+    let songs = [round.songs.as_slice(), &retries].concat();
+    for row in candidates(pool, None, Some(&songs)).await? {
         if row.ending().is_some() || skipped.contains(&row.file_id) {
             continue;
         }
         if let Err(error) = check(pool, &row).await {
             if volume::unreachable(&error) {
-                reached = false;
+                let again = [(row.id, String::new())];
+                checks::save(pool, UNREACHED, &again, Duration::from_secs(3600)).await?;
             } else {
                 skipped.insert(row.file_id);
             }
@@ -210,10 +221,15 @@ async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    if reached {
-        round.finish(pool).await?;
-    }
-    Ok(())
+    // Those that were reached this time are done with.
+    sqlx::query(
+        "DELETE FROM background_checks WHERE job=$1 AND due_at<=now() AND entity_id=ANY($2)",
+    )
+    .bind(UNREACHED)
+    .bind(&retries)
+    .execute(pool)
+    .await?;
+    round.finish(pool).await
 }
 
 async fn check(pool: &PgPool, row: &Candidate) -> Result<()> {
