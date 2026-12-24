@@ -1,20 +1,31 @@
 //! A song whose matched recording has another length than its file, mostly by a
-//! tag that names another version. It takes the recording that the edition
-//! chosen for its album has at its place, or one that was proposed for it. One
-//! that is far off may also take the one other recording of its artist that is
-//! its title, version and length, on an album of the same title. A song with no
-//! such recording stays matched and gets the note `version_differs`.
+//! tag with the ID of another version. It takes a recording that was proposed
+//! for it, or else the first of these that [`rules`] call clearly better: the
+//! one at its place on the edition of its album; the one of its title there;
+//! the one of the file's Deezer ID; the one other recording of its artist with
+//! its title and length, on an album of the same title. A song with no such
+//! recording stays matched and gets the note `version_differs`.
+//!
+//! A tag is taken as wrong only with a second sign: the record names another
+//! version than the file, or a Deezer ID stands beside the recording ID (those
+//! tools searched by title), or the length is far off.
 //!
 //! Only songs that are queued for the job in `background_checks` are looked at.
 //! The queued state names the proposed recording, or is empty.
 
+mod rules;
+
 use super::{
-    checks, evidence, hierarchy, listed, snapshots,
+    checks, evidence, hierarchy, snapshots,
     work::{self, Job},
+    writer,
 };
 use crate::rounds;
 use anyhow::Result;
-use heya_metadata_client::{Client, Uuid};
+use heya_metadata_client::{
+    Client, Read, Submission, Uuid,
+    api::{Detail, Link, LinkQuery},
+};
 use sqlx::PgPool;
 use std::{
     collections::HashSet,
@@ -25,6 +36,11 @@ const JOB: &str = "song_version:1";
 const PAUSE: Duration = Duration::from_secs(60);
 /// How often new matches that are far off are looked for.
 const QUEUE: Duration = Duration::from_secs(10 * 60);
+/// Songs added from here on are compared at any length that does not fit. The
+/// songs before were gone through once, by hand.
+const RULE_FROM: &str = "2026-12-24 15:00:00+00";
+/// A second try for a recording that the service had yet to read.
+const AGAIN: &str = "again ";
 const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60 * 60);
 
@@ -57,9 +73,16 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
     .await?;
     let mut cache = hierarchy::EditionCache::default();
     for (song, state) in &due {
-        let proposed = state.parse().ok();
+        let proposed = state.trim_start_matches(AGAIN).parse().ok();
+        let mut next = state.clone();
         let wait = match settle(pool, client, *song, proposed, &mut cache).await {
-            Ok(()) => AGE,
+            Ok(None) => AGE,
+            // The first read of a recording only asks for it.
+            Ok(Some(target)) if !state.starts_with(AGAIN) => {
+                next = format!("{AGAIN}{target}");
+                RETRY
+            }
+            Ok(Some(_)) => AGE,
             // The others would fail the same way: all stay due, as they were.
             Err(error) if work::away(&error) => return Err(error),
             Err(error) => {
@@ -67,7 +90,7 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
                 RETRY
             }
         };
-        checks::save(pool, JOB, &[(*song, state.clone())], wait).await?;
+        checks::save(pool, JOB, &[(*song, next)], wait).await?;
     }
     Ok(!due.is_empty())
 }
@@ -94,7 +117,8 @@ pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
 }
 
 /// Queue songs matched in the last day whose record is more than a tenth and
-/// ten seconds off. Files of about thirty seconds are samples. A round looks at
+/// ten seconds off, and new songs whose record does not fit at all. Files of
+/// about thirty seconds are samples. A round looks at
 /// the songs that were matched, edited or probed since the one before; once a
 /// day all songs matched in the last 25 hours are read, for what that missed.
 async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
@@ -120,7 +144,7 @@ async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
              AND t.duration_ms>0 AND t.duration_ms NOT BETWEEN $2 AND $3
          JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
          WHERE m.refreshed_at>now()-interval '{window}' AND m.match_state='ready'
-           AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/10,10000)
+           AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/50,3000)
          ON CONFLICT(job,entity_id) DO NOTHING"
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -136,11 +160,20 @@ async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
 
 #[derive(sqlx::FromRow)]
 struct Song {
-    album: Uuid,
     album_title: String,
     title: String,
     duration_ms: i64,
+    record_title: String,
+    record_note: String,
     record_ms: i64,
+    /// The edition of the album, and whether it was judged to be the files'.
+    edition: Option<Uuid>,
+    judged: bool,
+    disc: Option<String>,
+    track: Option<String>,
+    deezer: Option<String>,
+    tagged: bool,
+    concert: bool,
 }
 
 /// A length within three seconds or 2%, whichever is more.
@@ -148,38 +181,87 @@ fn fits(ours: i64, theirs: i64) -> bool {
     (ours - theirs).abs() <= (ours / 50).max(3_000)
 }
 
+impl Song {
+    async fn read(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Self>> {
+        // A song that a person placed or chose keeps its match.
+        sqlx::query_as(
+            "WITH tags AS (
+                SELECT k.key,k.value FROM entity_files x
+                JOIN library_files_details k ON k.file_id=x.file_id AND k.ordinal=0
+                WHERE x.entity_id=$1
+             )
+             SELECT al.title AS album_title,t.title,
+                t.duration_ms::bigint AS duration_ms,l.value::bigint AS record_ms,
+                coalesce(t.display_title,t.title) AS record_title,
+                coalesce((SELECT v.value FROM entities_details v
+                    WHERE v.entity_id=t.id AND v.key='record_version' LIMIT 1),'') AS record_note,
+                a.record_id AS edition,coalesce(a.state IN ('all','most'),false) AS judged,
+                (SELECT value FROM tags WHERE key='probe_music_tag_discnumber' LIMIT 1) AS disc,
+                (SELECT value FROM tags WHERE key='probe_music_tag_tracknumber' LIMIT 1) AS track,
+                (SELECT value FROM tags WHERE key='probe_music_tag_deezer_track_id'
+                    LIMIT 1) AS deezer,
+                EXISTS (SELECT FROM tags WHERE key IN ('probe_music_tag_musicbrainz_trackid',
+                    'probe_format_tag_musicbrainz_trackid')) AS tagged,
+                al.title ~* '\\mlive\\M' OR (SELECT count(*) FILTER (WHERE EXISTS (
+                        SELECT FROM entities_details v WHERE v.entity_id=o.id
+                            AND v.key='record_version' AND v.value ~* '^live'))*2>count(*)
+                    FROM entities o WHERE o.parent_id=t.parent_id AND o.kind='track'
+                        AND o.available) AS concert
+             FROM entities t JOIN entity_metadata m ON m.entity_id=t.id
+             JOIN entities al ON al.id=t.parent_id
+             LEFT JOIN album_editions a ON a.album_id=t.parent_id
+             JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
+             WHERE t.id=$1 AND t.available AND t.duration_ms>0 AND m.match_state='ready'
+               AND m.review_choice_key IS NULL AND NOT EXISTS (SELECT FROM entity_files x
+                   JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+                   WHERE x.entity_id=t.id)",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+    }
+
+    fn file(&self) -> rules::File<'_> {
+        rules::File {
+            title: &self.title,
+            album: &self.album_title,
+            duration_ms: self.duration_ms,
+            record_title: &self.record_title,
+            record_note: &self.record_note,
+            record_ms: self.record_ms,
+            concert: self.concert,
+        }
+    }
+
+    /// The disc and position that the file says it has.
+    fn place(&self) -> Option<(i32, i32)> {
+        let number = |text: &Option<String>| {
+            let text = text.as_deref()?.trim();
+            text.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse::<i32>()
+                .ok()
+        };
+        Some((number(&self.disc).unwrap_or(1), number(&self.track)?))
+    }
+}
+
+/// Move one song. Returns the recording when it was not bound yet.
 async fn settle(
     pool: &PgPool,
     client: &Client,
     id: Uuid,
     proposed: Option<Uuid>,
     cache: &mut hierarchy::EditionCache,
-) -> Result<()> {
-    // A song that a person placed or chose keeps its match.
-    let song: Option<Song> = sqlx::query_as(
-        "SELECT t.parent_id AS album,al.title AS album_title,t.title,t.duration_ms::bigint AS duration_ms,
-                l.value::bigint AS record_ms
-         FROM entities t JOIN entity_metadata m ON m.entity_id=t.id
-         JOIN entities al ON al.id=t.parent_id
-         JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
-         WHERE t.id=$1 AND t.available AND t.duration_ms>0 AND m.match_state='ready'
-           AND m.review_choice_key IS NULL AND NOT EXISTS (SELECT FROM entity_files x
-               JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
-               WHERE x.entity_id=t.id)",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+) -> Result<Option<Uuid>> {
+    let song = Song::read(pool, id).await?;
     let Some(song) = song.filter(|s| !fits(s.duration_ms, s.record_ms)) else {
-        return Ok(());
+        return Ok(None);
     };
     let job = Job::find(pool, id).await?;
     let found = match proposed {
         Some(target) => Some(target),
-        None => match in_edition(pool, client, &song).await? {
-            Some(target) => Some(target),
-            None => other_version(client, &song, job.provider).await?,
-        },
+        None => better(pool, client, &song, &job).await?,
     };
     let Some(target) = found else {
         sqlx::query(
@@ -189,58 +271,151 @@ async fn settle(
         .bind(id)
         .execute(pool)
         .await?;
-        return Ok(());
+        return Ok(None);
     };
     if job.provider == Some(target) {
-        return Ok(());
+        return Ok(None);
     }
     let Some(mut wanted) =
         evidence::load(&mut *pool.acquire().await?, id, job.language.as_deref()).await?
     else {
-        return Ok(());
+        return Ok(None);
     };
     // The file chose the recording, so no tagged ID is a claim.
     wanted.ids.clear();
     snapshots::initial(pool, client, &job, target, &wanted, cache).await?;
+    if Job::find(pool, id).await?.provider != Some(target) {
+        return Ok(Some(target));
+    }
     tracing::info!(song=%id, recording=%target, "moved a song to the version of its file");
-    Ok(())
+    Ok(None)
 }
 
-/// The one recording on the album's chosen edition with the song's title, its
-/// version included, and its length.
-async fn in_edition(pool: &PgPool, client: &Client, song: &Song) -> Result<Option<Uuid>> {
-    let album: Option<String> = sqlx::query_scalar(
-        "SELECT m.document_key FROM entity_metadata m JOIN album_editions a ON a.album_id=m.entity_id
-         WHERE m.entity_id=$1 AND m.match_state='ready' AND a.state IN ('all','most')",
-    )
-    .bind(song.album)
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-    let Some(document) = album else {
-        return Ok(None);
+/// The tracks of a release, whether MusicBrainz or a store listed them.
+async fn tracks(client: &Client, release: Uuid) -> Result<Vec<Link>> {
+    let mut links = Vec::new();
+    for relation in ["track", "store_track"] {
+        for offset in (0..1000).step_by(100) {
+            let query = LinkQuery {
+                relation: Some(relation.into()),
+                offset: Some(offset),
+                limit: Some(100),
+                ..Default::default()
+            };
+            let page = client.links(release, &query).await?;
+            links.extend(page.links);
+            if page.next.is_none() {
+                break;
+            }
+        }
+    }
+    Ok(links)
+}
+
+/// Whether the recording itself, with its version note, is better for the file.
+async fn holds(client: &Client, song: &Song, id: Uuid, job: &Job) -> Result<bool> {
+    let language = heya_metadata_client::api::locale(job.language.as_deref());
+    let Read::Found { value, .. } = client.record(id, language, None).await? else {
+        return Ok(false);
     };
-    let lists = hierarchy::track_list(pool, client, song.album, &document, None).await?;
-    let [list] = lists.as_slice() else {
-        return Ok(None);
+    let Detail::Recording(record) = &value.record.detail else {
+        return Ok(false);
     };
-    let title = listed::key(&song.title).0;
-    let found: HashSet<Uuid> = list
-        .iter()
-        .filter(|link| {
-            link.target.as_ref().is_some_and(|t| t.kind == "recording")
-                && link
-                    .duration_ms
-                    .is_some_and(|ms| fits(song.duration_ms, ms))
-                && std::iter::once(&link.title)
-                    .chain(link.titles.values())
-                    .any(|theirs| listed::key(theirs).0 == title)
+    let note = record.disambiguation.as_deref().and_then(writer::clean);
+    Ok(record.duration_ms.is_some_and(|ms| {
+        song.file()
+            .better(&value.record.title, note.unwrap_or_default(), ms)
+    }))
+}
+
+/// The first recording that is clearly better for the file than the one it has.
+async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Result<Option<Uuid>> {
+    let differs = song.file().disagrees();
+    let searched = song.tagged && song.deezer.is_some();
+    let mut tried: HashSet<Uuid> = job.provider.into_iter().collect();
+    let listed = match song.edition {
+        Some(release) => tracks(client, release).await?,
+        None => Vec::new(),
+    };
+    let recordings = || {
+        listed
+            .iter()
+            .filter(|link| link.target.as_ref().is_some_and(|t| t.kind == "recording"))
+    };
+    let at_place = recordings().filter(|link| {
+        song.place().is_some_and(|(disc, track)| {
+            link.medium.unwrap_or(1) == disc && link.position == Some(track)
         })
-        .filter_map(|link| link.entity_id)
-        .collect();
-    Ok(match found.len() {
-        1 => found.into_iter().next(),
-        _ => None,
+    });
+    for id in at_place.filter_map(|link| link.entity_id) {
+        if tried.insert(id) && holds(client, song, id, job).await? {
+            return Ok(Some(id));
+        }
+    }
+    // A version word or the album's own judgement allows any place on it.
+    if differs || (song.judged && !searched) {
+        let stem = letters(parts(&song.title).0);
+        let named: HashSet<Uuid> = recordings()
+            .filter(|link| {
+                letters(parts(&link.title).0) == stem
+                    && link
+                        .duration_ms
+                        .is_some_and(|ms| fits(song.duration_ms, ms))
+            })
+            .filter_map(|link| link.entity_id)
+            .collect();
+        let mut fitting = Vec::new();
+        for id in named {
+            if tried.insert(id) && holds(client, song, id, job).await? {
+                fitting.push(id);
+            }
+        }
+        if let [only] = fitting.as_slice() {
+            return Ok(Some(*only));
+        }
+    }
+    if (differs || searched)
+        && let Some(id) = by_deezer(pool, client, song, job).await?
+        && tried.insert(id)
+        && holds(client, song, id, job).await?
+    {
+        return Ok(Some(id));
+    }
+    let far = (song.duration_ms - song.record_ms).abs() > (song.duration_ms / 10).max(10_000);
+    if (differs || (far && !searched))
+        && let Some(id) = other_version(client, song, job.provider).await?
+        && tried.insert(id)
+        && holds(client, song, id, job).await?
+    {
+        return Ok(Some(id));
+    }
+    Ok(None)
+}
+
+/// The recording of the file's own Deezer ID, when the service knows it.
+async fn by_deezer(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Result<Option<Uuid>> {
+    let Some(deezer) = song.deezer.clone() else {
+        return Ok(None);
+    };
+    let Some(mut wanted) =
+        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
+    else {
+        return Ok(None);
+    };
+    wanted.ids.clear();
+    wanted.ids.insert("deezer".into(), deezer);
+    Ok(match client.discover(&wanted).await {
+        Ok(Submission::Complete(decision)) => decision.entity_id,
+        // Asked now; the next comparison of the album finds it.
+        Ok(Submission::Pending(_)) => None,
+        Err(error) => {
+            let error = anyhow::Error::from(error);
+            if work::away(&error) {
+                return Err(error);
+            }
+            tracing::debug!(%error, "could not look up a Deezer track");
+            None
+        }
     })
 }
 
@@ -286,14 +461,12 @@ fn letters(text: &str) -> String {
 
 /// The one other recording of the artist with the song's title, every version
 /// its title names and its length, on an album with the title of the song's.
-/// Only a song that is far off asks.
 async fn other_version(
     client: &Client,
     song: &Song,
     present: Option<Uuid>,
 ) -> Result<Option<Uuid>> {
-    let far = (song.duration_ms - song.record_ms).abs() > (song.duration_ms / 10).max(10_000);
-    let Some(present) = present.filter(|_| far) else {
+    let Some(present) = present else {
         return Ok(None);
     };
     let (stem, versions) = parts(&song.title);
