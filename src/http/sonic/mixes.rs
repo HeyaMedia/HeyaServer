@@ -324,7 +324,7 @@ pub(super) async fn options(
         ),
         (
             Mix::Favorites,
-            "Favorites mix",
+            "Loved mix",
             "Tracks you love or gave a thumbs up, also by their album or artist.",
             favorites,
         ),
