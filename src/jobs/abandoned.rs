@@ -174,19 +174,22 @@ pub(crate) async fn free(pool: &PgPool, only: Option<i64>) -> Result<Vec<(i64, S
         }
         let mut tx = pool.begin().await?;
         // Cancelled if that was asked for, discarded only when the job has
-        // lost too many processes and has no attempt left.
+        // lost too many processes and has no attempt left. A scan that saved a
+        // folder since its claim loses nothing, however often that happens.
         let state: Option<String> = sqlx::query_scalar(
             "UPDATE river_job j SET
-                 attempt=CASE WHEN l.lost<$4 THEN greatest(j.attempt-1,0) ELSE j.attempt END,
+                 attempt=CASE WHEN NOT l.spent THEN greatest(j.attempt-1,0) ELSE j.attempt END,
                  state=CASE WHEN j.metadata ? 'cancel_attempted_at' THEN 'cancelled'
-                     WHEN l.lost>=$4 AND j.attempt>=j.max_attempts THEN 'discarded'
+                     WHEN l.spent AND j.attempt>=j.max_attempts THEN 'discarded'
                      ELSE 'available' END::river_job_state,
                  finalized_at=CASE WHEN j.metadata ? 'cancel_attempted_at'
-                     OR (l.lost>=$4 AND j.attempt>=j.max_attempts) THEN now() END,
+                     OR (l.spent AND j.attempt>=j.max_attempts) THEN now() END,
                  errors=array_append(j.errors,jsonb_build_object('at',now(),'attempt',j.attempt,
                      'error',$3::text,'trace',''))
-             FROM (SELECT count(*) AS lost FROM river_job, unnest(errors) e
-                 WHERE id=$1 AND e->>'error'=$3) l
+             FROM (SELECT (SELECT count(*) FROM river_job, unnest(errors) e
+                     WHERE id=$1 AND e->>'error'=$3)>=$4
+                 AND NOT EXISTS (SELECT FROM scan_checkpoints c
+                     WHERE c.settled_job=$1 AND c.settled_at>=$2) AS spent) l
              WHERE j.id=$1 AND j.state='running' AND j.attempted_at=$2 RETURNING j.state::text",
         )
         .bind(id)

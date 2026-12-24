@@ -24,6 +24,7 @@ use super::{
 };
 
 mod folders;
+pub(crate) use folders::{Confirmation, HeldFile, confirm, held};
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "ScanReport")]
@@ -178,10 +179,16 @@ pub async fn run(
         }
         finish_task(&mut conn, run_id, "failed", Some(failure_code(error))).await?;
     } else {
-        let summary = format!(
+        let mut summary = format!(
             "{} files observed, {} awaiting processing",
             report.files, report.processing_pending
         );
+        if report.folders_left > 0 {
+            summary += &format!(", {} folders left as they were", report.folders_left);
+        }
+        if report.missing_held > 0 {
+            summary += &format!(", {} files not found and not marked", report.missing_held);
+        }
         sqlx::query("UPDATE task_runs SET failed_count=$2 WHERE id=$1")
             .bind(run_id)
             .bind(report.processing_failed as i64)

@@ -143,6 +143,20 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/libraries/{id}/missing/held",
+            get_with(held, |op| {
+                errors::<404>(admin(op, "adminHeldFiles"), &["not_found"])
+                    .summary("List the files that a scan did not find and did not mark")
+                    .response::<200, Json<Held>>()
+            })
+            .post_with(confirm_held, |op| {
+                let op = admin(op, "adminConfirmHeldFiles")
+                    .summary("Mark the held files that are still not on disk as missing");
+                let op = errors::<404>(op, &["not_found"]);
+                errors::<409>(op, &["scan_active"]).response::<200, Json<library::Confirmation>>()
+            }),
+        )
+        .api_route(
             "/v1/admin/libraries/{id}/missing",
             get_with(missing, |op| {
                 admin(op, "adminMissingFiles")
@@ -757,6 +771,48 @@ async fn cancel_scans(actor: Admin, State(pool): State<PgPool>) -> Result<Json<S
     Ok(Json(result))
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct Page {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "HeldFiles")]
+struct Held {
+    total: i64,
+    files: Vec<library::HeldFile>,
+}
+
+async fn held(
+    _: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Query(q): Query<Page>,
+) -> Result<Json<Held>> {
+    live(&pool, id).await?;
+    let (total, files) = library::held_files(&pool, id, limit(q.limit), offset(q.offset, None)?)
+        .await
+        .map_err(ApiError::unavailable)?;
+    Ok(Json(Held { total, files }))
+}
+
+async fn confirm_held(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<library::Confirmation>> {
+    live(&pool, id).await?;
+    let done = library::confirm_held(&pool, id)
+        .await
+        .map_err(ApiError::unavailable)?
+        .ok_or_else(|| conflict("scan_active"))?;
+    let mut tx = pool.begin().await?;
+    audit(&mut tx, &actor, "library.missing_confirmed", id).await?;
+    tx.commit().await?;
+    Ok(Json(done))
+}
+
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "MissingFiles")]
 struct Missing {
@@ -1115,18 +1171,38 @@ struct Attempt {
     missing_count: i64,
     failed_count: i64,
     summary: Option<String>,
+    /// The scan has not finished and no live process holds it: it goes on by
+    /// itself.
+    waiting: bool,
+    /// Top folders saved by this scan, of those listed so far. Network paths only.
+    folders_done: Option<i64>,
+    folders_total: Option<i64>,
+    last_folder_at: Option<crate::Timestamp>,
 }
+
+/// Progress of an unfinished scan `r` over its saved top folders.
+const PROGRESS: &str = ",
+    r.finished_at IS NULL AND r.job_key IS NOT NULL AND NOT EXISTS (
+        SELECT FROM river_job j JOIN pg_locks k ON k.locktype='advisory' AND k.objsubid=1 AND k.granted
+          AND ((k.classid::bigint<<32)|k.objid::bigint)
+              =hashtextextended('heya:worker:'||j.attempted_by[array_length(j.attempted_by,1)],0)
+        WHERE j.id=r.job_key AND j.state='running') AS waiting,
+    f.done AS folders_done,f.total AS folders_total,f.latest AS last_folder_at";
+const FOLDERS: &str = " LEFT JOIN LATERAL (
+        SELECT count(*) FILTER (WHERE c.settled_job=r.job_key) AS done,count(*) AS total,
+            max(c.settled_at) FILTER (WHERE c.settled_job=r.job_key) AS latest
+        FROM library_paths p JOIN scan_checkpoints c ON c.library_path_id=p.id
+        WHERE r.finished_at IS NULL AND p.library_id=r.library_id
+          AND c.relative_path='' AND c.branch_path<>''
+        HAVING count(*)>0
+    ) f ON true";
 
 async fn scans(
     _: Admin,
     State(pool): State<PgPool>,
     Query(q): Query<ScanFilter>,
 ) -> Result<List<Attempt>> {
-    let filters = |builder: &mut sqlx::QueryBuilder<sqlx::Postgres>| {
-        builder.push(
-            " FROM task_runs r JOIN libraries l ON l.id=r.library_id
-            WHERE l.removed_at IS NULL AND r.task='library_scan'",
-        );
+    let narrow = |builder: &mut sqlx::QueryBuilder<sqlx::Postgres>| {
         if let Some(id) = q.library_id {
             builder.push(" AND r.library_id=").push_bind(id);
         }
@@ -1138,8 +1214,11 @@ async fn scans(
         }
     };
     let total = if q.include_total == Some(true) {
-        let mut builder = sqlx::QueryBuilder::new("SELECT count(*)");
-        filters(&mut builder);
+        let mut builder = sqlx::QueryBuilder::new(
+            "SELECT count(*) FROM task_runs r JOIN libraries l ON l.id=r.library_id
+             WHERE l.removed_at IS NULL AND r.task='library_scan'",
+        );
+        narrow(&mut builder);
         Some(builder.build_query_scalar().fetch_one(&pool).await?)
     } else {
         None
@@ -1148,7 +1227,11 @@ async fn scans(
         "SELECT r.id,r.library_id,l.name library,r.started_at,r.finished_at,r.outcome,
                 r.added_count,r.changed_count,r.missing_count,r.failed_count,r.summary",
     );
-    filters(&mut builder);
+    builder.push(PROGRESS);
+    builder.push(" FROM task_runs r JOIN libraries l ON l.id=r.library_id");
+    builder.push(FOLDERS);
+    builder.push(" WHERE l.removed_at IS NULL AND r.task='library_scan'");
+    narrow(&mut builder);
     if let Some(before) = q.before {
         builder
             .push(" AND (r.started_at,r.id)<(SELECT started_at,id FROM task_runs WHERE id=")

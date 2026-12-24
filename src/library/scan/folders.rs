@@ -9,7 +9,8 @@ use std::{
 
 use anyhow::{Result, ensure};
 use futures_util::{StreamExt, stream};
-use sqlx::{Connection, PgConnection, PgPool};
+use serde::Serialize;
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::*;
@@ -517,23 +518,8 @@ pub(super) async fn settle_missing(
         return Ok(());
     }
     let mut tx = conn.begin().await?;
-    lock_library(&mut tx, library.id).await?;
-    retire(&mut tx, &gone).await?;
-    sqlx::query(
-        "UPDATE library_files a SET primary_file_id=NULL FROM library_files p
-         WHERE a.library_path_id=$1 AND a.primary_file_id=p.id
-           AND (p.status='missing' OR p.class<>'primary')",
-    )
-    .bind(root.id)
-    .execute(&mut *tx)
-    .await?;
-    catalog::reconcile_availability(&mut tx, library.id).await?;
+    mark(&mut tx, library.id, root.id, &gone).await?;
     add_counts(&mut tx, run.id, 0, 0, gone.len()).await?;
-    // Kept, so that the limit counts them for the rest of this job.
-    sqlx::query("UPDATE scan_missing SET reason='marked' WHERE file_id=ANY($1)")
-        .bind(&gone)
-        .execute(&mut *tx)
-        .await?;
     if !allow_empty {
         same_root(&mut tx, root.id, volume).await?;
     }
@@ -545,6 +531,124 @@ pub(super) async fn settle_missing(
 async fn same_root(conn: &mut PgConnection, path_id: Uuid, volume: &Volume) -> Result<()> {
     let identity = volume::answered(volume.identity()).await??.stable;
     inventory::check_root_identity(conn, path_id, &identity).await
+}
+
+/// Mark files missing. Their records, matches, ratings and plays stay.
+async fn mark(
+    tx: &mut Transaction<'_, Postgres>,
+    library_id: Uuid,
+    path_id: Uuid,
+    ids: &[Uuid],
+) -> Result<()> {
+    lock_library(tx, library_id).await?;
+    retire(tx, ids).await?;
+    sqlx::query(
+        "UPDATE library_files a SET primary_file_id=NULL FROM library_files p
+         WHERE a.library_path_id=$1 AND a.primary_file_id=p.id
+           AND (p.status='missing' OR p.class<>'primary')",
+    )
+    .bind(path_id)
+    .execute(&mut **tx)
+    .await?;
+    catalog::reconcile_availability(tx, library_id).await?;
+    // Kept, so that the limit counts them for the rest of this job.
+    sqlx::query("UPDATE scan_missing SET reason='marked' WHERE file_id=ANY($1)")
+        .bind(ids)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// One file that was not found and waits for an administrator.
+#[derive(Serialize, schemars::JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "HeldFile")]
+pub struct HeldFile {
+    path: String,
+    /// `held` (marking is switched off), `over_limit` or `folder_empty`.
+    reason: String,
+    found_at: crate::Timestamp,
+}
+
+const HELD: &str = "FROM scan_missing m JOIN library_files f ON f.id=m.file_id
+    WHERE f.library_id=$1 AND m.reason IN ('held','over_limit','folder_empty') AND f.status<>'missing'";
+
+pub(crate) async fn held(
+    pool: &PgPool,
+    library_id: Uuid,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<HeldFile>)> {
+    let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {HELD}")))
+        .bind(library_id)
+        .fetch_one(pool)
+        .await?;
+    let files = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT f.path,m.reason,m.found_at {HELD} ORDER BY f.path LIMIT $2 OFFSET $3"
+    )))
+    .bind(library_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((total, files))
+}
+
+#[derive(Default, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "HeldFilesConfirmed")]
+pub struct Confirmation {
+    /// Marked missing now.
+    marked: usize,
+    /// Found again, so no longer held.
+    found: usize,
+}
+
+/// An administrator's answer to the held files: ask the storage for each once
+/// more and mark those that are not there. `None` while the library is busy.
+pub(crate) async fn confirm(pool: &PgPool, library_id: Uuid) -> Result<Option<Confirmation>> {
+    let sqlx::Either::Left(mut guard) = crate::library::scan_lock(library_id)
+        .try_acquire(pool.acquire().await?)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let conn: &mut PgConnection = &mut guard;
+    let mut result = Confirmation::default();
+    for root in Root::for_library(&mut *conn, library_id).await? {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT f.id,f.path {HELD} AND m.library_path_id=$2"
+        )))
+        .bind(library_id)
+        .bind(root.id)
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.is_empty() {
+            continue;
+        }
+        let volume = Volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
+        same_root(&mut *conn, root.id, &volume).await?;
+        let (mut gone, mut found) = (Vec::new(), Vec::new());
+        for (id, path) in rows {
+            if absent(&volume, &path).await? {
+                gone.push(id);
+            } else {
+                found.push(id);
+            }
+        }
+        let mut tx = conn.begin().await?;
+        sqlx::query("DELETE FROM scan_missing WHERE file_id=ANY($1)")
+            .bind(&found)
+            .execute(&mut *tx)
+            .await?;
+        if !gone.is_empty() {
+            mark(&mut tx, library_id, root.id, &gone).await?;
+        }
+        same_root(&mut tx, root.id, &volume).await?;
+        tx.commit().await?;
+        result.marked += gone.len();
+        result.found += found.len();
+    }
+    guard.release_now().await?;
+    Ok(Some(result))
 }
 
 /// What would be marked, per top folder, for someone to read.
