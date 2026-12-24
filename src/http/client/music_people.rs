@@ -119,31 +119,11 @@ macro_rules! visible_artist {
     };
 }
 
-/// Visible work credits matching `$filter`, each with its identity and the
-/// keys of the track's composers. A track without composers takes its album's.
-macro_rules! works {
-    ($filter:literal) => {
-        works!($filter, "JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1")
-    };
-    ($filter:literal, $access:literal) => {
+/// The steps of `works!` that follow its `credit` and `work`.
+macro_rules! works_from {
+    () => {
         concat!(
-            "WITH ",
-            credit!($access),
-            ",
-            work AS MATERIALIZED (
-                SELECT w.entity_id AS track_id,al.id AS album_id,w.musicbrainz_key AS mbid,
-                    nullif(btrim(w.title),'') AS title,lower(nullif(btrim(w.title),'')) AS folded,
-                    nullif(btrim(w.movement),'') AS movement,w.movement_number AS number,
-                    CASE w.source WHEN 'user' THEN 0 WHEN 'local' THEN 1 ELSE 2 END AS priority,
-                    w.ordinal
-                FROM music_works w
-                JOIN entities e ON e.id=w.entity_id AND e.available
-                ", $access, "
-                JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
-                JOIN entities al ON al.id=e.parent_id AND al.available
-                WHERE ",
-            $filter,
-            "),
+            "
             own AS MATERIALIZED (
                 SELECT entity_id AS track_id,folded,name,mbid FROM credit
                 WHERE role='composer' AND entity_id IN (SELECT track_id FROM work)),
@@ -184,6 +164,37 @@ macro_rules! works {
                 WHERE r.mbid IS NOT NULL OR r.folded IS NOT NULL),
             names AS (
                 SELECT key,mode() WITHIN GROUP (ORDER BY name) AS name FROM composed GROUP BY key)"
+        )
+    };
+}
+
+/// Visible work credits matching `$filter`, each with its identity and the
+/// keys of the track's composers. A track without composers takes its album's.
+macro_rules! works {
+    ($filter:literal) => {
+        works!($filter, "JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1")
+    };
+    ($filter:literal, $access:literal) => {
+        concat!(
+            "WITH ",
+            credit!($access),
+            ",
+            work AS MATERIALIZED (
+                SELECT w.entity_id AS track_id,al.id AS album_id,w.musicbrainz_key AS mbid,
+                    nullif(btrim(w.title),'') AS title,lower(nullif(btrim(w.title),'')) AS folded,
+                    nullif(btrim(w.movement),'') AS movement,w.movement_number AS number,
+                    CASE w.source WHEN 'user' THEN 0 WHEN 'local' THEN 1 ELSE 2 END AS priority,
+                    w.ordinal
+                FROM music_works w
+                JOIN entities e ON e.id=w.entity_id AND e.available
+                ", $access, "
+                JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+                JOIN entities al ON al.id=e.parent_id AND al.available
+                WHERE ",
+            $filter,
+            "),
+            ",
+            works_from!()
         )
     };
 }

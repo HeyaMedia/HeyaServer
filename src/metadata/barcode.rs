@@ -4,6 +4,7 @@
 //! barcode alone never decides.
 
 use super::{album_editions, checks, evidence, storefront::plain, work::Job};
+use crate::rounds;
 use anyhow::Result;
 use heya_metadata_client::{
     Client, Uuid,
@@ -28,22 +29,68 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
     }
 }
 
-async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
-    sqlx::query(
+/// Albums that a round takes from `barcode_due` at most.
+const TAKEN: i64 = 5_000;
+
+/// Queue the unmatched albums whose files name a barcode. A round looks at the
+/// albums that became unmatched, and at those with a song that was added,
+/// edited or probed since the one before; once a day all are read.
+async fn enqueue(pool: &PgPool) -> sqlx::Result<()> {
+    let round = rounds::since(pool, "barcode_albums").await?;
+    let mut tx = pool.begin().await?;
+    // What is deleted here is looked at below, in the same transaction.
+    let mut albums: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM barcode_due WHERE entity_id IN (
+             SELECT entity_id FROM barcode_due ORDER BY entity_id LIMIT $1 FOR UPDATE)
+         RETURNING entity_id",
+    )
+    .bind(TAKEN)
+    .fetch_all(&mut *tx)
+    .await?;
+    if let Some(since) = round.since {
+        albums.extend(
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT t.parent_id FROM libraries l
+                 JOIN entities t ON t.library_id=l.id AND t.changed_at>=$1
+                 WHERE l.removed_at IS NULL AND l.kind='music' AND t.kind='track'
+                     AND t.parent_id IS NOT NULL
+                 UNION SELECT t.parent_id FROM library_files f
+                 JOIN entity_files s ON s.file_id=f.id
+                 JOIN entities t ON t.id=s.entity_id AND t.kind='track'
+                 WHERE f.class='primary' AND f.probed_at>=$1 AND t.parent_id IS NOT NULL",
+            )
+            .bind(since)
+            .fetch_all(&mut *tx)
+            .await?,
+        );
+    }
+    let only = match round.since {
+        Some(_) => "AND e.id IN (SELECT unnest($2::uuid[]))",
+        None => "",
+    };
+    let sql = format!(
         "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
          SELECT $1,e.id,'',now(),0 FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
          WHERE e.kind='album' AND e.available AND m.provider_entity_key IS NULL
            AND m.match_state IN ('needs_review','no_match') AND m.review_choice_key IS NULL
-           AND m.dismissed_fingerprint IS NULL
+           AND m.dismissed_fingerprint IS NULL {only}
            AND EXISTS (SELECT FROM entities t JOIN entity_files f ON f.entity_id=t.id
                JOIN library_files_details d ON d.file_id=f.file_id
                  AND d.key='probe_music_tag_barcode'
                WHERE t.parent_id=e.id AND t.available)
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(JOB)
-    .execute(pool)
-    .await?;
+         ON CONFLICT DO NOTHING"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(JOB);
+    if round.since.is_some() {
+        query = query.bind(&albums);
+    }
+    query.execute(&mut *tx).await?;
+    tx.commit().await?;
+    round.finish(pool).await
+}
+
+async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
+    enqueue(pool).await?;
     let due: Vec<Uuid> = sqlx::query_scalar(
         "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now()
          ORDER BY due_at,entity_id LIMIT 50",
