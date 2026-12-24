@@ -102,6 +102,7 @@ struct PathStep {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "MetadataPath")]
 struct ItemPath {
     library_id: Uuid,
     /// The top first and the item itself last.
