@@ -44,9 +44,6 @@ const BUDGET: Duration = Duration::from_secs(30);
 const SETTLING: Duration = Duration::from_secs(10 * 60);
 /// Albums whose songs one statement reads to see whether they changed.
 const READ: usize = 2_000;
-/// An album that would be bound to another release is only noted, until the
-/// first round of such albums has been checked by hand.
-const HOLD: bool = true;
 
 pub(super) async fn run(pool: &PgPool, client: &Client) {
     loop {
@@ -242,6 +239,54 @@ impl Tags {
     }
 }
 
+impl Tags {
+    /// Whether the files' album title has a word that the first title has and
+    /// the second lacks.
+    fn loses(&self, has: &str, lacks: &str) -> bool {
+        let words = |title: &str| -> HashSet<String> {
+            title
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let (has, lacks) = (words(has), words(lacks));
+        self.0
+            .iter()
+            .filter(|(k, _)| k.ends_with("_tag_album"))
+            .flat_map(|(_, v)| words(v))
+            .any(|word| has.contains(&word) && !lacks.contains(&word))
+    }
+}
+
+/// Whether an album stays on the release that it is bound to, rather than take
+/// another one that the files fit. It changes only for more of our songs or
+/// for what the files name.
+fn stays(
+    tags: &Tags,
+    ours: usize,
+    (bound, held): (&ReleaseEdition, Score),
+    (other, fit): (&ReleaseEdition, Score),
+) -> bool {
+    // Without any length, how many songs fit it is not known.
+    bound.songs.iter().all(|s| s.duration_ms.is_none())
+        || tags.loses(&bound.title, &other.title)
+        || (other.songs.len() < ours && bound.songs.len() >= ours)
+        || (fit.fitting <= held.fitting && tags.naming(other) <= tags.naming(bound))
+}
+
+fn state(fitting: usize, ours: usize) -> &'static str {
+    if fitting == ours {
+        "all"
+    } else if fitting >= 3 && fitting * 5 >= ours * 4 {
+        "most"
+    } else if fitting * 2 < ours {
+        "none_fits"
+    } else {
+        "some"
+    }
+}
+
 /// The result for one album.
 struct Verdict<'a> {
     state: &'static str,
@@ -292,18 +337,8 @@ fn judge<'a>(
         .find(|(e, s)| Some(e.id) == tagged && s.fitting == ours.len())
         .copied()
         .unwrap_or((top, best));
-    let fitting = chosen.1.fitting;
-    let state = if fitting == ours.len() {
-        "all"
-    } else if fitting >= 3 && fitting * 5 >= ours.len() * 4 {
-        "most"
-    } else if fitting * 2 < ours.len() {
-        "none_fits"
-    } else {
-        "some"
-    };
     Verdict {
-        state,
+        state: state(chosen.1.fitting, ours.len()),
         best: Some(chosen),
         tied,
     }
@@ -418,17 +453,13 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
         return Ok(false);
     };
     enqueue(pool).await?;
-    let queued: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT entity_id,state='back' FROM background_checks
-         WHERE job=$1 AND due_at<=now() AND state IN ('','back')
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now() AND state=''
          ORDER BY due_at,entity_id LIMIT 500",
     )
     .bind(JOB)
     .fetch_all(pool)
     .await?;
-    // "back" marks one that is to return to what its files name.
-    let back: HashSet<Uuid> = queued.iter().filter(|q| q.1).map(|q| q.0).collect();
-    let due: Vec<Uuid> = queued.into_iter().map(|q| q.0).collect();
     // Those that wait for a search are only asked how it stands, so that they
     // do not take the turn of albums that were never compared.
     let waiting = look(pool, client).await?;
@@ -476,15 +507,10 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
                 continue;
             }
             let id = album.job.id;
-            let hold = HOLD && !back.contains(&id);
-            let wait = match settle(pool, client, album, answer, hold).await {
+            let wait = match settle(pool, client, album, answer).await {
                 Ok(Next::Done) => AGE,
                 Ok(Next::Seek(bound)) => {
                     sought.push((id, bound));
-                    continue;
-                }
-                Ok(Next::Held(note)) => {
-                    checks::save(pool, JOB, &[(id, note)], AGE).await?;
                     continue;
                 }
                 Err(error) if work::away(&error) => return Err(error),
@@ -591,13 +617,11 @@ async fn requeue(pool: &PgPool, albums: &[Uuid]) -> sqlx::Result<()> {
             (compared != Some(version(bound, &songs))).then_some(album)
         })
         .collect();
-    // One that is held for the check by hand stays held.
     sqlx::query(
         "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
          SELECT $1,id,'',now()+make_interval(secs=>$3),$3 FROM unnest($2::uuid[]) id
          ON CONFLICT(job,entity_id) DO UPDATE
-         SET state='',due_at=excluded.due_at,waited=excluded.waited
-         WHERE background_checks.state NOT LIKE 'held %'",
+         SET state='',due_at=excluded.due_at,waited=excluded.waited",
     )
     .bind(JOB)
     .bind(changed)
@@ -739,8 +763,6 @@ enum Next {
     Done,
     /// None of the editions is the files: search Deezer with this record.
     Seek(Uuid),
-    /// It would be bound to another release: this is noted instead.
-    Held(String),
 }
 
 /// Judge an album against the editions that the service answered.
@@ -749,7 +771,6 @@ async fn settle(
     client: &Client,
     album: Album,
     answer: EditionsAnswer,
-    hold: bool,
 ) -> Result<Next> {
     let Album {
         job,
@@ -773,13 +794,14 @@ async fn settle(
             let present = if group { tagged } else { Some(bound) };
             let mut verdict = judge(&ours, &answer.editions, present, tagged, &tags);
             let current = answer.editions.iter().find(|e| e.id == bound);
-            if let (Some((best, fit)), Some(current), false) = (verdict.best, current, group) {
+            if let (Some(best), Some(current), false) = (verdict.best, current, group)
+                && matches!(verdict.state, "all" | "most")
+                && best.0.id != bound
+            {
                 let held = score(&ours, current);
-                if best.id != bound
-                    && fit.fitting <= held.fitting
-                    && tags.naming(best) <= tags.naming(current)
-                {
+                if stays(&tags, ours.len(), (current, held), best) {
                     verdict.best = Some((current, held));
+                    verdict.state = state(held.fitting, ours.len());
                 }
             }
             let row = Row {
@@ -794,24 +816,6 @@ async fn settle(
             let other = verdict.best.filter(|(edition, _)| {
                 !group && matches!(verdict.state, "all" | "most") && edition.id != bound
             });
-            if hold && let Some((edition, fit)) = other {
-                // "held <release> <our songs> <on it> <its songs> <on the
-                // bound one> <its songs>", -1 where the bound one is unknown.
-                let (before, of) = answer
-                    .editions
-                    .iter()
-                    .find(|e| e.id == bound)
-                    .map_or((-1, -1), |e| {
-                        (score(&ours, e).fitting as i64, e.songs.len() as i64)
-                    });
-                return Ok(Next::Held(format!(
-                    "held {} {} {} {} {before} {of}",
-                    edition.id,
-                    ours.len(),
-                    fit.fitting,
-                    edition.songs.len(),
-                )));
-            }
             store(pool, id, &version, row).await?;
             if let Some((edition, _)) = other {
                 let bound_again = rebind(pool, client, &job, edition.id).await?;
@@ -846,5 +850,35 @@ mod tests {
         assert!(files.naming(&deluxe) > files.naming(&plain));
         let files = tags("2112");
         assert!(files.naming(&plain) > files.naming(&deluxe));
+    }
+
+    #[test]
+    fn a_release_is_not_left_for_a_lesser_one() {
+        let release = |title: &str, songs: usize| ReleaseEdition {
+            title: title.to_owned(),
+            songs: (0..songs)
+                .map(|_| {
+                    let mut song = heya_metadata_client::api::EditionSong::default();
+                    song.duration_ms = Some(200_000);
+                    song
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let fit = |fitting| Score {
+            fitting,
+            ..Score::default()
+        };
+        let tags = Tags(vec![(
+            "probe_music_tag_album".to_owned(),
+            "Anthem (Charity Edition)".to_owned(),
+        )]);
+        let bound = release("Anthem (charity)", 11);
+        let stays = |other: &ReleaseEdition| stays(&tags, 11, (&bound, fit(8)), (other, fit(10)));
+        assert!(!stays(&release("Anthem charity reissue", 11)));
+        // The files name what only the bound one has.
+        assert!(stays(&release("Anthem", 11)));
+        // Fewer songs than there are files.
+        assert!(stays(&release("Anthem (charity)", 10)));
     }
 }
