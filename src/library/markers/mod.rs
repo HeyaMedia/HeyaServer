@@ -18,7 +18,6 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
-    time::Duration,
 };
 use uuid::Uuid;
 
@@ -407,7 +406,7 @@ async fn detect(pool: &PgPool, library_id: Uuid, only: Option<Uuid>, run: &Run) 
 impl Worker<Detect> for Detector {
     type Error = anyhow::Error;
     fn timeout(&self, _: &Job<Detect>) -> WorkerTimeout {
-        WorkerTimeout::After(Duration::from_secs(6 * 3600))
+        crate::jobs::settings::timeout("detect_markers")
     }
     async fn work(&self, ctx: WorkContext, job: Job<Detect>) -> Result<WorkOutcome> {
         if let Some(wait) =

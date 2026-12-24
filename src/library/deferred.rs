@@ -764,7 +764,7 @@ impl Worker<Process> for Processor {
     type Error = anyhow::Error;
 
     fn timeout(&self, _: &Job<Process>) -> WorkerTimeout {
-        WorkerTimeout::After(Duration::from_secs(180))
+        crate::jobs::settings::timeout("library_process")
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<Process>) -> Result<WorkOutcome> {
@@ -903,7 +903,7 @@ impl Worker<ProbeFiles> for Prober {
     type Error = anyhow::Error;
 
     fn timeout(&self, _: &Job<ProbeFiles>) -> WorkerTimeout {
-        WorkerTimeout::After(Duration::from_secs(6 * 3600))
+        crate::jobs::settings::timeout("library_probe")
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<ProbeFiles>) -> Result<WorkOutcome> {

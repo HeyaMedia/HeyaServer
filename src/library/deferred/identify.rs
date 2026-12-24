@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use riverqueue::{Client, Job, JobArgs, WorkContext, WorkOutcome, Worker};
+use riverqueue::{Client, Job, JobArgs, WorkContext, WorkOutcome, Worker, WorkerTimeout};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -143,6 +143,10 @@ impl Identifier {
 
 impl Worker<Identify> for Identifier {
     type Error = anyhow::Error;
+
+    fn timeout(&self, _: &Job<Identify>) -> WorkerTimeout {
+        crate::jobs::settings::timeout("library_identify")
+    }
 
     async fn work(&self, ctx: WorkContext, job: Job<Identify>) -> Result<WorkOutcome> {
         tokio::select! {

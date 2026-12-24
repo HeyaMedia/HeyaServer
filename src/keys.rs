@@ -75,6 +75,8 @@ pub(crate) enum ValueKind {
     VideoJobs,
     VideoEngine,
     SonicTracks,
+    /// Seconds that one run of a background task may take.
+    RuntimeLimit,
     WorkWindow,
     Country,
 }
@@ -112,6 +114,9 @@ impl<'name> Key<'name> {
                     crate::jobs::settings::QUEUES.iter().find(|q| q.key == name) =>
             {
                 Workers(queue.max)
+            }
+            (Server, name) if crate::jobs::settings::LIMITS.iter().any(|l| l.key == name) => {
+                RuntimeLimit
             }
             (Server, name) if crate::scheduler::window::is_key(name) => WorkWindow,
             (Account, name) => account_kind(name).ok_or(unknown)?,
@@ -693,6 +698,11 @@ impl ValueKind {
                 .then_some(raw)?,
             ),
             Self::SonicTracks => Unsigned(positive_integer(raw, 8)?),
+            Self::RuntimeLimit => Unsigned(
+                positive_integer(raw, *crate::jobs::settings::LIMIT_RANGE.end() as _).filter(
+                    |seconds| crate::jobs::settings::LIMIT_RANGE.contains(&(*seconds as u64)),
+                )?,
+            ),
             Self::Workers(max) => Unsigned(positive_integer(raw, max as _)?),
             Self::WorkWindow => {
                 crate::scheduler::window::Window::parse(raw)?;

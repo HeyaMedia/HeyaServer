@@ -99,6 +99,20 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/runtime-limits",
+            get_with(runtime_limits, |op| {
+                admin(op, "adminRuntimeLimits")
+                    .summary("Read how long one run of each background task may take")
+                    .response::<200, Json<Vec<RuntimeLimit>>>()
+            })
+            .patch_with(set_runtime_limits, |op| {
+                let op = admin(op, "adminSetRuntimeLimits")
+                    .summary("Change how long background tasks may take")
+                    .response::<200, Json<Vec<RuntimeLimit>>>();
+                errors::<400>(op, &["invalid_input"])
+            }),
+        )
+        .api_route(
             "/v1/admin/previews",
             get_with(previews, |op| {
                 admin(op, "adminPreviews")
@@ -472,6 +486,61 @@ async fn set_job_workers(
     }
     save(&pool, &actor, "workers.configured", &values).await?;
     job_workers(actor, State(pool)).await
+}
+
+#[derive(Serialize, JsonSchema)]
+struct RuntimeLimit {
+    /// A job kind, or `cleanup` or `vacuum`.
+    kind: &'static str,
+    /// The longest one run may take. Null has no limit.
+    seconds: Option<u64>,
+    default_seconds: Option<u64>,
+}
+
+async fn runtime_limits(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<RuntimeLimit>>> {
+    let stored = load(&pool).await?;
+    Ok(Json(
+        settings::LIMITS
+            .iter()
+            .zip(stored.limits)
+            .map(|(limit, seconds)| RuntimeLimit {
+                kind: limit.kind,
+                seconds: seconds.or(limit.default),
+                default_seconds: limit.default,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetRuntimeLimits {
+    /// Kinds with their new limit in seconds, from 10 to 604800. Null returns
+    /// to the default, and kinds that are not named keep their limit.
+    limits: std::collections::BTreeMap<String, Option<u64>>,
+}
+
+async fn set_runtime_limits(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<SetRuntimeLimits>,
+) -> Result<Json<Vec<RuntimeLimit>>> {
+    let values = data
+        .limits
+        .into_iter()
+        .map(|(kind, seconds)| {
+            let limit = settings::LIMITS
+                .iter()
+                .find(|limit| limit.kind == kind)
+                .ok_or_else(invalid)?;
+            Ok((limit.key, seconds.map(|seconds| seconds.to_string())))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if values.is_empty() {
+        return Err(invalid());
+    }
+    save(&pool, &actor, "workers.configured", &values).await?;
+    runtime_limits(actor, State(pool)).await
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]

@@ -539,12 +539,11 @@ impl Worker<Analyze> for Analyzer {
     type Error = anyhow::Error;
 
     fn timeout(&self, job: &Job<Analyze>) -> WorkerTimeout {
-        // The largest model is 500 MB.
-        let seconds = match job.args.target {
-            Target::Models => 1800,
-            _ => 300,
-        };
-        WorkerTimeout::After(Duration::from_secs(seconds))
+        match job.args.target {
+            // The largest model is 500 MB.
+            Target::Models => WorkerTimeout::After(Duration::from_secs(1800)),
+            _ => crate::jobs::settings::timeout("sonic_analysis"),
+        }
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<Analyze>) -> Result<WorkOutcome> {

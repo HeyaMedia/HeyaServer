@@ -3,13 +3,14 @@
 //! restart.
 use std::{
     sync::{
-        Once,
+        Once, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use anyhow::Result;
+use riverqueue::WorkerTimeout;
 use sqlx::{PgConnection, PgPool};
 
 use crate::{
@@ -54,8 +55,63 @@ pub(crate) const QUEUES: [Queue; 8] = queues![
     "maintenance": 1 of 4,
 ];
 
+/// The longest one run of a kind of background task may take.
+pub(crate) struct Limit {
+    /// The job kind, or the name of a maintenance task.
+    pub kind: &'static str,
+    /// The config key.
+    pub key: &'static str,
+    /// Seconds. None has no limit.
+    pub default: Option<u64>,
+}
+
+macro_rules! limits {
+    ($($kind:literal: $default:expr),* $(,)?) => {
+        [$(Limit { kind: $kind, key: concat!("limit_", $kind), default: $default }),*]
+    };
+}
+
+/// A scan loads the library, so it has no limit of its own.
+pub(crate) const LIMITS: [Limit; 14] = limits![
+    "library_scan": None,
+    "library_identify": Some(30),
+    "library_process": Some(180),
+    "library_probe": Some(6 * 3600),
+    "sonic_analysis": Some(300),
+    "detect_markers": Some(6 * 3600),
+    "track_loudness": Some(660),
+    "track_fingerprint": Some(660),
+    "video_keyframes": Some(4 * 3600),
+    "video_trickplay": Some(4 * 3600),
+    "artwork_warm": Some(660),
+    "reindex": Some(6 * 3600),
+    "cleanup": Some(15 * 60),
+    "vacuum": Some(6 * 3600),
+];
+
+/// The limits that a setting may set, in seconds.
+pub(crate) const LIMIT_RANGE: std::ops::RangeInclusive<u64> = 10..=7 * 24 * 3600;
+
+/// The stored limits of this process, in the order of `LIMITS`.
+static STORED_LIMITS: RwLock<[Option<u64>; LIMITS.len()]> = RwLock::new([None; LIMITS.len()]);
+
+/// The limit of a kind that is in `LIMITS`: its setting, else the default.
+pub(crate) fn runtime(kind: &str) -> Option<Duration> {
+    let index = LIMITS.iter().position(|limit| limit.kind == kind)?;
+    let stored = STORED_LIMITS.read().unwrap_or_else(PoisonError::into_inner)[index];
+    stored.or(LIMITS[index].default).map(Duration::from_secs)
+}
+
+/// The limit as the queue takes it. Reaching it cancels the job, which then
+/// runs again while it has attempts left.
+pub(crate) fn timeout(kind: &str) -> WorkerTimeout {
+    runtime(kind).map_or(WorkerTimeout::Disabled, WorkerTimeout::After)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
+    /// Runtime limit of each of `LIMITS`, in its order. None keeps the default.
+    pub limits: [Option<u64>; LIMITS.len()],
     /// Absent when the environment or the built-in default decides.
     pub video_cache_bytes: Option<u64>,
     pub video_jobs: usize,
@@ -80,6 +136,9 @@ impl Settings {
                 .map(|(_, raw)| raw.as_str())
         };
         Self {
+            limits: LIMITS
+                .each_ref()
+                .map(|limit| value(limit.key).and_then(|v| v.parse().ok())),
             video_cache_bytes: value(VIDEO_CACHE_BYTES).and_then(|v| v.parse().ok()),
             video_jobs: value(VIDEO_JOBS)
                 .and_then(|v| v.parse().ok())
@@ -110,6 +169,7 @@ pub(crate) async fn load(pool: &PgPool) -> Result<Settings> {
     ]
     .into_iter()
     .chain(QUEUES.iter().map(|queue| queue.key))
+    .chain(LIMITS.iter().map(|limit| limit.key))
     .collect();
     let rows =
         sqlx::query_as("SELECT key,value FROM config WHERE account_id IS NULL AND key=ANY($1)")
@@ -152,6 +212,9 @@ pub(crate) fn prepare_all() -> bool {
 /// Load the settings and put them into effect in this process.
 pub(crate) async fn apply(pool: &PgPool) -> Result<Settings> {
     let settings = load(pool).await?;
+    *STORED_LIMITS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = settings.limits;
     prepared::set_cache_limit(settings.video_cache_bytes);
     accelerator::configure(settings.video_jobs, &settings.video_engine);
     accelerator::find_reshaper().await;
@@ -189,6 +252,7 @@ mod tests {
         assert_eq!(
             defaults,
             Settings {
+                limits: [None; LIMITS.len()],
                 video_cache_bytes: None,
                 video_jobs: 6,
                 video_engine: "auto".into(),

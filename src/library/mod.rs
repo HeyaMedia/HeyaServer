@@ -865,7 +865,7 @@ impl Worker<Scan> for Scanner {
     type Error = anyhow::Error;
 
     fn timeout(&self, _: &Job<Scan>) -> WorkerTimeout {
-        WorkerTimeout::After(Duration::from_secs(24 * 3600))
+        crate::jobs::settings::timeout("library_scan")
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<Scan>) -> Result<WorkOutcome> {

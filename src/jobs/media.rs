@@ -51,8 +51,7 @@ macro_rules! worker {
             fn timeout(&self, _: &Job<$args>) -> WorkerTimeout {
                 // Video indexes read whole files. The task sets its own
                 // limit by size; this one only catches a stuck job.
-                let video = matches!(Task::$task, Task::Keyframes | Task::Trickplay);
-                WorkerTimeout::After(Duration::from_secs(if video { 4 * 3600 } else { 660 }))
+                crate::jobs::settings::timeout($name)
             }
 
             fn next_retry(

@@ -1,14 +1,10 @@
 //! One index rebuild as a background job. It has no schedule.
-use std::time::Duration;
-
 use anyhow::{Context, Result, bail};
 use riverqueue::{Job, JobArgs, WorkContext, WorkOutcome, Worker, WorkerTimeout};
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgPool};
 
 use super::tasks::CancelOnDrop;
-
-const LIMIT: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize, JobArgs)]
 #[river(kind = "reindex")]
@@ -33,7 +29,7 @@ impl Worker<Reindex> for Reindexer {
     type Error = anyhow::Error;
 
     fn timeout(&self, _: &Job<Reindex>) -> WorkerTimeout {
-        WorkerTimeout::After(LIMIT)
+        crate::jobs::settings::timeout("reindex")
     }
 
     async fn work(&self, ctx: WorkContext, job: Job<Reindex>) -> Result<WorkOutcome> {

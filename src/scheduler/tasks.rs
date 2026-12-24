@@ -63,13 +63,10 @@ impl Worker<Task> for Maintenance {
 /// The one-off task behind the database vacuum action. It has no schedule.
 pub(super) const VACUUM: &str = "vacuum";
 
+/// Vacuum and cleanup are settings: they walk the whole database, or every
+/// stored document and artwork folder. The others are short.
 fn limit(name: &str) -> Duration {
-    Duration::from_secs(match name {
-        VACUUM => 6 * 3600,
-        // Walks every stored document and artwork folder, which grow with the libraries.
-        "cleanup" => 15 * 60,
-        _ => 10,
-    })
+    crate::jobs::settings::runtime(name).unwrap_or(Duration::from_secs(10))
 }
 
 /// Stops the server side of a statement whose future is dropped.
