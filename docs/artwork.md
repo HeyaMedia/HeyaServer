@@ -48,7 +48,8 @@ Any signed-in account can read these public pictures. The server writes each sou
 `cleanup` removes an address that no answer has named for 30 days.
 
 A provider's picture comes from the provider list. A station logo or a podcast cover comes from any public HTTPS host, with the address checks of the [feed importer](listen.md#failure-modes).
-The server reads at most 12 MiB in five seconds. It can't resize SVG, so such a logo answers 404.
+The server reads at most 12 MiB in five seconds. It draws an SVG picture of at most 2 MiB at the requested width.
+A drawing can use no file, address or font, and only raster pictures written into it, up to 16 million pixels together.
 `POST /v1/radio` accepts one of these addresses as `image_url` and saves the source behind it.
 
 ## Local extras

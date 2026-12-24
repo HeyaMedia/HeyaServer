@@ -10,6 +10,7 @@ mod pictures;
 mod provider;
 mod sources;
 mod upload;
+mod vector;
 
 pub(in crate::http) use extras::extra_pictures;
 pub(in crate::http) use pictures::{
@@ -458,6 +459,9 @@ fn respond(
 }
 
 fn encode(input: &[u8], role: Role, width: u32) -> Option<Bytes> {
+    if vector::is_svg(input) {
+        return compress(vector::draw(input, width)?, role, width);
+    }
     let format = image::guess_format(input).ok()?;
     if !matches!(
         format,
@@ -480,7 +484,12 @@ fn encode(input: &[u8], role: Role, width: u32) -> Option<Bytes> {
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
         return None;
     }
-    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    compress(DynamicImage::from_decoder(decoder).ok()?, role, width)
+}
+
+/// Shrink a picture to the requested width and write it as WebP.
+fn compress(mut image: DynamicImage, role: Role, width: u32) -> Option<Bytes> {
+    let (w, h) = image.dimensions();
     let lossless = matches!(role, Role::Logo)
         || (image.has_alpha() && image.pixels().any(|(_, _, pixel)| pixel[3] < 255));
     if w > width {
