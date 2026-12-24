@@ -159,8 +159,19 @@ pub(super) fn same_artist(ours: &str, theirs: &[String], known: &[Vec<String>]) 
     let full = key(ours);
     let all = key(&theirs.join(" & "));
     let one = key(theirs.first().map_or("", String::as_str));
-    if full.is_empty() || all.is_empty() {
+    if ours.trim().is_empty() || theirs.iter().all(|name| name.trim().is_empty()) {
         return None;
+    }
+    // A name of symbols only, such as "¥$", folds to nothing. Only the same
+    // symbols name the same artist.
+    if full.is_empty() || all.is_empty() {
+        let exact = |name: &str| -> String {
+            name.nfkc()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        return Some(theirs.iter().any(|name| exact(name) == exact(ours)));
     }
     let lead = first(ours);
     let their_lead = first(theirs.first().map_or("", String::as_str));
@@ -173,4 +184,20 @@ pub(super) fn same_artist(ours: &str, theirs: &[String], known: &[Vec<String>]) 
                     && [&all, &one].iter().any(|k| names.contains(k))
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_artist;
+
+    #[test]
+    fn a_name_of_symbols_is_an_artist_of_its_own() {
+        let theirs = |name: &str| vec![name.to_owned()];
+        assert_eq!(same_artist("¥$", &theirs("GeL"), &[]), Some(false));
+        assert_eq!(same_artist("GeL", &theirs("¥$"), &[]), Some(false));
+        assert_eq!(same_artist("¥$", &theirs("!!!"), &[]), Some(false));
+        assert_eq!(same_artist("¥$", &theirs("¥$"), &[]), Some(true));
+        assert_eq!(same_artist("¥$", &[], &[]), None);
+        assert_eq!(same_artist("", &theirs("GeL"), &[]), None);
+    }
 }
