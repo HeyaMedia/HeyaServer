@@ -57,6 +57,10 @@ expect("no row of the database", "Stored" in beside, False)
 status, data, headers = ask(own)
 expect("as it is", (status, data, headers["Content-Type"]), (200, real, "application/x-subrip; charset=utf-8"))
 expect("not kept", (headers["Cache-Control"], headers["Referrer-Policy"]), ("private, no-store", "no-referrer"))
+status, data, headers = ask(own.replace(".srt", ".js"))
+events = json.loads(data)["TrackEvents"]
+expect("as a list of lines", (status, headers["Content-Type"], len(events), events[1]), (200, "application/json", 6,
+       {"Id": "2", "Text": "Line 2", "StartPositionTicks": 100_000_000, "EndPositionTicks": 150_000_000}))
 inner = info("vtt")[1][1:]
 expect("for an app that cannot look inside", {t["DeliveryMethod"] for t in inner}, {"External"})
 for track, line in zip(inner, (b"Line 6", b"Styled 6")):

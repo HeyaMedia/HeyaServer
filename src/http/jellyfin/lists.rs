@@ -954,8 +954,15 @@ pub(super) async fn one(
     .bind(caller.rights.account)
     .fetch_optional(&pool)
     .await?;
-    let (name, photo) = found.ok_or(Refusal::Missing)?;
-    json(&person(wanted, name, photo)?)
+    if let Some((name, photo)) = found {
+        return json(&person(wanted, name, photo)?);
+    }
+    // Some apps look up a version before they play it. They get its title, which
+    // is what every other request then names.
+    let (title, _) = super::media::version(&pool, &caller, wanted)
+        .await?
+        .ok_or(Refusal::Missing)?;
+    json(&item::one(&pool, &caller, title).await?)
 }
 
 /// Extras and trailers are not offered yet, so a title has none.

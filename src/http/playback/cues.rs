@@ -56,6 +56,14 @@ pub(super) async fn serve(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(cues)).into_response())
 }
 
+/// The lines of a WebVTT file without markup: start and end in milliseconds, text.
+pub(in crate::http) fn lines(bytes: &[u8]) -> Result<Vec<(u64, u64, String)>> {
+    let cues = parse(bytes)?.into_iter();
+    Ok(cues
+        .map(|cue| (cue.start_ms, cue.end_ms, cue.text))
+        .collect())
+}
+
 fn plain(text: &str) -> String {
     static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(

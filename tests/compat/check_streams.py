@@ -158,9 +158,14 @@ for name, id_, way, wanted in (
     expect(f"version as the title: {name}", code(id_, **way), wanted)
 expect("it is the same film", stream(source["Id"], token)[1] == real, True)
 expect("the title counts when it is one", stream(item, token, source=signed(session, strange))[1] == real, True)
-for path in ("/Items/{}", "/Items/{}/Download", "/Items/{}/Images/Primary", "/Items/{}/PlaybackInfo", "/MediaSegments/{}"):
+for path in (f"/Items/{source['Id']}", f"/Users/{first['User']['Id']}/Items/{source['Id']}"):
+    expect("a version is looked up as its title", json.loads(ask(path, token)[1]).get("Id"), item)
+    expect("not by another device", ask(path, second["AccessToken"])[0], 404)
+    expect("nor without a token", ask(path)[0], 401)
+for path in ("/Items/{}/Download", "/Items/{}/Images/Primary", "/Items/{}/PlaybackInfo", "/MediaSegments/{}"):
     expect(f"not for {path}", ask(path.format(source["Id"]), token)[0], 404)
-expect("nor to mark it", ask(f"/UserPlayedItems/{source['Id']}", token, method="POST")[0], 404)
+for path in ("UserPlayedItems", "UserFavoriteItems"):
+    expect("nor to mark it", ask(f"/{path}/{source['Id']}", token, method="POST")[0], 404)
 answers = {ask(f"/Videos/{title}/stream", MediaSourceId=id_)[:2] for title, id_ in (
     (other["Id"], source["Id"]), (item, signed(session, file, WEEK - 2)), (item, flipped), (source["Id"], source["Id"]))}
 expect("a refused ID never says why", len(answers), 1)
@@ -233,6 +238,7 @@ expect("a library that is taken away cuts it off", slowly(lambda: sql(BOX, take)
 expect("its ID opens nothing", code(item, source=source["Id"]), 404)
 expect("nor does a token", code(item, token=token), 404)
 expect("nor as the title", code(source["Id"], token=token), 404)
+expect("nor to look it up", ask(f"/Items/{source['Id']}", token)[0], 404)
 sql(BOX, f"INSERT INTO library_access(account_id,library_id) VALUES('{grant}')")
 expect("given again", code(item, source=source["Id"]), 206)
 
@@ -266,7 +272,9 @@ runs = json.loads(ask(f"/Items/{old}/PlaybackInfo", second["AccessToken"], {})[1
 expect("a new age limit cuts a film off", slowly(lambda: age(12), runs), True)
 expect("and refuses the next", (code(old, source=runs), code(old, token=second["AccessToken"]),
                              code(runs, token=second["AccessToken"])), (404, 404, 404))
+expect("nor to look it up", ask(f"/Items/{runs}", second["AccessToken"])[0], 404)
 age(None)
+expect("which opens again", ask(f"/Items/{runs}", second["AccessToken"])[0], 200)
 expect("until it is lifted", code(old, source=runs), 206)
 sql(BOX, "UPDATE accounts SET is_admin=false WHERE username='other'")
 

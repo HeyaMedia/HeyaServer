@@ -307,7 +307,7 @@ pub(super) async fn by_id(caller: Caller, Path(account): Path<String>) -> Answer
 
 /// Heya does not offer these to an app, or not yet. An administrator is an
 /// ordinary account here: no route changes the server.
-const NOT_ALLOWED: [&str; 20] = [
+const NOT_ALLOWED: [&str; 17] = [
     "IsAdministrator",
     "IsDisabled",
     "EnableCollectionManagement",
@@ -317,9 +317,6 @@ const NOT_ALLOWED: [&str; 20] = [
     "EnableSharedDeviceControl",
     "EnableLiveTvManagement",
     "EnableLiveTvAccess",
-    "EnableAudioPlaybackTranscoding",
-    "EnableVideoPlaybackTranscoding",
-    "EnablePlaybackRemuxing",
     "ForceRemoteSourceTranscoding",
     "EnableContentDeletion",
     "EnableContentDownloading",
@@ -349,6 +346,10 @@ fn policy(caller: &Caller) -> Value {
         "EnableRemoteAccess": true,
         "EnableMediaPlayback": true,
         "EnableAllDevices": true,
+        // Apps offer a choice of quality by these.
+        "EnableAudioPlaybackTranscoding": true,
+        "EnablePlaybackRemuxing": true,
+        "EnableVideoPlaybackTranscoding": caller.rights.limits.may_convert_video,
         "EnabledFolders": libraries,
         "InvalidLoginAttemptCount": 0,
         "LoginAttemptsBeforeLockout": -1,

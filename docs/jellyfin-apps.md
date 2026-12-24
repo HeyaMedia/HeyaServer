@@ -8,15 +8,26 @@ This is not ready. Heya does not let an administrator turn it on yet.
 - Sign in with the name and the password of the Heya account
 - Browse films, series and collections, and search
 - Play the original file, seek, and resume where another device stopped
-- Subtitles in the file and beside it
+- A stream that Heya converts while you watch, when the app cannot play the file or you choose a lower quality
+- Another audio track, and subtitles in the file and beside it
 - Mark as watched and as a favorite
 
-The app follows the rights of the account: its libraries, its age limit, its streams at once and downloads.
+The app follows the rights of the account: its libraries, its age limit, its quality, its streams at once and downloads.
+An account that may not convert video gets only the files that the app can play.
+
+## Converted streams
+
+Heya converts nothing in advance. It works only while the app reads the stream.
+
+- The app has to take HLS. Nearly all do.
+- A subtitle that is a picture, as on a Blu-ray, is drawn into the video.
+- The first text subtitle from inside a large file can take minutes, because Heya has to read the whole file.
+- A film that stays paused for four hours ends. Start it again to resume.
+- Devices with the same app and the same device name count as one device for the streams at once.
+  One sign-in has at most eight converted streams, or fewer when the account has a lower limit. The oldest ends.
 
 ## What does not work
 
-Jellyfin apps get the original file. An app that cannot play it shows an error.
-Heya does not make a smaller copy for these apps, so choosing another quality in the app has no effect.
 A film that lies in several files does not play to its end in these apps.
 Music, live TV, and watching together are missing.
 
@@ -25,6 +36,10 @@ Music, live TV, and watching together are missing.
 | App | Result |
 | --- | --- |
 | [jftui](https://github.com/Aanok/jftui) 0.7.7, for a terminal | Films and series: signing in, browsing, search, playing, seeking, a subtitle file, resuming, marks and the next episode work |
+| [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) 12.4, in Chrome | Films: signing in, the home page, playing a file as it is and a converted one, seeking, resuming, another audio track, both kinds of subtitle and a lower quality work. Pictures do not show |
 
-jftui never asks for another quality.
+Jellyfin Web asks for pictures without signing in, and Heya refuses that.
+After a change from a text subtitle to a picture subtitle, Jellyfin Web can show the old line once more.
 No app for a phone or a television was tried yet.
+Dolby Vision, and HEVC video that an app gets without conversion of the picture, were not tried with an app either.
+Text subtitles from inside a file were tried with a slow source, and not with a large film.

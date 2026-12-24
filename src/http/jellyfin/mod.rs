@@ -16,6 +16,7 @@ mod playback;
 mod profile;
 mod server;
 mod session;
+mod speed;
 mod stream;
 mod subtitles;
 
@@ -103,6 +104,7 @@ fn routes() -> Router<PgPool> {
     Router::new()
         .route("/system/info/public", get(server::public_info))
         .route("/system/info", get(server::info))
+        .route("/system/endpoint", get(server::endpoint))
         .route("/system/ping", get(server::ping).post(server::ping))
         .route("/branding/configuration", get(server::branding))
         .route("/quickconnect/enabled", get(server::quick_connect))
@@ -131,10 +133,12 @@ fn routes() -> Router<PgPool> {
         .route("/items/{item}/localtrailers", get(lists::no_extras))
         .route("/items/{item}/specialfeatures", get(lists::no_extras))
         .route("/items/{item}/intros", get(lists::no_intros))
+        .route("/users/{user}/items/{item}/intros", get(lists::no_intros))
         .route(
             "/items/{item}/playbackinfo",
             get(playback::info).post(playback::info),
         )
+        .route("/playback/bitratetest", get(speed::read))
         .route("/items/{item}/download", get(stream::download))
         .route("/videos/{item}/additionalparts", get(lists::further_parts))
         .route("/videos/activeencodings", delete(conversion::stopped))

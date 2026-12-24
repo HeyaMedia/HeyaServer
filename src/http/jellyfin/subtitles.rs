@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use super::{
@@ -108,6 +108,20 @@ pub(super) fn place(title: uuid::Uuid, source: &mut MediaSource, profile: &Value
     }
 }
 
+/// Jellyfin's own form of a subtitle.
+fn lines(vtt: &[u8]) -> Answer<axum::body::Bytes> {
+    let ticks = |ms: u64| ms.saturating_mul(10_000);
+    let events: Vec<Value> = playback::subtitle_lines(vtt)?
+        .into_iter()
+        .enumerate()
+        .map(|(n, (start, end, text))| {
+            json!({"Id": (n + 1).to_string(), "Text": text,
+                "StartPositionTicks": ticks(start), "EndPositionTicks": ticks(end)})
+        })
+        .collect();
+    Ok(json!({"TrackEvents": events}).to_string().into())
+}
+
 /// `.../subtitles/{index}/stream.{format}`, with or without a start in between.
 pub(super) async fn read(
     opened: Opened,
@@ -126,6 +140,8 @@ pub(super) async fn read(
         Some("srt" | "subrip") => "srt",
         Some("ass" | "ssa") => "ass",
         Some("vtt" | "webvtt") => "vtt",
+        // The web app asks for this in place of any other.
+        Some("js" | "json") => "json",
         _ => return Err(Refusal::Unsupported),
     };
     let mut found = sources(&pool, &opened.caller, &[opened.title]).await?;
@@ -139,7 +155,7 @@ pub(super) async fn read(
         .subtitles()
         .find(|stream| stream.index == index)
         .ok_or(Refusal::Missing)?;
-    let vtt = wanted == "vtt";
+    let vtt = matches!(wanted, "vtt" | "json");
     let own = own_format(stream.codec.as_deref());
     let bytes: axum::body::Bytes = match (stream.stored, stream.probed) {
         (Some(stored), _) if vtt || own == Some(wanted) => {
@@ -154,7 +170,12 @@ pub(super) async fn read(
         }
         _ => return Err(Refusal::Unsupported),
     };
+    let bytes = match wanted {
+        "json" => lines(&bytes)?,
+        _ => bytes,
+    };
     let kind = match wanted {
+        "json" => "application/json",
         "srt" => "application/x-subrip; charset=utf-8",
         "ass" => "text/x-ssa; charset=utf-8",
         _ => "text/vtt; charset=utf-8",
@@ -175,7 +196,6 @@ pub(super) async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn an_app_gets_a_format_that_it_reads() {

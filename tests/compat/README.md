@@ -14,7 +14,8 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_marks.py` | Checks watched marks, saved titles, reports of players and the answer before playing |
 | `check_age.py` | Checks that a title above the age limit stays hidden in every route, also through its files and people |
 | `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |
-| `check_subtitles.py` | Checks the subtitle files beside a film |
+| `check_subtitles.py` | Checks the subtitles beside a film and the text tracks inside it |
+| `check_convert.py` | Checks the streams that Heya converts for an app: quality, tracks, limits, and what ends them |
 | `check_music.py` | Checks the Subsonic API in XML and JSON: sign-in, lists, playing, marks, playlists, lyrics and rights |
 | `check_web.py` | Checks that Heya's own pages and the apps' addresses do not get in each other's way |
 | `record.py` | Runs a separate Heya server for a client in the home network and records it |
@@ -29,6 +30,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 To check another server, set `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` and run `compare.py` alone.
 
 Run each `check_*.py` in the same way.
+`check_convert.py` needs a library of its own: `python3 samples.py /tmp/conversion --conversion`.
 `check_web.py` also needs the folder of a built web client in `HEYA_TEST_WEB`.
 `check_music.py` compares each answer with the OpenSubsonic description when `HEYA_OPENSUBSONIC` names its `openapi` folder.
 

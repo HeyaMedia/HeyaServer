@@ -47,6 +47,12 @@ pub(super) async fn public_info(headers: HeaderMap) -> Answer<Json<Value>> {
     })))
 }
 
+/// Heya does not judge where an app is, because a proxy hides it. An app that is
+/// not told that it is near measures its connection and chooses by that.
+pub(super) async fn endpoint(_: Caller) -> Json<Value> {
+    Json(json!({"IsLocal": false, "IsInNetwork": false}))
+}
+
 /// The folders of the server are not shown to an app.
 pub(super) async fn info(_: Caller, headers: HeaderMap) -> Answer<Json<Value>> {
     let Json(mut info) = public_info(headers).await?;

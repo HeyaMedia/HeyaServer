@@ -898,6 +898,9 @@ pub(super) async fn subtitle_file(
     tracks::stored(pool, account, file, track, as_vtt).await
 }
 
+/// The lines of such a file, for an app that draws them itself.
+pub(in crate::http) use cues::lines as subtitle_lines;
+
 /// The same for a text track inside the file, which FFprobe gave this number.
 /// Always WebVTT.
 pub(in crate::http) async fn embedded_subtitle(
