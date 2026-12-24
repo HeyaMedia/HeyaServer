@@ -18,7 +18,8 @@ use super::{
 
 const NEGATIVE_TTL: Duration = Duration::from_secs(600);
 const MAX_NEGATIVE: usize = 4096;
-const DEFAULT_BYTES: u64 = 1 << 30;
+/// Room for the sizes made ahead of a library of 80,000 albums.
+const DEFAULT_BYTES: u64 = 8 << 30;
 // Change this with the output format or encoder so stored sizes are regenerated.
 const ENCODER: &str = "webp-q82-alpha-lossless-v2";
 const MARKER: &str = ".sizes";

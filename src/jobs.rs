@@ -60,7 +60,8 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         .queue("library_processing", QueueConfig::new(2))
         .queue("audio_preparation", QueueConfig::new(1))
         .queue("video_preparation", QueueConfig::new(1))
-        .queue("artwork", QueueConfig::new(4))
+        // Previews made ahead never compete with each other.
+        .queue("artwork", QueueConfig::new(1))
         .queue("maintenance", QueueConfig::new(1))
         .job_timeout(Duration::from_secs(30))
         .maintenance(MaintenanceConfig::default().with_rescue_after(Duration::from_secs(120)))

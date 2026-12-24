@@ -76,6 +76,33 @@ use crate::http::{
 };
 
 const MAX_SOURCE_BYTES: usize = 20_000_000;
+/// When a client last asked for a picture, so that someone is browsing.
+static ASKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+const BROWSING: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn note_browsing() {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+/// Whether someone plays or browses now. Previews made ahead wait for that.
+/// Browsing is only seen by the process that serves it.
+pub(crate) async fn in_use(pool: &PgPool) -> sqlx::Result<bool> {
+    let browsing = ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < BROWSING);
+    if browsing {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM playback_sessions
+         WHERE expires_at>clock_timestamp()
+           AND last_read_at>clock_timestamp()-interval '2 minutes')",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 const WIDTHS: [u32; 9] = [96, 160, 240, 320, 480, 640, 960, 1280, 1920];
 static RESIZERS: LazyLock<Semaphore> = LazyLock::new(|| {
     Semaphore::new((std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1))
@@ -295,6 +322,7 @@ async fn preview(
     Query(query): Query<ItemQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    note_browsing();
     let width = snap(query.w.unwrap_or_else(|| role.default_width()));
     let item = sources::Item::get(&pool, id, session.user)
         .await?

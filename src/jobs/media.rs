@@ -71,6 +71,9 @@ macro_rules! worker {
                 {
                     return Ok(WorkOutcome::Snooze(wait));
                 }
+                if Task::$task == Task::Artwork && http::in_use(&self.0).await? {
+                    return Ok(WorkOutcome::Snooze(Duration::from_secs(60)));
+                }
                 let target = &job.args.target;
                 let outcome = tokio::select! {
                     _ = ctx.cancellation_token().cancelled() => return Err(crate::library::interrupted()),

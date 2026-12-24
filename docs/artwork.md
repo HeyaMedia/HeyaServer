@@ -119,9 +119,9 @@ Each `cleanup` run walks the tree for at most four seconds. The next run continu
 
 ### Background preparation
 
-The worker prepares common sizes for new artwork and older library items. It checks up to 32 outstanding jobs and runs four artwork jobs at a time. While the initial library walk is active, it reserves at least a third of each batch for older items. Recent changes can use the other slots even during a large import. Episode stills become eligible as soon as the season supplies an image.
+The worker prepares common sizes for new artwork and older library items: posters at 320, covers at 480, portraits at 320, backdrops at 1280, logos at 640 and stills at 640. It checks up to 32 outstanding jobs and runs one artwork job at a time. It waits while someone plays, or asked for a picture in the last minute. While the initial library walk is active, it reserves at least a third of each batch for older items. Recent changes can use the other slots even during a large import. Episode stills become eligible as soon as the season supplies an image.
 
-The worker saves its library position and change timestamp in `artwork/.warm-cursor` after River accepts the jobs. A restart resumes both walks. A paused artwork queue keeps its position. River skips versions it already knows about. The worker retries a failed provider image after 11 minutes, up to three attempts in total. A missing optional image needs no retry.
+The worker saves its library position and change timestamp in `artwork/.warm-cursor` after River accepts the jobs. A restart resumes both walks. A paused artwork queue keeps its position. River skips versions it already knows about. To prepare the whole library again, such as after raising the size limit, delete `artwork/.warm-cursor`. The worker retries a failed provider image after 11 minutes, up to three attempts in total. A missing optional image needs no retry.
 
 Browsing can still request any size while the queue is busy or paused. When the size limit evicts a preview, the next request can regenerate it from the stored original.
 
@@ -145,7 +145,7 @@ Supported widths are 96, 160, 240, 320, 480, 640, 960, 1280, and 1920 pixels.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `HEYA_DATA_DIR` | `.data` in the working directory | Stores artwork in its `artwork` folder. |
-| `HEYA_ARTWORK_CACHE_BYTES` | `1073741824` | Limits the total size of all `sizes` folders. The server deletes the least recently used sizes first. Originals do not count toward this limit. Set `0` to store no sizes. |
+| `HEYA_ARTWORK_CACHE_BYTES` | `8589934592` | Limits the total size of all `sizes` folders. The server deletes the least recently used sizes first. Originals do not count toward this limit. Set `0` to store no sizes. |
 
 Each server process counts the stored sizes in the background after its first artwork request. Eviction starts when that count is complete. A change of the output format or encoder deletes the stored sizes during that count.
 
