@@ -117,6 +117,7 @@ pub(crate) fn reason_text(code: &str) -> &'static str {
         "invalid_sidecar" => "A sidecar file could not be read.",
         "unmatched_air_date" => "No episode of the series has this air date.",
         "embedded_title_conflict" => "The files of this item carry different titles.",
+        "no_edition_fits" => "No edition of this album has songs of these lengths.",
         "needs_review" | "needs_selection" => {
             "Several records could fit, or the only one is not certain. Pick one."
         }

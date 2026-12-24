@@ -344,7 +344,7 @@ fn base(name: &str) -> String {
 }
 
 /// A title to compare without "(feat. …)" and "(Original Mix)".
-fn unguested(title: &str) -> String {
+pub(super) fn unguested(title: &str) -> String {
     let bare = super::evidence::bare_song(title);
     plain(bare.as_ref().map_or(title, |(title, _)| title))
 }
@@ -709,7 +709,7 @@ async fn listed(client: &Client, id: Uuid, relation: &str) -> anyhow::Result<Opt
 }
 
 // "Original mix" names the song itself. Other mixes are other recordings.
-fn plain(value: &str) -> String {
+pub(super) fn plain(value: &str) -> String {
     let mut text = fold(value);
     for same in ["(original mix)", "[original mix]", " - original mix"] {
         text = text.replace(same, "");

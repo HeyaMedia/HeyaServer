@@ -1,0 +1,451 @@
+//! Which edition of its record the files of a matched album are. The songs of
+//! every saved edition are compared with the files by title and length, and the
+//! result is kept in `album_editions`. A store or single release that is not
+//! the files' is exchanged for the one that is, and the songs follow. A release
+//! group stays bound, its edition is only noted.
+//!
+//! Only albums that are queued for the job in `background_checks` are looked at.
+
+use super::{
+    checks, documents, evidence, hierarchy, snapshots,
+    storefront::{plain, unguested},
+    work::Job,
+};
+use anyhow::Result;
+use futures_util::future::join_all;
+use heya_metadata_client::{
+    Client, Uuid,
+    api::{Detail, Edition, ReleaseEdition},
+};
+use sqlx::{PgPool, postgres::PgAdvisoryLock};
+use std::{
+    cmp::Reverse,
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+const JOB: &str = "album_edition:1";
+const PAUSE: Duration = Duration::from_secs(60);
+const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Albums judged side by side, and how long one round starts new ones.
+const ALBUMS: usize = 8;
+const BUDGET: Duration = Duration::from_secs(30);
+
+pub(super) async fn run(pool: &PgPool, client: &Client) {
+    loop {
+        match pass(pool, client).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "could not compare album editions"),
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+}
+
+/// One of our songs.
+#[derive(sqlx::FromRow)]
+struct Song {
+    id: Uuid,
+    title: String,
+    duration_ms: Option<i64>,
+    disc: Option<i32>,
+    position: Option<i32>,
+}
+
+/// How well one edition is the files.
+#[derive(Clone, Copy, Default)]
+struct Score {
+    /// Our songs on it at their length.
+    fitting: usize,
+    /// Its songs that we do not have.
+    lacking: usize,
+    /// Songs on the same disc and position.
+    placed: usize,
+    /// Sum of the length differences in milliseconds.
+    off: i64,
+}
+
+impl Score {
+    fn rank(&self) -> (Reverse<usize>, usize, Reverse<usize>, i64) {
+        (
+            Reverse(self.fitting),
+            self.lacking,
+            Reverse(self.placed),
+            self.off,
+        )
+    }
+}
+
+fn same_title(ours: &str, theirs: &str) -> bool {
+    plain(ours) == plain(theirs) || unguested(ours) == unguested(theirs)
+}
+
+/// A song fits at its length within three seconds or 2%, whichever is more.
+fn fits(ours: i64, theirs: i64) -> bool {
+    (ours - theirs).abs() <= (ours / 50).max(3_000)
+}
+
+/// Pair our songs with those of an edition, each used once, the closest first.
+fn score(ours: &[Song], edition: &ReleaseEdition) -> Score {
+    let mut pairs = Vec::new();
+    for (i, song) in ours.iter().enumerate() {
+        let Some(length) = song.duration_ms else {
+            continue;
+        };
+        for (j, theirs) in edition.songs.iter().enumerate() {
+            let Some(other) = theirs.duration_ms else {
+                continue;
+            };
+            if fits(length, other) && same_title(&song.title, &theirs.title) {
+                let placed = song.position == i32::try_from(theirs.position).ok()
+                    && song.disc.unwrap_or(1) == i32::try_from(theirs.disc).unwrap_or(1);
+                pairs.push((!placed, (length - other).abs(), i, j));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let (mut mine, mut used) = (HashSet::new(), HashSet::new());
+    let mut score = Score::default();
+    for (unplaced, off, i, j) in pairs {
+        if !mine.contains(&i) && !used.contains(&j) {
+            mine.insert(i);
+            used.insert(j);
+            score.fitting += 1;
+            score.placed += usize::from(!unplaced);
+            score.off += off;
+        }
+    }
+    score.lacking = edition.songs.len().saturating_sub(score.fitting);
+    score
+}
+
+/// What the files' tags say of their edition.
+struct Tags(Vec<(String, String)>);
+
+impl Tags {
+    fn any(&self, keys: &[&str], value: Option<&str>) -> bool {
+        value.is_some_and(|value| {
+            self.0
+                .iter()
+                .any(|(k, v)| keys.contains(&k.as_str()) && v.trim().eq_ignore_ascii_case(value))
+        })
+    }
+
+    /// How many facts of the edition the tags repeat.
+    fn backing(&self, edition: &ReleaseEdition) -> usize {
+        let id = edition.id.to_string();
+        let year = edition.date.as_deref().and_then(|d| d.get(..4));
+        [
+            self.any(&["musicbrainz_release"], Some(&id)),
+            self.any(&["probe_music_tag_barcode"], edition.barcode.as_deref()),
+            self.any(
+                &["probe_music_tag_catalognumber"],
+                edition.catalog_number.as_deref(),
+            ),
+            self.any(&["probe_music_tag_label"], edition.label.as_deref()),
+            self.any(
+                &["probe_music_tag_releasecountry"],
+                edition.country.as_deref(),
+            ),
+            year.is_some_and(|year| {
+                self.0
+                    .iter()
+                    .any(|(k, v)| k.ends_with("_date") && v.get(..4) == Some(year))
+            }),
+            self.any(&["probe_music_tag_media"], edition.media.as_deref()),
+        ]
+        .into_iter()
+        .filter(|backed| *backed)
+        .count()
+    }
+}
+
+/// The result for one album.
+struct Verdict<'a> {
+    state: &'static str,
+    best: Option<(&'a ReleaseEdition, Score)>,
+    tied: bool,
+}
+
+/// Choose among the editions. `present` is the one that is bound or was chosen
+/// before, `tagged` the release that the tags name.
+fn judge<'a>(
+    ours: &[Song],
+    editions: &'a [ReleaseEdition],
+    present: Option<Uuid>,
+    tagged: Option<Uuid>,
+    tags: &Tags,
+) -> Verdict<'a> {
+    let mut ranked: Vec<_> = editions
+        .iter()
+        .filter(|e| e.songs.iter().any(|s| s.duration_ms.is_some()))
+        .map(|e| (e, score(ours, e)))
+        .collect();
+    if ranked.is_empty() {
+        return Verdict {
+            state: "unjudged",
+            best: None,
+            tied: false,
+        };
+    }
+    ranked.sort_by_cached_key(|(e, s)| {
+        (
+            s.rank(),
+            Reverse(tags.backing(e)),
+            Some(e.id) != present,
+            e.status.as_deref() != Some("Official"),
+            e.date.clone().unwrap_or_else(|| "9999".into()),
+            e.id,
+        )
+    });
+    let (top, best) = (ranked[0].0, ranked[0].1);
+    let tied = ranked
+        .get(1)
+        .is_some_and(|(e, s)| s.rank() == best.rank() && tags.backing(e) == tags.backing(top));
+    // The edition that the tags name stays when it holds all our songs.
+    let chosen = ranked
+        .iter()
+        .find(|(e, s)| Some(e.id) == tagged && s.fitting == ours.len())
+        .copied()
+        .unwrap_or((top, best));
+    let fitting = chosen.1.fitting;
+    let state = if fitting == ours.len() {
+        "all"
+    } else if fitting >= 3 && fitting * 5 >= ours.len() * 4 {
+        "most"
+    } else if fitting * 2 < ours.len() {
+        "none_fits"
+    } else {
+        "some"
+    };
+    Verdict {
+        state,
+        best: Some(chosen),
+        tied,
+    }
+}
+
+/// Whether the recordings that our songs are matched to have the lengths of the
+/// files. Then the bound release needs no other edition.
+async fn songs_fit(pool: &PgPool, ours: &[Song]) -> Result<bool> {
+    let ids: Vec<Uuid> = ours.iter().map(|song| song.id).collect();
+    let documents_of: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT entity_id,document_key FROM entity_metadata
+         WHERE entity_id=ANY($1) AND match_state='ready' AND document_key IS NOT NULL",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    if documents_of.len() != ours.len() {
+        return Ok(false);
+    }
+    for (id, key) in documents_of {
+        let edition: Edition = serde_json::from_value(documents::document(&key).await?)?;
+        let Detail::Recording(recording) = &edition.record.detail else {
+            return Ok(false);
+        };
+        let file = ours.iter().find(|s| s.id == id).and_then(|s| s.duration_ms);
+        if !file
+            .zip(recording.duration_ms)
+            .is_some_and(|(a, b)| fits(a, b))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What is stored for an album.
+#[derive(Default)]
+struct Row<'a> {
+    state: &'a str,
+    record: Option<&'a ReleaseEdition>,
+    record_id: Option<Uuid>,
+    songs: usize,
+    fitting: usize,
+    tied: bool,
+}
+
+async fn store(pool: &PgPool, album: Uuid, version: &str, row: Row<'_>) -> sqlx::Result<()> {
+    let count = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+    sqlx::query(
+        "INSERT INTO album_editions(album_id,record_id,record_title,deezer,apple,barcode,
+             songs,fitting,record_songs,tied,state,files_version)
+         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12
+         WHERE EXISTS (SELECT FROM music_albums WHERE id=$1)
+         ON CONFLICT(album_id) DO UPDATE SET record_id=excluded.record_id,
+             record_title=excluded.record_title,deezer=excluded.deezer,apple=excluded.apple,
+             barcode=excluded.barcode,songs=excluded.songs,fitting=excluded.fitting,
+             record_songs=excluded.record_songs,tied=excluded.tied,state=excluded.state,
+             files_version=excluded.files_version,checked_at=now()
+         WHERE album_editions.state<>'kept'",
+    )
+    .bind(album)
+    .bind(row.record.map(|e| e.id).or(row.record_id))
+    .bind(row.record.map(|e| e.title.as_str()))
+    .bind(row.record.and_then(|e| e.deezer.as_deref()))
+    .bind(row.record.and_then(|e| e.apple.as_deref()))
+    .bind(row.record.and_then(|e| e.barcode.as_deref()))
+    .bind(count(row.songs))
+    .bind(count(row.fitting))
+    .bind(row.record.map(|e| count(e.songs.len())))
+    .bind(row.tied)
+    .bind(row.state)
+    .bind(version)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Bind the album to another release, the way a first match does.
+async fn rebind(pool: &PgPool, client: &Client, job: &Job, target: Uuid) -> Result<bool> {
+    let Some(mut wanted) =
+        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
+    else {
+        return Ok(false);
+    };
+    // The files chose the release, so no tagged ID is a claim.
+    wanted.ids.clear();
+    let mut cache = hierarchy::EditionCache::default();
+    snapshots::initial(pool, client, job, target, &wanted, &mut cache).await?;
+    let now: Option<Uuid> =
+        sqlx::query_scalar("SELECT provider_entity_key FROM entity_metadata WHERE entity_id=$1")
+            .bind(job.id)
+            .fetch_one(pool)
+            .await?;
+    Ok(now == Some(target))
+}
+
+async fn check(pool: &PgPool, client: &Client, album: Uuid) -> Result<()> {
+    let job = match Job::find(pool, album).await {
+        Ok(job) => job,
+        Err(sqlx::Error::RowNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    // What a person chose or edited stays.
+    if job.match_state != "ready" || job.review_choice_key.is_some() {
+        return Ok(());
+    }
+    let (Some(bound), Some(key)) = (job.provider, job.document_key.as_deref()) else {
+        return Ok(());
+    };
+    let edited: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entity_overrides o JOIN entities e ON e.id=o.entity_id
+             WHERE e.id=$1 OR e.parent_id=$1)
+           OR EXISTS (SELECT FROM album_editions WHERE album_id=$1 AND state='kept')",
+    )
+    .bind(album)
+    .fetch_one(pool)
+    .await?;
+    if edited {
+        return Ok(());
+    }
+    let ours: Vec<Song> = sqlx::query_as(
+        "SELECT e.id,e.title,e.duration_ms::bigint AS duration_ms,
+                t.disc_number::int4 AS disc,t.track_number::int4 AS position
+         FROM entities e LEFT JOIN music_tracks t ON t.id=e.id
+         WHERE e.parent_id=$1 AND e.kind='track' AND e.available ORDER BY e.id",
+    )
+    .bind(album)
+    .fetch_all(pool)
+    .await?;
+    // Without the lengths of the files there is nothing to compare.
+    if ours.is_empty() || ours.iter().any(|s| s.duration_ms.is_none_or(|ms| ms <= 0)) {
+        return Ok(());
+    }
+    let version = format!(
+        "{:x}",
+        checks::stamp((
+            bound,
+            ours.iter()
+                .map(|s| (s.id, s.duration_ms))
+                .collect::<Vec<_>>()
+        ))
+    );
+    let record: Edition = serde_json::from_value(documents::document(key).await?)?;
+    let group = matches!(record.record.detail, Detail::ReleaseGroup(_));
+    let tags = Tags(
+        sqlx::query_as(
+            "SELECT key,value FROM entities_details
+             WHERE entity_id=$1 AND ordinal<$2 AND (key='musicbrainz_release'
+                 OR key IN ('probe_music_tag_barcode','probe_music_tag_catalognumber',
+                     'probe_music_tag_label','probe_music_tag_releasecountry',
+                     'probe_music_tag_media','probe_music_tag_date','probe_format_tag_date'))",
+        )
+        .bind(album)
+        .bind(super::NFO_ORDINAL)
+        .fetch_all(pool)
+        .await?,
+    );
+    let tagged = tags
+        .0
+        .iter()
+        .filter(|(k, v)| k == "musicbrainz_release" && evidence::tag_mbid(v).is_some())
+        .find_map(|(_, v)| v.trim().parse::<Uuid>().ok());
+    // A group with no edition known needs the list in any case.
+    if (!group || tagged.is_some()) && songs_fit(pool, &ours).await? {
+        let row = Row {
+            state: "all",
+            record_id: if group { tagged } else { Some(bound) },
+            songs: ours.len(),
+            fitting: ours.len(),
+            ..Default::default()
+        };
+        return Ok(store(pool, album, &version, row).await?);
+    }
+    let found = client.editions(bound, ours.len()).await?;
+    let present = if group { tagged } else { Some(bound) };
+    let verdict = judge(&ours, &found.editions, present, tagged, &tags);
+    let row = Row {
+        state: verdict.state,
+        record: verdict.best.map(|(e, _)| e),
+        record_id: present,
+        songs: ours.len(),
+        fitting: verdict.best.map_or(0, |(_, s)| s.fitting),
+        tied: verdict.tied,
+    };
+    store(pool, album, &version, row).await?;
+    if let Some((edition, _)) = verdict.best
+        && !group
+        && matches!(verdict.state, "all" | "most")
+        && edition.id != bound
+    {
+        let bound_again = rebind(pool, client, &job, edition.id).await?;
+        tracing::info!(%album, from=%bound, to=%edition.id, bound_again,
+            title=%edition.title, "another edition is the files");
+    }
+    Ok(())
+}
+
+/// Judge the albums that are due. True when there are more.
+async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
+    let lock = PgAdvisoryLock::new("heya:metadata:album-editions");
+    let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
+        return Ok(false);
+    };
+    let due: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now()
+         ORDER BY due_at,entity_id LIMIT 200",
+    )
+    .bind(JOB)
+    .fetch_all(pool)
+    .await?;
+    let until = Instant::now() + BUDGET;
+    for together in due.chunks(ALBUMS) {
+        if Instant::now() > until {
+            return Ok(true);
+        }
+        let checked = join_all(together.iter().map(|id| check(pool, client, *id))).await;
+        for (album, result) in together.iter().zip(checked) {
+            let wait = match result {
+                Ok(()) => AGE,
+                Err(error) => {
+                    tracing::warn!(%error, %album, "could not compare an album's editions");
+                    Duration::from_secs(60 * 60)
+                }
+            };
+            checks::save(pool, JOB, &[(*album, String::new())], wait).await?;
+        }
+    }
+    Ok(!due.is_empty())
+}

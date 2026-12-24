@@ -245,6 +245,17 @@ impl Client {
         )
         .await
     }
+    /// The saved editions of the album behind a release or release group, for
+    /// an album with this many songs.
+    pub async fn editions(&self, id: Uuid, songs: usize) -> Result<ReleaseEditions> {
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("catalog/{id}/editions")))
+                .query(&[("songs", songs)]),
+        )
+        .await
+    }
     pub async fn discover(&self, query: &Discovery) -> Result<Submission> {
         submit(self, self.http.post(self.url("discoveries")).json(query)).await
     }

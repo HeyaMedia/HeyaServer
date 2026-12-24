@@ -520,6 +520,60 @@ pub struct LinkPage {
     pub next: Option<i64>,
 }
 
+/// One song of an edition, where it is on the record.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct EditionSong {
+    pub title: String,
+    pub disc: u32,
+    pub position: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+}
+
+/// One saved edition of an album.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ReleaseEdition {
+    /// The record ID. MusicBrainz releases keep their MusicBrainz ID.
+    pub id: Uuid,
+    /// The release group, for an edition that belongs to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Uuid>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// Release status, such as "Official".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Medium of the first disc, such as "CD".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deezer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple: Option<String>,
+    pub songs: Vec<EditionSong>,
+}
+
+/// The saved editions of the album behind a release or release group.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ReleaseEditions {
+    pub editions: Vec<ReleaseEdition>,
+    /// Whether more editions are saved than this answer holds.
+    #[serde(default)]
+    pub more: bool,
+}
+
+/// How many editions one answer holds.
+pub const EDITIONS: usize = 60;
+
 /// Official videos of an artist.
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct ArtistVideos {

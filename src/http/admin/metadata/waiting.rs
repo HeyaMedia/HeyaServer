@@ -105,8 +105,38 @@ fn artist(facts: &Facts, title: &str) -> Option<String> {
     })
 }
 
+/// Say which edition comes closest to a matched album that fits none.
+async fn editions(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()> {
+    let ids: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| row.reason == "no_edition_fits")
+        .map(|row| row.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let found: Vec<(Uuid, Option<String>, i32, i32)> = sqlx::query_as(
+        "SELECT album_id,record_title,fitting,songs FROM album_editions WHERE album_id=ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let Some((_, title, fitting, songs)) = found.iter().find(|(id, ..)| *id == row.id) else {
+            continue;
+        };
+        row.reason_text = "No edition of this album has songs of these lengths.".to_owned();
+        if let Some(title) = title {
+            row.reason_text +=
+                &format!(" The closest is “{title}”, {fitting} of {songs} songs fit.");
+        }
+    }
+    Ok(())
+}
+
 /// Replace the general reason of these rows where the stored facts say more.
 pub(super) async fn explain(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()> {
+    editions(pool, rows).await?;
     let ids: Vec<Uuid> = rows
         .iter()
         .filter(|row| matches!(row.state.as_deref(), Some("needs_selection" | "no_match")))

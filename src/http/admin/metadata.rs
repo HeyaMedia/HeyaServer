@@ -305,6 +305,9 @@ const REVIEW_QUEUE: &str = r#",
                q.state IS NOT NULL AS has_lookup,
                q.entity_id IS NOT NULL AND q.state IN ('queued', 'pending') AS replacing,
                coalesce(q.season_order = 'absolute', false) AS absolute_order,
+               -- Matched, but no edition of the record has songs of the files' lengths.
+               q.state = 'ready' AND q.review_choice_key IS NULL AND EXISTS (SELECT FROM album_editions x
+                   WHERE x.album_id = q.id AND x.state = 'none_fits') AS no_edition,
                CASE WHEN q.state = 'ready' THEN q.last_error END AS refresh_error,
                CASE WHEN q.state IS DISTINCT FROM 'ready' THEN q.last_error END AS error_code,
                coalesce(f.issue, CASE WHEN q.part_conflict THEN 'embedded_title_conflict' END) AS issue,
@@ -325,6 +328,7 @@ const REVIEW_QUEUE: &str = r#",
             -- Hash a row only when there is a dismissal to compare.
             WHEN CASE WHEN r.dismissed_fingerprint IS NOT NULL
                 THEN r.dismissed_fingerprint = r.fingerprint END THEN 'rejected'
+            WHEN r.no_edition THEN 'pending'
             WHEN r.issue IS NOT NULL OR r.state IN ('needs_selection', 'queued', 'pending') THEN 'pending'
             WHEN NOT r.enabled AND r.state IS DISTINCT FROM 'ready' THEN 'blocked'
             WHEN NOT r.has_lookup OR r.error_code = 'parent_required' THEN 'blocked'
@@ -348,6 +352,7 @@ const REVIEW_OPEN: &str = r#",
         WHERE f.library_id = $1 AND f.status <> 'missing'
           AND f.last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
         UNION SELECT unnest($4::uuid[])
+        UNION SELECT album_id FROM album_editions WHERE state = 'none_fits'
     ), selected AS (
         SELECT q.*, q.id = ANY($4::uuid[]) AS part_conflict FROM catalog q
         WHERE $3::text IS NULL AND q.id IN (SELECT id FROM open)
@@ -503,7 +508,8 @@ async fn review_page(
         SELECT q.id, q.title, q.kind, q.year, q.status, q.review_group, q.state, q.enabled, q.has_lookup, q.version,
                nullif(concat_ws(' · ', g.title, p.title), '') AS context,
                q.entity_id, q.absolute_order, q.number, q.local_title,
-               coalesce(q.issue, CASE WHEN q.replacing THEN 'replacement_pending'
+               coalesce(q.issue, CASE WHEN q.no_edition THEN 'no_edition_fits'
+                   WHEN q.replacing THEN 'replacement_pending'
                    WHEN NOT q.enabled AND q.state IS DISTINCT FROM 'ready' THEN 'enrichment_disabled'
                    WHEN NOT q.has_lookup AND p.id IS NOT NULL AND pm.match_state IS DISTINCT FROM 'ready' THEN 'parent_unmatched'
                    WHEN NOT q.has_lookup THEN 'missing_lookup_evidence' END,
@@ -644,6 +650,16 @@ async fn decide(
         Absolute => "metadata.absolute_order",
     };
     match input.action {
+        // An album that fits no edition keeps the record that it has.
+        Reject
+            if sqlx::query(
+                "UPDATE album_editions SET state='kept' WHERE album_id=$1 AND state='none_fits'",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                != 0 => {}
         Reject => {
             sqlx::query(
                 "INSERT INTO entity_metadata (entity_id, match_state, dismissed_fingerprint)
