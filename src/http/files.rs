@@ -276,8 +276,10 @@ pub(super) async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File
     };
     opened.map_err(|error| match error {
         volume::Error::Outside => hidden(),
-        volume::Error::Unreachable(_) => ApiError::unavailable(error),
-        _ => ApiError::new(StatusCode::CONFLICT, "rescan_required"),
+        volume::Error::Unreachable(_) | volume::Error::Io(_) => ApiError::unavailable(error),
+        volume::Error::NotFound(_) | volume::Error::Changed => {
+            ApiError::new(StatusCode::CONFLICT, "rescan_required")
+        }
     })
 }
 
@@ -317,7 +319,10 @@ pub(super) async fn artwork(
         return Err(hidden());
     }
     let mut magic = [0; 12];
-    reader.read_exact(&mut magic).await.map_err(|_| hidden())?;
+    reader
+        .read_exact(&mut magic)
+        .await
+        .map_err(ApiError::unavailable)?;
     let mime = if magic.starts_with(&[0xff, 0xd8, 0xff]) {
         "image/jpeg"
     } else if magic.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -329,7 +334,7 @@ pub(super) async fn artwork(
     } else {
         return Err(hidden());
     };
-    reader.rewind().await.map_err(|_| hidden())?;
+    reader.rewind().await.map_err(ApiError::unavailable)?;
     Response::builder()
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, len)
@@ -478,10 +483,11 @@ pub(super) async fn send(
             )
                 .into_response());
         };
+        // The file was the scanned one when it was opened, so this is the storage.
         handle
             .seek(std::io::SeekFrom::Start(start))
             .await
-            .map_err(|_| ApiError::new(StatusCode::CONFLICT, "rescan_required"))?;
+            .map_err(ApiError::unavailable)?;
         builder = builder
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
