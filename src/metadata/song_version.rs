@@ -16,23 +16,31 @@ use crate::rounds;
 use anyhow::Result;
 use heya_metadata_client::{Client, Uuid};
 use sqlx::PgPool;
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 const JOB: &str = "song_version:1";
 const PAUSE: Duration = Duration::from_secs(60);
+/// How often new matches that are far off are looked for.
+const QUEUE: Duration = Duration::from_secs(10 * 60);
 const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60 * 60);
 
 pub(super) async fn run(pool: &PgPool, client: &Client) {
+    let mut queued: Option<Instant> = None;
     loop {
+        // New matches that are far off take their turn, also while others wait.
+        if queued.is_none_or(|at| at.elapsed() >= QUEUE) {
+            if let Err(error) = enqueue_far(pool).await {
+                tracing::warn!(%error, "could not queue songs of another version");
+            }
+            queued = Some(Instant::now());
+        }
         match pass(pool, client).await {
             Ok(true) => continue,
-            // New matches that are far off take their turn.
-            Ok(false) => {
-                if let Err(error) = enqueue_far(pool).await {
-                    tracing::warn!(%error, "could not queue songs of another version");
-                }
-            }
+            Ok(false) => {}
             Err(error) => tracing::warn!(%error, "could not move songs to their version"),
         }
         tokio::time::sleep(PAUSE).await;
@@ -85,7 +93,7 @@ pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Queue songs matched in the last hour whose record is more than a tenth and
+/// Queue songs matched in the last day whose record is more than a tenth and
 /// ten seconds off. Files of about thirty seconds are samples. A round looks at
 /// the songs that were matched, edited or probed since the one before; once a
 /// day all songs matched in the last 25 hours are read, for what that missed.
