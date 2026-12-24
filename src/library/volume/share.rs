@@ -5,11 +5,13 @@ use axum::body::Bytes;
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 use super::{Entry, Error, Handle, Identity, Kind, Opened, Remote, Root, Stat};
 use crate::smb::{self, Client, Purpose};
 
 pub(super) struct Share {
+    path_id: Uuid,
     client: Arc<Client>,
     /// The library root, relative to the share.
     root: String,
@@ -64,6 +66,7 @@ impl Share {
             .map_err(io::Error::other)?
             .ok_or_else(|| Error::NotFound(io::ErrorKind::NotFound.into()))?;
         let mut share = Self {
+            path_id: root.id,
             client: smb::client(&server, purpose),
             url: server.location(&root.root_path).url(),
             share_url: server.location("").url(),
@@ -226,6 +229,14 @@ impl Remote for Share {
             stat.file_id?,
             stat.created_ns.unwrap_or_default()
         ))
+    }
+
+    fn owner(&self) -> Option<super::kept::Owner> {
+        Some((self.path_id, self.client.purpose()))
+    }
+
+    fn current(&self) -> bool {
+        self.client.pooled()
     }
 
     /// The host, share, volume serial and file ID of the root directory, or

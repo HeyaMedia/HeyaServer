@@ -1,6 +1,7 @@
 //! Library storage. Every read of a library file goes through a volume.
 //! Heya's own files live in `crate::storage`, never here.
 mod cache;
+mod kept;
 mod local;
 mod loopback;
 mod mount;
@@ -237,6 +238,14 @@ pub(crate) trait Remote: Send + Sync {
     fn stamp(&self, path: &Path, stat: &Stat) -> String;
     fn object_key(&self, stat: &Stat) -> Option<String>;
     fn identity(&self) -> BoxFuture<'_, Result<Identity, Error>>;
+    /// Whose files these are, when they may stay open after a request.
+    fn owner(&self) -> Option<kept::Owner> {
+        None
+    }
+    /// Whether the settings of the share are still the ones in use.
+    fn current(&self) -> bool {
+        true
+    }
 }
 
 /// An open file. Reads at different offsets may run concurrently.
@@ -419,6 +428,46 @@ impl Volume {
 
     /// Open a file and confirm that it still matches the scanned stamp.
     pub(crate) async fn checked(&self, path: &Path, stamp: &str) -> Result<File, Error> {
+        Ok(self.opened(path, stamp).await?.0)
+    }
+
+    /// The same for a file that is likely to be asked for again soon. A file on a
+    /// share stays open for a moment after its last reader.
+    pub(crate) async fn handy(&self, path: &Path, stamp: &str) -> Result<File, Error> {
+        if let Some(owner) = self.owner()
+            && let Some(file) = kept::take(owner, path, stamp).await
+        {
+            return file;
+        }
+        let (file, file_id) = self.opened(path, stamp).await?;
+        kept::keep(&file, file_id);
+        Ok(file)
+    }
+
+    /// A file that a player just read, without asking the database for its share.
+    pub(crate) async fn still_open(
+        path_id: Uuid,
+        path: &Path,
+        stamp: &str,
+    ) -> Option<Result<File, Error>> {
+        kept::take((path_id, Purpose::Playback), path, stamp).await
+    }
+
+    fn owner(&self) -> Option<kept::Owner> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(remote) => remote.owner(),
+        }
+    }
+
+    fn current(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Remote(remote) => remote.current(),
+        }
+    }
+
+    async fn opened(&self, path: &Path, stamp: &str) -> Result<(File, Option<u64>), Error> {
         let (reader, target, stat) = match self {
             Self::Local(local) => {
                 let (file, target, stat) = local.open(path).await?;
@@ -443,14 +492,15 @@ impl Volume {
         if !unchanged {
             return Err(Error::Changed);
         }
-        Ok(File {
+        let file = File {
             volume: self.clone(),
             path: path.to_owned(),
             target,
             stamp: stamp.to_owned(),
             size: stat.size,
             reader,
-        })
+        };
+        Ok((file, stat.file_id))
     }
 }
 
@@ -803,6 +853,57 @@ pub(crate) fn range(value: &str, size: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_stays_open_is_never_an_old_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let volume = Volume::fixture(&root);
+        let path = Path::new("kept.mkv");
+        std::fs::write(root.join(path), b"first").unwrap();
+        let first = stamp(&volume, path).await;
+        let id = volume.owner().unwrap().0;
+        let read = async |file: Option<Result<File, Error>>| {
+            let mut text = String::new();
+            file?.ok()?.read_to_string(&mut text).await.unwrap();
+            Some(text)
+        };
+        assert!(Volume::still_open(id, path, &first).await.is_none());
+        volume.handy(path, &first).await.unwrap();
+        // The same path and stamp in another library is another file.
+        let other = Volume::still_open(Uuid::now_v7(), path, &first).await;
+        assert!(other.is_none());
+        let again = Volume::still_open(id, path, &first).await;
+        assert_eq!(read(again).await.as_deref(), Some("first"));
+
+        // Another file of the same size and time takes its name.
+        let time = std::fs::metadata(root.join(path)).unwrap().modified();
+        std::fs::write(root.join("new"), b"other").unwrap();
+        let new = std::fs::File::options()
+            .write(true)
+            .open(root.join("new"))
+            .unwrap();
+        new.set_modified(time.unwrap()).unwrap();
+        std::fs::rename(root.join("new"), root.join(path)).unwrap();
+        assert!(Volume::still_open(id, path, &first).await.is_none());
+        assert!(matches!(
+            volume.handy(path, &first).await,
+            Err(Error::Changed)
+        ));
+
+        // The same for a file that is written to, and one that is gone.
+        let second = stamp(&volume, path).await;
+        volume.handy(path, &second).await.unwrap();
+        std::fs::write(root.join(path), b"longer than before").unwrap();
+        assert!(Volume::still_open(id, path, &second).await.is_none());
+        let third = stamp(&volume, path).await;
+        volume.handy(path, &third).await.unwrap();
+        std::fs::remove_file(root.join(path)).unwrap();
+        assert!(matches!(
+            volume.handy(path, &third).await,
+            Err(Error::NotFound(_))
+        ));
+    }
 
     #[test]
     fn bounded_ranges() {

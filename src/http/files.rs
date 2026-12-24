@@ -266,13 +266,13 @@ pub(super) fn requested_range<'a>(headers: &'a HeaderMap, etag: &str) -> Option<
 
 /// Open the file only while it matches the scanned stamp.
 pub(super) async fn open(pool: &PgPool, file: &LocalFile) -> Result<volume::File, ApiError> {
-    let opened = match Volume::for_path(pool, file.library_path_id, Purpose::Playback).await {
-        Ok(volume) => {
-            volume
-                .checked(std::path::Path::new(&file.path), &file.stamp)
-                .await
-        }
-        Err(error) => Err(error),
+    let path = std::path::Path::new(&file.path);
+    let opened = match Volume::still_open(file.library_path_id, path, &file.stamp).await {
+        Some(opened) => opened,
+        None => match Volume::for_path(pool, file.library_path_id, Purpose::Playback).await {
+            Ok(volume) => volume.handy(path, &file.stamp).await,
+            Err(error) => Err(error),
+        },
     };
     opened.map_err(|error| match error {
         volume::Error::Outside => hidden(),

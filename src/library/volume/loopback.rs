@@ -135,7 +135,7 @@ async fn serve(
     let Ok(slot) = server.slots.acquire().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let file = match grant.volume.checked(&grant.path, &grant.stamp).await {
+    let file = match grant.volume.handy(&grant.path, &grant.stamp).await {
         Ok(file) => file,
         Err(Error::Unreachable(_)) => {
             grant.lost.store(true, Relaxed);

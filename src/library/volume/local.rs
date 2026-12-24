@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use futures_util::future::BoxFuture;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
@@ -555,6 +556,12 @@ impl Remote for Local {
 
     fn identity(&self) -> BoxFuture<'_, Result<Identity, Error>> {
         Box::pin(Local::identity(self))
+    }
+
+    fn owner(&self) -> Option<super::kept::Owner> {
+        let folder = Sha256::digest(self.root.as_os_str().as_encoded_bytes());
+        let id = uuid::Uuid::from_slice(&folder[..16]).ok()?;
+        Some((id, super::Purpose::Playback))
     }
 }
 

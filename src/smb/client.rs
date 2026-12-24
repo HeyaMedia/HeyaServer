@@ -173,6 +173,17 @@ impl Client {
         }
     }
 
+    pub(crate) fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
+    /// Whether new requests still use this client. Changed settings replace it.
+    pub(crate) fn pooled(self: &Arc<Self>) -> bool {
+        let key = (self.server.id, self.server.share.clone(), self.purpose);
+        let clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        clients.get(&key).is_some_and(|one| Arc::ptr_eq(one, self))
+    }
+
     async fn live(self: &Arc<Self>) -> Result<Arc<Live>, Error> {
         let mut slot = self.live.lock().await;
         if let Some(live) = &*slot {
