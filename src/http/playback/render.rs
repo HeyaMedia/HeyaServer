@@ -294,6 +294,7 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     if let Some(video) = plan.video {
         if let Some(route) = route {
             let mut filters = Vec::new();
+            filters.extend(plan.copy.missing_colors.clone());
             if plan.deinterlace {
                 filters.push("yadif".to_string());
             }

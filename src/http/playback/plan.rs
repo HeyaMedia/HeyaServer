@@ -99,7 +99,7 @@ pub(super) struct VideoLimit {
     bit_depth: u32,
 }
 
-/// Delivery details for copied video. The server derives them again for each plan.
+/// Delivery details that players do not see. The server derives them again for each plan.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct CopyHints {
     /// Remove Dolby Vision data and deliver the HDR10 base layer.
@@ -108,8 +108,47 @@ pub(super) struct CopyHints {
     pub(super) audio_codec: Option<&'static str>,
     /// Average source rate, when FFprobe reports it.
     pub(super) source_kbps: Option<u32>,
+    /// Filter for converted video that names the colors the file leaves out.
+    pub(super) missing_colors: Option<String>,
     /// Time of the first video keyframe, relative to the start of the file.
     pub(super) origin_us: u64,
+}
+
+/// FFmpeg's `setparams` for what the file does not say about its colors. Players
+/// guess it from the picture size, so a smaller copy without it changes color.
+/// HDR has a path of its own, and RGB has no matrix.
+fn missing_colors(v: &Value) -> Option<String> {
+    let known = |key: &str| match text(&v[key]) {
+        "" | "unknown" | "unspecified" | "reserved" => None,
+        value => Some(value.to_owned()),
+    };
+    let pixel = text(&v["pix_fmt"]);
+    if ["rgb", "bgr", "gbr"]
+        .iter()
+        .any(|name| pixel.contains(name))
+        || known("color_primaries").is_some_and(|name| name == "bt2020")
+    {
+        return None;
+    }
+    let size = |key: &str| positive(&v[key]).unwrap_or(0);
+    let standard = match known("color_space").as_deref() {
+        Some("bt709") => "bt709",
+        Some("smpte170m" | "bt470bg") => "smpte170m",
+        Some(_) => return None,
+        None if size("width") >= 1280 || size("height") > 576 => "bt709",
+        None => "smpte170m",
+    };
+    let missing: Vec<_> = [
+        ("color_space", "colorspace", standard),
+        ("color_primaries", "color_primaries", standard),
+        ("color_transfer", "color_trc", standard),
+        ("color_range", "range", "tv"),
+    ]
+    .into_iter()
+    .filter(|(key, ..)| known(key).is_none())
+    .map(|(_, option, value)| format!("{option}={value}"))
+    .collect();
+    (!missing.is_empty()).then(|| format!("setparams={}", missing.join(":")))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1373,6 +1412,7 @@ fn decide_quality(
                 (false, _) => "mp4a.40.2",
             }),
             source_kbps: kbps,
+            missing_colors: video.filter(|_| !hdr).and_then(missing_colors),
             origin_us: 0,
         },
         quality: p.quality,
@@ -1478,6 +1518,35 @@ mod tests {
     /// What an account without limits gets.
     fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'static str> {
         super::decide(probe, p, extension, &Limits::NONE)
+    }
+
+    #[test]
+    fn missing_colors_follow_the_tags_and_then_the_size() {
+        let named = |width: u32, height: u32, space: &str, range: &str| {
+            missing_colors(&serde_json::json!({
+                "pix_fmt":"yuv420p","width":width,"height":height,
+                "color_space":space,"color_range":range}))
+        };
+        let all = |name: &str| {
+            Some(format!(
+                "setparams=colorspace={name}:color_primaries={name}:color_trc={name}:range=tv"
+            ))
+        };
+        assert_eq!(named(1920, 1080, "unknown", ""), all("bt709"));
+        assert_eq!(named(1280, 536, "", ""), all("bt709"));
+        assert_eq!(named(720, 576, "", ""), all("smpte170m"));
+        assert_eq!(
+            named(1920, 1080, "bt470bg", "pc").unwrap(),
+            "setparams=color_primaries=smpte170m:color_trc=smpte170m"
+        );
+        assert_eq!(named(3840, 2160, "bt2020nc", ""), None);
+        let mut complete = serde_json::json!({
+            "pix_fmt":"yuv420p","width":640,"height":360,"color_range":"tv",
+            "color_space":"bt709","color_primaries":"bt709","color_transfer":"bt709"});
+        assert_eq!(missing_colors(&complete), None);
+        complete["pix_fmt"] = "gbrp".into();
+        complete["color_space"] = "unknown".into();
+        assert_eq!(missing_colors(&complete), None);
     }
 
     #[test]

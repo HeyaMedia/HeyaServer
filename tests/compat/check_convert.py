@@ -78,9 +78,10 @@ def look(address):
     if status != 200:
         return status
     probe = json.loads(subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,height", "-of", "json", "-"],
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,height,color_space,color_primaries,color_range", "-of", "json", "-"],
         input=data, capture_output=True, check=True).stdout)
     streams = {s["codec_name"]: s.get("height") for s in probe["streams"]}
+    colors = {s.get(k) for s in probe["streams"] if s.get("height") for k in ("color_space", "color_primaries", "color_range")}
     done = subprocess.run(["ffmpeg", "-v", "info", "-i", "-", "-map", "0:a", "-af", "volumedetect", "-f", "null", "-"],
                           input=data, capture_output=True)
     loud = float(re.search(rb"mean_volume: (\S+)", done.stderr)[1])
@@ -89,7 +90,7 @@ def look(address):
     box = f"crop={int(100 * scale)}:{int(20 * scale)}:{int(80 * scale)}:{int(410 * scale)},scale=1:1"
     grey = subprocess.run(["ffmpeg", "-v", "error", "-i", "-", "-map", "0:v", "-vf", box, "-frames:v", "1",
                            "-pix_fmt", "gray", "-f", "rawvideo", "-"], input=data, capture_output=True, check=True).stdout
-    return {"codecs": sorted(streams), "height": height, "loud": loud > -60, "box": grey[0] > 220}
+    return {"codecs": sorted(streams), "height": height, "loud": loud > -60, "box": grey[0] > 220, "colors": colors == {"smpte170m", "tv"}}
 
 
 first, second = sign_in(), sign_in("Mac")
@@ -131,7 +132,8 @@ for size in ("0", "10000001", "x", "-1"):
     expect(f"a speed test of {size}", ask(f"/Playback/BitrateTest?Size={size}", token)[0], 400)
 expect("only for a sign-in", ask("/Playback/BitrateTest?Size=10")[0], 401)
 
-# The stream itself, one after the other.
+# The stream itself, one after the other. The films do not name their colors. Converted video does, because a
+# player guesses them from the size. The second audio track comes with the video as it is.
 for name, one, wanted in (("quality", address, {"height": 360, "box": False, "loud": True}),
                           ("codec", strange, {"height": 480, "box": False, "loud": True}),
                           ("audio", second_audio, {"height": 480, "box": False, "loud": False}),
@@ -140,7 +142,8 @@ for name, one, wanted in (("quality", address, {"height": 360, "box": False, "lo
     expect(f"{name}: starts", isinstance(target, str) and token not in target)
     found = parts(target)
     expect(f"{name}: covers the film", len(found) in range(12, 32))
-    expect(f"{name}: a part in the middle", look(found[len(found) // 2]), {"codecs": ["aac", "h264"], **wanted})
+    expect(f"{name}: a part in the middle", look(found[len(found) // 2]),
+           {"codecs": ["aac", "h264"], "colors": name != "audio", **wanted})
     expect(f"{name}: with a token", ask(one, token)[0], 302)
 expect("the row names title and way", sql(BOX, "SELECT DISTINCT mode||' '||(entity_id IS NOT NULL) FROM playback_sessions"), "transcode true")
 
