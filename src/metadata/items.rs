@@ -1580,27 +1580,9 @@ async fn wait(pool: &PgPool, job: &Job) -> Result<()> {
 /// publication, where a queued row would block the binding through the album.
 pub(super) async fn seed_unlisted_songs(pool: &PgPool) {
     loop {
-        let seeded = sqlx::query(
-            // Few songs have no row. Find them first, not through every album.
-            "WITH unlisted AS MATERIALIZED (
-                SELECT t.id,t.parent_id,t.library_id FROM entities t
-                WHERE t.kind='track' AND t.available
-                  AND NOT EXISTS (SELECT FROM entity_metadata x WHERE x.entity_id=t.id)
-             )
-             INSERT INTO entity_metadata(entity_id,language,next_retry_at)
-             SELECT t.id,m.language,now() FROM unlisted t
-             JOIN entity_metadata m ON m.entity_id=t.parent_id AND m.match_state='ready'
-               AND m.next_retry_at IS NULL AND m.refreshed_at<=now()-interval '10 minutes'
-             JOIN entities a ON a.id=t.parent_id AND a.kind='album' AND a.available
-             JOIN libraries l ON l.id=t.library_id AND l.removed_at IS NULL
-             JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
-               AND c.key='metadata_lookups' AND c.value='true'
-             LIMIT 500 ON CONFLICT(entity_id) DO NOTHING",
-        )
-        .execute(pool)
-        .await;
+        let seeded = seed_round(pool).await;
         let pause = match seeded {
-            Ok(songs) if songs.rows_affected() > 0 => 60,
+            Ok(songs) if songs > 0 => 60,
             Ok(_) => 300,
             Err(error) => {
                 tracing::warn!(%error, "could not queue the songs that albums lack");
@@ -1609,6 +1591,36 @@ pub(super) async fn seed_unlisted_songs(pool: &PgPool) {
         };
         tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
     }
+}
+
+async fn seed_round(pool: &PgPool) -> sqlx::Result<u64> {
+    // An album settles for ten minutes before its songs are queued.
+    let round = crate::rounds::begin(pool, "unlisted_songs", 15).await?;
+    let seeded = sqlx::query(
+        "WITH unlisted AS MATERIALIZED (
+             SELECT t.id,t.parent_id,t.library_id FROM entities t
+             WHERE t.id=ANY($1) AND t.kind='track' AND t.available
+               AND NOT EXISTS (SELECT FROM entity_metadata x WHERE x.entity_id=t.id)
+         )
+         INSERT INTO entity_metadata(entity_id,language,next_retry_at)
+         SELECT t.id,m.language,now() FROM unlisted t
+         JOIN entity_metadata m ON m.entity_id=t.parent_id AND m.match_state='ready'
+           AND m.next_retry_at IS NULL AND m.refreshed_at<=now()-interval '10 minutes'
+         JOIN entities a ON a.id=t.parent_id AND a.kind='album' AND a.available
+         JOIN libraries l ON l.id=t.library_id AND l.removed_at IS NULL
+         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+           AND c.key='metadata_lookups' AND c.value='true'
+         LIMIT 500 ON CONFLICT(entity_id) DO NOTHING",
+    )
+    .bind(&round.songs)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    // A full batch can have left songs behind.
+    if seeded < 500 {
+        round.finish(pool).await?;
+    }
+    Ok(seeded)
 }
 
 /// Leave an album for review whose record could not show our tracks. A binding
