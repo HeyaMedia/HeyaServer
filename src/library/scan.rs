@@ -24,7 +24,7 @@ use super::{
 };
 
 mod folders;
-pub(crate) use folders::{Confirmation, HeldFile, confirm, held};
+pub(crate) use folders::{Confirmation, Held, Refused, confirm, held};
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "ScanReport")]
@@ -724,7 +724,7 @@ async fn scan_path(
     let plan = plan(library, args, &snapshot, previous, &published, report);
     let mut tx = conn.begin().await?;
     lock_library(&mut tx, library.id).await?;
-    apply(&mut tx, pool, library, root.id, run, &plan, run.local).await?;
+    apply(&mut tx, pool, library, root.id, &plan, run.local).await?;
     // Missing files are decided on after the commit, like on network storage.
     sqlx::query("DELETE FROM scan_missing WHERE library_path_id=$1")
         .bind(root.id)
@@ -981,7 +981,6 @@ async fn apply(
     pool: &PgPool,
     library: &Library,
     path_id: Uuid,
-    run: &InventoryRun<'_>,
     plan: &Plan<'_>,
     local: bool,
 ) -> Result<()> {

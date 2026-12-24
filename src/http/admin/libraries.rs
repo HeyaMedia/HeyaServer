@@ -147,13 +147,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             get_with(held, |op| {
                 errors::<404>(admin(op, "adminHeldFiles"), &["not_found"])
                     .summary("List the files that a scan did not find and did not mark")
-                    .response::<200, Json<Held>>()
+                    .response::<200, Json<library::Held>>()
             })
             .post_with(confirm_held, |op| {
                 let op = admin(op, "adminConfirmHeldFiles")
                     .summary("Mark the held files that are still not on disk as missing");
                 let op = errors::<404>(op, &["not_found"]);
-                errors::<409>(op, &["scan_active"]).response::<200, Json<library::Confirmation>>()
+                errors::<409>(op, &["list_changed", "scan_active"])
+                    .response::<200, Json<library::Confirmation>>()
             }),
         )
         .api_route(
@@ -777,11 +778,11 @@ struct Page {
     offset: Option<i64>,
 }
 
-#[derive(Serialize, JsonSchema)]
-#[schemars(rename = "HeldFiles")]
-struct Held {
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "HeldFilesConfirmation")]
+struct Seen {
+    as_of: crate::Timestamp,
     total: i64,
-    files: Vec<library::HeldFile>,
 }
 
 async fn held(
@@ -789,24 +790,28 @@ async fn held(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
     Query(q): Query<Page>,
-) -> Result<Json<Held>> {
+) -> Result<Json<library::Held>> {
     live(&pool, id).await?;
-    let (total, files) = library::held_files(&pool, id, limit(q.limit), offset(q.offset, None)?)
+    library::held_files(&pool, id, limit(q.limit), offset(q.offset, None)?)
         .await
-        .map_err(ApiError::unavailable)?;
-    Ok(Json(Held { total, files }))
+        .map(Json)
+        .map_err(ApiError::unavailable)
 }
 
 async fn confirm_held(
     actor: Admin,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
+    Json(seen): Json<Seen>,
 ) -> Result<Json<library::Confirmation>> {
     live(&pool, id).await?;
-    let done = library::confirm_held(&pool, id)
+    let done = library::confirm_held(&pool, id, seen.as_of, seen.total)
         .await
         .map_err(ApiError::unavailable)?
-        .ok_or_else(|| conflict("scan_active"))?;
+        .map_err(|refused| match refused {
+            library::Refused::Busy => conflict("scan_active"),
+            library::Refused::Changed => conflict("list_changed"),
+        })?;
     let mut tx = pool.begin().await?;
     audit(&mut tx, &actor, "library.missing_confirmed", id).await?;
     tx.commit().await?;
@@ -1158,7 +1163,7 @@ struct ScanFilter {
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
-struct Attempt {
+pub(super) struct Attempt {
     id: Uuid,
     library_id: Uuid,
     library: String,
@@ -1197,6 +1202,24 @@ const FOLDERS: &str = " LEFT JOIN LATERAL (
         HAVING count(*)>0
     ) f ON true";
 
+/// The columns of an [`Attempt`], before its progress.
+const ATTEMPT: &str =
+    "SELECT r.id,r.library_id,l.name library,r.started_at,r.finished_at,r.outcome,
+            r.added_count,r.changed_count,r.missing_count,r.failed_count,r.summary";
+
+/// The scans that have not finished, with their progress.
+pub(super) async fn unfinished(pool: &PgPool) -> sqlx::Result<Vec<Attempt>> {
+    let mut builder = sqlx::QueryBuilder::new(ATTEMPT);
+    builder.push(PROGRESS);
+    builder.push(" FROM task_runs r JOIN libraries l ON l.id=r.library_id");
+    builder.push(FOLDERS);
+    builder.push(
+        " WHERE l.removed_at IS NULL AND r.task='library_scan' AND r.finished_at IS NULL
+          ORDER BY r.started_at DESC,r.id DESC",
+    );
+    builder.build_query_as().fetch_all(pool).await
+}
+
 async fn scans(
     _: Admin,
     State(pool): State<PgPool>,
@@ -1223,10 +1246,7 @@ async fn scans(
     } else {
         None
     };
-    let mut builder = sqlx::QueryBuilder::new(
-        "SELECT r.id,r.library_id,l.name library,r.started_at,r.finished_at,r.outcome,
-                r.added_count,r.changed_count,r.missing_count,r.failed_count,r.summary",
-    );
+    let mut builder = sqlx::QueryBuilder::new(ATTEMPT);
     builder.push(PROGRESS);
     builder.push(" FROM task_runs r JOIN libraries l ON l.id=r.library_id");
     builder.push(FOLDERS);

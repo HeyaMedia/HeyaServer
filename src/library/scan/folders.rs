@@ -361,16 +361,7 @@ async fn publish(
     // A folder where nothing changed takes no lock and queues nothing.
     if changes {
         lock_library(&mut tx, folder.library.id).await?;
-        apply(
-            &mut tx,
-            pool,
-            folder.library,
-            folder.path_id,
-            run,
-            &plan,
-            false,
-        )
-        .await?;
+        apply(&mut tx, pool, folder.library, folder.path_id, &plan, false).await?;
         add_counts(&mut tx, run.id, added, changed, 0).await?;
     }
     sqlx::query("DELETE FROM scan_missing WHERE file_id=ANY($1) AND reason<>'marked'")
@@ -572,25 +563,59 @@ pub struct HeldFile {
 const HELD: &str = "FROM scan_missing m JOIN library_files f ON f.id=m.file_id
     WHERE f.library_id=$1 AND m.reason IN ('held','over_limit','folder_empty') AND f.status<>'missing'";
 
-pub(crate) async fn held(
-    pool: &PgPool,
-    library_id: Uuid,
-    limit: i64,
-    offset: i64,
-) -> Result<(i64, Vec<HeldFile>)> {
-    let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {HELD}")))
-        .bind(library_id)
-        .fetch_one(pool)
+#[derive(Serialize, schemars::JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "HeldFolder")]
+pub struct HeldFolder {
+    /// The top folder, or the file name of a file in the root.
+    folder: String,
+    files: i64,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[schemars(rename = "HeldFiles")]
+pub struct Held {
+    total: i64,
+    /// When the newest of them was found. Send it back with `total` to confirm.
+    as_of: Option<crate::Timestamp>,
+    /// Every top folder, most files first.
+    folders: Vec<HeldFolder>,
+    /// One page of the files.
+    files: Vec<HeldFile>,
+}
+
+pub(crate) async fn held(pool: &PgPool, library_id: Uuid, limit: i64, offset: i64) -> Result<Held> {
+    let mut tx = pool.begin().await?;
+    // One view, so that the total, the folders and the time belong together.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
         .await?;
+    let (total, as_of) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*),max(m.found_at) {HELD}"
+    )))
+    .bind(library_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let folders = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT split_part(f.path,'/',1) AS folder,count(*) AS files {HELD}
+         GROUP BY 1 ORDER BY 2 DESC,1"
+    )))
+    .bind(library_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let files = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT f.path,m.reason,m.found_at {HELD} ORDER BY f.path LIMIT $2 OFFSET $3"
     )))
     .bind(library_id)
     .bind(limit)
     .bind(offset)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok((total, files))
+    Ok(Held {
+        total,
+        as_of,
+        folders,
+        files,
+    })
 }
 
 #[derive(Default, Serialize, schemars::JsonSchema)]
@@ -602,23 +627,48 @@ pub struct Confirmation {
     found: usize,
 }
 
-/// An administrator's answer to the held files: ask the storage for each once
-/// more and mark those that are not there. `None` while the library is busy.
-pub(crate) async fn confirm(pool: &PgPool, library_id: Uuid) -> Result<Option<Confirmation>> {
+pub enum Refused {
+    /// A scan holds the library.
+    Busy,
+    /// Not the list the administrator saw.
+    Changed,
+}
+
+/// An administrator's answer to the held files they were shown: those found up
+/// to `as_of`, `total` of them. Asks the storage for each once more and marks
+/// those that are not there.
+pub(crate) async fn confirm(
+    pool: &PgPool,
+    library_id: Uuid,
+    as_of: crate::Timestamp,
+    total: i64,
+) -> Result<Result<Confirmation, Refused>> {
     let sqlx::Either::Left(mut guard) = crate::library::scan_lock(library_id)
         .try_acquire(pool.acquire().await?)
         .await?
     else {
-        return Ok(None);
+        return Ok(Err(Refused::Busy));
     };
     let conn: &mut PgConnection = &mut guard;
+    let now: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) {HELD} AND m.found_at<=$2"
+    )))
+    .bind(library_id)
+    .bind(as_of)
+    .fetch_one(&mut *conn)
+    .await?;
+    if now != total {
+        guard.release_now().await?;
+        return Ok(Err(Refused::Changed));
+    }
     let mut result = Confirmation::default();
     for root in Root::for_library(&mut *conn, library_id).await? {
         let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT f.id,f.path {HELD} AND m.library_path_id=$2"
+            "SELECT f.id,f.path {HELD} AND m.library_path_id=$2 AND m.found_at<=$3"
         )))
         .bind(library_id)
         .bind(root.id)
+        .bind(as_of)
         .fetch_all(&mut *conn)
         .await?;
         if rows.is_empty() {
@@ -648,7 +698,7 @@ pub(crate) async fn confirm(pool: &PgPool, library_id: Uuid) -> Result<Option<Co
         result.found += found.len();
     }
     guard.release_now().await?;
-    Ok(Some(result))
+    Ok(Ok(result))
 }
 
 /// What would be marked, per top folder, for someone to read.
@@ -676,4 +726,118 @@ async fn write_held(conn: &mut PgConnection, library: &Library, job: i64) -> Res
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::library::Kind;
+
+    fn episode(root: &Path, show: &str, number: u16) -> String {
+        let path = format!("{show}/Season 01/{show}.S01E{number:02}.mkv");
+        fs::create_dir_all(root.join(&path).parent().unwrap()).unwrap();
+        fs::write(root.join(&path), b"synthetic network media").unwrap();
+        path
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn scan_keeps_its_place_and_marks_nothing_on_its_own() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("scan_folders_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let scratch = tempfile::tempdir()?;
+        let root_path = scratch.path().canonicalize()?.join("Shows");
+        let removed = episode(&root_path, "Alpha", 1);
+        episode(&root_path, "Alpha", 2);
+        let emptied = episode(&root_path, "Beta", 1);
+        let library = Library {
+            id: Uuid::now_v7(),
+            name: "Synthetic folders".into(),
+            kind: Kind::Tv,
+        };
+        sqlx::query("INSERT INTO libraries (id,name,kind) VALUES($1,$2,$3)")
+            .bind(library.id)
+            .bind(&library.name)
+            .bind(library.kind)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("INSERT INTO library_paths (id,library_id,path) VALUES($1,$2,$3)")
+            .bind(Uuid::now_v7())
+            .bind(library.id)
+            .bind(root_path.to_str().unwrap())
+            .execute(&mut *conn)
+            .await?;
+        let root = Root::for_library(&mut *conn, library.id).await?.remove(0);
+        let volume = Volume::fixture(&root_path);
+        let args = serde_json::from_value(serde_json::json!({
+            "id": library.id, "reprobe": false, "allow_empty": false
+        }))?;
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let claim = async |conn: &mut PgConnection, job: i64| -> Result<Report> {
+            let run = InventoryRun {
+                id: sqlx::query_scalar(
+                    "INSERT INTO task_runs(library_id,task,queued_at,manual)
+                     VALUES($1,'library_scan',now(),true) RETURNING id",
+                )
+                .bind(library.id)
+                .fetch_one(&mut *conn)
+                .await?,
+                job: Some(job),
+                cancelled: &cancelled,
+                bootstrap: None,
+                local: false,
+            };
+            let prior = previous(conn, root.id).await?;
+            let mut report = Report::default();
+            let options = bootstrap::Options {
+                batch_size: 64,
+                restart: false,
+            };
+            scan(
+                conn,
+                &pool,
+                &library,
+                &root,
+                &volume,
+                options,
+                &args,
+                &run,
+                &mut report,
+                &prior,
+            )
+            .await?;
+            settle_missing(conn, &library, &root, &volume, false, &run, &mut report).await?;
+            Ok(report)
+        };
+        let settled = "SELECT count(*) FROM scan_checkpoints WHERE settled_job=$1";
+        let missing = "SELECT count(*) FROM library_files WHERE status='missing'";
+        let held = "SELECT coalesce(string_agg(f.path||':'||m.reason,',' ORDER BY f.path),'')
+                    FROM scan_missing m JOIN library_files f ON f.id=m.file_id";
+
+        assert_eq!(claim(&mut conn, 1).await?.added, 3);
+        let count: i64 = sqlx::query_scalar(settled)
+            .bind(1_i64)
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_eq!(count, 2);
+        // The same job does not list a settled folder again.
+        episode(&root_path, "Alpha", 3);
+        assert_eq!(claim(&mut conn, 1).await?.added, 0);
+
+        // A removed file, and a directory that is there but shows nothing.
+        fs::remove_file(root_path.join(&removed))?;
+        fs::remove_file(root_path.join(&emptied))?;
+        let report = claim(&mut conn, 2).await?;
+        assert_eq!(report.added, 1);
+        assert_eq!(report.folders_left, 1);
+        let count: i64 = sqlx::query_scalar(missing).fetch_one(&mut *conn).await?;
+        assert_eq!(count, 0);
+        let kept: String = sqlx::query_scalar(held).fetch_one(&mut *conn).await?;
+        assert_eq!(kept, format!("{removed}:held,{emptied}:folder_empty"));
+        Ok(())
+    }
 }

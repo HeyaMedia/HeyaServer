@@ -165,22 +165,24 @@ RAR, 7z and tar comic archives need a local path. On SMB storage they get an ins
 
 ### Resume a network inventory
 
-Scans of network storage save checkpoints. The default window contains 64 top-level entries.
-Use `--batch-size` for a different window. Local libraries reject this option.
-Each group reads up to four branches. The scanner updates progress after each group.
-Heya verifies and saves each top-level file or directory as a named checkpoint. A directory checkpoint includes its subtree.
-The scanner publishes the complete inventory in one transaction.
+A scan of network storage saves one top folder at a time, with its files. The scanner reads up to four folders at once.
+`--batch-size` is accepted for network libraries only.
+A restarted scan skips the folders it has already saved.
 
 ```sh
 heya library scan Foreign --batch-size 128 --probe-limit 0
 ```
 
-Run the same command after an interruption.
-Heya observes each saved subtree again and reuses a matching checkpoint.
-It checks the root identity, the top-level listing and the directory generations in each subtree before publication.
-An added or renamed subtree enters the next pass. Changes within a subtree requeue that subtree.
-The scanner attempts at most four reconciliation passes. If the tree keeps changing, rerun the command.
-During an outage, the scanner retries with backoff and waits up to one hour per interrupted branch.
+A scan that the server runs goes on by itself after a restart. A scan run by hand starts over.
+A folder that changes or cannot be read is tried up to four times, then left as it was and reported.
+During an outage, the scanner retries with backoff and waits up to one hour. The scan then continues later.
+
+### Missing files
+
+A scan notes the files it no longer finds and decides about them at its end.
+A directory that is still there but lists no files keeps its files.
+At present the scanner marks nothing missing by itself. It writes the counts per top folder to `scan-reports` in the data directory.
+An administrator lists these files and confirms them with `/v1/admin/libraries/{id}/missing/held`.
 
 Confirm the root before you restart after a root replacement. The restart option discards the saved checkpoints and keeps the published inventory.
 
@@ -189,7 +191,7 @@ heya library scan Foreign --batch-size 128 --restart-bootstrap
 ```
 
 The worker checks the saved root identity before processing and publication.
-Run `make database-test` to check [scan resume](../src/library/bootstrap/resume_tests.rs) with a synthetic tree and disposable PostgreSQL.
+Run `make database-test` to check [scan resume](../src/library/scan/folders.rs) with a synthetic tree and disposable PostgreSQL.
 
 ### Recover a scan
 

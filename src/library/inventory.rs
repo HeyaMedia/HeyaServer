@@ -643,17 +643,9 @@ struct DirectoryProof {
     generation: String,
 }
 
-pub(super) struct BranchProof {
-    // None represents a case collision or a listed name that cannot be looked up.
-    stamp: Option<String>,
-    ambiguous: bool,
-    directories: Vec<DirectoryProof>,
-}
-
 pub(super) struct ObservedBranch {
     pub(super) snapshot: Snapshot,
     pub(super) fingerprint: String,
-    pub(super) proof: BranchProof,
 }
 
 /// The root of a resumable inventory. Each top-level entry is one branch.
@@ -663,7 +655,6 @@ pub(super) struct BootstrapRoot {
     entries: Vec<Listed>,
     root_stamp: String,
     pub(super) identity: String,
-    pub(super) manifest: String,
 }
 
 impl BootstrapRoot {
@@ -671,7 +662,6 @@ impl BootstrapRoot {
         let root = volume.identity().await?;
         let entries = listing(volume, Path::new("")).await?;
         let root = Self {
-            manifest: root_manifest(&root.generation, &entries),
             volume: volume.clone(),
             kind,
             entries,
@@ -720,20 +710,6 @@ impl BootstrapRoot {
         self.check_identity().await.map(drop)
     }
 
-    pub(super) async fn guard_generation(self: Arc<Self>) -> Result<()> {
-        self.check_generation().await
-    }
-
-    pub(super) async fn finish(self: Arc<Self>) -> Result<()> {
-        self.check_generation().await?;
-        let current = listing(&self.volume, Path::new("")).await?;
-        ensure!(
-            root_manifest(&self.root_stamp, &current) == self.manifest,
-            "{BOOTSTRAP_CHANGED}"
-        );
-        self.check_generation().await
-    }
-
     async fn top_stamp(&self, listed: &Listed) -> Result<Option<String>> {
         if listed.ambiguous {
             return Ok(None);
@@ -769,39 +745,10 @@ impl BootstrapRoot {
             check.finish()?;
         }
         ensure!(top == self.top_stamp(entry).await?, "{BOOTSTRAP_CHANGED}");
-        let proof = BranchProof {
-            stamp: top,
-            ambiguous: entry.ambiguous,
-            directories: std::mem::take(&mut observed.directories),
-        };
         Ok(ObservedBranch {
             snapshot: observed,
             fingerprint,
-            proof,
         })
-    }
-
-    pub(super) async fn validate_branch(
-        self: Arc<Self>,
-        at: usize,
-        proof: Arc<BranchProof>,
-        cancelled: &CancellationToken,
-    ) -> Result<bool> {
-        let entry = &self.entries[at];
-        if entry.ambiguous != proof.ambiguous || self.top_stamp(entry).await? != proof.stamp {
-            return Ok(false);
-        }
-        for directory in &proof.directories {
-            ensure!(!cancelled.is_cancelled(), "library scan cancelled");
-            let path = Path::new(&directory.path);
-            let stat = self.volume.stat(path).await?;
-            if stat.kind != volume::Kind::Directory
-                || self.volume.stamp(path, &stat) != directory.generation
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -893,16 +840,6 @@ pub(super) async fn save_root_identity(
     .execute(&mut *conn)
     .await?;
     check_root_identity(conn, path_id, stable).await
-}
-
-fn root_manifest(root_stamp: &str, entries: &[Listed]) -> String {
-    let mut digest = Sha256::new();
-    digest.update(root_stamp);
-    for listed in entries {
-        digest.update([0]);
-        digest.update(listed.entry.name.as_encoded_bytes());
-    }
-    hex::encode(digest.finalize())
 }
 
 #[derive(Default)]

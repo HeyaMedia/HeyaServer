@@ -27,4 +27,4 @@ acceptance:
 
 database-test:
 	@cargo test --locked -p heya --bin heya -- --ignored --test-threads=1 \
-		bootstrap_reconciles_churn_and_resumes_interrupted_checkpoints
+		scan_keeps_its_place_and_marks_nothing_on_its_own
