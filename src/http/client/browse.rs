@@ -2312,9 +2312,15 @@ fn detail_filter(sql: &mut QueryBuilder<Postgres>, key: &'static str, value: &st
     } else {
         sql.push_bind(key);
     }
-    sql.push(" AND d.value=")
-        .push_bind(value.to_owned())
-        .push(")");
+    if key == "genre" {
+        sql.push(" AND d.value=heya_genre(")
+            .push_bind(value.to_owned())
+            .push("))");
+    } else {
+        sql.push(" AND d.value=")
+            .push_bind(value.to_owned())
+            .push(")");
+    }
 }
 
 fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
@@ -2330,11 +2336,11 @@ fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genre: &str) {
     // From the genre to its songs. Asking each song reads the whole library.
     sql.push(
         " AND b.id IN (WITH tagged AS (SELECT d.entity_id AS id FROM entities_details d
-            WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=",
+            WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
     )
     .push_bind(genre.to_owned())
     .push(
-        ") SELECT id FROM tagged
+        ")) SELECT id FROM tagged
           UNION SELECT s.id FROM tagged t JOIN entities s ON s.parent_id=t.id
           UNION SELECT s.id FROM tagged t JOIN entities a ON a.parent_id=t.id
               JOIN entities s ON s.parent_id=a.id)",

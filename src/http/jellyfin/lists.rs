@@ -332,9 +332,13 @@ impl Filter {
             if !values.is_empty() {
                 sql.push(" AND EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key='")
                     .push(key)
-                    .push("' AND d.value=ANY(")
+                    .push(if key == "genre" {
+                        "' AND d.value=ANY(SELECT heya_genre(v) FROM unnest("
+                    } else {
+                        "' AND d.value=ANY(SELECT v FROM unnest("
+                    })
                     .push_bind(values.clone())
-                    .push("))");
+                    .push(") v))");
             }
         }
         if !self.people.is_empty() {

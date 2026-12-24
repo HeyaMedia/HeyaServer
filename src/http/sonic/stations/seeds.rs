@@ -278,7 +278,7 @@ pub(super) async fn genre_tracks(
 ) -> Result<Vec<Uuid>, ApiError> {
     Ok(sqlx::query_scalar(
         "WITH indexed AS MATERIALIZED (
-             SELECT entity_id FROM entities_details WHERE key = 'genre' AND value = $2
+             SELECT entity_id FROM entities_details WHERE key = 'genre' AND value = heya_genre($2)
                AND octet_length(value) <= 2500 ORDER BY entity_id LIMIT $3
          ), granted AS MATERIALIZED (
              SELECT e.id, e.kind FROM indexed d JOIN entities e ON e.id = d.entity_id AND e.available

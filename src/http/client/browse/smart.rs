@@ -727,7 +727,7 @@ fn condition(sql: &mut QueryBuilder<Postgres>, user: Uuid, rule: &SmartRule, fou
         SmartField::Genre => {
             sql.push(
                 "b.id IN (WITH tagged AS (SELECT d.entity_id AS id FROM entities_details d
-                    WHERE d.key='genre' AND octet_length(d.value)<=2500 AND lower(d.value)=lower(",
+                    WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
             )
             .push_bind(rule.text.clone().unwrap_or_default().trim().to_owned())
             .push(

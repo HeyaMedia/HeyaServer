@@ -74,6 +74,25 @@ async fn genre_counts(api: &Api<'_>, db: &PgPool, count: i32) {
             expected
         );
     }
+    // Case and a hyphen do not make another genre, and an old spelling still finds it.
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+        VALUES(md5('1')::uuid,'genre',2,'zouk'),(md5('album')::uuid,'genre',0,'Nu-Disco'),
+              (md5('artist')::uuid,'genre',0,'nu disco')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT value FROM entities_details WHERE key='genre' AND entity_id IN
+            (md5('1')::uuid,md5('album')::uuid,md5('artist')::uuid) ORDER BY value COLLATE \"C\"",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(stored, ["Ambient", "Nu-Disco", "Nu-Disco", "Zouk"]);
+    let found = page(api, "?view=library&group=albums&genre=NU%20DISCO").await;
+    assert_eq!(rows(&found["items"]).len(), 2);
     sqlx::query("DELETE FROM entities_details WHERE key='genre'")
         .execute(db)
         .await

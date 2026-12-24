@@ -341,7 +341,7 @@ pub(super) async fn album_list(
         "byGenre" => page(albums!(
             "",
             "AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key='genre'
-                AND octet_length(d.value)<=2500 AND d.value=$4)",
+                AND octet_length(d.value)<=2500 AND d.value=heya_genre($4))",
             "e.sort_title"
         ))
         .bind(params.need("genre")?),
@@ -409,10 +409,10 @@ pub(super) async fn random_songs(pool: &PgPool, caller: &Caller, params: &Params
 fn of_genre(sql: &mut QueryBuilder<Postgres>, genre: &str) {
     sql.push(
         " AND EXISTS(SELECT FROM entities_details d WHERE d.entity_id=e.id AND d.key='genre'
-           AND octet_length(d.value)<=2500 AND d.value=",
+           AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
     )
     .push_bind(genre)
-    .push(")");
+    .push("))");
 }
 
 pub(super) async fn songs_by_genre(
