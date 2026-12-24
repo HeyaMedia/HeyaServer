@@ -36,6 +36,8 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 /// The detail that says which rule chose a song's recording.
 pub(super) const CHOICE: &str = "recording_choice";
+/// The detail that says why the album's list did not settle a song.
+const REASON: &str = "album_list_reason";
 /// Lengths this close are the same cut.
 const SLACK_MS: i64 = 2_000;
 /// The part of a song's length by which the only fitting entry may differ,
@@ -598,19 +600,25 @@ async fn borne_out(
     }))
 }
 
-/// Whether a song in another place on the album is already this recording.
+/// Whether a song in another place on the album is already this recording. A
+/// second file of the same title and length is a copy, and can be it too.
 async fn taken(pool: &PgPool, song: &Song, id: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entities t JOIN music_tracks tr ON tr.id=t.id
              JOIN entity_metadata m ON m.entity_id=t.id AND m.provider_entity_key=$3
              WHERE t.parent_id=$1 AND t.id<>$2 AND t.available
-               AND (tr.disc_number,tr.track_number) IS DISTINCT FROM ($4,$5))",
+               AND (tr.disc_number,tr.track_number) IS DISTINCT FROM ($4,$5)
+               AND NOT (lower(t.title)=lower($6) AND abs(t.duration_ms-$7) IS NOT NULL
+                   AND abs(t.duration_ms-$7)<=$8))",
     )
     .bind(song.album)
     .bind(song.id)
     .bind(id)
     .bind(song.disc)
     .bind(song.number)
+    .bind(&song.title)
+    .bind(song.duration_ms)
+    .bind(SLACK_MS)
     .fetch_one(pool)
     .await
 }
@@ -704,9 +712,27 @@ async fn settle(
     else {
         return Ok("no evidence");
     };
-    // A tagged recording has its own rule.
-    if wanted.kind != "recording" || wanted.ids.contains_key("musicbrainz") {
+    if wanted.kind != "recording" {
         return Ok("tagged");
+    }
+    // A tagged recording has its own rule, unless MusicBrainz merged it away.
+    // The service does not know such an ID, so it says nothing any more.
+    if let Some(id) = wanted.ids.get("musicbrainz") {
+        let Ok(id) = id.parse::<Uuid>() else {
+            return Ok("tagged");
+        };
+        match client.record(id, None, None).await {
+            Err(Error::Service {
+                status: 404 | 410, ..
+            }) => {
+                wanted.ids.remove("musicbrainz");
+            }
+            Ok(_) => return Ok("tagged"),
+            Err(error) => {
+                tracing::debug!(%error, "could not look for a tagged recording");
+                return Ok(UNREAD);
+            }
+        }
     }
     let candidates = match waiting.receipt {
         Some(receipt) if job.match_state == "needs_review" => {
@@ -778,6 +804,29 @@ async fn settle(
     mark(pool, song.id, id, rule).await?;
     tracing::info!(song=%song.title, recording=%id, rule, "on its album's list");
     Ok("matched")
+}
+
+/// Keep why the album's list did not settle a song, for the review screen.
+async fn keep_reason(pool: &PgPool, song: Uuid, reason: &str) -> sqlx::Result<()> {
+    if matches!(reason, "matched" | "changed" | "gone or placed by hand") {
+        sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND key=$2")
+            .bind(song)
+            .bind(REASON)
+            .execute(pool)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO entities_details AS d(entity_id,key,ordinal,value) VALUES($1,$2,0,$3)
+         ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value
+         WHERE d.value<>excluded.value",
+    )
+    .bind(song)
+    .bind(REASON)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Compare the songs of one album with its track lists.
@@ -890,6 +939,7 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
                 }
                 Ok(outcome) => {
                     *outcomes.entry(outcome).or_default() += 1;
+                    keep_reason(pool, song.song, outcome).await?;
                     state.later.remove(&song.song);
                     state.seen.insert(song.song, (song.version, song.record));
                 }
