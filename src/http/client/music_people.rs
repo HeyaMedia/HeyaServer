@@ -5,7 +5,7 @@
 //! composers. Such a name counts under an ID when the visible credits give it
 //! exactly one. A key with that name then finds the ID.
 use super::{ApiError, Session, music_detail::MusicRole, protected};
-use crate::{http::admin::errors, kept::Kept};
+use crate::http::admin::errors;
 use aide::axum::{ApiRouter, routing::get_with};
 use axum::{
     Json,
@@ -15,7 +15,6 @@ use axum::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::sync::LazyLock;
 use uuid::Uuid;
 
 const PAGE: i64 = 60;
@@ -52,17 +51,24 @@ macro_rules! any_role {
 /// PostgreSQL pushes the conditions of each use into the indexes.
 macro_rules! credit {
     () => {
-        "credit AS NOT MATERIALIZED (
+        credit!("JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1")
+    };
+    ($access:literal) => {
+        concat!(
+            "credit AS NOT MATERIALIZED (
             SELECT c.entity_id,c.role,c.name,lower(btrim(c.name)) AS folded,
                 c.musicbrainz_key AS mbid,c.artist_id,
                 CASE WHEN e.kind='track' THEN e.id END AS track_id,
                 CASE WHEN e.kind='track' THEN al.id ELSE e.id END AS album_id
             FROM music_contributors c
             JOIN entities e ON e.id=c.entity_id AND e.available
-            JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1
+            ",
+            $access,
+            "
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             LEFT JOIN entities al ON e.kind='track' AND al.id=e.parent_id AND al.available
             WHERE e.kind='album' OR (e.kind='track' AND al.id IS NOT NULL))"
+        )
     };
 }
 
@@ -117,9 +123,12 @@ macro_rules! visible_artist {
 /// keys of the track's composers. A track without composers takes its album's.
 macro_rules! works {
     ($filter:literal) => {
+        works!($filter, "JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1")
+    };
+    ($filter:literal, $access:literal) => {
         concat!(
             "WITH ",
-            credit!(),
+            credit!($access),
             ",
             work AS MATERIALIZED (
                 SELECT w.entity_id AS track_id,al.id AS album_id,w.musicbrainz_key AS mbid,
@@ -128,10 +137,10 @@ macro_rules! works {
                     CASE w.source WHEN 'user' THEN 0 WHEN 'local' THEN 1 ELSE 2 END AS priority,
                     w.ordinal
                 FROM music_works w
-                JOIN entities t ON t.id=w.entity_id AND t.available
-                JOIN library_access g ON g.library_id=t.library_id AND g.account_id=$1
-                JOIN libraries l ON l.id=t.library_id AND l.removed_at IS NULL
-                JOIN entities al ON al.id=t.parent_id AND al.available
+                JOIN entities e ON e.id=w.entity_id AND e.available
+                ", $access, "
+                JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+                JOIN entities al ON al.id=e.parent_id AND al.available
                 WHERE ",
             $filter,
             "),
@@ -178,6 +187,8 @@ macro_rules! works {
         )
     };
 }
+
+pub(crate) mod lists;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -560,16 +571,6 @@ struct PersonRow {
     albums: Option<i64>,
 }
 
-/// The account, its libraries, the role, the order, and the page.
-type PeoplePage = (Uuid, Vec<Uuid>, String, bool, i64, i64);
-
-async fn granted(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar("SELECT library_id FROM library_access WHERE account_id=$1 ORDER BY 1")
-        .bind(user)
-        .fetch_all(pool)
-        .await
-}
-
 async fn people(
     session: Session,
     State(pool): State<PgPool>,
@@ -580,57 +581,37 @@ async fn people(
     let (limit, offset) = page(query.limit, query.offset);
     let by_tracks = query.sort.unwrap_or_default() == MusicPeopleSort::Tracks;
     // The single row of `count` keeps the total for a page past the end.
-    let read = sqlx::query_as(concat!(
-        "WITH ",
-        credit!(),
-        ",
-        mine AS MATERIALIZED (SELECT * FROM credit WHERE role=$2),
-        alias AS (
-            SELECT folded,min(mbid::text)::uuid AS mbid FROM credit
-            WHERE ",
-        any_role!(),
-        " AND mbid IS NOT NULL AND folded IN (SELECT folded FROM mine WHERE mbid IS NULL)
-            GROUP BY folded HAVING count(DISTINCT mbid)=1),
-        person AS MATERIALIZED (
-            SELECT coalesce('mbid:'||coalesce(m.mbid,a.mbid)::text,'name:'||m.folded) AS key,
-                coalesce(m.mbid,a.mbid) AS mbid,m.name,m.artist_id,m.track_id,m.album_id
-            FROM mine m LEFT JOIN alias a ON m.mbid IS NULL AND a.folded=m.folded),
-        found AS MATERIALIZED (
-            SELECT key,mbid,mode() WITHIN GROUP (ORDER BY name) AS name,
-                count(DISTINCT track_id) AS tracks,count(DISTINCT album_id) AS albums
-            FROM person GROUP BY key,mbid
-            HAVING $3='' OR bool_or(name ILIKE $3 ESCAPE '!')),
+    let rows: Vec<PersonRow> = sqlx::query_as(
+        "WITH found AS MATERIALIZED (
+            SELECT p.key,(array_agg(p.name ORDER BY p.tracks DESC,p.name))[1] AS name,
+                min(p.mbid::text)::uuid AS mbid,
+                (array_agg(p.artist_id ORDER BY p.tracks DESC,p.artist_id)
+                    FILTER (WHERE p.artist_id IS NOT NULL))[1] AS artist_id,
+                sum(p.tracks)::bigint AS tracks,sum(p.albums)::bigint AS albums
+            FROM music_role_people p
+            JOIN library_access g ON g.library_id=p.library_id AND g.account_id=$1
+            JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
+            WHERE p.role=$2 AND ($3='' OR p.spellings ILIKE $3 ESCAPE '!')
+            GROUP BY p.key),
         page AS (
             SELECT * FROM found
-            ORDER BY CASE WHEN $4 THEN tracks END DESC,lower(name),key LIMIT $5 OFFSET $6),
-        linked AS (
-            SELECT DISTINCT ON (p.key) p.key,a.id AS artist_id
-            FROM (SELECT key,mbid,artist_id,count(*) AS uses FROM person
-                WHERE artist_id IS NOT NULL AND key IN (SELECT key FROM page)
-                GROUP BY key,mbid,artist_id) p ",
-        visible_artist!("p.artist_id", "p.mbid"),
-        " ORDER BY p.key,p.uses DESC,a.id)
-        SELECT count.total,page.key,page.name,page.mbid,linked.artist_id,page.tracks,page.albums
+            ORDER BY CASE WHEN $4 THEN tracks END DESC,lower(name),key LIMIT $5 OFFSET $6)
+        SELECT count.total,page.key,page.name,page.mbid,a.id AS artist_id,page.tracks,page.albums
         FROM (SELECT count(*) AS total FROM found) count
-        LEFT JOIN page ON true LEFT JOIN linked ON linked.key=page.key
-        ORDER BY CASE WHEN $4 THEN page.tracks END DESC,lower(page.name),page.key"
-    ))
+        LEFT JOIN page ON true
+        LEFT JOIN entities a ON a.id=page.artist_id AND a.available AND a.library_id IN (
+            SELECT g.library_id FROM library_access g JOIN libraries l ON l.id=g.library_id
+            WHERE g.account_id=$1 AND l.removed_at IS NULL)
+        ORDER BY CASE WHEN $4 THEN page.tracks END DESC,lower(page.name),page.key",
+    )
     .bind(session.user)
     .bind(wanted)
     .bind(pattern)
     .bind(by_tracks)
     .bind(limit)
-    .bind(offset);
-    let rows: Vec<PersonRow> = if query.q.as_deref().is_none_or(str::is_empty) {
-        static KEPT: LazyLock<Kept<PeoplePage, Vec<PersonRow>>> = LazyLock::new(Default::default);
-        let libs = granted(&pool, session.user).await?;
-        let key = (session.user, libs, query.role, by_tracks, limit, offset);
-        let reader = pool.clone();
-        KEPT.get(key, async move { read.fetch_all(&reader).await })
-            .await?
-    } else {
-        read.fetch_all(&pool).await?
-    };
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
     let total = rows.first().map_or(0, |row| row.total);
     let people = rows
         .into_iter()
@@ -657,46 +638,30 @@ async fn credits(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<MusicCredits>, ApiError> {
-    static KEPT: LazyLock<Kept<(Uuid, Vec<Uuid>), MusicCredits>> = LazyLock::new(Default::default);
-    let libs = granted(&pool, session.user).await?;
-    let user = session.user;
-    KEPT.get(
-        (user, libs),
-        async move { count_credits(&pool, user).await },
-    )
-    .await
-    .map(Json)
-}
-
-async fn count_credits(pool: &PgPool, user: Uuid) -> Result<MusicCredits, ApiError> {
-    let works = sqlx::query_scalar(concat!(
-        works!("true"),
-        " SELECT count(*) FROM (SELECT FROM identified GROUP BY key HAVING count(title)>0) found"
-    ))
-    .bind(user)
-    .fetch_one(pool);
-    let (roles, works) = tokio::try_join!(role_people(pool, user), async {
-        works.await.map_err(ApiError::from)
+    let (roles, works) = tokio::try_join!(role_people(&pool, session.user), async {
+        sqlx::query_scalar(
+            "SELECT count(DISTINCT w.key) FROM music_work_titles w
+             JOIN library_access g ON g.library_id=w.library_id AND g.account_id=$1
+             JOIN libraries l ON l.id=w.library_id AND l.removed_at IS NULL",
+        )
+        .bind(session.user)
+        .fetch_one(&pool)
+        .await
+        .map_err(ApiError::from)
     })?;
-    Ok(MusicCredits { roles, works })
+    Ok(Json(MusicCredits { roles, works }))
 }
 
-/// The number of people in each role, with the identity rules of the list.
+/// The number of people in each role.
 async fn role_people(pool: &PgPool, account: Uuid) -> Result<Vec<MusicRolePeople>, ApiError> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
-        "WITH ",
-        credit!(),
-        ",
-        mine AS MATERIALIZED (
-            SELECT role,folded,mbid,count(*) FROM credit GROUP BY role,folded,mbid),
-        alias AS (
-            SELECT folded,min(mbid::text)::uuid AS mbid FROM mine WHERE mbid IS NOT NULL
-            GROUP BY folded HAVING count(DISTINCT mbid)=1)
-        SELECT m.role,count(DISTINCT coalesce('mbid:'||coalesce(m.mbid,a.mbid)::text,
-                'name:'||m.folded))
-        FROM mine m LEFT JOIN alias a ON m.mbid IS NULL AND a.folded=m.folded
-        GROUP BY m.role"
-    ))
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT role,count(*) FROM (
+            SELECT p.role,p.key FROM music_role_people p
+            JOIN library_access g ON g.library_id=p.library_id AND g.account_id=$1
+            JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
+            GROUP BY p.role,p.key) person
+         GROUP BY role",
+    )
     .bind(account)
     .fetch_all(pool)
     .await?;
@@ -809,9 +774,6 @@ struct WorkRow {
     movements: Option<i64>,
 }
 
-/// The account, its libraries, and the page.
-type WorksPage = (Uuid, Vec<Uuid>, i64, i64);
-
 async fn works(
     session: Session,
     State(pool): State<PgPool>,
@@ -820,67 +782,39 @@ async fn works(
     let pattern = pattern(query.q.as_deref())?;
     let (limit, offset) = page(query.limit, query.offset);
     let composer = query.composer.as_deref().map(person_key).transpose()?;
-    let (mut tracks, mut composer_key) = (None::<Vec<Uuid>>, None);
-    if let Some(key) = composer {
-        let key = canonical_person(&pool, session.user, key).await?;
-        let (id, name) = key.parts();
-        tracks = Some(
-            sqlx::query_scalar(concat!(
-                person!(),
-                " SELECT track_id FROM mine WHERE role='composer' AND track_id IS NOT NULL
-                  UNION SELECT t.id FROM mine m
-                  JOIN entities t ON t.parent_id=m.album_id AND t.kind='track' AND t.available
-                  WHERE m.role='composer' AND m.track_id IS NULL"
-            ))
-            .bind(session.user)
-            .bind(id)
-            .bind(name)
-            .fetch_all(&pool)
-            .await?,
-        );
-        composer_key = Some(key.text());
-    }
-    let all = tracks.is_none() && pattern.is_empty();
-    let read = sqlx::query_as(concat!(
-        works!("($2::uuid[] IS NULL OR w.entity_id=ANY($2))"),
-        ",
-        found AS MATERIALIZED (
-            SELECT key,mbid,mode() WITHIN GROUP (ORDER BY title) AS title,
-                count(DISTINCT album_id) AS recordings,
-                count(DISTINCT coalesce(number::text,lower(movement))) AS movements
-            FROM identified GROUP BY key,mbid
-            HAVING count(title)>0 AND ($3='' OR bool_or(title ILIKE $3 ESCAPE '!'))
-                AND ($4::text IS NULL OR bool_or($4=ANY(keys)))),
-        page AS (SELECT * FROM found ORDER BY lower(title),key LIMIT $5 OFFSET $6),
-        listed AS (
-            SELECT m.key,array_agg(names.name ORDER BY lower(names.name),names.key) AS composers
-            FROM (SELECT DISTINCT i.key,k.composer FROM identified i
-                CROSS JOIN unnest(i.keys) AS k(composer)
-                WHERE i.key IN (SELECT key FROM page)) m
-            JOIN names ON names.key=m.composer GROUP BY m.key)
-        SELECT count.total,page.key,page.title,page.mbid,listed.composers,
-            page.recordings,page.movements
-        FROM (SELECT count(*) AS total FROM found) count
-        LEFT JOIN page ON true LEFT JOIN listed ON listed.key=page.key
-        ORDER BY lower(page.title),page.key"
-    ))
-    .bind(session.user)
-    .bind(tracks)
-    .bind(pattern)
-    .bind(composer_key)
-    .bind(limit)
-    .bind(offset);
-    let rows: Vec<WorkRow> = if all {
-        static KEPT: LazyLock<Kept<WorksPage, Vec<WorkRow>>> = LazyLock::new(Default::default);
-        let libs = granted(&pool, session.user).await?;
-        let reader = pool.clone();
-        KEPT.get((session.user, libs, limit, offset), async move {
-            read.fetch_all(&reader).await
-        })
-        .await?
-    } else {
-        read.fetch_all(&pool).await?
+    let composer = match composer {
+        Some(key) => Some(canonical_person(&pool, session.user, key).await?.text()),
+        None => None,
     };
+    let rows: Vec<WorkRow> = sqlx::query_as(
+        "WITH found AS MATERIALIZED (
+            SELECT w.key,(array_agg(w.title ORDER BY w.recordings DESC,w.title))[1] AS title,
+                min(w.mbid::text)::uuid AS mbid,
+                (array_agg(w.fingerprint ORDER BY w.recordings DESC,w.fingerprint))[1] AS main,
+                (array_agg(w.library_id ORDER BY w.recordings DESC,w.fingerprint))[1] AS place,
+                sum(w.recordings)::bigint AS recordings,max(w.movements)::bigint AS movements
+            FROM music_work_titles w
+            JOIN library_access g ON g.library_id=w.library_id AND g.account_id=$1
+            JOIN libraries l ON l.id=w.library_id AND l.removed_at IS NULL
+            WHERE ($2='' OR w.spellings ILIKE $2 ESCAPE '!')
+                AND ($3::text IS NULL OR $3=ANY(w.composer_keys))
+            GROUP BY w.key),
+        page AS (SELECT * FROM found ORDER BY lower(title),key LIMIT $4 OFFSET $5)
+        SELECT count.total,page.key,page.title,page.mbid,
+            (SELECT w.composers FROM music_work_titles w
+                WHERE w.library_id=page.place AND w.fingerprint=page.main)
+                AS composers,
+            page.recordings,page.movements
+        FROM (SELECT count(*) AS total FROM found) count LEFT JOIN page ON true
+        ORDER BY lower(page.title),page.key",
+    )
+    .bind(session.user)
+    .bind(pattern)
+    .bind(composer)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await?;
     let total = rows.first().map_or(0, |row| row.total);
     let works = rows
         .into_iter()

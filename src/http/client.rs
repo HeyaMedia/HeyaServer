@@ -23,7 +23,7 @@ pub(in crate::http) use artwork::{
     remote_poster_source, save_upload, upload_preview,
 };
 pub(crate) use artwork::{
-    item_pictures, person_portrait, sweep as sweep_artwork, warm as warm_artwork,
+    in_use, item_pictures, person_portrait, sweep as sweep_artwork, warm as warm_artwork,
 };
 mod display;
 pub(in crate::http) use display::audio_label;
@@ -37,6 +37,7 @@ pub(in crate::http) use music_detail::preferred_file;
 pub(in crate::http) use music_files::{copy_files, picked_file, same_recording};
 pub(in crate::http) use waveform::{Audible, audible};
 mod music_people;
+pub(crate) use music_people::lists::{edited as credits_edited, follow as list_credits};
 mod recording;
 use aide::{
     OperationInput,

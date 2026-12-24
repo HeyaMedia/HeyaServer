@@ -1,5 +1,6 @@
 mod admin;
 pub(crate) use admin::sort_reviews;
+pub(crate) use client::list_credits;
 mod bulk;
 mod client;
 mod collections;
@@ -38,7 +39,7 @@ use uuid::Uuid;
 
 use crate::stats::{self, Stats};
 pub(crate) use client::{
-    choose_artwork, item_pictures, sweep_artwork, sweep_uploads, warm_artwork,
+    choose_artwork, in_use, item_pictures, sweep_artwork, sweep_uploads, warm_artwork,
 };
 use client::{cover_address, poster_address, slot_address, still_address, still_text_address};
 use error::{ApiError, Problem};
@@ -166,6 +167,7 @@ async fn limit_changes(limit: Duration, request: Request, next: Next) -> Respons
     let answer = tokio::time::timeout(limit, next.run(request)).await;
     if edits {
         crate::kept::forget();
+        client::credits_edited();
     }
     match answer {
         Ok(response) => response,
