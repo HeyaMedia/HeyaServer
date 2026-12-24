@@ -86,18 +86,75 @@ fn field<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// The named HTML characters that feed texts use.
+const ENTITIES: [(&str, char); 18] = [
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("nbsp", ' '),
+    ("ndash", '–'),
+    ("mdash", '—'),
+    ("lsquo", '‘'),
+    ("rsquo", '’'),
+    ("ldquo", '“'),
+    ("rdquo", '”'),
+    ("hellip", '…'),
+    ("bull", '•'),
+    ("middot", '·'),
+    ("copy", '©'),
+    ("reg", '®'),
+    ("trade", '™'),
+];
+
+/// Write out the HTML characters in a text whose tags are gone.
+fn entities(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('&') {
+        result.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let found = rest[1..]
+            .split_once(';')
+            .filter(|(name, _)| name.len() <= 8)
+            .and_then(|(name, _)| {
+                let code = if let Some(hex) = name.strip_prefix("#x").or(name.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(number) = name.strip_prefix('#') {
+                    number.parse().ok().and_then(char::from_u32)
+                } else {
+                    ENTITIES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+                };
+                Some((code?, name.len() + 2))
+            });
+        let (c, length) = found.unwrap_or(('&', 1));
+        result.push(c);
+        rest = &rest[length..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// The words of a text that may hold HTML, within `limit` bytes.
 fn plain(value: &str, limit: usize) -> Option<String> {
-    let mut result = String::new();
+    let mut text = String::new();
     let mut tag = false;
-    let mut space = false;
     for c in value.chars() {
         match c {
             '<' => {
                 tag = true;
-                space = !result.is_empty();
+                text.push(' ');
             }
             '>' if tag => tag = false,
             _ if tag => (),
+            _ => text.push(c),
+        }
+    }
+    let mut result = String::new();
+    let mut space = false;
+    for c in entities(&text).chars() {
+        match c {
             _ if c.is_whitespace() => space = !result.is_empty(),
             _ if c.is_control() => (),
             _ => {
