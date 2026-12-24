@@ -2444,7 +2444,7 @@ async fn whole_totals(
 }
 
 /// One row per letter gives the total and offsets without ranking or
-/// materializing each match.
+/// materializing each match. Digits and signs before the letters are all "#".
 fn letter_offsets(sql: &mut QueryBuilder<Postgres>, order: Direction) {
     let pick = match order {
         Direction::Asc => "min",
@@ -2457,12 +2457,17 @@ fn letter_offsets(sql: &mut QueryBuilder<Postgres>, order: Direction) {
     .push(pick)
     .push(
         "(sort_key) AS key FROM matches GROUP BY 1), initials AS (
-        SELECT CASE WHEN first=' ' THEN '#' ELSE upper(first COLLATE \"default\") END letter,
+        SELECT CASE WHEN first COLLATE \"default\" ~ '^[[:alpha:]]'
+                THEN upper(first COLLATE \"default\")
+            WHEN first<'a' THEN '#' END letter,
             sum(n) n,",
     )
     .push(pick)
     .push(
-        "(key) first_key FROM firsts GROUP BY 1),
+        // A symbol that sorts among or after the letters has no letter of its
+        // own, but counts in the offsets of those that follow it.
+        "(key) first_key FROM firsts GROUP BY 1,
+            CASE WHEN first COLLATE \"default\" !~ '^[[:alpha:]]' AND first>='a' THEN first END),
         offsets AS (SELECT letter,n,first_key,
             (sum(n) OVER (ORDER BY first_key",
     )
@@ -2477,7 +2482,7 @@ fn letter_totals(sql: &mut QueryBuilder<Postgres>, order: Direction) {
             ORDER BY first_key",
     )
     .push(order.sql())
-    .push(") FROM offsets),'[]'::jsonb)");
+    .push(") FROM offsets WHERE letter IS NOT NULL),'[]'::jsonb)");
 }
 
 type LibraryRows = (
