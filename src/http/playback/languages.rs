@@ -194,6 +194,23 @@ pub(super) async fn remember(
     Ok(())
 }
 
+/// Whether the account has chosen an audio and a subtitle for the film, or for
+/// the series of an episode.
+pub(super) async fn remembered(pool: &PgPool, account: Uuid, item: Uuid) -> Result<(bool, bool)> {
+    Ok(sqlx::query_as(
+        "WITH t AS (SELECT CASE WHEN e.kind='episode' THEN s.parent_id ELSE e.id END AS id
+            FROM entities e LEFT JOIN entities s ON s.id=e.parent_id WHERE e.id=$2)
+         SELECT EXISTS(SELECT FROM config,t WHERE account_id=$1
+                    AND key='audio_language_'||replace(t.id::text,'-','')),
+                EXISTS(SELECT FROM config,t WHERE account_id=$1
+                    AND key='subtitles_'||replace(t.id::text,'-',''))",
+    )
+    .bind(account)
+    .bind(item)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// What the account wants for one file.
 #[derive(Default)]
 pub(super) struct Wanted(BTreeMap<String, String>);

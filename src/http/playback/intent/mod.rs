@@ -1,4 +1,5 @@
 //! Account-owned video sessions. Only an explicit start or transition issues a ticket.
+mod page;
 mod sequence;
 mod transition;
 mod versions;
@@ -14,6 +15,7 @@ const AUTOPLAY_LIMIT: u32 = 3;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
+        .merge(page::routes())
         .merge(transition::routes())
         .merge(warm::routes())
         .api_route(
