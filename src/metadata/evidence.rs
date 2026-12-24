@@ -558,8 +558,10 @@ pub(super) async fn load_with(
         }
     }
     // Nobody has the ID in the file tags any more. Search by name instead.
-    let store_id_gone: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM entity_metadata WHERE entity_id=$1 AND last_error=$2)",
+    let (store_id_gone, matched): (bool, bool) = sqlx::query_as(
+        "SELECT coalesce(bool_or(last_error=$2),false),
+                coalesce(bool_or(provider_entity_key IS NOT NULL),false)
+         FROM entity_metadata WHERE entity_id=$1",
     )
     .bind(id)
     .bind(STORE_ID_GONE)
@@ -573,7 +575,9 @@ pub(super) async fn load_with(
     {
         details.remove("musicbrainz_release");
     }
+    // The store IDs of the files count only for an item without a record.
     if !store_id_gone
+        && !matched
         && matches!(local.kind.as_str(), "artist" | "album" | "track")
         && !["musicbrainz", "musicbrainz_release", "apple", "deezer"]
             .iter()
