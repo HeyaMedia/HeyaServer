@@ -118,7 +118,10 @@ async fn download(
         return Err(bad("not_a_track"));
     }
     selection.order.chosen = wanted.file_id;
-    let candidate = choose(pool, session, &selection, profile).await?;
+    // The music limit is applied below, to the copy that is kept.
+    let mut planning = session.clone();
+    planning.rights.limits.max_music_kbps = None;
+    let candidate = choose(pool, &planning, &selection, profile).await?;
     if candidate.plan.action != Action::Direct {
         return Err(bad("needs_conversion"));
     }

@@ -780,7 +780,13 @@ async fn issue(
     let one_mix = candidate.source.probe["streams"]
         .as_array()
         .is_some_and(|s| s.iter().filter(|s| s["codec_type"] == "audio").count() == 1);
-    let mut prepared = prepare(pool, file_id, candidate.source, &req.profile).await?;
+    // The music limit of a player of whole files was applied above, to the copy
+    // or to the original, as in `consider`.
+    let mut source = candidate.source;
+    if req.profile.seekable_files_only() {
+        source.limits.max_music_kbps = None;
+    }
+    let mut prepared = prepare(pool, file_id, source, &req.profile).await?;
     // Known before the ticket exists: it opens the copy only.
     prepared.copy_only = forced;
     let audible = if chapter.is_none() && one_mix {
