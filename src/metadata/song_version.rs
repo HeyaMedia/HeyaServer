@@ -9,6 +9,7 @@
 //! The queued state names the proposed recording, or is empty.
 
 use super::{checks, evidence, hierarchy, listed, snapshots, work::Job};
+use crate::rounds;
 use anyhow::Result;
 use heya_metadata_client::{Client, Uuid};
 use sqlx::PgPool;
@@ -80,22 +81,44 @@ pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
 }
 
 /// Queue songs matched in the last hour whose record is more than a tenth and
-/// ten seconds off. Files of about thirty seconds are samples.
+/// ten seconds off. Files of about thirty seconds are samples. A round looks at
+/// the songs that were matched, edited or probed since the one before; once a
+/// day all songs matched in the last 25 hours are read, for what that missed.
 async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
-    sqlx::query(
+    let round = rounds::since(pool, "far_songs").await?;
+    let (changed, window) = match round.since {
+        Some(_) => (
+            "JOIN (SELECT entity_id FROM entity_metadata
+                     WHERE refreshed_at>=$4::timestamptz-interval '10 minutes'
+                 UNION SELECT e.id FROM libraries l
+                     JOIN entities e ON e.library_id=l.id AND e.changed_at>=$4
+                     WHERE l.removed_at IS NULL AND l.kind='music' AND e.kind='track'
+                 UNION SELECT s.entity_id FROM library_files f
+                     JOIN entity_files s ON s.file_id=f.id
+                     WHERE f.class='primary' AND f.probed_at>=$4) c ON c.entity_id=m.entity_id",
+            "1 hour",
+        ),
+        None => ("", "25 hours"),
+    };
+    let sql = format!(
         "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT $1,t.id,'',now(),0 FROM entity_metadata m
+         SELECT $1,t.id,'',now(),0 FROM entity_metadata m {changed}
          JOIN entities t ON t.id=m.entity_id AND t.kind='track' AND t.available
-             AND t.duration_ms>0 AND t.duration_ms NOT BETWEEN 25000 AND 35000
+             AND t.duration_ms>0 AND t.duration_ms NOT BETWEEN $2 AND $3
          JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
-         WHERE m.refreshed_at>now()-interval '1 hour' AND m.match_state='ready'
+         WHERE m.refreshed_at>now()-interval '{window}' AND m.match_state='ready'
            AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/10,10000)
-         ON CONFLICT(job,entity_id) DO NOTHING",
-    )
-    .bind(JOB)
-    .execute(pool)
-    .await?;
-    Ok(())
+         ON CONFLICT(job,entity_id) DO NOTHING"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(JOB)
+        .bind(25_000_i64)
+        .bind(35_000_i64);
+    if let Some(since) = round.since {
+        query = query.bind(since);
+    }
+    query.execute(pool).await?;
+    round.finish(pool).await
 }
 
 #[derive(sqlx::FromRow)]

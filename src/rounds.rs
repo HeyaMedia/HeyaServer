@@ -129,3 +129,48 @@ impl Round {
         Ok(())
     }
 }
+
+/// For a check that reads what changed since its last round, and once a day
+/// more than that. The mark is in `background_rounds`.
+pub(crate) struct Since {
+    job: &'static str,
+    now: DateTime<Utc>,
+    full: DateTime<Utc>,
+    /// None for the daily read.
+    pub(crate) since: Option<DateTime<Utc>>,
+}
+
+pub(crate) async fn since(pool: &PgPool, job: &'static str) -> sqlx::Result<Since> {
+    let now = horizon(pool).await?;
+    let mark: Option<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT marked_at,sweep_started_at FROM background_rounds
+         WHERE job=$1 AND sweep_started_at>$2-interval '1 day'",
+    )
+    .bind(job)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    Ok(Since {
+        job,
+        now,
+        full: mark.map_or(now, |(_, full)| full),
+        since: mark.map(|(marked, _)| marked - chrono::Duration::minutes(1)),
+    })
+}
+
+impl Since {
+    /// Move the mark. A round that did not get here is read again.
+    pub(crate) async fn finish(self, pool: &PgPool) -> sqlx::Result<()> {
+        sqlx::query(
+            "INSERT INTO background_rounds(job,marked_at,sweep_started_at)
+             VALUES($1,$2,$3) ON CONFLICT(job) DO UPDATE
+             SET marked_at=excluded.marked_at,sweep_started_at=excluded.sweep_started_at",
+        )
+        .bind(self.job)
+        .bind(self.now)
+        .bind(self.full)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+}

@@ -25,6 +25,8 @@ use crate::{
 
 pub(crate) const HIDDEN: &str = "short_hidden";
 const ENDING: &str = "ending";
+/// When the end of a reachable file could not be read, and of which version.
+const FAILED: &str = "ending_failed";
 /// Songs whose file was out of reach, in `background_checks`.
 const UNREACHED: &str = "short_ending";
 
@@ -206,18 +208,32 @@ async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result
     .fetch_all(pool)
     .await?;
     let songs = [round.songs.as_slice(), &retries].concat();
-    for row in candidates(pool, None, Some(&songs)).await? {
+    let listed = candidates(pool, None, Some(&songs)).await?;
+    let files: Vec<Uuid> = listed.iter().map(|row| row.file_id).collect();
+    drop_endings(pool, &songs, &files).await?;
+    for row in listed {
         if row.ending().is_some() || skipped.contains(&row.file_id) {
             continue;
         }
         if let Err(error) = check(pool, &row).await {
+            let reason = format!("{error:#}");
             if volume::unreachable(&error) {
                 let again = [(row.id, String::new())];
                 checks::save(pool, UNREACHED, &again, Duration::from_secs(3600)).await?;
             } else {
                 skipped.insert(row.file_id);
+                sqlx::query(
+                    "INSERT INTO library_files_details(file_id,key,ordinal,value)
+                     SELECT id,$2,0,$3 FROM library_files WHERE id=$1
+                     ON CONFLICT(file_id,key,ordinal) DO UPDATE SET value=excluded.value",
+                )
+                .bind(row.file_id)
+                .bind(FAILED)
+                .bind(format!("{} {}", chrono::Utc::now().to_rfc3339(), row.stamp))
+                .execute(pool)
+                .await?;
             }
-            tracing::warn!(file_id=%row.file_id, %error, "could not check how a song ends");
+            tracing::warn!(file_id=%row.file_id, %reason, "could not check how a song ends");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -230,6 +246,26 @@ async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result
     .execute(pool)
     .await?;
     round.finish(pool).await
+}
+
+/// Forget what was read of the files of `songs` that are not on the list. A
+/// file that is being rescanned, or that several songs share, keeps it.
+async fn drop_endings(pool: &PgPool, songs: &[Uuid], listed: &[Uuid]) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM library_files_details d USING library_files f,entity_files x
+         WHERE d.file_id=f.id AND d.key IN ($3,$4) AND f.status='ok' AND NOT f.rescan_needed
+             AND x.file_id=f.id AND x.entity_id=ANY($1)
+             AND d.file_id NOT IN (SELECT unnest($2::uuid[]))
+             AND NOT EXISTS (SELECT FROM entity_files o
+                 WHERE o.file_id=f.id AND o.entity_id<>x.entity_id)",
+    )
+    .bind(songs)
+    .bind(listed)
+    .bind(ENDING)
+    .bind(FAILED)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn check(pool: &PgPool, row: &Candidate) -> Result<()> {
@@ -261,6 +297,11 @@ async fn check(pool: &PgPool, row: &Candidate) -> Result<()> {
     .bind(&row.stamp)
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM library_files_details WHERE file_id=$1 AND key=$2")
+        .bind(row.file_id)
+        .bind(FAILED)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
