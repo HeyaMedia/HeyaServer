@@ -106,9 +106,8 @@ impl<'name> Key<'name> {
             (Account, name) => account_kind(name).ok_or(unknown)?,
             (
                 Library,
-                "scheduled_scans" | "metadata_lookups" | "sonic_scheduled" | "watch" | "upstream"
-                | "marker_detection" | "refresh_metadata" | "artwork" | "cast_members" | "ratings"
-                | "missing_episodes",
+                "scheduled_scans" | "metadata_lookups" | "sonic_scheduled" | "watch"
+                | "marker_detection",
             ) => Bool,
             (Library, "metadata_refresh_days") => MetadataRefreshDays,
             (Library, "metadata_language") => Text,

@@ -37,13 +37,7 @@ const LIBRARY_SETTINGS: &[&str] = &[
     "metadata_lookups",
     "sonic_scheduled",
     "watch",
-    "upstream",
     "marker_detection",
-    "refresh_metadata",
-    "artwork",
-    "cast_members",
-    "ratings",
-    "missing_episodes",
     "metadata_refresh_days",
     "metadata_language",
 ];
