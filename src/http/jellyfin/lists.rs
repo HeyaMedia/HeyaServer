@@ -978,6 +978,27 @@ pub(super) async fn no_intros(
     json(&page(Vec::<Item>::new(), 0))
 }
 
+/// The further parts of a title that lies in several files. Heya plays the first
+/// part only, so it says that it cannot when there are more.
+pub(super) async fn further_parts(
+    caller: Caller,
+    State(pool): State<PgPool>,
+    names: Names,
+) -> Answer<Json<Value>> {
+    let id = named(&names, "item")?;
+    exists(&pool, &caller, id).await?;
+    let more: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM entity_files WHERE entity_id=$1 AND part_number>1)",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    if more {
+        return Err(Refusal::Unsupported);
+    }
+    json(&page(Vec::<Item>::new(), 0))
+}
+
 pub(super) async fn exists(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<()> {
     let found: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS(SELECT FROM entities e WHERE e.id=$1 AND e.library_id=ANY($2)

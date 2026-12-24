@@ -82,7 +82,7 @@ LISTS = {
 }
 SHUT = [f"/Items/{one}" for one in hidden] + [f"/Items/{one}/Images/Primary" for one in hidden] + [
     f"/Items?parentId={show}", f"/Items?parentId={season}", f"/Shows/{show}/Seasons",
-    f"/Shows/{show}/Episodes", f"/MediaSegments/{film}", f"/Items/{film}/SpecialFeatures",
+    f"/Shows/{show}/Episodes", f"/MediaSegments/{film}", f"/Items/{film}/SpecialFeatures", f"/Videos/{film}/AdditionalParts",
     f"/UserItems/{film}/UserData", f"/Videos/{film}/stream?static=true", f"/Items/{film}/Download",
     f"/Videos/{film}/stream?static=true&mediaSourceId={sources[film]['Id']}",
 ]

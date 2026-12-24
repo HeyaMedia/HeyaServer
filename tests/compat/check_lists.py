@@ -99,6 +99,10 @@ kept, token = token, None
 for path in (poster, "/Items", "/UserViews", f"/Items/{film['Id']}", "/Persons"):
     expect(f"{path} without a sign-in", ask(path)[0], 401)
 token = kept
+expect("no further parts", ask(f"/Videos/{film['Id']}/AdditionalParts")[1]["Items"], [])
+sql(BOX, f"UPDATE entity_files SET part_number=2 WHERE entity_id='{film['Id']}'")
+expect("further parts are not played", ask(f"/Videos/{film['Id']}/AdditionalParts")[0], 501)
+sql(BOX, f"UPDATE entity_files SET part_number=1 WHERE entity_id='{film['Id']}'")
 sql(BOX, "UPDATE accounts SET is_admin=false")
 sql(BOX, "DELETE FROM library_access WHERE library_id IN (SELECT id FROM libraries WHERE kind='movies')")
 expect("one library", [v["CollectionType"] for v in ask("/UserViews")[1]["Items"]], ["tvshows"])
@@ -107,6 +111,7 @@ for path in (poster, f"/Items/{film['Id']}", f"/Items/{films}", f"/MediaSegments
     expect(f"hidden {path}", ask(path)[0], 404)
 expect("hidden library as parent", ask("/Items", parentId=films)[0], 404)
 expect("hidden by ID", names(ids=film["Id"]), [])
+expect("hidden parts", ask(f"/Videos/{film['Id']}/AdditionalParts")[0], 404)
 expect("hidden in search", names(searchTerm="blue", recursive="true"), [])
 expect("hidden among the latest", [i["Type"] for i in ask("/Items/Latest")[1]], ["Series"])
 expect("hidden folders", len(ask("/Library/VirtualFolders")[1]), 1)

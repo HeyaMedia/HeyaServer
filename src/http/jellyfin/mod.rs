@@ -134,6 +134,7 @@ fn routes() -> Router<PgPool> {
             get(playback::info).post(playback::info),
         )
         .route("/items/{item}/download", get(stream::download))
+        .route("/videos/{item}/additionalparts", get(lists::further_parts))
         .route("/videos/{item}/{name}", get(stream::stream))
         .route(
             "/videos/{item}/{source}/subtitles/{index}/{name}",
