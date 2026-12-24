@@ -207,3 +207,93 @@ async fn an_album_joined_from_two_folders_stays_one() {
         assert_eq!(albums(&db).await, [("Y".to_owned(), 2)]);
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
+async fn two_entries_of_one_record_are_joined() {
+    let pg = Postgres::with_storage("512m").await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("Music");
+    for (folder, artist) in [
+        ("a", "Alpha"),
+        ("b", "Beta"),
+        ("c", "Gamma"),
+        ("d", "Delta"),
+    ] {
+        let folder = root.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        let artist = format!("artist={artist}");
+        let album = format!("album={artist}");
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=440",
+            "-t",
+            "1",
+            "-metadata",
+            &artist,
+            "-metadata",
+            &album,
+            "-metadata",
+            "title=Song",
+            "-metadata",
+            "track=1",
+        ];
+        ffmpeg(&args, &folder.join("01 - Song.flac")).await;
+    }
+    let path = root.to_str().unwrap();
+    service
+        .json(&["library", "add", "twins", "music", path])
+        .await;
+    service
+        .json(&["library", "scan", "twins", "--probe-limit", "0"])
+        .await;
+    service
+        .json(&["library", "probe", "twins", "--limit", "10"])
+        .await;
+    // Alpha and Beta become two spellings with one record. Gamma and Delta
+    // share a record too, but not a name.
+    for (from, to, record) in [
+        ("Alpha", "Dr. Phunk", 1),
+        ("Beta", "Dr Phunk", 1),
+        ("Gamma", "Gamma", 2),
+        ("Delta", "Delta", 2),
+    ] {
+        sqlx::query(
+            "WITH named AS (UPDATE entities SET title=$2 WHERE kind='artist' AND title=$1 RETURNING id)
+             INSERT INTO entity_metadata(entity_id,kind,match_state,provider_entity_key)
+             SELECT id,'artist','ready',$3::uuid FROM named
+             ON CONFLICT(entity_id) DO UPDATE SET match_state='ready',
+                 provider_entity_key=excluded.provider_entity_key",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(format!("00000000-0000-0000-0000-00000000000{record}"))
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    service.setting("HEYA_METADATA_URL", "http://127.0.0.1:1");
+    service.setting("HEYA_METADATA_TOKEN", "join-fixture");
+    let _running = service.start("worker").await;
+    let artists = async || -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT count(a.id) FROM entities r LEFT JOIN entities a ON a.parent_id=r.id
+             WHERE r.kind='artist' GROUP BY r.id ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    for _ in 0..200 {
+        if artists().await.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(artists().await, [1, 1, 2]);
+}

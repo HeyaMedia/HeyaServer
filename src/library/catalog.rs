@@ -2,6 +2,7 @@
 
 mod aired;
 mod albums;
+mod artist_join;
 mod joint;
 mod namesakes;
 mod order;
@@ -11,6 +12,7 @@ mod spellings;
 mod store;
 
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
+pub(crate) use artist_join::run as join_artist_entries;
 pub(crate) use joint::{Credited, alike, arrange, is_joint, pieces};
 pub(crate) use order::{absolute_only, place_episodes};
 pub(crate) use plan::{artist_key, namesake_key};

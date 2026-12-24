@@ -314,6 +314,10 @@ To choose the artist in `POST /v1/admin/libraries/{id}/files/assign`, send one o
 
 A move keeps the album and song IDs, so plays, ratings, playlists and lyric edits stay with them. Unassign returns the files to their own artist.
 
+#### Two entries of one record
+
+Every 10 minutes the server joins two artist entries of one library that hold the same accepted record and have one name, apart from case, spaces and punctuation. The entry with the most songs stays. A match made by hand joins only another made by hand, and a song under inspection makes the pair wait. What the join removed is kept for 90 days in `artist-joins` in the data directory.
+
 ### Review matches
 
 Run `heya migrate` to apply metadata recovery and library review in dependency order.
