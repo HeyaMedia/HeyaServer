@@ -5,7 +5,8 @@
 //! - One candidate of the lookup is on the list, and its length agrees.
 //! - Several are, and agree in length. A file that says explicit or clean gets
 //!   the recording of that kind. Otherwise it gets the one on the most
-//!   editions, and a tie stays for the user.
+//!   editions. In a tie, entries with the same notes on separate editions are
+//!   one song. Any other tie stays for the user.
 //! - No candidate of the lookup answers, or it had none, and one recording on
 //!   the list has the song's title and length. Where no edition gives a
 //!   length, the title alone must name one recording.
@@ -508,7 +509,24 @@ fn chosen(
     match counts.as_slice() {
         [(_, id)] => Some((*id, "most_editions")),
         [(most, id), (next, _), ..] if most > next => Some((*id, "most_editions")),
-        _ => None,
+        // The same song entered again for another edition. When one edition
+        // holds two of them, or their notes differ, they are not the same.
+        [_, _, ..] => {
+            let same = left.windows(2).all(|pair| {
+                advised(&pair[0].note) == advised(&pair[1].note)
+                    && versions(&pair[0].note) == versions(&pair[1].note)
+            });
+            let apart = editions.iter().all(|list| {
+                let held: BTreeSet<Uuid> = recordings(list)
+                    .map(|(id, _)| id)
+                    .filter(|id| left.iter().any(|version| version.id == *id))
+                    .collect();
+                held.len() <= 1
+            });
+            let first = left.iter().map(|version| version.id).min();
+            first.filter(|_| same && apart).map(|id| (id, "same_song"))
+        }
+        [] => None,
     }
 }
 
@@ -829,9 +847,11 @@ async fn settle(
         };
         // A version note that the file does not share, such as "clean", is
         // read by the advisory rule; "live" or "instrumental" rules it out.
-        if song
-            .versions(&read.note)
-            .is_subset(&song.versions(&song.title))
+        // The only entry on the album's own list is ours, whatever its note.
+        if (ids.len() == 1 && !elsewhere)
+            || song
+                .versions(&read.note)
+                .is_subset(&song.versions(&song.title))
         {
             found.push(read);
         }
@@ -848,7 +868,11 @@ async fn settle(
         }
     };
     let Some((id, rule)) = choice else {
-        return Ok("several fit");
+        return Ok(if found.is_empty() {
+            "another version"
+        } else {
+            "several fit"
+        });
     };
     if contradicts(&wanted.ids, id, links)
         || taken(pool, &song, id).await?

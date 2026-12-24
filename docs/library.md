@@ -279,12 +279,13 @@ Heya reads the tagged edition, or at most eight editions.
 - "(Original Mix)" equals the bare title only if no other version of the song has that length. A store's copy of the same song is not another version.
 
 - Several candidates are on the list at the song's length: a file that says explicit or clean gets the recording of that kind.
-  Otherwise the song gets the recording on the most editions. A tie stays in review.
+  Otherwise the song gets the recording on the most editions.
+  In a tie, entries with the same notes on separate editions are one song. Any other tie stays in review.
 
 A file says it in the `itunesadvisory` tag, or in brackets in its title or name.
 A recording whose version note says more than the file does, such as "live", is not chosen.
 A version word from the album's own title does not count.
-Heya keeps the rule as `recording_choice` on the song: `album_track`, `most_editions`, `advisory` or `only_candidate`.
+Heya keeps the rule as `recording_choice` on the song: `album_track`, `most_editions`, `advisory`, `same_song` or `only_candidate`.
 The last one means that the list does not hold the song, and one candidate of its artist has its title and length. When the list does not settle a song, the reason is kept as `album_list_reason`.
 Songs without a length stay in review.
 The album must have a tag for its record, or at least half of its songs on the list.
