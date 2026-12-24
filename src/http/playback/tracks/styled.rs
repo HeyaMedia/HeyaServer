@@ -207,6 +207,11 @@ fn whole(input: &MediaInput) -> Result<()> {
 }
 
 async fn extract(input: &MediaInput, stream: u32) -> Result<Vec<u8>> {
+    let copy = ["-c", "copy", "-f", "ass"];
+    let text = super::indexed(input, stream, &copy, MAX_ASS).await;
+    if let Some(text) = text.map_err(ApiError::unavailable)? {
+        return Ok(text);
+    }
     let mut command = inspector("ffmpeg", input);
     command.args(["-nostdin", "-i"]).arg(input).args([
         "-map",

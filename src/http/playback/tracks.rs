@@ -1,6 +1,7 @@
 pub(super) mod discovery;
 pub(super) mod downloads;
 pub(super) mod item;
+mod mkv;
 mod signs;
 pub(super) mod styled;
 
@@ -25,7 +26,10 @@ use super::{
     plan::{self, Action, ExternalSubtitle, Plan, Profile},
     render,
 };
-use crate::{http::ApiError, library::volume::MediaInput};
+use crate::{
+    http::ApiError,
+    library::volume::{self, MediaInput},
+};
 
 #[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackChoices")]
@@ -944,6 +948,40 @@ pub(super) async fn text(
     Ok(bytes)
 }
 
+/// A text track through the index of the file, when that has all lines. None
+/// when FFmpeg has to read the file itself.
+async fn indexed(
+    input: &MediaInput,
+    track: u32,
+    options: &[&str],
+    limit: u64,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    match mkv::read(input, track, options, limit).await {
+        Ok(text) => Ok(text.filter(|text| !text.is_empty())),
+        // Nobody asks a storage twice that does not answer.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<volume::Error>(),
+                Some(volume::Error::Unreachable(_))
+            ) =>
+        {
+            Err(error)
+        }
+        Err(error) => {
+            tracing::debug!(track, %error, "could not read a subtitle through the index");
+            Ok(None)
+        }
+    }
+}
+
+async fn webvtt(input: &MediaInput, track: u32) -> anyhow::Result<Vec<u8>> {
+    let text = indexed(input, track, &["-f", "webvtt"], render::MAX_VTT).await?;
+    match text.filter(|text| text.starts_with(b"WEBVTT")) {
+        Some(text) => Ok(text),
+        None => render::subtitle(input, track).await,
+    }
+}
+
 /// The text read from the file. FFmpeg reads the whole file for it,
 /// which takes long over a network. Requests that come together share one run,
 /// and it has places of its own, so that no player waits for it.
@@ -958,7 +996,7 @@ async fn inside(
     let run = shared(&READINGS, (file, stamp.to_owned(), track), || {
         async move {
             let _place = PLACES.acquire().await.ok()?;
-            match render::subtitle(&input, track).await {
+            match webvtt(&input, track).await {
                 Ok(bytes) => Some(bytes.into()),
                 Err(error) => {
                     tracing::warn!(%file, track, %error, "could not read a subtitle");

@@ -801,6 +801,28 @@ pub(crate) enum MediaInput {
     Url(loopback::Lease),
 }
 
+/// Reads at any place of a file, also at the same time.
+pub(crate) struct Random {
+    handle: Arc<dyn Handle>,
+    size: u64,
+}
+
+impl Random {
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// `len` bytes, or fewer when the file ends before.
+    pub(crate) async fn read(&self, offset: u64, len: usize) -> Result<Bytes, Error> {
+        let len = self.size.saturating_sub(offset).min(len as u64) as usize;
+        let bytes = self.handle.read_at(offset, len).await?;
+        if bytes.len() != len {
+            return Err(Error::Changed);
+        }
+        Ok(bytes)
+    }
+}
+
 impl MediaInput {
     /// The value for `-protocol_whitelist`.
     pub(crate) fn protocols(&self) -> &'static str {
@@ -818,6 +840,37 @@ impl MediaInput {
                 Err(Error::Unreachable(io::ErrorKind::ConnectionAborted.into()))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// The same file, to read parts of it here.
+    pub(crate) async fn random(&self) -> Result<Random, Error> {
+        match self {
+            Self::Url(lease) => {
+                let file = lease.file().await?;
+                match file.reader {
+                    Reader::Ranged(reader) => Ok(Random {
+                        handle: reader.handle,
+                        size: file.size,
+                    }),
+                    Reader::Local(_) => Err(Error::Changed),
+                }
+            }
+            Self::Path(path) => {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    // Opening a pipe would wait for its writer.
+                    if !std::fs::metadata(&path)?.is_file() {
+                        return Err(Error::Io(io::ErrorKind::Unsupported.into()));
+                    }
+                    let file = std::fs::File::open(path)?;
+                    let size = file.metadata()?.len();
+                    let handle = Arc::new(local::Pread(Arc::new(file)));
+                    Ok(Random { handle, size })
+                })
+                .await
+                .map_err(io::Error::other)?
+            }
         }
     }
 

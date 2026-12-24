@@ -76,6 +76,14 @@ impl Lease {
         self.grant.lost.load(Relaxed)
     }
 
+    /// The file itself, for a reader within Heya. It must still be this version.
+    pub(super) async fn file(&self) -> Result<super::File, Error> {
+        self.grant
+            .volume
+            .handy(&self.grant.path, &self.grant.stamp)
+            .await
+    }
+
     pub(super) fn failed(&self) -> bool {
         self.grant.failed.load(Relaxed)
     }

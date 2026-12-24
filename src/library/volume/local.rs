@@ -565,7 +565,7 @@ impl Remote for Local {
     }
 }
 
-struct Pread(Arc<fs::File>);
+pub(super) struct Pread(pub(super) Arc<fs::File>);
 
 impl Handle for Pread {
     fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, Result<Bytes, Error>> {

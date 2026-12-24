@@ -1176,7 +1176,7 @@ pub(super) async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
     }
 }
 
-const MAX_VTT: u64 = 8 << 20;
+pub(super) const MAX_VTT: u64 = 8 << 20;
 pub(super) const MAX_SIDECAR: u64 = 4 << 20;
 
 /// FFmpeg reads the whole file, so this has time for a large one over a network.
