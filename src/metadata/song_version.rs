@@ -145,6 +145,8 @@ async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
          JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
          WHERE m.refreshed_at>now()-interval '{window}' AND m.match_state='ready'
            AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/50,3000)
+           AND (t.added_at>='{RULE_FROM}'
+               OR abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/10,10000))
          ON CONFLICT(job,entity_id) DO NOTHING"
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -377,6 +379,7 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
     if (differs || searched)
         && let Some(id) = by_deezer(pool, client, song, job).await?
         && tried.insert(id)
+        && same_artist(client, song, job.provider, id).await?
         && holds(client, song, id, job).await?
     {
         return Ok(Some(id));
@@ -390,6 +393,22 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
         return Ok(Some(id));
     }
     Ok(None)
+}
+
+/// Whether a recording is by the artist of the one the song has.
+async fn same_artist(
+    client: &Client,
+    song: &Song,
+    present: Option<Uuid>,
+    id: Uuid,
+) -> Result<bool> {
+    let Some(present) = present else {
+        return Ok(false);
+    };
+    let found = client
+        .versions(present, &song.title, parts(&song.title).0)
+        .await?;
+    Ok(found.recordings.iter().any(|r| r.id == id))
 }
 
 /// The recording of the file's own Deezer ID, when the service knows it.
