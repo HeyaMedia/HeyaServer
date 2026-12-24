@@ -194,6 +194,54 @@ impl Tags {
     }
 }
 
+/// Words by which a title says that it is another edition than the plain one.
+const EDITIONS: [&str; 5] = ["deluxe", "anniversary", "expanded", "remaster", "live"];
+
+fn edition_words(title: &str) -> Vec<&'static str> {
+    let words: Vec<_> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .collect();
+    EDITIONS
+        .into_iter()
+        .filter(|edition| {
+            words
+                .iter()
+                .any(|w| w == edition || (*edition == "remaster" && w.starts_with("remaster")))
+        })
+        .collect()
+}
+
+fn folded(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+impl Tags {
+    /// How much the files say that they are this edition: its ID or barcode,
+    /// or its name in their album title.
+    fn naming(&self, edition: &ReleaseEdition) -> i32 {
+        let albums: Vec<&str> = self
+            .0
+            .iter()
+            .filter(|(k, _)| k.ends_with("_tag_album"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let said: HashSet<_> = albums.iter().flat_map(|a| edition_words(a)).collect();
+        let theirs = edition_words(&edition.title);
+        let shared = theirs.iter().filter(|w| said.contains(*w)).count();
+        let exact = albums.iter().any(|a| folded(a) == folded(&edition.title));
+        let id = edition.id.to_string();
+        let identified = self.any(&["musicbrainz_release"], Some(&id))
+            || self.any(&["probe_music_tag_barcode"], edition.barcode.as_deref());
+        i32::from(identified) * 10 + i32::from(exact) * 2 + shared as i32 * 2
+            - (theirs.len() - shared) as i32
+    }
+}
+
 /// The result for one album.
 struct Verdict<'a> {
     state: &'static str,
@@ -224,6 +272,8 @@ fn judge<'a>(
     }
     ranked.sort_by_cached_key(|(e, s)| {
         (
+            Reverse(s.fitting),
+            Reverse(tags.naming(e)),
             s.rank(),
             Reverse(tags.backing(e)),
             Some(e.id) != present,
@@ -368,13 +418,17 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
         return Ok(false);
     };
     enqueue(pool).await?;
-    let due: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now() AND state=''
+    let queued: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT entity_id,state='back' FROM background_checks
+         WHERE job=$1 AND due_at<=now() AND state IN ('','back')
          ORDER BY due_at,entity_id LIMIT 500",
     )
     .bind(JOB)
     .fetch_all(pool)
     .await?;
+    // "back" marks one that is to return to what its files name.
+    let back: HashSet<Uuid> = queued.iter().filter(|q| q.1).map(|q| q.0).collect();
+    let due: Vec<Uuid> = queued.into_iter().map(|q| q.0).collect();
     // Those that wait for a search are only asked how it stands, so that they
     // do not take the turn of albums that were never compared.
     let waiting = look(pool, client).await?;
@@ -422,7 +476,8 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
                 continue;
             }
             let id = album.job.id;
-            let wait = match settle(pool, client, album, answer).await {
+            let hold = HOLD && !back.contains(&id);
+            let wait = match settle(pool, client, album, answer, hold).await {
                 Ok(Next::Done) => AGE,
                 Ok(Next::Seek(bound)) => {
                     sought.push((id, bound));
@@ -450,7 +505,9 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
 }
 
 fn version(bound: Uuid, songs: &[(Uuid, Option<i64>)]) -> String {
-    format!("{:x}", checks::stamp((RULES, bound, songs)))
+    let mut songs = songs.to_vec();
+    songs.sort_unstable();
+    format!("{:x}", checks::stamp((RULES, bound, songs.as_slice())))
 }
 
 /// Queue the matched albums that were never compared, and those whose songs
@@ -650,7 +707,8 @@ async fn prepare(pool: &PgPool, album: Uuid) -> Result<Option<Album>> {
              WHERE e.parent_id=$1 AND d.key IN ('probe_music_tag_barcode',
                  'probe_music_tag_catalognumber','probe_music_tag_label',
                  'probe_music_tag_releasecountry','probe_music_tag_media',
-                 'probe_music_tag_date','probe_format_tag_date')",
+                 'probe_music_tag_date','probe_format_tag_date',
+                 'probe_music_tag_album','probe_format_tag_album')",
         )
         .bind(album)
         .bind(super::NFO_ORDINAL)
@@ -691,6 +749,7 @@ async fn settle(
     client: &Client,
     album: Album,
     answer: EditionsAnswer,
+    hold: bool,
 ) -> Result<Next> {
     let Album {
         job,
@@ -712,7 +771,17 @@ async fn settle(
                 .filter(|(k, v)| k == "musicbrainz_release" && evidence::tag_mbid(v).is_some())
                 .find_map(|(_, v)| v.trim().parse::<Uuid>().ok());
             let present = if group { tagged } else { Some(bound) };
-            let verdict = judge(&ours, &answer.editions, present, tagged, &tags);
+            let mut verdict = judge(&ours, &answer.editions, present, tagged, &tags);
+            let current = answer.editions.iter().find(|e| e.id == bound);
+            if let (Some((best, fit)), Some(current), false) = (verdict.best, current, group) {
+                let held = score(&ours, current);
+                if best.id != bound
+                    && fit.fitting <= held.fitting
+                    && tags.naming(best) <= tags.naming(current)
+                {
+                    verdict.best = Some((current, held));
+                }
+            }
             let row = Row {
                 state: verdict.state,
                 record: verdict.best.map(|(e, _)| e),
@@ -725,7 +794,7 @@ async fn settle(
             let other = verdict.best.filter(|(edition, _)| {
                 !group && matches!(verdict.state, "all" | "most") && edition.id != bound
             });
-            if HOLD && let Some((edition, fit)) = other {
+            if hold && let Some((edition, fit)) = other {
                 // "held <release> <our songs> <on it> <its songs> <on the
                 // bound one> <its songs>", -1 where the bound one is unknown.
                 let (before, of) = answer
@@ -759,4 +828,23 @@ async fn settle(
     } else {
         Next::Done
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_album_title_in_the_files_names_their_edition() {
+        let tags = |album: &str| Tags(vec![("probe_music_tag_album".to_owned(), album.to_owned())]);
+        let edition = |title: &str| ReleaseEdition {
+            title: title.to_owned(),
+            ..Default::default()
+        };
+        let (plain, deluxe) = (edition("2112"), edition("2112 (deluxe edition)"));
+        let files = tags("2112 (Deluxe Edition) [2012 Remaster]");
+        assert!(files.naming(&deluxe) > files.naming(&plain));
+        let files = tags("2112");
+        assert!(files.naming(&plain) > files.naming(&deluxe));
+    }
 }
