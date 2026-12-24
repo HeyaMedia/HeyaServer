@@ -18,6 +18,8 @@ mod client;
 #[path = "service/dashboard.rs"]
 mod dashboard;
 
+#[path = "service/edition_queue.rs"]
+mod edition_queue;
 #[cfg(target_os = "macos")]
 #[path = "service/videotoolbox.rs"]
 mod hardware;
