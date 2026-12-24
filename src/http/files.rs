@@ -101,6 +101,32 @@ pub(super) async fn ticket(
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub(super) struct Release {
+    /// The `ticket` value of the URL to give back.
+    ticket: String,
+}
+
+/// End a ticket of this sign-in before it expires. A ticket that is gone or
+/// belongs to another sign-in gets the same answer and stays as it is.
+pub(super) async fn release(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+    Query(release): Query<Release>,
+) -> Result<StatusCode, ApiError> {
+    sqlx::query(
+        "DELETE FROM playback_sessions WHERE ticket_hash=$1 AND file_id=$2
+           AND account_session_id=$3 AND mode='direct' AND container IS NULL",
+    )
+    .bind(account::digest(&release.ticket))
+    .bind(id)
+    .bind(session.id)
+    .execute(&pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub(super) struct Access {
     ticket: Option<String>,
 }

@@ -44,7 +44,6 @@ const SCALARS: &[(&str, &str)] = &[
     ("surface", "surface"),
     ("textScale", "text_scale"),
     ("textSize", "text_size"),
-    ("tintedCaptions", "tinted_captions"),
     ("typeface", "typeface"),
 ];
 

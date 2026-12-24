@@ -237,6 +237,8 @@ pub fn routes() -> ApiRouter<PgPool> {
         }))
         .api_route("/v1/files/{id}/ticket",post_with(files::ticket,|op|protected(op).id("ticket").tag("Playback")
             .summary("Create a URL for a player that cannot set authorization headers").response::<200,Json<files::Ticket>>()))
+        .api_route("/v1/files/{id}/ticket",delete_with(files::release,|op|protected(op).id("releaseTicket").tag("Playback")
+            .summary("End a file ticket of this sign-in before it expires").response::<204,()>()))
         .api_route("/v1/files/{id}/content", get_with(files::content, |op| {
             request_header(op, "Range", "A single byte range, for example bytes=0-4095.")
                 .with(protected)

@@ -629,7 +629,6 @@ fn preference(key: &str) -> Option<Preference> {
         "compactGrid"
         | "ambient"
         | "bannerTrailer"
-        | "tintedCaptions"
         | "autoplay"
         | "radioStreams"
         | "normalize"

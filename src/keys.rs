@@ -221,7 +221,6 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         "compact_grid"
         | "ambient"
         | "banner_trailer"
-        | "tinted_captions"
         | "autoplay"
         | "radio_streams"
         | "normalize"
