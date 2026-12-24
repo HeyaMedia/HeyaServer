@@ -42,14 +42,17 @@ const WANTED: &str = "WITH unmatched AS MATERIALIZED (
     -- A few thousand of all tracks: each is looked up by its key, not joined to all.
     SELECT e.id FROM unmatched
     CROSS JOIN LATERAL (SELECT * FROM entities x WHERE x.id=unmatched.id OFFSET 0) e
-    JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
-    JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
-      AND c.key='metadata_lookups' AND c.value='true'
     JOIN entities p ON p.id=e.parent_id
     LEFT JOIN entity_metadata m ON m.entity_id=e.id
     LEFT JOIN entity_metadata pm ON pm.entity_id=p.id
     LEFT JOIN entity_metadata gm ON gm.entity_id=p.parent_id
     WHERE e.available AND e.kind='track'
+      -- An array, not a join: the planner expected one library here and
+      -- looked every track up once for each.
+      AND e.library_id=ANY(ARRAY(SELECT l.id FROM libraries l
+        JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+          AND c.key='metadata_lookups' AND c.value='true'
+        WHERE l.removed_at IS NULL))
       AND (m.entity_id IS NULL OR (m.match_state IN ('no_match','needs_review')
         AND m.provider_entity_key IS NULL AND m.document_key IS NULL AND m.next_retry_at IS NULL
         AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
