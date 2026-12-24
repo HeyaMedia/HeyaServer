@@ -52,6 +52,9 @@ struct Announcement {
 impl Announcement {
     fn start(listen: SocketAddr) -> Result<Self> {
         let daemon = ServiceDaemon::new()?;
+        // On the loopback interface it would offer every address of the
+        // computer, also those of its virtual networks.
+        daemon.disable_interface(vec![IfKind::LoopbackV4, IfKind::LoopbackV6])?;
         let ip = listen.ip();
         if ip == IpAddr::from([0, 0, 0, 0]) {
             daemon.disable_interface(IfKind::IPv6)?;
