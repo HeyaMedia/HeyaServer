@@ -9,21 +9,10 @@ use super::{
     session::Caller,
     songs,
 };
-use crate::http::profile::{self, PlaylistEdit};
-
-/// The most songs that a playlist of Heya holds.
-const MOST: usize = 500;
-
-#[derive(sqlx::FromRow)]
-struct Playlist {
-    id: Uuid,
-    name: String,
-    description: Option<String>,
-    /// Rules pick its songs.
-    smart: bool,
-    created_at: crate::Timestamp,
-    updated_at: crate::Timestamp,
-}
+use crate::http::{
+    apps::playlists::{MOST, Playlist, Songs, find, songs_of, sum},
+    profile::{self, PlaylistEdit},
+};
 
 impl Playlist {
     fn node(self, caller: &Caller, songs: &Songs) -> Node {
@@ -42,56 +31,6 @@ impl Playlist {
     }
 }
 
-async fn find(pool: &PgPool, caller: &Caller, only: Option<Uuid>) -> sqlx::Result<Vec<Playlist>> {
-    sqlx::query_as(
-        "SELECT id,coalesce(name,'') AS name,description,rules IS NOT NULL AS smart,updated_at,
-            coalesce(uuid_extract_timestamp(id),updated_at) AS created_at
-         FROM lists WHERE account_id=$1 AND type='playlist' AND ($2::uuid IS NULL OR id=$2)
-         ORDER BY pin_position NULLS LAST,lower(name),id",
-    )
-    .bind(caller.rights.account)
-    .bind(only)
-    .fetch_all(pool)
-    .await
-}
-
-/// The songs of a playlist that the account can open, in order.
-async fn songs_of(pool: &PgPool, caller: &Caller, list: &Playlist) -> Answer<Vec<Uuid>> {
-    if list.smart {
-        return Ok(caller.heya().smart_songs(pool, list.id).await?);
-    }
-    let ids = sqlx::query_scalar(
-        "SELECT i.entity_id FROM list_items i JOIN entities e ON e.id=i.entity_id
-         WHERE i.list_id=$1 AND e.kind='track' AND e.available AND e.library_id=ANY($2)
-         ORDER BY i.position",
-    )
-    .bind(list.id)
-    .bind(&caller.rights.libraries)
-    .fetch_all(pool)
-    .await?;
-    Ok(ids)
-}
-
-#[derive(sqlx::FromRow)]
-struct Songs {
-    count: i64,
-    duration_ms: i64,
-    first_album: Option<Uuid>,
-}
-
-async fn sum(pool: &PgPool, caller: &Caller, songs: &[Uuid]) -> sqlx::Result<Songs> {
-    sqlx::query_as(
-        "SELECT count(*) AS count,coalesce(sum(e.duration_ms),0)::bigint AS duration_ms,
-            (array_agg(e.parent_id ORDER BY w.place))[1] AS first_album
-         FROM unnest($1::uuid[]) WITH ORDINALITY w(id,place) JOIN entities e ON e.id=w.id
-         WHERE e.kind='track' AND e.available AND e.library_id=ANY($2)",
-    )
-    .bind(songs)
-    .bind(&caller.rights.libraries)
-    .fetch_one(pool)
-    .await
-}
-
 pub(super) async fn all(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
     if params
         .get("username")
@@ -102,23 +41,23 @@ pub(super) async fn all(pool: &PgPool, caller: &Caller, params: &Params) -> Answ
         ));
     }
     let mut found = Vec::new();
-    for list in find(pool, caller, None).await? {
-        let songs = songs_of(pool, caller, &list).await?;
-        let songs = sum(pool, caller, &songs).await?;
+    for list in find(pool, &caller.heya(), None).await? {
+        let songs = songs_of(pool, &caller.heya(), &list).await?;
+        let songs = sum(pool, &caller.heya(), &songs).await?;
         found.push(list.node(caller, &songs));
     }
     Ok(Node::new().one("playlists", Node::new().many("playlist", found)))
 }
 
 async fn owned(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Playlist> {
-    let found = find(pool, caller, Some(id)).await?.pop();
+    let found = find(pool, &caller.heya(), Some(id)).await?.pop();
     found.ok_or(Refusal::Missing)
 }
 
 async fn show(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Node> {
     let list = owned(pool, caller, id).await?;
-    let ids = songs_of(pool, caller, &list).await?;
-    let total = sum(pool, caller, &ids).await?;
+    let ids = songs_of(pool, &caller.heya(), &list).await?;
+    let total = sum(pool, &caller.heya(), &ids).await?;
     let entries = songs::songs(pool, caller, &ids).await?;
     let node = list.node(caller, &total).many("entry", entries);
     Ok(Node::new().one("playlist", node))
@@ -181,7 +120,7 @@ pub(super) async fn update(pool: &PgPool, caller: &Caller, params: &Params) -> A
     let mut remove = Vec::new();
     if !places.is_empty() {
         // The app counts the songs that it got.
-        let songs = songs_of(pool, caller, &list).await?;
+        let songs = songs_of(pool, &caller.heya(), &list).await?;
         for place in places {
             remove.push(*songs.get(place).ok_or(Refusal::Missing)?);
         }

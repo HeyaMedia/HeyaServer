@@ -11,7 +11,10 @@ use super::{
     session::Caller,
     songs,
 };
-use crate::http::profile;
+use crate::http::{
+    apps::music::{self, best_file},
+    profile,
+};
 
 /// How many titles or plays one request can name.
 const MANY: usize = 500;
@@ -41,7 +44,7 @@ pub(super) async fn starred(
     };
     let (artists, albums, songs) = (of("artist"), of("album"), of("track"));
     let (artists, albums, songs) = tokio::try_join!(
-        songs::artists(pool, caller, &artists),
+        music::artists(pool, &caller.rights, &artists),
         songs::albums(pool, caller, &albums, tagged),
         songs::songs(pool, caller, &songs),
     )?;
@@ -129,7 +132,7 @@ pub(super) async fn scrobble(pool: &PgPool, caller: &Caller, params: &Params) ->
          JOIN LATERAL (SELECT f.id,f.duration_ms,f.size_bytes FROM entity_files m
              JOIN library_files f ON f.id=m.file_id
              WHERE m.entity_id=e.id AND f.class='primary' AND f.status='ok' ORDER BY ",
-        songs::best_file!(),
+        best_file!(),
         " LIMIT 1) f ON true
          WHERE e.id=ANY($1) AND e.kind='track' AND e.available AND e.library_id=ANY($2)"
     ))

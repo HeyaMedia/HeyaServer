@@ -10,8 +10,9 @@ use super::{
     answer::{Answer, Node, Refusal},
     params::Params,
     session::Caller,
-    songs::{self, Artist},
+    songs,
 };
+use crate::http::apps::music::{self, Artist};
 
 /// The protocol's limit for a list.
 const PAGE: i64 = 500;
@@ -139,35 +140,11 @@ pub(super) async fn indexes(pool: &PgPool, caller: &Caller, params: &Params) -> 
     Ok(Node::new().one("indexes", content))
 }
 
-/// The albums of an artist. One who only appears on albums of others has those.
-async fn albums_of(pool: &PgPool, caller: &Caller, artist: Uuid) -> sqlx::Result<Vec<Uuid>> {
-    let own: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM entities WHERE parent_id=$1 AND kind='album' AND available
-         ORDER BY coalesce(EXTRACT(year FROM release_date)::integer,year) NULLS LAST,sort_title,id",
-    )
-    .bind(artist)
-    .fetch_all(pool)
-    .await?;
-    if !own.is_empty() {
-        return Ok(own);
-    }
-    sqlx::query_scalar(
-        "SELECT b.id FROM entities b WHERE b.id IN (
-             SELECT coalesce(t.parent_id,t.id) FROM music_credits c JOIN entities t ON t.id=c.entity_id
-             WHERE c.artist_id=$1 AND t.available AND t.library_id=ANY($2) AND t.kind='track')
-           AND b.available AND b.kind='album' ORDER BY b.sort_title,b.id",
-    )
-    .bind(artist)
-    .bind(&caller.rights.libraries)
-    .fetch_all(pool)
-    .await
-}
-
 pub(super) async fn artist(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
     let id = params.id("id")?;
-    let found = songs::artists(pool, caller, &[id]).await?.pop();
+    let found = music::artists(pool, &caller.rights, &[id]).await?.pop();
     let mut artist = found.ok_or(Refusal::Missing)?;
-    let albums = albums_of(pool, caller, id).await?;
+    let albums = music::albums_of(pool, &caller.rights, id).await?;
     let albums = songs::albums(pool, caller, &albums, true).await?;
     artist.albums = i64::try_from(albums.len()).unwrap_or(i64::MAX);
     Ok(Node::new().one("artist", artist.node(true).many("album", albums)))
@@ -175,14 +152,7 @@ pub(super) async fn artist(pool: &PgPool, caller: &Caller, params: &Params) -> A
 
 /// The songs of an album that the account can open.
 async fn songs_of(pool: &PgPool, caller: &Caller, album: Uuid) -> sqlx::Result<Vec<Node>> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT e.id FROM entities e LEFT JOIN music_tracks t ON t.id=e.id
-         WHERE e.parent_id=$1 AND e.kind='track' AND e.available
-         ORDER BY t.disc_number,t.track_number NULLS LAST,e.sort_title,e.id",
-    )
-    .bind(album)
-    .fetch_all(pool)
-    .await?;
+    let ids = music::songs_of(pool, album).await?;
     songs::songs(pool, caller, &ids).await
 }
 
@@ -225,9 +195,9 @@ pub(super) async fn lyrics(pool: &PgPool, caller: &Caller, params: &Params) -> A
 /// An artist or an album as a folder.
 pub(super) async fn directory(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
     let id = params.id("id")?;
-    let (node, children) = match songs::artists(pool, caller, &[id]).await?.pop() {
+    let (node, children) = match music::artists(pool, &caller.rights, &[id]).await?.pop() {
         Some(artist) => {
-            let albums = albums_of(pool, caller, id).await?;
+            let albums = music::albums_of(pool, &caller.rights, id).await?;
             let children = songs::albums(pool, caller, &albums, false).await?;
             (artist.node(false), children)
         }
@@ -569,7 +539,7 @@ pub(super) async fn search(
         }
     };
     let (artists, albums, songs) = tokio::try_join!(
-        async { songs::artists(pool, caller, &find("artist", artists).await?).await },
+        async { music::artists(pool, &caller.rights, &find("artist", artists).await?).await },
         async { songs::albums(pool, caller, &find("album", albums).await?, tagged).await },
         async { songs::songs(pool, caller, &find("track", songs).await?).await },
     )?;

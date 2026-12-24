@@ -1,6 +1,9 @@
 //! What the APIs for apps of other servers share: turning them on and off, and
 //! answers that travel small.
 
+pub(super) mod music;
+pub(super) mod playlists;
+
 use axum::{
     body::{Body, HttpBody, to_bytes},
     http::{HeaderMap, HeaderValue, StatusCode, header},

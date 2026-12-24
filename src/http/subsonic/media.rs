@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{
     http::{
+        apps::music,
         client::{self, PictureFormat},
         files,
         playback::{self, WholeSong},
@@ -25,18 +26,7 @@ use crate::{
 
 /// The files of a song, the one that Heya names in lists first.
 async fn files_of(pool: &PgPool, caller: &Caller, song: Uuid) -> Answer<Vec<Uuid>> {
-    let found: Vec<Uuid> = sqlx::query_scalar(concat!(
-        "SELECT f.id FROM entities e JOIN libraries l ON l.id=e.library_id AND l.kind::text='music'
-         JOIN entity_files m ON m.entity_id=e.id JOIN library_files f ON f.id=m.file_id
-         WHERE e.id=$1 AND e.kind='track' AND e.available AND e.library_id=ANY($2)
-           AND f.class='primary' AND f.status='ok'
-         ORDER BY ",
-        super::songs::best_file!()
-    ))
-    .bind(song)
-    .bind(&caller.rights.libraries)
-    .fetch_all(pool)
-    .await?;
+    let found = music::files_of(pool, &caller.rights, song).await?;
     if found.is_empty() {
         return Err(Refusal::Missing);
     }
