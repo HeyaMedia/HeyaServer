@@ -18,7 +18,7 @@ use super::{
     probe,
     volume::{self, MediaInput, Purpose},
 };
-use crate::metadata::PROVIDER_ORDINAL;
+use crate::{metadata::PROVIDER_ORDINAL, rounds};
 
 pub(crate) const HIDDEN: &str = "short_hidden";
 const ENDING: &str = "ending";
@@ -137,8 +137,10 @@ fn comparable(title: &str) -> String {
 pub(crate) async fn candidates(
     pool: &PgPool,
     library: Option<Uuid>,
+    songs: Option<&[Uuid]>,
 ) -> sqlx::Result<Vec<Candidate>> {
-    let rows: Vec<Candidate> = sqlx::query_as(
+    let narrow = songs.map_or("", |_| " AND r.entity_id=ANY($7)");
+    let mut query = sqlx::query_as::<_, Candidate>(sqlx::AssertSqlSafe(format!(
         "SELECT e.id,coalesce(e.display_title,e.title) AS title,e.title AS local_title,
                 e.display_title AS record_title,o.value AS original_title,v.value AS record_version,
                 coalesce(g.display_title,g.title) AS artist,
@@ -162,17 +164,19 @@ pub(crate) async fn candidates(
          LEFT JOIN library_files_details h ON h.file_id=f.id AND h.key=$6 AND h.ordinal=0
          WHERE r.key='record_length_ms' AND r.ordinal=$2 AND ($1::uuid IS NULL OR e.library_id=$1)
            AND r.value::bigint-f.duration_ms>=$3
-           AND (r.value::bigint-f.duration_ms)*100>=r.value::bigint*$4
-         ORDER BY artist,album,a.id,e.id,f.id",
-    )
+           AND (r.value::bigint-f.duration_ms)*100>=r.value::bigint*$4{narrow}
+         ORDER BY artist,album,a.id,e.id,f.id"
+    )))
     .bind(library)
     .bind(PROVIDER_ORDINAL)
     .bind(SHORTER_MS)
     .bind(SHORTER_PERCENT)
     .bind(ENDING)
-    .bind(HIDDEN)
-    .fetch_all(pool)
-    .await?;
+    .bind(HIDDEN);
+    if let Some(songs) = songs {
+        query = query.bind(songs);
+    }
+    let rows: Vec<Candidate> = query.fetch_all(pool).await?;
     Ok(rows.into_iter().filter(Candidate::same_version).collect())
 }
 
@@ -181,26 +185,35 @@ pub(crate) async fn check_endings(pool: &PgPool) -> Result<()> {
     // Files that could not be opened wait for the next start of the worker.
     let mut skipped = HashSet::new();
     loop {
-        match candidates(pool, None).await {
-            Ok(rows) => {
-                for row in rows {
-                    if row.ending().is_some() || skipped.contains(&row.file_id) {
-                        continue;
-                    }
-                    if let Err(error) = check(pool, &row).await {
-                        if !volume::unreachable(&error) {
-                            skipped.insert(row.file_id);
-                        }
-                        tracing::warn!(file_id=%row.file_id, %error, "could not check how a song ends");
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
-            Err(error) => tracing::warn!(%error, "could not list short songs"),
+        if let Err(error) = check_round(pool, &mut skipped).await {
+            tracing::warn!(%error, "could not list short songs");
         }
-        // This reads the length of every song, so it is not run often.
         tokio::time::sleep(Duration::from_secs(600)).await;
     }
+}
+
+async fn check_round(pool: &PgPool, skipped: &mut HashSet<Uuid>) -> sqlx::Result<()> {
+    let round = rounds::begin(pool, "short_songs", 5).await?;
+    // A file that is out of reach now keeps the mark where it is.
+    let mut reached = true;
+    for row in candidates(pool, None, Some(&round.songs)).await? {
+        if row.ending().is_some() || skipped.contains(&row.file_id) {
+            continue;
+        }
+        if let Err(error) = check(pool, &row).await {
+            if volume::unreachable(&error) {
+                reached = false;
+            } else {
+                skipped.insert(row.file_id);
+            }
+            tracing::warn!(file_id=%row.file_id, %error, "could not check how a song ends");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if reached {
+        round.finish(pool).await?;
+    }
+    Ok(())
 }
 
 async fn check(pool: &PgPool, row: &Candidate) -> Result<()> {

@@ -106,7 +106,7 @@ async fn list(
     let skip = offset(query.offset, None)? as usize;
     let mut counts = ShortSongCounts::default();
     let mut rows = Vec::new();
-    for row in short_songs::candidates(&pool, Some(id)).await? {
+    for row in short_songs::candidates(&pool, Some(id), None).await? {
         let group = match row.group() {
             Some(Group::EndsEarly) => ShortSongGroup::EndsEarly,
             Some(Group::Shorter) => ShortSongGroup::Shorter,
