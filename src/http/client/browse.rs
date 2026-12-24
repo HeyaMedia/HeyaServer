@@ -1551,7 +1551,18 @@ async fn facet_page(
         .push_bind(i64::from(limit + 1))
         .push(" OFFSET ")
         .push_bind(i64::from(f.offset));
-    let mut values: Vec<FacetValue> = sql.build_query_as().fetch_all(pool).await?;
+    let mut tx = pool.begin().await?;
+    if matches!(field, FacetField::Genre) && kinds == ["track"] {
+        // The planner expects a third of the genre rows and leaves the workers idle.
+        sqlx::raw_sql(
+            "SET LOCAL parallel_setup_cost=0; SET LOCAL parallel_tuple_cost=0.01;
+             SET LOCAL min_parallel_index_scan_size=0",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    let mut values: Vec<FacetValue> = sql.build_query_as().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
     let next_offset = (values.len() > limit as usize).then_some(f.offset + limit);
     values.truncate(limit as usize);
     Ok(FacetPage {
