@@ -166,9 +166,14 @@ async fn limit_changes(limit: Duration, request: Request, next: Next) -> Respons
     if reads {
         return next.run(request).await;
     }
-    let edits = ["/v1/admin/", "/v1/music/tracks/"]
-        .iter()
-        .any(|path| request.uri().path().starts_with(path));
+    // These can change the music credits or what they count.
+    let edits = [
+        "/v1/admin/metadata/",
+        "/v1/admin/libraries",
+        "/v1/music/tracks/",
+    ]
+    .iter()
+    .any(|path| request.uri().path().starts_with(path));
     let answer = tokio::time::timeout(limit, next.run(request)).await;
     if edits {
         client::credits_edited();
