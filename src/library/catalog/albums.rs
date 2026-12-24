@@ -25,6 +25,9 @@ pub(super) struct Shared {
     pub ids: Ids,
     /// The catalog key of the album that songs of the folder already have.
     pub top: Option<String>,
+    /// The spelling of the album artist and title that keys the album.
+    pub artist: Option<String>,
+    pub album: Option<String>,
 }
 
 #[derive(Default)]
@@ -40,8 +43,18 @@ type Group = (Uuid, String, String, String);
 
 fn group(root: Uuid, path: &str, entry: &Entry) -> Option<Group> {
     let folder = path.rsplit_once('/')?.0;
-    let artist = entry.creator.as_deref()?.trim().to_lowercase();
-    let album = entry.album.as_deref()?.trim().to_lowercase();
+    // One name written with other apostrophes, quotes, hyphens or spaces is
+    // one name. A name of signs only is compared as written.
+    let fold = |name: &str| {
+        let folded = crate::metadata::name_key(name);
+        if folded.is_empty() {
+            name.trim().to_lowercase()
+        } else {
+            folded
+        }
+    };
+    let artist = fold(entry.creator.as_deref()?);
+    let album = fold(entry.album.as_deref()?);
     (!artist.is_empty() && !album.is_empty()).then(|| (root, folder.to_owned(), artist, album))
 }
 
@@ -115,6 +128,19 @@ fn shared_ids(files: &[(Uuid, Entry)]) -> Ids {
         }
     }
     ids
+}
+
+/// The spelling that most songs have, and whether there is more than one.
+fn spelling<'a>(names: impl Iterator<Item = Option<&'a str>>) -> (Option<String>, bool) {
+    let mut counts = BTreeMap::<String, (usize, &str)>::new();
+    for name in names.flatten().map(str::trim) {
+        counts.entry(name.to_lowercase()).or_insert((0, name)).0 += 1;
+    }
+    let most = counts
+        .iter()
+        .max_by_key(|&(key, &(count, _))| (count, std::cmp::Reverse(key)))
+        .map(|(_, &(_, name))| name.to_owned());
+    (most, counts.len() > 1)
 }
 
 pub(super) async fn join(
@@ -219,7 +245,10 @@ pub(super) async fn join(
         // Release IDs that differ are two albums only with a second sign: two
         // years, or two songs that claim one place.
         let apart = conflict && !one_album(&files);
-        if apart || (keys.len() < 2 && top.is_none()) {
+        let (artist, artists) = spelling(files.iter().map(|(_, entry)| entry.creator.as_deref()));
+        let (album, titles) = spelling(files.iter().map(|(_, entry)| entry.album.as_deref()));
+        let several = keys.len() > 1 || artists || titles;
+        if apart || (!several && top.is_none()) {
             continue;
         }
         let ids = shared_ids(&files);
@@ -233,10 +262,16 @@ pub(super) async fn join(
             .iter()
             .max_by_key(|&(year, count)| (*count, year.is_some(), std::cmp::Reverse(*year)))
             .and_then(|(year, _)| *year);
-        let shared = Shared { year, ids, top };
+        let shared = Shared {
+            year,
+            ids,
+            top,
+            artist,
+            album,
+        };
         // Songs of one key need no publishing together. Only the new ones are
         // told where their album is.
-        if keys.len() < 2 {
+        if !several {
             for (id, _) in files.iter().filter(|(id, _)| !added.contains(id)) {
                 joined.shared.insert(*id, shared.clone());
             }
@@ -253,4 +288,36 @@ pub(super) async fn join(
         }
     }
     Ok(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signs_written_otherwise_are_one_name() {
+        let key = |artist: &str, album: &str| {
+            let entry = Entry {
+                title: "Song".into(),
+                creator: Some(artist.into()),
+                album: Some(album.into()),
+                ..Default::default()
+            };
+            group(Uuid::nil(), "folder/song.flac", &entry)
+        };
+        assert_eq!(
+            key("blink\u{2010}182", "blink-182"),
+            key("blink-182", "blink\u{2010}182")
+        );
+        assert_eq!(
+            key("Guns N\u{2019} Roses", "G N\u{2019} R  Lies"),
+            key("Guns N' Roses", "G N' R Lies")
+        );
+        assert_eq!(
+            key("Richard \u{201c}Groove\u{201d} Holmes", "Welcome Home!"),
+            key("Richard \"Groove\" Holmes", "Welcome  Home!")
+        );
+        // A name of signs only stays as written.
+        assert_ne!(key("Ed", "+"), key("Ed", "\u{f7}"));
+    }
 }

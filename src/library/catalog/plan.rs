@@ -678,6 +678,12 @@ impl Plan {
                     Some(_) => None,
                     None => self.3.get(&file).copied(),
                 };
+                let held = self.2.get(&file).cloned();
+                let shared = held.as_ref();
+                // Songs of one folder that write a name in two ways have one key.
+                let key_artist = shared
+                    .and_then(|shared| shared.artist.as_deref())
+                    .unwrap_or(creator);
                 let artist_key = entry
                     .anchor
                     .artist
@@ -687,7 +693,7 @@ impl Plan {
                             id: Some(id),
                             split: true,
                         }) => mbid_key(creator, id),
-                        _ => artist_key(creator),
+                        _ => artist_key(key_artist),
                     });
                 let album_artists = if entry.anchor.artist.is_some() {
                     Vec::new()
@@ -729,7 +735,6 @@ impl Plan {
                 let mut album = Item::new(Layout::Album, Some(parent_key), album_title);
                 album.album_credit = Some(album_credit.clone());
                 // A folder album that was split by date has one year.
-                let shared = self.2.get(&file);
                 let album_year = shared.map_or(entry.year, |shared| shared.year);
                 let album_ids = shared.map_or(&entry.ids, |shared| &shared.ids);
                 album.year = album_year;
@@ -762,7 +767,10 @@ impl Plan {
                         &ids,
                         &["musicbrainz", "apple", "deezer"],
                         &[
-                            &album_title.to_lowercase(),
+                            &shared
+                                .and_then(|shared| shared.album.as_deref())
+                                .unwrap_or(album_title)
+                                .to_lowercase(),
                             &album_year.map(|year| year.to_string()).unwrap_or_default(),
                         ],
                     )

@@ -296,7 +296,7 @@ fn everyone(name: &str) -> bool {
     )
 }
 
-pub(super) fn name_key(title: &str) -> String {
+pub(crate) fn name_key(title: &str) -> String {
     title
         .nfkc()
         .flat_map(char::to_lowercase)
