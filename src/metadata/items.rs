@@ -1551,14 +1551,19 @@ async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
     if PASSING.contains(&error) && choice(job).is_none() {
         return later(pool, job, error).await;
     }
-    if job.attempts >= 6 || choice(job).is_some() {
+    // An ID that a store no longer has is not a failure of the item. The
+    // search by name is a new one, with all its attempts. It starts only once:
+    // the callers look for this mark.
+    let afresh = error == evidence::STORE_ID_GONE;
+    if choice(job).is_some() || job.attempts >= 6 && !afresh {
         work::failure(pool, job, error, false).await?;
         return Ok(());
     }
     let mut tx = pool.begin().await?;
     if job.lock(&mut tx).await? {
         sqlx::query(
-            "UPDATE entity_metadata SET match_state='queued',attempts=attempts+1,last_error=$2,
+            "UPDATE entity_metadata SET match_state='queued',
+            attempts=CASE WHEN $4 THEN 1 ELSE attempts+1 END,last_error=$2,
             lookup_request_key=NULL,refresh_request_key=NULL,lookup_retry_key=$3,
             next_retry_at=now()+make_interval(secs=>greatest(
                 CASE WHEN $2 IN ('queue_full','rate_limited') THEN 300
@@ -1569,6 +1574,7 @@ async fn restart(pool: &PgPool, job: &Job, error: &str) -> Result<()> {
         .bind(job.id)
         .bind(error)
         .bind(Uuid::now_v7())
+        .bind(afresh)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
