@@ -400,7 +400,9 @@ pub(crate) async fn resume_stream(pool: &PgPool, playback: Uuid) -> sqlx::Result
 /// Whether the sign-in can start a stream of this file. Other sign-ins that play
 /// count against the number; the same one never counts against itself. Books
 /// are read, not streamed: they are never refused and never counted. Holds a lock
-/// on the account until the transaction ends, so take it before any row.
+/// on the account until the transaction ends, so take it before any row. An app
+/// of a compatible API that signs in again stays one device, known by its name.
+/// The app chooses that name, so two devices called "iPhone" count as one.
 pub(crate) async fn stream_free(
     conn: &mut PgConnection,
     rights: &Rights,
@@ -418,10 +420,16 @@ pub(crate) async fn stream_free(
         .execute(&mut *conn)
         .await?;
     let others: i64 = sqlx::query_scalar(
-        "SELECT count(DISTINCT s.account_session_id) FROM playback_sessions s
+        "WITH signed_in AS (
+             SELECT id,CASE WHEN app IS NULL OR device_name IS NULL THEN id::text
+                 ELSE app||':'||device_name END AS device
+             FROM account_sessions WHERE account_id=$1
+         ) SELECT count(DISTINCT own.device) FROM playback_sessions s
+         JOIN signed_in own ON own.id=s.account_session_id
          JOIN library_files f ON f.id=s.file_id
          JOIN library_paths p ON p.id=f.library_path_id JOIN libraries l ON l.id=p.library_id
          WHERE s.account_id=$1 AND s.account_session_id<>$2 AND s.expires_at>clock_timestamp()
+           AND own.device IS DISTINCT FROM (SELECT device FROM signed_in WHERE id=$2)
            AND coalesce(s.last_read_at,s.created_at)>clock_timestamp()-$3::interval
            AND l.kind::text<>'books'",
     )
