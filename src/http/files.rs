@@ -522,6 +522,9 @@ pub(super) async fn send(
                 || pending >= 4 << 20
                 || since.elapsed() >= Duration::from_secs(1)
             {
+                // The check at the start of the request is still good, so nobody
+                // waits for this one. A jump is often a request for a few bytes.
+                let checked = since.elapsed() < Duration::from_secs(1) && pending < 4 << 20;
                 let active = if let Some(playback) = playback_id {
                     // A reader that stalled for long gave up its place.
                     if since.elapsed() >= crate::rights::QUIET_FOR
@@ -537,17 +540,30 @@ pub(super) async fn send(
                     {
                         return Err(std::io::Error::other("playback ended"));
                     }
-                    let updated = sqlx::query(concat!(
+                    let update = sqlx::query(concat!(
                         "UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id IN (",
                         active_ticket!("SELECT p.id", "AND p.id=$1 AND p.ticket_hash=$2 AND p.file_stamp=$3 AND p.mode='direct' AND subtitle.stamp IS NOT DISTINCT FROM $4"),
                         ")"
                     ))
-                    .bind(playback).bind(&hash).bind(&stamp).bind(&subtitle_stamp).execute(&pool).await;
-                    let active = updated.map_err(std::io::Error::other)?.rows_affected() != 0;
+                    .bind(playback).bind(hash.clone()).bind(stamp.clone()).bind(subtitle_stamp.clone());
+                    let active = if checked {
+                        let pool = pool.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = update.execute(&pool).await {
+                                tracing::debug!(%error, "could not note the read of a playback");
+                            }
+                        });
+                        true
+                    } else {
+                        let updated = update.execute(&pool).await;
+                        updated.map_err(std::io::Error::other)?.rows_affected() != 0
+                    };
                     if active {
                         super::playback::record_direct_bytes(playback, pending);
                     }
                     active
+                } else if checked {
+                    true
                 } else {
                     sqlx::query_as::<_, DeliveryFile>(query)
                         .bind(id)
@@ -577,7 +593,9 @@ pub(super) async fn send(
                     return Err(std::io::Error::other("playback ended"));
                 }
                 pending = 0;
-                since = Instant::now();
+                if !checked {
+                    since = Instant::now();
+                }
             }
             Ok(Some((
                 bytes,
