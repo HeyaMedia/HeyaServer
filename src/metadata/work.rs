@@ -363,7 +363,7 @@ where
 
 pub(super) fn transient(err: &Error) -> bool {
     if matches!(err, Error::Service { code, .. } if matches!(code.as_str(),
-        "provider_paused" | "invalid_response" | "invalid_parameters" | "operator_retry_required"
+        "invalid_response" | "invalid_parameters" | "operator_retry_required"
         | "identity_conflict" | "credentials_rejected" | "provider_disabled"))
     {
         return false;
@@ -405,6 +405,8 @@ pub(super) async fn failure(
     // A service that cannot be reached, as while it restarts, was asked nothing.
     let busy = retryable
         && (refused
+            // The provider rests. The item waits until it is back.
+            || code == "provider_paused"
             || code == "service_unavailable"
             || code == "queue_full"
                 && job.match_state == "ready"
@@ -417,7 +419,7 @@ pub(super) async fn failure(
     };
     // A refused lookup pauses every queued one, and the service's queue drains
     // within seconds.
-    let delay = if matches!(code, "queue_full" | "rate_limited") {
+    let delay = if matches!(code, "queue_full" | "rate_limited" | "provider_paused") {
         300
     } else {
         30

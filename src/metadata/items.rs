@@ -1168,8 +1168,10 @@ async fn submit_one(
         Ok(Submission::Complete(_)) => work::failure(pool, &job, "invalid_response", false).await?,
         Err(error) => {
             let temporary = work::transient(&error);
-            work::failure(pool, &job, work::code(&error), temporary).await?;
-            if temporary {
+            let code = work::code(&error);
+            work::failure(pool, &job, code, temporary).await?;
+            // One paused provider does not hold up lookups at the others.
+            if temporary && code != "provider_paused" {
                 step.stop = true;
             }
         }
