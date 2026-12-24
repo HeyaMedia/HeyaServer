@@ -830,10 +830,16 @@ pub(super) async fn submit(
     .bind(share)
     .fetch_one(pool)
     .await?;
-    bring_forward(pool, client.lookup_places().await).await?;
+    let places = client.lookup_places().await;
+    bring_forward(pool, places).await?;
     let found = Job::due_in_lane(pool, "queued", PARENT_BATCH, Lane::Parent).await?;
     // Most lookups are answered at once and never use a place in the queue.
-    let songs = if tracks < share { SONG_BATCH } else { 0 };
+    // Songs that wait for a slow store hold no place, so free ones count too.
+    let songs = if tracks < share || i64::from(places) > share / 2 {
+        SONG_BATCH
+    } else {
+        0
+    };
     due.extend(found);
     let waiting = Job::due_in_lane(pool, "queued", LISTED_BATCH, Lane::Track).await?;
     // The service refuses further lookups for now, so no group asks again.
