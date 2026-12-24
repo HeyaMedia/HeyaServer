@@ -37,6 +37,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<200, Json<ItemFields>>()
                     .response::<400, Json<Problem>>()
                     .response::<404, Json<Problem>>()
+                    .response::<409, Json<Problem>>()
             })),
         )
         .api_route(
@@ -416,6 +417,9 @@ fn parse(name: &str, value: &Value) -> Option<String> {
 struct FieldEdits {
     /// Field names and new values. Null resets a field.
     fields: BTreeMap<String, Value>,
+    /// The `revision` that was read. The edit is refused when the item has
+    /// changed since, so that a refresh is not written over.
+    revision: Option<crate::Timestamp>,
 }
 
 async fn write_fields(
@@ -427,6 +431,16 @@ async fn write_fields(
     let actor = editor.item(&pool, id).await?;
     let mut tx = pool.begin().await?;
     let kind = lock(&mut tx, id).await?;
+    if let Some(revision) = input.revision {
+        let same: bool = sqlx::query_scalar("SELECT changed_at=$2 FROM entities WHERE id=$1")
+            .bind(id)
+            .bind(revision)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !same {
+            return Err(conflict("item_changed"));
+        }
+    }
     let allowed = names(&kind);
     let mut changes = Vec::new();
     for (name, value) in &input.fields {

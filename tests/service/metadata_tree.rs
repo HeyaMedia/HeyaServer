@@ -162,6 +162,14 @@ async fn the_editor_walks_a_series_level_by_level() {
     assert_eq!(names(&found("edited=true").await), ["Atoll"]);
     api.request(Method::GET, &search, None, 400).await;
 
+    // An edit of an older reading is refused.
+    let fields = format!("/v1/admin/metadata/{series}/fields");
+    let read = api.request(Method::GET, &fields, None, 200).await;
+    let edit = json!({"revision":read["revision"],"fields":{"title":"Harbor Lights"}});
+    api.request(Method::PATCH, &fields, Some(&edit), 200).await;
+    let refused = api.request(Method::PATCH, &fields, Some(&edit), 409).await;
+    assert_eq!(refused["code"], "item_changed", "{refused}");
+
     let stranger = Api::login(&service, &server, &viewer).await;
     stranger.request(Method::GET, &tree, None, 403).await;
 }
