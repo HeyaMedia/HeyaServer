@@ -290,8 +290,9 @@ pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
          FROM libraries l LEFT JOIN (",
         eligible_files!(),
         ") f ON f.library_id = l.id
-         LEFT JOIN sonic_analysis p ON p.file_id = f.file_id AND p.model_version = $1
-             AND p.clap_embedding IS NOT NULL
+         -- Read the few analyzed files once, not one lookup for each track.
+         LEFT JOIN (SELECT file_id FROM sonic_analysis WHERE model_version = $1
+             AND clap_embedding IS NOT NULL OFFSET 0) p ON p.file_id = f.file_id
          WHERE l.kind = 'music' AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name",
     ))
     .bind(VERSION)
