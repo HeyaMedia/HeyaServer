@@ -255,23 +255,46 @@ pub(super) async fn needs_tracks(
     pool: &sqlx::PgPool,
     job: &super::work::Job,
     record: &Record,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<Option<Proof>> {
     if !matches!(record.detail, Detail::Release(_) | Detail::ReleaseGroup(_)) {
-        return Ok(false);
+        return Ok(None);
     }
-    let title: Option<String> =
-        sqlx::query_scalar("SELECT title FROM entities WHERE id=$1 AND kind='album'")
-            .bind(job.id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(title.is_some_and(|title| {
-        job.last_error.as_deref() == Some(super::evidence::STORE_ID_GONE)
-            || !super::evidence::untagged(&title).is_empty()
-                && !std::iter::once(&record.title)
-                    .chain(record.original_title.iter())
-                    .chain(&record.aliases)
-                    .any(|name| plain(name) == plain(&title))
-    }))
+    let Some((title, tagged)) = sqlx::query_as::<_, (String, bool)>(
+        "SELECT e.title,EXISTS(SELECT FROM entities_details d WHERE d.entity_id=e.id
+             AND d.key='musicbrainz_release' AND lower(d.value)=lower($2))
+         FROM entities e WHERE e.id=$1 AND e.kind='album'",
+    )
+    .bind(job.id)
+    .bind(record.ids.get("musicbrainz"))
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    // The files name this very edition.
+    if tagged {
+        return Ok(None);
+    }
+    let named = std::iter::once(&record.title)
+        .chain(record.original_title.iter())
+        .chain(&record.aliases)
+        .any(|name| plain(name) == plain(&title));
+    Ok(if named {
+        (job.last_error.as_deref() == Some(super::evidence::STORE_ID_GONE)).then_some(Proof::Half)
+    } else {
+        (job.last_error.as_deref() == Some(super::evidence::STORE_ID_GONE)
+            || !super::evidence::untagged(&title).is_empty())
+        .then_some(Proof::All)
+    })
+}
+
+/// How many of our songs a record must hold.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Proof {
+    /// It has our title, but the ID in the tags is gone.
+    Half,
+    /// Its title is another one.
+    All,
 }
 
 /// Whether the editions of the record hold all our songs by title and length.
@@ -282,6 +305,7 @@ pub(super) async fn album_fits(
     pool: &sqlx::PgPool,
     id: Uuid,
     record: &Record,
+    proof: Proof,
 ) -> anyhow::Result<Option<bool>> {
     let ours: Vec<(String, Option<i64>)> = sqlx::query_as(
         "SELECT title,duration_ms::bigint FROM entities
@@ -292,6 +316,13 @@ pub(super) async fn album_fits(
     .await?;
     if ours.is_empty() {
         return Ok(Some(false));
+    }
+    if proof == Proof::Half {
+        let held = editions_hold(client, record, &ours, super::hierarchy::near, true).await?;
+        if held.together * 2 >= ours.len() {
+            return Ok(Some(true));
+        }
+        return Ok((!held.waiting).then_some(false));
     }
     let held = editions_hold(client, record, &ours, super::hierarchy::near, false).await?;
     if held.together == ours.len() {

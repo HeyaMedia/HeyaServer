@@ -791,8 +791,11 @@ fn file(address: &DocumentAddress) -> Option<PathBuf> {
 async fn parse(address: DocumentAddress, body: Vec<u8>, zipped: bool) -> Result<Arc<Loaded>> {
     tokio::task::spawn_blocking(move || {
         let document: Document = if zipped {
-            let plain = flate2::read::GzDecoder::new(&*body);
-            serde_json::from_reader(std::io::BufReader::new(plain))
+            // Reading JSON out of a stream goes byte by byte.
+            let mut plain = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&*body), &mut plain)
+                .map_err(|_| Error::Protocol)?;
+            serde_json::from_slice(&plain)
         } else {
             serde_json::from_slice(&body)
         }

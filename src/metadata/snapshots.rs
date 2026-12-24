@@ -1207,9 +1207,9 @@ async fn publish(
     }
     if job.document_key.is_none()
         && job.review_choice_key.is_none()
-        && super::storefront::needs_tracks(pool, job, record).await?
+        && let Some(proof) = super::storefront::needs_tracks(pool, job, record).await?
     {
-        match super::storefront::album_fits(client, pool, job.id, record).await? {
+        match super::storefront::album_fits(client, pool, job.id, record, proof).await? {
             Some(true) => {}
             None if job.attempts < 5 => {
                 return defer(pool, job, None, Duration::from_secs(60)).await;
