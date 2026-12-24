@@ -27,7 +27,10 @@ Set up a dedicated server, protect its database and recover into a separate inst
 
 Instead of step 6, a client can create the first administrator with `POST /v1/setup`.
 While no account exists, the server logs a new one-time code at each start.
-The request needs that code. The server allows five tries per minute, and the address answers 404 once an account exists.
+The request needs that code. After five wrong codes in a minute, wrong codes are refused for the rest of it. The address answers 404 once an account exists.
+
+`PUT /v1/admin/discovery` announces the server on the local network as `_heya._tcp`. It is off by default.
+The announcement holds the computer's name, its addresses and the port. A server that listens on `127.0.0.1` is never announced.
 
 The combined V3 commands retain their existing watcher, database and working directory. Do not mix the standalone development database with that environment.
 The server image starts HTTP only and serves the browser client. See [Install with containers](install.md).

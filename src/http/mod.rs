@@ -3,6 +3,8 @@ pub(crate) use admin::{measure_folders, sort_reviews};
 pub(crate) use client::list_credits;
 mod bulk;
 mod client;
+mod discovery;
+pub(crate) use discovery::announce as announce_on_network;
 mod first_admin;
 pub(crate) use first_admin::announce as announce_setup;
 mod collections;

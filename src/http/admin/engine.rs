@@ -2,6 +2,7 @@
 //! analysis and online markers. Settings apply to this process at once and to
 //! others within a few seconds.
 use super::*;
+use crate::http::discovery;
 use crate::http::prepared::{self, LimitSource, Removed};
 use crate::{
     accelerator::{self, Device, Engine},
@@ -38,6 +39,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Choose the country of the shown age ratings")
                     .response::<204, ()>();
                 errors::<400>(op, &["invalid_input"])
+            }),
+        )
+        .api_route(
+            "/v1/admin/discovery",
+            get_with(announcement, |op| {
+                admin(op, "adminDiscovery")
+                    .summary("Read whether the server is announced on the local network")
+                    .response::<200, Json<Discovery>>()
+            })
+            .put_with(set_announcement, |op| {
+                admin(op, "adminSetDiscovery")
+                    .summary("Turn the local network announcement on or off")
+                    .response::<204, ()>()
             }),
         )
         .api_route(
@@ -225,6 +239,45 @@ async fn set_age_ratings(
         &actor,
         "age_ratings.configured",
         &[(crate::metadata::RATING_COUNTRY, Some(data.country))],
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Discovery {
+    /// Off by default.
+    enabled: bool,
+    /// False while off, and on a server that only its own computer reaches.
+    announcing: bool,
+    /// The name that clients see.
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryChange {
+    enabled: bool,
+}
+
+async fn announcement(_: Admin, State(pool): State<PgPool>) -> Result<Json<Discovery>> {
+    Ok(Json(Discovery {
+        enabled: discovery::enabled(&pool).await?,
+        announcing: discovery::announcing(),
+        name: discovery::name(),
+    }))
+}
+
+async fn set_announcement(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<DiscoveryChange>,
+) -> Result<StatusCode> {
+    save(
+        &pool,
+        &actor,
+        "discovery.configured",
+        &[(discovery::SETTING, Some(data.enabled.to_string()))],
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
