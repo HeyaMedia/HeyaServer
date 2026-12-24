@@ -237,19 +237,26 @@ fn share_space(mount: &str, server: smb::Server) -> Option<(u64, u64)> {
 }
 
 async fn volumes(pool: &PgPool) -> Result<Vec<Volume>> {
-    let paths: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT l.id,p.id,p.path FROM library_paths p JOIN libraries l ON l.id=p.library_id
+    let paths: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT l.id,p.id,p.path,EXISTS (SELECT FROM libraries_config c WHERE c.library_path_id=p.id
+             AND c.library_id=l.id AND c.key='share_type' AND c.value='smb')
+         FROM library_paths p JOIN libraries l ON l.id=p.library_id
          WHERE l.removed_at IS NULL ORDER BY l.name,p.path",
     )
     .fetch_all(pool)
     .await?;
-    let (remote, local): (Vec<_>, Vec<_>) = paths
-        .into_iter()
-        .partition(|(.., path)| path.starts_with("smb://"));
-    let roots: Vec<(String, String)> = local
-        .into_iter()
-        .map(|(library, _, path)| (library.to_string(), path))
-        .collect();
+    // A path is on a share when its settings say so, not by how it is written.
+    let (mut remote, mut roots) = (Vec::new(), Vec::new());
+    for (library, path_id, path, smb) in paths {
+        if !smb {
+            roots.push((library.to_string(), path));
+        } else if let Some(server) = smb::load_path(pool, library, path_id, &path)
+            .await
+            .map_err(ApiError::unavailable)?
+        {
+            remote.push((library, server));
+        }
+    }
     let data = crate::storage::dir("");
     // A lost network mount can block a file system call. Answer without then.
     let mut volumes: Vec<Volume> = tokio::time::timeout(
@@ -274,13 +281,7 @@ async fn volumes(pool: &PgPool) -> Result<Vec<Volume>> {
             .collect(),
     })
     .collect();
-    for (library, path_id, path) in remote {
-        let server = smb::load_path(pool, library, path_id, &path)
-            .await
-            .map_err(ApiError::unavailable)?;
-        let Some(server) = server else {
-            continue;
-        };
+    for (library, server) in remote {
         let mount = format!("smb://{}:{}/{}", server.host, server.port, server.share);
         if let Some(volume) = volumes.iter_mut().find(|volume| volume.mount == mount) {
             if !volume.libraries.contains(&library) {
