@@ -73,12 +73,14 @@ async fn begin(
     .fetch_one(&mut *tx)
     .await?;
     if matches!(scope, Scope::Catalog) {
-        sqlx::query_scalar::<_, Uuid>(
+        sqlx::query_scalar::<_, Uuid>(concat!(
             "SELECT e.id FROM entities e JOIN libraries l ON l.id=e.library_id
              JOIN library_access g ON g.library_id=l.id
              WHERE g.account_id=$1 AND e.id=$2 AND l.removed_at IS NULL AND e.available
-               AND e.kind IN ('movie','episode','season','series') FOR SHARE OF g",
-        )
+               AND e.kind IN ('movie','episode','season','series')",
+            crate::rights::age_open!("e", "$1"),
+            "FOR SHARE OF g"
+        ))
         .bind(account)
         .bind(target)
         .fetch_one(&mut *tx)

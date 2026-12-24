@@ -57,6 +57,7 @@ pub(super) async fn changes(
                   ON ids.entity_id=i.id
              LEFT JOIN entity_progress p ON p.entity_id=i.id AND p.account_id=$1
              WHERE i.available AND i.library_id=ANY($2)
+               AND coalesce(i.min_age,(SELECT age_unrated($1)))<=(SELECT age_ceiling($1))
          ) SELECT * FROM visible ORDER BY id",
     )
     .bind(account).bind(libraries).bind(since).bind(&hints).bind(DELTA_LIMIT as i64 + 1)

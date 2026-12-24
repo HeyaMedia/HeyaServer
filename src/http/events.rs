@@ -175,7 +175,9 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
               WITH recent AS MATERIALIZED (
                   SELECT b.* FROM grants g CROSS JOIN LATERAL (
                       SELECT id,library_id,parent_id,added_at FROM entities
-                      WHERE library_id=g.id AND available ORDER BY added_at DESC,id DESC LIMIT 24
+                      WHERE library_id=g.id AND available
+                        AND coalesce(min_age,(SELECT age_unrated($2)))<=(SELECT age_ceiling($2))
+                      ORDER BY added_at DESC,id DESC LIMIT 24
                   ) b ORDER BY b.added_at DESC,b.id DESC LIMIT 24
               ), parents AS (
                   SELECT p.id,p.library_id,p.parent_id FROM recent r

@@ -226,7 +226,7 @@ async fn upcoming(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Upcoming>, ApiError> {
-    let series: Vec<Series> = sqlx::query_as(
+    let series: Vec<Series> = sqlx::query_as(concat!(
         "SELECT e.id,e.display_title AS title,m.document_key,EXISTS(
             SELECT FROM entities season JOIN entities episode ON episode.parent_id=season.id
             JOIN entity_progress p ON p.entity_id=episode.id AND p.account_id=$1
@@ -236,7 +236,8 @@ async fn upcoming(
          JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
          JOIN entity_metadata m ON m.entity_id=e.id AND m.document_key IS NOT NULL
          WHERE e.available AND coalesce(t.status,'') NOT IN ('Ended','Canceled')",
-    )
+        crate::rights::age_open!("e", "$1")
+    ))
     .bind(session.user)
     .fetch_all(&pool)
     .await?;

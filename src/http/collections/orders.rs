@@ -67,14 +67,16 @@ pub(super) async fn orders(
         return Err(hidden());
     }
     // A collection exists for those who can see one of its titles.
-    let found: Option<(Uuid, String)> = sqlx::query_as(
+    let found: Option<(Uuid, String)> = sqlx::query_as(concat!(
         "SELECT c.id,coalesce(c.name,'') FROM lists c
          WHERE c.type='collection' AND coalesce(c.collection_key,c.id::text)=$2 AND EXISTS(
             SELECT FROM list_items i JOIN entities e ON e.id=i.entity_id AND e.available
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-            WHERE i.list_id=c.id)",
-    )
+            WHERE i.list_id=c.id",
+        crate::rights::age_open!("e", "$1"),
+        ")"
+    ))
     .bind(session.user)
     .bind(&key)
     .fetch_optional(&pool)
@@ -89,7 +91,7 @@ pub(super) async fn orders(
     .fetch_all(&pool)
     .await?;
     // The same title can be in two libraries: the one that was started counts.
-    let mut entries: Vec<Entry> = sqlx::query_as(
+    let mut entries: Vec<Entry> = sqlx::query_as(concat!(
         "WITH held AS (
             SELECT i.order_id,i.position,e.id,
                    CASE e.kind WHEN 'season' THEN e.parent_id ELSE e.id END AS title_id,p.*
@@ -121,7 +123,9 @@ pub(super) async fn orders(
                       AND t.episode_number<=coalesce(i.last_episode,t.episode_number)
                 ) x
             ) p
-         ), best AS (
+            WHERE true",
+        crate::rights::age_open!("e", "$1"),
+        "), best AS (
             SELECT DISTINCT ON (order_id,position) * FROM held
             WHERE parts>0 ORDER BY order_id,position,watched DESC,parts DESC,id
          )
@@ -134,11 +138,14 @@ pub(super) async fn orders(
          FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
          LEFT JOIN best b ON b.order_id=i.order_id AND b.position=i.position
          WHERE o.list_id=$2 ORDER BY o.position,i.position",
-    )
+    ))
     .bind(session.user)
     .bind(list)
     .fetch_all(&pool)
     .await?;
+    if session.rights.age.hides_unheld() {
+        entries.retain(|entry| entry.item_id.is_some());
+    }
     for entry in &mut entries {
         entry.poster = entry
             .item_id

@@ -253,13 +253,15 @@ struct Row {
 
 /// The person, when they are credited on a title that the account can see.
 async fn visible(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Row, ApiError> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT p.name,p.photo,p.external_keys,p.details FROM people p WHERE p.id=$2 AND EXISTS(
             SELECT FROM credits c JOIN entities e ON e.id=c.entity_id AND e.available
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-            WHERE c.person_id=p.id)",
-    )
+            WHERE c.person_id=p.id",
+        crate::rights::age_open!("e", "$1"),
+        ")"
+    ))
     .bind(user)
     .bind(id)
     .fetch_optional(pool)
@@ -270,16 +272,17 @@ async fn visible(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Row, ApiError> {
 /// The language of most of the person's titles, from libraries with metadata
 /// lookups. Nothing means that the person may not be sent to the service.
 async fn language(pool: &PgPool, user: Uuid, id: Uuid) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         "SELECT coalesce(nullif(m.language,'und'),'en-US') AS language
          FROM credits c JOIN entities e ON e.id=c.entity_id AND e.available
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
          WHERE c.person_id=$2 AND EXISTS(SELECT FROM libraries_config s WHERE s.library_id=l.id
-            AND s.library_path_id IS NULL AND s.key='metadata_lookups' AND s.value='true')
-         GROUP BY 1 ORDER BY count(*) DESC,1 LIMIT 1",
-    )
+            AND s.library_path_id IS NULL AND s.key='metadata_lookups' AND s.value='true')",
+        crate::rights::age_open!("e", "$1"),
+        "GROUP BY 1 ORDER BY count(*) DESC,1 LIMIT 1"
+    ))
     .bind(user)
     .bind(id)
     .fetch_optional(pool)
@@ -677,6 +680,7 @@ async fn person(
             .known_for
             .into_iter()
             .zip(owned)
+            .filter(|(_, item)| item.is_some() || !session.rights.age.hides_unheld())
             .map(|(title, item_id)| Known {
                 year: date(&title.date).map(|d| d.year()),
                 image: title.poster.as_deref().map(|source| {
@@ -714,19 +718,21 @@ async fn owned(pool: &PgPool, user: Uuid, titles: &[Title]) -> sqlx::Result<Vec<
     }
     let tmdb: Vec<_> = titles.iter().map(|t| t.tmdb.to_string()).collect();
     let records: Vec<_> = titles.iter().filter_map(|t| t.entity).collect();
-    let rows: Vec<(Uuid, String, Option<String>, Option<Uuid>)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, Option<String>, Option<Uuid>)> = sqlx::query_as(concat!(
         "WITH granted AS NOT MATERIALIZED (
             SELECT e.id,e.kind FROM entities e
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-            WHERE e.kind IN ('movie','series') AND e.available)
+            WHERE e.kind IN ('movie','series') AND e.available",
+        crate::rights::age_open!("e", "$1"),
+        ")
          SELECT g.id,g.kind,d.value,NULL::uuid FROM entities_details d
          JOIN granted g ON g.id=d.entity_id WHERE d.key='tmdb' AND d.value=ANY($2)
          UNION ALL
          SELECT g.id,g.kind,NULL,m.provider_entity_key FROM entity_metadata m
          JOIN granted g ON g.id=m.entity_id WHERE m.provider_entity_key=ANY($3)
-         ORDER BY 1",
-    )
+         ORDER BY 1"
+    ))
     .bind(user)
     .bind(tmdb)
     .bind(records)
@@ -837,7 +843,14 @@ async fn poster(
         .into_values()
         .flat_map(|details| details.known_for)
         .find(|title| title.kind == kind && title.tmdb == tmdb_id)
-        .and_then(|title| title.poster)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    if session.rights.age.hides_unheld()
+        && owned(&pool, session.user, std::slice::from_ref(&source)).await?[0].is_none()
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"));
+    }
+    let source = source
+        .poster
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
     remote_poster(tmdb_id, &source, query, &headers).await
 }

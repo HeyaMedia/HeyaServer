@@ -69,7 +69,8 @@ macro_rules! series_sql {
              JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
              JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
              LEFT JOIN entity_metadata m ON m.entity_id=e.id
-             WHERE e.kind='series' AND e.available ",
+             WHERE e.kind='series' AND e.available",
+            crate::rights::age_open!("e", "$1"),
             $filter
         )
     };
@@ -421,13 +422,14 @@ fn report(
 /// can see counts as present.
 async fn reports(pool: &PgPool, user: Uuid, series: &[Series]) -> sqlx::Result<Vec<Report>> {
     let works: Vec<_> = series.iter().map(|s| s.work).collect();
-    let copies: Vec<(Uuid, Uuid)> = sqlx::query_as(
+    let copies: Vec<(Uuid, Uuid)> = sqlx::query_as(concat!(
         "SELECT e.id,m.provider_entity_key FROM entity_metadata m
          JOIN entities e ON e.id=m.entity_id AND e.kind='series' AND e.available
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
          WHERE m.provider_entity_key=ANY($2)",
-    )
+        crate::rights::age_open!("e", "$1")
+    ))
     .bind(user)
     .bind(&works)
     .fetch_all(pool)

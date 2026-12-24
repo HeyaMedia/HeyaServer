@@ -622,19 +622,20 @@ pub(super) async fn loved_page(
     size: i64,
     kind: &str,
 ) -> Result<Page, ApiError> {
-    let (mut order, count, found): (Vec<Uuid>, i64, bool) = sqlx::query_as(
+    let (mut order, count, found): (Vec<Uuid>, i64, bool) = sqlx::query_as(concat!(
         "WITH visible AS MATERIALIZED (
             SELECT i.entity_id, i.position FROM lists l JOIN list_items i ON i.list_id=l.id
             JOIN entities e ON e.id=i.entity_id AND e.kind=$4 AND e.available
             JOIN libraries r ON r.id=e.library_id AND r.removed_at IS NULL
             JOIN library_access a ON a.account_id=l.account_id AND a.library_id=r.id
-            WHERE l.account_id=$1 AND l.type='loved'
-         ), anchor AS (SELECT position FROM visible WHERE entity_id=$2)
+            WHERE l.account_id=$1 AND l.type='loved'",
+        crate::rights::age_open!("e", "$1"),
+        "), anchor AS (SELECT position FROM visible WHERE entity_id=$2)
          SELECT ARRAY(SELECT entity_id FROM visible
             WHERE $2::uuid IS NULL OR position<(SELECT position FROM anchor)
             ORDER BY position DESC LIMIT $3),
-            (SELECT count(*) FROM visible), ($2::uuid IS NULL OR EXISTS (SELECT FROM anchor))",
-    )
+            (SELECT count(*) FROM visible), ($2::uuid IS NULL OR EXISTS (SELECT FROM anchor))"
+    ))
     .bind(user)
     .bind(after)
     .bind(size + 1)

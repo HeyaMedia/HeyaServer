@@ -225,7 +225,7 @@ async fn visible(pool: &PgPool, user: Uuid, key: &str) -> Result<Vec<Seed>, ApiE
     if key.len() > 256 {
         return Err(hidden());
     }
-    let seeds: Vec<Seed> = sqlx::query_as(
+    let seeds: Vec<Seed> = sqlx::query_as(concat!(
         "SELECT m.provider_entity_key AS entity,m.language,EXISTS(
             SELECT FROM libraries_config s WHERE s.library_id=l.id AND s.library_path_id IS NULL
               AND s.key='metadata_lookups' AND s.value='true') AS lookups
@@ -234,9 +234,10 @@ async fn visible(pool: &PgPool, user: Uuid, key: &str) -> Result<Vec<Seed>, ApiE
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
-         WHERE c.type='collection' AND coalesce(c.collection_key,c.id::text)=$2
-         ORDER BY i.position,e.id",
-    )
+         WHERE c.type='collection' AND coalesce(c.collection_key,c.id::text)=$2",
+        crate::rights::age_open!("e", "$1"),
+        "ORDER BY i.position,e.id"
+    ))
     .bind(user)
     .bind(key)
     .fetch_all(pool)
@@ -271,7 +272,11 @@ async fn missing(
 ) -> Result<Json<Missing>, ApiError> {
     let seeds = visible(&pool, session.user, &key).await?;
     let (state, collection) = known(&key, &seeds).await;
-    let answer = answer(&pool, session.user, &key, state, collection.as_deref()).await?;
+    let mut answer = answer(&pool, session.user, &key, state, collection.as_deref()).await?;
+    if session.rights.age.hides_unheld() {
+        answer.parts.clear();
+        answer.total = if answer.total == 0 { 0 } else { answer.owned };
+    }
     Ok(Json(answer))
 }
 
@@ -332,7 +337,8 @@ async fn poster(
 ) -> Result<Response, ApiError> {
     let seeds = visible(&pool, session.user, &key).await?;
     let (films, language) = matched(&seeds);
-    if films.is_empty() {
+    // These posters are of films that no library holds.
+    if films.is_empty() || session.rights.age.hides_unheld() {
         return Err(hidden());
     }
     let entry = (key, language.map(str::to_owned));
@@ -462,13 +468,14 @@ async fn held_films(
     let films = collection.map_or(&[][..], |c| &c.films);
     let tmdb: Vec<_> = films.iter().map(|f| f.tmdb.to_string()).collect();
     let records: Vec<_> = films.iter().filter_map(|f| f.entity).collect();
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "WITH granted AS NOT MATERIALIZED (
             SELECT e.id FROM entities e
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-            WHERE e.kind='movie' AND e.available
-         ), found AS (
+            WHERE e.kind='movie' AND e.available",
+        crate::rights::age_open!("e", "$1"),
+        "), found AS (
             SELECT i.entity_id AS id FROM lists c JOIN list_items i ON i.list_id=c.id
             WHERE c.type='collection' AND coalesce(c.collection_key,c.id::text)=$2
             UNION SELECT entity_id FROM entities_details WHERE key='tmdb' AND value=ANY($3)
@@ -483,7 +490,7 @@ async fn held_films(
          LEFT JOIN entity_metadata m ON m.entity_id=e.id
          LEFT JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=e.id
          ORDER BY e.id",
-    )
+    ))
     .bind(user)
     .bind(key)
     .bind(tmdb)

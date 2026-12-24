@@ -111,12 +111,16 @@ async fn open(
 struct Scope {
     admin: bool,
     libraries: Vec<Uuid>,
+    /// The age limit, to notice that it changed.
+    age: String,
+    limited: bool,
     observed_at: DateTime<Utc>,
 }
 
 async fn scope(conn: &mut PgConnection, session: &Session) -> sqlx::Result<Option<Scope>> {
     sqlx::query_as(
         "SELECT a.is_admin AS admin,statement_timestamp() AS observed_at,
+                concat_ws(',',a.max_age,a.show_unrated) AS age,a.max_age IS NOT NULL AS limited,
                 ARRAY(SELECT l.id FROM library_access g JOIN libraries l ON l.id=g.library_id
                       WHERE g.account_id=a.id AND l.removed_at IS NULL ORDER BY l.id) AS libraries
          FROM accounts a JOIN account_sessions s ON s.account_id=a.id
@@ -219,7 +223,11 @@ async fn sample(
     };
     let mut resync = match &previous.scope {
         None => Some("connected"),
-        Some(before) if before.admin != scope.admin || before.libraries != scope.libraries => {
+        Some(before)
+            if before.admin != scope.admin
+                || before.libraries != scope.libraries
+                || before.age != scope.age =>
+        {
             previous.activity = None;
             Some("scope_changed")
         }
@@ -290,6 +298,9 @@ async fn sample(
     } else {
         None
     };
+    if scope.limited {
+        catalog.drop_closed(&mut tx, session.user).await?;
+    }
     tx.commit().await?;
     Ok(Some(Sample {
         scope,

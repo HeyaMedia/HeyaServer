@@ -187,6 +187,28 @@ impl Changes {
             .or_insert((before, after));
     }
 
+    /// Leave out the titles that the age limit of the account closes.
+    pub(super) async fn drop_closed(
+        &mut self,
+        conn: &mut PgConnection,
+        account: Uuid,
+    ) -> sqlx::Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let closed: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT e.id FROM entities e WHERE e.id=ANY($2)
+               AND NOT coalesce(e.min_age,(SELECT age_unrated($1)))<=(SELECT age_ceiling($1))",
+        )
+        .bind(account)
+        .bind(self.0.keys().map(|key| key.1).collect::<Vec<_>>())
+        .fetch_all(conn)
+        .await?;
+        let closed: std::collections::HashSet<Uuid> = closed.into_iter().collect();
+        self.0.retain(|key, _| !closed.contains(&key.1));
+        Ok(())
+    }
+
     pub(super) fn overflow(&self) -> bool {
         self.0.len() > DELTA_LIMIT
     }

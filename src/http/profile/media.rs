@@ -184,7 +184,9 @@ impl Media {
         items.push_bind(account).push(" AND i.id = ANY(");
         items
             .push_bind(ids.into_iter().collect::<Vec<_>>())
-            .push(")");
+            .push(")")
+            // The account is the first bound value.
+            .push(crate::rights::age_open!("i", "$1"));
         if lock {
             // Grant locks serialize revocation. Catalog publication can finish
             // independently, and response snapshots recheck availability.

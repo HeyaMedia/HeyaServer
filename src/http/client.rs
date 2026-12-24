@@ -495,10 +495,18 @@ async fn libraries(
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<Library>>, ApiError> {
     sqlx::query_as(
-        "SELECT l.id,l.name,l.kind,coalesce(sum(c.roots),0)::bigint AS roots
-        FROM library_access g JOIN libraries l ON l.id=g.library_id
-        LEFT JOIN library_counts c ON c.library_id=l.id
-        WHERE g.account_id=$1 AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name",
+        // The kept counts know nothing of ages.
+        concat!(
+            "SELECT l.id,l.name,l.kind,
+                CASE WHEN (SELECT age_ceiling($1))=32767 THEN coalesce(sum(c.roots),0)::bigint
+                ELSE (SELECT count(*) FROM entities b
+                      WHERE b.library_id=l.id AND b.parent_id IS NULL AND b.available",
+            age_open!("b", "$1"),
+            ") END AS roots
+             FROM library_access g JOIN libraries l ON l.id=g.library_id
+             LEFT JOIN library_counts c ON c.library_id=l.id
+             WHERE g.account_id=$1 AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name"
+        ),
     )
     .bind(session.user)
     .fetch_all(&pool)
@@ -663,6 +671,8 @@ pub(in crate::http) struct Item {
     playable: Option<bool>,
 }
 
+use crate::rights::age_open;
+
 macro_rules! visible {
     ($filter:literal) => {concat!("SELECT i.id,i.library_id,i.parent_id,
     CASE WHEN i.kind='series' THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END AS kind,
@@ -717,7 +727,7 @@ macro_rules! visible {
         AND ",available_source!("i.kind"),"
       ORDER BY s.part_number,(f.probed_at IS NOT NULL) DESC,f.id LIMIT 1
     ) source ON true
-    WHERE i.available ",$filter)};
+    WHERE i.available ", crate::rights::age_open!("i", "$1"), $filter)};
 }
 
 /// The display records of songs, their albums and their artists, as
