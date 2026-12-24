@@ -351,6 +351,9 @@ enum Compare {
     Exact,
     /// By its title and its length within seconds.
     Length,
+    /// The same, on an edition of any size. Only for an album of a store that
+    /// has our name: a loose song of a long album finds its place there.
+    Loose,
     /// The same, or by title where the edition gives no length.
     OrTitle,
     /// By its title without a note. Only for an album that has our name.
@@ -405,7 +408,7 @@ async fn editions_hold(
                 .unwrap_or_default();
         }
         songs |= !tracks.is_empty();
-        if how != Compare::Names && tracks.len() > ours.len() * 2 {
+        if !matches!(how, Compare::Names | Compare::Loose) && tracks.len() > ours.len() * 2 {
             continue;
         }
         let mut used = vec![false; tracks.len()];
@@ -487,7 +490,12 @@ pub(super) async fn album_by_tracks(
     if ours.is_empty() || ours.iter().any(|(_, length)| length.is_none()) {
         return Ok(ByTracks::None);
     }
-    let mut alike = std::collections::BTreeSet::new();
+    // A store has editions only.
+    let store = |hit: &Hit| {
+        wanted.kind == "release_group" && hit.kind == "release" && hit.musicbrainz.is_none()
+    };
+    // Whether it comes from a store and still has to name its artist.
+    let mut alike = std::collections::BTreeMap::new();
     for reading in super::evidence::album_readings(title) {
         let found = client
             .search(&Search {
@@ -503,22 +511,22 @@ pub(super) async fn album_by_tracks(
                 .iter()
                 .chain(candidates)
                 .filter(|hit| {
-                    hit.kind == wanted.kind
+                    (hit.kind == wanted.kind || store(hit))
                         && (super::evidence::same_name(&wanted.kind, &hit.title, reading)
                             || super::evidence::same_volume(&hit.title, reading))
                         && hit
                             .artist
                             .as_deref()
-                            .is_some_and(|credit| super::evidence::leads(artist, credit))
+                            .map_or(store(hit), |credit| super::evidence::leads(artist, credit))
                 })
-                .filter_map(|hit| hit.id),
+                .filter_map(|hit| Some((hit.id?, (store(hit), hit.artist.is_none())))),
         );
     }
     if alike.len() > ALIKE {
         return Ok(ByTracks::None);
     }
     let mut fitting = Vec::new();
-    for album in alike {
+    for (album, (store, unnamed)) in alike {
         let record = match client
             .record(album, wanted.language.as_deref(), None)
             .await?
@@ -527,8 +535,21 @@ pub(super) async fn album_by_tracks(
             Read::Pending(_) => return Ok(ByTracks::Waiting),
             _ => return Ok(ByTracks::None),
         };
+        if unnamed {
+            let credits = listed(client, album, "artist_credit")
+                .await?
+                .unwrap_or_default();
+            if !credits
+                .iter()
+                .any(|credit| super::evidence::leads(artist, &credit.title))
+            {
+                continue;
+            }
+        }
         let how = if ours.len() >= MANY {
             Compare::OrTitle
+        } else if store {
+            Compare::Loose
         } else {
             Compare::Length
         };
