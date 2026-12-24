@@ -133,7 +133,7 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
     )
     .fetch_one(&pool)
     .await?;
-    let mut metadata: Synchronization = sqlx::query_as(
+    let synchronization = sqlx::query_as::<_, Synchronization>(
         "WITH states AS (SELECT match_state,count(*) AS n FROM entity_metadata GROUP BY match_state)
          SELECT max(last_sync_at) IS NOT NULL AS connected_before,
                 coalesce(max(cursor) FILTER (WHERE feed_key='completed'),0) AS completed_cursor,
@@ -149,13 +149,18 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
                 (SELECT coalesce(json_object_agg(match_state,n),'{}') FROM states) AS lookup_counts
          FROM metadata_sync",
     )
-    .fetch_one(&pool)
-    .await?;
-    metadata.fingerprints = crate::metadata::fingerprint_summary(&pool).await?;
+    .fetch_one(&pool);
+    // Each of these reads much of a large table, so they run side by side.
+    let (mut metadata, fingerprints, stats) = tokio::try_join!(
+        synchronization,
+        crate::metadata::fingerprint_summary(&pool),
+        crate::stats::read(&pool),
+    )?;
+    metadata.fingerprints = fingerprints;
     Ok(Json(Overview {
         observed_at,
         traffic: crate::http::traffic::snapshot(),
-        stats: crate::stats::read(&pool).await?,
+        stats,
         processes,
         database,
         counts,
