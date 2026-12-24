@@ -246,11 +246,34 @@ pub(super) async fn chosen(
     .await?;
     let known = named.map(|text| Uuid::parse_str(text).unwrap_or_default());
     if let Some(known) = known
-        && let Some(file) = address::find(caller.session, &files, known)?
+        && let Some(file) = address::meanings(caller.session, known)?
+            .into_iter()
+            .find(|file| files.contains(file))
     {
         return Ok(Some(file));
     }
     pick(&files, title, known)
+}
+
+/// The title and the file for the ID of a file. In Jellyfin a version is an item
+/// too, so an app can name it where the ID of the title belongs.
+pub(super) async fn version(
+    pool: &PgPool,
+    caller: &Caller,
+    named: Uuid,
+) -> Answer<Option<(Uuid, Uuid)>> {
+    Ok(sqlx::query_as(
+        "SELECT e.id,f.id FROM library_files f JOIN entity_files m ON m.file_id=f.id
+         JOIN entities e ON e.id=m.entity_id AND e.available
+         WHERE f.id=ANY($1) AND f.library_id=ANY($2) AND f.class='primary' AND f.status='ok'
+           AND age_allows_file($3,f.id)
+         ORDER BY m.part_number,e.id LIMIT 1",
+    )
+    .bind(address::meanings(caller.session, named)?)
+    .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// The file for an ID that is not signed for one of them. Apps keep IDs for

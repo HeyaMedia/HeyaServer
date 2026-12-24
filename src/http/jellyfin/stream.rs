@@ -46,9 +46,23 @@ impl FromRequestParts<PgPool> for Opened {
         // A token that is no longer valid is never replaced by the ID.
         if says_token(parts) {
             let caller = Caller::from_request_parts(parts, pool).await?;
-            let title = named(&names, "item")?;
-            exists(pool, &caller, title).await?;
-            let file = match media::chosen(pool, &caller, title, source).await? {
+            let named = named(&names, "item")?;
+            let (title, version) = match exists(pool, &caller, named).await {
+                Ok(()) => (named, None),
+                Err(Refusal::Missing) => {
+                    let (title, file) = media::version(pool, &caller, named)
+                        .await?
+                        .ok_or(Refusal::Missing)?;
+                    exists(pool, &caller, title).await?;
+                    (title, Some(file))
+                }
+                Err(refusal) => return Err(refusal),
+            };
+            let chosen = match version {
+                Some(file) => Some(file),
+                None => media::chosen(pool, &caller, title, source).await?,
+            };
+            let file = match chosen {
                 Some(file) => file,
                 None => media::best(pool, &caller, title).await?,
             };

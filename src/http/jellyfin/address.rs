@@ -4,12 +4,24 @@
 //! app gets for a file is signed for its own sign-in and for the week. It shows
 //! nothing of either, and it opens this file only, while the sign-in lives.
 //!
-//! To find the sign-in of an ID, the server signs again for each file of the
-//! title and each living sign-in of these apps. That is cheap for tens of them.
+//! An ID is one block of AES: the ID of the file, under a key that the server
+//! derives for one sign-in and one week. Only the server can turn it back. An
+//! invented ID turns into a number that is the ID of no file.
+//!
+//! To find the sign-in of an ID that comes without a token, the server tries the
+//! key of each living sign-in of these apps. That is cheap for tens of them.
 
+use aes_gcm::{
+    KeyInit,
+    aes::{
+        Aes256,
+        cipher::{BlockCipherDecrypt, BlockCipherEncrypt},
+    },
+};
 use chrono::Utc;
 use sqlx::PgPool;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::{
     answer::{Answer, Refusal},
@@ -17,7 +29,7 @@ use super::{
 };
 use crate::rights;
 
-const PURPOSE: &str = "heya.jellyfin.source";
+const PURPOSE: &str = "heya.jellyfin.source-key.2";
 const WEEK: i64 = 7 * 24 * 60 * 60;
 /// As long as a sign-in can last. Apps keep IDs, and with a valid token an old
 /// one still says which file is meant.
@@ -27,55 +39,50 @@ fn this_week() -> i64 {
     Utc::now().timestamp().div_euclid(WEEK)
 }
 
-fn sign(session: Uuid, file: Uuid, week: i64) -> Answer<Uuid> {
-    let mut message = Vec::with_capacity(40);
-    message.extend_from_slice(session.as_bytes());
-    message.extend_from_slice(file.as_bytes());
-    message.extend_from_slice(&week.to_be_bytes());
-    let mac = crate::smb::secret::mac(PURPOSE, &message).map_err(|error| {
-        tracing::error!(%error, "could not sign the name of a file");
+/// The key of a sign-in for a week. Both have a fixed length in what it is made of.
+fn key(session: Uuid, week: i64) -> Answer<Aes256> {
+    let mut message = [0; 24];
+    message[..16].copy_from_slice(session.as_bytes());
+    message[16..].copy_from_slice(&week.to_be_bytes());
+    let key = crate::smb::secret::mac(PURPOSE, &message).map_err(|error| {
+        tracing::error!(%error, "could not make the key for the names of files");
         Refusal::Unavailable
     })?;
-    let mut short = [0; 16];
-    short.copy_from_slice(&mac[..16]);
-    Ok(Uuid::from_bytes(short))
+    Ok(Aes256::new(&(*Zeroizing::new(key)).into()))
 }
 
-/// Takes the same time wherever the two differ.
-fn same(a: Uuid, b: Uuid) -> bool {
-    let pairs = a.as_bytes().iter().zip(b.as_bytes());
-    pairs.fold(0, |found, (a, b)| found | (a ^ b)) == 0
+fn close_with(key: &Aes256, file: Uuid) -> Uuid {
+    let mut block = file.into_bytes().into();
+    key.encrypt_block(&mut block);
+    Uuid::from_bytes(block.into())
+}
+
+/// Any ID opens to something. Only a file that the caller knows is an answer.
+fn open_with(key: &Aes256, named: Uuid) -> Uuid {
+    let mut block = named.into_bytes().into();
+    key.decrypt_block(&mut block);
+    Uuid::from_bytes(block.into())
 }
 
 /// The ID of a file for this sign-in.
 pub(super) fn of(session: Uuid, file: Uuid) -> Answer<Uuid> {
-    sign(session, file, this_week())
+    Ok(close_with(&key(session, this_week())?, file))
 }
 
-/// The file with this ID among some, for a sign-in with a valid token.
-pub(super) fn find(session: Uuid, files: &[Uuid], named: Uuid) -> Answer<Option<Uuid>> {
-    find_in(session, files, named, this_week(), KEPT_WEEKS)
-}
-
-fn find_in(
-    session: Uuid,
-    files: &[Uuid],
-    named: Uuid,
-    now: i64,
-    weeks: i64,
-) -> Answer<Option<Uuid>> {
-    for week in 0..weeks {
-        for file in files {
-            if same(sign(session, *file, now - week)?, named) {
-                return Ok(Some(*file));
-            }
-        }
-    }
-    Ok(None)
+/// What an ID can stand for, for a sign-in with a valid token, the newest week
+/// first. At most one of these is a file.
+pub(super) fn meanings(session: Uuid, named: Uuid) -> Answer<Vec<Uuid>> {
+    let now = this_week();
+    (0..KEPT_WEEKS)
+        .map(|week| Ok(open_with(&key(session, now - week)?, named)))
+        .collect()
 }
 
 /// Whose sign-in an ID was signed for, and its file, which must be one of the
 /// title. Only an ID of this week or the last one opens anything by itself.
+///
+/// A title that does not exist is refused before the sign-ins are tried, so that
+/// answer is a little faster. It shows only that an invented title is none.
 pub(super) async fn open(pool: &PgPool, title: Uuid, named: Uuid) -> Answer<(Caller, Uuid)> {
     let files: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT f.id,f.library_id FROM entities e JOIN entity_files m ON m.entity_id=e.id
@@ -98,7 +105,12 @@ pub(super) async fn open(pool: &PgPool, title: Uuid, named: Uuid) -> Answer<(Cal
     let ids: Vec<Uuid> = files.iter().map(|(file, _)| *file).collect();
     let now = this_week();
     for (session, digest) in sessions {
-        let Some(file) = find_in(session, &ids, named, now, 2)? else {
+        let mut found = None;
+        for week in 0..2 {
+            let file = open_with(&key(session, now - week)?, named);
+            found = found.or(ids.contains(&file).then_some(file));
+        }
+        let Some(file) = found else {
             continue;
         };
         // The same question as for a token, so all that ends one ends this.
@@ -120,10 +132,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_name_is_the_same_only_when_every_digit_is() {
-        let one = Uuid::from_u128(1 << 127 | 1);
-        assert!(same(one, one));
-        assert!(!same(one, Uuid::from_u128(1)));
-        assert!(!same(one, Uuid::from_u128(1 << 127)));
+    fn only_the_same_key_opens_a_name() {
+        let cipher = |byte| Aes256::new(&[byte; 32].into());
+        let file = Uuid::from_u128(0x01a2_a7ac << 96 | 7);
+        let name = close_with(&cipher(1), file);
+        assert_ne!(name, file);
+        assert_eq!(open_with(&cipher(1), name), file);
+        assert_ne!(open_with(&cipher(2), name), file);
+        let changed = Uuid::from_u128(name.as_u128() ^ 1);
+        assert_ne!(open_with(&cipher(1), changed), file);
+        assert_ne!(close_with(&cipher(2), file), name);
     }
 }

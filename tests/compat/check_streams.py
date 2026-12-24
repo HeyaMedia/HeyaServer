@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import socket
+import subprocess
 import time
 import urllib.parse
 import uuid
@@ -47,9 +48,10 @@ def sign_in(device="TV"):
 
 def signed(session, file, week=WEEK):
     """The ID that the server makes, with the key of this throwaway server."""
-    own = hmac.digest(KEY, b"heya.jellyfin.source", "sha256")
-    text = uuid.UUID(session).bytes + uuid.UUID(file).bytes + week.to_bytes(8, "big")
-    return hmac.digest(own, text, "sha256")[:16].hex()
+    own = hmac.digest(KEY, b"heya.jellyfin.source-key.2", "sha256")
+    key = hmac.digest(own, uuid.UUID(session).bytes + week.to_bytes(8, "big"), "sha256")
+    return subprocess.run(["openssl", "enc", "-aes-256-ecb", "-nopad", "-K", key.hex()],
+                          input=uuid.UUID(file).bytes, capture_output=True, check=True).stdout.hex()
 
 
 def stream(item, token=None, source=None, method=None, **headers):
@@ -142,6 +144,27 @@ sql(BOX, f"UPDATE entity_files SET entity_id='{item}' WHERE file_id='{strange}'"
 expect("an unknown ID among two files", code(item, token=token, source=flipped), 404)
 expect("an old ID among two files", stream(item, token=token, source=signed(session, file, WEEK - 30))[1] == real, True)
 sql(BOX, f"UPDATE entity_files SET entity_id='{other['Id']}' WHERE file_id='{strange}'")
+
+# In Jellyfin a version is an item too, so some apps put its ID in the place of the title.
+mine, theirs = {"token": token}, {"token": second["AccessToken"]}
+for name, id_, way, wanted in (
+        ("with a token", source["Id"], mine, 206), ("and named twice", source["Id"], {**mine, "source": source["Id"]}, 206),
+        ("last week's", signed(session, file, WEEK - 1), mine, 206), ("an old one", signed(session, file, WEEK - 30), mine, 206),
+        ("too old", signed(session, file, WEEK - 53), mine, 404), ("next week's", signed(session, file, WEEK + 1), mine, 404),
+        ("one digit changed", flipped, mine, 404), ("the plain ID of the file", file.replace("-", ""), mine, 404),
+        ("of another device", source["Id"], theirs, 404), ("a wrong token", source["Id"], {"token": "0" * 32}, 401),
+        ("alone", source["Id"], {}, 401), ("alone and named twice", source["Id"], {"source": source["Id"]}, 401),
+        ("last week's, alone", signed(session, file, WEEK - 1), {"source": signed(session, file, WEEK - 1)}, 401)):
+    expect(f"version as the title: {name}", code(id_, **way), wanted)
+expect("it is the same film", stream(source["Id"], token)[1] == real, True)
+expect("the title counts when it is one", stream(item, token, source=signed(session, strange))[1] == real, True)
+for path in ("/Items/{}", "/Items/{}/Download", "/Items/{}/Images/Primary", "/Items/{}/PlaybackInfo", "/MediaSegments/{}"):
+    expect(f"not for {path}", ask(path.format(source["Id"]), token)[0], 404)
+expect("nor to mark it", ask(f"/UserPlayedItems/{source['Id']}", token, method="POST")[0], 404)
+answers = {ask(f"/Videos/{title}/stream", MediaSourceId=id_)[:2] for title, id_ in (
+    (other["Id"], source["Id"]), (item, signed(session, file, WEEK - 2)), (item, flipped), (source["Id"], source["Id"]))}
+expect("a refused ID never says why", len(answers), 1)
+
 for method, path, body in (("GET", "/Items", None), ("GET", f"/Items/{item}", None), ("GET", f"/Items/{item}/Download", None),
                            ("POST", f"/Items/{item}/PlaybackInfo", {}), ("POST", f"/UserPlayedItems/{item}", None),
                            ("GET", f"/Items/{item}/Images/Primary", None), ("POST", f"/Videos/{item}/stream", None)):
@@ -209,14 +232,16 @@ grant = sql(BOX, f"SELECT account_id||''','''||library_id FROM library_access"
 expect("a library that is taken away cuts it off", slowly(lambda: sql(BOX, take)), True)
 expect("its ID opens nothing", code(item, source=source["Id"]), 404)
 expect("nor does a token", code(item, token=token), 404)
+expect("nor as the title", code(source["Id"], token=token), 404)
 sql(BOX, f"INSERT INTO library_access(account_id,library_id) VALUES('{grant}')")
 expect("given again", code(item, source=source["Id"]), 206)
 
 expect("signing out cuts it off", slowly(lambda: ask("/Sessions/Logout", token, method="POST")), True)
 expect("an ended device's ID", code(item, source=source["Id"]), 401)
+expect("nor as the title with its token", code(source["Id"], token=token), 401)
 expect("the other device goes on", code(item, source=info["Id"]), 206)
 sql(BOX, "UPDATE accounts SET disabled=true")
-expect("a disabled account", code(item, source=info["Id"]), 401)
+expect("a disabled account", (code(item, source=info["Id"]), code(info["Id"], token=second["AccessToken"])), (401, 401))
 sql(BOX, "UPDATE accounts SET disabled=false")
 
 # An administrator sets an age limit while a film runs.
@@ -239,7 +264,8 @@ old = max(films.values(), key=lambda f: f["MediaSources"][0]["Size"])["Id"]
 sql(BOX, f"UPDATE entities SET min_age=CASE WHEN id='{old}' THEN 18 ELSE 0 END")
 runs = json.loads(ask(f"/Items/{old}/PlaybackInfo", second["AccessToken"], {})[1])["MediaSources"][0]["Id"]
 expect("a new age limit cuts a film off", slowly(lambda: age(12), runs), True)
-expect("and refuses the next", (code(old, source=runs), code(old, token=second["AccessToken"])), (404, 404))
+expect("and refuses the next", (code(old, source=runs), code(old, token=second["AccessToken"]),
+                             code(runs, token=second["AccessToken"])), (404, 404, 404))
 age(None)
 expect("until it is lifted", code(old, source=runs), 206)
 sql(BOX, "UPDATE accounts SET is_admin=false WHERE username='other'")
@@ -268,8 +294,9 @@ if state["missing"]:
 big = max(films.values(), key=lambda f: f["MediaSources"][0]["Size"])["Id"]
 again = json.loads(ask(f"/Items/{big}/PlaybackInfo", second["AccessToken"], {})[1])["MediaSources"][0]["Id"]
 expect("turning it off cuts a film off", slowly(lambda: switch(own, False), again), True)
-expect("off", (switch(own)[1]["enabled"], code(item, source=info["Id"]), code(item, token=second["AccessToken"])),
-       (False, 404, 404))
+expect("off", (switch(own)[1]["enabled"], code(item, source=info["Id"]), code(item, token=second["AccessToken"]),
+               code(info["Id"], token=second["AccessToken"])),
+       (False, 404, 404, 404))
 expect("no tickets are left", rows("account_session_id IN (SELECT id FROM account_sessions WHERE app='jellyfin')"), 0)
 expect("written down", sql(BOX, "SELECT count(*) FROM audit_log WHERE action='jellyfin.disabled'"), "1")
 sql(BOX, "UPDATE config SET value='yes' WHERE key='jellyfin_api'")
@@ -278,6 +305,7 @@ sql(BOX, "UPDATE config SET value='true' WHERE key='jellyfin_api'")
 expect("the sign-in is still there", code(item, token=second["AccessToken"]), 206)
 
 log = pathlib.Path(os.environ["HEYA_TEST_LOG"]).read_text()
-expect("nothing secret in the log", [s for s in (token, second["AccessToken"], source["Id"], info["Id"], PASSWORD) if s in log], [])
+expect("nothing secret in the log", [s for s in (token, second["AccessToken"], source["Id"], info["Id"], PASSWORD,
+                                               file, file.replace("-", "")) if s in log], [])
 print(f"failed: {len(failed)}")
 raise SystemExit(bool(failed))
