@@ -239,7 +239,7 @@ pub(super) async fn newest(
             "SELECT k,ARRAY(SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
              AND b.kind=k AND b.id<>ALL($5)
              ORDER BY b.added_at DESC,",
-            effective_year!("b"),
+            "b.year",
             " DESC NULLS LAST,b.id LIMIT $3 OFFSET $4)
              FROM unnest($2::text[]) k"
         ))

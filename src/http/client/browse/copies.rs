@@ -87,13 +87,13 @@ impl Copies {
                 SELECT provider_entity_key FROM entity_metadata
                 WHERE match_state='ready' AND provider_entity_key IS NOT NULL
                 GROUP BY provider_entity_key HAVING count(*)>1
-             ) SELECT e.kind, array_agg(e.id ORDER BY (m.document_key IS NOT NULL) DESC, e.id)
+             ) SELECT e.kind, array_agg(e.id ORDER BY e.lossless DESC, (m.document_key IS NOT NULL) DESC, e.id)
              -- Few keys are shared, so rows of the large tables are looked up by key.
              -- OFFSET 0 keeps the planner from scanning them on its overestimate.
              FROM shared k
              CROSS JOIN LATERAL (SELECT entity_id,document_key FROM entity_metadata
                  WHERE provider_entity_key=k.provider_entity_key AND match_state='ready' OFFSET 0) m
-             CROSS JOIN LATERAL (SELECT id,kind,parent_id FROM entities
+             CROSS JOIN LATERAL (SELECT id,kind,parent_id,lossless FROM entities
                  WHERE id=m.entity_id AND available AND library_id=ANY($1) AND kind=ANY($2) OFFSET 0) e
              LEFT JOIN LATERAL (SELECT provider_entity_key FROM entity_metadata
                  WHERE entity_id=e.parent_id AND match_state='ready' OFFSET 0) p ON true
@@ -109,21 +109,10 @@ impl Copies {
         .bind(kinds)
         .fetch_all(pool)
         .await?;
-        let tracks: Vec<_> = groups
-            .iter()
-            .filter(|(kind, _)| kind == "track")
-            .flat_map(|(_, ids)| ids.iter().copied())
-            .collect();
-        let ranked = display::rank_tracks(pool, &tracks).await?;
         let mut parents = Vec::new();
         for (kind, ids) in groups {
-            let mut selected = ids[0];
-            if kind == "track" {
-                selected = *ids
-                    .iter()
-                    .min_by_key(|id| ranked.get(id).copied().unwrap_or(usize::MAX))
-                    .unwrap();
-            }
+            // Playing a song finds its best copy by itself.
+            let selected = ids[0];
             if matches!(kind.as_str(), "series" | "season" | "artist" | "album") {
                 parents.extend_from_slice(&ids);
                 copies.counts.insert(selected, 0);

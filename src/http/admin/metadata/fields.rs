@@ -167,7 +167,11 @@ pub(super) async fn edit(conn: &mut PgConnection, id: Uuid, input: &ReviewDecisi
         }
         _ => return Err(invalid()),
     };
-    if let Some(value) = value {
+    if key == "year" {
+        crate::metadata::set_edit(conn, id, "year", value.as_deref())
+            .await
+            .map_err(ApiError::unavailable)?;
+    } else if let Some(value) = value {
         sqlx::query(
             "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,$2,$3)
                      ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value",

@@ -427,13 +427,14 @@ pub(super) async fn replace_overrides(pool: &sqlx::PgPool, id: Uuid, fields: Val
     .bind(year)
     .execute(&mut *tx)
     .await?;
+    super::set_edit(&mut tx, id, "year", year).await?;
     sqlx::query(
-        "DELETE FROM entity_overrides WHERE entity_id=$1 AND key IN ('year','summary','overview')",
+        "DELETE FROM entity_overrides WHERE entity_id=$1 AND key IN ('summary','overview')",
     )
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    for (name, value) in values {
+    for (name, value) in values.iter().filter(|(name, _)| name.as_str() != "year") {
         sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,$2,$3)")
             .bind(id)
             .bind(name)

@@ -3,24 +3,6 @@
 
 // Few items have an edited year. Asking for the edit of each item would cost
 // more than the rest of a list of every song.
-macro_rules! effective_year {
-    ($entity:literal) => {
-        concat!(
-            "(CASE WHEN ",
-            $entity,
-            ".id IN (SELECT edited.entity_id FROM entity_overrides edited WHERE edited.key='year')
-             THEN coalesce((SELECT CASE WHEN y.value ~ '^[1-9][0-9]{0,3}$' THEN y.value::integer END
-                       FROM entity_overrides y WHERE y.key='year' AND y.entity_id=",
-            $entity,
-            ".id),",
-            $entity,
-            ".year) ELSE ",
-            $entity,
-            ".year END)"
-        )
-    };
-}
-
 mod copies;
 mod dashboard;
 mod detail;
@@ -42,8 +24,8 @@ use sqlx::{Postgres, QueryBuilder, types::Json as SqlJson};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
-const YEAR: &str = effective_year!("b");
-const DECADE: &str = concat!("(", effective_year!("b"), "/10*10)");
+const YEAR: &str = "b.year";
+const DECADE: &str = concat!("(", "b.year", "/10*10)");
 const COLLECTION_KEY: &str = "coalesce(l.collection_key,l.id::text)";
 const DETAIL_LIMIT: u32 = 200;
 /// Rows in a Home or dashboard section page that names no limit.
@@ -322,7 +304,7 @@ async fn resolve(
     }
     let mut page = Page::default();
     page.shelves.insert("results".into(), input.ids);
-    page.hydrate(&pool, session.user, true, &copies::Copies::default())
+    page.hydrate(&pool, session.user, true, None, &copies::Copies::default())
         .await?;
     let mut libs: Vec<_> = page.items.iter().map(|item| item.library_id).collect();
     libs.sort_unstable();
@@ -503,7 +485,7 @@ impl Page {
         let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
             "SELECT l.id::text,ARRAY(SELECT id FROM entities b WHERE b.available AND b.library_id=l.id
              AND b.kind=CASE l.kind WHEN 'movies' THEN 'movie' ELSE 'book' END
-             ORDER BY b.added_at DESC,", effective_year!("b"), " DESC NULLS LAST,b.id LIMIT 12)
+             ORDER BY b.added_at DESC,", "b.year", " DESC NULLS LAST,b.id LIMIT 12)
              FROM libraries l WHERE l.removed_at IS NULL AND l.id=ANY($1)
              AND l.kind IN ('movies','books') ORDER BY l.name LIMIT 36"
         ))
@@ -548,7 +530,7 @@ impl Page {
               SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
               WHERE s.entity_id=b.id AND f.status='ok')
             ORDER BY b.rating DESC NULLS LAST,",
-            effective_year!("b"),
+            "b.year",
             " DESC NULLS LAST,b.id LIMIT 12"
         ))
         .bind(libs)
@@ -563,6 +545,7 @@ impl Page {
         pool: &PgPool,
         user: Uuid,
         resolve: bool,
+        detail: Option<Uuid>,
         copies: &copies::Copies,
     ) -> Result<(), ApiError> {
         for ids in self.shelves.values_mut() {
@@ -603,7 +586,8 @@ impl Page {
             .bind(expanded)
             .fetch_all(pool)
             .await?;
-        display::decorate_selection(pool, user, &mut items, true, &mut selection).await?;
+        let facts = display::Facts::Of(detail);
+        display::decorate_selection(pool, user, &mut items, true, facts, &mut selection).await?;
         copies.update(&mut items);
         self.chapters = selection.records;
         // Preserve the server's sibling order when clients group these rows
@@ -718,7 +702,7 @@ impl Page {
              LEFT JOIN tv_seasons se ON se.id=b.id
              LEFT JOIN tv_episodes ep ON ep.id=b.id
              WHERE b.available AND b.parent_id=ANY($1) AND b.library_id=ANY($2) AND b.id<>ALL($5)
-             ORDER BY CASE WHEN b.kind='album' THEN ", effective_year!("b"), " END DESC NULLS LAST,
+             ORDER BY CASE WHEN b.kind='album' THEN ", "b.year", " END DESC NULLS LAST,
                  tr.disc_number,coalesce(tr.track_number,se.season_number,ep.episode_number),b.display_title,b.id
              LIMIT $3 OFFSET $4"),
         )
@@ -1115,7 +1099,8 @@ async fn browse(
         View::Smart => page.smart_page(&pool, user, &libs, &f).await?,
         View::Shuffle | View::Playlist => page.queue_results(&pool, user, &libs, &f).await?,
     }
-    page.hydrate(&pool, user, false, &f.copies).await?;
+    let detail = f.id.filter(|_| matches!(f.view, View::Detail));
+    page.hydrate(&pool, user, false, detail, &f.copies).await?;
     page.mark_arrivals(&pool, &libs, &f).await?;
     if page.next_cursor.is_some() {
         page.next_cursor = page
@@ -1303,11 +1288,7 @@ const CONTENT_RATING: &str = " LEFT JOIN LATERAL (
     ) AS value
 ) certification ON true";
 // Each covers a whole library: one set per check, not one lookup per title.
-const HAS_YEAR: &str = concat!(
-    "(b.year IS NOT NULL OR ",
-    effective_year!("b"),
-    " IS NOT NULL)"
-);
+const HAS_YEAR: &str = "b.year IS NOT NULL";
 const HAS_CONTENT_RATING: &str = "b.id IN (
     SELECT entity_id FROM entities_details WHERE key='content_rating'
     UNION ALL SELECT entity_id FROM entity_overrides WHERE key='content_rating' AND value<>'')";
@@ -1430,14 +1411,14 @@ async fn facet_page(
             None,
         ),
         FacetField::Year => (
-            concat!(effective_year!("b"), "::text"),
-            concat!(effective_year!("b"), "::text"),
+            concat!("b.year", "::text"),
+            concat!("b.year", "::text"),
             "",
             None,
         ),
         FacetField::Decade => (
-            concat!("(", effective_year!("b"), "/10*10)::text"),
-            concat!("(", effective_year!("b"), "/10*10)::text||'s'"),
+            concat!("(", "b.year", "/10*10)::text"),
+            concat!("(", "b.year", "/10*10)::text||'s'"),
             "",
             None,
         ),
@@ -1523,6 +1504,10 @@ async fn facet_page(
         .push(" IS NOT NULL AND ")
         .push(label)
         .push(" IS NOT NULL");
+    if matches!(field, FacetField::ContentRating) {
+        // Few items have one. Start from those.
+        sql.push(" AND ").push(HAS_CONTENT_RATING);
+    }
     if let Some(role) = role {
         sql.push(" AND ")
             .push(CREDIT_ROLE)
@@ -1676,7 +1661,7 @@ const SONG_ARTIST: &str = "(SELECT a.sort_title FROM entities album
 /// The year of a song in a query that joins its album as `song_album`.
 const SONG_YEAR: &str = concat!(
     "coalesce(extract(year FROM song_album.release_date)::integer,",
-    effective_year!("song_album"),
+    "song_album.year",
     ")"
 );
 
@@ -1686,7 +1671,7 @@ fn song_sort(sort: &str) -> Option<&'static str> {
         "album" => Some("(SELECT album.sort_title FROM entities album WHERE album.id=b.parent_id)"),
         "year" => Some(concat!(
             "(SELECT coalesce(extract(year FROM album.release_date)::integer,",
-            effective_year!("album"),
+            "album.year",
             ") FROM entities album WHERE album.id=b.parent_id)"
         )),
         "title" | "duration" | "added" => SORT_FIELDS
@@ -1848,122 +1833,104 @@ async fn read_options(
     start_history(&mut sql, user, libs, kinds);
     sql.push(", ");
     media_flags(&mut sql, libs);
-    sql.push(", stats AS (SELECT array_agg(DISTINCT ")
-        .push(BROWSE_KIND)
-        .push(") kinds,");
-    for (id, condition) in QUICK_FILTERS {
-        sql.push("count(*) FILTER (WHERE ")
-            .push(*condition)
-            .push(") AS ")
-            .push(*id)
-            .push(",");
+    // Each question has a query of its own. A count starts from the few items
+    // that can match, and whether there is any item stops at the first.
+    sql.push(
+        ", kinds AS (SELECT array_agg(kind) AS found FROM (SELECT NULL::text AS kind WHERE false",
+    );
+    for kind in kinds {
+        sql.push(" UNION ALL SELECT ")
+            .push_bind(*kind)
+            .push(" WHERE EXISTS(SELECT FROM entities b");
+        scope(&mut sql, libs, &[*kind]);
+        sql.push(")");
     }
-    for (id, condition) in FIELD_AVAILABILITY {
-        sql.push("bool_or(")
-            .push(*condition)
-            .push(") AS has_")
-            .push(*id)
-            .push(",");
-    }
-    for (id, expression) in SORT_FIELDS {
-        if matches!(*id, "resolution" | "bitrate") {
-            continue;
-        }
-        sql.push("bool_or(");
-        match *id {
-            "year" => sql.push(HAS_YEAR),
-            "content_rating" => sql.push(HAS_CONTENT_RATING),
-            _ => sql.push(*expression).push(" IS NOT NULL"),
-        };
-        sql.push(") AS sort_").push(*id).push(",");
-    }
-    sql.push("count(*) AS total FROM entities b LEFT JOIN history h ON h.item_id=b.id");
-    scope(&mut sql, libs, kinds);
-    // Each check stops at its first credit.
-    sql.push(")");
-    // Songs, albums and artists have neither of these. Looking would read all of them.
+    sql.push(") k) SELECT coalesce(kinds.found,'{}') kinds, ARRAY[");
+    // Songs, albums and artists have no credits, picture or certificate.
     let music = kinds
         .iter()
         .all(|kind| matches!(*kind, "track" | "album" | "artist"));
-    for role in CREDIT_ROLES {
-        sql.push(", credited_").push(role.id());
-        if music {
-            sql.push(" AS (SELECT false AS found)");
-            continue;
+    for (at, (id, condition)) in QUICK_FILTERS.iter().enumerate() {
+        if at > 0 {
+            sql.push(",");
         }
-        sql.push(" AS (SELECT EXISTS(SELECT FROM entities b JOIN credits c ON c.entity_id=b.id");
+        let from = match *id {
+            "unwatched" | "uhd" | "hdr" if music => {
+                sql.push("0::bigint");
+                continue;
+            }
+            "unwatched" => "entities b LEFT JOIN history h ON h.item_id=b.id",
+            "in_progress" | "watched" => "history h JOIN entities b ON b.id=h.item_id",
+            _ => "entities b",
+        };
+        sql.push("(SELECT count(*) FROM ").push(from);
         scope(&mut sql, libs, kinds);
-        sql.push(" AND ")
-            .push(CREDIT_ROLE)
-            .push("=")
-            .push_bind(role.id())
-            .push(") AS found)");
+        sql.push(" AND (").push(*condition).push("))");
     }
-    sql.push(", stream_options AS (SELECT ");
-    if music {
-        sql.push("false AS sort_resolution");
-    } else {
-        stream_sort_option(
-            &mut sql,
-            libs,
-            kinds,
-            concat!(
-                embedded_video!(),
-                " WHERE picture.file_id IS NULL AND s.height IS NOT NULL"
-            ),
-            "sort_resolution",
-        );
+    sql.push("]::bigint[] counts, array_remove(ARRAY[");
+    let any = |sql: &mut QueryBuilder<Postgres>, id: &'static str, from: &str, condition: &str| {
+        sql.push("CASE WHEN EXISTS(SELECT FROM ").push(from);
+        scope(sql, libs, kinds);
+        sql.push(" AND (")
+            .push(condition)
+            .push(")) THEN ")
+            .push_bind(id)
+            .push(" END,");
+    };
+    for (id, condition) in FIELD_AVAILABILITY {
+        any(&mut sql, id, "entities b", condition);
     }
-    sql.push(",");
-    stream_sort_option(&mut sql, libs, kinds, container_bitrate!(), "sort_bitrate");
-    sql.push(") SELECT coalesce(kinds,'{}') kinds, ARRAY[");
-    {
-        let mut counts = sql.separated(",");
-        for (id, _) in QUICK_FILTERS {
-            counts.push(*id);
-        }
-    }
-    sql.push("] counts, array_remove(ARRAY[");
-    {
-        let mut fields = sql.separated(",");
-        for (id, _) in FIELD_AVAILABILITY {
-            fields
-                .push("CASE WHEN has_")
-                .push_unseparated(*id)
-                .push_unseparated(" THEN ")
-                .push_bind_unseparated(*id)
-                .push_unseparated(" END");
-        }
+    if !music {
         for role in CREDIT_ROLES {
-            fields
-                .push("CASE WHEN (SELECT found FROM credited_")
-                .push_unseparated(role.id())
-                .push_unseparated(") THEN ")
-                .push_bind_unseparated(role.id())
-                .push_unseparated(" END");
+            sql.push("CASE WHEN EXISTS(SELECT FROM entities b JOIN credits c ON c.entity_id=b.id");
+            scope(&mut sql, libs, kinds);
+            sql.push(" AND ")
+                .push(CREDIT_ROLE)
+                .push("=")
+                .push_bind(role.id())
+                .push(") THEN ")
+                .push_bind(role.id())
+                .push(" END,");
         }
     }
-    sql.push("],NULL) fields, array_remove(ARRAY[");
-    {
-        let mut sorts = sql.separated(",");
-        for (id, _) in SORT_FIELDS {
-            sorts
-                .push("CASE WHEN sort_")
-                .push_unseparated(*id)
-                .push_unseparated(" THEN ")
-                .push_bind_unseparated(*id)
-                .push_unseparated(" END");
+    sql.push("NULL],NULL) fields, array_remove(ARRAY[");
+    for (id, expression) in SORT_FIELDS {
+        match *id {
+            "resolution" | "bitrate" => {
+                if music && *id == "resolution" {
+                    continue;
+                }
+                sql.push("CASE WHEN (SELECT ");
+                let sources = if *id == "resolution" {
+                    concat!(
+                        embedded_video!(),
+                        " WHERE picture.file_id IS NULL AND s.height IS NOT NULL"
+                    )
+                } else {
+                    container_bitrate!()
+                };
+                stream_sort_option(&mut sql, libs, kinds, sources, "found");
+                sql.push(") THEN ").push_bind(*id).push(" END,");
+            }
+            "year" => any(&mut sql, id, "entities b", HAS_YEAR),
+            "content_rating" => any(&mut sql, id, "entities b", HAS_CONTENT_RATING),
+            _ => {
+                let from = if expression.starts_with("h.") {
+                    "history h JOIN entities b ON b.id=h.item_id"
+                } else {
+                    "entities b"
+                };
+                any(&mut sql, id, from, &format!("{expression} IS NOT NULL"));
+            }
         }
-        sorts.push("CASE WHEN total>0 THEN 'random' END");
     }
     sql.push(
-        "],NULL) sorts, ARRAY(SELECT DISTINCT g.value FROM entities b
-              JOIN entities_details g ON g.entity_id=b.id AND g.key='genre'",
+        "CASE WHEN kinds.found IS NOT NULL THEN 'random' END],NULL) sorts,
+            ARRAY(SELECT DISTINCT g.value FROM entities b
+              JOIN entities_details g ON g.entity_id=b.id AND g.key='genre' AND octet_length(g.value)<=2500",
     );
     scope(&mut sql, libs, kinds);
-    sql.push(
-        " AND stats.has_genre ORDER BY g.value LIMIT 100) genres FROM stats CROSS JOIN stream_options",
-    );
+    sql.push(" ORDER BY g.value LIMIT 100) genres FROM kinds");
     // A generic plan over many filter expressions can spend more time compiling
     // LLVM code than reading the catalog. Keep the setting local to this query.
     let mut tx = pool.begin().await?;
@@ -2177,6 +2144,76 @@ fn parent_filter(sql: &mut QueryBuilder<Postgres>, ids: Vec<Uuid>) {
         .push("))");
 }
 
+const SONGS_BY_ARTIST: &str = " FROM entities song_artist
+    CROSS JOIN LATERAL (SELECT a.id FROM entities a
+        WHERE a.parent_id=song_artist.id AND a.kind='album' AND a.available OFFSET 0) song_album
+    CROSS JOIN LATERAL (SELECT t.* FROM entities t
+        WHERE t.parent_id=song_album.id AND t.kind='track' AND t.available OFFSET 0) b";
+const SONGS_BY_ALBUM: &str = " FROM entities song_album
+    CROSS JOIN LATERAL (SELECT t.* FROM entities t
+        WHERE t.parent_id=song_album.id AND t.kind='track' AND t.available OFFSET 0) b";
+
+type Totals = (Option<i64>, Option<SqlJson<Vec<Letter>>>);
+
+/// How many titles a whole group has, and where each letter starts.
+async fn whole_totals(
+    pool: &PgPool,
+    libs: &[Uuid],
+    kinds: &[&'static str],
+    copies: &copies::Copies,
+    letters: Option<Direction>,
+) -> Result<Totals, ApiError> {
+    let mut sql = QueryBuilder::new(
+        "WITH matches AS NOT MATERIALIZED (SELECT b.sort_title AS sort_key FROM entities b",
+    );
+    scope(&mut sql, libs, kinds);
+    if !copies.hidden().is_empty() {
+        sql.push(" AND b.id<>ALL(")
+            .push_bind(copies.hidden())
+            .push(")");
+    }
+    sql.push(")");
+    if let Some(order) = letters {
+        letter_offsets(&mut sql, order);
+        sql.push(" SELECT ");
+        letter_totals(&mut sql, order);
+    } else {
+        sql.push(" SELECT count(*),NULL::jsonb FROM matches");
+    }
+    Ok(sql.build_query_as().fetch_one(pool).await?)
+}
+
+/// One row per letter gives the total and offsets without ranking or
+/// materializing each match.
+fn letter_offsets(sql: &mut QueryBuilder<Postgres>, order: Direction) {
+    sql.push(
+        ", initials AS (
+        SELECT CASE WHEN left(sort_key,1)=' ' THEN '#' ELSE upper(left(sort_key COLLATE \"default\",1)) END letter,
+            count(*) n, ",
+    )
+    .push(match order {
+        Direction::Asc => "min",
+        Direction::Desc => "max",
+    })
+    .push(
+        "(sort_key) first_key FROM matches GROUP BY 1),
+        offsets AS (SELECT letter,n,first_key,
+            (sum(n) OVER (ORDER BY first_key",
+    )
+    .push(order.sql())
+    .push(")-n)::bigint AS row_offset FROM initials)");
+}
+
+fn letter_totals(sql: &mut QueryBuilder<Postgres>, order: Direction) {
+    sql.push(
+        "coalesce((SELECT sum(n)::bigint FROM offsets),0),
+        coalesce((SELECT jsonb_agg(jsonb_build_object('letter',letter,'offset',row_offset)
+            ORDER BY first_key",
+    )
+    .push(order.sql())
+    .push(") FROM offsets),'[]'::jsonb)");
+}
+
 type LibraryRows = (
     Vec<Uuid>,
     Option<i64>,
@@ -2246,7 +2283,7 @@ impl Page {
                 "ARRAY[(SELECT a.sort_title FROM entities a WHERE a.id=b.parent_id AND a.kind='artist'),b.sort_title]"
             }
             (_, "newest" | "oldest") => YEAR,
-            (_, "sequence") => effective_year!("album"),
+            (_, "sequence") => "album.year",
             (_, "random") => "hashtextextended(b.id::text,",
             (_, "plays") => "coalesce(listens.plays,0)",
             _ => SORT_FIELDS
@@ -2326,21 +2363,31 @@ impl Page {
         if saved {
             saved::members(&mut sql, user, named.as_ref());
         }
-        let merge_hits = !saved
-            && !f.copies.hidden().is_empty()
-            && (!words.is_empty()
-                || quick.is_some()
-                || f.genre.is_some()
-                || f.keyword.is_some()
-                || f.year.is_some()
-                || f.decade.is_some()
-                || f.country.is_some()
-                || f.studio.is_some()
-                || f.collection.is_some()
-                || f.person.is_some()
-                || f.sound_filtered()
-                || f.content_rating.is_some()
-                || f.filters.is_some());
+        let filtered = !words.is_empty()
+            || quick.is_some()
+            || f.genre.is_some()
+            || f.keyword.is_some()
+            || f.year.is_some()
+            || f.decade.is_some()
+            || f.country.is_some()
+            || f.studio.is_some()
+            || f.collection.is_some()
+            || f.person.is_some()
+            || f.sound_filtered()
+            || f.content_rating.is_some()
+            || f.filters.is_some();
+        let merge_hits = !saved && !f.copies.hidden().is_empty() && filtered;
+        // A whole group in some order. Its totals are read apart, and its page
+        // in the order of an index where there is one.
+        let whole = !saved
+            && !filtered
+            && !history
+            && !sequence
+            && sort != "plays"
+            && f.id.is_none()
+            && f.role.is_none();
+        // The indexes start with the library, so each has an order of its own.
+        let by_library = whole && libs.len() > 1;
         sql.push(if saved {
             "visible AS ("
         } else if merge_hits {
@@ -2349,6 +2396,16 @@ impl Page {
             "matches AS NOT MATERIALIZED ("
         })
         .push("SELECT b.id,");
+        // The planner expects far fewer songs behind a parent than there are, and
+        // would sort them all. So the page is told to walk down from the parents.
+        let (from, top) = match (song_key.is_some() && whole, sort) {
+            (true, "artist") => (SONGS_BY_ARTIST, "song_artist"),
+            (true, "album" | "year") => (SONGS_BY_ALBUM, "song_album"),
+            _ => (" FROM entities b", "b"),
+        };
+        if by_library {
+            sql.push(top).push(".library_id,");
+        }
         if saved {
             sql.push(saved::KIND).push(" AS kind,");
         }
@@ -2372,13 +2429,17 @@ impl Page {
         if sequence {
             sql.push(",b.parent_id,tr.disc_number AS disc,tr.track_number AS number");
         }
-        sql.push(" FROM entities b");
-        if song_key.is_some() && matches!(sort, "artist" | "album" | "year") {
-            sql.push(" LEFT JOIN entities song_album ON song_album.id=b.parent_id");
-        }
-        if sort_key == "song_artist.sort_title" {
+        sql.push(from);
+        if top == "b" && song_key.is_some() && matches!(sort, "artist" | "album" | "year") {
             sql.push(
-                " LEFT JOIN entities song_artist ON song_artist.id=song_album.parent_id
+                " JOIN entities song_album ON song_album.id=b.parent_id AND song_album.available
+                    AND song_album.kind='album' AND song_album.library_id=b.library_id",
+            );
+        }
+        if top == "b" && sort_key == "song_artist.sort_title" {
+            sql.push(
+                " JOIN entities song_artist ON song_artist.id=song_album.parent_id
+                    AND song_artist.available
                     AND song_artist.kind='artist' AND song_artist.library_id=b.library_id",
             );
         }
@@ -2405,6 +2466,23 @@ impl Page {
             );
         }
         scope(&mut sql, libs, roots);
+        if top != "b" {
+            sql.push(" AND ")
+                .push(top)
+                .push(".available AND ")
+                .push(top)
+                .push(".kind=")
+                .push(if sort == "artist" {
+                    "'artist'"
+                } else {
+                    "'album'"
+                })
+                .push(" AND ")
+                .push(top)
+                .push(".library_id=ANY(")
+                .push_bind(libs)
+                .push(")");
+        }
         library_filters(&mut sql, f, quick)?;
         combined.apply(&mut sql);
         if !merge_hits && !f.copies.hidden().is_empty() {
@@ -2437,55 +2515,67 @@ impl Page {
                 .push_bind(after)
                 .push(")");
         }
-        if letters {
-            // One row per letter gives the total and offsets without ranking
-            // or materializing each match.
-            sql.push(", initials AS (
-                SELECT CASE WHEN left(sort_key,1)=' ' THEN '#' ELSE upper(left(sort_key COLLATE \"default\",1)) END letter,
-                    count(*) n, ")
-                .push(if matches!(order, Direction::Asc) { "min" } else { "max" })
-                .push("(sort_key) first_key FROM matches GROUP BY 1),
-                offsets AS (SELECT letter,n,first_key,
-                    (sum(n) OVER (ORDER BY first_key").push(order.sql()).push(")-n)::bigint AS row_offset FROM initials)");
+        if letters && !whole {
+            letter_offsets(&mut sql, order);
         }
-        sql.push(" SELECT ARRAY(SELECT page.id FROM matches page");
+        let end = i64::from(f.offset) + i64::from(limit) + 1;
+        sql.push(" SELECT ARRAY(SELECT page.id FROM ");
+        if by_library {
+            sql.push("unnest(").push_bind(libs).push(
+                "::uuid[]) library(id) CROSS JOIN LATERAL (
+                    SELECT page.id,page.sort_key FROM matches page",
+            );
+        } else {
+            sql.push("matches page");
+        }
         if f.after.is_some() {
             if matches!(sort, "title" | "added" | "random" | "plays") {
                 // Fetch the boundary once. A join can turn the cursor into a
                 // filter applied to every preceding row of an ordered index.
-                sql.push(" WHERE (page.sort_key,page.id) ")
-                    .push(order.comparison())
-                    .push(" (SELECT sort_key,id FROM anchor)");
+                sql.push(if by_library {
+                    " WHERE page.library_id=library.id AND (page.sort_key,page.id) "
+                } else {
+                    " WHERE (page.sort_key,page.id) "
+                })
+                .push(order.comparison())
+                .push(" (SELECT sort_key,id FROM anchor)");
             } else {
                 sql.push(" CROSS JOIN anchor a WHERE ");
+                if by_library {
+                    sql.push("page.library_id=library.id AND ");
+                }
                 seek_after(&mut sql, order, |sql| {
                     sql.push("page.id ").push(order.comparison()).push(" a.id");
                 });
             }
+        } else if by_library {
+            sql.push(" WHERE page.library_id=library.id");
         }
-        sql.push(" ORDER BY page.sort_key").push(order.sql());
-        if !matches!(sort, "title" | "added" | "random") {
-            sql.push(" NULLS LAST");
+        let ordered = |sql: &mut QueryBuilder<Postgres>| {
+            sql.push(" ORDER BY page.sort_key").push(order.sql());
+            if !matches!(sort, "title" | "added" | "random") {
+                sql.push(" NULLS LAST");
+            }
+            sql.push(",");
+            if sequence {
+                sql.push("parent_id,disc,number,");
+            }
+            sql.push("page.id").push(order.sql());
+        };
+        ordered(&mut sql);
+        if by_library {
+            sql.push(" LIMIT ").push_bind(end).push(") page");
+            ordered(&mut sql);
         }
-        sql.push(",");
-        if sequence {
-            sql.push("parent_id,disc,number,");
-        }
-        sql.push("page.id")
-            .push(order.sql())
-            .push(" LIMIT ")
+        sql.push(" LIMIT ")
             .push_bind(i64::from(limit + 1))
             .push(" OFFSET ")
             .push_bind(i64::from(f.offset))
             .push("),");
-        if letters {
-            sql.push(
-                "coalesce((SELECT sum(n)::bigint FROM offsets),0),
-                coalesce((SELECT jsonb_agg(jsonb_build_object('letter',letter,'offset',row_offset)
-                    ORDER BY first_key",
-            )
-            .push(order.sql())
-            .push(") FROM offsets),'[]'::jsonb)");
+        if whole {
+            sql.push("NULL::bigint,NULL::jsonb");
+        } else if letters {
+            letter_totals(&mut sql, order);
         } else if first {
             sql.push("(SELECT count(*) FROM matches),NULL::jsonb");
         } else {
@@ -2523,8 +2613,19 @@ impl Page {
                 false => None,
             })
         };
-        let (rows, options) = tokio::try_join!(rows, options)?;
-        let (mut ids, total, letters, counts, anchor_found) = rows;
+        let totals = async {
+            Ok(match whole && first {
+                true => {
+                    whole_totals(pool, libs, &selected, &f.copies, letters.then_some(order)).await?
+                }
+                false => (None, None),
+            })
+        };
+        let (rows, options, totals) = tokio::try_join!(rows, options, totals)?;
+        let (mut ids, mut total, mut letters, counts, anchor_found) = rows;
+        if whole {
+            (total, letters) = totals;
+        }
         if !anchor_found {
             return Err(invalid());
         }
@@ -2657,15 +2758,28 @@ impl Page {
         {
             let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
             let mut rows: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT b.id FROM entities b WHERE b.available AND b.kind='track' AND b.library_id=ANY($1)
-                 AND b.id<>ALL($4) AND EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
-                     WHERE s.entity_id=b.id AND f.status='ok')
-                 AND b.id<>ALL($6) AND NOT EXISTS (SELECT FROM lists l JOIN list_items m ON m.list_id=l.id
-                     WHERE m.entity_id=b.id AND l.type='disliked' AND l.account_id=$7)
-                 ORDER BY CASE WHEN $3::bigint IS NULL THEN random() END,
-                          hashtextextended(b.id::text,coalesce($3,0)),b.id LIMIT $2 OFFSET $5")
-                .bind(libs).bind(i64::from(limit + 1)).bind(f.seed).bind(f.copies.hidden())
-                .bind(i64::from(f.offset)).bind(shunned).bind(user).fetch_all(pool).await?;
+                // Shuffled first, so that only the songs drawn are looked up in the files.
+                "SELECT drawn.id FROM (
+                    SELECT b.id,CASE WHEN $3::bigint IS NULL THEN random() END AS chance,
+                        hashtextextended(b.id::text,coalesce($3,0)) AS place
+                    FROM entities b WHERE b.available AND b.kind='track' AND b.library_id=ANY($1)
+                      AND b.id<>ALL($4) AND b.id<>ALL($6)
+                      AND NOT EXISTS (SELECT FROM lists l JOIN list_items m ON m.list_id=l.id
+                        WHERE m.entity_id=b.id AND l.type='disliked' AND l.account_id=$7)
+                    ORDER BY chance,place,b.id OFFSET 0) drawn
+                 WHERE EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
+                     WHERE s.entity_id=drawn.id AND f.status='ok')
+                 ORDER BY drawn.chance,drawn.place,drawn.id LIMIT $2 OFFSET $5",
+            )
+            .bind(libs)
+            .bind(i64::from(limit + 1))
+            .bind(f.seed)
+            .bind(f.copies.hidden())
+            .bind(i64::from(f.offset))
+            .bind(shunned)
+            .bind(user)
+            .fetch_all(pool)
+            .await?;
             if rows.len() > limit as usize {
                 rows.pop();
                 // Without a seed the next page would draw new random songs.
@@ -2936,7 +3050,7 @@ impl Page {
             "SELECT b.id FROM entities b WHERE b.available AND b.library_id=ANY($1)
              AND EXISTS (SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=$2)
              ORDER BY ",
-            effective_year!("b"),
+            "b.year",
             " DESC NULLS LAST,b.id LIMIT 61 OFFSET $3"
         ))
         .bind(libs)

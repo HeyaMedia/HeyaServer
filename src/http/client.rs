@@ -574,8 +574,7 @@ macro_rules! visible {
     CASE WHEN i.kind='series' THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END AS kind,
     i.display_title AS title,
     CASE WHEN i.kind='album' THEN parent.display_title WHEN i.kind='track' THEN artist.display_title END AS creator,
-    coalesce((SELECT o.value::integer FROM entity_overrides o
-              WHERE o.entity_id=i.id AND o.key='year' AND o.value ~ '^[1-9][0-9]{0,3}$'),i.year) AS year,
+    i.year,
     tr.disc_number AS disc,
     coalesce(tr.track_number,ep.episode_number,se.season_number) AS number,
     CASE WHEN i.kind IN ('artist','album','series','season') THEN
@@ -647,7 +646,15 @@ pub(in crate::http) async fn song_items(
         .bind(ids)
         .fetch_all(pool)
         .await?;
-    display::decorate_selection(pool, user, &mut items, true, &mut Default::default()).await?;
+    display::decorate_selection(
+        pool,
+        user,
+        &mut items,
+        true,
+        display::Facts::Of(None),
+        &mut Default::default(),
+    )
+    .await?;
     Ok(items)
 }
 
@@ -685,6 +692,7 @@ pub(in crate::http) async fn audio_item(
         account,
         std::slice::from_mut(&mut row),
         false,
+        display::Facts::All,
         &mut selection,
     )
     .await?;

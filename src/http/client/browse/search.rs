@@ -550,8 +550,8 @@ impl Query<'_> {
             "), matches AS (
                 SELECT p.id::text AS id,p.name,p.photo,p.rank,
                        count(DISTINCT b.id) AS titles,max(b.added_at) AS recent,
-                       min(", effective_year!("b"), ") AS first_year,
-                       max(", effective_year!("b"), ") AS last_year,max(b.rating) AS best
+                       min(", "b.year", ") AS first_year,
+                       max(", "b.year", ") AS last_year,max(b.rating) AS best
                 FROM named p JOIN credits c ON c.person_id=p.id JOIN entities b ON b.id=c.entity_id"
         ));
         scope(&mut sql, self.libraries, &["movie", "tv", "anime"]);

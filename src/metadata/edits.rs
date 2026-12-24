@@ -142,6 +142,37 @@ pub(crate) fn record_date(record: &Value) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(record["date"].as_str()?, "%Y-%m-%d").ok()
 }
 
+/// Lists sort and filter by `entities.year`, so an edited year goes there. The
+/// edit remembers the year it replaced.
+async fn set_year(conn: &mut PgConnection, id: Uuid, value: Option<&str>) -> sqlx::Result<()> {
+    if let Some(value) = value {
+        sqlx::query(
+            "INSERT INTO entity_overrides(entity_id,key,value,original)
+             SELECT id,'year',$2,year::text FROM entities WHERE id=$1
+             ON CONFLICT(entity_id,key) DO UPDATE SET value=excluded.value",
+        )
+        .bind(id)
+        .bind(value)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE entities e SET year=(CASE WHEN $2 THEN o.value ELSE o.original END)::integer
+         FROM entity_overrides o WHERE e.id=$1 AND o.entity_id=e.id AND o.key='year'",
+    )
+    .bind(id)
+    .bind(value.is_some())
+    .execute(&mut *conn)
+    .await?;
+    if value.is_none() {
+        sqlx::query("DELETE FROM entity_overrides WHERE entity_id=$1 AND key='year'")
+            .bind(id)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Save one edit, or remove it with `None`. `name` is the override key. Call
 /// `apply_edits` after the last change. Titles use `set_title`.
 pub(crate) async fn set_edit(
@@ -150,6 +181,9 @@ pub(crate) async fn set_edit(
     name: &str,
     value: Option<&str>,
 ) -> Result<()> {
+    if name == "year" {
+        return Ok(set_year(conn, id, value).await?);
+    }
     if let Some(value) = value {
         sqlx::query(
             "INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,$2,$3)

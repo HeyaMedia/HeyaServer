@@ -260,7 +260,15 @@ async fn describe(pool: &PgPool, user: Uuid, entries: &mut [Play]) -> sqlx::Resu
         .bind(ids.into_iter().collect::<Vec<_>>())
         .fetch_all(pool)
         .await?;
-    display::decorate(pool, user, &mut items, false).await?;
+    display::decorate_selection(
+        pool,
+        user,
+        &mut items,
+        false,
+        display::Facts::Of(None),
+        &mut Default::default(),
+    )
+    .await?;
     let items: BTreeMap<Uuid, Item> = items.into_iter().map(|item| (item.id, item)).collect();
     for play in entries {
         if let Some(item) = items.get(&play.item_id) {

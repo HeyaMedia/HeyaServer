@@ -256,7 +256,7 @@ impl Page {
                      WHERE b.available AND b.library_id=ANY($1) AND b.kind=$2 AND EXISTS (
                          SELECT FROM list_items m JOIN lists l ON l.id=m.list_id
                          WHERE m.entity_id=b.id AND l.type='collection' AND coalesce(l.collection_key,l.id::text)=$3)
-                     ORDER BY ", effective_year!("b"), " NULLS LAST,b.id LIMIT 16"
+                     ORDER BY ", "b.year", " NULLS LAST,b.id LIMIT 16"
                 ))
                 .bind(libs)
                 .bind(root_kind)
@@ -301,7 +301,7 @@ impl Page {
                      AND EXISTS (SELECT FROM credits c WHERE c.entity_id=b.id AND c.person_id=$4
                          AND c.role='crew' AND lower(c.job) IN ('director','co-director','creator'))
                      ORDER BY ",
-                    effective_year!("b"),
+                    "b.year",
                     " DESC NULLS LAST,b.id DESC LIMIT 16"
                 ))
                 .bind(libs)

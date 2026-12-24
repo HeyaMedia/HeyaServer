@@ -246,7 +246,7 @@ async fn collection_shelf(
 ) -> sqlx::Result<(i64, Vec<CollectionRow>)> {
     let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(
         concat!("SELECT coalesce(l.collection_key,l.id::text),l.name,count(DISTINCT b.id),
-         (array_agg(b.id ORDER BY ", effective_year!("b"), " NULLS LAST,b.id))[1],count(*) OVER ()
+         (array_agg(b.id ORDER BY ", "b.year", " NULLS LAST,b.id))[1],count(*) OVER ()
          FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
          WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)
          GROUP BY l.id ORDER BY count(DISTINCT b.id) DESC,l.name,l.id LIMIT $3 OFFSET $4"))
@@ -313,7 +313,7 @@ pub(super) async fn roulette(
             AND ($9::text IS NULL OR EXISTS(SELECT FROM entities_details d
                   WHERE d.entity_id=b.id AND d.key='keyword' AND lower(d.value)=lower($9)))
             AND ($5::integer IS NULL OR (",
-        effective_year!("b"),
+        "b.year",
         "/10*10)=$5)
             AND ($6::real IS NULL OR b.rating>=$6)
             AND ($7::bigint IS NULL OR b.kind<>'movie' OR b.duration_ms<=$7)

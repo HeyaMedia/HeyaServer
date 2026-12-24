@@ -929,38 +929,6 @@ impl<'a> AudioQuality<'a> {
     }
 }
 
-/// Rank only recordings with multiple local identities, using the same
-/// playable source rules as the track card and playback detail.
-pub(super) async fn rank_tracks(
-    pool: &PgPool,
-    ids: &[Uuid],
-) -> Result<HashMap<Uuid, usize>, super::ApiError> {
-    let mut ranked = Vec::new();
-    for batch in ids.chunks(256) {
-        let sources = display_sources(pool, batch).await?;
-        let files: Vec<_> = sources
-            .iter()
-            .filter(|s| s.available)
-            .map(|s| s.id)
-            .collect();
-        let facts = load_facts(pool, &files).await?;
-        for source in sources.iter().filter(|s| s.available) {
-            if let Some(audio) = facts
-                .get(&source.id)
-                .and_then(|f| AudioQuality::from_probe(source.id, &f.probe))
-            {
-                ranked.push((audio.rank(), source.item_id));
-            }
-        }
-    }
-    ranked.sort_unstable_by(|a, b| b.cmp(a));
-    let mut ranks = HashMap::new();
-    for (index, (_, id)) in ranked.into_iter().enumerate() {
-        ranks.entry(id).or_insert(index);
-    }
-    Ok(ranks)
-}
-
 fn video_quality(item: &mut Item, probe: &Value) {
     for stream in probe["streams"].as_array().into_iter().flatten() {
         match stream["codec_type"].as_str() {
@@ -1160,7 +1128,86 @@ pub(super) async fn decorate(
     items: &mut [Item],
     flat: bool,
 ) -> sqlx::Result<()> {
-    decorate_selection(pool, user, items, flat, &mut Default::default()).await
+    decorate_selection(pool, user, items, flat, Facts::All, &mut Default::default()).await
+}
+
+/// Which items need everything that is known about their files. A list shows no
+/// more than the picture and length of a video, which have columns of their own.
+#[derive(Clone, Copy)]
+pub(super) enum Facts {
+    All,
+    /// One item and, when it is an album, its songs.
+    Of(Option<Uuid>),
+}
+
+impl Facts {
+    fn wanted(self, item: &Item) -> bool {
+        match self {
+            // Few in number, and their page count and format come from the probe.
+            _ if item.kind == "book" => true,
+            Self::All => true,
+            Self::Of(None) => false,
+            Self::Of(root) => {
+                Some(item.id) == root || (item.kind == "track" && item.parent_id == root)
+            }
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct StreamRow {
+    file_id: Uuid,
+    duration_ms: Option<i64>,
+    kind: String,
+    codec: Option<String>,
+    width: Option<i32>,
+    height: Option<i32>,
+    channels: Option<i32>,
+    language: Option<String>,
+    title: Option<String>,
+    hdr: bool,
+}
+
+/// What a card shows of these files, in the shape of a probe.
+async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Value>> {
+    let mut cards = HashMap::<Uuid, (Option<i64>, Vec<Value>)>::new();
+    if files.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<StreamRow> = sqlx::query_as(
+        "SELECT s.file_id,f.duration_ms::bigint AS duration_ms,s.kind,s.codec,s.width,s.height,
+                s.channels,s.language,s.title,s.hdr
+         FROM file_streams s JOIN library_files f ON f.id=s.file_id
+         WHERE s.file_id=ANY($1) AND s.source='embedded' ORDER BY s.file_id,s.stream_index",
+    )
+    .bind(files)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let cover = row.kind == "video"
+            && matches!(
+                row.codec.as_deref(),
+                Some("mjpeg" | "png" | "bmp" | "gif" | "webp" | "tiff")
+            );
+        let card = cards.entry(row.file_id).or_default();
+        card.0 = row.duration_ms;
+        card.1.push(json!({
+            "codec_type": row.kind, "codec_name": row.codec, "width": row.width,
+            "height": row.height, "channels": row.channels, "hdr": row.hdr,
+            "tags": {"language": row.language, "title": row.title},
+            "disposition": {"attached_pic": i32::from(cover)},
+        }));
+    }
+    Ok(cards
+        .into_iter()
+        .map(|(file, (length, streams))| {
+            let seconds = length.map(|ms| format!("{:.3}", ms as f64 / 1000.0));
+            (
+                file,
+                json!({"format": {"duration": seconds}, "streams": streams}),
+            )
+        })
+        .collect())
 }
 
 pub(super) async fn decorate_selection(
@@ -1168,6 +1215,7 @@ pub(super) async fn decorate_selection(
     user: Uuid,
     items: &mut [Item],
     flat: bool,
+    wanted: Facts,
     selection: &mut super::reading::Selection,
 ) -> sqlx::Result<()> {
     if items.is_empty() {
@@ -1239,17 +1287,26 @@ pub(super) async fn decorate_selection(
     }
     let sources = display_sources(pool, &ids).await?;
     let (art, identities) = local_artwork(pool, &sources).await?;
-    let file_ids: BTreeSet<_> = sources
-        .iter()
-        .filter(|src| {
-            matches!(
-                src.kind.as_str(),
-                "movie" | "episode" | "track" | "album" | "book"
-            ) || (flat && src.kind == "audiobook")
-        })
-        .map(|src| src.id)
-        .collect();
-    let facts = load_facts(pool, &file_ids.into_iter().collect::<Vec<_>>()).await?;
+    let (mut whole, mut cards) = (BTreeSet::new(), BTreeSet::new());
+    for src in &sources {
+        let Some(item) = index.get(&src.item_id) else {
+            continue;
+        };
+        let video = matches!(src.kind.as_str(), "movie" | "episode");
+        let listed = video || (flat && src.kind == "audiobook");
+        if !listed && !matches!(src.kind.as_str(), "track" | "album" | "book") {
+            continue;
+        }
+        if wanted.wanted(item) {
+            whole.insert(src.id);
+        } else if listed {
+            cards.insert(src.id);
+        }
+    }
+    let (facts, cards) = tokio::try_join!(
+        async { load_facts(pool, &whole.iter().copied().collect::<Vec<_>>()).await },
+        async { card_facts(pool, &cards.difference(&whole).copied().collect::<Vec<_>>()).await },
+    )?;
     let mut best_audio = HashMap::<Uuid, AudioQuality<'_>>::new();
     for mut src in sources {
         if let Some(i) = index.get_mut(&src.item_id) {
@@ -1257,6 +1314,7 @@ pub(super) async fn decorate_selection(
             let probe = facts
                 .get(&src.id)
                 .map(|facts| &facts.probe)
+                .or_else(|| cards.get(&src.id))
                 .unwrap_or(&Value::Null);
             if src.available && matches!(i.kind.as_str(), "movie" | "episode") {
                 video_quality(i, probe);

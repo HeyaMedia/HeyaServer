@@ -253,7 +253,7 @@ impl Page {
             )
             SELECT 'list-'||c.id,c.name,m.n,m.cover,c.total,c.rules FROM cards c
             CROSS JOIN LATERAL (
-                SELECT count(*) n,(array_agg(", cover_id!(), " ORDER BY a.position,", effective_year!("b"), " DESC NULLS LAST,b.id DESC))[1] AS cover
+                SELECT count(*) n,(array_agg(", cover_id!(), " ORDER BY a.position,", "b.year", " DESC NULLS LAST,b.id DESC))[1] AS cover
                 FROM (
                     SELECT i.entity_id,min(CASE WHEN c.id IS NOT NULL THEN i.position END) AS position
                     FROM lists l JOIN list_items i ON i.list_id=l.id

@@ -217,6 +217,17 @@ async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
     .await?
     .into_iter()
     .collect();
+    // An edited year is in the item itself. The edit holds the one before it.
+    let year =
+        match edits.contains_key("year") {
+            true => sqlx::query_scalar(
+                "SELECT original::integer FROM entity_overrides WHERE entity_id=$1 AND key='year'",
+            )
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?,
+            false => item.year,
+        };
     let rows: Vec<(String, i32, String)> = sqlx::query_as(
         "SELECT key,ordinal,value FROM entities_details WHERE entity_id=$1 AND ordinal<$2
          ORDER BY ordinal",
@@ -260,14 +271,14 @@ async fn load(pool: &PgPool, id: Uuid) -> Result<ItemFields> {
                     (fallback.as_str().into(), "file")
                 }
                 "year" => {
-                    let from = match (item.year, record_date(&record)) {
+                    let from = match (year, record_date(&record)) {
                         (None, _) => "none",
                         (Some(year), Some(date)) if chrono::Datelike::year(&date) == year => {
                             "provider"
                         }
                         _ => "file",
                     };
-                    (item.year.into(), from)
+                    (year.into(), from)
                 }
                 "release_date" => {
                     let date = if edit.is_some() {
