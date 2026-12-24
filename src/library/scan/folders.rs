@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -130,6 +131,8 @@ pub(super) async fn scan(
             break;
         }
         pending.sort_by_key(|(_, name)| saved.contains_key(*name));
+        // Where a slow scan spends its time: reading the storage or saving.
+        let mut spent = (Duration::ZERO, Duration::ZERO, 0, report.files);
         for group in pending.chunks(PARALLEL) {
             ensure!(!cancelled.is_cancelled(), "library scan cancelled");
             progress::report(
@@ -140,6 +143,7 @@ pub(super) async fn scan(
                     .found(earlier as usize + report.files),
             )
             .await;
+            let started = Instant::now();
             bootstrap::reconnect(cancelled, || view.clone().confirm()).await?;
             let listings: Vec<_> = group
                 .iter()
@@ -159,6 +163,8 @@ pub(super) async fn scan(
             let listings: Vec<_> = stream::iter(listings).buffered(PARALLEL).collect().await;
             // The root must still be the same after the folders were read.
             bootstrap::reconnect(cancelled, || view.clone().confirm()).await?;
+            spent.0 += started.elapsed();
+            let started = Instant::now();
             for (name, branch) in listings {
                 ensure!(!cancelled.is_cancelled(), "library scan cancelled");
                 let branch = match branch {
@@ -217,6 +223,19 @@ pub(super) async fn scan(
                     emptied.insert(name.clone(), empty);
                     left.insert(name, "folder_empty".into());
                 }
+            }
+            spent.1 += started.elapsed();
+            spent.2 += group.len();
+            if spent.2 >= 100 {
+                tracing::info!(
+                    library_id=%library.id,
+                    folders = spent.2,
+                    listing_ms = spent.0.as_millis() as u64,
+                    saving_ms = spent.1.as_millis() as u64,
+                    files = report.files - spent.3,
+                    "scan pace"
+                );
+                spent = (Duration::ZERO, Duration::ZERO, 0, report.files);
             }
         }
         tracing::info!(library_id=%library.id, path_id=%root.id, completed=done.len(), total=names.len(), round, "settled folders");
