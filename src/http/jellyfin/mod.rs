@@ -38,8 +38,6 @@ pub(super) const SWITCH: Switch = Switch {
     missing: &[
         // The age limit of an account in every list, picture, stream, subtitle and mark.
         "age_limits",
-        // `FAMILIES` compared with the addresses of a real web package.
-        "web_addresses",
     ],
 };
 

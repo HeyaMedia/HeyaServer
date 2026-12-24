@@ -6,7 +6,7 @@
 PROGRAM is a built `heya`. The server runs from a copy of it, with an empty
 database, a port and a data folder of its own. The command finds it in
 JELLYFIN_URL, JELLYFIN_USER and JELLYFIN_PASSWORD, and the database container
-in HEYA_TEST_DATABASE. Nothing of another Heya server is used or changed.
+in HEYA_TEST_DATABASE. HEYA_TEST_WEB can name a built web client. Nothing of another Heya server is used or changed.
 """
 
 import os
@@ -48,6 +48,8 @@ def main():
             env = {k: v for k, v in os.environ.items() if not k.startswith("HEYA_")}
             env |= {"HEYA_DATABASE_URL": f"postgres://heya:heya@127.0.0.1:{port}/heya",
                     "HEYA_DATA_DIR": str(folder / "data"), "HEYA_LIBRARY_ROOTS": str(samples)}
+            if web := os.environ.get("HEYA_TEST_WEB"):
+                env["HEYA_WEB_DIR"] = web
 
             def run(*args, text=None):
                 done = subprocess.run([heya, *args], env=env, input=text, text=True,
