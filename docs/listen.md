@@ -13,6 +13,8 @@ An account can only read or change its own sources.
 | `GET /v1/radio` | `limit`, `offset` | Radio station page, favorites first |
 | `POST /v1/radio` | `title`, `stream_url`, optional `genre`, `description`, `country`, `image_url`, `favorite` | Saved station |
 | `GET /v1/radio/directory` | optional `q`, `tag`, `country`, `offset` | Public stations, most played first |
+| `POST /v1/radio/plays` | `title`, `stream_url`, optional `image_url`, `station_id`, `station_uuid` | 204 |
+| `GET /v1/radio/plays` | optional `limit` from 1 to 50 | Stations the account played, newest first. The default is 20 |
 | `GET /v1/radio/directory/countries` | | Countries of the public directory with their station counts |
 | `GET /v1/radio/now-playing` | `url` of a stream | `artist` and `title` that the stream names now, or `null` |
 | `POST /v1/radio/directory/{stationuuid}/click` | | 204 |
@@ -54,6 +56,10 @@ The directory routes read radio-browser.info and Apple Podcasts. The server send
 They leave out stations and shows that Heya cannot open. `saved` holds the ID of the account's entry with the same address.
 To add a result, post its details to `POST /v1/radio` or its `feed_url` to `POST /v1/podcasts`.
 
+Call the recording route when a station starts to play, not when the listener selects it.
+The server keeps one entry for each account and stream. Another play moves it first and updates its title and picture.
+A removed saved station stays in the list with `station_id` null and still plays.
+
 The now-playing route reads the stream's ICY metadata up to the first title and passes on no audio.
 The answer is `null` for a stream without titles, such as HLS. The server keeps it for ten seconds for each address.
 Ask again after about 20 seconds.
@@ -94,6 +100,7 @@ The server validates radio and enclosure destinations for direct playback. The p
 - [Feed importer](../src/http/listen/feed.rs)
 - [Feed preview](../src/http/listen/preview.rs)
 - [Now playing](../src/http/listen/nowplaying.rs)
+- [Recently played](../src/http/listen/plays.rs)
 - [Destination validation](../src/http/listen/net.rs)
 - [IANA IPv4 special-purpose registry](https://www.iana.org/assignments/iana-ipv4-special-registry/)
 - [IANA IPv6 special-purpose registry](https://www.iana.org/assignments/iana-ipv6-special-registry/)

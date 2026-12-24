@@ -5,6 +5,7 @@ mod feed;
 mod kept;
 mod net;
 mod nowplaying;
+mod plays;
 mod preview;
 mod radio;
 mod store;
@@ -73,6 +74,23 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .id("deleteRadioStation")
                     .tag("Listen")
                     .summary("Delete a radio station")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/plays",
+            get_with(plays::recent, |op| {
+                protected(op)
+                    .id("listRadioPlays")
+                    .tag("Listen")
+                    .summary("List the stations that the account played most recently")
+                    .response::<200, Json<Vec<plays::Play>>>()
+            })
+            .post_with(plays::record, |op| {
+                protected(op)
+                    .id("recordRadioPlay")
+                    .tag("Listen")
+                    .summary("Note that a station started to play")
                     .response::<204, ()>()
             }),
         )
@@ -353,6 +371,26 @@ fn source_url(raw: &str) -> Result<Url> {
     net::url(raw).map_err(|_| invalid_source())
 }
 
+/// The picture to keep for a station. An answer of ours may come back, and
+/// then the source behind it is kept.
+fn picture_url(value: Option<String>) -> Result<Option<String>> {
+    value
+        .map(|value| {
+            let value = match address_source(&value) {
+                Some(source) => source.ok_or_else(invalid_source)?,
+                None => value,
+            };
+            source_url(&value).map(String::from)
+        })
+        .transpose()
+}
+
+async fn stream_address(raw: &str) -> Result<Url> {
+    let url = source_url(raw)?;
+    net::public(&url).await.map_err(|_| invalid_source())?;
+    Ok(url)
+}
+
 async fn load_feed(user: Uuid, url: Url) -> Result<feed::Feed> {
     let _slot = net::IMPORTS
         .try_acquire()
@@ -424,22 +462,8 @@ async fn add_station(
         .filter(|v| !v.trim().is_empty())
         .map(|value| text(value, 120))
         .transpose()?;
-    // An answer of ours may come back. Keep the source behind it.
-    input.image_url = input
-        .image_url
-        .take()
-        .map(|value| {
-            let value = match address_source(&value) {
-                Some(source) => source.ok_or_else(invalid_source)?,
-                None => value,
-            };
-            source_url(&value).map(String::from)
-        })
-        .transpose()?;
-    let url = source_url(&input.stream_url)?;
-    net::public(&url)
-        .await
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_source_url"))?;
+    input.image_url = picture_url(input.image_url.take())?;
+    let url = stream_address(&input.stream_url).await?;
     Ok(Json(
         radio::save_station(&pool, session.user, url.as_str(), input).await?,
     ))
