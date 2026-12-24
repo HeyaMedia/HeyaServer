@@ -3,7 +3,7 @@
 //! same job. No folder marks a file missing: it records candidates, and the end
 //! of the scan decides about them all.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -128,7 +128,7 @@ pub(super) async fn scan(
     // Folders where the last scan left something out.
     let twins: HashSet<String> = sqlx::query_scalar(
         "SELECT DISTINCT branch_path FROM scan_checkpoints
-         WHERE library_path_id=$1 AND skip_reason IN ('case_collision','unopenable')",
+         WHERE library_path_id=$1 AND skip_reason IN ('case_collision','unopenable','not_in_library')",
     )
     .bind(root.id)
     .fetch_all(&mut *conn)
@@ -319,7 +319,70 @@ pub(super) async fn scan(
         tracing::warn!(library_id=%library.id, path_id=%root.id, folder=%name, %reason, "folder left as it was");
     }
     report.folders_left += left.len();
+    // What earlier claims of this scan read counts too.
+    report.files += earlier as usize;
     Ok(())
+}
+
+/// Name the top folders that show media on the storage and have none of it in
+/// the library. Call it while the scan's listing is still saved.
+pub(super) async fn note_absent(
+    conn: &mut PgConnection,
+    path_id: Uuid,
+    kind: crate::library::Kind,
+) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    sqlx::query(
+        "DELETE FROM scan_checkpoints WHERE library_path_id=$1 AND skip_reason='not_in_library'",
+    )
+    .bind(path_id)
+    .execute(&mut *tx)
+    .await?;
+    // Files at the top of the root are no folders.
+    let files: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.branch_path,c.relative_path FROM scan_checkpoints h
+         JOIN scan_checkpoints c ON c.library_path_id=h.library_path_id AND c.branch_path=h.branch_path
+         WHERE h.library_path_id=$1 AND h.relative_path='' AND h.branch_path<>''
+           AND c.size_bytes IS NOT NULL AND c.relative_path<>c.branch_path
+           AND NOT EXISTS (SELECT FROM library_files f WHERE f.library_path_id=$1
+               AND f.path>=h.branch_path||'/' AND f.path<h.branch_path||'0'
+               AND f.class='primary' AND f.status<>'missing')",
+    )
+    .bind(path_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let absent: BTreeSet<String> = files
+        .into_iter()
+        .filter(|(_, path)| {
+            inventory::classify(kind, Path::new(path)).is_some_and(|(class, _)| class == "primary")
+        })
+        .map(|(folder, _)| folder)
+        .collect();
+    sqlx::query(
+        "INSERT INTO scan_checkpoints (library_path_id,branch_path,relative_path,skip_reason)
+         SELECT $1,name,name,'not_in_library' FROM unnest($2::text[]) name
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(path_id)
+    .bind(absent.into_iter().collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// How many folders the last scan found media in and took none of it from.
+pub(super) async fn absent_count(
+    db: impl sqlx::PgExecutor<'_>,
+    library_id: Uuid,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM scan_checkpoints c JOIN library_paths p ON p.id=c.library_path_id
+         WHERE p.library_id=$1 AND c.skip_reason='not_in_library'",
+    )
+    .bind(library_id)
+    .fetch_one(db)
+    .await
 }
 
 /// Save what one folder shows, and remember what it no longer shows. Returns
@@ -471,11 +534,22 @@ async fn moved_in(
 
 /// Only the storage saying so counts. A late answer is an error.
 async fn absent(volume: &Volume, path: &str) -> Result<bool> {
-    match volume.stat(Path::new(path)).await {
-        Ok(_) => Ok(false),
-        Err(volume::Error::NotFound(_)) => Ok(true),
-        Err(error) => Err(error.into()),
+    let absent = match volume.stat(Path::new(path)).await {
+        Ok(_) => false,
+        Err(volume::Error::NotFound(_)) => true,
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(test)]
+    if let Some(then) = AFTER_LOOK.take() {
+        then();
     }
+    Ok(absent)
+}
+
+// What a test does to the storage right after the next look at it.
+#[cfg(test)]
+thread_local! {
+    static AFTER_LOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 
 /// Decide about the candidates of this scan of one root.
@@ -530,6 +604,21 @@ pub(super) async fn settle_missing(
         report.missing_held += rows.len();
         return Ok(());
     }
+    mark_absent(conn, library, root, volume, allow_empty, rows, run, report).await
+}
+
+/// Mark those of the candidates that the storage still does not have.
+#[allow(clippy::too_many_arguments)]
+async fn mark_absent(
+    conn: &mut PgConnection,
+    library: &Library,
+    root: &Root,
+    volume: &Volume,
+    allow_empty: bool,
+    rows: Vec<(Uuid, String)>,
+    run: &InventoryRun<'_>,
+    report: &mut Report,
+) -> Result<()> {
     // An empty mount point in place of the share would answer "not found" to
     // everything, so the root must still be the saved one.
     if !allow_empty {
@@ -697,7 +786,8 @@ pub struct Unread {
 #[derive(Serialize, schemars::JsonSchema, sqlx::FromRow)]
 pub struct UnreadPath {
     path: String,
-    /// `unopenable` or `case_collision`.
+    /// `unopenable`, `case_collision`, or `not_in_library` for a folder with
+    /// media on the storage and none of it in the library.
     reason: String,
 }
 
@@ -705,14 +795,18 @@ const UNREAD: &str = "FROM scan_checkpoints c JOIN library_paths p ON p.id=c.lib
     WHERE p.library_id=$1 AND c.skip_reason IN ('unopenable','case_collision')";
 
 pub(crate) async fn unread(pool: &PgPool, library_id: Uuid) -> Result<Unread> {
-    let paths = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT c.relative_path path,c.skip_reason reason {UNREAD} ORDER BY 1 LIMIT 500"
-    )))
+    let paths = sqlx::query_as(
+        "SELECT c.relative_path path,c.skip_reason reason
+         FROM scan_checkpoints c JOIN library_paths p ON p.id=c.library_path_id
+         WHERE p.library_id=$1
+           AND c.skip_reason IN ('unopenable','case_collision','not_in_library')
+         ORDER BY c.skip_reason<>'not_in_library',1 LIMIT 500",
+    )
     .bind(library_id)
     .fetch_all(pool)
     .await?;
     Ok(Unread {
-        total: unread_count(pool, library_id).await?,
+        total: unread_count(pool, library_id).await? + absent_count(pool, library_id).await?,
         paths,
     })
 }
@@ -866,6 +960,13 @@ mod tests {
             .bind(root_path.to_str().unwrap())
             .execute(&mut *conn)
             .await?;
+        sqlx::query(
+            "INSERT INTO libraries_config (library_id,library_path_id,key,value)
+             SELECT library_id,id,'share_type','local' FROM library_paths WHERE library_id=$1",
+        )
+        .bind(library.id)
+        .execute(&mut *conn)
+        .await?;
         let root = Root::for_library(&mut *conn, library.id).await?.remove(0);
         let volume = Volume::fixture(&root_path);
         let args = serde_json::from_value(serde_json::json!({
@@ -933,6 +1034,84 @@ mod tests {
         assert_eq!(count, 0);
         let kept: String = sqlx::query_scalar(held).fetch_one(&mut *conn).await?;
         assert_eq!(kept, format!("{removed}:held,{emptied}:folder_empty"));
+
+        // A root that is replaced after the looks that did not find a file
+        // marks nothing and forgets no candidate.
+        let aside = root_path.with_file_name("Aside");
+        let replace_after_the_next_look = || {
+            let (root, aside) = (root_path.clone(), aside.clone());
+            AFTER_LOOK.set(Some(Box::new(move || {
+                fs::rename(&root, &aside).unwrap();
+                fs::create_dir(&root).unwrap();
+            })));
+        };
+        let put_back = || {
+            fs::remove_dir(&root_path).unwrap();
+            fs::rename(&aside, &root_path).unwrap();
+        };
+        // What the end of a scan does with its candidates.
+        let rows: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id,path FROM library_files WHERE path=$1")
+                .bind(&removed)
+                .fetch_all(&mut *conn)
+                .await?;
+        let run = InventoryRun {
+            id: Uuid::now_v7(),
+            job: Some(2),
+            cancelled: &cancelled,
+            bootstrap: None,
+            local: false,
+        };
+        let mut report = Report::default();
+        replace_after_the_next_look();
+        let refused = mark_absent(
+            &mut conn,
+            &library,
+            &root,
+            &volume,
+            false,
+            rows,
+            &run,
+            &mut report,
+        )
+        .await;
+        assert!(refused.is_err());
+        put_back();
+        let count: i64 = sqlx::query_scalar(missing).fetch_one(&mut *conn).await?;
+        assert_eq!(count, 0);
+        let after: String = sqlx::query_scalar(held).fetch_one(&mut *conn).await?;
+        assert_eq!(after, kept);
+
+        // The button in Administration. It opens the folder as the server does.
+        let opened = Volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
+        sqlx::query("DELETE FROM libraries_config WHERE library_id=$1 AND key<>'share_type'")
+            .bind(library.id)
+            .execute(&mut *conn)
+            .await?;
+        inventory::save_root_identity(
+            &mut conn,
+            library.id,
+            root.id,
+            &opened.identity().await?.stable,
+        )
+        .await?;
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {HELD}")))
+            .bind(library.id)
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_eq!(total, 2);
+        replace_after_the_next_look();
+        let refused = confirm(&pool, library.id, chrono::Utc::now(), total).await;
+        assert!(refused.is_err());
+        put_back();
+        let count: i64 = sqlx::query_scalar(missing).fetch_one(&mut *conn).await?;
+        assert_eq!(count, 0);
+        let after: String = sqlx::query_scalar(held).fetch_one(&mut *conn).await?;
+        assert_eq!(after, kept);
+
+        // With the root in place the same button marks both.
+        let marked = confirm(&pool, library.id, chrono::Utc::now(), total).await?;
+        assert!(marked.is_ok_and(|result| result.marked == 2));
         Ok(())
     }
 }

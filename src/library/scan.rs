@@ -194,6 +194,11 @@ pub async fn run(
         if unread > 0 {
             summary += &format!(", {unread} folders or files could not be read");
         }
+        let absent = folders::absent_count(&mut *conn, library.id).await?;
+        if absent > 0 {
+            summary +=
+                &format!(", {absent} folders have media on the storage and none in the library");
+        }
         sqlx::query("UPDATE task_runs SET failed_count=$2 WHERE id=$1")
             .bind(run_id)
             .bind(report.processing_failed as i64)
@@ -320,6 +325,7 @@ async fn inventory(
     }
     if failed.is_none() {
         for root in &roots {
+            folders::note_absent(conn, root.id, library.kind).await?;
             clear_checkpoints(conn, root.id).await?;
         }
     }
@@ -331,7 +337,7 @@ async fn inventory(
 async fn clear_checkpoints(conn: &mut PgConnection, path_id: Uuid) -> Result<()> {
     sqlx::query(
         "DELETE FROM scan_checkpoints c WHERE library_path_id=$1
-           AND (coalesce(skip_reason,'') NOT IN ('unopenable','case_collision') OR NOT EXISTS (
+           AND (coalesce(skip_reason,'') NOT IN ('unopenable','case_collision','not_in_library') OR NOT EXISTS (
                 SELECT FROM scan_checkpoints h WHERE h.library_path_id=c.library_path_id
                   AND h.branch_path=c.branch_path AND h.relative_path=''))",
     )
