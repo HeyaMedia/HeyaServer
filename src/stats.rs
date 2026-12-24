@@ -11,7 +11,7 @@ pub struct Stats {
     pub schedules: Vec<crate::scheduler::Schedule>,
 }
 
-#[derive(Clone, Debug, sqlx::FromRow, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LibraryStats {
     pub libraries: i64,
     pub files: i64,
@@ -48,23 +48,36 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
 }
 
 async fn library(pool: &PgPool) -> sqlx::Result<LibraryStats> {
-    // One file can play multiple episodes. Count it only once in the inventory.
-    sqlx::query_as(
-        "SELECT (SELECT count(*) FROM libraries WHERE removed_at IS NULL) AS libraries,
-                count(*) AS files,
-                count(*) FILTER (WHERE class='primary' AND linked.file_id IS NOT NULL) AS identified,
-                count(*) FILTER (WHERE class='primary' AND NOT inspection_pending
-                                 AND linked.file_id IS NULL) AS needs_review,
-                count(*) FILTER (WHERE class IN ('primary','extra') AND status IN ('error','encrypted')) AS invalid_media,
-                count(*) FILTER (WHERE class='sidecar' AND status='error') AS invalid_sidecars
-         FROM library_files f
-         JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
-         LEFT JOIN (SELECT DISTINCT file_id FROM entity_files) linked
-            ON linked.file_id=f.id AND f.class='primary'
-         WHERE f.status <> 'missing'",
+    let files = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+        "SELECT (SELECT count(*) FROM libraries WHERE removed_at IS NULL),
+                count(*),
+                count(*) FILTER (WHERE class='primary'),
+                count(*) FILTER (WHERE class IN ('primary','extra') AND status IN ('error','encrypted')),
+                count(*) FILTER (WHERE class='sidecar' AND status='error')
+         FROM library_files
+         WHERE status<>'missing'
+           AND library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)",
     )
-    .fetch_one(pool)
-    .await
+    .fetch_one(pool);
+    // Almost every file has its item, so only those without one are looked for.
+    let unknown = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT count(*),count(*) FILTER (WHERE NOT inspection_pending)
+         FROM library_files f
+         WHERE class='primary' AND status<>'missing'
+           AND library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)
+           AND NOT EXISTS (SELECT FROM entity_files x WHERE x.file_id=f.id)",
+    )
+    .fetch_one(pool);
+    let ((libraries, files, primary, invalid_media, invalid_sidecars), (unlinked, needs_review)) =
+        tokio::try_join!(files, unknown)?;
+    Ok(LibraryStats {
+        libraries,
+        files,
+        identified: (primary - unlinked).max(0),
+        needs_review,
+        invalid_media,
+        invalid_sidecars,
+    })
 }
 
 impl Stats {
