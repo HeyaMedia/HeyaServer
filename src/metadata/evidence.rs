@@ -565,8 +565,12 @@ pub(super) async fn load_with(
     .bind(STORE_ID_GONE)
     .fetch_one(&mut *conn)
     .await?;
-    // The tagged edition of an album can outlive the group that it was in.
-    if store_id_gone && details.remove("musicbrainz").is_none() {
+    // The tagged edition of an album can outlive the group that it was in. With
+    // a barcode, the search by name finds that edition without its ID.
+    if store_id_gone
+        && (details.remove("musicbrainz").is_none()
+            || local.kind == "album" && barcode(conn, id).await?.is_some())
+    {
         details.remove("musicbrainz_release");
     }
     if !store_id_gone
