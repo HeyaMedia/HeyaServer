@@ -84,7 +84,9 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<R
             GROUP BY 1
          ) SELECT v.id,v.kind,v.title,own.audio,own.subtitles,own.subtitles_foreign_only,
              own.commentary
-         FROM own JOIN ({VISIBLE}) v ON v.id=own.id ORDER BY v.kind,lower(v.title)"
+         -- Each rule is looked up by its ID. A join listed every film and series first.
+         FROM own CROSS JOIN LATERAL (SELECT * FROM ({VISIBLE}) a WHERE a.id=own.id OFFSET 0) v
+         ORDER BY v.kind,lower(v.title)"
     )))
     .bind(session.user)
     .fetch_all(&pool)
