@@ -238,13 +238,17 @@ impl Task {
         let remote = library.is_some() || !video || super::settings::prepare_all();
         let mut tx = pool.begin().await?;
         // The planner expects few files and would sort every unfinished one.
-        // Walk them in ID order and stop at the limit.
-        sqlx::query(
-            "SELECT set_config('enable_sort','off',true),set_config('enable_hashjoin','off',true),
-                    set_config('enable_bitmapscan','off',true)",
-        )
-        .execute(&mut *tx)
-        .await?;
+        // Walk them in ID order and stop at the limit. A read of all of them
+        // is left to the planner.
+        if limit < i64::MAX {
+            sqlx::query(
+                "SELECT set_config('enable_sort','off',true),
+                        set_config('enable_hashjoin','off',true),
+                        set_config('enable_bitmapscan','off',true)",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
         let page = sqlx::query_as(
             "SELECT candidate.* FROM libraries l JOIN libraries_config c ON c.library_id=l.id
                AND c.key='share_type' AND c.library_path_id IS NOT NULL
@@ -357,30 +361,26 @@ pub(crate) struct Previews {
 /// The same files that the trickplay task accepts.
 pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
     let mut result = Previews::default();
-    let mut selection = Selection {
+    let selection = Selection {
         library: Some(library),
         ..Selection::default()
     };
-    loop {
-        let page = Task::Trickplay.page(pool, selection, 500).await?;
-        let Some(last) = page.last() else {
-            return Ok(result);
-        };
-        selection.after = Some(last.item_id);
-        let files: Vec<_> = page.iter().map(|t| (t.item_id, t.stamp.clone())).collect();
-        let state: HashMap<_, _> = http::prepared::previews(pool, &files)
-            .await?
-            .into_iter()
-            .collect();
-        for target in page {
-            match state.get(&target.item_id) {
-                Some(true) => result.ready += 1,
-                Some(false) => result.missing.push(target),
-                None => continue,
-            }
-            result.eligible += 1;
+    // All in one read: in pages of 500, a large library took three times as long.
+    let found = Task::Trickplay.page(pool, selection, i64::MAX).await?;
+    let files: Vec<_> = found.iter().map(|t| (t.item_id, t.stamp.clone())).collect();
+    let state: HashMap<_, _> = http::prepared::previews(pool, &files)
+        .await?
+        .into_iter()
+        .collect();
+    for target in found {
+        match state.get(&target.item_id) {
+            Some(true) => result.ready += 1,
+            Some(false) => result.missing.push(target),
+            None => continue,
         }
+        result.eligible += 1;
     }
+    Ok(result)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
