@@ -372,6 +372,7 @@ async fn missing(pool: &PgPool, action: Missing) -> Result<()> {
             match done {
                 Ok(done) => crate::cli::json(&done),
                 Err(Refused::Busy) => bail!("a scan of this library is running"),
+                Err(Refused::Unreadable) => bail!("cannot check the storage"),
                 Err(Refused::Changed) => {
                     bail!("the list is not as given: run `library missing list` again")
                 }

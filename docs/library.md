@@ -182,7 +182,7 @@ During an outage, the scanner retries with backoff and waits up to one hour. The
 A scan notes the files it no longer finds and decides about them at its end.
 A directory that is still there but lists no files keeps its files.
 At present the scanner marks nothing missing by itself. It writes the counts per top folder to `scan-reports` in the data directory.
-An administrator lists these files and confirms them with `/v1/admin/libraries/{id}/missing/held`.
+An administrator lists these files and confirms them with `/v1/admin/libraries/{id}/missing/held`. When the storage does not answer, confirming marks nothing and the route answers 503 `library_folder_unavailable`.
 At the server, use the [commands](operations.md#work-at-the-server) instead.
 
 Confirm the root before you restart after a root replacement. The restart option discards the saved checkpoints and keeps the published inventory.

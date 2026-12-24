@@ -770,6 +770,8 @@ pub enum Refused {
     Busy,
     /// Not the list the administrator saw.
     Changed,
+    /// The storage did not answer for a folder or a file of the list.
+    Unreadable,
 }
 
 /// Folders and files inside a library that the last scan did not read: they did
@@ -861,18 +863,31 @@ pub(crate) async fn confirm(
         if rows.is_empty() {
             continue;
         }
-        let volume = Volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
-        same_root(&mut *conn, root.id, &volume).await?;
-        let (mut gone, mut found) = (Vec::new(), Vec::new());
-        for (id, path) in rows {
-            if absent(&volume, &path).await? {
-                gone.push(id);
-            } else {
-                found.push(id);
+        let looked = async {
+            let volume = Volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
+            same_root(&mut *conn, root.id, &volume).await?;
+            let (mut gone, mut found) = (Vec::new(), Vec::new());
+            for (id, path) in rows {
+                if absent(&volume, &path).await? {
+                    gone.push(id);
+                } else {
+                    found.push(id);
+                }
             }
+            // After the looks above, and before the library is locked.
+            let identity = root_identity(&volume).await?;
+            anyhow::Ok((gone, found, identity))
         }
-        // After the looks above, and before the library is locked.
-        let identity = root_identity(&volume).await?;
+        .await;
+        let (gone, found, identity) = match looked {
+            Ok(looked) => looked,
+            Err(error) if error.is::<sqlx::Error>() => return Err(error),
+            Err(error) => {
+                tracing::warn!(%library_id, "cannot check held files: {error:#}");
+                guard.release_now().await?;
+                return Ok(Err(Refused::Unreadable));
+            }
+        };
         let mut tx = conn.begin().await?;
         sqlx::query("DELETE FROM scan_missing WHERE file_id=ANY($1)")
             .bind(&found)

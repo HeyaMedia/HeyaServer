@@ -1289,6 +1289,12 @@ async fn library_upkeep_jobs_database_and_own_password() {
     })
     .await;
     assert_eq!(api.get(&missing).await["files"], 0);
+    // Silent storage confirms nothing, and says why.
+    fs::rename(&folder, &away).unwrap();
+    let body = json!({"as_of":seen["as_of"],"total":seen["total"]});
+    let refused = api.request(Method::POST, &held, Some(&body), 503).await;
+    assert_eq!(refused["code"], "library_folder_unavailable");
+    fs::rename(&away, &folder).unwrap();
     api.request(
         Method::POST,
         &held,

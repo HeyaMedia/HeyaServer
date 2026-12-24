@@ -787,6 +787,10 @@ async fn confirm_held(
         .map_err(|refused| match refused {
             library::Refused::Busy => conflict("scan_active"),
             library::Refused::Changed => conflict("list_changed"),
+            library::Refused::Unreadable => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "library_folder_unavailable",
+            ),
         })?;
     Ok(Json(done))
 }
