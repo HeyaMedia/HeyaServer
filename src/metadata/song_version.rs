@@ -170,6 +170,8 @@ struct Song {
     deezer: Option<String>,
     tagged: bool,
     concert: bool,
+    /// Most songs of the album are off from their records in the same way.
+    shifted: bool,
 }
 
 /// A length within three seconds or 2%, whichever is more.
@@ -202,7 +204,14 @@ impl Song {
                         SELECT FROM entities_details v WHERE v.entity_id=o.id
                             AND v.key='record_version' AND v.value ~* '^live'))*2>count(*)
                     FROM entities o WHERE o.parent_id=t.parent_id AND o.kind='track'
-                        AND o.available) AS concert
+                        AND o.available) AS concert,
+                (SELECT count(*)>=4 AND count(*) FILTER (WHERE (v.value::bigint-o.duration_ms)
+                        *CASE WHEN l.value::bigint>t.duration_ms THEN 1 ELSE -1 END
+                        BETWEEN 1501 AND 10000)*2>count(*)
+                    FROM entities o JOIN entities_details v ON v.entity_id=o.id
+                        AND v.key='record_length_ms'
+                    WHERE o.parent_id=t.parent_id AND o.kind='track' AND o.available
+                        AND o.duration_ms>0) AS shifted
              FROM entities t JOIN entity_metadata m ON m.entity_id=t.id
              JOIN entities al ON al.id=t.parent_id
              LEFT JOIN album_editions a ON a.album_id=t.parent_id
@@ -331,6 +340,11 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
     let far = (song.duration_ms - song.record_ms).abs() > (song.duration_ms / 10).max(10_000);
     // Without a second sign only the album's own judgement speaks against a tag.
     if !(differs || searched || far || song.judged) {
+        return Ok(None);
+    }
+    // Another master, or cut silence, shifts a whole album.
+    let off = (song.duration_ms - song.record_ms).abs();
+    if !differs && song.shifted && (1_501..=10_000).contains(&off) {
         return Ok(None);
     }
     let mut tried: HashSet<Uuid> = job.provider.into_iter().collect();
