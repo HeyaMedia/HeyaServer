@@ -1669,6 +1669,19 @@ async fn facet_page(
     })
 }
 
+/// Join the title `b` of each row of `$of` by its ID. With the scope in the
+/// same step, the planner read the whole library for each of the rows.
+macro_rules! title_of {
+    ($of:literal) => {
+        concat!(
+            " CROSS JOIN LATERAL (SELECT * FROM entities x WHERE x.id=",
+            $of,
+            ".entity_id OFFSET 0) b"
+        )
+    };
+}
+use title_of;
+
 /// The catalog kinds behind the kinds of a browse request.
 fn entity_kinds(kinds: &[&str]) -> Vec<String> {
     kinds
@@ -2015,10 +2028,11 @@ async fn library_options(
     // song with every rating.
     sql.push(") k), has_rating AS (SELECT EXISTS(SELECT FROM (")
         .push(crate::metadata::RATED_IDS)
-        .push(") rated CROSS JOIN LATERAL (SELECT FROM entities b");
+        .push(") rated ")
+        .push(title_of!("rated"));
     scope(&mut sql, libs, kinds, copies);
     sql.push(
-        " AND b.id=rated.entity_id OFFSET 0) b) AS found)
+        ") AS found)
         SELECT coalesce(kinds.found,'{}') kinds, ARRAY[",
     );
     for (at, (id, condition)) in QUICK_FILTERS.iter().enumerate() {
@@ -2040,11 +2054,11 @@ async fn library_options(
                 sql.push(
                     // Look up the few that wait, instead of reading every title.
                     "(SELECT count(*) FROM (SELECT entity_id FROM entity_metadata
-                        WHERE match_state IN ('needs_review','no_match') OFFSET 0) m
-                      CROSS JOIN LATERAL (SELECT FROM entities b",
+                        WHERE match_state IN ('needs_review','no_match') OFFSET 0) m ",
                 );
+                sql.push(title_of!("m"));
                 scope(&mut sql, libs, kinds, copies);
-                sql.push(" AND b.id=m.entity_id OFFSET 0) b)");
+                sql.push(")");
                 continue;
             }
             _ => "entities b",
