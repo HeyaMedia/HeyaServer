@@ -169,13 +169,18 @@ async fn write(pool: &PgPool, collection: &OrderedCollection) -> Result<()> {
     .bind(key(&collection.id))
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM list_orders WHERE list_id=$1")
+    // An order keeps its ID: playback names it.
+    let names: Vec<_> = collection.orders.iter().map(|order| &order.name).collect();
+    sqlx::query("DELETE FROM list_orders WHERE list_id=$1 AND name<>ALL($2)")
         .bind(list)
+        .bind(names)
         .execute(&mut *tx)
         .await?;
     for (position, order) in collection.orders.iter().enumerate() {
         let id: Uuid = sqlx::query_scalar(
             "INSERT INTO list_orders(list_id,position,name,description) VALUES($1,$2,$3,$4)
+             ON CONFLICT (list_id,name) DO UPDATE
+                SET position=excluded.position,description=excluded.description
              RETURNING id",
         )
         .bind(list)
@@ -184,6 +189,10 @@ async fn write(pool: &PgPool, collection: &OrderedCollection) -> Result<()> {
         .bind(&order.description)
         .fetch_one(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM list_order_items WHERE order_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let items = &order.items;
         let kinds: Vec<_> = items
             .iter()

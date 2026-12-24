@@ -492,7 +492,9 @@ impl Query<'_> {
         );
         scope(&mut sql, self.libraries, group.kinds);
         sql.push("), hits AS (
-              SELECT collection_id,collection_key,family,name,count(*) AS n,
+              SELECT collection_id,collection_key,family,name,
+                     coalesce((SELECT nullif(count(*),0) FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
+                         WHERE o.list_id=collection_id AND o.position=0),count(*)) AS n,
                      (array_agg(id ORDER BY year NULLS LAST,id))[1] AS cover,
                      max(added_at) AS recent,min(year) AS first_year,max(year) AS last_year,max(rating) AS best
               FROM members GROUP BY collection_id,collection_key,family,name HAVING bool_or(matched)

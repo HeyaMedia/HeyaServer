@@ -5,6 +5,8 @@ use super::*;
 pub(super) enum Scope {
     Series,
     Season,
+    /// One viewing order of a collection, across movies and series.
+    Collection,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
@@ -25,6 +27,65 @@ pub(super) struct Selection {
     pub preceding: Option<Uuid>,
 }
 
+/// What comes before and after a movie or an episode in a viewing order. Only
+/// what the account can play counts, and a file with several episodes once.
+async fn ordered(pool: &PgPool, user: Uuid, item: Uuid, order: Context) -> Result<Selection> {
+    let (following, preceding) = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+        "WITH held AS (
+            SELECT i.position,i.first_episode,i.last_episode,e.id,e.kind
+            FROM list_order_items i
+            JOIN entity_metadata m ON m.provider_entity_key=i.record AND m.match_state='ready'
+            JOIN entities e ON e.id=m.entity_id AND e.available
+              AND e.kind=CASE i.kind WHEN 'show' THEN 'series' ELSE i.kind END
+            JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+            JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
+            WHERE i.order_id=$2
+         ), members AS (
+            SELECT position,0 AS season,0 AS episode,id FROM held WHERE kind='movie'
+            UNION ALL
+            SELECT h.position,n.season_number,t.episode_number,v.id FROM held h
+            JOIN entities c ON c.id=h.id AND h.kind='season' OR c.parent_id=h.id AND h.kind='series'
+            JOIN tv_seasons n ON n.id=c.id AND (h.kind='season' OR n.season_number<>0)
+            JOIN entities v ON v.parent_id=c.id AND v.kind='episode' AND v.available
+            JOIN tv_episodes t ON t.id=v.id
+              AND t.episode_number>=coalesce(h.first_episode,t.episode_number)
+              AND t.episode_number<=coalesce(h.last_episode,t.episode_number)
+         ), playable AS (
+            SELECT DISTINCT ON (position,season,episode) m.* FROM members m
+            WHERE m.id=$3 OR EXISTS(SELECT FROM entity_files k
+                JOIN library_files f ON f.id=k.file_id AND f.status='ok' AND f.class='primary'
+                WHERE k.entity_id=m.id)
+            ORDER BY position,season,episode,m.id<>$3,m.id
+         ), here AS (
+            SELECT position,season,episode FROM playable WHERE id=$3
+            ORDER BY position,season,episode LIMIT 1
+         ), others AS (
+            SELECT p.* FROM playable p WHERE p.id<>$3 AND NOT EXISTS(
+                SELECT FROM entity_files a JOIN entity_files b ON b.file_id=a.file_id
+                WHERE a.entity_id=$3 AND b.entity_id=p.id)
+         )
+         SELECT (SELECT o.id FROM others o
+                 WHERE (o.position,o.season,o.episode)>(h.position,h.season,h.episode)
+                 ORDER BY o.position,o.season,o.episode LIMIT 1),
+                (SELECT o.id FROM others o
+                 WHERE (o.position,o.season,o.episode)<(h.position,h.season,h.episode)
+                 ORDER BY o.position DESC,o.season DESC,o.episode DESC LIMIT 1)
+         FROM here h",
+    )
+    .bind(user)
+    .bind(order.id)
+    .bind(item)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(hidden)?;
+    Ok(Selection {
+        item,
+        context: Some(order),
+        following,
+        preceding,
+    })
+}
+
 pub(super) async fn select(
     pool: &PgPool,
     user: Uuid,
@@ -40,6 +101,15 @@ pub(super) async fn select(
          LEFT JOIN entities r ON r.id=s.parent_id AND r.kind='series' AND r.available AND r.library_id=i.library_id
          WHERE i.available AND i.id=$1 AND a.account_id=$2")
         .bind(item).bind(user).fetch_one(pool).await?;
+    if let Some(order) = context.filter(|c| c.kind == Scope::Collection) {
+        if !matches!(kind.as_str(), "movie" | "episode")
+            || intent == Intent::Random
+            || order.shuffle.is_some()
+        {
+            return Err(bad("invalid_context"));
+        }
+        return ordered(pool, user, item, order).await;
+    }
     if kind == "movie" {
         if context.is_some() || matches!(intent, Intent::Episode | Intent::Random) {
             return Err(bad("invalid_context"));
@@ -70,6 +140,8 @@ pub(super) async fn select(
                     != match ctx.kind {
                         Scope::Series => series,
                         Scope::Season => season,
+                        // Handled above.
+                        Scope::Collection => return Err(hidden()),
                     }
                 {
                     return Err(hidden());

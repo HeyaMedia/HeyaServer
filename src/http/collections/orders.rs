@@ -9,6 +9,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{ApiError, Key, Session, hidden};
+use crate::http::client::preview_url;
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "CollectionOrders")]
@@ -22,6 +23,8 @@ pub(super) struct Orders {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "CollectionOrder")]
 struct Order {
+    /// Play in this order with the context `{"kind":"collection","id":…}`.
+    id: Uuid,
     /// Unique in the collection, such as `Release order`.
     name: String,
     description: Option<String>,
@@ -45,6 +48,9 @@ struct Entry {
     item_id: Option<Uuid>,
     /// The movie or show to open and to take the picture from.
     title_id: Option<Uuid>,
+    /// The season's own poster, as a sized preview of this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poster: Option<String>,
     /// What to play next: the movie, or the first episode that is not finished.
     play_id: Option<Uuid>,
     /// Movies or episodes of this entry in the libraries, and the finished ones.
@@ -121,6 +127,9 @@ pub(super) async fn orders(
          )
          SELECT i.order_id,i.kind,i.title,i.year,i.first_episode,i.last_episode,
                 b.id AS item_id,b.title_id,b.play_id,
+                CASE WHEN i.kind='season' THEN (SELECT d.value FROM entities_details d
+                    WHERE d.entity_id=b.id AND d.key='artwork_poster'
+                    ORDER BY d.ordinal DESC LIMIT 1) END AS poster,
                 coalesce(b.parts,0) AS parts,coalesce(b.watched,0) AS watched
          FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
          LEFT JOIN best b ON b.order_id=i.order_id AND b.position=i.position
@@ -130,9 +139,16 @@ pub(super) async fn orders(
     .bind(list)
     .fetch_all(&pool)
     .await?;
+    for entry in &mut entries {
+        entry.poster = entry
+            .item_id
+            .zip(entry.poster.take())
+            .map(|(id, source)| preview_url(id, "poster", 320, &source));
+    }
     let orders = heads
         .into_iter()
         .map(|(id, name, description)| Order {
+            id,
             name,
             description,
             items: entries
