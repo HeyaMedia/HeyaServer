@@ -1,6 +1,17 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
+use std::time::Duration;
+
+/// How long a play waits for the measurement of a song that has none. Someone
+/// who starts a song must not notice it, the next play has the result.
+pub(super) fn patience(preload: bool) -> Duration {
+    if preload {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(300)
+    }
+}
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct Loudness {
@@ -37,6 +48,7 @@ impl Loudness {
         file_id: uuid::Uuid,
         stamp: &str,
         probe: &Value,
+        patience: Duration,
     ) -> sqlx::Result<()> {
         // The meter measures the first audio stream. Never transfer its
         // gain to another mix.
@@ -60,9 +72,7 @@ impl Loudness {
                     let _slot = slot;
                     prepare(&pool, file_id, &stamp, Task::Loudness).await
                 });
-                if let Ok(Ok(Ok(level))) =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), task).await
-                {
+                if let Ok(Ok(Ok(level))) = tokio::time::timeout(patience, task).await {
                     measured = level;
                 }
             }

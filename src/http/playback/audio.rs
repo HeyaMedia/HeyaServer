@@ -79,6 +79,10 @@ struct AudioRequest {
     #[serde(flatten)]
     order: AudioOrderRequest,
     profile: Profile,
+    /// The song is prepared before the one that plays has ended. Its answer
+    /// may take a few seconds longer, for the volume of a song played first.
+    #[serde(default)]
+    preload: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -743,6 +747,7 @@ async fn issue(
                 candidate.file_id,
                 &candidate.source.file.stamp,
                 &candidate.source.probe,
+                loudness::patience(req.preload),
             )
             .await?;
     }

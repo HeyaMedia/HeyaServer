@@ -131,7 +131,13 @@ async fn download(
         loudness.unity();
     } else {
         loudness
-            .fallback(pool, file_id, &stamp, &candidate.source.probe)
+            .fallback(
+                pool,
+                file_id,
+                &stamp,
+                &candidate.source.probe,
+                loudness::patience(true),
+            )
             .await?;
     }
     let duration_ms = candidate.plan.duration_ms;
