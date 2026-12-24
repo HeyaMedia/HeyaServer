@@ -36,9 +36,6 @@ const JOB: &str = "song_version:1";
 const PAUSE: Duration = Duration::from_secs(60);
 /// How often new matches that are far off are looked for.
 const QUEUE: Duration = Duration::from_secs(10 * 60);
-/// Songs added from here on are compared at any length that does not fit. The
-/// songs before were gone through once, by hand.
-const RULE_FROM: &str = "2026-12-24 15:00:00+00";
 /// A second try for a recording that the service had yet to read.
 const AGAIN: &str = "again ";
 const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -116,9 +113,8 @@ pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Queue songs matched in the last day whose record is more than a tenth and
-/// ten seconds off, and new songs whose record does not fit at all. Files of
-/// about thirty seconds are samples. A round looks at
+/// Queue songs matched in the last day whose record has another length than the
+/// file. Files of about thirty seconds are samples. A round looks at
 /// the songs that were matched, edited or probed since the one before; once a
 /// day all songs matched in the last 25 hours are read, for what that missed.
 async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
@@ -145,8 +141,6 @@ async fn enqueue_far(pool: &PgPool) -> sqlx::Result<()> {
          JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
          WHERE m.refreshed_at>now()-interval '{window}' AND m.match_state='ready'
            AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/50,3000)
-           AND (t.added_at>='{RULE_FROM}'
-               OR abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/10,10000))
          ON CONFLICT(job,entity_id) DO NOTHING"
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -334,6 +328,11 @@ async fn holds(client: &Client, song: &Song, id: Uuid, job: &Job) -> Result<bool
 async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Result<Option<Uuid>> {
     let differs = song.file().disagrees();
     let searched = song.tagged && song.deezer.is_some();
+    let far = (song.duration_ms - song.record_ms).abs() > (song.duration_ms / 10).max(10_000);
+    // Without a second sign only the album's own judgement speaks against a tag.
+    if !(differs || searched || far || song.judged) {
+        return Ok(None);
+    }
     let mut tried: HashSet<Uuid> = job.provider.into_iter().collect();
     let listed = match song.edition {
         Some(release) => tracks(client, release).await?,
@@ -384,7 +383,6 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
     {
         return Ok(Some(id));
     }
-    let far = (song.duration_ms - song.record_ms).abs() > (song.duration_ms / 10).max(10_000);
     if (differs || (far && !searched))
         && let Some(id) = other_version(client, song, job.provider).await?
         && tried.insert(id)
