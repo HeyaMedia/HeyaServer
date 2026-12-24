@@ -277,7 +277,19 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
     let other = Api::login(&service, &server, &outsider).await;
     let path = |id: u64| format!("/v1/collections/tmdb:collection:{id}/missing");
 
-    let none = |state: &str| json!({"state":state,"overview":null,"total":0,"parts":[]});
+    let ids: HashMap<String, Uuid> = sqlx::query_as("SELECT title,id FROM entities")
+        .fetch_all(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    let next = |title: &str, date: Value, year: Value| json!({"item_id":ids[title],"title":title,"date":date,"year":year});
+    // Without the provider's films: the one film that the catalog lists and
+    // the account can open, and nothing missing.
+    let none = |state: &str, held: &str| {
+        json!({"state":state,"overview":null,"total":0,"owned":1,"watched":0,
+            "next":next(held, Value::Null, Value::Null),"parts":[]})
+    };
     // Nothing reaches the service for these.
     for id in [9, 999] {
         let status = if id == 9 { 200 } else { 404 };
@@ -285,7 +297,7 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
             .request(reqwest::Method::GET, &path(id), None, status)
             .await;
         if id == 9 {
-            assert_eq!(answer, none("unavailable"));
+            assert_eq!(answer, none("unavailable", "Quiet"));
         }
     }
     let handmade: Uuid = sqlx::query_scalar("SELECT md5('Handmade')::uuid")
@@ -295,7 +307,7 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
     assert_eq!(
         api.get(&format!("/v1/collections/{handmade}/missing"))
             .await,
-        none("unavailable")
+        none("unavailable", "Handmade film")
     );
     for id in [10, 645] {
         let client = if id == 10 { &api } else { &other };
@@ -305,15 +317,21 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
     }
     assert_eq!(stub.lock().unwrap().requests, 0);
 
-    assert_eq!(api.get(&path(645)).await, none("pending"));
-    let answer = api.get(&path(645)).await;
+    assert_eq!(api.get(&path(645)).await, none("pending", "Listed"));
+    let mut answer = api.get(&path(645)).await;
+    for part in answer["parts"].as_array_mut().unwrap() {
+        let image = part.as_object_mut().unwrap().remove("image").unwrap();
+        let own = format!("{}/{}/poster?", path(645), part["tmdb_id"]);
+        assert!(image.as_str().unwrap().starts_with(&own), "{image}");
+    }
     let part = |tmdb: u64, date: Value, year: Value, released: bool| {
         json!({"title":format!("Film {tmdb}"),"date":date,"year":year,
             "tmdb_id":tmdb,"released":released})
     };
     assert_eq!(
         answer,
-        json!({"state":"ready","overview":"Every mission.","total":6,"parts":[
+        json!({"state":"ready","overview":"Every mission.","total":6,"owned":3,"watched":0,
+            "next":next("Listed", json!("1962-10-05"), json!(1962)),"parts":[
             part(4, json!("1971-12-14"), json!(1971), true),
             part(5, json!("2999-01-01"), json!(2999), false),
             part(6, Value::Null, Value::Null, false),
@@ -324,18 +342,19 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
     service.cli(&["user", "grant", "viewer", "Hidden"]).await;
     let granted = api.get(&path(645)).await;
     assert_eq!(granted["total"], 6);
+    assert_eq!(granted["owned"], 4);
     assert_eq!(granted["parts"].as_array().unwrap().len(), 2);
     assert_eq!(granted["parts"][0]["tmdb_id"], 5);
     assert_eq!(stub.lock().unwrap().requests, requests);
 
-    assert_eq!(api.get(&path(8)).await, none("unavailable"));
+    assert_eq!(api.get(&path(8)).await, none("unavailable", "Lost"));
     let started = Instant::now();
-    assert_eq!(api.get(&path(7)).await, none("unavailable"));
+    assert_eq!(api.get(&path(7)).await, none("unavailable", "Slow"));
     assert!(started.elapsed() < Duration::from_secs(8));
 
     upstream.abort();
     let _ = upstream.await;
     // Collection 10 was never read, and its film is now visible.
-    assert_eq!(api.get(&path(10)).await, none("unavailable"));
+    assert_eq!(api.get(&path(10)).await, none("unavailable", "Secret"));
     server.stop().await;
 }
