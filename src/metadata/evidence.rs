@@ -209,7 +209,7 @@ async fn store_hints(
     )
     .bind(id)
     .bind(NFO_ORDINAL)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
     let number = |key: &str, letter| {
         let (_, value) = tags.iter().find(|(k, _)| k == key)?;
@@ -224,10 +224,61 @@ async fn store_hints(
             (a, b) => a.or(b),
         }
     } else {
-        number("musicbrainz", 'e')
+        let (deezer, isrc) = song_numbers(conn, id).await?;
+        hints.isrc = isrc;
+        match (number("musicbrainz", 'e'), deezer) {
+            (Some(a), Some(b)) if a != b => None,
+            (a, b) => a.or(b),
+        }
     };
     hints.clue = found.map(|deezer| StoreClue { deezer });
     Ok(())
+}
+
+/// The one Deezer number and the one ISRC that a song's files name.
+async fn song_numbers(
+    conn: &mut PgConnection,
+    song: Uuid,
+) -> sqlx::Result<(Option<u64>, Option<String>)> {
+    let tags: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT d.key,d.value FROM entity_files f
+         JOIN library_files_details d ON d.file_id=f.file_id
+          AND d.key IN ('probe_music_tag_deezer_track_id','probe_music_tag_isrc')
+         WHERE f.entity_id=$1 LIMIT 50",
+    )
+    .bind(song)
+    .fetch_all(conn)
+    .await?;
+    let mut numbers = Vec::new();
+    let mut codes = Vec::new();
+    for (key, value) in &tags {
+        if key == "probe_music_tag_isrc" {
+            codes.extend(value.split([';', '/', ',']).filter_map(isrc));
+        } else {
+            numbers.extend(value.trim().parse::<u64>().ok().filter(|n| *n > 0));
+        }
+    }
+    let number = numbers.first().copied();
+    let code = codes.first().cloned();
+    Ok((
+        number.filter(|first| numbers.iter().all(|n| n == first)),
+        code.filter(|first| codes.iter().all(|c| c == first)),
+    ))
+}
+
+/// A tag in the form of an ISRC: country, owner, then seven digits.
+fn isrc(tag: &str) -> Option<String> {
+    let code: String = tag
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-'))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let bytes = code.as_bytes();
+    (bytes.len() == 12
+        && bytes[..2].iter().all(u8::is_ascii_uppercase)
+        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[5..].iter().all(u8::is_ascii_digit))
+    .then_some(code)
 }
 
 /// Whether a folder or tag means a compilation of several artists.
@@ -746,4 +797,26 @@ pub(super) async fn load_with(
         hints: Some(hints),
         ..Default::default()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::isrc;
+
+    #[test]
+    fn a_recording_code_has_a_country_an_owner_and_seven_digits() {
+        for tag in ["NLABC1234567", " nl-abc-12-34567 ", "NLA121234567"] {
+            assert!(isrc(tag).is_some(), "{tag}");
+        }
+        for tag in [
+            "",
+            "0",
+            "NLABC123456",
+            "12ABC1234567",
+            "NLABC12345X7",
+            "dQw4w9WgXcQ1",
+        ] {
+            assert_eq!(isrc(tag), None, "{tag}");
+        }
+    }
 }

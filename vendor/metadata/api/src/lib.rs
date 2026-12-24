@@ -92,8 +92,8 @@ pub struct Discovery {
     pub hints: Option<Hints>,
 }
 
+// A server can be newer than the service: a hint it does not know is ignored.
 #[derive(Default, Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Hints {
     /// Edition evidence, separate from the requested display locale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +112,10 @@ pub struct Hints {
     /// A store number found in the files. It is checked, never taken as identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clue: Option<StoreClue>,
+    /// The ISRC that a song's files name. Its record is the answer when title
+    /// and length agree too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
     /// The barcode that an album's files name. A MusicBrainz release with it
     /// is the answer when its artist and its own title agree too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +144,9 @@ impl Hints {
             && self.track_count.is_none_or(|n| n > 0)
             && self.track_seconds.len() <= ALBUM_TRACKS
             && self.clue.as_ref().is_none_or(|c| c.deezer > 0)
+            && self.isrc.as_ref().is_none_or(|code| {
+                code.len() == 12 && code.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
             && self.barcode.as_ref().is_none_or(|code| {
                 (8..=14).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
             })
