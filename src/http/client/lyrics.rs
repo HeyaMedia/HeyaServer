@@ -1,11 +1,16 @@
 //! Prefer a scanned LRC sidecar. Read embedded lyrics only when requested.
-//! A song with neither can get lyrics from online.
+//! A song with neither can get lyrics from online. A source that is gone,
+//! changed or not text gives way to the next one; storage that does not answer
+//! does not.
 mod online;
 
 use super::*;
 use crate::{
     keys::{Key, Scope},
-    library::probe::{MAX_LYRICS as MAX_BYTES, embedded_lyrics},
+    library::{
+        probe::{MAX_LYRICS as MAX_BYTES, embedded_lyrics},
+        volume::{self, Purpose, Volume},
+    },
 };
 use axum::response::IntoResponse;
 use tokio::io::AsyncReadExt;
@@ -92,76 +97,123 @@ pub(super) async fn lines(
     account: Uuid,
     id: Uuid,
 ) -> Result<(&'static str, Vec<LyricLine>), ApiError> {
-    let source = sqlx::query_as::<_, Source>(concat!(
+    let sources = sqlx::query_as::<_, Source>(concat!(
         "SELECT source.* FROM entities i
          JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
          JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$3
          JOIN LATERAL (
-             SELECT audio.library_path_id,coalesce(f.path,audio.path) AS path,
-                    coalesce(f.content_stamp,audio.content_stamp) AS stamp,
-                    NULL::text AS container,f.id IS NULL AS embedded",
+             (SELECT audio.library_path_id,f.path,f.content_stamp AS stamp,
+                     NULL::text AS container,false AS embedded,
+                     link.part_number AS part,audio.id AS audio_id",
         matched!(),
-        " ORDER BY embedded,link.part_number,coalesce(f.path,audio.path),audio.id LIMIT 1
+        " AND f.id IS NOT NULL ORDER BY part,f.path,audio_id LIMIT 8)
+             UNION ALL
+             (SELECT audio.library_path_id,audio.path,audio.content_stamp,
+                     NULL::text,true,link.part_number,audio.id
+              FROM entity_files link
+              JOIN library_files audio ON audio.id=link.file_id AND audio.library_id=i.library_id
+              WHERE link.entity_id=i.id AND audio.class='primary' AND audio.status='ok'
+                AND EXISTS (SELECT FROM library_files_details detail WHERE detail.file_id=audio.id
+                    AND detail.key='probe_music_has_lyrics' AND detail.ordinal=0 AND detail.value='true')
+              ORDER BY link.part_number,audio.path,audio.id LIMIT 8)
+             ORDER BY embedded,part,path,audio_id
          ) source ON true WHERE i.id=$1 AND i.available AND i.kind='track'",
+    ))
+    .bind(id)
+    .bind(MAX_BYTES as i64)
+    .bind(account)
+    .fetch_all(pool)
+    .await?;
+    for source in sources {
+        if let Some(found) = from_file(pool, &source).await? {
+            return Ok(found);
+        }
+    }
+    let invalid = || ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_lyrics");
+    let raw: Option<String> = sqlx::query_scalar(concat!(
+        "SELECT lyric.value FROM entities i
+         JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
+         JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$3
+         JOIN LATERAL (SELECT detail.value",
+        stored!(),
+        " ORDER BY detail.ordinal LIMIT 1) lyric ON true
+         WHERE i.id=$1 AND i.available AND i.kind='track'",
     ))
     .bind(id)
     .bind(MAX_BYTES as i64)
     .bind(account)
     .fetch_optional(pool)
     .await?;
-    let invalid = || ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_lyrics");
-    let Some(source) = source else {
-        let raw: Option<String> = sqlx::query_scalar(concat!(
-            "SELECT lyric.value FROM entities i
-             JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
-             JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$3
-             JOIN LATERAL (SELECT detail.value",
-            stored!(),
-            " ORDER BY detail.ordinal LIMIT 1) lyric ON true
-             WHERE i.id=$1 AND i.available AND i.kind='track'",
-        ))
-        .bind(id)
-        .bind(MAX_BYTES as i64)
-        .bind(account)
-        .fetch_optional(pool)
-        .await?;
-        let Some(raw) = raw else {
-            let lines = online::read(pool, account, id).await?;
-            return Ok(("lrclib", lines));
-        };
-        let value = Key::lookup(Scope::Entity, "lyrics")
-            .and_then(|key| key.parse(&raw))
-            .map_err(|_| invalid())?;
-        return value
-            .public_text()
-            .and_then(parse)
-            .map(|lines| ("catalog", lines))
-            .ok_or_else(invalid);
+    let Some(raw) = raw else {
+        let lines = online::read(pool, account, id).await?;
+        return Ok(("lrclib", lines));
     };
-    let reader = files::open(pool, &source.file).await?;
+    let value = Key::lookup(Scope::Entity, "lyrics")
+        .and_then(|key| key.parse(&raw))
+        .map_err(|_| invalid())?;
+    return value
+        .public_text()
+        .and_then(parse)
+        .map(|lines| ("catalog", lines))
+        .ok_or_else(invalid);
+}
+
+/// The lines of one file, or `None` when it has none to give: it is gone,
+/// changed or not text. An error when the storage does not answer.
+async fn from_file(
+    pool: &PgPool,
+    source: &Source,
+) -> Result<Option<(&'static str, Vec<LyricLine>)>, ApiError> {
+    let reader = match files::open(pool, &source.file).await {
+        Ok(reader) => reader,
+        Err(error) if error.status() == StatusCode::CONFLICT => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let (path, len) = (reader.target().to_owned(), reader.size());
     if source.embedded {
         let file = reader.into_blocking().await;
         let text = tokio::task::spawn_blocking(move || embedded_lyrics(file, &path))
             .await
-            .map_err(ApiError::unavailable)?
-            .ok_or_else(invalid)?;
-        return parse(&text)
-            .map(|lines| ("embedded", lines))
-            .ok_or_else(invalid);
+            .map_err(ApiError::unavailable)?;
+        // Nothing found can also mean that the storage stopped answering.
+        // An open handle can be kept, so ask the storage itself.
+        if text.is_none() {
+            Volume::for_path(pool, source.file.library_path_id, Purpose::Playback)
+                .await
+                .map_err(ApiError::unavailable)?
+                .checked(std::path::Path::new(&source.file.path), &source.file.stamp)
+                .await
+                .map_err(|error| match error {
+                    volume::Error::NotFound(_) | volume::Error::Changed => {
+                        ApiError::new(StatusCode::CONFLICT, "rescan_required")
+                    }
+                    error => ApiError::unavailable(error),
+                })
+                .map(drop)
+                .or_else(|error| match error.status() {
+                    StatusCode::CONFLICT => Ok(()),
+                    _ => Err(error),
+                })?;
+        }
+        return Ok(text
+            .as_deref()
+            .and_then(parse)
+            .map(|lines| ("embedded", lines)));
     }
     let mut data = String::new();
-    reader
+    match reader
         .take(MAX_BYTES as u64 + 1)
         .read_to_string(&mut data)
         .await
-        .map_err(|_| invalid())?;
-    if data.len() as u64 != len || data.len() > MAX_BYTES || data.contains('\0') {
-        return Err(invalid());
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+        Err(error) => return Err(ApiError::unavailable(error)),
     }
-    parse(&data)
-        .map(|lines| ("sidecar", lines))
-        .ok_or_else(invalid)
+    if data.len() as u64 != len || data.len() > MAX_BYTES || data.contains('\0') {
+        return Ok(None);
+    }
+    Ok(parse(&data).map(|lines| ("sidecar", lines)))
 }
 
 fn timestamp(tag: &str) -> Option<i64> {
