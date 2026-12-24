@@ -13,6 +13,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ADDRESSES: usize = 16;
 const MAX_REDIRECTS: usize = 3;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(8);
@@ -277,7 +278,61 @@ pub(in crate::http) async fn picture(source: &str) -> Option<Vec<u8>> {
     .ok()?
 }
 
+/// Where a feed can be cut: after the last episode that is kept. It follows the
+/// bytes as they arrive and skips comments and CDATA.
+struct Cut {
+    at: usize,
+    episodes: usize,
+}
+
+impl Cut {
+    /// The closed document, once it holds `wanted` episodes.
+    fn read(&mut self, bytes: &[u8], wanted: usize) -> Option<Vec<u8>> {
+        const SKIPPED: [(&[u8], &[u8]); 2] = [(b"<![CDATA[", b"]]>"), (b"<!--", b"-->")];
+        const ENDS: [(&[u8], &[u8]); 2] =
+            [(b"</item>", b"</channel></rss>"), (b"</entry>", b"</feed>")];
+        while let Some(found) = bytes[self.at..].iter().position(|&b| b == b'<') {
+            self.at += found;
+            let rest = &bytes[self.at..];
+            // Wait for enough bytes to tell what this is.
+            if rest.len() < 9 {
+                return None;
+            }
+            if let Some((open, close)) = SKIPPED.iter().find(|(open, _)| rest.starts_with(open)) {
+                let end = rest[open.len()..]
+                    .windows(close.len())
+                    .position(|window| window == *close)?;
+                self.at += open.len() + end + close.len();
+                continue;
+            }
+            self.at += 1;
+            if let Some((end, closing)) = ENDS.iter().find(|(end, _)| rest.starts_with(end)) {
+                self.episodes += 1;
+                if self.episodes == wanted {
+                    let kept = &bytes[..self.at - 1 + end.len()];
+                    return Some([kept, closing].concat());
+                }
+            }
+        }
+        self.at = bytes.len();
+        None
+    }
+}
+
+/// Read a feed up to its first `episodes` episodes, or all of a shorter one.
+pub(super) async fn fetch_feed(target: Url, episodes: usize) -> Result<(Url, Vec<u8>), Error> {
+    download(target, MAX_FEED_BYTES, Some(episodes)).await
+}
+
 pub(super) async fn fetch(target: Url) -> Result<(Url, Vec<u8>), Error> {
+    download(target, MAX_BYTES, None).await
+}
+
+async fn download(
+    target: Url,
+    max: usize,
+    episodes: Option<usize>,
+) -> Result<(Url, Vec<u8>), Error> {
     let headers = [
         (
             header::ACCEPT,
@@ -294,18 +349,22 @@ pub(super) async fn fetch(target: Url) -> Result<(Url, Vec<u8>), Error> {
     {
         return Err(Error::Unreachable);
     }
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_BYTES as u64)
-    {
+    // A feed that is too long may still hold its episodes early enough.
+    if episodes.is_none() && response.content_length().is_some_and(|n| n > max as u64) {
         return Err(Error::TooLarge);
     }
     let mut bytes = Vec::new();
+    let mut cut = Cut { at: 0, episodes: 0 };
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unreachable)? {
-        if bytes.len() + chunk.len() > MAX_BYTES {
+        if bytes.len() + chunk.len() > max {
             return Err(Error::TooLarge);
         }
         bytes.extend_from_slice(&chunk);
+        if let Some(wanted) = episodes
+            && let Some(feed) = cut.read(&bytes, wanted)
+        {
+            return Ok((target, feed));
+        }
     }
     Ok((target, bytes))
 }

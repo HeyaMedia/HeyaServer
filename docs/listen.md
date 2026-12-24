@@ -85,7 +85,7 @@ Each account can attempt one feed import every ten seconds and read 20 previews 
 A directory that does not answer returns 502 with `directory_unavailable`.
 The importer accepts public HTTPS on port 443 and validates all resolved addresses before connecting.
 It pins the approved addresses for each request and validates up to three redirects.
-The importer stops after eight seconds or two mebibytes. It rejects document type declarations and ignores unsupported enclosures.
+The importer reads a feed as it arrives and stops after its first 200 episodes, or after eight seconds or 32 mebibytes. It rejects document type declarations and ignores unsupported enclosures.
 The server validates radio and enclosure destinations for direct playback. The player retrieves the media.
 
 ## Source

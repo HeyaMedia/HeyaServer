@@ -36,7 +36,9 @@ pub(super) struct Entry {
 }
 
 pub(super) async fn import(url: Url) -> Result<Feed, Error> {
-    let (base, bytes) = net::fetch(url).await.map_err(Error::Fetch)?;
+    let (base, bytes) = net::fetch_feed(url, MAX_ENTRIES)
+        .await
+        .map_err(Error::Fetch)?;
     let mut feed = parse(&base, &bytes)?;
     feed.check_media().await;
     Ok(feed)
@@ -197,7 +199,7 @@ fn parse(base: &Url, bytes: &[u8]) -> Result<Feed, Error> {
         xml,
         ParsingOptions {
             allow_dtd: false,
-            nodes_limit: 30_000,
+            nodes_limit: 200_000,
             ..Default::default()
         },
     )
@@ -327,7 +329,7 @@ mod tests {
         );
         let too_many = format!(
             "<rss><channel><title>Feed</title>{}</channel></rss>",
-            "<p/>".repeat(30_001)
+            "<p/>".repeat(200_001)
         );
         assert!(parse(&base, too_many.as_bytes()).is_err());
     }
