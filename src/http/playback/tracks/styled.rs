@@ -33,7 +33,7 @@ const MAX_FONT: u64 = 32 << 20;
 const MAX_FONT_BYTES: u64 = 128 << 20;
 const MAX_CACHE: u64 = 1 << 30;
 /// Extraction reads the whole video, which takes a while on a share.
-const EXTRACT: Duration = Duration::from_secs(150);
+const EXTRACT: Duration = Duration::from_secs(30 * 60);
 static EXTRACTIONS: Semaphore = Semaphore::const_new(2);
 
 pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
@@ -104,8 +104,8 @@ async fn styled(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
     Ok(live)
 }
 
-/// The router drops a slow request. The extraction still finishes and fills the
-/// cache, so the player's next request finds it.
+/// A player that leaves drops its request. The extraction still finishes and fills
+/// the cache, so the next request finds it.
 async fn detached<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
@@ -315,7 +315,7 @@ async fn attachments(pool: PgPool, live: Arc<Live>) -> Result<Vec<Attachment>> {
             "json",
         ])
         .arg(&input);
-    let listed = probe::output_with_timeout(command, 1 << 20, Duration::from_secs(45))
+    let listed = probe::output_with_timeout(command, 1 << 20, EXTRACT)
         .await
         .map_err(ApiError::unavailable)?
         .ok_or_else(|| bad("unsupported_subtitle"))?;
