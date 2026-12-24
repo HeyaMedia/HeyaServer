@@ -11,6 +11,7 @@ mod filters;
 mod home;
 mod media;
 mod playlist_files;
+pub(super) use playlist_files::smart_songs;
 mod plays;
 mod recommend;
 mod saved;

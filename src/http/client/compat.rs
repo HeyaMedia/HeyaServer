@@ -43,6 +43,29 @@ impl Session {
     ) -> Result<(), ApiError> {
         progress::save_position(pool, self, item, file, position_ms).await
     }
+
+    /// Count a whole play of a song that a player of another API reports. The
+    /// same ID counts once. The text says why it was refused.
+    pub(in crate::http) async fn played(
+        &self,
+        pool: &PgPool,
+        id: Uuid,
+        song_and_file: (Uuid, Uuid),
+        started_at: crate::Timestamp,
+        length_ms: i64,
+    ) -> Result<Result<(), &'static str>, ApiError> {
+        progress::listens::played(pool, self, id, song_and_file, started_at, length_ms).await
+    }
+
+    /// The songs that the rules of a smart playlist of this account pick now.
+    pub(in crate::http) async fn smart_songs(
+        &self,
+        pool: &PgPool,
+        list: Uuid,
+    ) -> Result<Vec<Uuid>, ApiError> {
+        let id = format!("playlist-{list}");
+        super::browse::smart_songs(self, pool, &self.rights.libraries, id).await
+    }
 }
 
 /// The addresses of the pictures of these items, by role.

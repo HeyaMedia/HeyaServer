@@ -21,7 +21,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::{Uuid, Variant};
 
 use super::{
-    ApiError, Page, SectionPath, Session, TimedProblem, bump_revision, current_revision,
+    ApiError, Page, SectionPath, Session, TimedProblem, bump_revision, conflict, current_revision,
     entry::{
         Entry, MAX_ITEMS, NamedList, Playlist, Queue, QueuePurpose, QueueShuffle, Section,
         visible_members,
@@ -416,6 +416,110 @@ pub(in crate::http) async fn create_playlist(
     apply_operation(pool, user, Section::Playlists, Ok(Json(input))).await
 }
 
+/// What another API changes in a playlist, all at once or not at all.
+#[derive(Default)]
+pub(in crate::http) struct PlaylistEdit {
+    pub(in crate::http) name: Option<String>,
+    pub(in crate::http) description: Option<String>,
+    /// Take every song out before `add`.
+    pub(in crate::http) clear: bool,
+    pub(in crate::http) remove: Vec<Uuid>,
+    pub(in crate::http) add: Vec<Uuid>,
+}
+
+/// One operation of the app, for another API.
+async fn perform(
+    pool: &PgPool,
+    user: Uuid,
+    section: Section,
+    action: Action,
+) -> Result<Outcome, ApiError> {
+    let input = Input {
+        op_id: Uuid::now_v7(),
+        expected_revision: None,
+        action,
+    };
+    record(pool, user, section, &input, None)
+        .await
+        .map_err(|fault| match fault {
+            Fault::Api(error) => error,
+            Fault::Conflict(_) => conflict(),
+            Fault::Expired(_) => invalid(),
+        })
+}
+
+/// Love a song, an album or an artist, or stop.
+pub(in crate::http) async fn set_loved(
+    pool: &PgPool,
+    user: Uuid,
+    item: Uuid,
+    kind: &str,
+    loved: bool,
+) -> Result<(), ApiError> {
+    let section = match kind {
+        "track" => Section::Loved,
+        "album" => Section::LovedAlbums,
+        "artist" => Section::LovedArtists,
+        _ => return Err(hidden()),
+    };
+    let item = item.to_string();
+    let action = if loved {
+        Action::Add {
+            id: None,
+            items: vec![item],
+            before: None,
+        }
+    } else {
+        Action::Remove { id: None, item }
+    };
+    perform(pool, user, section, action).await?;
+    Ok(())
+}
+
+pub(in crate::http) async fn delete_playlist(
+    pool: &PgPool,
+    user: Uuid,
+    list: Uuid,
+) -> Result<(), ApiError> {
+    let id = format!("playlist-{list}");
+    if perform(pool, user, Section::Playlists, Action::Delete { id })
+        .await?
+        .unchanged
+    {
+        return Err(hidden());
+    }
+    Ok(())
+}
+
+pub(in crate::http) async fn edit_playlist(
+    pool: &PgPool,
+    user: Uuid,
+    list: Uuid,
+    edit: PlaylistEdit,
+) -> Result<(), ApiError> {
+    if !describable(edit.description.as_deref(), None) {
+        return Err(invalid());
+    }
+    let section = Section::Playlists;
+    let mut tx = read_committed(pool).await?;
+    lock_revision(&mut tx, user, section).await?;
+    let mut store = Store {
+        conn: &mut tx,
+        user,
+        section,
+    };
+    let changed = match store.edit(&format!("playlist-{list}"), edit).await {
+        Ok(changed) => changed,
+        Err(Fault::Api(error)) => return Err(error),
+        Err(_) => return Err(conflict()),
+    };
+    if changed {
+        bump_revision(&mut tx, user, section).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn apply_operation(
     pool: &PgPool,
     user: Uuid,
@@ -797,6 +901,47 @@ impl Store<'_> {
                 .await?;
         }
         Ok((id, changed))
+    }
+
+    async fn edit(&mut self, id: &str, edit: PlaylistEdit) -> Result<bool, Fault> {
+        let Some(Entry::Playlist(list)) = self.entry(id).await? else {
+            return Err(hidden().into());
+        };
+        let mut changed = false;
+        let mut members = list.tracks;
+        if edit.clear || !edit.remove.is_empty() || !edit.add.is_empty() {
+            // Rules pick the songs of a smart playlist.
+            if list.rules.is_some() {
+                return Err(invalid().into());
+            }
+            let add: Vec<_> = edit.add.into_iter().map(Reference::canonical).collect();
+            let refs = add.iter().chain(&members);
+            let media = Media::load(self.conn, self.user, refs, true, false).await?;
+            let visible = visible_members(&members, Role::Song, &media);
+            let mut songs = visible.clone();
+            songs.retain(|song| !edit.clear && !edit.remove.contains(song));
+            let mut new = resolved(&add, &media, Role::Song)?;
+            new.retain(|song| !songs.contains(song));
+            songs.append(&mut new);
+            check_growth(visible.len(), songs.len())?;
+            changed = songs != visible;
+            members = keep_hidden(members, songs, Role::Song, &media);
+        }
+        let name = match edit.name {
+            Some(name) if name.trim() != list.name => {
+                changed = true;
+                self.name(id, Some(&name)).await?
+            }
+            _ => list.name,
+        };
+        if changed {
+            let entry = collection_entry(self.section, name, members, list.rules);
+            changed = self.save(id, entry).await?;
+        }
+        if edit.description.is_some() {
+            changed |= self.describe(id, edit.description.as_deref(), None).await?;
+        }
+        Ok(changed)
     }
 
     async fn describe(

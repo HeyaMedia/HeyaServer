@@ -346,6 +346,9 @@ impl From<ApiError> for Refusal {
                 Self::Forbidden("The file is above the music quality of this account.")
             }
             (_, "download_not_allowed") => Self::Forbidden("This account cannot download."),
+            (_, "name_taken") => Self::Invalid("Another playlist has this name."),
+            (_, "invalid_name") => Self::Invalid("Heya does not take this name."),
+            (StatusCode::CONFLICT, _) => Self::Invalid("Something else changed it. Try again."),
             (StatusCode::UNAUTHORIZED, _) => Self::SignedOut,
             (StatusCode::FORBIDDEN, _) => Self::Forbidden("This account cannot do that."),
             (StatusCode::NOT_FOUND, _) => Self::Missing,

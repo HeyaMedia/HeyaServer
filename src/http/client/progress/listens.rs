@@ -87,6 +87,33 @@ pub(in crate::http::client) async fn save(
     Ok(Json(ListenResults { results }))
 }
 
+/// A whole play of a song that a player of another API reports. The same ID
+/// counts once. The text says why it was refused.
+pub(in crate::http::client) async fn played(
+    pool: &PgPool,
+    session: &Session,
+    id: Uuid,
+    (item_id, file_id): (Uuid, Uuid),
+    started_at: DateTime<Utc>,
+    length_ms: i64,
+) -> Result<Result<(), &'static str>, ApiError> {
+    let listen = Listen {
+        id,
+        item_id,
+        file_id,
+        started_at,
+        observed_at: started_at + TimeDelta::milliseconds(length_ms),
+        position_ms: length_ms,
+        listened_ms: length_ms,
+        finished: true,
+    };
+    match report(pool, session, &listen).await {
+        Ok(()) => Ok(Ok(())),
+        Err(Refused::Code(code)) => Ok(Err(code)),
+        Err(Refused::Failed(error)) => Err(error),
+    }
+}
+
 /// The length of the file, when it holds this song and the account can open it.
 async fn length(
     tx: &mut PgConnection,

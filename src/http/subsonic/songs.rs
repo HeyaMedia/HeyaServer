@@ -97,6 +97,24 @@ async fn performers(
     Ok(found)
 }
 
+/// When the account loved each of these.
+async fn loved(
+    pool: &PgPool,
+    caller: &Caller,
+    ids: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, crate::Timestamp>> {
+    let rows: Vec<(Uuid, crate::Timestamp)> = sqlx::query_as(
+        "SELECT i.entity_id,coalesce(uuid_extract_timestamp(i.id),l.updated_at)
+         FROM lists l JOIN list_items i ON i.list_id=l.id
+         WHERE l.account_id=$1 AND l.type='loved' AND i.entity_id=ANY($2)",
+    )
+    .bind(caller.rights.account)
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 impl Node {
     fn genres(self, genres: &[String]) -> Self {
         let entry = |name: &String| Node::new().set("name", name.as_str());
@@ -140,15 +158,20 @@ pub(super) async fn songs(pool: &PgPool, caller: &Caller, ids: &[Uuid]) -> sqlx:
     .bind(&caller.rights.libraries)
     .bind(caller.rights.account)
     .fetch_all(pool);
-    let (rows, mut details, performers) =
-        tokio::try_join!(rows, details(pool, ids), performers(pool, caller, ids))?;
+    let (rows, mut details, performers, loved) = tokio::try_join!(
+        rows,
+        details(pool, ids),
+        performers(pool, caller, ids),
+        loved(pool, caller, ids)
+    )?;
     Ok(rows
         .into_iter()
         .map(|song| {
             let details = details.remove(&song.id).unwrap_or_default();
             let own = [(song.artist_id, song.artist.clone())];
             let artists = performers.get(&song.id).map_or(&own[..], Vec::as_slice);
-            song.node(&details, artists, &own)
+            let starred = loved.get(&song.id).copied();
+            song.node(&details, artists, &own).maybe("starred", starred)
         })
         .collect())
 }
@@ -285,13 +308,15 @@ pub(super) async fn albums(
     .bind(&caller.rights.libraries)
     .bind(caller.rights.account)
     .fetch_all(pool);
-    let (rows, details) = tokio::try_join!(rows, details(pool, ids))?;
+    let (rows, details, loved) =
+        tokio::try_join!(rows, details(pool, ids), loved(pool, caller, ids))?;
     let none = Details::default();
     Ok(rows
         .into_iter()
         .map(|album| {
             let details = details.get(&album.id).unwrap_or(&none);
-            album.node(details, tagged)
+            let starred = loved.get(&album.id).copied();
+            album.node(details, tagged).maybe("starred", starred)
         })
         .collect())
 }
@@ -338,12 +363,17 @@ pub(super) struct Artist {
     pub(super) name: String,
     pub(super) sort_title: String,
     pub(super) albums: i64,
+    #[sqlx(default)]
+    pub(super) starred: Option<crate::Timestamp>,
 }
 
 impl Artist {
     /// Apps that browse folders know only the ID and the name.
     pub(super) fn node(self, tagged: bool) -> Node {
-        let node = Node::new().set("id", self.id).set("name", self.name);
+        let node = Node::new()
+            .set("id", self.id)
+            .set("name", self.name)
+            .maybe("starred", self.starred);
         if !tagged {
             return node;
         }
@@ -375,13 +405,17 @@ pub(super) async fn artists(
     sqlx::query_as(
         "SELECT e.id,e.display_title AS name,e.sort_title,
             (SELECT count(*) FROM entities b
-             WHERE b.parent_id=e.id AND b.kind='album' AND b.available) AS albums
+             WHERE b.parent_id=e.id AND b.kind='album' AND b.available) AS albums,
+            (SELECT coalesce(uuid_extract_timestamp(i.id),s.updated_at)
+             FROM list_items i JOIN lists s ON s.id=i.list_id
+             WHERE i.entity_id=e.id AND s.account_id=$3 AND s.type='loved' LIMIT 1) AS starred
          FROM unnest($1::uuid[]) WITH ORDINALITY w(id,place) JOIN entities e ON e.id=w.id
          JOIN libraries l ON l.id=e.library_id AND l.kind::text='music'
          WHERE e.kind='artist' AND e.available AND e.library_id=ANY($2) ORDER BY w.place",
     )
     .bind(ids)
     .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
     .fetch_all(pool)
     .await
 }
@@ -396,6 +430,7 @@ mod tests {
             name: String::new(),
             sort_title: sort_title.into(),
             albums: 0,
+            starred: None,
         }
     }
 

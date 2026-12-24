@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import pathlib
+import time
 import urllib.parse
 import xml.etree.ElementTree as xml
 
@@ -113,7 +114,7 @@ def flat(value):
     return [(str(value),)]
 
 
-def call(name, sign_in, code=None, status=200, **query):
+def call(name, sign_in, /, code=None, status=200, **query):
     """The JSON answer, after a comparison with the XML one."""
     query = "&".join(filter(None, [sign_in, urllib.parse.urlencode(query, doseq=True)]))
     got, data, headers = ask(f"/rest/{name}?{query}&f=json")
@@ -130,6 +131,15 @@ def call(name, sign_in, code=None, status=200, **query):
         expect(f"root of {name}", tree.tag, f"{SPACE}subsonic-response")
         expect(f"XML of {name}", flat(names(tree)), flat(answer))
     return answer
+
+
+def once(name, /, **query):
+    """A call that changes something, so there is no second one for the XML."""
+    query = urllib.parse.urlencode(query, doseq=True)
+    answer = json.loads(ask(f"/rest/{name}?{ME}&{query}&f=json")[1])
+    expect(f"result of {name}", answer["subsonic-response"]["status"], "ok")
+    compare(name, answer)
+    return answer["subsonic-response"]
 
 
 def salted(password, user=USER, salt="c19b2d"):
@@ -261,7 +271,7 @@ status, cover, headers = ask(f"/rest/getCoverArt?{ME}&id={album['id']}&size=100"
 if headers["Content-Type"].startswith("image/"):
     expect("a cover", headers["Content-Type"] in ("image/jpeg", "image/png"), True)
 else:
-    print("no cover in these samples")
+    print("NOT CHECKED: no cover in these samples")
     expect("no cover", b'code="70"' in cover, True)
 for name in ("getSong", "getAlbum", "getArtist", "getMusicDirectory"):
     for wrong in ("0", "x", "00000000-0000-0000-0000-000000000000"):
@@ -279,6 +289,113 @@ def refused(name, code):
     data = ask(f"/rest/{name}?{ME}&id={songs[0]['id']}")[1]
     expect(f"{name} is refused", f'code="{code}"'.encode() in data[:400], True)
 
+
+# What the account loves. Apps that browse folders send every ID as `id`.
+def loved(name="getStarred2"):
+    got = call(name, ME)["starred2" if name.endswith("2") else "starred"]
+    return tuple([entry["id"] for entry in got[kind]] for kind in ("artist", "album", "song"))
+
+
+SONG, SECOND = songs[0]["id"], songs[1]["id"]
+expect("nothing loved", loved(), ([], [], []))
+call("star", ME, id=[SONG, SECOND], albumId=album["id"], artistId=artist["id"])
+expect("loved", loved(), ([artist["id"]], [album["id"]], [SECOND, SONG]))
+expect("the same as folders", loved("getStarred"), loved())
+expect("starred in lists", [("starred" in entry) for entry in (
+    call("getSong", ME, id=SONG)["song"], call("getAlbum", ME, id=album["id"])["album"],
+    call("getArtist", ME, id=artist["id"])["artist"], songs[0],
+    next(a for i in call("getArtists", ME)["artists"]["index"] for a in i["artist"] if a["id"] == artist["id"]))],
+    [True, True, True, False, True])
+expect("a list of loved albums", [a["id"] for a in call("getAlbumList2", ME, type="starred")["albumList2"]["album"]], [album["id"]])
+expect("Heya has them too", sorted(sql(BOX, "SELECT e.kind FROM lists l JOIN list_items i ON i.list_id=l.id JOIN entities e ON e.id=i.entity_id WHERE l.type='loved'").split()),
+       ["album", "artist", "track", "track"])
+call("star", ME, id=SONG)
+expect("loved once", loved()[2], [SECOND, SONG])
+call("unstar", ME, code=70, id=[SONG, "00000000-0000-0000-0000-000000000000"])
+expect("nothing changes for a wrong ID", loved()[2], [SECOND, SONG])
+call("unstar", ME, id=[album["id"], artist["id"], SECOND])
+expect("no longer loved", loved(), ([], [], [SONG]))
+call("star", ME, code=10)
+if film:
+    call("star", ME, code=70, id=film)
+
+# Playlists.
+made_list = once("createPlaylist", name="Mix & more", songId=[SECOND, SONG, SECOND])["playlist"]
+twin = [p for p in call("getPlaylists", ME)["playlists"]["playlist"] if p["id"] != made_list["id"]]
+LIST = made_list["id"]
+
+
+def entries():
+    return [song["id"] for song in call("getPlaylist", ME, id=LIST)["playlist"]["entry"]]
+
+
+expect("a playlist", (made_list["name"], made_list["owner"], made_list["public"], made_list["songCount"], entries()),
+       ("Mix & more", USER, False, 2, [SECOND, SONG]))
+expect("in the list", ([(p["id"], p["songCount"], p["coverArt"]) for p in call("getPlaylists", ME)["playlists"]["playlist"]], twin),
+       ([(LIST, 2, album["id"])], []))
+expect("the length", made_list["duration"], round(sum(int(ms) for ms in sql(BOX, f"SELECT duration_ms FROM entities WHERE id IN ('{SONG}','{SECOND}')").split()) / 1000))
+once("updatePlaylist", playlistId=LIST, name="Later", comment="a <b>", songIndexToRemove=0)
+got = call("getPlaylist", ME, id=LIST)["playlist"]
+expect("another name", (got["name"], got["comment"], [e["id"] for e in got["entry"]]), ("Later", "a <b>", [SONG]))
+once("updatePlaylist", playlistId=LIST, songIdToAdd=SECOND, comment="")
+got = call("getPlaylist", ME, id=LIST)["playlist"]
+expect("one more song", ("comment" in got, [e["id"] for e in got["entry"]]), (False, [SONG, SECOND]))
+once("updatePlaylist", playlistId=LIST, songIndexToRemove=0, songIdToAdd=SONG)
+expect("a song taken out and put last", entries(), [SECOND, SONG])
+once("createPlaylist", playlistId=LIST, songId=[SONG, SECOND])
+expect("another order", entries(), [SONG, SECOND])
+once("createPlaylist", playlistId=LIST, name="Later still")
+expect("a new name keeps the songs", entries(), [SONG, SECOND])
+call("updatePlaylist", ME, code=70, playlistId=LIST, songIndexToRemove=2)
+call("updatePlaylist", ME, code=70, playlistId=LIST, songIdToAdd="00000000-0000-0000-0000-000000000000")
+call("updatePlaylist", ME, code=50, playlistId=LIST, public="true")
+call("updatePlaylist", ME, code=0, playlistId=LIST, songIndexToRemove="x")
+call("createPlaylist", ME, code=0, name="LATER STILL")
+call("createPlaylist", ME, code=10)
+call("createPlaylist", ME, code=0, name="Long", songId=[SONG] * 501)
+expect("a refused change changes nothing", entries(), [SONG, SECOND])
+call("getPlaylists", ME, code=50, username="other")
+sql(BOX, "INSERT INTO lists (account_id,type,name,rules) SELECT id,'playlist','Newest','{\"rules\":[],\"sort\":\"added\"}' "
+         f"FROM accounts WHERE username='{USER}'")
+smart = next(p for p in call("getPlaylists", ME)["playlists"]["playlist"] if p["name"] == "Newest")
+expect("rules pick songs", (smart["readonly"], smart["songCount"], len(call("getPlaylist", ME, id=smart["id"])["playlist"]["entry"])),
+       (True, min(total, 500), min(total, 500)))
+call("updatePlaylist", ME, code=50, playlistId=smart["id"], songIdToAdd=SONG)
+sql(BOX, "INSERT INTO accounts(id,username,password_hash) SELECT gen_random_uuid(),'other',password_hash FROM accounts LIMIT 1")
+sql(BOX, "INSERT INTO library_access(account_id,library_id) SELECT a.id,l.id FROM accounts a,libraries l WHERE a.username='other'")
+stranger = heya("/v1/sessions", {"username": "other", "password": PASSWORD})[1]["token"]
+OTHER = salted(heya("/v1/account/app-passwords", {"name": "x"}, token=stranger)[1]["password"], "other")
+expect("nobody else sees them", call("getPlaylists", OTHER)["playlists"]["playlist"], [])
+for name, key in (("getPlaylist", "id"), ("deletePlaylist", "id"), ("updatePlaylist", "playlistId"), ("createPlaylist", "playlistId")):
+    call(name, OTHER, code=70, **{key: LIST})
+once("deletePlaylist", id=LIST)
+call("getPlaylist", ME, code=70, id=LIST)
+call("deletePlaylist", ME, code=70, id=LIST)
+
+# Plays.
+def plays():
+    return call("getSong", ME, id=SONG)["song"]["playCount"]
+
+
+now = int(time.time() * 1000)
+once("scrobble", id=SONG, submission="false")
+expect("what plays now is no play", plays(), 0)
+for _ in range(3):
+    once("scrobble", id=SONG, time=now - 3_600_000, submission="true")
+expect("a play sent again counts once", plays(), 1)
+once("scrobble", id=[SONG, SECOND], time=[now - 1_800_000, now])
+expect("two plays at once", (plays(), "played" in call("getSong", ME, id=SONG)["song"]), (2, True))
+once("scrobble", id=SONG)
+expect("a play without a time", plays(), 3)
+expect("they are in the history", sql(BOX, f"SELECT count(*) FROM play_events WHERE entity_id='{SONG}' AND completed AND device_name IS NOT NULL"), "3")
+for kind in ("frequent", "recent"):
+    expect(f"albums by {kind}", [a["id"] for a in call("getAlbumList2", ME, type=kind)["albumList2"]["album"]], [album["id"]])
+call("scrobble", ME, code=0, id=SONG, time=now - 40 * 86_400_000)
+call("scrobble", ME, code=0, id=SONG, time="yesterday")
+call("scrobble", ME, code=0, id=[SONG, SECOND], time=now)
+call("scrobble", ME, code=70, id=album["id"])
+call("scrobble", ME, code=10)
+expect("a refused play does not count", plays(), 3)
 
 # Rights, as they change.
 sql(BOX, "UPDATE accounts SET may_download=false")
@@ -316,7 +433,7 @@ call("ping", ME)
 sql(BOX, "UPDATE accounts SET disabled=true")
 call("ping", ME, code=40)
 sql(BOX, "UPDATE accounts SET disabled=false")
-sql(BOX, f"UPDATE app_passwords SET sealed=(SELECT sealed FROM app_passwords WHERE session_id<>'{made['id']}') WHERE session_id='{made['id']}'")
+sql(BOX, f"UPDATE app_passwords SET sealed=(SELECT sealed FROM app_passwords WHERE session_id<>'{made['id']}' LIMIT 1) WHERE session_id='{made['id']}'")
 call("ping", ME, code=40)
 call("ping", plain(SECRET))
 expect("revoked", heya(f"/v1/sessions/{made['id']}", method="DELETE", token=token)[0], 204)
@@ -324,7 +441,7 @@ expect("the password is gone", sql(BOX, f"SELECT count(*) FROM app_passwords WHE
 call("ping", plain(SECRET), code=40)
 call("ping", f"apiKey={SECRET}", code=44)
 call("ping", second)
-expect("audited", sql(BOX, "SELECT count(*) FROM audit_log WHERE action='app_password.created'"), "2")
+expect("audited", sql(BOX, "SELECT count(*) FROM audit_log WHERE action='app_password.created'"), "3")
 sql(BOX, "ALTER TABLE entities RENAME TO broken")
 call("search3", second, code=0, status=503, query="secretquery")
 sql(BOX, "ALTER TABLE broken RENAME TO entities")

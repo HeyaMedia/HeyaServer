@@ -64,6 +64,19 @@ impl Params {
         Uuid::parse_str(self.need(name)?).map_err(|_| Refusal::Missing)
     }
 
+    /// Every ID with this name.
+    pub(super) fn ids(&self, name: &str) -> Answer<Vec<Uuid>> {
+        self.all(name)
+            .filter(|value| !value.is_empty())
+            .map(|value| Uuid::parse_str(value).map_err(|_| Refusal::Missing))
+            .collect()
+    }
+
+    pub(super) fn flag(&self, name: &str, usual: bool) -> bool {
+        self.get(name)
+            .map_or(usual, |value| value.eq_ignore_ascii_case("true"))
+    }
+
     /// A number within these bounds, or `usual` when there is none.
     pub(super) fn number(&self, name: &str, usual: i64, most: i64) -> Answer<i64> {
         match self.get(name) {

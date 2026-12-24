@@ -89,6 +89,36 @@ fn line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
+/// The songs that the rules of a smart playlist pick now.
+pub(in crate::http::client) async fn smart_songs(
+    session: &Session,
+    pool: &PgPool,
+    libs: &[Uuid],
+    id: String,
+) -> Result<Vec<Uuid>, ApiError> {
+    let mut f = Browse {
+        view: View::Smart,
+        list: Some(id),
+        limit: Some(100),
+        age: session.rights.age,
+        ..Browse::default()
+    };
+    f.copies = copies::Copies::load(pool, libs, &f).await?;
+    let mut tracks = Vec::new();
+    loop {
+        let mut page = Page::default();
+        page.smart_page(pool, session.user, libs, &f).await?;
+        tracks.extend(page.shelves.remove("results").unwrap_or_default());
+        match page.next_offset {
+            Some(next) if tracks.len() < MAX_ENTRIES => f.offset = next,
+            _ => {
+                tracks.truncate(MAX_ENTRIES);
+                return Ok(tracks);
+            }
+        }
+    }
+}
+
 async fn export(
     session: Session,
     State(pool): State<PgPool>,
@@ -107,24 +137,7 @@ async fn export(
     .ok_or_else(hidden)?;
     let libs = granted(&pool, user).await?;
     let tracks: Vec<Uuid> = if smart {
-        let mut f = Browse {
-            view: View::Smart,
-            list: Some(id),
-            limit: Some(100),
-            age: session.rights.age,
-            ..Browse::default()
-        };
-        f.copies = copies::Copies::load(&pool, &libs, &f).await?;
-        let mut tracks = Vec::new();
-        loop {
-            let mut page = Page::default();
-            page.smart_page(&pool, user, &libs, &f).await?;
-            tracks.extend(page.shelves.remove("results").unwrap_or_default());
-            match page.next_offset {
-                Some(next) if tracks.len() < MAX_ENTRIES => f.offset = next,
-                _ => break tracks.into_iter().take(MAX_ENTRIES).collect(),
-            }
-        }
+        smart_songs(&session, &pool, &libs, id).await?
     } else {
         sqlx::query_scalar("SELECT entity_id FROM list_items WHERE list_id=$1 ORDER BY position,id")
             .bind(list)

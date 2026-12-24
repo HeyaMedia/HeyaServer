@@ -111,6 +111,7 @@ def build(root):
         ffmpeg("-i", MEDIA / f"audio/{tone}.{kind}", "-map", "0:a", "-c", "copy",
                "-metadata", f"track={number}", "-metadata", "album_artist=Heya Test Tones",
                "-metadata", "date=2020", album / f"{number:02} {tone}.{kind}")
+    ffmpeg("-f", "lavfi", "-i", "testsrc=size=600x600:rate=1", "-frames:v", "1", album / "cover.jpg")
 
     for path in text:
         path.unlink()

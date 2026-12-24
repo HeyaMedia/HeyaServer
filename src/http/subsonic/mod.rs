@@ -6,9 +6,11 @@
 
 mod answer;
 mod lists;
+mod marks;
 mod media;
 mod params;
 pub(super) mod password;
+mod playlists;
 mod server;
 mod session;
 mod songs;
@@ -36,8 +38,6 @@ pub(super) const SWITCH: Switch = Switch {
     missing: &[
         // The smaller copy of a song, for an account with a limit on music.
         "smaller_copies",
-        // Playlists, favorites and plays, which every app offers.
-        "playlists_and_marks",
         // One real app that has played from this server.
         "real_app",
     ],
@@ -142,6 +142,16 @@ async fn answer(
         "getSongsByGenre" => lists::songs_by_genre(pool, &caller, params).await?,
         "search3" => lists::search(pool, &caller, params, true).await?,
         "search2" => lists::search(pool, &caller, params, false).await?,
+        "getStarred2" => marks::starred(pool, &caller, params, true).await?,
+        "getStarred" => marks::starred(pool, &caller, params, false).await?,
+        "star" => marks::star(pool, &caller, params, true).await?,
+        "unstar" => marks::star(pool, &caller, params, false).await?,
+        "scrobble" => marks::scrobble(pool, &caller, params).await?,
+        "getPlaylists" => playlists::all(pool, &caller, params).await?,
+        "getPlaylist" => playlists::one(pool, &caller, params).await?,
+        "createPlaylist" => playlists::create(pool, &caller, params).await?,
+        "updatePlaylist" => playlists::update(pool, &caller, params).await?,
+        "deletePlaylist" => playlists::delete(pool, &caller, params).await?,
         _ => return Err(Refusal::Unsupported),
     };
     Ok(form.write(node))

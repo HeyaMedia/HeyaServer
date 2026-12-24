@@ -55,7 +55,7 @@ pub(super) async fn libraries(
     Ok(all)
 }
 
-async fn chosen(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Vec<Uuid>> {
+pub(super) async fn chosen(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Vec<Uuid>> {
     let all = libraries(pool, caller, Some(params)).await?;
     Ok(all.into_iter().map(|library| library.id).collect())
 }
@@ -72,14 +72,25 @@ pub(super) async fn folders(pool: &PgPool, caller: &Caller) -> Answer<Node> {
 }
 
 /// The artists that have albums, by letter.
-async fn index(pool: &PgPool, libraries: &[Uuid], tagged: bool) -> sqlx::Result<Vec<Node>> {
+async fn index(
+    pool: &PgPool,
+    caller: &Caller,
+    libraries: &[Uuid],
+    tagged: bool,
+) -> sqlx::Result<Vec<Node>> {
     let artists: Vec<Artist> = sqlx::query_as(
-        "SELECT a.id,a.display_title AS name,a.sort_title,x.albums
+        "SELECT a.id,a.display_title AS name,a.sort_title,x.albums,
+            coalesce(uuid_extract_timestamp(s.id),s.updated_at) AS starred
          FROM (SELECT parent_id,count(*) AS albums FROM entities
                WHERE library_id=ANY($1) AND kind='album' AND available GROUP BY parent_id) x
-         JOIN entities a ON a.id=x.parent_id AND a.available ORDER BY a.sort_title,a.id",
+         JOIN entities a ON a.id=x.parent_id AND a.available
+         LEFT JOIN (SELECT i.entity_id,i.id,l.updated_at FROM lists l
+                    JOIN list_items i ON i.list_id=l.id
+                    WHERE l.account_id=$2 AND l.type='loved') s ON s.entity_id=a.id
+         ORDER BY a.sort_title,a.id",
     )
     .bind(libraries)
+    .bind(caller.rights.account)
     .fetch_all(pool)
     .await?;
     let mut letters: BTreeMap<String, Vec<Node>> = BTreeMap::new();
@@ -97,7 +108,7 @@ async fn index(pool: &PgPool, libraries: &[Uuid], tagged: bool) -> sqlx::Result<
 
 pub(super) async fn artists(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
     let libraries = chosen(pool, caller, params).await?;
-    let index = index(pool, &libraries, true).await?;
+    let index = index(pool, caller, &libraries, true).await?;
     // Heya sorts "The Band" under T, so no article is left out.
     let content = Node::new().set("ignoredArticles", "").many("index", index);
     Ok(Node::new().one("artists", content))
@@ -119,7 +130,7 @@ pub(super) async fn indexes(pool: &PgPool, caller: &Caller, params: &Params) -> 
     let index = if known > 0 && known >= changed {
         Vec::new()
     } else {
-        index(pool, &libraries, false).await?
+        index(pool, caller, &libraries, false).await?
     };
     let content = Node::new()
         .set("lastModified", changed)
