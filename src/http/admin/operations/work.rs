@@ -145,10 +145,13 @@ async fn work(_: Admin, State(pool): State<PgPool>) -> Result<Json<Work>> {
     .fetch_all(&pool);
     let matching = sqlx::query_as::<_, Matching>(
         "SELECT
-            (SELECT count(*) FROM entity_metadata WHERE match_state IN ('queued','pending')) pending,
+            (SELECT count(*) FROM entity_metadata m WHERE match_state IN ('queued','pending')
+                AND (SELECT e.available FROM entities e WHERE e.id=m.entity_id)) pending,
             (SELECT count(*) FROM entity_metadata WHERE match_state='failed') failed,
             (SELECT max(last_sync_at) FROM metadata_sync) last_sync_at,
-            (SELECT min(next_retry_at) FROM entity_metadata) next_poll",
+            (SELECT next_retry_at FROM entity_metadata m
+                WHERE next_retry_at IS NOT NULL AND (SELECT e.available FROM entities e WHERE e.id=m.entity_id)
+                ORDER BY next_retry_at LIMIT 1) next_poll",
     )
     .fetch_one(&pool);
     // Found through the index on the state; the list below compares it as text.

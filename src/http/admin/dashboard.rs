@@ -134,11 +134,21 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
     .fetch_one(&pool)
     .await?;
     let synchronization = sqlx::query_as::<_, Synchronization>(
-        "WITH states AS (SELECT match_state,count(*) AS n FROM entity_metadata GROUP BY match_state)
+        // A title without files keeps its place, but nobody asks for it.
+        "WITH states AS (
+            SELECT match_state,count(*) AS n FROM entity_metadata
+            WHERE match_state NOT IN ('queued','pending') GROUP BY match_state
+            UNION ALL
+            SELECT m.match_state,count(*) FROM entity_metadata m
+            WHERE m.match_state IN ('queued','pending')
+              AND (SELECT e.available FROM entities e WHERE e.id=m.entity_id)
+            GROUP BY m.match_state)
          SELECT max(last_sync_at) IS NOT NULL AS connected_before,
                 coalesce(max(cursor) FILTER (WHERE feed_key='completed'),0) AS completed_cursor,
                 coalesce(max(cursor) FILTER (WHERE feed_key='catalog'),0) AS catalog_cursor,
-                (SELECT min(next_retry_at) FROM entity_metadata) AS next_poll,
+                (SELECT next_retry_at FROM entity_metadata m
+                 WHERE next_retry_at IS NOT NULL AND (SELECT e.available FROM entities e WHERE e.id=m.entity_id)
+                 ORDER BY next_retry_at LIMIT 1) AS next_poll,
                 max(last_sync_at) AS last_sync_at,
                 (SELECT max(refreshed_at) FROM entity_metadata) AS last_activity_at,
                 (SELECT max(finished_at) FROM task_runs

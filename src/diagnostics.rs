@@ -90,7 +90,8 @@ pub async fn report(pool: &PgPool) -> sqlx::Result<SupportReport> {
             AND finished_at>=now()-interval '1 day') scan_errors_24h,
         (SELECT count(*) FROM task_runs WHERE task='playback' AND outcome='failed'
             AND finished_at>=now()-interval '1 day') playback_errors,
-        (SELECT count(*) FROM entity_metadata WHERE match_state IN ('queued','pending')) pending_snapshots,
+        (SELECT count(*) FROM entity_metadata m WHERE match_state IN ('queued','pending')
+            AND (SELECT e.available FROM entities e WHERE e.id=m.entity_id)) pending_snapshots,
         (SELECT count(*) FROM entity_metadata WHERE match_state='failed') failed_snapshots,
         (SELECT count(*) FROM sonic_analysis WHERE model_version=$1 AND embedding IS NOT NULL) sonic_profiles,
         (SELECT count(*) FROM river_job WHERE kind='sonic_analysis' AND state='discarded') sonic_errors,
