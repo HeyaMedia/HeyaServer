@@ -74,7 +74,7 @@ async fn window(input: &MediaInput, start: i64, len: i64) -> Result<Vec<i32>> {
 }
 
 /// Run ffmpeg and keep the end of what it reports, so that a failure says why.
-async fn decode(mut ffmpeg: Command, input: &OsStr) -> Result<Vec<u8>> {
+pub(super) async fn decode(mut ffmpeg: Command, input: &OsStr) -> Result<Vec<u8>> {
     let mut child = ffmpeg
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -107,7 +107,7 @@ async fn decode(mut ffmpeg: Command, input: &OsStr) -> Result<Vec<u8>> {
         child.wait().await
     })
     .await
-    .context("audio decoding timed out")??;
+    .context("decoding timed out")??;
     // The input can be an address that grants access to the file.
     let report = String::from_utf8_lossy(&report).replace(&*input.to_string_lossy(), "<input>");
     ensure!(status.success(), "ffmpeg {status}: {}", report.trim());

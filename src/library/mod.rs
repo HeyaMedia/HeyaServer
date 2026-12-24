@@ -249,8 +249,13 @@ pub enum Command {
         #[command(flatten)]
         options: crate::jobs::media::Options,
     },
-    /// Queue local opening and credit detection for one TV or anime library.
-    Markers { name: String },
+    /// Queue local opening and credit detection for one TV, anime or movie library.
+    Markers {
+        name: String,
+        /// Read one movie file now instead of queueing the library.
+        #[arg(long)]
+        file: Option<Uuid>,
+    },
     /// Show grouped local items and their IDs.
     Items {
         name: String,
@@ -493,12 +498,17 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             let library = get(pool, &name).await?;
             crate::jobs::media::command(pool, library.id, options).await
         }
-        Command::Markers { name } => {
+        Command::Markers { name, file } => {
             let library = get(pool, &name).await?;
             ensure!(
-                matches!(library.kind, Kind::Tv | Kind::Anime),
-                "expected TV or anime"
+                matches!(library.kind, Kind::Tv | Kind::Anime | Kind::Movies),
+                "expected TV, anime or movies"
             );
+            if let Some(file) = file {
+                ensure!(library.kind == Kind::Movies, "expected movies");
+                let found = markers::movie::file(pool, file).await?;
+                return crate::cli::json(&serde_json::json!({ "credits_ms": found }));
+            }
             let mut tx = pool.begin().await?;
             let job_id = markers::queue(pool, &mut tx, library.id).await?;
             tx.commit().await?;

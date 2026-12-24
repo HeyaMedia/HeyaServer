@@ -4,6 +4,7 @@
 mod audio;
 pub(crate) mod auto;
 mod cache;
+pub(crate) mod movie;
 pub(crate) mod online;
 mod segments;
 
@@ -29,7 +30,7 @@ pub struct Marker {
     pub kind: String,
     pub start_ms: i64,
     pub end_ms: i64,
-    #[schemars(extend("enum"=["chapter","chromaprint","online"]))]
+    #[schemars(extend("enum"=["chapter","chromaprint","online","blackframe"]))]
     pub origin: String,
 }
 
@@ -120,6 +121,8 @@ pub async fn for_file(pool: &PgPool, file: Uuid, probe: &Value) -> sqlx::Result<
     stored.extend(online::read(pool, file).await?);
     // Previews first: credits that run to the end stop where one starts.
     stored.sort_by_key(|marker| marker.kind != "preview");
+    // A guess from the picture yields to every other source.
+    stored.extend(segments::guessed(pool, file).await?);
     for mut marker in stored {
         // Stored credits often run to the end, across a preview chapter.
         if marker.kind == "credits"
@@ -253,6 +256,19 @@ impl Run {
         Ok(())
     }
 
+    async fn detected(&self, pool: &PgPool, count: i64) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE task_runs SET detected_count = detected_count + $3
+             WHERE job_key = $1 AND started_at = $2 AND finished_at IS NULL",
+        )
+        .bind(self.job)
+        .bind(self.started_at)
+        .bind(count)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     async fn finish(&self, pool: &PgPool, outcome: &str) -> sqlx::Result<()> {
         sqlx::query(
             "UPDATE task_runs SET finished_at = greatest(clock_timestamp(), started_at),
@@ -354,6 +370,13 @@ async fn season(pool: &PgPool, season: Uuid, run: &Run) -> Result<i32> {
 }
 
 async fn detect(pool: &PgPool, library_id: Uuid, only: Option<Uuid>, run: &Run) -> Result<()> {
+    let movies: bool = sqlx::query_scalar("SELECT kind = 'movies' FROM libraries WHERE id = $1")
+        .bind(library_id)
+        .fetch_one(pool)
+        .await?;
+    if movies {
+        return movie::library(pool, library_id, run).await;
+    }
     let seasons: Vec<(Uuid, String, Option<i32>)> = sqlx::query_as(
         "SELECT season.id, coalesce(series.title, season.title), number.season_number
          FROM entities season JOIN libraries library ON library.id = season.library_id

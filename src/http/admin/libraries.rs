@@ -952,7 +952,8 @@ async fn markers(
 ) -> Result<(StatusCode, Json<Queued>)> {
     let mut tx = pool.begin().await?;
     let eligible: bool = sqlx::query_scalar(
-        "SELECT kind IN ('tv','anime') FROM libraries WHERE id=$1 AND removed_at IS NULL FOR SHARE",
+        "SELECT kind IN ('tv','anime','movies') FROM libraries
+         WHERE id=$1 AND removed_at IS NULL FOR SHARE",
     )
     .bind(id)
     .fetch_one(&mut *tx)
@@ -960,7 +961,7 @@ async fn markers(
     if !eligible {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "episode_library_required",
+            "video_library_required",
         ));
     }
     let job_id = library::markers::queue(&pool, &mut tx, id)

@@ -33,6 +33,34 @@ impl Cache {
         }
     }
 
+    /// The credits of a movie file, in their own slot. The outer value says
+    /// whether the file was read.
+    pub(super) async fn load_credits(&self) -> Option<Option<(i64, i64)>> {
+        let bytes = tokio::fs::read(self.credits_path()).await.ok()?;
+        let (key, values) = bytes.split_at_checked(32)?;
+        if key != self.key || values.len() != 16 {
+            return None;
+        }
+        let start = i64::from_le_bytes(values[..8].try_into().ok()?);
+        let end = i64::from_le_bytes(values[8..].try_into().ok()?);
+        Some((end > start).then_some((start, end)))
+    }
+
+    pub(super) async fn save_credits(&self, found: Option<(i64, i64)>) {
+        let (start, end) = found.unwrap_or((0, 0));
+        let mut bytes = self.key.to_vec();
+        bytes.extend_from_slice(&start.to_le_bytes());
+        bytes.extend_from_slice(&end.to_le_bytes());
+        // Cache I/O is best effort. A broken file is read as absent.
+        let _ = tokio::fs::create_dir_all(&self.root).await;
+        let _ = tokio::fs::write(self.credits_path(), bytes).await;
+    }
+
+    fn credits_path(&self) -> PathBuf {
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        self.root.join(name.replace("fingerprint-", "credits-"))
+    }
+
     pub(super) async fn load(&self, tail_ms: i64) -> Option<Signature> {
         let file = tokio::fs::File::open(&self.path).await.ok()?;
         let mut bytes = Vec::new();

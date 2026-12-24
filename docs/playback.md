@@ -403,7 +403,7 @@ Seek to `end_ms` so viewers can still watch later scenes.
 The server recognizes explicit intro, recap, credit and preview chapters during playback planning and item reads.
 A preview chapter counts only in the second half of the file.
 Credits that only a preview follows are closing credits. Stored credits end where a preview chapter starts.
-Previews come from chapters only. Detection finds intros and credits.
+Previews come from chapters only. Episode detection finds intros and credits.
 The online services supply intros, credits, recaps and previews.
 An online preview also counts only in the second half of the file.
 Use `make cli ARGS='library markers tv'` to compare episode audio in the library named `tv`.
@@ -411,7 +411,16 @@ The `markers` queue processes one library at a time per worker.
 It compares the beginning and end of episodes with up to two nearby episodes in the same season.
 It skips clips shorter than 90 seconds and files containing several episodes.
 Detected matches supplement named chapters.
-The marker origin is `chapter`, `chromaprint` or `online`.
+The marker origin is `chapter`, `chromaprint`, `online` or `blackframe`.
+
+For a movie library the same job reads credits from the picture.
+It looks for the longest nearly black stretch of one minute or more in the last quarter of the file, at most 15 minutes.
+It decodes key frames only.
+It skips files whose chapters name the credits and files with online credits.
+Online credits that arrive later replace the guess.
+Movie libraries are read on request only: `make cli ARGS='library markers movies'`.
+Add `--file <id>` to read one file at once, without the queue.
+Credits over a bright picture are found late or not at all.
 Audio matching is an estimate.
 
 The server can also look markers up at TheIntroDB, SkipMeDB and AniSkip.
