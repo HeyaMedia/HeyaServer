@@ -12,6 +12,7 @@ mod marks;
 mod media;
 mod params;
 mod playback;
+mod profile;
 mod server;
 mod session;
 mod stream;

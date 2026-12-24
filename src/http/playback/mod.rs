@@ -36,6 +36,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+pub(in crate::http) use plan::AppPlayer;
 use plan::{Action, Plan, Profile};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -384,6 +385,37 @@ async fn explain(
         &source(&pool, &session, id).await?,
         &profile,
     )?))
+}
+
+/// How an app of a compatible API gets a file.
+pub(in crate::http) enum AppWay {
+    Original,
+    /// A stream that Heya makes, with segments of MP4 or of MPEG-TS.
+    Stream {
+        mp4: bool,
+    },
+}
+
+fn app_profile(source: &Source, player: &AppPlayer) -> Profile {
+    let extension = source.file.path.rsplit('.').next().unwrap_or("");
+    Profile::of_app(player, &source.probe, extension, &source.limits)
+}
+
+/// Choose the way, within the limits of the account. Opens and starts nothing.
+pub(in crate::http) async fn plan_for_app(
+    pool: &PgPool,
+    session: &Session,
+    file: Uuid,
+    player: &AppPlayer,
+) -> Result<AppWay> {
+    let source = source(pool, session, file).await?;
+    let plan = decision(&source, &app_profile(&source, player))?;
+    Ok(match plan.action {
+        Action::Direct => AppWay::Original,
+        _ => AppWay::Stream {
+            mp4: plan.segmented_mp4(),
+        },
+    })
 }
 
 #[derive(Serialize, JsonSchema)]

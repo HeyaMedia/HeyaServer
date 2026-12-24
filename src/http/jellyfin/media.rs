@@ -19,6 +19,9 @@ use crate::library::inventory::facts;
 pub(super) struct MediaSource {
     #[serde(skip)]
     pub file: Uuid,
+    /// The account may not have the file itself, only a smaller stream of it.
+    #[serde(skip)]
+    pub above_limits: bool,
     /// Signed for the sign-in, because it can open the file.
     pub id: String,
     pub path: String,
@@ -28,17 +31,17 @@ pub(super) struct MediaSource {
     pub run_time_ticks: Option<i64>,
     pub bitrate: Option<i64>,
     pub media_streams: Vec<MediaStream>,
-    default_audio_stream_index: Option<usize>,
-    default_subtitle_stream_index: Option<usize>,
+    pub default_audio_stream_index: Option<usize>,
+    pub default_subtitle_stream_index: Option<usize>,
     #[serde(rename = "ETag")]
     e_tag: String,
     protocol: &'static str,
     #[serde(rename = "Type")]
     kind: &'static str,
     video_type: &'static str,
-    supports_direct_play: bool,
-    supports_direct_stream: bool,
-    supports_transcoding: bool,
+    pub supports_direct_play: bool,
+    pub supports_direct_stream: bool,
+    pub supports_transcoding: bool,
     supports_probing: bool,
     is_remote: bool,
     is_infinite_stream: bool,
@@ -54,17 +57,22 @@ pub(super) struct MediaSource {
     media_attachments: [(); 0],
     formats: [(); 0],
     required_http_headers: HashMap<String, String>,
-    transcoding_sub_protocol: &'static str,
+    pub transcoding_sub_protocol: &'static str,
+    pub transcoding_container: Option<&'static str>,
+    pub transcoding_url: Option<String>,
 }
 
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct MediaStream {
     #[serde(rename = "Type")]
-    kind: &'static str,
+    pub kind: &'static str,
     /// The row of a subtitle that is a file of its own.
     #[serde(skip)]
     pub stored: Option<Uuid>,
+    /// The number that FFprobe gives a track inside the file.
+    #[serde(skip)]
+    pub probed: Option<u32>,
     pub index: usize,
     pub codec: Option<String>,
     language: Option<String>,
@@ -72,35 +80,35 @@ pub(super) struct MediaStream {
     display_title: String,
     time_base: &'static str,
     video_range: &'static str,
-    video_range_type: &'static str,
+    pub video_range_type: &'static str,
     audio_spatial_format: &'static str,
-    profile: Option<String>,
-    level: Option<f64>,
-    width: Option<i64>,
-    height: Option<i64>,
+    pub profile: Option<String>,
+    pub level: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
     aspect_ratio: Option<String>,
-    bit_rate: Option<i64>,
-    bit_depth: Option<i64>,
+    pub bit_rate: Option<i64>,
+    pub bit_depth: Option<i64>,
     pixel_format: Option<String>,
     color_space: Option<String>,
     color_transfer: Option<String>,
     color_primaries: Option<String>,
-    average_frame_rate: Option<f64>,
+    pub average_frame_rate: Option<f64>,
     real_frame_rate: Option<f64>,
     reference_frame_rate: Option<f64>,
-    channels: Option<i64>,
+    pub channels: Option<i64>,
     channel_layout: Option<String>,
-    sample_rate: Option<i64>,
+    pub sample_rate: Option<i64>,
     is_default: bool,
     is_forced: bool,
     is_hearing_impaired: bool,
     is_original: bool,
-    is_interlaced: bool,
-    is_anamorphic: Option<bool>,
+    pub is_interlaced: bool,
+    pub is_anamorphic: Option<bool>,
     #[serde(rename = "IsAVC")]
     is_avc: Option<bool>,
     is_external: bool,
-    is_text_subtitle_stream: bool,
+    pub is_text_subtitle_stream: bool,
     supports_external_stream: bool,
     path: Option<String>,
     pub delivery_method: Option<&'static str>,
@@ -161,8 +169,9 @@ struct External {
     external_path: String,
 }
 
-/// The versions of each title, the best picture first. A file above the
-/// account's limits is left out, because it could not be opened.
+/// The versions of each title, the best picture first. A file above the account's
+/// limits comes last, for the stream that Heya can make of it, and is left out
+/// when the account may not have one.
 pub(super) async fn sources(
     pool: &PgPool,
     caller: &Caller,
@@ -207,20 +216,25 @@ pub(super) async fn sources(
         let Some(facts) = facts.get(&file.id) else {
             continue;
         };
-        if !caller.rights.limits.allows_original(&facts.probe) {
+        let limits = &caller.rights.limits;
+        let above_limits = !limits.allows_original(&facts.probe);
+        if above_limits && !limits.may_convert_video {
             continue;
         }
         let external = external.remove(&file.id).unwrap_or_default();
         let title = file.entity_id;
         let name = address::of(caller.session, file.id)?;
-        found
-            .entry(title)
-            .or_default()
-            .push(source(file, name, &facts.probe, external));
+        let mut source = source(file, name, &facts.probe, external);
+        source.above_limits = above_limits;
+        source.supports_direct_play = !above_limits;
+        source.supports_direct_stream = !above_limits;
+        source.supports_transcoding = limits.may_convert_video;
+        found.entry(title).or_default().push(source);
     }
     for sources in found.values_mut() {
         sources.sort_by_key(|source| {
-            std::cmp::Reverse(source.size().map(|(width, height)| width * height))
+            let size = source.size().map(|(width, height)| width * height);
+            (source.above_limits, std::cmp::Reverse(size))
         });
     }
     Ok(found)
@@ -290,7 +304,8 @@ fn pick(files: &[Uuid], title: Uuid, named: Option<Uuid>) -> Answer<Option<Uuid>
 /// The file that a player gets when it names none.
 pub(super) async fn best(pool: &PgPool, caller: &Caller, title: Uuid) -> Answer<Uuid> {
     let found = sources(pool, caller, &[title]).await?;
-    let first = found.get(&title).and_then(|sources| sources.first());
+    let mut sources = found.get(&title).into_iter().flatten();
+    let first = sources.find(|source| !source.above_limits);
     Ok(first.ok_or(Refusal::Missing)?.file)
 }
 
@@ -354,10 +369,6 @@ fn source(file: FileRow, signed: Uuid, probe: &Value, external: Vec<External>) -
         protocol: "File",
         kind: "Default",
         video_type: "VideoFile",
-        supports_direct_play: true,
-        supports_direct_stream: true,
-        // Heya does not convert for these apps yet.
-        supports_transcoding: false,
         supports_probing: true,
         transcoding_sub_protocol: "http",
         ..Default::default()
@@ -408,7 +419,13 @@ fn range(stream: &Value) -> (&'static str, &'static str) {
     let transfer = stream["color_transfer"].as_str().unwrap_or_default();
     let vision = side("dv_profile") || stream.get("dv_profile").is_some();
     let plus = side("hdr10plus") || stream["hdr10plus"] == true;
+    // This one has no picture for other screens, whatever its transfer says.
+    let alone = stream["dv_profile"] == 5
+        || stream["side_data_list"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|data| data["dv_profile"] == 5));
     match (vision, transfer) {
+        _ if alone => ("HDR", "DOVI"),
         (true, "smpte2084") if plus => ("HDR", "DOVIWithHDR10Plus"),
         (true, "smpte2084") => ("HDR", "DOVIWithHDR10"),
         (true, "arib-std-b67") => ("HDR", "DOVIWithHLG"),
@@ -478,6 +495,7 @@ fn embedded(stream: &Value) -> Option<MediaStream> {
     let text_track = kind == "Subtitle" && text_subtitle(codec.as_deref());
     Some(MediaStream {
         kind,
+        probed: stream["index"].as_u64().and_then(|n| u32::try_from(n).ok()),
         display_title: words.join(" - "),
         time_base: "1/1000",
         video_range,
@@ -584,6 +602,10 @@ mod tests {
         assert_eq!(
             of(json!({"color_transfer": "smpte2084", "side_data_list": [{"dv_profile": 8}]})),
             "DOVIWithHDR10"
+        );
+        assert_eq!(
+            of(json!({"color_transfer": "smpte2084", "side_data_list": [{"dv_profile": 5}]})),
+            "DOVI"
         );
     }
 

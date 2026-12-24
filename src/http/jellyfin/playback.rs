@@ -1,6 +1,6 @@
 //! What an app asks before it plays a title.
 
-use axum::{Json, body::Bytes, extract::State};
+use axum::{Json, body::Bytes, extract::State, http::StatusCode};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -11,9 +11,11 @@ use super::{
     lists::{Names, exists, named},
     media::{self, MediaSource},
     params::Params,
+    profile::Wish,
     session::Caller,
     subtitles,
 };
+use crate::http::playback::{self, AppWay};
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -23,8 +25,8 @@ struct PlaybackInfo {
     error_code: Option<&'static str>,
 }
 
-/// The files that the app can open. Heya gives them as they are, so what the
-/// app says about its own abilities changes only the format of subtitles.
+/// The files that the app can open, each as it is or as a stream that Heya makes
+/// for it. Nothing is started: apps ask this without playing.
 pub(super) async fn info(
     caller: Caller,
     State(pool): State<PgPool>,
@@ -45,13 +47,54 @@ pub(super) async fn info(
         sources.retain(|source| source.file == file);
     }
     let profile = Params::nested(&body, "deviceprofile");
+    let play = id(uuid::Uuid::new_v4());
     for source in &mut sources {
         subtitles::place(item, source, &profile);
+        let wish = Wish::read(source, &said, &profile);
+        let player = wish.player(source);
+        let session = caller.heya();
+        match playback::plan_for_app(&pool, &session, source.file, &player).await {
+            Ok(AppWay::Original) => {}
+            Ok(AppWay::Stream { .. }) if !wish.hls => {
+                source.supports_direct_play = false;
+                source.supports_direct_stream = false;
+                source.supports_transcoding = false;
+            }
+            Ok(AppWay::Stream { mp4 }) => {
+                source.supports_direct_play = false;
+                source.supports_direct_stream = false;
+                source.supports_transcoding = true;
+                source.transcoding_sub_protocol = "hls";
+                source.transcoding_container = Some(if mp4 { "mp4" } else { "ts" });
+                source.transcoding_url = Some(format!(
+                    "/Videos/{}/master.m3u8?MediaSourceId={}&PlaySessionId={play}&{}",
+                    id(item),
+                    source.id,
+                    wish.address()
+                ));
+            }
+            Err(error)
+                if error.status() == StatusCode::UNAUTHORIZED
+                    || error.status().is_server_error() =>
+            {
+                return Err(error.into());
+            }
+            // No stream can be made of it. The app may still know the format.
+            Err(_) => {
+                source.supports_direct_play &= wish.direct;
+                source.supports_direct_stream &= wish.direct;
+                source.supports_transcoding = false;
+            }
+        }
+        if wish.audio.is_some() {
+            source.default_audio_stream_index = wish.audio;
+        }
     }
+    sources.retain(|source| source.supports_direct_play || source.supports_transcoding);
     let playable = !sources.is_empty();
     json(&PlaybackInfo {
         media_sources: sources,
-        play_session_id: playable.then(|| id(uuid::Uuid::new_v4())),
+        play_session_id: playable.then_some(play),
         error_code: (!playable).then_some("NoCompatibleStream"),
     })
 }

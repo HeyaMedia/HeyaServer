@@ -123,7 +123,120 @@ fn subtitle_revision<S: serde::Serializer>(stamp: &str, out: S) -> Result<S::Ok,
     out.serialize_str(&hex::encode(crate::account::digest(stamp)))
 }
 
+/// What a player of a compatible API takes of one file. Tracks have the numbers
+/// of FFprobe.
+#[derive(Clone, Debug, Default)]
+pub(in crate::http) struct AppPlayer {
+    /// The file as it is. The rest then counts only for the account's limits.
+    pub direct: bool,
+    /// The picture can stay as it is in a stream.
+    pub copy_video: bool,
+    pub copy_audio: bool,
+    /// Segments of MP4, not only of MPEG-TS.
+    pub mp4: bool,
+    pub hdr: bool,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    pub max_kbps: Option<u32>,
+    pub max_channels: Option<u32>,
+    pub audio: Option<u32>,
+    /// A bitmap subtitle that the app cannot show.
+    pub burn: Option<u32>,
+}
+
 impl Profile {
+    /// The profile of such a player for a file. The largest picture and the
+    /// channels are for what Heya makes. They are no reason to make it.
+    pub(super) fn of_app(
+        player: &AppPlayer,
+        probe: &Value,
+        extension: &str,
+        limits: &Limits,
+    ) -> Self {
+        let mut free = AppPlayer {
+            max_width: None,
+            max_height: None,
+            max_channels: None,
+            ..player.clone()
+        };
+        let profile = Self::for_app(&free, probe);
+        let Ok(plan) = decide(probe, &profile, extension, limits) else {
+            return profile;
+        };
+        if plan.action == Action::Transcode {
+            free.max_width = player.max_width;
+            free.max_height = player.max_height;
+        }
+        if plan.action != Action::Direct && !plan.copy_audio {
+            free.max_channels = player.max_channels;
+        }
+        Self::for_app(&free, probe)
+    }
+
+    fn for_app(player: &AppPlayer, probe: &Value) -> Self {
+        let streams = probe["streams"].as_array().map_or(&[][..], Vec::as_slice);
+        let codec = |kind: &str, index| {
+            let found = select(streams, kind, index).ok().flatten();
+            found.map_or("", |stream| text(&stream["codec_name"]))
+        };
+        let (video, audio) = (codec("video", None), codec("audio", player.audio));
+        let list = |own: &str, copied: bool, made: &str| {
+            let own = Some(own).filter(|own| copied && !own.is_empty() && *own != made);
+            Some(own.into_iter().chain([made]).map(str::to_owned).collect())
+        };
+        let common = Self {
+            video_codecs: list(video, player.direct || player.copy_video, "h264"),
+            audio_codecs: list(audio, player.direct || player.copy_audio, "aac"),
+            audio_stream: player.audio,
+            subtitle_stream: player.burn,
+            ten_bit: Some(true),
+            ..Self::default()
+        };
+        if player.direct {
+            let own = text(&probe["format"]["format_name"]).split(',').next();
+            let native = Self {
+                preset: Preset::Native,
+                ..Self::default()
+            };
+            let known = native.containers().iter().copied().chain(own);
+            return Self {
+                preset: Preset::Native,
+                containers: Some(known.map(str::to_owned).collect()),
+                max_channels: Some(32),
+                hdr: true,
+                dolby_vision: true,
+                ..common
+            };
+        }
+        let modern = player.copy_video && player.mp4 && modern_codec(video);
+        Self {
+            preset: Preset::Portable,
+            // The file as it is does not fit, whatever is in it.
+            containers: Some(Vec::new()),
+            passthrough: Some(
+                Some(audio.to_owned())
+                    .filter(|_| player.copy_audio)
+                    .into_iter()
+                    .collect(),
+            ),
+            // The app has judged the level. Without an entry nothing is copied.
+            video_limits: modern.then(|| {
+                vec![VideoLimit {
+                    codec: video.to_owned(),
+                    max_level: u32::MAX,
+                    bit_depth: 10,
+                }]
+            }),
+            hdr: player.hdr,
+            max_width: player.max_width.map(|n| n.clamp(64, 8192)),
+            max_height: player.max_height.map(|n| n.clamp(64, 8192)),
+            max_kbps: player.max_kbps.map(|n| n.clamp(300, 200_000)),
+            max_channels: Some(player.max_channels.unwrap_or(8).clamp(1, 32)),
+            decoder_failed: !player.copy_video,
+            ..common
+        }
+    }
+
     /// The native music player names one of these bitrates to get a smaller copy
     /// of a song. It reads only seekable files, so the plan never streams it.
     pub(super) fn take_music_quality(&mut self) -> Option<u32> {
@@ -1573,5 +1686,160 @@ mod tests {
         );
         assert_eq!(convert.action, Action::ConvertAudio);
         assert!(!convert.passthrough);
+    }
+
+    fn film(codec: &str, container: &str, audio: &str) -> Value {
+        json!({"format":{"format_name":container,"duration":"60","bit_rate":"5000000"},"streams":[
+            {"index":0,"codec_type":"video","codec_name":codec,"width":1920,"height":1080,"level":120,
+             "pix_fmt":"yuv420p","color_transfer":"bt709"},
+            {"index":1,"codec_type":"audio","codec_name":audio,"channels":6,"sample_rate":"48000"},
+            {"index":2,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"}]})
+    }
+
+    fn for_app(probe: &Value, player: &AppPlayer, limits: &Limits) -> Result<Plan, &'static str> {
+        let profile = Profile::of_app(player, probe, "mkv", limits);
+        super::decide(probe, &profile, "mkv", limits)
+    }
+
+    #[test]
+    fn an_app_gets_the_file_or_what_fits() {
+        let made = |plan: &Plan| {
+            let output = plan.output.clone().unwrap();
+            (
+                plan.action,
+                output.container,
+                output.video_codec.unwrap(),
+                output.audio_codec.unwrap(),
+            )
+        };
+        let names =
+            |a: Action, b: &str, c: &str, d: &str| (a, b.to_owned(), c.to_owned(), d.to_owned());
+        let direct = AppPlayer {
+            direct: true,
+            ..AppPlayer::default()
+        };
+        let odd = film("wmv3", "asf", "wmav2");
+        assert_eq!(
+            for_app(&odd, &direct, &Limits::NONE).unwrap().action,
+            Action::Direct
+        );
+        let h264 = film("h264", "matroska", "ac3");
+        let hevc = film("hevc", "matroska", "aac");
+        let copy = AppPlayer {
+            copy_video: true,
+            copy_audio: true,
+            ..AppPlayer::default()
+        };
+        let mp4 = AppPlayer {
+            mp4: true,
+            ..copy.clone()
+        };
+        for (probe, player, wanted) in [
+            (&h264, &copy, names(Action::Remux, "mpegts", "h264", "ac3")),
+            (
+                &h264,
+                &AppPlayer {
+                    copy_audio: false,
+                    ..copy.clone()
+                },
+                names(Action::ConvertAudio, "mpegts", "h264", "aac"),
+            ),
+            (
+                &hevc,
+                &copy,
+                names(Action::Transcode, "mpegts", "h264", "aac"),
+            ),
+            (&hevc, &mp4, names(Action::Remux, "mp4", "hevc", "aac")),
+            (
+                &h264,
+                &AppPlayer::default(),
+                names(Action::Transcode, "mpegts", "h264", "aac"),
+            ),
+            (
+                &h264,
+                &AppPlayer {
+                    burn: Some(2),
+                    ..copy.clone()
+                },
+                names(Action::Transcode, "mpegts", "h264", "ac3"),
+            ),
+        ] {
+            assert_eq!(
+                made(&for_app(probe, player, &Limits::NONE).unwrap()),
+                wanted
+            );
+        }
+        let small = AppPlayer {
+            max_kbps: Some(1500),
+            ..copy.clone()
+        };
+        let plan = for_app(&h264, &small, &Limits::NONE).unwrap();
+        assert!(plan.action == Action::Transcode && plan.height <= 480 && plan.kbps < 1500);
+    }
+
+    #[test]
+    fn the_limits_of_what_is_made_do_not_count_for_a_copy() {
+        let hevc = film("hevc", "matroska", "eac3");
+        let copy = AppPlayer {
+            copy_video: true,
+            mp4: true,
+            max_width: Some(1280),
+            max_channels: Some(1),
+            ..AppPlayer::default()
+        };
+        let plan = for_app(&hevc, &copy, &Limits::NONE).unwrap();
+        assert_eq!(plan.action, Action::ConvertAudio);
+        assert_eq!(plan.output.unwrap().channels, Some(1));
+        let made = AppPlayer {
+            copy_video: false,
+            ..copy
+        };
+        let plan = for_app(&hevc, &made, &Limits::NONE).unwrap();
+        assert_eq!((plan.action, plan.width), (Action::Transcode, 1280));
+    }
+
+    #[test]
+    fn an_app_stays_within_the_limits_of_the_account() {
+        let h264 = film("h264", "matroska", "aac");
+        let direct = AppPlayer {
+            direct: true,
+            ..AppPlayer::default()
+        };
+        let mut limits = Limits {
+            max_video_height: Some(480),
+            ..Limits::NONE
+        };
+        let plan = for_app(&h264, &direct, &limits).unwrap();
+        assert!(plan.action == Action::Transcode && plan.height == 480);
+        limits.may_convert_video = false;
+        assert_eq!(
+            for_app(&h264, &direct, &limits).unwrap_err(),
+            "conversion_not_allowed"
+        );
+    }
+
+    #[test]
+    fn an_app_that_shows_no_hdr_gets_none() {
+        let mut hdr = film("hevc", "matroska", "aac");
+        hdr["streams"][0]["color_transfer"] = json!("smpte2084");
+        hdr["streams"][0]["color_primaries"] = json!("bt2020");
+        hdr["streams"][0]["pix_fmt"] = json!("yuv420p10le");
+        let copy = AppPlayer {
+            copy_video: true,
+            copy_audio: true,
+            mp4: true,
+            ..AppPlayer::default()
+        };
+        let plan = for_app(&hdr, &copy, &Limits::NONE).unwrap();
+        assert!(plan.action == Action::Transcode && plan.tone_map);
+        let shows = AppPlayer { hdr: true, ..copy };
+        assert_eq!(
+            for_app(&hdr, &shows, &Limits::NONE).unwrap().action,
+            Action::Remux
+        );
+        // Without a picture for other screens, Dolby Vision is never only copied.
+        hdr["streams"][0]["side_data_list"] = json!([{"dv_profile": 5}]);
+        let plan = for_app(&hdr, &shows, &Limits::NONE);
+        assert!(plan.is_err() || plan.unwrap().action == Action::Transcode);
     }
 }
