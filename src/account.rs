@@ -48,6 +48,14 @@ pub fn hash(password: &str) -> Result<String> {
 
 const MAX_PASSWORD_BYTES: usize = 1024;
 
+/// The rule for the name of a new account.
+pub fn valid_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= 100
+        && !name.chars().any(char::is_control)
+}
+
 pub fn validate_new_password(password: &str) -> Result<()> {
     ensure!(!password.is_empty(), "Enter a password.");
     ensure!(

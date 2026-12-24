@@ -3,6 +3,8 @@ pub(crate) use admin::{measure_folders, sort_reviews};
 pub(crate) use client::list_credits;
 mod bulk;
 mod client;
+mod first_admin;
+pub(crate) use first_admin::announce as announce_setup;
 mod collections;
 mod error;
 mod events;
@@ -82,6 +84,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
             }),
         )
         .merge(client::routes())
+        .merge(first_admin::routes())
         .merge(profile::routes())
         .merge(players::routes())
         .merge(events::routes())

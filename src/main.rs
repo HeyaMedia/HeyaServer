@@ -152,6 +152,7 @@ async fn run(
         let socket = tokio::net::TcpListener::bind(listen)
             .await
             .context("bind HTTP listener")?;
+        http::announce_setup(pool).await?;
         // A process without a worker still needs the stored engine settings.
         jobs::settings::follow(pool);
         tokio::spawn(http::measure_folders());

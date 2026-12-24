@@ -99,11 +99,7 @@ async fn create(
     State(pool): State<PgPool>,
     Json(input): Json<NewUser>,
 ) -> Result<(StatusCode, Json<Created>)> {
-    if input.username.trim() != input.username
-        || input.username.is_empty()
-        || input.username.chars().count() > 100
-        || input.username.chars().any(char::is_control)
-    {
+    if !crate::account::valid_username(&input.username) {
         return Err(invalid());
     }
     let hash = password_hash(input.password).await?;
