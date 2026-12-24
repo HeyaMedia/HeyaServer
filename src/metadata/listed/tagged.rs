@@ -4,8 +4,8 @@
 //! another recording of exactly the file's title. Such an ID is remembered as
 //! `musicbrainz_rejected`, and the song is matched again without it.
 //!
-//! The same title and length alone stay a match: that is how translated and
-//! romanised titles look.
+//! Another title with the same length stays a match: that is how translated and
+//! romanised titles look, and files whose title tag is the wrong one.
 
 use super::{
     super::{
@@ -27,9 +27,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-const JOB: &str = "tagged_ids";
+const JOB: &str = "tagged_ids:2";
 /// The state of the song and its album says when to check again.
 const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// A file agrees with its own recording almost to the second. An unrelated
+/// title that is further off than this is of another song.
+const EXACT: i64 = 3_000;
+
+/// Whether a title is in Latin letters. A translated or romanised title keeps
+/// the usual leeway in length.
+fn latin(title: &str) -> bool {
+    !title.chars().any(|c| c.is_alphabetic() && c > '\u{24f}')
+}
 
 /// Track lists read for this check, by album.
 pub(super) type Lists = HashMap<Uuid, Vec<Link>>;
@@ -191,7 +201,10 @@ async fn refusal(
     let far = song
         .duration_ms
         .zip(recording.duration_ms)
-        .is_some_and(|(a, b)| a > 0 && b > 0 && !hierarchy::near(a, b));
+        .is_some_and(|(a, b)| {
+            let exact = latin(&song.title) && latin(&record.title);
+            a > 0 && b > 0 && (!hierarchy::near(a, b) || exact && (a - b).abs() > EXACT)
+        });
     let wanted = key(&song.title).0;
     let listed = || {
         recordings(links)
@@ -317,6 +330,9 @@ pub(super) struct Matched {
     version: String,
     record: Option<Uuid>,
     document: String,
+    title: String,
+    /// The title of the matched recording.
+    shown: String,
 }
 
 /// The matched songs that show another title, of all or of the `only` albums.
@@ -325,7 +341,8 @@ async fn renamed(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Match
     // A song that shows its own title agrees with its record.
     let sql = format!(
         "SELECT t.id AS song,t.parent_id AS album,m.xmin::text AS version,
-                am.provider_entity_key AS record,m.document_key AS document
+                am.provider_entity_key AS record,m.document_key AS document,
+                t.title,t.display_title AS shown
          FROM {ACTIVE_LIBRARIES}
          JOIN entities t ON t.library_id=l.id AND t.kind='track' AND t.available
            AND lower(t.title)<>lower(t.display_title)
@@ -373,7 +390,10 @@ pub(super) async fn repair(
         .filter(|m| state.checked.get(&m.song) != Some(&(m.version.clone(), m.record)))
         .filter(|m| !state.waits(m.song, now))
         .collect();
-    for album in new.chunk_by(|a, b| a.album == b.album) {
+    // Titles that have nothing in common come first, the wrong ones are there.
+    let mut albums: Vec<_> = new.chunk_by(|a, b| a.album == b.album).collect();
+    albums.sort_by_key(|songs| songs.iter().all(|song| alike(&song.title, &song.shown)));
+    for album in albums {
         if Instant::now() > until {
             return Ok(false);
         }
