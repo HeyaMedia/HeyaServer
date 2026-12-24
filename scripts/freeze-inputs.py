@@ -49,6 +49,8 @@ def capture():
     lock = (SERVER / "Cargo.lock").read_bytes()
     packages = tomllib.loads(lock.decode())["package"]
     local = {pkg["name"]: pkg["version"] for pkg in packages if "source" not in pkg}
+    # Vendored by itself, see vendor/smb2/HEYA.md.
+    local.pop("smb2", None)
     version = workspace["package"]["version"]
     if set(local) != {"heya", "heya-metadata-client", "heya-metadata-api"} or any(
         local[f"heya-metadata-{name}"] != version for name in ("client", "api")

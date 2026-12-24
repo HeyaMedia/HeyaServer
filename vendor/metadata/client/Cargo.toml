@@ -2,7 +2,7 @@
 [package]
 name = "heya-metadata-client"
 description = "Async Rust client for the Heya metadata service"
-version = "0.1.9"
+version = "0.1.15"
 edition = "2024"
 publish = false
 [dependencies]
@@ -10,7 +10,7 @@ flate2 = "1"
 heya-metadata-api = { path = "../api" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "query", "json", "gzip"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "fs", "sync", "rt"] }
+tokio = { version = "1", features = ["fs", "sync", "rt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
