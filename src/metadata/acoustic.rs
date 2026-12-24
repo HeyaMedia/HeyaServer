@@ -32,14 +32,16 @@ const IN_FLIGHT: i64 = 4;
 
 /// Tracks that did not match and whose album matching has finished. An
 /// administrator has not chosen or dismissed anything for them.
-const WANTED: &str = "WITH unmatched AS (
+const WANTED: &str = "WITH unmatched AS MATERIALIZED (
     SELECT entity_id AS id FROM entity_metadata
     WHERE kind='track' AND match_state IN ('no_match','needs_review')
     UNION ALL
     SELECT t.id FROM entities t WHERE t.kind='track' AND t.available
       AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id=t.id)
 ), wanted AS (
-    SELECT e.id FROM unmatched JOIN entities e USING(id)
+    -- A few thousand of all tracks: each is looked up by its key, not joined to all.
+    SELECT e.id FROM unmatched
+    CROSS JOIN LATERAL (SELECT * FROM entities x WHERE x.id=unmatched.id OFFSET 0) e
     JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
     JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
       AND c.key='metadata_lookups' AND c.value='true'
