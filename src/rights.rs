@@ -244,17 +244,36 @@ pub(crate) struct Bearer {
     pub rights: Rights,
 }
 
+macro_rules! living_sign_in {
+    () => {
+        concat!(
+            "SELECT s.id AS session,a.username,s.api_token,",
+            columns!(),
+            " FROM account_sessions s JOIN accounts a ON a.id=s.account_id
+            WHERE s.token_hash=$1 AND NOT a.disabled AND s.revoked_at IS NULL
+              AND s.expires_at>now()"
+        )
+    };
+}
+
+/// The same answer as `bearer`, for a request that did not show the token
+/// itself. It does not count as use, so it never keeps a sign-in alive.
+pub(crate) async fn bearer_unused(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<Bearer>> {
+    sqlx::query_as(living_sign_in!())
+        .bind(digest)
+        .fetch_optional(pool)
+        .await
+}
+
 /// The sign-in behind a token digest, and record that it was used. None when
 /// it was revoked, has expired or its account is disabled. An API token never
 /// has more rights than its account.
 pub(crate) async fn bearer(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<Bearer>> {
     sqlx::query_as(concat!(
         "WITH active AS (
-            SELECT s.id AS session,a.username,s.api_token,",
-        columns!(),
-        " FROM account_sessions s JOIN accounts a ON a.id=s.account_id
-            WHERE s.token_hash=$1 AND NOT a.disabled AND s.revoked_at IS NULL
-              AND s.expires_at>now()
+            ",
+        living_sign_in!(),
+        "
          ), seen AS (
             -- A sign-in that is used stays: 30 days ahead, 90 for an app of
             -- a compatible API, a year after it began at the most. The end

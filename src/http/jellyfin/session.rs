@@ -28,7 +28,7 @@ use crate::{
 
 /// The account behind a request.
 pub(super) struct Caller {
-    session: Uuid,
+    pub(super) session: Uuid,
     digest: Vec<u8>,
     name: String,
     pub(super) rights: Rights,
@@ -61,9 +61,17 @@ impl FromRequestParts<PgPool> for Caller {
 impl Caller {
     async fn find(pool: &PgPool, token: &str) -> Answer<Self> {
         let digest = App::Jellyfin.digest(token);
-        let bearer = rights::bearer(pool, &digest)
-            .await?
-            .ok_or(Refusal::SignedOut)?;
+        Self::of(rights::bearer(pool, &digest).await?, digest)
+    }
+
+    /// The sign-in behind a stored digest, while it lives. The app did not show
+    /// its token, so this does not count as use.
+    pub(super) async fn with_digest(pool: &PgPool, digest: Vec<u8>) -> Answer<Self> {
+        Self::of(rights::bearer_unused(pool, &digest).await?, digest)
+    }
+
+    fn of(bearer: Option<rights::Bearer>, digest: Vec<u8>) -> Answer<Self> {
+        let bearer = bearer.ok_or(Refusal::SignedOut)?;
         Ok(Self {
             session: bearer.session,
             name: bearer.username,
@@ -169,8 +177,8 @@ fn token_in_address(method: &Method, path: &str) -> bool {
             || path == "/socket")
 }
 
-/// The token of a request. None without one, and when two differ.
-fn token(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap) -> Option<String> {
+/// Every token in a request, and how many of them came in headers.
+fn tokens(query: Option<&str>, headers: &HeaderMap) -> (Vec<String>, usize) {
     let mut tokens: Vec<String> = Device::headers(headers).filter_map(|d| d.token).collect();
     tokens.extend(
         ["x-emby-token", "x-mediabrowser-token"]
@@ -186,6 +194,17 @@ fn token(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap) 
             .flat_map(|n| params.all(n))
             .map(str::to_owned),
     );
+    (tokens, sent)
+}
+
+/// Whether a request has a token of any kind, also one that opens nothing.
+pub(super) fn says_token(parts: &Parts) -> bool {
+    !tokens(parts.uri.query(), &parts.headers).0.is_empty()
+}
+
+/// The token of a request. None without one, and when two differ.
+fn token(method: &Method, path: &str, query: Option<&str>, headers: &HeaderMap) -> Option<String> {
+    let (tokens, sent) = tokens(query, headers);
     let first = tokens.first()?;
     if tokens.iter().any(|token| token != first) || sent == 0 && !token_in_address(method, path) {
         return None;

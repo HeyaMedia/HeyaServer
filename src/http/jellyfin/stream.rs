@@ -1,0 +1,115 @@
+//! The files themselves, as they are, whole or in parts.
+//!
+//! A stream uses one of Heya's own tickets, so limits, the number of streams
+//! and the end of a sign-in work as for Heya's own players.
+
+use std::collections::HashMap;
+
+use axum::{
+    extract::{FromRequestParts, Path, State},
+    http::{HeaderMap, StatusCode, request::Parts},
+    response::Response,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{
+    address,
+    answer::{Answer, Refusal},
+    lists::{Names, exists, named},
+    media,
+    params::Params,
+    session::{Caller, says_token},
+};
+use crate::{http::files, rights};
+
+/// A file of a title that the request may open. A player shows either a token,
+/// or the ID that its app got for the file.
+pub(super) struct Opened {
+    caller: Caller,
+    file: Uuid,
+}
+
+impl FromRequestParts<PgPool> for Opened {
+    type Rejection = Refusal;
+    async fn from_request_parts(parts: &mut Parts, pool: &PgPool) -> Answer<Self> {
+        let names = Path::<HashMap<String, String>>::from_request_parts(parts, pool)
+            .await
+            .map_err(|_| Refusal::Invalid("itemId"))?;
+        let params = Params::read(parts.uri.query().unwrap_or_default());
+        let source = params.get("mediasourceid");
+        // A token that is no longer valid is never replaced by the ID.
+        if says_token(parts) {
+            let caller = Caller::from_request_parts(parts, pool).await?;
+            let title = named(&names, "item")?;
+            exists(pool, &caller, title).await?;
+            let file = match media::chosen(pool, &caller, title, source).await? {
+                Some(file) => file,
+                None => media::best(pool, &caller, title).await?,
+            };
+            return Ok(Self { caller, file });
+        }
+        let source = source.and_then(|text| Uuid::parse_str(text).ok());
+        let (Ok(title), Some(source)) = (named(&names, "item"), source) else {
+            return Err(Refusal::SignedOut);
+        };
+        let (caller, file) = address::open(pool, title, source).await?;
+        caller.is(params.id("userid")?)?;
+        Ok(Self { caller, file })
+    }
+}
+
+async fn send(pool: PgPool, caller: &Caller, file: Uuid, headers: &HeaderMap) -> Answer<Response> {
+    let ticket = files::standing_ticket(&pool, &caller.heya(), file).await?;
+    Ok(files::send(pool, file, ticket, true, headers).await?)
+}
+
+/// `stream`, or `stream.mkv` and such. The ending changes nothing.
+pub(super) async fn stream(
+    opened: Opened,
+    State(pool): State<PgPool>,
+    names: Names,
+    params: Params,
+    headers: HeaderMap,
+) -> Answer<Response> {
+    let name = names.get("name").map(String::as_str).unwrap_or_default();
+    let known = match name.strip_prefix("stream") {
+        // These ask for a playlist, not for the file.
+        Some(".m3u8" | ".mpd") => false,
+        Some(ending) => ending.is_empty() || ending.starts_with('.'),
+        None => false,
+    };
+    // Heya does not convert for these apps.
+    if !known || params.flag("static") == Some(false) {
+        return Err(Refusal::Unsupported);
+    }
+    send(pool, &opened.caller, opened.file, &headers).await
+}
+
+/// To keep a file is another right than to play it, and needs a token.
+pub(super) async fn download(
+    caller: Caller,
+    State(pool): State<PgPool>,
+    names: Names,
+    params: Params,
+    headers: HeaderMap,
+) -> Answer<Response> {
+    let title = named(&names, "item")?;
+    exists(&pool, &caller, title).await?;
+    let source = params.get("mediasourceid");
+    let file = match media::chosen(&pool, &caller, title, source).await? {
+        Some(file) => file,
+        None => media::best(&pool, &caller, title).await?,
+    };
+    if !rights::download_allowed(&pool, &caller.rights, file).await? {
+        return Err(Refusal::Forbidden);
+    }
+    let mut answer = send(pool, &caller, file, &headers).await?;
+    if answer.status() != StatusCode::RANGE_NOT_SATISFIABLE {
+        answer.headers_mut().insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static("attachment"),
+        );
+    }
+    Ok(answer)
+}

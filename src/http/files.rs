@@ -91,12 +91,68 @@ pub(super) async fn ticket(
 ) -> Result<Json<Ticket>, ApiError> {
     let token = account::token();
     let mut tx = pool.begin().await?;
-    if !crate::rights::stream_free(&mut tx, &session.rights, session.id, id).await? {
+    let expires_in_seconds = issue(&mut tx, &session, id, &account::digest(&token)).await?;
+    tx.commit().await?;
+    Ok(Json(Ticket {
+        url: format!("/v1/files/{id}/content?ticket={token}"),
+        expires_in_seconds: expires_in_seconds as u32,
+    }))
+}
+
+/// The digest of the ticket that this sign-in has for a file, or of a new one.
+/// It is for players that do not know tickets, and ask for many parts of a file
+/// at once. All of them share one.
+pub(super) async fn standing_ticket(
+    pool: &PgPool,
+    session: &Session,
+    id: Uuid,
+) -> Result<Vec<u8>, ApiError> {
+    const FIND: &str = "SELECT p.ticket_hash FROM playback_sessions p
+         JOIN library_files f ON f.id=p.file_id AND f.content_stamp=p.file_stamp
+         WHERE p.account_session_id=$1 AND p.account_id=$2 AND p.file_id=$3 AND p.mode='direct'
+           AND p.container IS NULL AND p.expires_at>clock_timestamp()+interval '1 minute'
+         ORDER BY p.created_at DESC LIMIT 1";
+    let find = || {
+        sqlx::query_scalar::<_, Vec<u8>>(FIND)
+            .bind(session.id)
+            .bind(session.user)
+            .bind(id)
+    };
+    if let Some(found) = find().fetch_optional(pool).await? {
+        return Ok(found);
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('heya.standing_ticket:'||$1::text||$2::text,0))",
+    )
+    .bind(session.id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    // Another part may have made it while this one waited.
+    if let Some(found) = find().fetch_optional(&mut *tx).await? {
+        return Ok(found);
+    }
+    let digest = account::digest(&account::token());
+    issue(&mut tx, session, id, &digest).await?;
+    tx.commit().await?;
+    Ok(digest)
+}
+
+/// Store a ticket for the original of a file, within what the account may do
+/// now. Returns the seconds until it ends.
+async fn issue(
+    tx: &mut sqlx::PgConnection,
+    session: &Session,
+    id: Uuid,
+    digest: &[u8],
+) -> Result<i32, ApiError> {
+    if !crate::rights::stream_free(tx, &session.rights, session.id, id).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
     }
     // The limits must still be the ones of the request, until the ticket exists.
     // The account row is locked first, as in a change of the limits.
-    if !crate::rights::unchanged(&mut tx, &session.rights).await? {
+    if !crate::rights::unchanged(tx, &session.rights).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "playback_changed"));
     }
     let expires_in_seconds: i32 = sqlx::query_scalar(
@@ -113,20 +169,16 @@ pub(super) async fn ticket(
          RETURNING floor(extract(epoch FROM expires_at-created_at))::integer",
     )
     .bind(Uuid::now_v7())
-    .bind(account::digest(&token))
+    .bind(digest)
     .bind(id)
     .bind(session.id)
-    .bind(session.digest)
+    .bind(&session.digest)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(hidden)?;
     // The file is open to the account. Is the original within its limits?
-    check_original(&mut tx, &session.rights, id).await?;
-    tx.commit().await?;
-    Ok(Json(Ticket {
-        url: format!("/v1/files/{id}/content?ticket={token}"),
-        expires_in_seconds: expires_in_seconds as u32,
-    }))
+    check_original(tx, &session.rights, id).await?;
+    Ok(expires_in_seconds)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -311,7 +363,18 @@ pub(super) async fn content(
     if credential.len() != 64 || !credential.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(unauthorized());
     }
-    let hash = account::digest(&credential);
+    send(pool, id, account::digest(&credential), ticket, &headers).await
+}
+
+/// The file, or the part that is asked for. `hash` is the digest of a ticket or
+/// of an account's own token. It is checked again while the file is sent.
+pub(super) async fn send(
+    pool: PgPool,
+    id: Uuid,
+    hash: Vec<u8>,
+    ticket: bool,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
     let query = if ticket {
         active_ticket!(
             "SELECT f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
@@ -376,7 +439,7 @@ pub(super) async fn content(
             mime(&file.path, file.container.as_deref()),
         )
         .header("x-content-type-options", "nosniff");
-    let length = if let Some(raw) = requested_range(&headers, &etag) {
+    let length = if let Some(raw) = requested_range(headers, &etag) {
         let Some((start, end)) = raw.to_str().ok().and_then(|v| range(v, size)) else {
             return Ok((
                 StatusCode::RANGE_NOT_SATISFIABLE,

@@ -54,7 +54,12 @@ impl From<sqlx::Error> for Refusal {
 /// A refusal by a function behind Heya's own routes.
 impl From<ApiError> for Refusal {
     fn from(error: ApiError) -> Self {
-        match error.into_problem().0 {
+        let (status, problem) = error.into_problem();
+        match status {
+            // Another device has to stop first. The app stays signed in.
+            StatusCode::CONFLICT if problem.code == "stream_limit" => Self::Forbidden,
+            // The file or a limit changed just now.
+            StatusCode::CONFLICT => Self::Unavailable,
             StatusCode::UNAUTHORIZED => Self::SignedOut,
             StatusCode::FORBIDDEN => Self::Forbidden,
             StatusCode::NOT_FOUND => Self::Missing,

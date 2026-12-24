@@ -8,6 +8,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
+    address,
     answer::{Answer, Refusal, id},
     session::Caller,
 };
@@ -16,6 +17,9 @@ use crate::library::inventory::facts;
 #[derive(Serialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct MediaSource {
+    #[serde(skip)]
+    pub file: Uuid,
+    /// Signed for the sign-in, because it can open the file.
     pub id: String,
     pub path: String,
     pub name: String,
@@ -192,10 +196,11 @@ pub(super) async fn sources(
         }
         let external = external.remove(&file.id).unwrap_or_default();
         let title = file.entity_id;
+        let name = address::of(caller.session, file.id)?;
         found
             .entry(title)
             .or_default()
-            .push(source(file, &facts.probe, external));
+            .push(source(file, name, &facts.probe, external));
     }
     for sources in found.values_mut() {
         sources.sort_by_key(|source| {
@@ -213,9 +218,6 @@ pub(super) async fn chosen(
     title: Uuid,
     named: Option<&str>,
 ) -> Answer<Option<Uuid>> {
-    let Some(named) = named else {
-        return Ok(None);
-    };
     let files: Vec<Uuid> = sqlx::query_scalar(
         "SELECT f.id FROM entity_files m JOIN library_files f ON f.id=m.file_id
          WHERE m.entity_id=$1 AND f.library_id=ANY($2) AND f.class='primary' AND f.status='ok'",
@@ -224,21 +226,34 @@ pub(super) async fn chosen(
     .bind(&caller.rights.libraries)
     .fetch_all(pool)
     .await?;
-    pick(&files, title, Uuid::parse_str(named).ok())
+    let known = named.map(|text| Uuid::parse_str(text).unwrap_or_default());
+    if let Some(known) = known
+        && let Some(file) = address::find(caller.session, &files, known)?
+    {
+        return Ok(Some(file));
+    }
+    pick(&files, title, known)
 }
 
-/// Apps keep IDs for long, so an old one still names the only file. Some send
-/// the ID of the title when they know no other.
+/// The file for an ID that is not signed for one of them. Apps keep IDs for
+/// long, so an old one still means the only file. Some send the ID of the title
+/// when they know no other.
 fn pick(files: &[Uuid], title: Uuid, named: Option<Uuid>) -> Answer<Option<Uuid>> {
-    match named {
-        Some(named) if files.contains(&named) => Ok(Some(named)),
-        Some(named) if named == title => Ok(None),
-        _ if files.len() == 1 => Ok(None),
+    match files {
+        [only] => Ok(Some(*only)),
+        _ if named.is_none_or(|named| named == title) => Ok(None),
         _ => Err(Refusal::Missing),
     }
 }
 
-fn source(file: FileRow, probe: &Value, external: Vec<External>) -> MediaSource {
+/// The file that a player gets when it names none.
+pub(super) async fn best(pool: &PgPool, caller: &Caller, title: Uuid) -> Answer<Uuid> {
+    let found = sources(pool, caller, &[title]).await?;
+    let first = found.get(&title).and_then(|sources| sources.first());
+    Ok(first.ok_or(Refusal::Missing)?.file)
+}
+
+fn source(file: FileRow, signed: Uuid, probe: &Value, external: Vec<External>) -> MediaSource {
     let name = file.path.rsplit('/').next().unwrap_or(&file.path);
     let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
     let folder = format!("/{}", file.library);
@@ -273,7 +288,8 @@ fn source(file: FileRow, probe: &Value, external: Vec<External>) -> MediaSource 
         file.size_bytes.checked_mul(8_000)?.checked_div(ms)
     });
     MediaSource {
-        id: id(file.id),
+        file: file.id,
+        id: id(signed),
         name: match (file.edition_label, height) {
             (Some(label), _) => label,
             (None, Some(height)) if file.several => format!("{height}p"),
@@ -532,10 +548,10 @@ mod tests {
     #[test]
     fn an_unknown_file_is_never_guessed_among_several() {
         let [title, one, two, old] = [1, 2, 3, 4].map(Uuid::from_u128);
-        assert_eq!(pick(&[one, two], title, Some(two)).unwrap(), Some(two));
         assert_eq!(pick(&[one, two], title, Some(title)).unwrap(), None);
-        assert_eq!(pick(&[one], title, Some(old)).unwrap(), None);
-        assert_eq!(pick(&[one], title, None).unwrap(), None);
+        assert_eq!(pick(&[one, two], title, None).unwrap(), None);
+        assert_eq!(pick(&[one], title, Some(old)).unwrap(), Some(one));
+        assert_eq!(pick(&[one], title, None).unwrap(), Some(one));
         assert!(pick(&[one, two], title, Some(old)).is_err());
         assert!(pick(&[], title, Some(old)).is_err());
     }

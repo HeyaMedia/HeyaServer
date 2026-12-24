@@ -3,6 +3,7 @@
 //! It is off by default and separate from Heya's own API. Rights come from
 //! `crate::rights` alone. A route that Heya does not have answers 501.
 
+mod address;
 mod answer;
 mod images;
 mod item;
@@ -13,6 +14,7 @@ mod params;
 mod playback;
 mod server;
 mod session;
+mod stream;
 
 use axum::{
     Router,
@@ -122,6 +124,8 @@ fn routes() -> Router<PgPool> {
             "/items/{item}/playbackinfo",
             get(playback::info).post(playback::info),
         )
+        .route("/items/{item}/download", get(stream::download))
+        .route("/videos/{item}/{name}", get(stream::stream))
         .route("/items/{item}/images/{kind}", get(images::read))
         .route("/items/{item}/images/{kind}/{index}", get(images::read))
         .route("/shows/nextup", get(lists::next_up))

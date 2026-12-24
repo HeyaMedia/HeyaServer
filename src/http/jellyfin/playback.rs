@@ -41,8 +41,7 @@ pub(super) async fn info(
         .unwrap_or_default();
     let wanted = said.get("mediasourceid");
     if let Some(file) = media::chosen(&pool, &caller, item, wanted).await? {
-        let file = id(file);
-        sources.retain(|source| source.id == file);
+        sources.retain(|source| source.file == file);
     }
     let playable = !sources.is_empty();
     json(&PlaybackInfo {

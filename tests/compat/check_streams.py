@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Check files, parts of files and signed IDs, and what ends them. Run it through heya_server.py."""
+
+import concurrent.futures
+import hmac
+import http.client
+import json
+import os
+import pathlib
+import socket
+import time
+import urllib.parse
+import uuid
+
+from heya_server import sql
+
+URL, BOX = os.environ["JELLYFIN_URL"], os.environ["HEYA_TEST_DATABASE"]
+USER, PASSWORD = os.environ["JELLYFIN_USER"], os.environ["JELLYFIN_PASSWORD"]
+HOST = urllib.parse.urlsplit(URL).netloc
+WEEK = int(time.time()) // (7 * 24 * 3600)
+failed = []
+
+
+def ask(path, token=None, body=None, method=None, headers=None, **query):
+    link = http.client.HTTPConnection(HOST, timeout=30)
+    headers = {"Authorization": 'MediaBrowser Client="Infuse", Device="TV"' +
+               (f', Token="{token}"' if token else ""), **(headers or {})}
+    link.request(method or ("GET" if body is None else "POST"),
+                 path + ("?" + urllib.parse.urlencode(query) if query else ""),
+                 None if body is None else json.dumps(body), headers)
+    answer = link.getresponse()
+    data = answer.read()
+    link.close()
+    return answer.status, data, answer.headers
+
+
+def expect(what, got, wanted):
+    if got != wanted:
+        failed.append(what)
+        print(f"FAILED {what}: {got!r}, not {wanted!r}")
+
+
+def sign_in():
+    return json.loads(ask("/Users/AuthenticateByName", body={"Username": USER, "Pw": PASSWORD})[1])
+
+
+def signed(session, file, week=WEEK):
+    """The ID that the server makes, with the key of this throwaway server."""
+    own = hmac.digest(KEY, b"heya.jellyfin.source", "sha256")
+    text = uuid.UUID(session).bytes + uuid.UUID(file).bytes + week.to_bytes(8, "big")
+    return hmac.digest(own, text, "sha256")[:16].hex()
+
+
+def stream(item, token=None, source=None, method=None, **headers):
+    query = {"static": "true", **({"MediaSourceId": source} if source else {})}
+    return ask(f"/Videos/{item}/stream", token, method=method,
+               headers={name.replace("_", "-"): value for name, value in headers.items()}, **query)
+
+
+def code(*args, **more):
+    return stream(*args, Range="bytes=0-9", **more)[0]
+
+
+def rows(where="true"):
+    return int(sql(BOX, f"SELECT count(*) FROM playback_sessions WHERE {where}"))
+
+
+first, second = sign_in(), sign_in()
+# The server makes its key when it needs one for the first time.
+KEY = (pathlib.Path(os.environ["HEYA_TEST_LOG"]).parent / "data/keys/smb.key").read_bytes()
+token, session = first["AccessToken"], first["SessionInfo"]["Id"]
+films = {}
+for film in json.loads(ask("/Items", token, includeItemTypes="Movie", recursive="true", fields="MediaSources")[1])["Items"]:
+    films.setdefault(film["Name"], film)
+film, other = films["Blue Card"], films["Bright Card"]
+item, source = film["Id"], film["MediaSources"][0]
+file = sql(BOX, f"SELECT file_id FROM entity_files WHERE entity_id='{item}'")
+strange = sql(BOX, f"SELECT file_id FROM entity_files WHERE entity_id='{other['Id']}'")
+real = (pathlib.Path(sql(BOX, f"SELECT p.path||'/'||f.path FROM library_files f JOIN library_paths p"
+                              f" ON p.id=f.library_path_id WHERE f.id='{file}'"))).read_bytes()
+
+# The ID of a file.
+expect("signed for this sign-in and week", source["Id"], signed(session, file))
+expect("says nothing of the file", source["Id"] == file.replace("-", ""), False)
+info = json.loads(ask(f"/Items/{item}/PlaybackInfo", second["AccessToken"], {})[1])["MediaSources"][0]
+expect("another device has another", info["Id"] == source["Id"], False)
+
+# Whole files and parts, with a token and without one.
+for name, way in (("token", {"token": token}), ("token and ID", {"token": token, "source": source["Id"]}),
+                  ("ID alone", {"source": source["Id"]})):
+    status, data, headers = stream(item, **way)
+    expect(f"{name}: all of it", (status, data == real, headers["Accept-Ranges"]), (200, True, "bytes"))
+    expect(f"{name}: headers", (headers["Cache-Control"], headers["Referrer-Policy"]), ("private, no-store", "no-referrer"))
+    size = len(real)
+    for given, start, end in ((f"bytes=0-99", 0, 100), ("bytes=5000-", 5000, size), ("bytes=-7", size - 7, size)):
+        status, data, headers = stream(item, Range=given, **way)
+        expect(f"{name}: {given}", (status, data == real[start:end], headers["Content-Range"]),
+               (206, True, f"bytes {start}-{end - 1}/{size}"))
+    expect(f"{name}: beyond the end", stream(item, Range=f"bytes={size}-", **way)[0], 416)
+    status, data, headers = stream(item, method="HEAD", **way)
+    expect(f"{name}: HEAD", (status, data, headers["Content-Length"]), (200, b"", str(size)))
+expect("one ticket for all of these", rows(f"file_id='{file}'"), 1)
+expect("with an ending", ask(f"/videos/{item}/stream.mkv", token, headers={"Range": "bytes=0-9"})[0], 206)
+expect("token in the address", ask(f"/Videos/{item}/stream", ApiKey=token, headers={"Range": "bytes=0-9"})[0], 206)
+expect("no conversion", ask(f"/Videos/{item}/stream", token, static="false")[0], 501)
+for name in ("master.m3u8", "stream.m3u8", "stream.mpd"):
+    expect(f"no {name}", ask(f"/Videos/{item}/{name}", token)[0], 501)
+
+# Only the token keeps a sign-in alive. The ID alone does not.
+soon = "expires_at<now()+interval '6 days'"
+ends = f"SELECT {soon} FROM account_sessions WHERE id='{session}'"
+sql(BOX, "UPDATE account_sessions SET created_at=now()-interval '2 hours',"
+         "expires_at=now()+interval '5 days',last_seen_at=now()-interval '1 hour'")
+expect("the ID plays", ask(f"/Videos/{item}/stream", None, headers={"Range": "bytes=0-9"}, MediaSourceId=source["Id"])[0], 206)
+expect("and does not extend", sql(BOX, ends), "t")
+ask("/Users/Me", token)
+expect("the token extends", sql(BOX, ends), "f")
+
+# Many parts at once, for a file without a ticket yet.
+sql(BOX, "DELETE FROM playback_sessions")
+with concurrent.futures.ThreadPoolExecutor(12) as pool:
+    found = list(pool.map(lambda n: stream(item, source=source["Id"], Range=f"bytes={n * 1000}-{n * 1000 + 999}"), range(24)))
+expect("parts at once", all(f[0] == 206 and f[1] == real[n * 1000:n * 1000 + 1000] for n, f in enumerate(found)), True)
+expect("still one ticket", rows(), 1)
+
+# IDs that open nothing by themselves.
+flipped = f"{int(source['Id'], 16) ^ 1:032x}"
+for name, bad in (("one digit changed", flipped), ("the plain ID of the file", file.replace("-", "")),
+                  ("the ID of the title", item), ("another file's", signed(session, strange)),
+                  ("two weeks old", signed(session, file, WEEK - 2)), ("next week's", signed(session, file, WEEK + 1)),
+                  ("nothing", None), ("no ID at all", "x")):
+    expect(f"{name}: alone", code(item, source=bad), 401)
+expect("last week's", code(item, source=signed(session, file, WEEK - 1)), 206)
+expect("for another title", code(other["Id"], source=source["Id"]), 401)
+expect("an unknown title", code("0" * 31 + "1", source=source["Id"]), 401)
+expect("a wrong token is not replaced by the ID", code(item, token="0" * 32, source=source["Id"]), 401)
+expect("nor one of no kind", code(item, token="x", source=source["Id"]), 401)
+expect("an old ID with a token", code(item, token=token, source=signed(session, file, WEEK - 30)), 206)
+expect("an unknown ID of the only file", code(item, token=token, source=flipped), 206)
+sql(BOX, f"UPDATE entity_files SET entity_id='{item}' WHERE file_id='{strange}'")
+expect("an unknown ID among two files", code(item, token=token, source=flipped), 404)
+expect("an old ID among two files", stream(item, token=token, source=signed(session, file, WEEK - 30))[1] == real, True)
+sql(BOX, f"UPDATE entity_files SET entity_id='{other['Id']}' WHERE file_id='{strange}'")
+for method, path, body in (("GET", "/Items", None), ("GET", f"/Items/{item}", None), ("GET", f"/Items/{item}/Download", None),
+                           ("POST", f"/Items/{item}/PlaybackInfo", {}), ("POST", f"/UserPlayedItems/{item}", None),
+                           ("GET", f"/Items/{item}/Images/Primary", None), ("POST", f"/Videos/{item}/stream", None)):
+    got = ask(path, None, body, method, MediaSourceId=source["Id"])[0]
+    expect(f"the ID does not open {method} {path}", got in (401, 501) and got, 401)
+expect("reports name it", ask("/Sessions/Playing/Progress", token,
+       {"ItemId": item, "MediaSourceId": source["Id"], "PositionTicks": 300_000_000})[0], 204)
+
+# Downloads are a right of their own.
+status, data, headers = ask(f"/Items/{item}/Download", token)
+expect("download", (status, data == real, headers["Content-Disposition"]), (200, True, "attachment"))
+sql(BOX, "UPDATE accounts SET is_admin=false,may_download=false")
+expect("no download", ask(f"/Items/{item}/Download", token)[0], 403)
+expect("but it plays", code(item, source=source["Id"]), 206)
+
+# Another account, whose devices do not count here.
+sql(BOX, "INSERT INTO accounts(id,username,password_hash) SELECT gen_random_uuid(),'other',password_hash FROM accounts LIMIT 1")
+sql(BOX, "INSERT INTO account_sessions(id,account_id,token_hash,expires_at,app) SELECT gen_random_uuid(),id,"
+         "sha256('x'),now()+interval '1 day','jellyfin' FROM accounts WHERE username='other'")
+foreign = sql(BOX, "SELECT s.id FROM account_sessions s JOIN accounts a ON a.id=s.account_id WHERE a.username='other'")
+expect("another account without the library", code(item, source=signed(foreign, file)), 404)
+
+
+def slowly(change):
+    """Start a film, change something, and read on. True when it was cut off."""
+    big = max(films.values(), key=lambda f: f["MediaSources"][0]["Size"])
+    link = socket.socket()
+    link.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    link.settimeout(20)
+    link.connect((HOST.split(":")[0], int(HOST.split(":")[1])))
+    link.sendall(f"GET /Videos/{big['Id']}/stream?static=true&MediaSourceId={big['MediaSources'][0]['Id']}"
+                 f" HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n".encode())
+    got = len(link.recv(4096))
+    time.sleep(1.2)
+    change()
+    try:
+        while part := link.recv(1 << 16):
+            got += len(part)
+    except ConnectionError:
+        pass
+    link.close()
+    return got < big["MediaSources"][0]["Size"]
+
+
+expect("a film to its end", slowly(lambda: None), False)
+
+# What ends a stream that runs, and the next one.
+limit = "UPDATE accounts SET max_video_height={}; DELETE FROM playback_sessions"
+expect("a stricter limit cuts it off", slowly(lambda: sql(BOX, limit.format(144))), True)
+expect("and refuses the next", code(item, source=source["Id"]), 403)
+expect("with a token too", code(item, token=token, source=source["Id"]), 403)
+sql(BOX, limit.format("NULL"))
+expect("until it is lifted", code(item, source=source["Id"]), 206)
+sql(BOX, "UPDATE accounts SET max_streams=1")
+expect("a second device has to wait", code(item, token=second["AccessToken"]), 403)
+sql(BOX, "UPDATE accounts SET max_streams=NULL")
+
+take = "DELETE FROM library_access WHERE library_id=(SELECT library_id FROM library_files WHERE id='%s')" % file
+grant = sql(BOX, f"SELECT account_id||''','''||library_id FROM library_access"
+                 f" WHERE library_id=(SELECT library_id FROM library_files WHERE id='{file}')")
+expect("a library that is taken away cuts it off", slowly(lambda: sql(BOX, take)), True)
+expect("its ID opens nothing", code(item, source=source["Id"]), 404)
+expect("nor does a token", code(item, token=token), 404)
+sql(BOX, f"INSERT INTO library_access(account_id,library_id) VALUES('{grant}')")
+expect("given again", code(item, source=source["Id"]), 206)
+
+expect("signing out cuts it off", slowly(lambda: ask("/Sessions/Logout", token, method="POST")), True)
+expect("an ended device's ID", code(item, source=source["Id"]), 401)
+expect("the other device goes on", code(item, source=info["Id"]), 206)
+sql(BOX, "UPDATE accounts SET disabled=true")
+expect("a disabled account", code(item, source=info["Id"]), 401)
+sql(BOX, "UPDATE accounts SET disabled=false")
+sql(BOX, "UPDATE config SET value='false' WHERE key='jellyfin_api'")
+expect("switched off", code(item, source=info["Id"]), 404)
+
+log = pathlib.Path(os.environ["HEYA_TEST_LOG"]).read_text()
+expect("nothing secret in the log", [s for s in (token, second["AccessToken"], source["Id"], info["Id"], PASSWORD) if s in log], [])
+print(f"failed: {len(failed)}")
+raise SystemExit(bool(failed))

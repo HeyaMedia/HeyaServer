@@ -12,6 +12,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_sign_in.py` | Checks how apps sign in: tokens, limits on wrong passwords and what ends a sign-in |
 | `check_lists.py` | Checks lists, titles and pictures, and that they stay hidden without a right to the library |
 | `check_marks.py` | Checks watched marks, saved titles, reports of players and the answer before playing |
+| `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |
 | `proxy.py` | Records what a client asks. It replaces passwords, tokens, names and addresses |
 
 ## Compare Heya with Jellyfin
@@ -22,7 +23,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 
 To check another server, set `JELLYFIN_URL`, `JELLYFIN_USER` and `JELLYFIN_PASSWORD` and run `compare.py` alone.
 
-Run `check_sign_in.py`, `check_lists.py` and `check_marks.py` in the same way.
+Run each `check_*.py` in the same way.
 
 The walk changes the watched state of one episode. Do not run it against a server that people use.
 
