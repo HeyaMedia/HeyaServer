@@ -1,5 +1,6 @@
-//! Public directories: radio stations from radio-browser.info and podcasts from
-//! Apple. A request carries only the search, never the account.
+//! Public directories: podcasts from Apple, and what the radio stations of
+//! radio-browser.info share with them. A request carries only the search, never
+//! the account.
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock, Mutex},
@@ -20,11 +21,9 @@ use uuid::Uuid;
 
 use super::{ApiError, Result, Session, kept::Kept, net, store};
 
-const RADIO: &str = "https://all.api.radio-browser.info/json/";
+pub(super) const RADIO: &str = "https://all.api.radio-browser.info/json/";
 const APPLE: &str = "https://itunes.apple.com/";
 const PAGE: usize = 60;
-const MAX_OFFSET: usize = 1200;
-const MAX_COUNTRIES: usize = 250;
 const FRESH: Duration = Duration::from_secs(15 * 60);
 const MAX_CACHED: usize = 128;
 
@@ -72,7 +71,7 @@ async fn read(url: Url) -> Result<Arc<Value>> {
     Ok(value)
 }
 
-fn address(base: &str, path: &str, query: &[(&str, &str)]) -> Result<Url> {
+pub(super) fn address(base: &str, path: &str, query: &[(&str, &str)]) -> Result<Url> {
     let mut url = Url::parse(base)
         .and_then(|base| base.join(path))
         .map_err(|_| unavailable())?;
@@ -81,7 +80,7 @@ fn address(base: &str, path: &str, query: &[(&str, &str)]) -> Result<Url> {
 }
 
 /// Trimmed text that fits the limit of the column it can be saved in.
-fn words(value: &Value, max: usize) -> Option<String> {
+pub(super) fn words(value: &Value, max: usize) -> Option<String> {
     let text = value.as_str()?.split_whitespace().collect::<Vec<_>>();
     let mut text = text.join(" ");
     text.retain(|c| !c.is_control());
@@ -91,7 +90,7 @@ fn words(value: &Value, max: usize) -> Option<String> {
 }
 
 /// The directory writes "The United States Of America".
-fn country(name: &Value) -> Option<String> {
+pub(super) fn country(name: &Value) -> Option<String> {
     let name = words(name, 120)?
         .replace(" Of ", " of ")
         .replace(" And ", " and ");
@@ -109,223 +108,6 @@ fn search(query: Option<&String>) -> Result<Option<&str>> {
         return Err(invalid());
     }
     Ok(query)
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub(super) struct DirectoryStationQuery {
-    /// Part of a station's name.
-    q: Option<String>,
-    /// A genre or another tag, such as "jazz".
-    tag: Option<String>,
-    /// A two-letter country code.
-    country: Option<String>,
-    offset: Option<usize>,
-}
-
-#[derive(Debug, PartialEq, Serialize, JsonSchema)]
-pub(super) struct DirectoryStation {
-    /// The directory's ID, for reporting that the station was played.
-    stationuuid: Option<Uuid>,
-    title: String,
-    stream_url: String,
-    genre: Option<String>,
-    country: Option<String>,
-    language: Option<String>,
-    codec: Option<String>,
-    bitrate_kbps: Option<u32>,
-    #[serde(serialize_with = "crate::http::cover_address")]
-    image_url: Option<String>,
-    /// The account's station with the same stream.
-    saved: Option<Uuid>,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub(super) struct StationDirectory {
-    items: Vec<DirectoryStation>,
-    next_offset: Option<usize>,
-}
-
-#[derive(Debug, PartialEq, Serialize, JsonSchema)]
-pub(super) struct DirectoryCountry {
-    code: String,
-    name: String,
-    stations: u64,
-}
-
-/// Names that say what a station plays. Tags also hold places, owners and slogans.
-const GENRES: [&str; 38] = [
-    "pop",
-    "rock",
-    "news",
-    "jazz",
-    "classical",
-    "electronic",
-    "dance",
-    "house",
-    "techno",
-    "trance",
-    "oldies",
-    "60s",
-    "70s",
-    "80s",
-    "90s",
-    "hip hop",
-    "hip-hop",
-    "rap",
-    "rnb",
-    "country",
-    "ambient",
-    "chillout",
-    "lounge",
-    "metal",
-    "blues",
-    "soul",
-    "funk",
-    "reggae",
-    "folk",
-    "latin",
-    "talk",
-    "sports",
-    "christmas",
-    "christian",
-    "public radio",
-    "top 40",
-    "hits",
-    "alternative",
-];
-
-/// The most telling tag, with a capital letter. A tag that only names the
-/// station's country says nothing about what it plays.
-fn genre(tags: &Value, places: &[String]) -> Option<String> {
-    let tags = words(tags, 4000)?;
-    let tags = tags
-        .split(',')
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty() && tag.len() <= 110)
-        .filter(|tag| !places.contains(&tag.to_lowercase()));
-    let tag = tags
-        .clone()
-        .find(|tag| {
-            let tag = tag.to_lowercase();
-            GENRES.contains(&tag.as_str()) || tag.split(' ').any(|word| GENRES.contains(&word))
-        })
-        .or_else(|| tags.clone().next())?;
-    let mut letters = tag.chars();
-    let first = letters.next()?;
-    Some(first.to_uppercase().chain(letters).collect())
-}
-
-fn station(row: &Value) -> Option<DirectoryStation> {
-    let first = |value: &Value, max| {
-        words(value, 4000)?
-            .split(',')
-            .map(str::trim)
-            .find(|part| !part.is_empty() && part.len() <= max)
-            .map(str::to_owned)
-    };
-    let country = country(&row["country"]);
-    let places: Vec<_> = country
-        .iter()
-        .cloned()
-        .chain(words(&row["country"], 120))
-        .map(|name| name.to_lowercase())
-        .collect();
-    Some(DirectoryStation {
-        stationuuid: row["stationuuid"].as_str().and_then(|id| id.parse().ok()),
-        title: words(&row["name"], 240)?,
-        stream_url: public(&row["url_resolved"]).or_else(|| public(&row["url"]))?,
-        genre: genre(&row["tags"], &places),
-        country,
-        language: first(&row["language"], 120),
-        codec: words(&row["codec"], 24).filter(|codec| codec != "UNKNOWN"),
-        bitrate_kbps: row["bitrate"]
-            .as_u64()
-            .and_then(|rate| u32::try_from(rate).ok())
-            .filter(|rate| (1..=9999).contains(rate)),
-        image_url: public(&row["favicon"]),
-        saved: None,
-    })
-}
-
-fn station_rows(value: &Value) -> Vec<DirectoryStation> {
-    let mut seen = HashSet::new();
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(station)
-        .filter(|station| seen.insert(station.stream_url.clone()))
-        .collect()
-}
-
-pub(super) async fn stations(
-    session: Session,
-    State(pool): State<PgPool>,
-    Query(query): Query<DirectoryStationQuery>,
-) -> Result<Json<StationDirectory>> {
-    let offset = query.offset.unwrap_or_default();
-    let country = query.country.as_deref().filter(|code| !code.is_empty());
-    if offset > MAX_OFFSET
-        || country.is_some_and(|c| c.len() != 2 || !c.bytes().all(|b| b.is_ascii_alphabetic()))
-    {
-        return Err(invalid());
-    }
-    let (from, size) = (offset.to_string(), PAGE.to_string());
-    // Only secure streams play in Heya. The most played come first.
-    let mut fields = vec![
-        ("is_https", "true"),
-        ("hidebroken", "true"),
-        ("order", "clickcount"),
-        ("reverse", "true"),
-        ("limit", &size),
-        ("offset", &from),
-    ];
-    fields.extend(search(query.q.as_ref())?.map(|q| ("name", q)));
-    fields.extend(search(query.tag.as_ref())?.map(|tag| ("tag", tag)));
-    fields.extend(country.map(|code| ("countrycode", code)));
-    let answer = read(address(RADIO, "stations/search", &fields)?).await?;
-    let mut items = station_rows(&answer);
-    let urls: Vec<_> = items.iter().map(|item| item.stream_url.as_str()).collect();
-    let saved: HashMap<String, Uuid> = sqlx::query_as(
-        "SELECT stream_url,id FROM radio_stations WHERE account_id=$1 AND stream_url=ANY($2)",
-    )
-    .bind(session.user)
-    .bind(urls)
-    .fetch_all(&pool)
-    .await?
-    .into_iter()
-    .collect();
-    for item in &mut items {
-        item.saved = saved.get(&item.stream_url).copied();
-    }
-    let more = answer.as_array().is_some_and(|rows| rows.len() == PAGE);
-    Ok(Json(StationDirectory {
-        items,
-        next_offset: (more && offset + PAGE <= MAX_OFFSET).then_some(offset + PAGE),
-    }))
-}
-
-fn country_rows(value: &Value) -> Vec<DirectoryCountry> {
-    let mut countries: Vec<_> = value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            Some(DirectoryCountry {
-                code: words(&row["iso_3166_1"], 2).filter(|code| code.len() == 2)?,
-                name: country(&row["name"])?,
-                stations: row["stationcount"].as_u64().filter(|count| *count > 0)?,
-            })
-        })
-        .collect();
-    countries.sort_by(|a, b| b.stations.cmp(&a.stations).then(a.name.cmp(&b.name)));
-    countries.truncate(MAX_COUNTRIES);
-    countries
-}
-
-pub(super) async fn countries(_: Session) -> Result<Json<Vec<DirectoryCountry>>> {
-    let answer = read(address(RADIO, "countries", &[("hidebroken", "true")])?).await?;
-    Ok(Json(country_rows(&answer)))
 }
 
 /// Apple's main podcast categories.
@@ -506,8 +288,10 @@ pub(super) struct ClickPath {
 /// nothing about the account.
 pub(super) async fn click(
     _: Session,
+    State(pool): State<PgPool>,
     Path(ClickPath { stationuuid }): Path<ClickPath>,
 ) -> Result<StatusCode> {
+    super::catalog::want_https(&pool, &[stationuuid]).await?;
     CLICKS
         .read(&stationuuid.to_string(), async || {
             let url = address(RADIO, &format!("url/{stationuuid}"), &[])?;
@@ -528,42 +312,6 @@ pub(super) async fn click(
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn keeps_only_stations_the_player_can_open() {
-        let rows = station_rows(&json!([
-            {"name": " Jazz\tLounge ", "url_resolved": "https://radio.example.com/jazz",
-             "tags": ",smooth jazz,lounge", "country": "Denmark", "language": "danish,english",
-             "codec": "UNKNOWN", "bitrate": 0, "favicon": "http://radio.example.com/icon.png"},
-            {"name": "Same stream", "url_resolved": "https://radio.example.com/jazz"},
-            {"name": "Other port", "url_resolved": "https://radio.example.com:8443/live"},
-            {"name": "Moved", "url_resolved": "", "url": "https://radio.example.com/old",
-             "tags": "généraliste,rock", "codec": "MP3", "bitrate": 128},
-            {"name": "", "url_resolved": "https://radio.example.com/unnamed"}
-        ]));
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].title, "Jazz Lounge");
-        assert_eq!(rows[0].genre.as_deref(), Some("Smooth jazz"));
-        assert_eq!(rows[0].language.as_deref(), Some("danish"));
-        assert_eq!((&rows[0].codec, rows[0].bitrate_kbps), (&None, None));
-        assert_eq!(rows[0].image_url, None);
-        assert_eq!(rows[1].stream_url, "https://radio.example.com/old");
-        assert_eq!(rows[1].genre.as_deref(), Some("Rock"));
-        assert_eq!(rows[1].bitrate_kbps, Some(128));
-        assert!(station_rows(&json!({"error": "busy"})).is_empty());
-    }
-
-    #[test]
-    fn orders_countries_by_stations() {
-        let rows = country_rows(&json!([
-            {"name": "Denmark", "iso_3166_1": "DK", "stationcount": 90},
-            {"name": "", "iso_3166_1": "XX", "stationcount": 900},
-            {"name": "The Isle Of Man", "iso_3166_1": "IM", "stationcount": 5000}
-        ]));
-        let codes: Vec<_> = rows.iter().map(|row| row.code.as_str()).collect();
-        assert_eq!(codes, ["IM", "DK"]);
-        assert_eq!(rows[0].name, "Isle of Man");
-    }
 
     #[test]
     fn reads_podcast_results_and_charts() {

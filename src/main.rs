@@ -220,6 +220,13 @@ async fn run(
         tasks.spawn(async move {
             runtime::guarded("scheduler", || scheduler::run(own.clone(), end.clone())).await
         });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("radio stations", || {
+                http::keep_stations(own.clone(), end.clone())
+            })
+            .await
+        });
     }
     tasks.spawn(runtime::heartbeat(
         pool.clone(),

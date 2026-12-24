@@ -25,13 +25,49 @@ static DNS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(
 pub(super) enum Error {
     Url,
     Unreachable,
+    /// The server answered that it does not want this now.
+    Refused,
     TooLarge,
 }
 
 pub(super) fn url(raw: &str) -> Result<Url, Error> {
+    let url = address(raw)?;
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.host_str().is_some_and(public_host)
+    {
+        return Err(Error::Url);
+    }
+    Ok(url)
+}
+
+/// The address of a radio stream. Many stations have no HTTPS, and many use a
+/// port of their own. The host must be public as for every other address.
+pub(super) fn stream(raw: &str) -> Result<Url, Error> {
+    let url = typed_stream(raw)?;
+    if !url.host_str().is_some_and(public_host) {
+        return Err(Error::Url);
+    }
+    Ok(url)
+}
+
+/// An address that a person typed. It may be at home, so the server keeps it
+/// for the player and never opens it without the check of `stream`.
+pub(super) fn typed_stream(raw: &str) -> Result<Url, Error> {
+    let url = address(raw)?;
+    let port = url.port_or_known_default().ok_or(Error::Url)?;
+    if !matches!(port, 80 | 443 | 1024..) {
+        return Err(Error::Url);
+    }
+    Ok(url)
+}
+
+fn address(raw: &str) -> Result<Url, Error> {
     let (scheme, address) = raw.split_once("://").ok_or(Error::Url)?;
     let authority = address.split(['/', '?', '#']).next().ok_or(Error::Url)?;
-    if !scheme.eq_ignore_ascii_case("https")
+    if !["http", "https"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
         || authority.is_empty()
         || authority.contains('@')
         || raw.len() > 2048
@@ -40,8 +76,7 @@ pub(super) fn url(raw: &str) -> Result<Url, Error> {
         return Err(Error::Url);
     }
     let url = Url::parse(raw).map_err(|_| Error::Url)?;
-    if url.port_or_known_default() != Some(443)
-        || !url.username().is_empty()
+    if !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
         || url.as_str().len() > 2048
@@ -61,7 +96,6 @@ pub(super) fn url(raw: &str) -> Result<Url, Error> {
                     | "x-amz-signature"
             )
         })
-        || !url.host_str().is_some_and(public_host)
     {
         return Err(Error::Url);
     }
@@ -136,7 +170,17 @@ fn checked_addresses(
     Ok(resolved)
 }
 
-async fn addresses(host: &str) -> Result<Vec<SocketAddr>, Error> {
+/// Where a host is, on the port of the address.
+async fn addresses(url: &Url) -> Result<Vec<SocketAddr>, Error> {
+    let port = url.port_or_known_default().ok_or(Error::Url)?;
+    let mut found = resolve(url.host_str().ok_or(Error::Url)?).await?;
+    for address in &mut found {
+        address.set_port(port);
+    }
+    Ok(found)
+}
+
+async fn resolve(host: &str) -> Result<Vec<SocketAddr>, Error> {
     if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
         return checked_addresses(std::iter::once(SocketAddr::new(ip, 443)));
     }
@@ -163,9 +207,7 @@ async fn addresses(host: &str) -> Result<Vec<SocketAddr>, Error> {
 }
 
 pub(super) async fn public(url: &Url) -> Result<(), Error> {
-    addresses(url.host_str().ok_or(Error::Url)?)
-        .await
-        .map(|_| ())
+    addresses(url).await.map(|_| ())
 }
 
 struct Pinned {
@@ -183,32 +225,54 @@ impl Resolve for Pinned {
     }
 }
 
-fn redirect(base: &Url, location: &str) -> Result<Url, Error> {
+/// `accept` is `url` or `stream`.
+fn redirect(
+    base: &Url,
+    location: &str,
+    accept: fn(&str) -> Result<Url, Error>,
+) -> Result<Url, Error> {
     if location.is_empty()
         || location.len() > 2048
         || location.contains(|c: char| c == '\\' || c.is_control() || c.is_whitespace())
     {
         return Err(Error::Url);
     }
-    url(base.join(location).map_err(|_| Error::Url)?.as_str())
+    accept(base.join(location).map_err(|_| Error::Url)?.as_str())
 }
 
 /// Ask for an address and follow its redirects. Every address on the way is
 /// checked, and the caller reads the body.
 pub(super) async fn open(
-    mut target: Url,
+    target: Url,
     headers: &[(header::HeaderName, &str)],
 ) -> Result<(Url, Response), Error> {
+    travel(target, headers, true).await
+}
+
+/// The same for the address of a radio stream.
+pub(super) async fn open_stream(
+    target: Url,
+    headers: &[(header::HeaderName, &str)],
+) -> Result<(Url, Response), Error> {
+    travel(target, headers, false).await
+}
+
+async fn travel(
+    mut target: Url,
+    headers: &[(header::HeaderName, &str)],
+    secure: bool,
+) -> Result<(Url, Response), Error> {
+    let accept = if secure { url } else { stream };
     for hop in 0..=MAX_REDIRECTS {
         let host = target.host_str().ok_or(Error::Url)?;
         let pinned = Pinned {
             host: host.into(),
-            addresses: addresses(host).await?,
+            addresses: addresses(&target).await?,
         };
         let client = Client::builder()
             .no_proxy()
             .user_agent("heya")
-            .https_only(true)
+            .https_only(secure)
             .referer(false)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -238,7 +302,7 @@ pub(super) async fn open(
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or(Error::Unreachable)?;
-            target = redirect(&target, location)?;
+            target = redirect(&target, location, accept)?;
             continue;
         }
         return Ok((target, response));
@@ -341,6 +405,9 @@ async fn download(
         (header::ACCEPT_ENCODING, "identity"),
     ];
     let (target, mut response) = open(target, &headers).await?;
+    if response.status() == StatusCode::TOO_MANY_REQUESTS || response.status().is_server_error() {
+        return Err(Error::Refused);
+    }
     if response.status() != StatusCode::OK
         || response
             .headers()
@@ -390,9 +457,27 @@ mod tests {
             assert_eq!(url(value), Err(Error::Url), "{value}");
         }
         let target = url("https://podcasts.example.com/feed?format=rss").unwrap();
-        assert_eq!(redirect(&target, "/new-feed").unwrap().path(), "/new-feed");
-        assert!(redirect(&target, "http://podcasts.example.com/feed").is_err());
-        assert!(redirect(&target, "//127.0.0.1/feed").is_err());
+        assert_eq!(
+            redirect(&target, "/new-feed", url).unwrap().path(),
+            "/new-feed"
+        );
+        assert!(redirect(&target, "http://podcasts.example.com/feed", url).is_err());
+        assert!(redirect(&target, "//127.0.0.1/feed", stream).is_err());
+    }
+
+    #[test]
+    fn a_radio_stream_may_lack_https_but_not_a_public_host() {
+        assert!(stream("http://radio.example.com:8000/live").is_ok());
+        assert!(stream("https://radio.example.com/live").is_ok());
+        for value in [
+            "http://192.168.1.3:8000/live",
+            "http://localhost:8000/live",
+            "http://radio.example.com:22/live",
+            "ftp://radio.example.com/live",
+            "http://user:password@radio.example.com/live",
+        ] {
+            assert_eq!(stream(value), Err(Error::Url), "{value}");
+        }
     }
 
     #[test]

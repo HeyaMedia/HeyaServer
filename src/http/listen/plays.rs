@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{ApiError, Result, Session, picture_url, stream_address, text};
+use super::{ApiError, Result, Session, invalid_source, net, picture_url, text};
 
 const DEFAULT: i64 = 20;
 const MAX: i64 = 50;
@@ -56,7 +56,7 @@ pub(super) async fn record(
 ) -> Result<StatusCode> {
     let title = text(input.title, 240)?;
     let image = picture_url(input.image_url)?;
-    let url = stream_address(&input.stream_url).await?;
+    let url = net::typed_stream(&input.stream_url).map_err(|_| invalid_source())?;
     sqlx::query(
         "INSERT INTO radio_plays AS p(account_id,station_id,station_uuid,name,stream_url,image_url,played_at)
          VALUES ($1,(SELECT id FROM radio_stations WHERE id=$2 AND account_id=$1),$3,$4,$5,$6,

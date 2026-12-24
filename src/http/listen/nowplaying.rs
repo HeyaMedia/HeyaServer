@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use super::{Result, Session, kept::Kept, net, source_url};
+use super::{Result, Session, kept::Kept, net, stream_url};
 
 /// The largest distance between two metadata blocks that is followed.
 const MAX_INTERVAL: usize = 64 * 1024;
@@ -29,7 +29,7 @@ pub(super) struct NowPlaying {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StreamQuery {
-    /// The public HTTPS address of the stream.
+    /// The public address of the stream.
     url: String,
 }
 
@@ -37,7 +37,7 @@ pub(super) async fn now_playing(
     _: Session,
     Query(query): Query<StreamQuery>,
 ) -> Result<Json<Option<NowPlaying>>> {
-    let url = source_url(&query.url)?;
+    let url = stream_url(&query.url)?;
     let playing: std::result::Result<Arc<_>, Infallible> = PLAYING
         .read(url.clone().as_str(), async || Ok(read(url).await))
         .await;
@@ -50,7 +50,7 @@ async fn read(url: Url) -> Option<NowPlaying> {
     let _slot = STREAMS.try_acquire().ok()?;
     tokio::time::timeout(TIMEOUT, async {
         let headers = [(header::HeaderName::from_static("icy-metadata"), "1")];
-        let (_, response) = net::open(url, &headers).await.ok()?;
+        let (_, response) = net::open_stream(url, &headers).await.ok()?;
         if !response.status().is_success() {
             return None;
         }

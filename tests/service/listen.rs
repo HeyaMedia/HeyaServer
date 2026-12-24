@@ -27,6 +27,7 @@ async fn private_radio_and_podcasts() {
     let alice = Api::login(&service, &server, &alice).await;
     let bob = Api::login(&service, &server, &bob).await;
     radio(&alice, &bob, &db).await;
+    directory(&alice, &db).await;
     podcast(&alice, &bob, &db, cache.path()).await;
     server.stop().await;
 }
@@ -48,7 +49,9 @@ async fn radio(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     let favorite = format!("{path}/favorite");
     assert_eq!(station["stream_url"], inputs["stream_url"]);
     assert_eq!(station["country"], inputs["country"]);
-    assert_eq!(station["image_url"], inputs["image_url"]);
+    // The client reads the picture from this server.
+    let picture = station["image_url"].as_str().unwrap();
+    assert!(picture.starts_with("/v1/pictures/artwork/cover?"));
     assert_eq!(station["favorite"], false);
     assert_eq!(bob.get(route).await, empty);
     assert_eq!(
@@ -73,9 +76,9 @@ async fn radio(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
         id
     );
     for rejected in [
-        "http://8.8.8.8/radio",
-        "https://127.0.0.1/radio",
-        "https://[::1]/radio",
+        "ftp://8.8.8.8/radio",
+        "http://8.8.8.8:22/radio",
+        "https://name:password@8.8.8.8/radio",
     ] {
         let mut payload = inputs.clone();
         payload["stream_url"] = json!(rejected);
@@ -92,6 +95,16 @@ async fn radio(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     .execute(db)
     .await
     .unwrap();
+    // A station can lack HTTPS, and one that a person types can be at home.
+    for accepted in ["http://8.8.8.8:8000/radio", "http://192.168.1.9:8000/live"] {
+        let mut payload = inputs.clone();
+        payload["stream_url"] = json!(accepted);
+        let own = write(bob, route, Method::POST, payload, 200).await;
+        assert_eq!(own["stream_url"], accepted);
+    }
+    // The server itself never opens the one at home.
+    let home = "/v1/radio/now-playing?url=http%3A%2F%2F127.0.0.1%3A8000%2Flive";
+    bob.request(Method::GET, home, None, 400).await;
     let first = alice.get("/v1/radio?limit=1").await;
     assert_eq!(first["items"][0]["id"], id);
     assert_eq!(first["next_offset"], 1);
@@ -113,6 +126,64 @@ async fn radio(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     );
     alice.request(Method::DELETE, &path, None, 204).await;
     alice.request(Method::DELETE, &path, None, 404).await;
+}
+
+async fn directory(api: &Api<'_>, db: &PgPool) {
+    sqlx::raw_sql(
+        "INSERT INTO radio_catalog(id,name,search,listed_url,stream_url,country,country_name,
+             languages,genres,clicks,working,same_as)
+         SELECT uuidv7(),'Station '||n,'station '||n||E'\\n','https://8.8.8.8/'||n,
+             'https://8.8.8.8/'||n,'DK','Denmark','{Danish}','{Pop}',n,true,NULL
+         FROM generate_series(1,70) n;
+         INSERT INTO radio_catalog(id,name,search,listed_url,stream_url,country,country_name,
+             languages,genres,clicks,working,same_as) VALUES
+         ('00000000-0000-0000-0000-0000000000a1','ANR',E'anr\\nanr dk nordjylland',
+          'http://8.8.8.8/anr','https://8.8.8.8/anr','DK','Denmark','{Danish}','{}',5,true,NULL),
+         ('00000000-0000-0000-0000-0000000000a2','Kanran',E'kanran\\n','https://8.8.8.8/k',
+          'https://8.8.8.8/k','SE','Sweden','{Swedish}','{Jazz,Pop}',90,true,NULL),
+         ('00000000-0000-0000-0000-0000000000a3','ANR (AAC)',E'anr aac\\n','http://8.8.8.8/b',
+          'http://8.8.8.8/b','DK','Denmark','{}','{}',1,true,'00000000-0000-0000-0000-0000000000a1'),
+         ('00000000-0000-0000-0000-0000000000a4','ANR Gone',E'anr gone\\n','http://8.8.8.8/c',
+          'http://8.8.8.8/c','DK','Denmark','{}','{}',1,false,NULL)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let route = "/v1/radio/directory";
+    let titles = |page: &Value| -> Vec<String> {
+        let items = page["items"].as_array().unwrap();
+        let title = |item: &Value| item["title"].as_str().unwrap().to_owned();
+        items.iter().map(title).collect()
+    };
+    // The best name comes before the most played, and a copy never shows.
+    let found = api.get(&format!("{route}?q=anr")).await;
+    assert_eq!(titles(&found), ["ANR", "Kanran"]);
+    assert_eq!(found["total"], 2);
+    assert_eq!(found["items"][0]["stream_url"], "https://8.8.8.8/anr");
+    let danish = api
+        .get(&format!("{route}?country=dk&language=danish"))
+        .await;
+    assert_eq!(danish["total"], 71);
+    assert_eq!(danish["next_offset"], 60);
+    assert_eq!(danish["items"][0]["title"], "Station 70");
+    let rest = api.get(&format!("{route}?country=DK&offset=60")).await;
+    assert_eq!(rest["items"].as_array().unwrap().len(), 11);
+    assert_eq!(rest["next_offset"], Value::Null);
+    let jazz = api.get(&format!("{route}?tag=jazz")).await;
+    assert_eq!(titles(&jazz), ["Kanran"]);
+    let countries = api.get(&format!("{route}/countries")).await;
+    assert_eq!(
+        countries[0],
+        json!({"code":"DK","name":"Denmark","stations":71})
+    );
+    let genres = api.get(&format!("{route}/genres?country=SE")).await;
+    assert_eq!(genres.as_array().unwrap().len(), 2);
+    let languages = api.get(&format!("{route}/languages")).await;
+    assert_eq!(languages[0], json!({"name":"Danish","stations":71}));
+    let names = format!("{route}/00000000-0000-0000-0000-0000000000a1/names");
+    let other = json!({"name":"Aalborg Nærradio"});
+    let refused = api.request(Method::POST, &names, Some(&other), 403).await;
+    assert_eq!(refused["code"], "admin_required");
 }
 
 const ALICE_FEED: &str = "https://8.8.8.8/feed.xml";

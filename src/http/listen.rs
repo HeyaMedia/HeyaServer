@@ -1,5 +1,6 @@
 //! Personal internet radio and podcast sources.
 mod cache;
+mod catalog;
 mod directory;
 mod feed;
 mod kept;
@@ -8,6 +9,7 @@ mod nowplaying;
 mod plays;
 mod preview;
 mod radio;
+mod stations;
 mod store;
 mod undo;
 
@@ -30,6 +32,7 @@ use super::{
     ApiError, bulk,
     client::{Identity, Session, address_source, hidden, protected},
 };
+pub(crate) use catalog::follow as keep_stations;
 pub(super) use net::{picture, picture_host};
 use radio::Station;
 use store::{Episode, Podcast, Progress};
@@ -53,7 +56,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 protected(op)
                     .id("saveRadioStation")
                     .tag("Listen")
-                    .summary("Save a public HTTPS radio station")
+                    .summary("Save a radio station by its address")
                     .response::<200, Json<Station>>()
             }),
         )
@@ -126,22 +129,52 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         )
         .api_route(
             "/v1/radio/directory",
-            get_with(directory::stations, |op| {
+            get_with(stations::stations, |op| {
                 protected(op)
                     .id("searchRadioDirectory")
                     .tag("Listen")
-                    .summary("Search the public radio directory, most played first")
-                    .response::<200, Json<directory::StationDirectory>>()
+                    .summary("Search the stations of the public radio directory")
+                    .response::<200, Json<stations::StationDirectory>>()
             }),
         )
         .api_route(
             "/v1/radio/directory/countries",
-            get_with(directory::countries, |op| {
+            get_with(stations::countries, |op| {
                 protected(op)
                     .id("listRadioCountries")
                     .tag("Listen")
-                    .summary("List the countries of the public radio directory")
-                    .response::<200, Json<Vec<directory::DirectoryCountry>>>()
+                    .summary("List the countries that have radio stations")
+                    .response::<200, Json<Vec<stations::DirectoryCountry>>>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/directory/languages",
+            get_with(stations::languages, |op| {
+                protected(op)
+                    .id("listRadioLanguages")
+                    .tag("Listen")
+                    .summary("List the languages of the radio stations")
+                    .response::<200, Json<Vec<stations::Group>>>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/directory/genres",
+            get_with(stations::genres, |op| {
+                protected(op)
+                    .id("listRadioGenres")
+                    .tag("Listen")
+                    .summary("List the genres of the radio stations")
+                    .response::<200, Json<Vec<stations::Group>>>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/directory/{id}/names",
+            post_with(stations::add_name, |op| {
+                protected(op)
+                    .id("addRadioStationName")
+                    .tag("Listen")
+                    .summary("Give a station another name that a search finds")
+                    .response::<204, ()>()
             }),
         )
         .api_route(
@@ -385,10 +418,8 @@ fn picture_url(value: Option<String>) -> Result<Option<String>> {
         .transpose()
 }
 
-async fn stream_address(raw: &str) -> Result<Url> {
-    let url = source_url(raw)?;
-    net::public(&url).await.map_err(|_| invalid_source())?;
-    Ok(url)
+fn stream_url(raw: &str) -> Result<Url> {
+    net::stream(raw).map_err(|_| invalid_source())
 }
 
 async fn load_feed(user: Uuid, url: Url) -> Result<feed::Feed> {
@@ -463,7 +494,7 @@ async fn add_station(
         .map(|value| text(value, 120))
         .transpose()?;
     input.image_url = picture_url(input.image_url.take())?;
-    let url = stream_address(&input.stream_url).await?;
+    let url = net::typed_stream(&input.stream_url).map_err(|_| invalid_source())?;
     Ok(Json(
         radio::save_station(&pool, session.user, url.as_str(), input).await?,
     ))
