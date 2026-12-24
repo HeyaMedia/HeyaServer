@@ -1052,12 +1052,12 @@ async fn submit_one(
     // The item needs a provider and the queue is full. That is not an attempt.
     // Look at others meanwhile.
     if matches!(&submission, Err(Error::Service { code, .. }) if code == "needs_place") {
-        // A store answers about one item in three seconds. Thousands that all
+        // A store answers about two items a second. Thousands that all
         // came back every few minutes would take the turns of those that need
         // no store, so each one waits for those before it.
         sqlx::query(
             "UPDATE entity_metadata m SET next_retry_at=now()+greatest(interval '5 minutes',
-               least(interval '6 hours',interval '3 seconds'*(SELECT count(*) FROM entity_metadata w
+               least(interval '6 hours',interval '0.5 seconds'*(SELECT count(*) FROM entity_metadata w
                  WHERE w.match_state='queued' AND w.kind=m.kind AND w.next_retry_at>now())))
              WHERE entity_id=$1 AND match_state='queued'",
         )
