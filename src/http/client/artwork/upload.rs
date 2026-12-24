@@ -104,6 +104,14 @@ pub(in crate::http) async fn prune_uploads(pool: &PgPool, item: Uuid) -> anyhow:
         .filter_map(|value| value.rsplit_once('/'))
         .map(|(_, hash)| format!("{hash}.webp"))
         .collect();
+    // Delete only in a folder of our own: a link could lead anywhere, also
+    // into a library.
+    if !tokio::fs::symlink_metadata(folder(item))
+        .await
+        .is_ok_and(|found| found.is_dir())
+    {
+        return Ok(());
+    }
     let Ok(mut files) = tokio::fs::read_dir(folder(item)).await else {
         return Ok(());
     };
