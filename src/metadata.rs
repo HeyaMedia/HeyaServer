@@ -2,6 +2,7 @@
 mod acoustic;
 mod ahead;
 mod collections;
+pub mod copies;
 mod credits;
 mod display_links;
 mod documents;

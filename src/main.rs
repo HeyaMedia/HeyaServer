@@ -174,6 +174,7 @@ async fn run(
     }
     if worker {
         tasks.spawn(jobs::work(pool.clone(), stop.clone()));
+        tasks.spawn(metadata::copies::follow(pool.clone(), stop.clone()));
     }
     if cron {
         tasks.spawn(scheduler::run(pool.clone(), stop.clone()));

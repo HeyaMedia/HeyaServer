@@ -36,16 +36,7 @@ impl Copies {
                 "artist", "album", "track", "movie", "series", "season", "episode",
             ],
         };
-        static KEPT: LazyLock<crate::kept::Kept<(Vec<Uuid>, Vec<&'static str>), Copies>> =
-            LazyLock::new(Default::default);
-        let mut libs = libs.to_vec();
-        libs.sort_unstable();
-        let mut copies = KEPT
-            .get(
-                (libs.clone(), kinds.clone()),
-                Self::read(pool.clone(), libs, kinds),
-            )
-            .await?;
+        let mut copies = Self::read(pool, libs, &kinds).await?;
         // Old bookmarks still address the exact requested root.
         if let Some(id) = request.id {
             copies.show(id);
@@ -73,37 +64,14 @@ impl Copies {
         self.groups.insert(id, ids);
     }
 
-    async fn read(
-        pool: PgPool,
-        libs: Vec<Uuid>,
-        kinds: Vec<&'static str>,
-    ) -> Result<Self, ApiError> {
-        let (pool, libs) = (&pool, &libs[..]);
+    async fn read(pool: &PgPool, libs: &[Uuid], kinds: &[&str]) -> Result<Self, ApiError> {
         let mut copies = Self::default();
-        // A recording can appear on multiple albums, or more than once on one
-        // release. Keep those appearances distinct. Never join on title alone.
         let groups: Vec<(String, Vec<Uuid>)> = sqlx::query_as(
-            "WITH shared AS MATERIALIZED (
-                SELECT provider_entity_key FROM entity_metadata
-                WHERE match_state='ready' AND provider_entity_key IS NOT NULL
-                GROUP BY provider_entity_key HAVING count(*)>1
-             ) SELECT e.kind, array_agg(e.id ORDER BY e.lossless DESC, (m.document_key IS NOT NULL) DESC, e.id)
-             -- Few keys are shared, so rows of the large tables are looked up by key.
-             -- OFFSET 0 keeps the planner from scanning them on its overestimate.
-             FROM shared k
-             CROSS JOIN LATERAL (SELECT entity_id,document_key FROM entity_metadata
-                 WHERE provider_entity_key=k.provider_entity_key AND match_state='ready' OFFSET 0) m
-             CROSS JOIN LATERAL (SELECT id,kind,parent_id,lossless FROM entities
-                 WHERE id=m.entity_id AND available AND library_id=ANY($1) AND kind=ANY($2) OFFSET 0) e
-             LEFT JOIN LATERAL (SELECT provider_entity_key FROM entity_metadata
-                 WHERE entity_id=e.parent_id AND match_state='ready' OFFSET 0) p ON true
-             LEFT JOIN music_tracks t ON t.id=e.id
-             LEFT JOIN tv_series s ON s.id=e.id
-             LEFT JOIN tv_seasons n ON n.id=e.id
-             LEFT JOIN LATERAL (SELECT episode_number FROM tv_episodes WHERE id=e.id OFFSET 0) ep ON true
-             GROUP BY e.kind,k.provider_entity_key,coalesce(p.provider_entity_key,e.parent_id),
-                      s.anime,n.season_number,ep.episode_number,t.disc_number,t.track_number
-             HAVING count(*)>1",
+            "SELECT e.kind,array_agg(e.id ORDER BY e.lossless DESC,(m.document_key IS NOT NULL) DESC,e.id)
+             FROM entity_copies c JOIN entities e ON e.id=c.entity_id
+             LEFT JOIN entity_metadata m ON m.entity_id=c.entity_id
+             WHERE e.available AND e.library_id=ANY($1) AND e.kind=ANY($2)
+             GROUP BY c.group_id,e.kind HAVING count(*)>1",
         )
         .bind(libs)
         .bind(kinds)

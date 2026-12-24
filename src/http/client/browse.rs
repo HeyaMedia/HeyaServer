@@ -1633,7 +1633,8 @@ const QUICK_FILTERS: &[(&str, &str)] = &[
     (
         "duplicates",
         // Few titles have two files for a part. Find those first.
-        "b.id IN (SELECT entity_id FROM entity_files GROUP BY entity_id,part_number HAVING count(*)>1)
+        "b.id IN (SELECT one.entity_id FROM entity_files one JOIN entity_files two
+            ON two.entity_id=one.entity_id AND two.part_number=one.part_number AND two.file_id>one.file_id)
          AND EXISTS(SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
          WHERE m.entity_id=b.id AND f.status<>'missing' GROUP BY m.part_number HAVING count(*)>1)",
     ),
@@ -1846,7 +1847,7 @@ async fn read_options(
         sql.push(")");
     }
     sql.push(") k) SELECT coalesce(kinds.found,'{}') kinds, ARRAY[");
-    // Songs, albums and artists have no credits, picture or certificate.
+    // Songs, albums and artists have no credits, picture, studio or network.
     let music = kinds
         .iter()
         .all(|kind| matches!(*kind, "track" | "album" | "artist"));
@@ -1861,6 +1862,14 @@ async fn read_options(
             }
             "unwatched" => "entities b LEFT JOIN history h ON h.item_id=b.id",
             "in_progress" | "watched" => "history h JOIN entities b ON b.id=h.item_id",
+            "unmatched" => {
+                sql.push(
+                    "(SELECT count(*) FROM entity_metadata m JOIN entities b ON b.id=m.entity_id",
+                );
+                scope(&mut sql, libs, kinds);
+                sql.push(" AND m.match_state IN ('needs_review','no_match'))");
+                continue;
+            }
             _ => "entities b",
         };
         sql.push("(SELECT count(*) FROM ").push(from);
@@ -1878,6 +1887,14 @@ async fn read_options(
             .push(" END,");
     };
     for (id, condition) in FIELD_AVAILABILITY {
+        if music
+            && matches!(
+                *id,
+                "country" | "studio" | "network" | "status" | "collection"
+            )
+        {
+            continue;
+        }
         any(&mut sql, id, "entities b", condition);
     }
     if !music {
