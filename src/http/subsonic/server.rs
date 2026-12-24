@@ -1,6 +1,7 @@
 //! What apps ask about the server and the account.
 
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::{
     answer::{Answer, Node, Refusal},
@@ -30,6 +31,23 @@ pub(super) fn token_info(caller: &Caller) -> Node {
     )
 }
 
+/// Whether Heya reads a music library of the account now, and how many songs
+/// there are. An app gets this too when it asks for a scan: it never starts one.
+pub(super) async fn scan(pool: &PgPool, caller: &Caller) -> Answer<Node> {
+    let libraries: Vec<Uuid> = lists::chosen(pool, caller, &Params::default()).await?;
+    let (scanning, songs): (bool, i64) = sqlx::query_as(
+        "SELECT EXISTS(SELECT FROM river_job WHERE kind='library_scan' AND state='running'
+                AND args->>'id'=ANY($1::uuid[]::text[])),
+            (SELECT coalesce(sum(items),0)::bigint FROM library_counts
+             WHERE library_id=ANY($1) AND kind='track')",
+    )
+    .bind(&libraries)
+    .fetch_one(pool)
+    .await?;
+    let status = Node::new().set("scanning", scanning).set("count", songs);
+    Ok(Node::new().one("scanStatus", status))
+}
+
 /// The account of the app itself. What others may do is not told.
 pub(super) async fn user(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
     if params
@@ -43,15 +61,15 @@ pub(super) async fn user(pool: &PgPool, caller: &Caller, params: &Params) -> Ans
     let mut user = Node::new()
         .set("username", caller.name.as_str())
         .set("streamRole", true)
+        .set("playlistRole", true)
+        .set("scrobblingEnabled", true)
         .set("downloadRole", rights.permissions.may_download)
         .maybe("maxBitRate", rights.limits.max_music_kbps);
-    // Not offered to an app, or not yet.
+    // Not offered to an app.
     for role in [
-        "scrobblingEnabled",
         "adminRole",
         "settingsRole",
         "uploadRole",
-        "playlistRole",
         "coverArtRole",
         "commentRole",
         "podcastRole",

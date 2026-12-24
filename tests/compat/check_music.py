@@ -5,11 +5,13 @@ With HEYA_OPENSUBSONIC, the `openapi` folder of the OpenSubsonic description,
 each JSON answer is also compared with that description.
 """
 
+import concurrent.futures
 import hashlib
 import http.client
 import json
 import os
 import pathlib
+import socket
 import subprocess
 import time
 import urllib.parse
@@ -203,7 +205,13 @@ folder = call("getMusicFolders", ME)["musicFolders"]["musicFolder"]
 expect("folders", [f["name"] for f in folder], ["Music"])
 me = call("getUser", ME, username=USER)["user"]
 expect("account", (me["username"], me["adminRole"], me["folder"]), (USER, False, [folder[0]["id"]]))
+expect("roles", (me["playlistRole"], me["scrobblingEnabled"]), (True, True))
 call("getUser", ME, code=50, username="someone")
+jobs = sql(BOX, "SELECT count(*) FROM river_job WHERE kind='library_scan'")
+for name in ("getScanStatus", "startScan"):
+    expect(f"answer of {name}", call(name, ME)["scanStatus"],
+           {"scanning": False, "count": int(sql(BOX, "SELECT count(*) FROM entities WHERE kind='track' AND available"))})
+expect("no scan was started", sql(BOX, "SELECT count(*) FROM river_job WHERE kind='library_scan'"), jobs)
 expect("unknown calls", call("jukeboxControl", ME, code=0, status=501, action="get")["error"]["message"],
        "Heya does not support this call.")
 
@@ -412,6 +420,30 @@ call("scrobble", ME, code=70, id=album["id"])
 call("scrobble", ME, code=10)
 expect("a refused play does not count", plays(), 3)
 
+# What a phone does when somebody seeks: parts of one song at once, one of them
+# near the end, and a connection that ends in the middle. It is one stream.
+sql(BOX, "UPDATE accounts SET max_streams=1; DELETE FROM playback_sessions")
+for more, all_bytes in (("", whole), ("&maxBitRate=130", small)):
+    size = len(all_bytes)
+    parts = [(0, None), (size // 2, None), (size - 4096, None), (size // 3, size // 3 + 65535), (0, 1), (size - 1, size - 1)]
+
+    def part(where_from, more=more):
+        start, end = where_from
+        got = ask(where + more, headers={"Range": f"bytes={start}-{'' if end is None else end}"})
+        return got[0], got[1]
+
+    with concurrent.futures.ThreadPoolExecutor(len(parts)) as pool:
+        got = list(pool.map(part, parts))
+    expect(f"parts at once {more}", [g == (206, all_bytes[a:None if b is None else b + 1]) for g, (a, b) in zip(got, parts)], [True] * len(parts))
+    cut = socket.create_connection(HOST.split(":"))
+    cut.sendall(f"GET {where}{more} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    expect("a start that is cut off", len(cut.recv(1000)) > 0, True)
+    cut.close()
+    expect(f"after a cut connection {more}", part((size // 2, None)), (206, all_bytes[size // 2:]))
+    expect(f"a part behind the end {more}", ask(where + more, headers={"Range": f"bytes={size}-"})[0], 416)
+expect("all of it is one stream", sql(BOX, "SELECT count(*) FROM playback_sessions"), "1")
+sql(BOX, "UPDATE accounts SET max_streams=NULL")
+
 # Rights, as they change.
 sql(BOX, "UPDATE accounts SET may_download=false")
 refused("download", 50)
@@ -454,7 +486,19 @@ switch(False)
 expect("off", ask(f"/rest/ping?{ME}")[0], 404)
 expect("Heya says so", heya("/v1/sessions/current", token=token)[1]["subsonic"], False)
 expect("no password while it is off", heya("/v1/account/app-passwords", {"name": "x"}, token=token)[1]["code"], "not_ready")
-switch(True)
+# As an administrator does it, and nobody else.
+SWITCH = "/v1/admin/apps/subsonic"
+expect("not for everybody", heya(SWITCH, {"enabled": True}, token=token, method="PUT")[0], 403)
+sql(BOX, "UPDATE accounts SET is_admin=true")
+got = heya(SWITCH, {"enabled": True}, token=token, method="PUT")
+expect("turned on", (got[0], got[1]["enabled"], got[1]["missing"]), (200, True, []))
+call("ping", ME)
+expect("turned off", heya(SWITCH, {"enabled": False}, token=token, method="PUT")[0], 200)
+expect("off again", ask(f"/rest/ping?{ME}")[0], 404)
+expect("turned on again", heya(SWITCH, {"enabled": True}, token=token, method="PUT")[0], 200)
+expect("written down", sql(BOX, "SELECT string_agg(action,' ' ORDER BY id) FROM audit_log WHERE action LIKE 'subsonic.%'"),
+       "subsonic.enabled subsonic.disabled subsonic.enabled")
+sql(BOX, "UPDATE accounts SET is_admin=false")
 call("ping", ME)
 sql(BOX, "UPDATE accounts SET disabled=true")
 call("ping", ME, code=40)

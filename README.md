@@ -79,6 +79,7 @@ Run `make backend-acceptance` from the Heya project root to check all three role
 - [Server commands](src/cli.rs)
 - [Library scanning and backend checklist](docs/library.md)
 - [Client API, sessions, and media delivery](docs/client.md)
+- [Music apps through the Subsonic API](docs/music-apps.md)
 - [Subtitle lookup and live library events](docs/subtitles-and-events.md)
 - [Server-owned browsing and search](docs/browse.md)
 - [Artwork previews and cache limits](docs/artwork.md)

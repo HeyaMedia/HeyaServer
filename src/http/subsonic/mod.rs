@@ -35,10 +35,7 @@ pub(super) const SWITCH: Switch = Switch {
     app: "subsonic",
     // What has to be done and tried before anybody can turn the API on. Take a
     // line out when it is. Tests set the value in their own database.
-    missing: &[
-        // One real app that has played from this server.
-        "real_app",
-    ],
+    missing: &[],
 };
 
 /// The calls below `/rest/` while the setting is on, and `others` for the rest.
@@ -125,6 +122,7 @@ async fn answer(
         "ping" => Node::new(),
         "getLicense" => server::license(),
         "getUser" => server::user(pool, &caller, params).await?,
+        "getScanStatus" | "startScan" => server::scan(pool, &caller).await?,
         "tokenInfo" => server::token_info(&caller),
         "getMusicFolders" => lists::folders(pool, &caller).await?,
         "getArtists" => lists::artists(pool, &caller, params).await?,
