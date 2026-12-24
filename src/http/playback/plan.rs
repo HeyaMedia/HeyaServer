@@ -1386,8 +1386,15 @@ mod tests {
             quality: Quality::Original,
             ..Profile::default()
         };
+        // This player cannot take Matroska as it is, with or without a limit.
         assert_eq!(
             super::decide(&probe, &original, "mkv", &limits).unwrap_err(),
+            "quality_unavailable"
+        );
+        let mut direct = probe.clone();
+        direct["format"]["format_name"] = "mov,mp4,m4a,3gp,3g2,mj2".into();
+        assert_eq!(
+            super::decide(&direct, &original, "mp4", &limits).unwrap_err(),
             "quality_not_allowed"
         );
     }
