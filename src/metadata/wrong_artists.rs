@@ -125,13 +125,13 @@ impl Fill {
             );
             self.loaded = true;
         }
-        let mut missing: Vec<Uuid> = records
+        // In the order of the caller, which puts what it can settle first.
+        let mut listed = HashSet::new();
+        let missing: Vec<Uuid> = records
             .iter()
-            .filter(|record| !self.credits.contains_key(record))
+            .filter(|record| !self.credits.contains_key(record) && listed.insert(**record))
             .copied()
             .collect();
-        missing.sort_unstable();
-        missing.dedup();
         // Several at a time: a whole library has many albums and songs.
         for chunk in missing.chunks(READS) {
             if self.down || Instant::now() > until {

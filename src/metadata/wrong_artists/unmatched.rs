@@ -14,7 +14,10 @@ use crate::metadata::{
 use anyhow::Result;
 use heya_metadata_client::{Client, Uuid};
 use sqlx::PgPool;
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 /// The albums and songs of unmatched artists, kept between rounds.
 pub(super) type Rows = Kept<Album>;
@@ -31,6 +34,8 @@ pub(super) struct Album {
     waiting: bool,
 }
 
+/// What a run may spend on reading, also when the checks before took long.
+const READING: Duration = Duration::from_secs(10);
 /// A few artists in a run, as each one is written.
 const BOUND: usize = 16;
 
@@ -91,16 +96,24 @@ pub(super) async fn pass(
     let scope = state.unmatched.scope(pool, kept::ARTISTS).await?;
     let rows = unbound(pool, scope.only.as_deref()).await?;
     let albums = state.unmatched.update(scope, rows, |album| album.artist);
-    // Read ahead for every artist that is due: one artist has few records.
-    let due: Vec<Uuid> = albums
+    // Read ahead for every artist that is due. An artist is settled when all of
+    // their records are read, so those that miss the fewest go first.
+    let mut due: Vec<Vec<Uuid>> = albums
         .chunk_by(|a, b| a.artist == b.artist)
         .filter(|entry| {
             !entry.iter().any(|item| item.album && item.waiting)
                 && !state.is_settled(Check::Unmatched, entry[0].artist, entry_stamp(entry))
         })
-        .flatten()
-        .filter_map(|item| item.record)
+        .map(|entry| {
+            let records = entry.iter().filter_map(|item| item.record);
+            records
+                .filter(|record| !state.credits.contains_key(record))
+                .collect()
+        })
         .collect();
+    due.sort_by_key(Vec::len);
+    let due = due.concat();
+    let until = until.max(Instant::now() + READING);
     // False leaves some for the next run.
     if !state.read_credits(pool, client, &due, until).await? {
         state.next = Some(Instant::now() + split::SOON);
