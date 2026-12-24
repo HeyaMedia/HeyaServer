@@ -5,6 +5,7 @@ Set up a dedicated server, protect its database and recover into a separate inst
 ## Prerequisites
 
 - Use a dedicated PostgreSQL database and role. Keep the database URL in a private service environment as `HEYA_DATABASE_URL`.
+- The server holds up to 32 database connections for its work and 24 more for pages. `HEYA_DB_MAX_CONNS` and `HEYA_DB_PAGE_CONNS` change the limits, from 8 to 200. PostgreSQL must allow their sum.
 - Give only the service account write access to `HEYA_DATA_DIR`. Its default is `.data` under the working directory.
 - Mount media read-only. Keep the data directory separate from the media and backup volumes.
 - Install FFmpeg, `ffprobe` and `bsdtar` on hosts that process media. Keep provider credentials on the metadata service.

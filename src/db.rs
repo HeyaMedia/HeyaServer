@@ -12,13 +12,26 @@ use uuid::Uuid;
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
 pub async fn connect() -> Result<PgPool> {
-    connect_up_to(32).await
+    connect_up_to(limit("HEYA_DB_MAX_CONNS", 32)?).await
 }
 
 /// Connections for pages alone. Matching can use all of the others at once,
 /// and a page would wait for seconds until one is free.
 pub async fn connect_for_pages() -> Result<PgPool> {
-    connect_up_to(24).await
+    connect_up_to(limit("HEYA_DB_PAGE_CONNS", 24)?).await
+}
+
+/// The most connections of one pool, from the environment. Background work
+/// holds several at once, so a very small pool would stall it.
+fn limit(variable: &str, default: u32) -> Result<u32> {
+    let Ok(text) = env::var(variable) else {
+        return Ok(default);
+    };
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|most| (8..=200).contains(most))
+        .with_context(|| format!("{variable} must be a number from 8 to 200"))
 }
 
 async fn connect_up_to(most: u32) -> Result<PgPool> {
