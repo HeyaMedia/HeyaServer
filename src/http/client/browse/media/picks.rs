@@ -245,28 +245,33 @@ async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Resu
             WHERE tag.label NOT IN ('','[no label]')
             GROUP BY tag.label ORDER BY n DESC,tag.label LIMIT 40
          ), sized AS MATERIALIZED (
-            SELECT wanted.n,wanted.label,found.name,found.albums FROM wanted
-            CROSS JOIN LATERAL (
-                SELECT min(own.name) AS name,
-                    array_agg(own.id ORDER BY own.year DESC NULLS LAST,own.id) AS albums
-                FROM (
-                    SELECT album.id,album.year,min(btrim(d.value)) AS name
-                    FROM library_files_details d
-                    JOIN entity_files s ON s.file_id=d.file_id
-                    JOIN entities t ON t.id=s.entity_id AND t.kind='track' AND t.available
-                    JOIN entities album ON album.id=t.parent_id AND album.kind='album'
-                        AND album.available AND album.library_id=ANY($2)
-                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
-                    WHERE d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
-                        AND d.ordinal=0 AND octet_length(d.value)<=1000
-                        AND lower(btrim(d.value))=wanted.label
-                    GROUP BY album.id,album.year
-                ) own
-            ) found
-            WHERE cardinality(found.albums)>=$4
-         ), top AS (
-            SELECT * FROM sized ORDER BY n DESC,label LIMIT 10
-         ) SELECT name,albums[1:$5] FROM top ORDER BY hashtextextended(label,$3) LIMIT 1",
+            -- Whether a label has enough albums shows in its first files. The
+            -- albums themselves are read for the one that is picked.
+            SELECT wanted.n,wanted.label FROM wanted
+            WHERE (SELECT count(DISTINCT head.album) FROM (
+                SELECT t.parent_id AS album FROM library_files_details d
+                JOIN entity_files s ON s.file_id=d.file_id
+                JOIN entities t ON t.id=s.entity_id AND t.kind='track' AND t.available
+                    AND t.library_id=ANY($2)
+                WHERE d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
+                    AND d.ordinal=0 AND octet_length(d.value)<=1000
+                    AND lower(btrim(d.value))=wanted.label LIMIT 1000) head)>=$4
+         ), picked AS MATERIALIZED (
+            SELECT label FROM (SELECT * FROM sized ORDER BY n DESC,label LIMIT 10) top
+            ORDER BY hashtextextended(label,$3) LIMIT 1
+         ) SELECT min(own.name),(array_agg(own.id ORDER BY own.year DESC NULLS LAST,own.id))[1:$5]
+         FROM (
+            SELECT album.id,album.year,min(btrim(d.value)) AS name FROM picked
+            JOIN library_files_details d ON lower(btrim(d.value))=picked.label
+                AND d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
+                AND d.ordinal=0 AND octet_length(d.value)<=1000
+            JOIN entity_files s ON s.file_id=d.file_id
+            JOIN entities t ON t.id=s.entity_id AND t.kind='track' AND t.available
+            JOIN entities album ON album.id=t.parent_id AND album.kind='album'
+                AND album.available AND album.library_id=ANY($2)
+            JOIN entities artist ON artist.id=album.parent_id AND artist.available
+            GROUP BY album.id,album.year
+         ) own HAVING count(*)>=$4",
     )
     .bind(user)
     .bind(libs)
