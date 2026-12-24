@@ -31,7 +31,7 @@ async fn refresh_files(
              AND ($2::uuid[] IS NULL OR id=ANY($2))
              AND kind IN ('movie','episode','track','book','audiobook')
          ), parts AS (
-             SELECT ef.entity_id,ef.edition_label,ef.part_number,
+             SELECT ef.entity_id,ef.edition_label,ef.part_number,count(*) AS files,
                     max(f.duration_ms) FILTER (WHERE f.status='ok') AS duration_ms,
                     bool_or(q.uhd) AS uhd,bool_or(q.hdr) AS hdr,bool_or(q.lossless) AS lossless
              FROM scoped e JOIN entity_files ef ON ef.entity_id=e.id
@@ -54,18 +54,23 @@ async fn refresh_files(
              SELECT entity_id,max(duration_ms) AS duration_ms,
                     bool_or(uhd) AS uhd,bool_or(hdr) AS hdr,bool_or(lossless) AS lossless
              FROM editions GROUP BY entity_id
+         ), several AS (
+             SELECT DISTINCT entity_id FROM parts
+             GROUP BY entity_id,part_number HAVING sum(files)>1
          ), projected AS (
              SELECT e.id,f.entity_id IS NOT NULL AS available,
                     CASE WHEN f.duration_ms IS NOT NULL THEN f.duration_ms
                          WHEN EXISTS (SELECT 1 FROM entity_metadata m WHERE m.entity_id=e.id
                                       AND m.provider_entity_key IS NOT NULL) THEN e.duration_ms END AS duration_ms,
-                    coalesce(f.uhd,false) AS uhd,coalesce(f.hdr,false) AS hdr,coalesce(f.lossless,false) AS lossless
+                    coalesce(f.uhd,false) AS uhd,coalesce(f.hdr,false) AS hdr,coalesce(f.lossless,false) AS lossless,
+                    s.id IN (SELECT entity_id FROM several) AS several_files
              FROM scoped s JOIN entities e USING(id) LEFT JOIN facts f ON f.entity_id=s.id
          )
          UPDATE entities e SET available=p.available,duration_ms=p.duration_ms,
-             uhd=p.uhd,hdr=p.hdr,lossless=p.lossless,changed_at=now()
-         FROM projected p WHERE e.id=p.id AND (e.available,e.duration_ms,e.uhd,e.hdr,e.lossless)
-             IS DISTINCT FROM (p.available,p.duration_ms,p.uhd,p.hdr,p.lossless)",
+             uhd=p.uhd,hdr=p.hdr,lossless=p.lossless,
+             several_files=p.several_files,changed_at=now()
+         FROM projected p WHERE e.id=p.id AND (e.available,e.duration_ms,e.uhd,e.hdr,e.lossless,e.several_files)
+             IS DISTINCT FROM (p.available,p.duration_ms,p.uhd,p.hdr,p.lossless,p.several_files)",
     )
     .bind(library_id)
     .bind(affected)

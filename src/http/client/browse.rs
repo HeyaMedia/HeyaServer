@@ -1651,14 +1651,7 @@ const QUICK_FILTERS: &[(&str, &str)] = &[
         "b.id IN (SELECT entity_id FROM entity_metadata
          WHERE match_state IN ('needs_review','no_match'))",
     ),
-    (
-        "duplicates",
-        // Few titles have two files for a part. Find those first.
-        "b.id IN (SELECT entity_id FROM entity_files
-            GROUP BY entity_id,part_number HAVING count(*)>1)
-         AND EXISTS(SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
-         WHERE m.entity_id=b.id AND f.status<>'missing' GROUP BY m.part_number HAVING count(*)>1)",
-    ),
+    ("duplicates", "b.several_files"),
 ];
 const SORT_FIELDS: &[(&str, &str)] = &[
     ("title", "b.sort_title"),
