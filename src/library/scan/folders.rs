@@ -1,0 +1,575 @@
+//! Network storage is scanned one top folder at a time, so a scan keeps its
+//! place over restarts. A settled folder is saved and not listed again by the
+//! same job. No folder marks a file missing: it records candidates, and the end
+//! of the scan decides about them all.
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+};
+
+use anyhow::{Result, ensure};
+use futures_util::{StreamExt, stream};
+use sqlx::{Connection, PgConnection, PgPool};
+use uuid::Uuid;
+
+use super::*;
+use crate::library::inventory::{BootstrapRoot, Snapshot};
+
+/// While set, a scan settles folders and adds files but marks nothing missing.
+/// It writes what it would mark, per top folder, to the data directory.
+const HOLD_MISSING: bool = true;
+/// One scan marks no more than this, nor more than 5 % of the library, without
+/// an administrator. A small library may always lose a few.
+const MOST_MISSING: i64 = 500;
+const FEW_MISSING: i64 = 10;
+/// Listings of one folder before it is left as it was.
+const TRIES: usize = 4;
+const PARALLEL: usize = 4;
+
+struct Folder<'a> {
+    library: &'a Library,
+    path_id: Uuid,
+    /// The job, or 0 for a run by hand, which settles nothing for later.
+    job: i64,
+    /// The saved file of each identity, when only one has it.
+    identities: &'a HashMap<String, Option<Uuid>>,
+}
+
+fn identity(object_key: Option<&str>, stamp: &str) -> String {
+    object_key.map_or_else(|| format!("s:{stamp}"), |key| format!("o:{key}"))
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn scan(
+    conn: &mut PgConnection,
+    pool: &PgPool,
+    library: &Library,
+    root: &Root,
+    volume: &Volume,
+    options: bootstrap::Options,
+    args: &super::super::Scan,
+    run: &InventoryRun<'_>,
+    report: &mut Report,
+    prior: &HashMap<String, Previous>,
+) -> Result<()> {
+    let mut identities = HashMap::<String, Option<Uuid>>::new();
+    for row in prior.values() {
+        identities
+            .entry(identity(row.object_key.as_deref(), &row.stamp))
+            .and_modify(|one| *one = None)
+            .or_insert(Some(row.id));
+    }
+    let folder = Folder {
+        library,
+        path_id: root.id,
+        job: run.job.unwrap_or(0),
+        identities: &identities,
+    };
+    let cancelled = run.cancelled;
+    let mut view = Arc::new(
+        bootstrap::read_view(cancelled, || BootstrapRoot::open(volume, library.kind)).await?,
+    );
+    let mut saved = bootstrap::begin(conn, root.id, &view.identity, options.restart).await?;
+    let mut done: HashSet<String> = match run.job {
+        Some(job) => sqlx::query_scalar(
+            "SELECT branch_path FROM scan_checkpoints
+             WHERE library_path_id=$1 AND relative_path='' AND branch_path<>'' AND settled_job=$2",
+        )
+        .bind(root.id)
+        .bind(job)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect(),
+        None => {
+            sqlx::query("DELETE FROM scan_missing WHERE library_path_id=$1 AND job_id=0")
+                .bind(root.id)
+                .execute(&mut *conn)
+                .await?;
+            HashSet::new()
+        }
+    };
+    // Markings count for the job that made them, over all its claims.
+    sqlx::query(
+        "DELETE FROM scan_missing WHERE library_path_id=$1 AND reason='marked' AND job_id<>$2",
+    )
+    .bind(root.id)
+    .bind(folder.job)
+    .execute(&mut *conn)
+    .await?;
+    // Files of folders settled before a restart still count as found.
+    let earlier: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM scan_checkpoints h JOIN scan_checkpoints f
+           ON f.library_path_id=h.library_path_id AND f.branch_path=h.branch_path
+         WHERE h.library_path_id=$1 AND h.relative_path='' AND h.settled_job=$2
+           AND f.size_bytes IS NOT NULL",
+    )
+    .bind(root.id)
+    .bind(folder.job)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut seen_primary = false;
+    // Files at the top of the root. They are cheap, and settle together.
+    let mut loose = Snapshot::default();
+    let mut left = BTreeMap::<String, String>::new();
+    // Files of directories that are there but show nothing, by top folder.
+    let mut emptied = HashMap::<String, Vec<Uuid>>::new();
+    for round in 1..=TRIES {
+        let names = view.names()?;
+        let mut pending: Vec<(usize, &String)> = names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| !done.contains(*name))
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        pending.sort_by_key(|(_, name)| saved.contains_key(*name));
+        for group in pending.chunks(PARALLEL) {
+            ensure!(!cancelled.is_cancelled(), "library scan cancelled");
+            progress::report(
+                &mut *conn,
+                Progress::new(Task::LibraryScan, Some(library.id), Phase::Listing)
+                    .named(group[0].1, None)
+                    .count(done.len(), names.len(), Unit::Folders)
+                    .found(earlier as usize + report.files),
+            )
+            .await;
+            bootstrap::reconnect(cancelled, || view.clone().confirm()).await?;
+            let listings: Vec<_> = group
+                .iter()
+                .map(|&(at, name)| {
+                    let view = view.clone();
+                    let expected = saved.get(name).cloned();
+                    let name = name.clone();
+                    async move {
+                        let branch = bootstrap::reconnect(cancelled, || {
+                            view.clone().observe_branch(at, expected.clone(), cancelled)
+                        })
+                        .await;
+                        (name, branch)
+                    }
+                })
+                .collect();
+            let listings: Vec<_> = stream::iter(listings).buffered(PARALLEL).collect().await;
+            // The root must still be the same after the folders were read.
+            bootstrap::reconnect(cancelled, || view.clone().confirm()).await?;
+            for (name, branch) in listings {
+                ensure!(!cancelled.is_cancelled(), "library scan cancelled");
+                let branch = match branch {
+                    Ok(branch) => branch,
+                    // Storage that stays away ends this claim, not the scan.
+                    Err(error) if volume::unreachable(&error) => return Err(error),
+                    Err(error) => {
+                        left.insert(name, failure_code(&error).to_owned());
+                        continue;
+                    }
+                };
+                if saved.get(&name) != Some(&branch.fingerprint) {
+                    if bootstrap::hides_saved_paths(conn, root.id, &name, &branch.snapshot).await? {
+                        left.insert(name, "names_hidden".into());
+                        continue;
+                    }
+                    bootstrap::save_branch(
+                        conn,
+                        root.id,
+                        &name,
+                        &branch.fingerprint,
+                        &branch.snapshot,
+                    )
+                    .await?;
+                    saved.insert(name.clone(), branch.fingerprint.clone());
+                }
+                let mut snapshot = branch.snapshot;
+                if snapshot.files.len() == 1 && snapshot.files[0].path == name {
+                    seen_primary |= snapshot.files[0].class == "primary";
+                    loose.files.append(&mut snapshot.files);
+                    done.insert(name);
+                    continue;
+                }
+                seen_primary |= snapshot.files.iter().any(|file| file.class == "primary");
+                let previous = rows_under(conn, root.id, &name).await?;
+                let empty = publish(
+                    conn,
+                    pool,
+                    &folder,
+                    &view,
+                    volume,
+                    args,
+                    run,
+                    report,
+                    &snapshot,
+                    previous,
+                    Some(&name),
+                    &HashSet::new(),
+                )
+                .await?;
+                if empty.is_empty() {
+                    emptied.remove(&name);
+                    left.remove(&name);
+                    done.insert(name);
+                } else {
+                    emptied.insert(name.clone(), empty);
+                    left.insert(name, "folder_empty".into());
+                }
+            }
+        }
+        tracing::info!(library_id=%library.id, path_id=%root.id, completed=done.len(), total=names.len(), round, "settled folders");
+        view = Arc::new(bootstrap::read_view(cancelled, || view.refresh()).await?);
+    }
+    // The end: the names once more.
+    view = Arc::new(bootstrap::read_view(cancelled, || view.refresh()).await?);
+    let names: HashSet<String> = view.names()?.into_iter().collect();
+    for name in &names {
+        if !done.contains(name) && !left.contains_key(name) {
+            left.insert(name.clone(), "appeared_late".into());
+        }
+    }
+    let existing = prior
+        .values()
+        .any(|f| f.current() && matches!(f.class.as_str(), "primary" | "extra"));
+    let settled_primary: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM scan_checkpoints h JOIN library_files f
+             ON f.library_path_id=h.library_path_id AND f.path>=h.branch_path||'/'
+             AND f.path<h.branch_path||'0'
+           WHERE h.library_path_id=$1 AND h.relative_path='' AND h.settled_job=$2
+             AND f.class='primary' AND f.status<>'missing')",
+    )
+    .bind(root.id)
+    .bind(folder.job)
+    .fetch_one(&mut *conn)
+    .await?;
+    ensure!(
+        args.allow_empty || !existing || seen_primary || settled_primary,
+        "no primary media found, previous scan preserved. Check the library root or use --allow-empty"
+    );
+    // Loose files, and everything under a top name that is gone.
+    let gone: HashSet<&str> = prior
+        .values()
+        .filter(|row| row.current())
+        .filter_map(|row| row.path.split_once('/').map(|(top, _)| top))
+        .filter(|top| !names.contains(*top))
+        .collect();
+    let mut previous = loose_rows(conn, root.id).await?;
+    for top in gone {
+        previous.extend(rows_under(conn, root.id, top).await?);
+    }
+    // A top name that was left as it was, or appeared late, loses nothing.
+    let keep: HashSet<String> = left.keys().cloned().collect();
+    publish(
+        conn, pool, &folder, &view, volume, args, run, report, &loose, previous, None, &keep,
+    )
+    .await?;
+    // A folder that stayed empty through every try waits for an administrator.
+    let emptied: Vec<Uuid> = emptied.into_values().flatten().collect();
+    if !emptied.is_empty() {
+        sqlx::query(
+            "INSERT INTO scan_missing(file_id,library_path_id,job_id,reason)
+             SELECT id,$2,$3,'folder_empty' FROM library_files WHERE id=ANY($1) AND status<>'missing'
+             ON CONFLICT(file_id) DO UPDATE SET job_id=excluded.job_id,reason=excluded.reason",
+        )
+        .bind(emptied)
+        .bind(root.id)
+        .bind(folder.job)
+        .execute(&mut *conn)
+        .await?;
+    }
+    for (name, reason) in &left {
+        tracing::warn!(library_id=%library.id, path_id=%root.id, folder=%name, %reason, "folder left as it was");
+    }
+    report.folders_left += left.len();
+    Ok(())
+}
+
+/// Save what one folder shows, and remember what it no longer shows. Returns
+/// the files of directories that are there and list nothing; the folder is
+/// then not settled.
+#[allow(clippy::too_many_arguments)]
+async fn publish(
+    conn: &mut PgConnection,
+    pool: &PgPool,
+    folder: &Folder<'_>,
+    view: &Arc<BootstrapRoot>,
+    volume: &Volume,
+    args: &super::super::Scan,
+    run: &InventoryRun<'_>,
+    report: &mut Report,
+    snapshot: &Snapshot,
+    mut previous: HashMap<String, Previous>,
+    name: Option<&str>,
+    keep: &HashSet<String>,
+) -> Result<Vec<Uuid>> {
+    let own: HashSet<Uuid> = previous.values().map(|row| row.id).collect();
+    // A file that left another folder keeps its ID. Proof: the old name is gone.
+    for row in moved_in(conn, folder, volume, snapshot, &previous).await? {
+        previous.insert(row.path.clone(), row);
+    }
+    let (added, changed) = (report.added, report.changed());
+    let plan = plan(
+        folder.library,
+        args,
+        snapshot,
+        &previous,
+        &HashSet::new(),
+        report,
+    );
+    let (added, changed) = (report.added - added, report.changed() - changed);
+    let listed: HashSet<&str> = snapshot
+        .files
+        .iter()
+        .map(|file| parent(&file.path))
+        .collect();
+    // Asked after moves: a directory that is gone is an ordinary removal.
+    let mut present_directory = HashMap::<&str, bool>::new();
+    let (mut candidates, mut empty) = (Vec::new(), Vec::new());
+    for row in previous.values() {
+        let top = row.path.split('/').next().unwrap_or_default();
+        if !own.contains(&row.id) || !plan.missing.contains(&row.id) || keep.contains(top) {
+            continue;
+        }
+        let directory = parent(&row.path);
+        let shows_nothing = !directory.is_empty()
+            && !listed.contains(directory)
+            && match present_directory.get(directory) {
+                Some(&there) => there,
+                None => {
+                    let there = !absent(volume, directory).await?;
+                    present_directory.insert(directory, there);
+                    there
+                }
+            };
+        if shows_nothing {
+            empty.push(row.id);
+        } else {
+            candidates.push(row.id);
+        }
+    }
+    // Seen again, also under another path: no longer a candidate.
+    let present: Vec<Uuid> = own
+        .iter()
+        .copied()
+        .filter(|id| !plan.missing.contains(id))
+        .chain(plan.changes.iter().map(|change| change.id))
+        .collect();
+    let changes = !plan.changes.is_empty() || !plan.retire.is_empty() || !plan.detach.is_empty();
+    let mut tx = conn.begin().await?;
+    // A folder where nothing changed takes no lock and queues nothing.
+    if changes {
+        lock_library(&mut tx, folder.library.id).await?;
+        apply(
+            &mut tx,
+            pool,
+            folder.library,
+            folder.path_id,
+            run,
+            &plan,
+            false,
+        )
+        .await?;
+        add_counts(&mut tx, run.id, added, changed, 0).await?;
+    }
+    sqlx::query("DELETE FROM scan_missing WHERE file_id=ANY($1) AND reason<>'marked'")
+        .bind(&present)
+        .execute(&mut *tx)
+        .await?;
+    if !candidates.is_empty() {
+        sqlx::query(
+            "INSERT INTO scan_missing(file_id,library_path_id,job_id,reason)
+             SELECT unnest($1::uuid[]),$2,$3,'gone'
+             ON CONFLICT(file_id) DO UPDATE SET job_id=excluded.job_id,reason=excluded.reason",
+        )
+        .bind(&candidates)
+        .bind(folder.path_id)
+        .bind(folder.job)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(name) = name.filter(|_| empty.is_empty()) {
+        sqlx::query(
+            "UPDATE scan_checkpoints SET settled_job=nullif($3,0),settled_at=now()
+             WHERE library_path_id=$1 AND branch_path=$2 AND relative_path=''",
+        )
+        .bind(folder.path_id)
+        .bind(name)
+        .bind(folder.job)
+        .execute(&mut *tx)
+        .await?;
+    }
+    volume::answered(view.clone().confirm()).await??;
+    if changes || name.is_none() {
+        inventory::save_root_identity(&mut tx, folder.library.id, folder.path_id, &view.identity)
+            .await?;
+    }
+    ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
+    tx.commit().await?;
+    Ok(empty)
+}
+
+async fn moved_in(
+    conn: &mut PgConnection,
+    folder: &Folder<'_>,
+    volume: &Volume,
+    snapshot: &Snapshot,
+    previous: &HashMap<String, Previous>,
+) -> Result<Vec<Previous>> {
+    let observed: HashSet<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+    let candidates: Vec<Uuid> = snapshot
+        .files
+        .iter()
+        .filter(|file| !previous.contains_key(&file.path))
+        .filter_map(|file| {
+            *folder
+                .identities
+                .get(&identity(file.object_key.as_deref(), &file.stamp))?
+        })
+        .collect();
+    let mut moved = Vec::new();
+    for row in rows_by_id(conn, folder.path_id, &candidates).await? {
+        if previous.contains_key(&row.path) || observed.contains(row.path.as_str()) {
+            continue;
+        }
+        if absent(volume, &row.path).await? {
+            moved.push(row);
+        }
+    }
+    Ok(moved)
+}
+
+/// Only the storage saying so counts. A late answer is an error.
+async fn absent(volume: &Volume, path: &str) -> Result<bool> {
+    match volume.stat(Path::new(path)).await {
+        Ok(_) => Ok(false),
+        Err(volume::Error::NotFound(_)) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Decide about the candidates of this scan of one root.
+pub(super) async fn settle_missing(
+    conn: &mut PgConnection,
+    library: &Library,
+    root: &Root,
+    volume: &Volume,
+    allow_empty: bool,
+    run: &InventoryRun<'_>,
+    report: &mut Report,
+) -> Result<()> {
+    let job = run.job.unwrap_or(0);
+    let (all, files): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM scan_missing m JOIN library_files f ON f.id=m.file_id
+                 WHERE f.library_id=$1 AND m.job_id=$2 AND (f.status<>'missing' OR m.reason='marked')),
+                (SELECT count(*) FROM library_files WHERE library_id=$1 AND status<>'missing')",
+    )
+    .bind(library.id)
+    .bind(job)
+    .fetch_one(&mut *conn)
+    .await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT f.id,f.path FROM scan_missing m JOIN library_files f ON f.id=m.file_id
+         WHERE m.library_path_id=$1 AND m.job_id=$2 AND m.reason='gone' AND f.status<>'missing'
+         ORDER BY f.path",
+    )
+    .bind(root.id)
+    .bind(job)
+    .fetch_all(&mut *conn)
+    .await?;
+    if HOLD_MISSING {
+        write_held(conn, library, job).await?;
+        sqlx::query("UPDATE scan_missing SET reason='held' WHERE library_path_id=$1 AND job_id=$2 AND reason='gone'")
+            .bind(root.id)
+            .bind(job)
+            .execute(&mut *conn)
+            .await?;
+        report.missing_held += rows.len();
+        return Ok(());
+    }
+    if all > MOST_MISSING.min((files / 20).max(FEW_MISSING)) {
+        sqlx::query(
+            "UPDATE scan_missing m SET reason='over_limit' FROM library_files f
+                     WHERE f.id=m.file_id AND f.library_id=$1 AND m.job_id=$2 AND m.reason='gone'",
+        )
+        .bind(library.id)
+        .bind(job)
+        .execute(&mut *conn)
+        .await?;
+        tracing::warn!(library_id=%library.id, files=all, "too many files would be marked missing, none marked");
+        report.missing_held += rows.len();
+        return Ok(());
+    }
+    // An empty mount point in place of the share would answer "not found" to
+    // everything, so the root must still be the saved one.
+    if !allow_empty {
+        same_root(conn, root.id, volume).await?;
+    }
+    // Ask the storage once more about each.
+    let mut gone = Vec::new();
+    for (id, path) in rows {
+        ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
+        if absent(volume, &path).await? {
+            gone.push(id);
+        }
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let mut tx = conn.begin().await?;
+    lock_library(&mut tx, library.id).await?;
+    retire(&mut tx, &gone).await?;
+    sqlx::query(
+        "UPDATE library_files a SET primary_file_id=NULL FROM library_files p
+         WHERE a.library_path_id=$1 AND a.primary_file_id=p.id
+           AND (p.status='missing' OR p.class<>'primary')",
+    )
+    .bind(root.id)
+    .execute(&mut *tx)
+    .await?;
+    catalog::reconcile_availability(&mut tx, library.id).await?;
+    add_counts(&mut tx, run.id, 0, 0, gone.len()).await?;
+    // Kept, so that the limit counts them for the rest of this job.
+    sqlx::query("UPDATE scan_missing SET reason='marked' WHERE file_id=ANY($1)")
+        .bind(&gone)
+        .execute(&mut *tx)
+        .await?;
+    if !allow_empty {
+        same_root(&mut tx, root.id, volume).await?;
+    }
+    tx.commit().await?;
+    report.missing += gone.len();
+    Ok(())
+}
+
+async fn same_root(conn: &mut PgConnection, path_id: Uuid, volume: &Volume) -> Result<()> {
+    let identity = volume::answered(volume.identity()).await??.stable;
+    inventory::check_root_identity(conn, path_id, &identity).await
+}
+
+/// What would be marked, per top folder, for someone to read.
+async fn write_held(conn: &mut PgConnection, library: &Library, job: i64) -> Result<()> {
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT split_part(f.path,'/',1),count(*),m.reason
+         FROM scan_missing m JOIN library_files f ON f.id=m.file_id
+         WHERE f.library_id=$1 AND m.job_id=$2 AND f.status<>'missing'
+         GROUP BY 1,3 ORDER BY 2 DESC,1",
+    )
+    .bind(library.id)
+    .bind(job)
+    .fetch_all(conn)
+    .await?;
+    let total: i64 = rows.iter().map(|row| row.1).sum();
+    let mut text = format!("total\t{total}\nfiles\treason\ttop folder\n");
+    for (folder, count, reason) in rows {
+        text.push_str(&format!("{count}\t{reason}\t{folder}\n"));
+    }
+    let directory = crate::storage::dir("scan-reports");
+    tokio::fs::create_dir_all(&directory).await?;
+    tokio::fs::write(
+        directory.join(format!("missing-{}-{job}.tsv", library.id)),
+        text,
+    )
+    .await?;
+    Ok(())
+}

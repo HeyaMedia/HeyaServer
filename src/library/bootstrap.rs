@@ -62,16 +62,19 @@ const MAX_ROUNDS: usize = 4;
 const PARALLEL_BRANCHES: usize = 4;
 const CHUNK_FILES: usize = 256;
 
+#[cfg(test)]
 struct Confirmed {
     proof: Arc<BranchProof>,
     snapshot: Snapshot,
 }
 
+#[cfg(test)]
 pub(super) struct Publication {
     root: Arc<BootstrapRoot>,
     confirmed: HashMap<String, Confirmed>,
 }
 
+#[cfg(test)]
 impl Publication {
     pub(super) fn identity(&self) -> &str {
         &self.root.identity
@@ -93,49 +96,19 @@ impl Publication {
     }
 }
 
-pub(super) async fn stage(
+/// Check the root against the saved proof and read the saved fingerprints.
+pub(super) async fn begin(
     conn: &mut PgConnection,
-    library: &Library,
     path_id: Uuid,
-    volume: &Volume,
-    options: Options,
-    cancelled: &CancellationToken,
-    progressive: Option<&mut super::scan::Progressive<'_>>,
-) -> Result<(Publication, Snapshot)> {
-    ensure!(
-        (1..=10_000).contains(&options.batch_size),
-        "invalid checkpoint size"
-    );
-    let root = read_view(cancelled, || BootstrapRoot::open(volume, library.kind)).await?;
-    stage_branches(
-        conn,
-        library,
-        path_id,
-        options,
-        cancelled,
-        root,
-        |_| {},
-        progressive,
-    )
-    .await
-}
-
-async fn stage_branches(
-    conn: &mut PgConnection,
-    library: &Library,
-    path_id: Uuid,
-    options: Options,
-    cancelled: &CancellationToken,
-    root: BootstrapRoot,
-    mut checkpointed: impl FnMut(&str) + Send,
-    mut progressive: Option<&mut super::scan::Progressive<'_>>,
-) -> Result<(Publication, Snapshot)> {
+    root_identity: &str,
+    restart: bool,
+) -> Result<HashMap<String, String>> {
     use sha2::{Digest, Sha256};
 
-    super::inventory::check_root_identity(conn, path_id, &root.identity).await?;
-    let identity = hex::encode(Sha256::digest(root.identity.as_bytes()));
+    super::inventory::check_root_identity(conn, path_id, root_identity).await?;
+    let identity = hex::encode(Sha256::digest(root_identity.as_bytes()));
     let mut tx = conn.begin().await?;
-    if options.restart {
+    if restart {
         sqlx::query("DELETE FROM scan_checkpoints WHERE library_path_id=$1")
             .bind(path_id)
             .execute(&mut *tx)
@@ -158,7 +131,7 @@ async fn stage_branches(
     );
     tx.commit().await?;
 
-    let mut saved: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+    Ok(sqlx::query_as::<_, (String, String)>(
         "SELECT branch_path,branch_fingerprint FROM scan_checkpoints
          WHERE library_path_id=$1 AND branch_path<>'' AND relative_path=''",
     )
@@ -166,7 +139,21 @@ async fn stage_branches(
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .collect();
+    .collect())
+}
+
+#[cfg(test)]
+async fn stage_branches(
+    conn: &mut PgConnection,
+    library: &Library,
+    path_id: Uuid,
+    options: Options,
+    cancelled: &CancellationToken,
+    root: BootstrapRoot,
+    mut checkpointed: impl FnMut(&str) + Send,
+    mut progressive: Option<&mut super::scan::Progressive<'_>>,
+) -> Result<(Publication, Snapshot)> {
+    let mut saved = begin(conn, path_id, &root.identity, options.restart).await?;
     let mut confirmed = HashMap::<String, Confirmed>::new();
     let mut root = Arc::new(root);
     for round in 1..=MAX_ROUNDS {
@@ -308,7 +295,7 @@ async fn stage_branches(
     )
 }
 
-async fn read_view<F: Future<Output = Result<BootstrapRoot>>>(
+pub(super) async fn read_view<F: Future<Output = Result<BootstrapRoot>>>(
     cancelled: &CancellationToken,
     mut read: impl FnMut() -> F,
 ) -> Result<BootstrapRoot> {
@@ -322,6 +309,7 @@ async fn read_view<F: Future<Output = Result<BootstrapRoot>>>(
     reconnect(cancelled, &mut read).await
 }
 
+#[cfg(test)]
 async fn validate_branches(
     root: &Arc<BootstrapRoot>,
     names: &[String],
@@ -356,7 +344,7 @@ async fn validate_branches(
     Ok(valid)
 }
 
-async fn hides_saved_paths(
+pub(super) async fn hides_saved_paths(
     conn: &mut PgConnection,
     path_id: Uuid,
     name: &str,
@@ -373,7 +361,7 @@ async fn hides_saved_paths(
         .bind(path_id).bind(name).bind(hidden).fetch_one(conn).await?)
 }
 
-async fn save_branch(
+pub(super) async fn save_branch(
     conn: &mut PgConnection,
     path_id: Uuid,
     name: &str,
