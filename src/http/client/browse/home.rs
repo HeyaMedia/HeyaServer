@@ -130,7 +130,7 @@ async fn recent_artists(
             GROUP BY e.parent_id
          ), shown AS MATERIALIZED (
             SELECT a.id,a.at FROM arrived a JOIN entities b ON b.id=a.id
-            WHERE b.available AND b.id<>ALL($2))
+            WHERE b.available AND b.kind='artist' AND b.library_id=ANY($1) AND b.id<>ALL($2))
          SELECT (SELECT count(*) FROM shown),
             ARRAY(SELECT id FROM shown ORDER BY at DESC,id DESC LIMIT $3 OFFSET $4)",
     )

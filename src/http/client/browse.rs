@@ -1458,20 +1458,28 @@ async fn facet_page(
             )
         }
     };
-    let mut sql = QueryBuilder::new("SELECT id,label,count FROM (SELECT ");
+    let single = join.is_empty() || matches!(field, FacetField::Genre);
+    let mut sql = QueryBuilder::new("SELECT id,label,count FROM (");
+    if single {
+        sql.push(
+            "SELECT id,min(label) AS label,
+                sum(CASE WHEN shown IS NULL THEN count ELSE 1 END)::bigint AS count FROM (",
+        );
+    }
+    sql.push("SELECT ");
     sql.push(id)
         .push(" AS id,min(")
         .push(label)
         .push(") AS label,");
     // Copies of one title count once, as the lists show them.
     let (mut copies, mut shown) = f.copies.pairs();
-    if join.is_empty() || matches!(field, FacetField::Genre) {
+    if single {
         // One row for each item (and genre, which no item lists twice), so only copies and the titles in their place
         // need a comparison. The rest are counted as they come.
         let titles: std::collections::BTreeSet<Uuid> = shown.iter().copied().collect();
         copies.extend(&titles);
         shown.extend(&titles);
-        sql.push("count(*) FILTER (WHERE copy.shown IS NULL)+count(DISTINCT copy.shown)");
+        sql.push("copy.shown,count(*)");
     } else {
         sql.push("count(DISTINCT coalesce(copy.shown,b.id))");
     }
@@ -1498,7 +1506,12 @@ async fn facet_page(
             .push("=")
             .push_bind(role.id());
     }
-    sql.push(" GROUP BY 1) facet_counts");
+    if single {
+        // Counting distinct titles directly would sort every item first.
+        sql.push(" GROUP BY 1,copy.shown) parts GROUP BY id) facet_counts");
+    } else {
+        sql.push(" GROUP BY 1) facet_counts");
+    }
     if !f.q.trim().is_empty() {
         sql.push(" WHERE strpos(");
         fold_sql(&mut sql, "label");
@@ -2187,17 +2200,23 @@ async fn whole_totals(
 /// One row per letter gives the total and offsets without ranking or
 /// materializing each match.
 fn letter_offsets(sql: &mut QueryBuilder<Postgres>, order: Direction) {
-    sql.push(
-        ", initials AS (
-        SELECT CASE WHEN left(sort_key,1)=' ' THEN '#' ELSE upper(left(sort_key COLLATE \"default\",1)) END letter,
-            count(*) n, ",
-    )
-    .push(match order {
+    let pick = match order {
         Direction::Asc => "min",
         Direction::Desc => "max",
-    })
+    };
+    sql.push(
+        // Fold the few first characters, not one for each title.
+        ", firsts AS (SELECT left(sort_key,1) AS first,count(*) AS n,",
+    )
+    .push(pick)
     .push(
-        "(sort_key) first_key FROM matches GROUP BY 1),
+        "(sort_key) AS key FROM matches GROUP BY 1), initials AS (
+        SELECT CASE WHEN first=' ' THEN '#' ELSE upper(first COLLATE \"default\") END letter,
+            sum(n) n,",
+    )
+    .push(pick)
+    .push(
+        "(key) first_key FROM firsts GROUP BY 1),
         offsets AS (SELECT letter,n,first_key,
             (sum(n) OVER (ORDER BY first_key",
     )
