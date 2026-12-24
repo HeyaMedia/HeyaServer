@@ -1056,10 +1056,13 @@ async fn display_sources(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Source
          FROM entities i JOIN LATERAL (
              SELECT ef.file_id,ef.part_number FROM entity_files ef WHERE ef.entity_id=i.id
              UNION ALL
-             SELECT ef.file_id,ef.part_number FROM entities track
+             -- An album gives its picture and sound from at most 1,000 songs, far
+             -- more than one holds. A heap of unsorted songs can be one \"album\".
+             (SELECT ef.file_id,ef.part_number FROM entities track
              JOIN entity_files ef ON ef.entity_id=track.id
              WHERE i.kind='album' AND track.parent_id=i.id AND track.library_id=i.library_id
                AND track.kind='track' AND track.available
+             LIMIT 1000)
              UNION ALL
              -- One file of the first child that has any, without reading the rest.
              -- LATERAL walks each sorted list row by row, so LIMIT 1 is the first in
