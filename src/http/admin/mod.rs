@@ -7,6 +7,7 @@ mod engine;
 mod folders;
 mod libraries;
 mod metadata;
+pub(crate) use metadata::sort_reviews;
 mod operations;
 mod short_songs;
 mod support;

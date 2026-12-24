@@ -453,6 +453,7 @@ The server keeps edits in `entity_overrides`. It moves the replaced detail rows 
 | --- | --- |
 | `GET /v1/admin/libraries/{id}/review` | List the review items with their files and candidates |
 | `POST /v1/admin/libraries/{id}/review/approve` | Accept the items that have one candidate |
+| `POST /v1/admin/libraries/{id}/review/select` | Accept the chosen candidates of up to 200 items |
 | `GET /v1/admin/libraries/{id}/files` | List unrecognized or assigned files |
 | `GET /v1/admin/libraries/{id}/files/matches?q=` | Search movies, series or albums |
 | `GET /v1/admin/libraries/{id}/files/matches/{record}/parts` | List seasons, episodes, editions or songs |
@@ -648,6 +649,26 @@ The request returns `409` with `file_not_in_season`, `nothing_to_move`, `destina
 Undo returns the same form. It returns `409` with `nothing_to_undo`, or `changed_since` when a file has moved again.
 Undo of a shared episode restores the progress from before the move.
 Keep returns `{"files":14}`.
+
+### Filter and count a review
+
+`GET /v1/admin/libraries/{id}/review` takes `kind` (artist, album, track, movie, series, season, episode, book or audiobook) and `group`.
+Each row that waits for a selection has a `group`:
+
+| Group | Meaning |
+| --- | --- |
+| `clear` | One candidate that agrees. Approval accepts exactly these |
+| `one` | One candidate, but something differs |
+| `same_name` | Several candidates with the item's title |
+| `several` | Several other candidates |
+| `none` | No candidates |
+| `unread` | The server has not read the candidates yet |
+
+`counts.kinds` counts the rows of the scope and group by kind. `counts.groups` counts the rows of the scope and kind by group. `counts.total` follows the scope, kind and group.
+The server sorts waiting items in the background, only while matching leaves the metadata service free places. It never accepts an item by itself.
+
+`POST .../review/select` takes `choices`, each with an item `id` and a candidate's `choice`.
+Each entry in `results` has `selected`, `review_changed` or `not_found`. One item that fails doesn't stop the others.
 
 ## Short songs
 

@@ -1,9 +1,11 @@
 mod agree;
 mod assessment;
 mod cache;
+mod choose;
 mod editor;
 mod fields;
 mod files;
+mod grouping;
 mod numbering;
 mod review;
 
@@ -13,6 +15,7 @@ use crate::metadata::{
     queue_hierarchy, recheck, retry_in, review_candidates, select_in, set_title,
 };
 use futures_util::{StreamExt, stream};
+pub(crate) use grouping::sort_reviews;
 use heya_metadata_client::api::Hit;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
@@ -28,6 +31,18 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Review local evidence and match decisions in one library")
                     .response::<200, Json<ReviewPage>>()
                     .response::<404, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/libraries/{id}/review/select",
+            post_with(choose::choose, |op| {
+                errors::<409>(
+                    admin(op, "adminChooseMatches")
+                        .summary("Accept the chosen candidates of up to 200 items")
+                        .response::<200, Json<choose::ChoiceResults>>()
+                        .response::<404, Json<Problem>>(),
+                    &["enrichment_disabled"],
+                )
             }),
         )
         .api_route(
@@ -119,18 +134,50 @@ struct ReviewFilter {
     /// Local item UUID, or text in the title of the item, its parent or its series or artist.
     q: Option<String>,
     scope: Option<String>,
+    /// artist, album, track, movie, series, season, episode, book or audiobook.
+    kind: Option<String>,
+    /// Why an item waits for a selection: clear, one, same_name, several, none
+    /// or unread.
+    group: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
 
-#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+const KINDS: [&str; 9] = [
+    "artist",
+    "album",
+    "track",
+    "movie",
+    "series",
+    "season",
+    "episode",
+    "book",
+    "audiobook",
+];
+const GROUPS: [&str; 6] = ["clear", "one", "same_name", "several", "none", "unread"];
+
+#[derive(Default, Serialize, JsonSchema)]
 struct ReviewCounts {
     pending: i64,
     matched: i64,
     rejected: i64,
     retryable: i64,
     blocked: i64,
+    /// Rows that the scope, kind and group leave.
     total: i64,
+    /// Rows of the scope and group by kind.
+    kinds: std::collections::BTreeMap<String, i64>,
+    /// Rows of the scope and kind that wait for a selection, by why they do.
+    groups: std::collections::BTreeMap<String, i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Tally {
+    status: String,
+    local_kind: String,
+    review_group: Option<String>,
+    scoped: bool,
+    count: i64,
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
@@ -142,6 +189,10 @@ struct ReviewRow {
     year: Option<i32>,
     status: String,
     reason: String,
+    /// Why an item waits for a selection: clear, one, same_name, several, none
+    /// or unread.
+    #[sqlx(rename = "review_group")]
+    group: Option<String>,
     state: Option<String>,
     enabled: bool,
     has_lookup: bool,
@@ -198,6 +249,9 @@ const CATALOG: &str = r#"
                          AND m.provider_entity_key IS NULL AND m.evidence_fingerprint IS NULL
                          AND m.lookup_request_key IS NULL THEN NULL
                     ELSE m.match_state END AS state,
+               CASE WHEN m.match_state = 'needs_review' THEN coalesce(CASE
+                    WHEN m.review_group_key = m.lookup_request_key THEN m.review_group END,
+                    'unread') END AS review_group,
                m.provider_entity_key AS entity_id, m.attempts, m.next_retry_at, m.last_error,
                m.lookup_request_key, m.review_choice_key, m.season_order, m.evidence_fingerprint,
                m.dismissed_fingerprint, m.refreshed_at, m.document_key
@@ -277,6 +331,11 @@ async fn review_page(
         return Err(invalid());
     }
     let item = Uuid::parse_str(query).ok();
+    let kind = filter.kind.as_deref();
+    let group = filter.group.as_deref();
+    if kind.is_some_and(|v| !KINDS.contains(&v)) || group.is_some_and(|v| !GROUPS.contains(&v)) {
+        return Err(invalid());
+    }
     let search = (!query.is_empty() && item.is_none()).then_some(query);
     let conflicts = assessment::shared_conflicts(&pool, id, item).await?;
     let mut tx = pool.begin().await?;
@@ -327,27 +386,52 @@ async fn review_page(
     // after the rows it shows.
     let summary = format!(
         "{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}
-        SELECT count(*) FILTER (WHERE status='pending') AS pending,
-               count(*) FILTER (WHERE status='matched') AS matched,
-               count(*) FILTER (WHERE status='rejected') AS rejected,
-               count(*) FILTER (WHERE status='retryable') AS retryable,
-               count(*) FILTER (WHERE status='blocked') AS blocked,
-               count(*) FILTER (WHERE {scope}) AS total
-        FROM (SELECT * FROM review_queue OFFSET 0) q"
+        SELECT status, local_kind, review_group, scoped, count(*) AS count
+        FROM (SELECT status, local_kind, review_group, coalesce(({scope}), false) AS scoped
+              FROM (SELECT * FROM review_queue OFFSET 0) q) t
+        GROUP BY status, local_kind, review_group, scoped"
     );
-    let counts = sqlx::query_as(sqlx::AssertSqlSafe(summary))
+    let tallies: Vec<Tally> = sqlx::query_as(sqlx::AssertSqlSafe(summary))
         .bind(id)
         .bind(item)
         .bind(search)
         .bind(&conflicts)
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+    let mut counts = ReviewCounts::default();
+    for tally in tallies {
+        let status = match tally.status.as_str() {
+            "pending" => &mut counts.pending,
+            "matched" => &mut counts.matched,
+            "rejected" => &mut counts.rejected,
+            "retryable" => &mut counts.retryable,
+            _ => &mut counts.blocked,
+        };
+        *status += tally.count;
+        if !tally.scoped {
+            continue;
+        }
+        let of_kind = kind.is_none_or(|v| v == tally.local_kind);
+        let of_group = group.is_none_or(|v| tally.review_group.as_deref() == Some(v));
+        if of_kind && of_group {
+            counts.total += tally.count;
+        }
+        if of_group {
+            *counts.kinds.entry(tally.local_kind).or_default() += tally.count;
+        }
+        if let Some(found) = tally.review_group.filter(|_| of_kind) {
+            *counts.groups.entry(found).or_default() += tally.count;
+        }
+    }
 
     // Expand display evidence only for paged IDs. The sidecar fields are a
     // whitelist and the audit lookup shares one scan across the page.
     let page = format!(
         r#"{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}, page AS MATERIALIZED (
-            SELECT * FROM review_queue q WHERE {scope} ORDER BY id LIMIT $5 OFFSET $6
+            SELECT * FROM review_queue q WHERE ({scope})
+                AND ($7::text IS NULL OR q.local_kind = $7)
+                AND ($8::text IS NULL OR q.review_group = $8)
+            ORDER BY id LIMIT $5 OFFSET $6
         ), duplicate_rows AS (
             SELECT q.id AS item, d.title, d.year, d.id,
                    row_number() OVER (PARTITION BY q.id ORDER BY d.id) AS position
@@ -360,7 +444,7 @@ async fn review_page(
             FROM audit_log a JOIN page q ON a.object_key = q.id::text
             WHERE a.object_type = 'metadata' ORDER BY a.object_key, a.created_at DESC, a.id DESC
         )
-        SELECT q.id, q.title, q.kind, q.year, q.status, q.state, q.enabled, q.has_lookup, q.version,
+        SELECT q.id, q.title, q.kind, q.year, q.status, q.review_group, q.state, q.enabled, q.has_lookup, q.version,
                nullif(concat_ws(' · ', g.title, p.title), '') AS context,
                q.entity_id, q.absolute_order, q.number, q.local_title,
                coalesce(q.issue, CASE WHEN q.replacing THEN 'replacement_pending'
@@ -409,6 +493,8 @@ async fn review_page(
         .bind(&conflicts)
         .bind(limit(filter.limit).min(50))
         .bind(offset(filter.offset, None)?)
+        .bind(kind)
+        .bind(group)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;

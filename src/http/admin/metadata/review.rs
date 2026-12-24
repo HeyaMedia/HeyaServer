@@ -128,6 +128,8 @@ struct Judged {
     year: Option<i32>,
     /// A read that could change the answer is not over.
     unknown: bool,
+    /// Such a read failed.
+    failed: bool,
 }
 
 /// Compare one candidate with the item, and name the reads that are missing.
@@ -139,6 +141,7 @@ fn judge(
     let (title, mut artists) = named(hit);
     let read = hit.id.map(cache::record);
     let unread = matches!(read, Some(None));
+    let mut failed = matches!(read, Some(Some(None)));
     if let (true, Some(id)) = (unread, hit.id) {
         missing.push(Key::Record(id));
     }
@@ -177,6 +180,7 @@ fn judge(
             {
                 match cache::artist(name) {
                     Some(found) => {
+                        failed |= found.is_none();
                         known.extend(found.iter().flat_map(|names| names.iter().cloned()));
                     }
                     None => {
@@ -194,6 +198,7 @@ fn judge(
             artist: artist_agrees,
             year: released.filter(|_| wanted.kind != "artist"),
             unknown,
+            failed,
         },
         title,
         artists,
@@ -531,7 +536,8 @@ fn only<'a>(
         return Err("kind_mismatch");
     }
     let (judged, ..) = judge(wanted, hit, &mut Vec::new());
-    if judged.unknown {
+    // Without the record there is nothing that could speak against it.
+    if judged.unknown || judged.failed {
         return Err("candidates_unavailable");
     }
     if !judged.title {
@@ -549,6 +555,62 @@ fn only<'a>(
     Ok((hit, judged))
 }
 
+/// Why an item waits, or `None` while its candidates could not all be read.
+/// `clear` is what approval accepts.
+fn group(wanted: &Wanted, found: &Found) -> Option<&'static str> {
+    let Some(Ok(hits)) = found else {
+        return None;
+    };
+    if hits.is_empty() {
+        return Some("none");
+    }
+    let judged: Vec<_> = hits
+        .iter()
+        .map(|hit| judge(wanted, hit, &mut Vec::new()).0)
+        .collect();
+    let unread = hits.iter().any(|hit| {
+        hit.id
+            .is_some_and(|id| !matches!(cache::record(id), Some(Some(_))))
+    }) || judged.iter().any(|j| j.unknown || j.failed);
+    if unread {
+        return None;
+    }
+    Some(if only(wanted, found).is_ok() {
+        "clear"
+    } else if hits.len() == 1 {
+        "one"
+    } else if judged.iter().filter(|j| j.title).count() > 1 {
+        "same_name"
+    } else {
+        "several"
+    })
+}
+
+/// The group of each of these items, from reads that end by `until`.
+pub(super) async fn groups(
+    pool: &PgPool,
+    items: Vec<(Uuid, String, String)>,
+    until: Instant,
+) -> Result<Vec<(Uuid, Option<&'static str>)>> {
+    let waiting = wanted_all(pool, items).await?;
+    let found = gather(pool, &waiting, until).await?;
+    Ok(waiting
+        .iter()
+        .zip(&found)
+        .map(|((id, wanted), found)| (*id, group(wanted, found)))
+        .collect())
+}
+
+/// Fails for a library that is gone or does not look up metadata.
+pub(super) async fn library_takes_choices(pool: &PgPool, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if !library_enabled(&mut tx, id).await? {
+        return Err(conflict("enrichment_disabled"));
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn approve(
     actor: Admin,
     State(pool): State<PgPool>,
@@ -559,11 +621,7 @@ async fn approve(
         return Err(invalid());
     }
     let until = Instant::now() + APPROVE_WAIT;
-    let mut tx = pool.begin().await?;
-    if !library_enabled(&mut tx, id).await? {
-        return Err(conflict("enrichment_disabled"));
-    }
-    tx.commit().await?;
+    library_takes_choices(&pool, id).await?;
     let size = input.limit.unwrap_or(100).clamp(1, 200);
     // A dismissed item stays dismissed.
     const WAITING: &str =

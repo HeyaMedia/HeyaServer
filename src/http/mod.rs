@@ -1,4 +1,5 @@
 mod admin;
+pub(crate) use admin::sort_reviews;
 mod bulk;
 mod client;
 mod collections;

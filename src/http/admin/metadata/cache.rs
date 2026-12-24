@@ -85,8 +85,22 @@ fn get(key: &Key) -> Option<Option<Value>> {
     (at.elapsed() < ttl).then(|| value.clone())
 }
 
+tokio::task_local! {
+    static UNATTENDED: bool;
+}
+
+/// Run `work` so that the reads it starts give way to what a person asks for.
+pub(super) async fn unattended<F: Future>(work: F) -> F::Output {
+    UNATTENDED.scope(true, work).await
+}
+
 /// Start reading what is not known yet.
 pub(super) fn want(pool: &PgPool, key: Key) {
+    let unattended = UNATTENDED.try_with(|v| *v).unwrap_or(false);
+    want_as(pool, key, unattended);
+}
+
+fn want_as(pool: &PgPool, key: Key, unattended: bool) {
     if get(&key).is_some() || !lock(&RUNNING).insert(key.clone()) {
         return;
     }
@@ -94,12 +108,14 @@ pub(super) fn want(pool: &PgPool, key: Key) {
     tokio::spawn(async move {
         let fetched = {
             let _slot = SLOTS.acquire().await;
-            tokio::time::timeout(Duration::from_secs(15), fetch(&pool, &key))
+            tokio::time::timeout(Duration::from_secs(15), fetch(&pool, &key, unattended))
                 .await
                 .unwrap_or(Fetched::Failed)
         };
         let value = match fetched {
             Fetched::Done(value) => Some(Some(value)),
+            // A refusal for lack of room says nothing about the record.
+            Fetched::Failed if unattended => None,
             Fetched::Failed => Some(None),
             Fetched::Later => None,
         };
@@ -149,12 +165,12 @@ pub(super) fn artist(name: &str) -> Option<Option<Arc<Vec<Vec<String>>>>> {
     })
 }
 
-async fn fetch(pool: &PgPool, key: &Key) -> Fetched {
+async fn fetch(pool: &PgPool, key: &Key, unattended: bool) -> Fetched {
     if let Key::Hits(item, _) = key {
         return match review_candidates(pool, *item).await {
             Ok(hits) => {
                 for id in hits.iter().filter_map(|hit| hit.id) {
-                    want(pool, Key::Record(id));
+                    want_as(pool, Key::Record(id), unattended);
                 }
                 Fetched::Done(Value::Hits(Arc::new(hits)))
             }
@@ -164,7 +180,12 @@ async fn fetch(pool: &PgPool, key: &Key) -> Fetched {
             }
         };
     }
-    let Ok(client) = review_client() else {
+    let client = if unattended {
+        super::grouping::unattended_client().cloned()
+    } else {
+        review_client().ok()
+    };
+    let Some(client) = client else {
         return Fetched::Failed;
     };
     match key {
