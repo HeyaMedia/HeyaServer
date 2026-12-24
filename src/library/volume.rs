@@ -832,11 +832,12 @@ impl MediaInput {
         }
     }
 
-    /// An error when the storage went away while a program read this. The program
-    /// cannot tell that from a broken file, so ask before believing its answer.
+    /// An error when the storage went away while a program read this, or the
+    /// program never got at it. It cannot tell either from a broken file, so ask
+    /// after it ran and before believing its answer.
     pub(crate) fn reached(&self) -> Result<(), Error> {
         match self {
-            Self::Url(lease) if lease.lost() => {
+            Self::Url(lease) if !lease.read() => {
                 Err(Error::Unreachable(io::ErrorKind::ConnectionAborted.into()))
             }
             _ => Ok(()),

@@ -592,6 +592,10 @@ mod dropout_tests {
         let input = file.input().await.unwrap();
         assert!(decode(&input, false).await.unwrap().is_some());
 
+        // A program that never got at the file says nothing about it.
+        let file = open(&root, "broken.wav", u64::MAX).await;
+        let unread = file.input().await.unwrap().reached().unwrap_err();
+        assert!(unreachable(&unread.into()));
         let file = open(&root, "broken.wav", u64::MAX).await;
         let read = probe::read(&file).await.unwrap();
         assert_eq!(read["error"], "invalid_media");

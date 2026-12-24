@@ -50,6 +50,8 @@ struct Grant {
     lost: AtomicBool,
     /// Any read failed, so a program may have seen only a part.
     failed: AtomicBool,
+    /// Bytes were handed out, or the storage said why there are none.
+    answered: AtomicBool,
 }
 
 impl Drop for Grant {
@@ -72,16 +74,21 @@ impl Lease {
         &self.url
     }
 
-    pub(super) fn lost(&self) -> bool {
-        self.grant.lost.load(Relaxed)
+    /// Whether what a program says about this file can be believed: the
+    /// storage did not go away, and the file was reached at all.
+    pub(super) fn read(&self) -> bool {
+        !self.grant.lost.load(Relaxed) && self.grant.answered.load(Relaxed)
     }
 
     /// The file itself, for a reader within Heya. It must still be this version.
     pub(super) async fn file(&self) -> Result<super::File, Error> {
-        self.grant
+        let file = self
+            .grant
             .volume
             .handy(&self.grant.path, &self.grant.stamp)
-            .await
+            .await?;
+        self.grant.answered.store(true, Relaxed);
+        Ok(file)
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -140,6 +147,7 @@ pub(super) async fn lease(volume: Volume, path: PathBuf, stamp: String) -> Resul
         stamp,
         lost: AtomicBool::new(false),
         failed: AtomicBool::new(false),
+        answered: AtomicBool::new(false),
     });
     let mut grants = server.grants.lock().unwrap();
     grants.retain(|_, grant| grant.strong_count() > 0);
@@ -174,10 +182,15 @@ async fn serve(
                 grant.lost.store(true, Relaxed);
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
+            grant.answered.store(true, Relaxed);
             return StatusCode::NOT_FOUND.into_response();
         }
     };
     let size = file.size();
+    // An empty file is broken, and no byte will ever say so.
+    if size == 0 {
+        grant.answered.store(true, Relaxed);
+    }
     let mut response = Response::builder().header(header::ACCEPT_RANGES, "bytes");
     let (start, len) = match headers.get(header::RANGE) {
         Some(value) => {
@@ -202,10 +215,14 @@ async fn serve(
     // Hold the slot and the grant until the transfer ends.
     let body = stream.map(move |chunk| {
         let _ = &slot;
-        if let Err(error) = &chunk {
-            grant.failed.store(true, Relaxed);
-            if outage(error.kind()) {
-                grant.lost.store(true, Relaxed);
+        match &chunk {
+            Ok(bytes) if !bytes.is_empty() => grant.answered.store(true, Relaxed),
+            Ok(_) => {}
+            Err(error) => {
+                grant.failed.store(true, Relaxed);
+                if outage(error.kind()) {
+                    grant.lost.store(true, Relaxed);
+                }
             }
         }
         chunk
