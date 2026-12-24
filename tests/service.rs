@@ -31,6 +31,8 @@ mod hardware;
 mod hierarchy;
 #[path = "service/inventory_scale.rs"]
 mod inventory_scale;
+#[path = "service/item_files.rs"]
+mod item_files;
 #[path = "service/library.rs"]
 mod library;
 #[path = "service/listen.rs"]

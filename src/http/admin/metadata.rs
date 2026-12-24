@@ -6,6 +6,7 @@ mod editor;
 mod fields;
 mod files;
 mod grouping;
+mod item_files;
 mod numbering;
 mod review;
 mod settles;
@@ -29,6 +30,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(editor::routes())
         .merge(files::routes())
+        .merge(item_files::routes())
         .merge(numbering::routes())
         .merge(review::routes())
         .merge(tree::routes())
