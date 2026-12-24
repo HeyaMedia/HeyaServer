@@ -45,25 +45,23 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     workers.add(crate::scheduler::Maintenance(pool.clone()))?;
     workers.add(crate::scrobble::Sender(pool.clone()))?;
     workers.add(crate::scrobble::lastfm::Sender(pool.clone()))?;
-    let tracks = match settings::apply(&pool).await {
-        Ok(stored) => stored.sonic_tracks,
+    let (tracks, limits) = match settings::apply(&pool).await {
+        Ok(stored) => (stored.sonic_tracks, stored.workers),
         Err(error) => {
             tracing::warn!(%error, "could not read the engine settings");
-            settings::DEFAULT_SONIC_TRACKS
+            (
+                settings::DEFAULT_SONIC_TRACKS,
+                settings::QUEUES.map(|queue| queue.default),
+            )
         }
     };
-    let client = Client::builder(pool.clone())
+    let mut builder = Client::builder(pool.clone())
         .workers(workers)
-        .queue("default", QueueConfig::new(4))
-        .queue("sonic", QueueConfig::new(tracks))
-        .queue("markers", QueueConfig::new(1))
-        .queue("library", QueueConfig::new(1))
-        .queue("library_processing", QueueConfig::new(2))
-        .queue("audio_preparation", QueueConfig::new(1))
-        .queue("video_preparation", QueueConfig::new(1))
-        // Previews made ahead never compete with each other.
-        .queue("artwork", QueueConfig::new(1))
-        .queue("maintenance", QueueConfig::new(1))
+        .queue("sonic", QueueConfig::new(tracks));
+    for (queue, limit) in settings::QUEUES.iter().zip(limits) {
+        builder = builder.queue(queue.name, QueueConfig::new(limit));
+    }
+    let client = builder
         .job_timeout(Duration::from_secs(30))
         .maintenance(MaintenanceConfig::default().with_rescue_after(Duration::from_secs(120)))
         .soft_stop_timeout(Duration::from_secs(15))
@@ -76,7 +74,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     tracing::info!("worker started");
     let result = tokio::select! {
         result = run.wait() => return Ok(result?),
-        result = guarded("engine settings", || tune(&client, &pool, tracks)) => result,
+        result = guarded("engine settings", || tune(&client, &pool, tracks, limits)) => result,
         result = guarded("sonic queue maintain", || crate::sonic::queue::maintain(&pool)) => result,
         result = guarded("media maintain", || media::maintain(&pool)) => result,
         result = guarded("media artwork maintain", || media::artwork::maintain(&pool)) => result,
@@ -95,7 +93,12 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
 }
 
 /// Apply changed settings to this worker while it runs.
-async fn tune(client: &Client, pool: &PgPool, mut tracks: usize) -> Result<()> {
+async fn tune(
+    client: &Client,
+    pool: &PgPool,
+    mut tracks: usize,
+    mut limits: [usize; settings::QUEUES.len()],
+) -> Result<()> {
     let mut timer = tokio::time::interval(settings::REFRESH);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -110,6 +113,16 @@ async fn tune(client: &Client, pool: &PgPool, mut tracks: usize) -> Result<()> {
                 .local_queues()
                 .update("sonic", QueueConfig::new(stored.sonic_tracks))?;
             tracks = stored.sonic_tracks;
+        }
+        for ((queue, applied), limit) in
+            settings::QUEUES.iter().zip(&mut limits).zip(stored.workers)
+        {
+            if *applied != limit {
+                client
+                    .local_queues()
+                    .update(queue.name, QueueConfig::new(limit))?;
+                *applied = limit;
+            }
         }
     }
 }

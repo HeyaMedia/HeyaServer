@@ -58,6 +58,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/workers",
+            get_with(job_workers, |op| {
+                admin(op, "adminWorkers")
+                    .summary("Read the number of workers of each job queue")
+                    .response::<200, Json<Vec<QueueWorkers>>>()
+            })
+            .patch_with(set_job_workers, |op| {
+                admin(op, "adminSetWorkers")
+                    .summary("Change the number of workers of job queues")
+                    .response::<200, Json<Vec<QueueWorkers>>>()
+            }),
+        )
+        .api_route(
             "/v1/admin/previews",
             get_with(previews, |op| {
                 admin(op, "adminPreviews")
@@ -299,6 +312,63 @@ async fn set_conversions(
     }
     save(&pool, &actor, "conversions.configured", &values).await?;
     conversions(actor, State(pool)).await
+}
+
+/// Music analysis has its own setting, `/v1/admin/music-analysis`.
+#[derive(Serialize, JsonSchema)]
+struct QueueWorkers {
+    queue: &'static str,
+    /// Jobs of this queue that each worker process runs at once.
+    workers: usize,
+    default: usize,
+    max: usize,
+}
+
+async fn job_workers(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<QueueWorkers>>> {
+    let stored = load(&pool).await?;
+    Ok(Json(
+        settings::QUEUES
+            .iter()
+            .zip(stored.workers)
+            .map(|(queue, workers)| QueueWorkers {
+                queue: queue.name,
+                workers,
+                default: queue.default,
+                max: queue.max,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetWorkers {
+    /// Queue names with their new number of workers. Null returns to the
+    /// default, and queues that are not named keep their number.
+    queues: std::collections::BTreeMap<String, Option<u64>>,
+}
+
+async fn set_job_workers(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<SetWorkers>,
+) -> Result<Json<Vec<QueueWorkers>>> {
+    let values = data
+        .queues
+        .into_iter()
+        .map(|(name, workers)| {
+            let queue = settings::QUEUES
+                .iter()
+                .find(|queue| queue.name == name)
+                .ok_or_else(invalid)?;
+            Ok((queue.key, workers.map(|workers| workers.to_string())))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if values.is_empty() {
+        return Err(invalid());
+    }
+    save(&pool, &actor, "workers.configured", &values).await?;
+    job_workers(actor, State(pool)).await
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]

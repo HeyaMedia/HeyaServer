@@ -26,6 +26,34 @@ pub(crate) const SONIC_TRACKS: &str = "sonic_tracks";
 
 pub(crate) const DEFAULT_SONIC_TRACKS: usize = 1;
 
+/// A job queue whose number of workers is a setting.
+pub(crate) struct Queue {
+    pub name: &'static str,
+    /// The config key.
+    pub key: &'static str,
+    pub default: usize,
+    pub max: usize,
+}
+
+macro_rules! queues {
+    ($($name:literal: $default:literal of $max:literal),* $(,)?) => {
+        [$(Queue { name: $name, key: concat!("workers_", $name), default: $default, max: $max }),*]
+    };
+}
+
+/// Every queue but music analysis, which has `sonic_tracks`. Scans, removals
+/// and preparation read whole files, so their limits are low.
+pub(crate) const QUEUES: [Queue; 8] = queues![
+    "default": 4 of 16,
+    "markers": 1 of 4,
+    "library": 1 of 4,
+    "library_processing": 2 of 8,
+    "audio_preparation": 1 of 8,
+    "video_preparation": 1 of 4,
+    "artwork": 1 of 4,
+    "maintenance": 1 of 4,
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     /// Absent when the environment or the built-in default decides.
@@ -36,6 +64,8 @@ pub(crate) struct Settings {
     /// Prepare seek indexes and previews for network libraries too.
     pub prepare_all: bool,
     pub sonic_tracks: usize,
+    /// Workers of each of `QUEUES`, in its order.
+    pub workers: [usize; QUEUES.len()],
 }
 
 impl Settings {
@@ -61,23 +91,29 @@ impl Settings {
             sonic_tracks: value(SONIC_TRACKS)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_SONIC_TRACKS),
+            workers: QUEUES.each_ref().map(|queue| {
+                value(queue.key)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(queue.default)
+            }),
         }
     }
 }
 
 pub(crate) async fn load(pool: &PgPool) -> Result<Settings> {
+    let keys: Vec<&str> = [
+        VIDEO_CACHE_BYTES,
+        VIDEO_JOBS,
+        VIDEO_ENGINE,
+        VIDEO_PREPARE,
+        SONIC_TRACKS,
+    ]
+    .into_iter()
+    .chain(QUEUES.iter().map(|queue| queue.key))
+    .collect();
     let rows =
         sqlx::query_as("SELECT key,value FROM config WHERE account_id IS NULL AND key=ANY($1)")
-            .bind(
-                [
-                    VIDEO_CACHE_BYTES,
-                    VIDEO_JOBS,
-                    VIDEO_ENGINE,
-                    VIDEO_PREPARE,
-                    SONIC_TRACKS,
-                ]
-                .as_slice(),
-            )
+            .bind(keys)
             .fetch_all(pool)
             .await?;
     let env = std::env::var("HEYA_VIDEO_PREPARE").ok();
@@ -158,6 +194,7 @@ mod tests {
                 video_engine: "auto".into(),
                 prepare_all: false,
                 sonic_tracks: 1,
+                workers: [4, 1, 1, 2, 1, 1, 1, 1],
             }
         );
         assert!(Settings::from_rows(Vec::new(), Some("all")).prepare_all);

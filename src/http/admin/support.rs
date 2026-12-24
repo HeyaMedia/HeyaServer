@@ -30,6 +30,14 @@ const SERVER_SETTINGS: &[&str] = &[
     "video_prepare",
     "sonic_tracks",
     "online_markers",
+    "workers_default",
+    "workers_markers",
+    "workers_library",
+    "workers_library_processing",
+    "workers_audio_preparation",
+    "workers_video_preparation",
+    "workers_artwork",
+    "workers_maintenance",
 ];
 
 const LIBRARY_SETTINGS: &[&str] = &[

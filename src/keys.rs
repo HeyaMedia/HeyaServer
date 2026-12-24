@@ -30,6 +30,8 @@ pub(crate) enum ValueKind {
     PreferenceText(usize),
     Choice(&'static [&'static str]),
     SubtitleOrder,
+    /// Workers of a job queue, from 1 to the limit.
+    Workers(usize),
     MusicTag,
     Bool,
     Integer,
@@ -103,6 +105,12 @@ impl<'name> Key<'name> {
             (Server, "video_prepare") => Choice(&["on_demand", "all"]),
             (Server, "online_markers") => Bool,
             (Server, "sonic_tracks") => SonicTracks,
+            (Server, name)
+                if let Some(queue) =
+                    crate::jobs::settings::QUEUES.iter().find(|q| q.key == name) =>
+            {
+                Workers(queue.max)
+            }
             (Server, name) if crate::scheduler::window::is_key(name) => WorkWindow,
             (Account, name) => account_kind(name).ok_or(unknown)?,
             (
@@ -682,6 +690,7 @@ impl ValueKind {
                 .then_some(raw)?,
             ),
             Self::SonicTracks => Unsigned(positive_integer(raw, 8)?),
+            Self::Workers(max) => Unsigned(positive_integer(raw, max as _)?),
             Self::WorkWindow => {
                 crate::scheduler::window::Window::parse(raw)?;
                 Text(raw)
