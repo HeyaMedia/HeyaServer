@@ -1,8 +1,8 @@
 //! Ordered, replayable metadata feeds and one local consumer per database.
 use super::{
     Tx, acoustic, ahead, album_editions, barcode, episodes, hierarchy, items, joint_artists,
-    listed, music_credits, ratings, second_try, snapshots, song_version, viewing_orders,
-    wrong_artists,
+    listed, music_credits, person_join, ratings, second_try, snapshots, song_version,
+    viewing_orders, wrong_artists,
 };
 use anyhow::{Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
@@ -185,6 +185,9 @@ async fn changes(
             let records: Vec<_> = page.changes.iter().map(|c| c.entity_id).collect();
             viewing_orders::changed(pool, &records).await?;
         }
+        // In short transactions of their own: a page that is read again after a
+        // failure finds them done.
+        person_join::redirected(pool, &page.changes).await?;
         let mut tx = pool.begin().await?;
         count += snapshots::change(&mut tx, &page.changes).await?;
         feed.advance(&mut tx, page.stream_id, page.next, page.head)

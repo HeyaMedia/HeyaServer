@@ -6,28 +6,39 @@
 //! for the old local ID.
 
 use heya_metadata_client::api::Change;
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
+/// Redirects that one transaction follows. It locks the people, their credits
+/// and the lists that name them, which a title that is being saved waits for.
+const TOGETHER: usize = 25;
+
 /// Apply the redirects of a change page, in its order, so that a chain ends at
 /// its last record. A redirect of something else than a person does nothing,
 /// and so does one that was applied before.
-pub(super) async fn redirected(tx: &mut Tx<'_>, changes: &[Change]) -> sqlx::Result<()> {
+pub(super) async fn redirected(pool: &PgPool, changes: &[Change]) -> sqlx::Result<()> {
     let started = std::time::Instant::now();
-    let mut redirects = 0;
-    for event in changes {
-        if event.action == "redirect"
-            && let Some(target) = event.target
-        {
-            join(tx, event.entity_id, target).await?;
-            redirects += 1;
+    let redirects: Vec<_> = changes
+        .iter()
+        .filter(|event| event.action == "redirect")
+        .filter_map(|event| Some((event.entity_id, event.target?)))
+        .collect();
+    for together in redirects.chunks(TOGETHER) {
+        let mut tx = pool.begin().await?;
+        for &(old, new) in together {
+            join(&mut tx, old, new).await?;
         }
+        tx.commit().await?;
     }
-    if redirects > 0 {
+    if !redirects.is_empty() {
         let ms = started.elapsed().as_millis() as u64;
-        tracing::info!(redirects, ms, "followed redirects of people");
+        tracing::info!(
+            redirects = redirects.len(),
+            ms,
+            "followed redirects of people"
+        );
     }
     Ok(())
 }

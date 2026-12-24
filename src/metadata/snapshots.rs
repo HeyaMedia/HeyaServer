@@ -141,7 +141,6 @@ pub(super) async fn change(tx: &mut Tx<'_>, changes: &[Change]) -> Result<usize>
             .or_insert(current);
     }
     // Two people can have become one. This goes with the feed's cursor.
-    super::person_join::redirected(tx, changes).await?;
     // During a scan the receipt often publishes the edition before the feed
     // reaches it. Compare the immutable document, never a wall-clock timestamp.
     let ids: Vec<_> = latest.keys().copied().collect();
