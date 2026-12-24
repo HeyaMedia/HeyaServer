@@ -191,11 +191,44 @@ pub(super) struct Database {
     /// Share of block reads that the PostgreSQL cache served, from 0 to 1.
     /// Null before the first read.
     cache_hit_rate: Option<f64>,
+    /// The whole size by what it is for: catalog, metadata, music, activity,
+    /// jobs and other, largest first.
+    groups: Vec<Group>,
     /// The largest tables by total size.
     tables: Vec<Table>,
     /// The most recent vacuum that this server queued.
     vacuum: Option<Vacuum>,
 }
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "DatabaseGroup")]
+struct Group {
+    name: String,
+    bytes: i64,
+}
+
+/// Tables with their indexes. What no group names, and the database itself,
+/// is in `other`.
+const GROUPS: &str = r"WITH named AS (
+    SELECT CASE
+        WHEN relname LIKE 'river\_%' THEN 'jobs'
+        WHEN relname LIKE 'music\_%' OR relname LIKE 'sonic\_%' OR relname LIKE 'radio\_%'
+            THEN 'music'
+        WHEN relname IN ('entity_metadata','metadata_sync','artist_credit_reads','artist_credits',
+            'album_editions','background_checks','background_rounds','rating_ages','age_due')
+            THEN 'metadata'
+        WHEN relname IN ('audit_log','task_runs','server_history','server_job_hours','play_events',
+            'playback_sessions','entity_progress','service_status') THEN 'activity'
+        WHEN relname LIKE 'library%' OR relname LIKE 'libraries%' OR relname LIKE 'entit%'
+            OR relname LIKE 'file\_%' OR relname LIKE 'tv\_%'
+            OR relname IN ('credits','people','scan_checkpoints','scan_missing') THEN 'catalog'
+        END AS name, pg_total_relation_size(relid) AS bytes
+    FROM pg_stat_user_tables),
+ grouped AS (SELECT name,sum(bytes)::bigint AS bytes FROM named WHERE name IS NOT NULL GROUP BY name)
+ SELECT name,bytes FROM grouped
+ UNION ALL
+ SELECT 'other',$1-coalesce(sum(bytes),0)::bigint FROM grouped
+ ORDER BY bytes DESC";
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "DatabaseTable")]
@@ -231,6 +264,10 @@ pub(super) async fn report(_: Admin, State(pool): State<PgPool>) -> Result<Json<
     )
     .fetch_one(&pool)
     .await?;
+    let groups = sqlx::query_as(GROUPS)
+        .bind(size_bytes)
+        .fetch_all(&pool)
+        .await?;
     let tables = sqlx::query_as(
         "SELECT s.relname::text AS name,
             CASE WHEN c.reltuples>=0 THEN c.reltuples::bigint END AS rows_estimate,
@@ -256,6 +293,7 @@ pub(super) async fn report(_: Admin, State(pool): State<PgPool>) -> Result<Json<
     Ok(Json(Database {
         size_bytes,
         cache_hit_rate,
+        groups,
         tables,
         vacuum,
     }))

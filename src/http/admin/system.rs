@@ -22,6 +22,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/system",
+            get_with(system_report, |op| {
+                admin(op, "adminSystem")
+                    .summary("Read what the server runs on and for how long")
+                    .response::<200, Json<SystemReport>>()
+            }),
+        )
+        .api_route(
             "/v1/admin/traffic",
             get_with(traffic_report, |op| {
                 admin(op, "adminTraffic")
@@ -113,6 +121,7 @@ fn samples() -> std::sync::MutexGuard<'static, VecDeque<LoadSample>> {
 
 /// Records the host's load until the server stops.
 pub(in crate::http) async fn record_load(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
+    LazyLock::force(&STARTED);
     let mut recorder = super::history::Recorder::new(pool);
     let Ok(mut system) = System::new() else {
         tracing::warn!("host load history is unavailable");
@@ -162,6 +171,58 @@ pub(in crate::http) async fn record_load(pool: PgPool, stop: tokio_util::sync::C
         }
         kept.push_back(sample);
     }
+}
+
+/// When this process began to serve.
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+#[derive(Serialize, JsonSchema)]
+struct SystemReport {
+    version: &'static str,
+    /// Name and version of the operating system.
+    os: Option<String>,
+    architecture: &'static str,
+    processor: Option<String>,
+    /// Physical cores. Null where the host does not tell.
+    cores: Option<usize>,
+    threads: usize,
+    memory_total_bytes: u64,
+    /// Graphics devices that FFmpeg can use.
+    graphics: Vec<String>,
+    server_uptime_seconds: u64,
+    computer_uptime_seconds: Option<u64>,
+}
+
+async fn system_report(_: Admin) -> Json<SystemReport> {
+    let mut graphics: Vec<String> = crate::accelerator::devices()
+        .await
+        .into_iter()
+        .map(|device| device.name)
+        .collect();
+    graphics.sort();
+    graphics.dedup();
+    let mut system = System::new().ok();
+    if let Some(system) = &mut system {
+        system.refresh_cpu_all();
+        system.refresh_memory();
+    }
+    let processor = system
+        .as_ref()
+        .and_then(|system| system.cpus().first())
+        .map(|cpu| cpu.brand().trim().to_owned())
+        .filter(|brand| !brand.is_empty());
+    Json(SystemReport {
+        version: crate::VERSION,
+        os: System::long_os_version().ok(),
+        architecture: std::env::consts::ARCH,
+        processor,
+        cores: System::physical_core_count().ok(),
+        threads: std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
+        memory_total_bytes: system.as_ref().map_or(0, System::total_memory),
+        graphics,
+        server_uptime_seconds: STARTED.elapsed().as_secs(),
+        computer_uptime_seconds: System::uptime().ok(),
+    })
 }
 
 async fn load(_: Admin) -> Json<Vec<LoadSample>> {
