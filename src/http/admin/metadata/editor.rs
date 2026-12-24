@@ -466,8 +466,30 @@ async fn write_fields(
 #[derive(Serialize, JsonSchema)]
 struct ItemArtwork {
     slots: Vec<ArtworkSlot>,
-    /// Every picture that the saved metadata record lists for these slots.
+    /// The pictures that the saved metadata record lists for these slots, per
+    /// slot: the one in use, then by votes, then those in the item's language
+    /// or without text, then by size.
     pictures: Vec<fields::ReviewArtwork>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "ArtworkQuery")]
+struct ArtworkQuery {
+    /// Read one slot only.
+    slot: Option<String>,
+    /// A language code, or `none` for pictures without text.
+    language: Option<String>,
+    /// The most pictures of each slot. All without it.
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ArtworkLanguage {
+    /// Null for pictures without text.
+    language: Option<String>,
+    count: usize,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -477,6 +499,10 @@ struct ArtworkSlot {
     state: &'static str,
     /// The picture that this server shows. It can return 404 when there is none.
     url: String,
+    /// The pictures of this slot in the asked language.
+    total: usize,
+    /// The pictures of this slot in each language.
+    languages: Vec<ArtworkLanguage>,
 }
 
 async fn kind_of(pool: &PgPool, id: Uuid) -> Result<String> {
@@ -494,6 +520,7 @@ async fn read_artwork(
     editor: Editor,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
+    Query(query): Query<ArtworkQuery>,
 ) -> Result<Json<ItemArtwork>> {
     editor.item(&pool, id).await?;
     let kind = kind_of(&pool, id).await?;
@@ -508,8 +535,9 @@ async fn read_artwork(
     let mut conn = pool.acquire().await?;
     let record = record(&mut conn, id).await.map_err(ApiError::unavailable)?;
     let slots = slots(&kind);
-    let current = slots
+    let mut current: Vec<_> = slots
         .iter()
+        .filter(|&&slot| query.slot.as_deref().is_none_or(|wanted| wanted == slot))
         .map(|&slot| {
             let role = match (slot, kind.as_str()) {
                 ("poster", "album" | "track") => "cover",
@@ -528,14 +556,56 @@ async fn read_artwork(
                     Some(value) => preview_url(id, role, 480, value),
                     None => format!("/v1/items/{id}/artwork/{role}?w=480"),
                 },
+                total: 0,
+                languages: Vec::new(),
             }
         })
         .collect();
-    let mut pictures = fields::artwork(&record, &edits);
-    pictures.retain(|picture| slots.contains(&picture.slot.as_str()));
+    let mut all = fields::artwork(&record, &edits);
+    for slot in &current {
+        let shown = (slot.state == "automatic")
+            .then(|| crate::http::choose_artwork(&record["artwork"], slot.slot))
+            .flatten();
+        for picture in all.iter_mut().filter(|picture| picture.slot == slot.slot) {
+            picture.in_use = picture.selected || shown.as_ref() == Some(&picture.preview);
+        }
+    }
+    let all = fields::addressed(all);
+    let own = record["language"].as_str().unwrap_or("en");
+    let own = own.split('-').next().unwrap_or(own).to_owned();
+    let mut by_slot: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    for picture in all {
+        by_slot
+            .entry(picture.slot.clone())
+            .or_default()
+            .push(picture);
+    }
+    let mut pictures = Vec::new();
+    for slot in &mut current {
+        let mut found = by_slot.remove(slot.slot).unwrap_or_default();
+        let mut languages = BTreeMap::new();
+        for picture in &found {
+            *languages.entry(picture.language.clone()).or_insert(0) += 1;
+        }
+        slot.languages = languages
+            .into_iter()
+            .map(|(language, count)| ArtworkLanguage { language, count })
+            .collect();
+        if let Some(wanted) = query.language.as_deref() {
+            found.retain(|picture| picture.language.as_deref().unwrap_or("none") == wanted);
+        }
+        slot.total = found.len();
+        found.sort_by_cached_key(|picture| picture.rank(&own));
+        pictures.extend(
+            found
+                .into_iter()
+                .skip(query.offset)
+                .take(query.limit.unwrap_or(usize::MAX)),
+        );
+    }
     Ok(Json(ItemArtwork {
         slots: current,
-        pictures: fields::addressed(pictures),
+        pictures,
     }))
 }
 

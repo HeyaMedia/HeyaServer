@@ -24,11 +24,36 @@ pub(super) struct ReviewArtwork {
     pub(super) slot: String,
     /// The provider of the picture.
     source: String,
-    language: Option<String>,
+    pub(super) language: Option<String>,
     width: Option<u64>,
     height: Option<u64>,
     pub(super) preview: String,
-    selected: bool,
+    pub(super) selected: bool,
+    /// How many people voted for it, where the provider counts that.
+    pub(super) votes: Option<u64>,
+    /// Their average out of ten. Fanart.tv counts upvotes and has none.
+    pub(super) score: Option<f64>,
+    /// The picture that the item shows now.
+    pub(super) in_use: bool,
+}
+
+impl ReviewArtwork {
+    /// The place in a list, smallest first. Fanart.tv counts upvotes. A score
+    /// out of ten is weighed with its count, so that ten votes of 6 stand like
+    /// six upvotes and one vote of 10 does not beat them.
+    pub(super) fn rank(&self, language: &str) -> impl Ord + use<> {
+        let votes = self.votes.unwrap_or(0) as f64;
+        let weight = self.score.map_or(votes, |score| votes * score / 10.0);
+        let foreign = self.language.as_deref().is_some_and(|own| own != language);
+        let pixels = self.width.unwrap_or(0) * self.height.unwrap_or(0);
+        (
+            !self.in_use,
+            std::cmp::Reverse((weight * 100.0) as u64),
+            foreign,
+            std::cmp::Reverse(pixels),
+            self.id.clone(),
+        )
+    }
 }
 
 const SLOTS: [&str; 4] = ["poster", "backdrop", "still", "logo"];
@@ -57,6 +82,9 @@ pub(super) fn artwork(record: &Value, edits: &BTreeMap<String, String>) -> Vec<R
             width: image["width"].as_u64(),
             height: image["height"].as_u64(),
             selected: edits.get(&format!("artwork_{slot}")) == Some(&preview),
+            votes: image["votes"].as_u64().or_else(|| image["likes"].as_u64()),
+            score: image["score"].as_f64(),
+            in_use: false,
             preview,
         });
     }
@@ -203,4 +231,50 @@ pub(super) async fn edit(conn: &mut PgConnection, id: Uuid, input: &ReviewDecisi
         .execute(conn)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn artwork_order_puts_the_picture_in_use_first_and_then_the_votes() {
+        let picture = |id: &str, extra: serde_json::Value| {
+            let mut image = json!({"id":id,"source":"tmdb","category":"poster",
+                "path":format!("/{id}.jpg"),"language":"en","width":1000,"height":1500});
+            image
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            image
+        };
+        let record = json!({"artwork":[
+            picture("unvoted", json!({})),
+            picture("one-ten", json!({"votes":1,"score":10.0})),
+            picture("ten-sixes", json!({"votes":10,"score":6.0})),
+            picture("upvoted", json!({"source":"fanart","likes":4,
+                "path":"https://assets.fanart.tv/fanart/a.jpg"})),
+            picture("foreign", json!({"language":"de"})),
+            picture("used", json!({})),
+        ]});
+        let mut found = artwork(&record, &BTreeMap::new());
+        for picture in &mut found {
+            picture.in_use = picture.id == "used";
+        }
+        found.sort_by_cached_key(|picture| picture.rank("en"));
+        let order: Vec<_> = found.iter().map(|picture| picture.id.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "used",
+                "ten-sixes",
+                "upvoted",
+                "one-ten",
+                "unvoted",
+                "foreign"
+            ]
+        );
+    }
 }
