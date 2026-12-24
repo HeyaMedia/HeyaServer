@@ -21,6 +21,9 @@ pub(super) const BLOCK: u64 = 1 << 20;
 const HEAD: u64 = 32 << 20;
 const TAIL: u64 = 64 << 20;
 
+/// What the first read of a jump takes.
+const FIRST: u64 = 128 << 10;
+
 type Key = (Arc<str>, u64);
 
 /// The least recently used block goes first.
@@ -101,6 +104,27 @@ pub(super) async fn block(
     Ok(bytes)
 }
 
+/// A block that is in memory already.
+fn known(stamp: &Arc<str>, index: u64) -> Option<Bytes> {
+    RECENT.lock().unwrap().get(&(stamp.clone(), index))
+}
+
+/// The first pieces of a read, each twice as long as the one before, up to where
+/// whole blocks begin. FFmpeg often jumps to a few bytes, such as one line of a
+/// subtitle, and takes nothing more.
+fn pieces(start: u64, end: u64, size: u64) -> Vec<(u64, u64)> {
+    let mut pieces = Vec::new();
+    let (mut at, mut len) = (start, FIRST);
+    // Headers and indexes are kept, so they are read in whole blocks.
+    while at < end && len < BLOCK && at >= HEAD && at + TAIL < size {
+        let n = len.min(end - at).min(BLOCK - at % BLOCK);
+        pieces.push((at, n));
+        at += n;
+        len *= 2;
+    }
+    pieces
+}
+
 impl File {
     /// [`File::stream`] that keeps the blocks it reads from a share.
     pub(super) async fn cached_stream(
@@ -118,18 +142,68 @@ impl File {
             return Ok(stream::empty().boxed());
         }
         let stamp: Arc<str> = self.stamp.into();
-        Ok(stream::iter(start / BLOCK..=(end - 1) / BLOCK)
-            .map(move |index| {
-                let read = block(handle.clone(), stamp.clone(), index, size);
+        let pieces = pieces(start, end, size);
+        let from = pieces.last().map_or(start, |(at, n)| at + n);
+        let small = stream::iter(pieces).then({
+            let (handle, stamp) = (handle.clone(), stamp.clone());
+            move |(at, n)| {
+                let (handle, known) = (handle.clone(), known(&stamp, at / BLOCK));
                 async move {
-                    let bytes = read.await?;
-                    let at = index * BLOCK;
-                    let from = start.saturating_sub(at) as usize;
-                    let to = (end - at).min(bytes.len() as u64) as usize;
-                    Ok(bytes.slice(from..to))
+                    if let Some(block) = known {
+                        let at = (at % BLOCK) as usize;
+                        return Ok(block.slice(at..at + n as usize));
+                    }
+                    let bytes = handle.read_at(at, n as usize).await?;
+                    if bytes.len() as u64 != n {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    Ok(bytes)
                 }
-            })
-            .buffered(4)
+            }
+        });
+        let read = move |index| {
+            let read = block(handle.clone(), stamp.clone(), index, size);
+            async move {
+                let bytes = read.await?;
+                let at = index * BLOCK;
+                let first = from.saturating_sub(at) as usize;
+                let last = (end - at).min(bytes.len() as u64) as usize;
+                Ok(bytes.slice(first..last))
+            }
+        };
+        // The first block comes alone too. Reading ahead starts when it is taken.
+        let blocks = from / BLOCK..end.div_ceil(BLOCK);
+        let blocks = if from < end { blocks } else { 0..0 };
+        let alone = blocks.clone().take(1);
+        Ok(small
+            .chain(stream::iter(alone).then(read.clone()))
+            .chain(stream::iter(blocks.skip(1)).map(read).buffered(4))
             .boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_jump_reads_little_first() {
+        let size = 1 << 30;
+        let at = HEAD + BLOCK + 5;
+        let k = 1 << 10;
+        assert_eq!(
+            pieces(at, size, size),
+            [
+                (at, 128 * k),
+                (at + 128 * k, 256 * k),
+                (at + 384 * k, 512 * k)
+            ]
+        );
+        // Not past the block, nor past what was asked for.
+        assert_eq!(pieces(at + BLOCK - 15, size, size)[0].1, 10);
+        assert_eq!(pieces(at, at + 7, size), [(at, 7)]);
+        // Headers and indexes come in whole blocks.
+        assert!(pieces(0, size, size).is_empty());
+        assert!(pieces(size - TAIL, size, size).is_empty());
     }
 }
