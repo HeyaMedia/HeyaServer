@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
@@ -416,7 +416,49 @@ async fn listing(volume: &Volume, dir: &Path) -> Result<Vec<Listed>> {
         listed.ambiguous = groups[&case_key(&listed.entry.name)];
     }
     entries.sort_unstable_by(|a, b| a.entry.name.cmp(&b.entry.name));
+    tell_apart(volume, dir, &mut entries).await?;
     Ok(entries)
+}
+
+/// Names that differ only in case are all read when the storage shows that it
+/// keeps them apart: each has an ID of its own, and looking up its exact name
+/// answers with that ID. Otherwise one could be read in place of another.
+async fn tell_apart(volume: &Volume, dir: &Path, entries: &mut [Listed]) -> Result<()> {
+    let mut twins = HashMap::<String, Vec<usize>>::new();
+    for (at, listed) in entries.iter().enumerate() {
+        if listed.ambiguous {
+            let key = case_key(&listed.entry.name);
+            twins.entry(key).or_default().push(at);
+        }
+    }
+    for members in twins.into_values() {
+        let mut seen = HashSet::new();
+        let mut apart = true;
+        for &at in &members {
+            let entry = &entries[at].entry;
+            let Some(id) = entry.stat.and_then(|stat| stat.file_id) else {
+                apart = false;
+                break;
+            };
+            apart = seen.insert(id)
+                && match volume.stat(&dir.join(&entry.name)).await {
+                    Ok(found) => found.file_id == Some(id),
+                    Err(error @ (volume::Error::Unreachable(_) | volume::Error::Changed)) => {
+                        return Err(error).with_context(|| {
+                            format!("incomplete directory walk at {}", dir.display())
+                        });
+                    }
+                    Err(_) => false,
+                };
+            if !apart {
+                break;
+            }
+        }
+        for at in members {
+            entries[at].ambiguous = !apart;
+        }
+    }
+    Ok(())
 }
 
 // Storage can list a name that it cannot look up, for example after Unicode
@@ -1226,6 +1268,96 @@ mod tests {
         fs::remove_file(root.join(path)).unwrap();
         let saved: StagedFile = serde_json::from_value(encoded).unwrap();
         assert_eq!(saved.restore(Kind::Tv).unwrap(), file);
+    }
+
+    /// Invented folders whose names differ only in case, which the file system
+    /// of the machine that runs the test may not be able to hold.
+    struct Twins {
+        ids: [u64; 2],
+        /// The server answers either spelling with the first.
+        folds: bool,
+    }
+
+    impl volume::Remote for Twins {
+        fn list<'a>(
+            &'a self,
+            dir: &'a Path,
+        ) -> futures_util::future::BoxFuture<'a, Result<Vec<volume::Entry>, volume::Error>>
+        {
+            Box::pin(async move {
+                if !dir.as_os_str().is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(["Radwimps", "RADWIMPS"]
+                    .into_iter()
+                    .zip(self.ids)
+                    .map(|(name, id)| volume::Entry {
+                        name: name.into(),
+                        kind: volume::Kind::Directory,
+                        stat: Some(folder(id)),
+                    })
+                    .collect())
+            })
+        }
+
+        fn stat<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> futures_util::future::BoxFuture<'a, Result<Stat, volume::Error>> {
+            let second = !self.folds && path == Path::new("RADWIMPS");
+            Box::pin(async move { Ok(folder(self.ids[usize::from(second)])) })
+        }
+
+        fn open<'a>(
+            &'a self,
+            _: &'a Path,
+        ) -> futures_util::future::BoxFuture<'a, Result<volume::Opened, volume::Error>> {
+            unreachable!()
+        }
+
+        fn stamp(&self, _: &Path, _: &Stat) -> String {
+            unreachable!()
+        }
+
+        fn object_key(&self, _: &Stat) -> Option<String> {
+            unreachable!()
+        }
+
+        fn identity(
+            &self,
+        ) -> futures_util::future::BoxFuture<'_, Result<volume::Identity, volume::Error>> {
+            unreachable!()
+        }
+    }
+
+    fn folder(id: u64) -> Stat {
+        Stat {
+            kind: volume::Kind::Directory,
+            size: 0,
+            modified_ns: 0,
+            changed_ns: None,
+            created_ns: None,
+            file_id: (id != 0).then_some(id),
+            device: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn names_that_differ_in_case_are_read_only_when_the_server_keeps_them_apart() {
+        for (ids, folds, read) in [
+            ([1, 2], false, true),
+            ([1, 2], true, false),
+            ([1, 1], false, false),
+            ([0, 0], false, false),
+        ] {
+            let volume = Volume::Remote(Arc::new(Twins { ids, folds }));
+            let listed = listing(&volume, Path::new("")).await.unwrap();
+            assert_eq!(listed.len(), 2);
+            assert!(
+                listed.iter().all(|name| name.ambiguous != read),
+                "{ids:?} {folds}"
+            );
+        }
     }
 
     #[tokio::test]

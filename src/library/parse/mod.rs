@@ -96,7 +96,16 @@ fn nearby<'a>(sidecars: &'a Sidecars, path: &Path, file: &str) -> Option<&'a Hin
 
 pub fn lookup<'a>(sidecars: &'a Sidecars, path: &Path) -> Option<&'a Hints> {
     let key = path.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
-    sidecars.get(&key.to_ascii_lowercase())
+    sidecars.get(&fold_name(&key))
+}
+
+/// The path with its last name in lower case. A file is found however its name
+/// is spelled, but folders that differ only in case stay apart.
+pub fn fold_name(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((folder, name)) => format!("{folder}/{}", name.to_ascii_lowercase()),
+        None => path.to_ascii_lowercase(),
+    }
 }
 
 fn book(path: &Path, audio: bool) -> Option<Entry> {
@@ -787,7 +796,7 @@ mod tests {
             ("<movie>", None, "Batman Returns", None),
         ] {
             let sidecars = super::super::sidecar::parse(xml, false)
-                .map(|hints| HashMap::from([("batman returns (1992)/movie.nfo".into(), hints)]))
+                .map(|hints| HashMap::from([("Batman Returns (1992)/movie.nfo".into(), hints)]))
                 .unwrap_or_default();
             let (entry, actual_issue) = identify(Kind::Movies, path, &sidecars, None);
             let entry = entry.unwrap();
@@ -803,7 +812,7 @@ mod tests {
         let (entry, issue) = identify(
             Kind::Movies,
             "Batman Returns (1992) {tmdb-8374}/main.mkv",
-            &HashMap::from([("batman returns (1992) {tmdb-8374}/movie.nfo".into(), hints)]),
+            &HashMap::from([("Batman Returns (1992) {tmdb-8374}/movie.nfo".into(), hints)]),
             None,
         );
         assert_eq!(issue, Some(CONFLICT));
@@ -835,7 +844,7 @@ mod tests {
                 Kind::Tv,
                 "Twin Peaks (1990)/Season 01/Twin.Peaks.S01E02.mkv",
                 &HashMap::from([(
-                    "twin peaks (1990)/season 01/twin.peaks.s01e02.nfo".into(),
+                    "Twin Peaks (1990)/Season 01/twin.peaks.s01e02.nfo".into(),
                     hints,
                 )]),
                 None,

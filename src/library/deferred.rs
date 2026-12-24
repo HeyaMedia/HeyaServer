@@ -276,7 +276,7 @@ pub(super) async fn sidecars(
         .await?
         .into_iter()
         .filter(|asset| asset.hint_ready)
-        .map(|asset| (asset.asset_id, asset.path.to_ascii_lowercase()))
+        .map(|asset| (asset.asset_id, parse::fold_name(&asset.path)))
         .collect();
     let asset_ids: Vec<_> = assets.keys().copied().collect();
     Ok(facts::load(conn, &asset_ids)

@@ -660,22 +660,30 @@ pub enum Refused {
     Changed,
 }
 
-/// Folders and files inside a library that did not open in the last scan. The
-/// rest was read, and what is saved under them stays as it was.
+/// Folders and files inside a library that the last scan did not read: they did
+/// not open, or differ only in case from another and the storage does not keep
+/// them apart. The rest was read, and what is saved under them stays as it was.
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(rename = "UnreadPaths")]
 pub struct Unread {
     total: i64,
     /// At most 500, in name order.
-    paths: Vec<String>,
+    paths: Vec<UnreadPath>,
+}
+
+#[derive(Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct UnreadPath {
+    path: String,
+    /// `unopenable` or `case_collision`.
+    reason: String,
 }
 
 const UNREAD: &str = "FROM scan_checkpoints c JOIN library_paths p ON p.id=c.library_path_id
-    WHERE p.library_id=$1 AND c.skip_reason='unopenable'";
+    WHERE p.library_id=$1 AND c.skip_reason IN ('unopenable','case_collision')";
 
 pub(crate) async fn unread(pool: &PgPool, library_id: Uuid) -> Result<Unread> {
-    let paths = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT c.relative_path {UNREAD} ORDER BY 1 LIMIT 500"
+    let paths = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT c.relative_path path,c.skip_reason reason {UNREAD} ORDER BY 1 LIMIT 500"
     )))
     .bind(library_id)
     .fetch_all(pool)

@@ -314,6 +314,7 @@ fn publish_outbox(
         dir.canonicalize()? == dir && dir.is_dir(),
         "use a canonical export directory without links"
     );
+    // Ignoring case only refuses more: a disk may treat both spellings as one.
     let normalized = std::path::PathBuf::from(dir.to_string_lossy().to_lowercase());
     for root in roots {
         let root = std::path::PathBuf::from(root.to_lowercase());

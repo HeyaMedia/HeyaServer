@@ -161,7 +161,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/libraries/{id}/unread",
             get_with(unread, |op| {
                 errors::<404>(admin(op, "adminUnreadPaths"), &["not_found"])
-                    .summary("List the folders and files that the last scan could not open")
+                    .summary("List the folders and files that the last scan could not read")
                     .response::<200, Json<library::Unread>>()
             }),
         )

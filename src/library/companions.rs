@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -45,6 +48,9 @@ pub(super) struct Index<'a> {
     by_directory: HashMap<String, Assets<'a>>,
     by_stem: HashMap<String, Assets<'a>>,
     metadata: HashMap<String, Option<Companion<'a>>>,
+    /// The media names, and those that another differs from only in case.
+    media: HashMap<String, &'a str>,
+    twins: HashSet<String>,
 }
 
 impl<'a> Index<'a> {
@@ -68,7 +74,7 @@ impl<'a> Index<'a> {
         let bucket = match class {
             "nfo" | "plexmatch" => {
                 self.metadata
-                    .entry(path.to_ascii_lowercase())
+                    .entry(join(dir, filename))
                     .and_modify(|candidate| *candidate = None)
                     .or_insert(Some(companion));
                 return;
@@ -122,10 +128,19 @@ impl<'a> Index<'a> {
                 } else if asset == Some("adjacent") {
                     self.by_stem.entry(join(dir, stem)).or_default()
                 } else {
-                    self.by_directory
-                        .entry(dir.to_ascii_lowercase())
-                        .or_default()
+                    self.by_directory.entry(dir.to_owned()).or_default()
                 }
+            }
+            "primary" | "extra" => {
+                let key = join(dir, stem);
+                if self
+                    .media
+                    .insert(key.clone(), stem)
+                    .is_some_and(|other| other != stem)
+                {
+                    self.twins.insert(key);
+                }
+                return;
             }
             _ => return,
         };
@@ -175,7 +190,7 @@ impl<'a> Index<'a> {
         }
         let direct = self.by_stem.get(&join(dir, stem));
         let shared = (!dir.is_empty())
-            .then(|| self.by_directory.get(&dir.to_ascii_lowercase()))
+            .then(|| self.by_directory.get(dir))
             .flatten();
         let parent = Path::new(dir).parent().and_then(Path::to_str);
         let scope = match kind {
@@ -203,11 +218,19 @@ impl<'a> Index<'a> {
         };
         let parent_art = scope
             .filter(|scope| !scope.is_empty())
-            .and_then(|scope| self.by_directory.get(&scope.to_ascii_lowercase()));
+            .and_then(|scope| self.by_directory.get(scope));
         let mut assets = Vec::new();
         for bucket in [direct, shared, parent_art].into_iter().flatten() {
             revision.update(bucket.revision.clone().finalize());
             assets.extend(&bucket.visible);
+        }
+        // Beside names that differ only in case, each keeps its own files.
+        if self.twins.contains(&join(dir, stem)) {
+            let own = join(dir, stem);
+            assets.retain(|asset| {
+                let (folder, name) = split(asset.path);
+                folder != dir || !join(folder, name).starts_with(&own) || name.starts_with(stem)
+            });
         }
         assets.sort_unstable_by_key(|asset| asset.path);
         // Keep every asset in inventory and in the dependency fingerprint,
@@ -228,11 +251,13 @@ fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
+/// A key that ignores the case of the file name, not of its folders.
 fn join(dir: &str, filename: &str) -> String {
+    let filename = filename.to_ascii_lowercase();
     if dir.is_empty() {
-        filename.to_ascii_lowercase()
+        filename
     } else {
-        format!("{dir}/{filename}").to_ascii_lowercase()
+        format!("{dir}/{filename}")
     }
 }
 
