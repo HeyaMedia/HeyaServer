@@ -12,7 +12,7 @@ use super::{
         PROVIDER_ORDINAL, checks, documents, hierarchy,
         kept::{self, Kept},
         snapshots,
-        work::{ACTIVE_LIBRARIES, Job},
+        work::{self, ACTIVE_LIBRARIES, Job},
     },
     Pass, Song, base, key, recordings, unfeatured,
 };
@@ -462,6 +462,7 @@ pub(super) async fn repair(
                         checks::save(pool, JOB, &[(song.song, seen)], AGE).await?;
                         state.checked.insert(song.song, (song.version, song.record));
                     }
+                    Err(error) if work::away(&error) => return Err(error),
                     Err(error) => {
                         tracing::warn!(%error, song=%song.song, "could not check a song's tagged ID");
                         state.put_off(song.song);

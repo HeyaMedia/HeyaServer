@@ -3,7 +3,11 @@
 //! artist must agree and every file must have its own song at its length. A
 //! barcode alone never decides.
 
-use super::{album_editions, checks, evidence, storefront::plain, work::Job};
+use super::{
+    album_editions, checks, evidence,
+    storefront::plain,
+    work::{self, Job},
+};
 use crate::rounds;
 use anyhow::Result;
 use heya_metadata_client::{
@@ -101,6 +105,8 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
     for &album in &due {
         let wait = match check(pool, client, album).await {
             Ok(()) => AGE,
+            // The others would fail the same way: all stay due, as they were.
+            Err(error) if work::away(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(%error, %album, "could not match an album by barcode");
                 RETRY

@@ -8,7 +8,10 @@
 //! Only songs that are queued for the job in `background_checks` are looked at.
 //! The queued state names the proposed recording, or is empty.
 
-use super::{checks, evidence, hierarchy, listed, snapshots, work::Job};
+use super::{
+    checks, evidence, hierarchy, listed, snapshots,
+    work::{self, Job},
+};
 use crate::rounds;
 use anyhow::Result;
 use heya_metadata_client::{Client, Uuid};
@@ -49,6 +52,8 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
         let proposed = state.parse().ok();
         let wait = match settle(pool, client, *song, proposed, &mut cache).await {
             Ok(()) => AGE,
+            // The others would fail the same way: all stay due, as they were.
+            Err(error) if work::away(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(%error, %song, "could not move a song to its version");
                 RETRY

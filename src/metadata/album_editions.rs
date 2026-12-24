@@ -9,7 +9,7 @@
 use super::{
     checks, documents, evidence, hierarchy, snapshots, song_version,
     storefront::{plain, unguested},
-    work::Job,
+    work::{self, Job},
 };
 use anyhow::Result;
 use futures_util::{StreamExt, stream};
@@ -409,6 +409,7 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
             let id = album.job.id;
             let wait = match settle(pool, client, album, answer).await {
                 Ok(wait) => wait,
+                Err(error) if work::away(&error) => return Err(error),
                 Err(error) => {
                     tracing::warn!(%error, album = %id, "could not compare an album's editions");
                     RETRY

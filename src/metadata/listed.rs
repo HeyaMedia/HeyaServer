@@ -791,6 +791,10 @@ async fn settle(
             }
             Ok(_) => return Ok("tagged"),
             Err(error) => {
+                let error = anyhow::Error::from(error);
+                if work::away(&error) {
+                    return Err(error);
+                }
                 tracing::debug!(%error, "could not look for a tagged recording");
                 return Ok(UNREAD);
             }
@@ -806,6 +810,10 @@ async fn settle(
                     status: 404 | 410, ..
                 }) => return Ok("suggestions expired"),
                 Err(error) => {
+                    let error = anyhow::Error::from(error);
+                    if work::away(&error) {
+                        return Err(error);
+                    }
                     tracing::warn!(%error, "could not read a song's candidates");
                     return Ok(UNREAD);
                 }
@@ -1011,6 +1019,7 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
         };
         let songs = match result {
             Ok(songs) => songs,
+            Err(error) if work::away(&error) => return Err(error),
             Err(error) => {
                 tracing::debug!(%error, album=%album[0].album, "could not read a track list");
                 state.put_off(album[0].album);
@@ -1030,6 +1039,7 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
                     state.later.remove(&song.song);
                     state.seen.insert(song.song, (song.version, song.record));
                 }
+                Err(error) if work::away(&error) => return Err(error),
                 Err(error) => {
                     tracing::warn!(%error, song=%song.song, "could not compare a song");
                     state.put_off(song.song);

@@ -345,12 +345,14 @@ impl Fill {
                     }
                     // The service can be restarting or busy.
                     Ok(Err(error)) => {
-                        tracing::warn!(%error, "could not check album artist credits");
-                        self.down = true;
+                        if !std::mem::replace(&mut self.down, true) {
+                            tracing::warn!(%error, "could not check album artist credits");
+                        }
                     }
                     Err(_) => {
-                        tracing::warn!("timed out checking album artist credits");
-                        self.down = true;
+                        if !std::mem::replace(&mut self.down, true) {
+                            tracing::warn!("timed out checking album artist credits");
+                        }
                     }
                 }
             }
@@ -497,6 +499,9 @@ pub(super) async fn pass(
     let until = || Instant::now() + BUDGET;
     let checked = async {
         whole(pool, client, state, cache, until()).await?;
+        if state.down {
+            return Ok(());
+        }
         foreign::pass(pool, client, state, until()).await?;
         unmatched::pass(pool, client, state, cache, until()).await?;
         split::pass(pool, client, state, cache, until()).await

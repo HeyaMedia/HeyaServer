@@ -361,6 +361,16 @@ where
     failed
 }
 
+pub(super) fn away(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| match cause.downcast_ref::<Error>() {
+            Some(Error::Transport(failure)) => failure.is_connect(),
+            Some(Error::Service { status, .. }) => matches!(status, 502..=504),
+            _ => false,
+        })
+}
+
 pub(super) fn transient(err: &Error) -> bool {
     if matches!(err, Error::Service { code, .. } if matches!(code.as_str(),
         "invalid_response" | "invalid_parameters" | "operator_retry_required"
