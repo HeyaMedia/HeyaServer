@@ -155,7 +155,7 @@ async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
 
 fn complete_audio(duration: f64, bytes: usize) -> bool {
     // At 16 kHz, mono s16le has 32,000 bytes per second.
-    reached(bytes as f64 / 32_000.0, duration.min(600.0))
+    duration.is_finite() && reached(bytes as f64 / 32_000.0, duration.min(600.0))
 }
 
 /// `metered` skips the full-mix loudness pass when the song already has one.
