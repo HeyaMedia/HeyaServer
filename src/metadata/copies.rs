@@ -13,6 +13,9 @@ const BATCH: i64 = 500;
 
 pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
     loop {
+        if let Err(error) = fold_sizes(&pool).await {
+            tracing::warn!(%error, "could not fold the library sizes");
+        }
         if let Err(error) = fold_counts(&pool).await {
             tracing::warn!(%error, "could not add up the library counts");
         }
@@ -32,6 +35,20 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+/// Turn the changes in `library_sizes` into one row for each library.
+async fn fold_sizes(pool: &PgPool) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH old AS (DELETE FROM library_sizes
+             WHERE (SELECT count(*) FROM (SELECT FROM library_sizes LIMIT 500) x)=500
+             RETURNING library_id,files,bytes)
+         INSERT INTO library_sizes(library_id,files,bytes)
+         SELECT library_id,sum(files),sum(bytes) FROM old GROUP BY library_id",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Turn the changes in `library_counts` into one row for each library and kind.

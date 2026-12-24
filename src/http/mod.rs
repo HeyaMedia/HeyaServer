@@ -1,6 +1,6 @@
 mod admin;
 pub(crate) use admin::{measure_folders, sort_reviews};
-pub(crate) use client::list_credits;
+pub(crate) use client::{artwork_address, list_credits};
 mod bulk;
 mod client;
 mod discovery;

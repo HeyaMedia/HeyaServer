@@ -656,6 +656,13 @@ async fn catalog_details(
     Ok(downloaded)
 }
 
+/// The address of the stored picture of an item, as browse answers name it.
+pub(crate) fn art_address(item: Uuid, slot: &str, path: &str) -> Option<String> {
+    let source = stored_art(path, slot)?;
+    let width = if slot == "backdrop" { 1280 } else { 480 };
+    Some(super::artwork::preview_url(item, slot, width, &source))
+}
+
 fn stored_art(path: &str, slot: &str) -> Option<String> {
     // An uploaded picture has a server identity instead of a provider address.
     if path.starts_with("upload:") {

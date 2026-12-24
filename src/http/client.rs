@@ -761,6 +761,7 @@ pub(super) use browse::{SmartRules, SongPage, album_copies, queue_page};
 pub(super) use compat::{
     Picture, PictureFormat, artwork_of, next_episodes, picture, portrait_picture,
 };
+pub(crate) use display::art_address as artwork_address;
 pub(crate) use display::choose as choose_artwork;
 mod progress;
 pub(in crate::http) mod reading;

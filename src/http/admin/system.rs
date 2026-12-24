@@ -187,15 +187,15 @@ async fn traffic_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Tra
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
-struct Disk {
+pub(super) struct Disk {
     /// Where the disk is mounted.
-    mount: String,
-    total_bytes: u64,
-    available_bytes: u64,
+    pub(super) mount: String,
+    pub(super) total_bytes: u64,
+    pub(super) available_bytes: u64,
     /// Whether the server's own data is on this disk.
-    data: bool,
+    pub(super) data: bool,
     /// Libraries with a local folder on this disk.
-    libraries: Vec<String>,
+    pub(super) libraries: Vec<String>,
 }
 
 #[derive(Clone, Serialize, JsonSchema)]
@@ -324,7 +324,7 @@ async fn folders() -> Measured {
 }
 
 /// Assigns each path to the disk with the longest matching mount point.
-fn disks(data: &FilePath, roots: &[(String, String)]) -> Vec<Disk> {
+pub(super) fn disks(data: &FilePath, roots: &[(String, String)]) -> Vec<Disk> {
     let Ok(known) = Disks::new_with_refreshed_list() else {
         return Vec::new();
     };

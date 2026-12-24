@@ -262,6 +262,14 @@ impl Client {
         })
     }
 
+    /// Total and free bytes of the share.
+    pub(crate) async fn space(self: &Arc<Self>) -> Result<(u64, u64), Error> {
+        let info = self
+            .run(|tree, mut conn| async move { tree.fs_info(&mut conn).await })
+            .await?;
+        Ok((info.total_bytes, info.free_bytes))
+    }
+
     pub(crate) async fn open(self: &Arc<Self>, path: &str) -> Result<File, Error> {
         let path = url::path(path)?;
         let at = path.as_str();

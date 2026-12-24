@@ -2,6 +2,7 @@
 //! an ordinary session first and checks the account's current role.
 mod accounts;
 mod apps;
+mod cards;
 mod dashboard;
 mod database;
 mod engine;
@@ -291,6 +292,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(folders::routes())
         .merge(accounts::routes())
         .merge(apps::routes())
+        .merge(cards::routes())
         .merge(libraries::routes())
         .merge(operations::routes())
         .merge(short_songs::routes())
