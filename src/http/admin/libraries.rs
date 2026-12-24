@@ -876,16 +876,22 @@ async fn missing(
     Ok(Json(row))
 }
 
-/// Refuse unless every folder can be read and is the folder that was scanned.
-/// An unplugged disk must never look like deleted files.
-async fn check_folders(pool: &PgPool, conn: &mut PgConnection, id: Uuid) -> Result<()> {
+/// What a folder answered: its identity, when it is local, and whether it
+/// lists nothing.
+struct FolderAnswer {
+    root: Uuid,
+    identity: Option<String>,
+    empty: bool,
+}
+
+/// Read every folder of the library. It asks the storage, so never call it
+/// inside a transaction that holds a lock.
+async fn look_at_folders(pool: &PgPool, id: Uuid) -> Result<Vec<FolderAnswer>> {
     let unavailable = || conflict("library_folder_unavailable");
-    let roots = volume::Root::for_library(&mut *conn, id)
+    let roots = volume::Root::for_library(&mut *pool.acquire().await?, id)
         .await
         .map_err(ApiError::unavailable)?;
-    if roots.is_empty() {
-        return Err(unavailable());
-    }
+    let mut seen = Vec::new();
     for root in roots {
         let read = tokio::time::timeout(Duration::from_secs(20), async {
             let folder = volume::Volume::open(pool, &root, volume::Purpose::Scan).await?;
@@ -898,13 +904,40 @@ async fn check_folders(pool: &PgPool, conn: &mut PgConnection, id: Uuid) -> Resu
         let Ok(Ok((identity, empty))) = read else {
             return Err(unavailable());
         };
+        seen.push(FolderAnswer {
+            root: root.id,
+            identity,
+            empty,
+        });
+    }
+    Ok(seen)
+}
+
+/// Refuse unless every folder was read and is the folder that was scanned.
+/// An unplugged disk must never look like deleted files.
+async fn check_folders(conn: &mut PgConnection, id: Uuid, seen: &[FolderAnswer]) -> Result<()> {
+    let unavailable = || conflict("library_folder_unavailable");
+    let roots = volume::Root::for_library(&mut *conn, id)
+        .await
+        .map_err(ApiError::unavailable)?;
+    if roots.is_empty() {
+        return Err(unavailable());
+    }
+    for root in roots {
+        // A folder added since the look was not looked at.
+        let Some(FolderAnswer {
+            identity, empty, ..
+        }) = seen.iter().find(|seen| seen.root == root.id)
+        else {
+            return Err(unavailable());
+        };
         if let Some(identity) = identity {
-            library::inventory::check_root_identity(conn, root.id, &identity)
+            library::inventory::check_root_identity(conn, root.id, identity)
                 .await
                 .map_err(|_| unavailable())?;
         }
         // An empty mount point reads without an error.
-        if empty {
+        if *empty {
             let recorded: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM library_files WHERE library_path_id=$1)",
             )
@@ -936,10 +969,13 @@ async fn remove_missing(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<MissingRemoved>> {
+    live(&pool, id).await?;
+    // The storage may take long to answer, so before the library is locked.
+    let seen = look_at_folders(&pool, id).await?;
     let mut tx = pool.begin().await?;
     // Holds off scans and path changes until the removal commits.
     paths::lock(&mut tx, id).await.map_err(mutation_error)?;
-    check_folders(&pool, &mut tx, id).await?;
+    check_folders(&mut tx, id, &seen).await?;
     let gone: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "WITH gone AS ({GONE}) SELECT id FROM gone"
     )))
