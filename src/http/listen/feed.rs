@@ -15,6 +15,7 @@ pub(super) enum Error {
     Invalid,
 }
 
+#[derive(Clone)]
 pub(super) struct Feed {
     pub title: String,
     pub publisher: String,
@@ -24,6 +25,7 @@ pub(super) struct Feed {
     pub episodes: Vec<Entry>,
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     pub source_key: String,
     pub title: String,

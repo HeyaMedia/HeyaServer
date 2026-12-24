@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use reqwest::Url;
@@ -18,7 +18,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{ApiError, Result, Session, net, store};
+use super::{ApiError, Result, Session, kept::Kept, net, store};
 
 const RADIO: &str = "https://all.api.radio-browser.info/json/";
 const APPLE: &str = "https://itunes.apple.com/";
@@ -124,6 +124,8 @@ pub(super) struct DirectoryStationQuery {
 
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
 pub(super) struct DirectoryStation {
+    /// The directory's ID, for reporting that the station was played.
+    stationuuid: Option<Uuid>,
     title: String,
     stream_url: String,
     genre: Option<String>,
@@ -191,13 +193,15 @@ const GENRES: [&str; 38] = [
     "alternative",
 ];
 
-/// The most telling tag, with a capital letter.
-fn genre(tags: &Value) -> Option<String> {
+/// The most telling tag, with a capital letter. A tag that only names the
+/// station's country says nothing about what it plays.
+fn genre(tags: &Value, places: &[String]) -> Option<String> {
     let tags = words(tags, 4000)?;
     let tags = tags
         .split(',')
         .map(str::trim)
-        .filter(|tag| !tag.is_empty() && tag.len() <= 110);
+        .filter(|tag| !tag.is_empty() && tag.len() <= 110)
+        .filter(|tag| !places.contains(&tag.to_lowercase()));
     let tag = tags
         .clone()
         .find(|tag| {
@@ -218,11 +222,19 @@ fn station(row: &Value) -> Option<DirectoryStation> {
             .find(|part| !part.is_empty() && part.len() <= max)
             .map(str::to_owned)
     };
+    let country = country(&row["country"]);
+    let places: Vec<_> = country
+        .iter()
+        .cloned()
+        .chain(words(&row["country"], 120))
+        .map(|name| name.to_lowercase())
+        .collect();
     Some(DirectoryStation {
+        stationuuid: row["stationuuid"].as_str().and_then(|id| id.parse().ok()),
         title: words(&row["name"], 240)?,
         stream_url: public(&row["url_resolved"]).or_else(|| public(&row["url"]))?,
-        genre: genre(&row["tags"]),
-        country: country(&row["country"]),
+        genre: genre(&row["tags"], &places),
+        country,
         language: first(&row["language"], 120),
         codec: words(&row["codec"], 24).filter(|codec| codec != "UNKNOWN"),
         bitrate_kbps: row["bitrate"]
@@ -478,6 +490,36 @@ pub(super) async fn podcasts(
         item.saved = saved.get(&item.feed_url).map(|key| store::podcast_id(key));
     }
     Ok(Json(items))
+}
+
+/// The directory counts clicks to rank its stations.
+static CLICKS: Kept<()> = Kept::new(Duration::from_secs(60), 256);
+
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct ClickPath {
+    stationuuid: Uuid,
+}
+
+/// Report that a station was played. The directory gets the station's ID and
+/// nothing about the account.
+pub(super) async fn click(
+    _: Session,
+    Path(ClickPath { stationuuid }): Path<ClickPath>,
+) -> Result<StatusCode> {
+    CLICKS
+        .read(&stationuuid.to_string(), async || {
+            let url = address(RADIO, &format!("url/{stationuuid}"), &[])?;
+            let _slot = net::IMPORTS
+                .try_acquire()
+                .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "feed_import_busy"))?;
+            tokio::time::timeout(net::TIMEOUT, net::fetch(url))
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| unavailable())?;
+            Ok::<_, ApiError>(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

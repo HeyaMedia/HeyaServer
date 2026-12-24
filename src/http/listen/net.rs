@@ -1,6 +1,6 @@
 //! Keep untrusted feed URLs out of the server's private network.
 use reqwest::{
-    Client, StatusCode, Url,
+    Client, Response, StatusCode, Url,
     dns::{Addrs, Name, Resolve, Resolving},
     header,
 };
@@ -191,7 +191,12 @@ fn redirect(base: &Url, location: &str) -> Result<Url, Error> {
     url(base.join(location).map_err(|_| Error::Url)?.as_str())
 }
 
-pub(super) async fn fetch(mut target: Url) -> Result<(Url, Vec<u8>), Error> {
+/// Ask for an address and follow its redirects. Every address on the way is
+/// checked, and the caller reads the body.
+pub(super) async fn open(
+    mut target: Url,
+    headers: &[(header::HeaderName, &str)],
+) -> Result<(Url, Response), Error> {
     for hop in 0..=MAX_REDIRECTS {
         let host = target.host_str().ok_or(Error::Url)?;
         let pinned = Pinned {
@@ -210,16 +215,11 @@ pub(super) async fn fetch(mut target: Url) -> Result<(Url, Vec<u8>), Error> {
             .timeout(TIMEOUT)
             .build()
             .map_err(|_| Error::Unreachable)?;
-        let mut response = client
-            .get(target.clone())
-            .header(
-                header::ACCEPT,
-                "application/rss+xml, application/atom+xml, application/xml, text/xml",
-            )
-            .header(header::ACCEPT_ENCODING, "identity")
-            .send()
-            .await
-            .map_err(|_| Error::Unreachable)?;
+        let mut request = client.get(target.clone());
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
+        let response = request.send().await.map_err(|_| Error::Unreachable)?;
         if matches!(
             response.status(),
             StatusCode::MOVED_PERMANENTLY
@@ -239,30 +239,42 @@ pub(super) async fn fetch(mut target: Url) -> Result<(Url, Vec<u8>), Error> {
             target = redirect(&target, location)?;
             continue;
         }
-        if response.status() != StatusCode::OK
-            || response
-                .headers()
-                .get(header::CONTENT_ENCODING)
-                .is_some_and(|v| v != "identity")
-        {
-            return Err(Error::Unreachable);
-        }
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_BYTES as u64)
-        {
-            return Err(Error::TooLarge);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unreachable)? {
-            if bytes.len() + chunk.len() > MAX_BYTES {
-                return Err(Error::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        return Ok((target, bytes));
+        return Ok((target, response));
     }
     Err(Error::Unreachable)
+}
+
+pub(super) async fn fetch(target: Url) -> Result<(Url, Vec<u8>), Error> {
+    let headers = [
+        (
+            header::ACCEPT,
+            "application/rss+xml, application/atom+xml, application/xml, text/xml",
+        ),
+        (header::ACCEPT_ENCODING, "identity"),
+    ];
+    let (target, mut response) = open(target, &headers).await?;
+    if response.status() != StatusCode::OK
+        || response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| v != "identity")
+    {
+        return Err(Error::Unreachable);
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_BYTES as u64)
+    {
+        return Err(Error::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unreachable)? {
+        if bytes.len() + chunk.len() > MAX_BYTES {
+            return Err(Error::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((target, bytes))
 }
 
 #[cfg(test)]

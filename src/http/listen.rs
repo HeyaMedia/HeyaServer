@@ -2,7 +2,10 @@
 mod cache;
 mod directory;
 mod feed;
+mod kept;
 mod net;
+mod nowplaying;
+mod preview;
 mod radio;
 mod store;
 mod undo;
@@ -70,6 +73,36 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Listen")
                     .summary("Delete a radio station")
                     .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/now-playing",
+            get_with(nowplaying::now_playing, |op| {
+                protected(op)
+                    .id("radioNowPlaying")
+                    .tag("Listen")
+                    .summary("Read the title that a radio stream names now, or null")
+                    .response::<200, Json<Option<nowplaying::NowPlaying>>>()
+            }),
+        )
+        .api_route(
+            "/v1/radio/directory/{stationuuid}/click",
+            post_with(directory::click, |op| {
+                protected(op)
+                    .id("reportRadioClick")
+                    .tag("Listen")
+                    .summary("Tell the radio directory that one of its stations was played")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/preview",
+            get_with(preview::preview, |op| {
+                protected(op)
+                    .id("previewPodcast")
+                    .tag("Listen")
+                    .summary("Read a public feed without saving it")
+                    .response::<200, Json<preview::PreviewFeed>>()
             }),
         )
         .api_route(
@@ -320,6 +353,18 @@ async fn load_feed(user: Uuid, url: Url) -> Result<feed::Feed> {
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "feed_import_busy"))?;
     store::consume_import_slot(user)?;
+    import_feed(url).await
+}
+
+/// Read one feed for browsing, which has its own limit for each account.
+async fn fetch_feed(url: Url) -> Result<feed::Feed> {
+    let _slot = net::IMPORTS
+        .try_acquire()
+        .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "feed_import_busy"))?;
+    import_feed(url).await
+}
+
+async fn import_feed(url: Url) -> Result<feed::Feed> {
     tokio::time::timeout(net::TIMEOUT, feed::import(url))
         .await
         .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "feed_timeout"))?
@@ -441,7 +486,10 @@ async fn add_podcast(
     store::allow_new_podcast(&pool, session.user).await?;
     let feed = match cache::read(&store::feed_key(url.as_str())).await {
         Some(snapshot) if snapshot.recent => None,
-        _ => Some(load_feed(session.user, url.clone()).await?),
+        _ => Some(match preview::copy(&url) {
+            Some(feed) => feed,
+            None => load_feed(session.user, url.clone()).await?,
+        }),
     };
     Ok(Json(
         store::save_podcast(
