@@ -367,7 +367,7 @@ An empty queue alone cannot establish successful synchronization.
 | --- | --- |
 | `GET /users` | Lists users, roles, enabled flags, library grants, and active sign-in counts |
 | `POST /users` | Creates a standard account with `username` and `password`. It starts with no grants. |
-| `PATCH /users/{id}` | Accepts `admin`, `enabled`, `password`, `library_ids`, `all_libraries`, `streaming` and `clears_limits`. An explicit list replaces all grants. |
+| `PATCH /users/{id}` | Accepts `admin`, `enabled`, `password`, `library_ids`, `all_libraries`, `streaming`, `permissions`, `age` and `clears_limits`. An explicit list replaces all grants. |
 | `DELETE /users/{id}` | Deletes another account, grants, sessions, tickets and saved progress |
 | `GET /sessions` | Lists unexpired sign-ins and API tokens. `api_token` marks a token. |
 | `DELETE /sessions/{id}` | Revokes one sign-in or API token and its file tickets |
@@ -398,6 +398,24 @@ Sending `library_ids` turns it off.
 | `activity_not_allowed` | The account may not see what others play or have started |
 
 Matching by hand, review queues and playback commands stay with administrators.
+
+#### Age limit
+
+`age` replaces the limit of an account: `{"max_age": 12, "show_unrated": false}`.
+`max_age` is 0 to 21. Null removes the limit. `show_unrated` also lets through titles without a known rating.
+
+The limit applies to films, shows, seasons and episodes. Music and books carry no rating.
+A title above the limit is left out of every list and count, and asking for it gives the same 404 as a title that does not exist.
+Files that belong to no title of their own, such as trailers, follow the titles of their folder.
+
+The age of a title comes from a hand edit, then from the rating of the country chosen at `/v1/admin/age-ratings`, then from the strictest known rating of any country.
+
+| Error | Meaning |
+| --- | --- |
+| `admin_limit` | An administrator cannot have a limit |
+| `age_excludes_editing` | A limit and `may_edit_metadata` exclude each other, because editing shows every title |
+
+A stricter limit ends the running streams of the account.
 
 #### Streaming limits
 
