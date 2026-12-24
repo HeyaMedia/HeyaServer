@@ -713,14 +713,7 @@ async fn issue(
     if let (Some(kbps), Some(next)) = (quality, next) {
         prepare_next(
             pool.clone(),
-            Session {
-                id: session.id,
-                user: session.user,
-                admin: session.admin,
-                username: session.username.clone(),
-                digest: session.digest.clone(),
-                api_token: session.api_token,
-            },
+            session.clone(),
             next,
             req.profile.clone(),
             kbps,

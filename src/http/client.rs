@@ -76,7 +76,11 @@ fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_input")
 }
 
+#[derive(Clone)]
 pub(super) struct Session {
+    /// What the account may do.
+    #[allow(dead_code)]
+    pub rights: crate::rights::Rights,
     pub id: Uuid,
     pub user: Uuid,
     pub admin: bool,
@@ -117,30 +121,18 @@ impl FromRequestParts<PgPool> for Session {
             return Err(unauthorized());
         }
         let digest = account::digest(token);
-        let (id, user, admin, username, api_token) = sqlx::query_as(
-            "WITH active AS (
-                SELECT s.id,s.account_id,a.is_admin,a.username,s.api_token FROM account_sessions s
-                JOIN accounts a ON a.id=s.account_id
-                WHERE s.token_hash=$1 AND NOT a.disabled AND s.revoked_at IS NULL AND s.expires_at>now()
-             ), seen AS (
-                UPDATE account_sessions s SET last_seen_at=now() FROM active
-                WHERE s.id=active.id AND s.revoked_at IS NULL
-                  AND (s.last_seen_at IS NULL OR s.last_seen_at < now() - interval '1 minute'
-                       OR (s.api_token AND s.last_seen_at = s.created_at))
-             ) SELECT * FROM active",
-        )
-        .bind(&digest)
-        .fetch_optional(pool)
-        .await
-        .map_err(ApiError::unavailable)?
-        .ok_or_else(unauthorized)?;
+        let bearer = crate::rights::bearer(pool, &digest)
+            .await
+            .map_err(ApiError::unavailable)?
+            .ok_or_else(unauthorized)?;
         Ok(Self {
-            id,
-            user,
-            admin,
-            username,
+            id: bearer.session,
+            user: bearer.rights.account,
+            admin: bearer.rights.admin,
+            username: bearer.username,
             digest,
-            api_token,
+            api_token: bearer.api_token,
+            rights: bearer.rights,
         })
     }
 }

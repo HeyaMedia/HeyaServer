@@ -10,6 +10,7 @@ mod keys;
 mod library;
 mod metadata;
 mod operations;
+mod rights;
 mod rounds;
 mod runtime;
 mod scheduler;

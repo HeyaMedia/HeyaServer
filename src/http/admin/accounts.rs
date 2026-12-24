@@ -212,11 +212,8 @@ async fn change(
 
 async fn check_actor(tx: &mut PgConnection, actor: &Admin) -> Result<()> {
     // The acting administrator must still have access after concurrent edits.
-    let admins: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM accounts WHERE is_admin AND NOT disabled ORDER BY id FOR UPDATE",
-    )
-    .fetch_all(tx)
-    .await?;
+    // Nobody can demote, disable or remove itself, so the actor stays.
+    let admins = crate::rights::lock_administrators(tx).await?;
     if !admins.contains(&actor.0.user) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "admin_required"));
     }

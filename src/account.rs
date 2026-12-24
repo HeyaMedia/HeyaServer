@@ -196,10 +196,14 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
         Command::Enable { ref name } | Command::Disable { ref name } => {
             let enabled = matches!(action, Command::Enable { .. });
             if !enabled {
-                let admins:Vec<String>=sqlx::query_scalar("SELECT username FROM accounts WHERE is_admin AND NOT disabled ORDER BY id FOR UPDATE")
-                    .fetch_all(&mut *tx).await?;
+                let admins = crate::rights::lock_administrators(&mut tx).await?;
+                let leaving: Option<Uuid> =
+                    sqlx::query_scalar("SELECT id FROM accounts WHERE username=$1")
+                        .bind(name)
+                        .fetch_optional(&mut *tx)
+                        .await?;
                 ensure!(
-                    admins.len() != 1 || admins[0] != *name,
+                    leaving.is_none_or(|id| crate::rights::keeps_an_administrator(&admins, id)),
                     "cannot disable the last administrator"
                 );
             }

@@ -53,6 +53,8 @@ mod progressive;
 mod reading;
 #[path = "service/reading_fixtures.rs"]
 mod reading_fixtures;
+#[path = "service/rights.rs"]
+mod rights;
 #[path = "service/scanner.rs"]
 mod scanner;
 #[path = "service/scheduler.rs"]
