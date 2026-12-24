@@ -126,6 +126,26 @@ Resolve the returned URL against the server origin.
 Pass the complete URL to the player or reader.
 Treat that URL as a secret.
 
+### Plays reported later
+
+`PUT /v1/listens` takes up to 100 plays of songs as `listens`. Send it for plays made while the server did not answer, or for every play.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | A UUIDv7 that the client makes for the play. Sending it again changes nothing |
+| `item_id`, `file_id` | The song and the file that was played |
+| `started_at`, `observed_at` | When the play began, and when the values below were true |
+| `position_ms`, `listened_ms`, `finished` | The position, the time really played without pauses and seeks, and whether it ended |
+
+The response has one entry in `results` for each play: `id`, `accepted` and, when refused, `code`.
+Remove accepted plays. `not_found`, `too_old`, `invalid` and `conflict` stay refused. Send `in_future` again after the client's clock is right.
+
+The server counts at most the time between `started_at` and `observed_at`, and at most the length of the file.
+A song counts as played once, after half its length or four minutes. Plays under five seconds keep no history.
+The server accepts plays that started in the last 30 days, and a clock that is up to five minutes ahead.
+An older play doesn't change a newer position.
+Don't also send `playback_id` with the progress of a song that you report here, or one play counts twice.
+
 ### Waveform for the seek bar
 
 `POST /v1/play/audio` states where a track is audible in `audible.start_ms` and

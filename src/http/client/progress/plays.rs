@@ -4,7 +4,7 @@ use super::*;
 use sqlx::PgConnection;
 
 /// A shorter visit to a song is a skip, not a play.
-const MIN_SONG_MS: i64 = 5_000;
+pub(super) const MIN_SONG_MS: i64 = 5_000;
 
 /// A music ticket belongs to one song and counts at most once.
 pub(super) async fn song(

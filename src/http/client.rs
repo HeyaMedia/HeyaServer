@@ -221,6 +221,8 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/items/{id}/chapters",get_with(reading::chapters,|op|protected(op).id("audiobookChapters").tag("Library")
             .summary("Read a page of audiobook chapters and account progress")
             .response::<200,Json<reading::ChapterPage>>().response::<404,Json<Problem>>()))
+        .api_route("/v1/listens",put_with(progress::listens::save,|op|protected(op).id("reportListens").tag("Playback")
+            .summary("Report plays of songs, such as ones made without the server").response::<200,Json<progress::listens::ListenResults>>()))
         .api_route("/v1/items/{id}/progress",put_with(progress::save,|op|protected(op).id("progress").tag("Playback")
             .summary("Save the current user's playback or reading position").response::<200,Json<Item>>().response::<204,()>().response::<400,Json<Problem>>()))
         .api_route("/v1/files/{id}/artwork", get_with(files::artwork, |op| {

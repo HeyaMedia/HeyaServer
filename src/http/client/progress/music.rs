@@ -2,7 +2,7 @@
 //! authorized ticket can increment the account's play count at most once.
 use super::*;
 
-fn threshold(duration: i64) -> i64 {
+pub(super) fn threshold(duration: i64) -> i64 {
     if duration > 0 {
         (duration / 2 + duration % 2).min(240_000)
     } else {

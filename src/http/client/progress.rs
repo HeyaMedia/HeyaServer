@@ -1,4 +1,5 @@
 //! Account progress and episode selection. Only return IDs in the current grants.
+pub(super) mod listens;
 mod music;
 pub(super) mod plays;
 mod store;
