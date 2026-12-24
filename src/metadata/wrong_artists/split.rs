@@ -578,6 +578,34 @@ fn entry_stamp(entry: &[Held]) -> u64 {
     )
 }
 
+/// Every title that a library holds from each credited artist. None until the
+/// credits of all its matched albums are read.
+type Made = HashMap<(Uuid, Uuid), BTreeSet<String>>;
+
+async fn titles_made(
+    pool: &PgPool,
+    client: &Client,
+    state: &mut Fill,
+    until: Instant,
+) -> Result<Option<Made>> {
+    let all = matched(pool, None).await?;
+    let records: Vec<Uuid> = all.iter().map(|album| album.record).collect();
+    if !state.read_credits(pool, client, &records, until).await? {
+        return Ok(None);
+    }
+    let mut made = Made::new();
+    for album in &all {
+        for credit in state.credits[&album.record].iter().filter(|c| !c.featured) {
+            if let Some(record) = credit.record {
+                made.entry((album.library, record))
+                    .or_default()
+                    .insert(title(&album.title));
+            }
+        }
+    }
+    Ok(Some(made))
+}
+
 /// Give the albums of a second artist their own entry. One entry in a pass.
 async fn albums(
     pool: &PgPool,
@@ -623,17 +651,7 @@ async fn albums(
         .into_iter()
         .filter(|album| ready.contains(&album.library))
         .collect();
-    // Every title that a library holds from each credited artist.
-    let mut made: HashMap<(Uuid, Uuid), BTreeSet<String>> = HashMap::new();
-    for album in &held {
-        for credit in state.credits[&album.record].iter().filter(|c| !c.featured) {
-            if let Some(record) = credit.record {
-                made.entry((album.library, record))
-                    .or_default()
-                    .insert(title(&album.title));
-            }
-        }
-    }
+    let mut made = None;
     let started = Instant::now();
     let mut entries: Vec<_> = held.chunk_by(|a, b| a.artist == b.artist).collect();
     entries.sort_by_key(|entry| state.tried.get(&entry[0].artist).copied());
@@ -677,6 +695,15 @@ async fn albums(
             state.next = Some(Instant::now() + SOON);
             break;
         }
+        // The titles are of all albums, also of artists that are not read this
+        // time. Read them once an entry needs them.
+        if made.is_none() {
+            made = titles_made(pool, client, state, until).await?;
+        }
+        let Some(made) = &made else {
+            state.next = Some(Instant::now() + SOON);
+            break;
+        };
         // An entry without an answer yet does not hold up the others.
         state.tried.insert(artist.artist, Instant::now() + PAUSE);
         let mut reader = Reader {
@@ -707,7 +734,8 @@ async fn albums(
             let owner = match asked.get(&record) {
                 Some(owner) => owner.clone(),
                 None => {
-                    let titles = &made[&(album.library, record)];
+                    let none = BTreeSet::new();
+                    let titles = made.get(&(album.library, record)).unwrap_or(&none);
                     let found = reader.owner(&artist.name, &bound, &credited, printed_id, titles);
                     let Some(owner) = found.await else {
                         continue;
