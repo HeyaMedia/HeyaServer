@@ -133,3 +133,28 @@ async fn sample(pool: &PgPool, id: Uuid, system: &mut System, sequence: u64) -> 
     .await?;
     Ok(())
 }
+
+/// Run a background pass that must not take the server down. After a panic it
+/// is logged and starts again a minute later, with nothing kept in memory.
+pub async fn guarded<T, F: Future<Output = T>>(name: &'static str, pass: impl Fn() -> F) -> T {
+    use futures_util::FutureExt;
+    loop {
+        let run = std::panic::AssertUnwindSafe(Box::pin(pass()));
+        match run.catch_unwind().await {
+            Ok(done) => return done,
+            Err(panic) => {
+                let reason = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown");
+                tracing::error!(
+                    pass = name,
+                    reason,
+                    "a background pass crashed and starts again"
+                );
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}

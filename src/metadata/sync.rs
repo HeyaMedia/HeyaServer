@@ -385,6 +385,7 @@ pub(super) async fn tick(
 }
 
 pub async fn consume(pool: &PgPool) -> Result<()> {
+    use crate::runtime::guarded;
     let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
         return std::future::pending().await;
     };
@@ -393,7 +394,7 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
     // Unattended work leaves room for what a person asks for.
     let client = Client::new(&root, &token)?.background();
     heya_metadata_client::keep_documents_in(crate::storage::dir("metadata-shared"));
-    let consumer = async {
+    let consumer = || async {
         let mut state = Consumer::default();
         let mut delay = 2;
         loop {
@@ -419,15 +420,14 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     };
-    let songs = items::seed_unlisted_songs(pool);
     tokio::join!(
-        consumer,
-        joint_artists::run(pool, &client),
-        wrong_artists::run(pool, &client),
-        listed::run(pool, &client),
-        ahead::run(pool, &client),
-        viewing_orders::run(pool, &client),
-        songs
+        guarded("metadata sync", consumer),
+        guarded("combined artists", || joint_artists::run(pool, &client)),
+        guarded("artist checks", || wrong_artists::run(pool, &client)),
+        guarded("songs on album lists", || listed::run(pool, &client)),
+        guarded("documents ahead", || ahead::run(pool, &client)),
+        guarded("viewing orders", || viewing_orders::run(pool, &client)),
+        guarded("unlisted songs", || items::seed_unlisted_songs(pool)),
     )
     .0
 }

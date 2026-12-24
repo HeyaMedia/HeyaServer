@@ -31,6 +31,7 @@ async fn probe(_: WorkContext, job: Job<Probe>) -> Result<WorkOutcome> {
 }
 
 pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
+    use crate::runtime::guarded;
     let mut workers = Workers::new();
     workers.add_fn(probe)?;
     media::register(&mut workers, &pool)?;
@@ -75,18 +76,18 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     tracing::info!("worker started");
     let result = tokio::select! {
         result = run.wait() => return Ok(result?),
-        result = tune(&client, &pool, tracks) => result,
-        result = crate::sonic::queue::maintain(&pool) => result,
-        result = media::maintain(&pool) => result,
-        result = media::artwork::maintain(&pool) => result,
-        result = crate::metadata::consume(&pool) => result,
-        result = crate::metadata::fill_keywords(&pool) => result,
-        result = crate::library::short_songs::fill_record_lengths(&pool) => result,
-        result = crate::library::short_songs::check_endings(&pool) => result,
-        result = crate::library::watch::run(&pool) => result,
-        result = crate::library::markers::auto::maintain(&pool) => result,
-        result = crate::library::deferred::maintain(&pool) => result,
-        result = crate::scrobble::maintain(&pool) => result,
+        result = guarded("engine settings", || tune(&client, &pool, tracks)) => result,
+        result = guarded("sonic queue maintain", || crate::sonic::queue::maintain(&pool)) => result,
+        result = guarded("media maintain", || media::maintain(&pool)) => result,
+        result = guarded("media artwork maintain", || media::artwork::maintain(&pool)) => result,
+        result = guarded("metadata consume", || crate::metadata::consume(&pool)) => result,
+        result = guarded("metadata fill keywords", || crate::metadata::fill_keywords(&pool)) => result,
+        result = guarded("library short songs fill record lengths", || crate::library::short_songs::fill_record_lengths(&pool)) => result,
+        result = guarded("library short songs check endings", || crate::library::short_songs::check_endings(&pool)) => result,
+        result = guarded("library watch run", || crate::library::watch::run(&pool)) => result,
+        result = guarded("library markers auto maintain", || crate::library::markers::auto::maintain(&pool)) => result,
+        result = guarded("library deferred maintain", || crate::library::deferred::maintain(&pool)) => result,
+        result = guarded("scrobble maintain", || crate::scrobble::maintain(&pool)) => result,
         _ = stop.cancelled() => Ok(()),
     };
     run.stop().await?;
