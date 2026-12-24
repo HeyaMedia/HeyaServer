@@ -120,6 +120,11 @@ pub(super) async fn scan(
     let mut left = BTreeMap::<String, String>::new();
     // Files of directories that are there but show nothing, by top folder.
     let mut emptied = HashMap::<String, Vec<Uuid>>::new();
+    let loaded: HashSet<&str> = prior
+        .values()
+        .filter(|file| file.class == "primary")
+        .filter_map(|file| Some(file.path.split_once('/')?.0))
+        .collect();
     for round in 1..=TRIES {
         let names = view.names()?;
         let mut pending: Vec<(usize, &String)> = names
@@ -130,7 +135,8 @@ pub(super) async fn scan(
         if pending.is_empty() {
             break;
         }
-        pending.sort_by_key(|(_, name)| saved.contains_key(*name));
+        // Folders that the library has nothing from yet come first.
+        pending.sort_by_key(|(_, name)| loaded.contains(name.as_str()));
         // Where a slow scan spends its time: reading the storage or saving.
         let mut spent = (Duration::ZERO, Duration::ZERO, 0, report.files);
         for group in pending.chunks(PARALLEL) {
