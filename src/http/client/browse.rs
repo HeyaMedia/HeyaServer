@@ -1200,23 +1200,7 @@ async fn catalog_totals(
     libs: &[Uuid],
     copies: &copies::Copies,
 ) -> sqlx::Result<Vec<(String, i64)>> {
-    static KEPT: LazyLock<crate::kept::Kept<Vec<Uuid>, Vec<(String, i64)>>> =
-        LazyLock::new(Default::default);
-    let mut libs = libs.to_vec();
-    libs.sort_unstable();
-    let hidden = copies.hidden().to_vec();
-    let pool = pool.clone();
-    KEPT.get(libs.clone(), async move {
-        read_totals(&pool, &libs, &hidden).await
-    })
-    .await
-}
-
-async fn read_totals(
-    pool: &PgPool,
-    libs: &[Uuid],
-    hidden: &[Uuid],
-) -> sqlx::Result<Vec<(String, i64)>> {
+    let hidden = copies.hidden();
     let mut sql = QueryBuilder::new("SELECT ");
     sql.push(BROWSE_KIND)
         .push(",count(*) FROM entities b WHERE b.available AND b.library_id=ANY(")
@@ -1295,7 +1279,7 @@ const HAS_CONTENT_RATING: &str = "b.id IN (
 const FIELD_AVAILABILITY: &[(&str, &str)] = &[
     (
         "genre",
-        "b.id IN (SELECT entity_id FROM entities_details WHERE key='genre')",
+        "b.id IN (SELECT entity_id FROM entities_details WHERE key='genre' AND octet_length(value)<=2500)",
     ),
     ("year", HAS_YEAR),
     ("decade", HAS_YEAR),
@@ -1407,7 +1391,7 @@ async fn facet_page(
         FacetField::Genre => (
             "v.value",
             "v.value",
-            " JOIN entities_details v ON v.entity_id=b.id AND v.key='genre'",
+            " JOIN entities_details v ON v.entity_id=b.id AND v.key='genre' AND octet_length(v.value)<=2500",
             None,
         ),
         FacetField::Year => (
@@ -1633,8 +1617,8 @@ const QUICK_FILTERS: &[(&str, &str)] = &[
     (
         "duplicates",
         // Few titles have two files for a part. Find those first.
-        "b.id IN (SELECT one.entity_id FROM entity_files one JOIN entity_files two
-            ON two.entity_id=one.entity_id AND two.part_number=one.part_number AND two.file_id>one.file_id)
+        "b.id IN (SELECT entity_id FROM entity_files
+            GROUP BY entity_id,part_number HAVING count(*)>1)
          AND EXISTS(SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
          WHERE m.entity_id=b.id AND f.status<>'missing' GROUP BY m.part_number HAVING count(*)>1)",
     ),

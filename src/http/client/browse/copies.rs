@@ -67,11 +67,9 @@ impl Copies {
             ..Self::default()
         };
         let groups: Vec<(String, Vec<Uuid>)> = sqlx::query_as(
-            "SELECT e.kind,array_agg(e.id ORDER BY e.lossless DESC,(m.document_key IS NOT NULL) DESC,e.id)
-             FROM entity_copies c JOIN entities e ON e.id=c.entity_id
-             LEFT JOIN entity_metadata m ON m.entity_id=c.entity_id
-             WHERE e.available AND e.library_id=ANY($1) AND e.kind=ANY($2)
-             GROUP BY c.group_id,e.kind HAVING count(*)>1",
+            "SELECT kind,array_agg(entity_id ORDER BY lossless DESC,documented DESC,entity_id)
+             FROM entity_copies WHERE available AND library_id=ANY($1) AND kind=ANY($2)
+             GROUP BY group_id,kind HAVING count(*)>1",
         )
         .bind(libs)
         .bind(kinds)

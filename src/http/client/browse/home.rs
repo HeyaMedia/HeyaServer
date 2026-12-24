@@ -1,6 +1,5 @@
 //! Home uses the account's row preferences and the grant-filtered, hydrated shelves.
 use super::*;
-use std::sync::Arc;
 
 pub(super) async fn banner_choice(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar("SELECT value FROM config WHERE account_id=$1 AND key='home_banner'")
@@ -123,35 +122,24 @@ async fn recent_artists(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<(i64, Vec<Uuid>)> {
-    // Every album has a say in the order, so the whole list is kept for a while.
-    static KEPT: LazyLock<crate::kept::Kept<Vec<Uuid>, Arc<Vec<Uuid>>>> =
-        LazyLock::new(Default::default);
-    let mut libs = libs.to_vec();
-    libs.sort_unstable();
-    let hidden = hidden.to_vec();
-    let pool = pool.clone();
-    let ids = KEPT
-        .get(libs.clone(), async move {
-            sqlx::query_scalar(
-                "WITH arrived AS MATERIALIZED (
-                    SELECT parent_id AS id,max(added_at) AS at FROM entities
-                    WHERE kind='album' AND available AND library_id=ANY($1) AND id<>ALL($2)
-                    GROUP BY parent_id
-                 ) SELECT a.id FROM arrived a JOIN entities b ON b.id=a.id
-                 WHERE b.available AND b.id<>ALL($2) ORDER BY a.at DESC,a.id DESC",
-            )
-            .bind(libs)
-            .bind(hidden)
-            .fetch_all(&pool)
-            .await
-            .map(Arc::new)
-        })
-        .await?;
-    let page = ids
-        .iter()
-        .skip(offset.max(0) as usize)
-        .take(limit.max(0) as usize);
-    Ok((ids.len() as i64, page.copied().collect()))
+    sqlx::query_as(
+        "WITH arrived AS MATERIALIZED (
+            SELECT e.parent_id AS id,max(e.added_at) AS at FROM entities e
+            WHERE e.kind='album' AND e.available AND e.library_id=ANY($1)
+              AND e.id<>ALL($2)
+            GROUP BY e.parent_id
+         ), shown AS MATERIALIZED (
+            SELECT a.id,a.at FROM arrived a JOIN entities b ON b.id=a.id
+            WHERE b.available AND b.id<>ALL($2))
+         SELECT (SELECT count(*) FROM shown),
+            ARRAY(SELECT id FROM shown ORDER BY at DESC,id DESC LIMIT $3 OFFSET $4)",
+    )
+    .bind(libs)
+    .bind(hidden)
+    .bind(limit.max(0))
+    .bind(offset.max(0))
+    .fetch_one(pool)
+    .await
 }
 
 /// Whether a library list holds titles that are as new as their contents.

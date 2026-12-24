@@ -12,10 +12,7 @@ use super::{
     admin::{Admin, admin, audit},
     client::{Identity, Session, hidden, protected},
 };
-use crate::{
-    kept::Kept,
-    sonic::{self, VERSION},
-};
+use crate::sonic::{self, VERSION};
 use aide::axum::{
     ApiRouter,
     routing::{get_with, post_with},
@@ -28,7 +25,6 @@ use axum::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
-use std::sync::LazyLock;
 use uuid::Uuid;
 
 pub(super) use discovery::described;
@@ -138,9 +134,7 @@ async fn status(
     _: Admin,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<sonic::SonicLibrary>>, ApiError> {
-    static STATUS: LazyLock<Kept<(), Vec<sonic::SonicLibrary>>> = LazyLock::new(Default::default);
-    STATUS
-        .get((), async move { sonic::status(&pool).await })
+    sonic::status(&pool)
         .await
         .map(Json)
         .map_err(ApiError::unavailable)

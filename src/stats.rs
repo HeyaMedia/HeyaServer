@@ -1,9 +1,6 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::PgPool;
-use std::sync::LazyLock;
-
-use crate::kept::Kept;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Stats {
@@ -40,11 +37,7 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
                 count(*) FILTER (WHERE state = 'discarded') AS discarded
          FROM river_job WHERE state NOT IN ('completed','cancelled')"
     ).fetch_one(pool).await?;
-    static LIBRARY: LazyLock<Kept<(), LibraryStats>> = LazyLock::new(Default::default);
-    let counted = pool.clone();
-    let library = LIBRARY
-        .get((), async move { library(&counted).await })
-        .await?;
+    let library = library(pool).await?;
     Ok(Stats {
         service: crate::NAME,
         version: crate::VERSION,
@@ -65,9 +58,9 @@ async fn library(pool: &PgPool) -> sqlx::Result<LibraryStats> {
                 count(*) FILTER (WHERE class IN ('primary','extra') AND status IN ('error','encrypted')) AS invalid_media,
                 count(*) FILTER (WHERE class='sidecar' AND status='error') AS invalid_sidecars
          FROM library_files f
-         JOIN library_paths p ON p.id=f.library_path_id
-         JOIN libraries l ON l.id=p.library_id AND l.removed_at IS NULL
-         LEFT JOIN (SELECT DISTINCT file_id FROM entity_files) linked ON linked.file_id=f.id
+         JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
+         LEFT JOIN (SELECT DISTINCT file_id FROM entity_files) linked
+            ON linked.file_id=f.id AND f.class='primary'
          WHERE f.status <> 'missing'",
     )
     .fetch_one(pool)

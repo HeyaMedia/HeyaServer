@@ -60,24 +60,16 @@ async fn top_genre(
     libs: &[Uuid],
     hidden: &[Uuid],
 ) -> sqlx::Result<Option<(String, i64)>> {
-    static KEPT: LazyLock<crate::kept::Kept<Vec<Uuid>, Option<(String, i64)>>> =
-        LazyLock::new(Default::default);
-    let mut libs = libs.to_vec();
-    libs.sort_unstable();
-    let hidden = hidden.to_vec();
-    let pool = pool.clone();
-    KEPT.get(libs.clone(), async move {
-        sqlx::query_as(
-            "SELECT g.value,count(DISTINCT b.id) n FROM entities b
-             JOIN entities_details g ON g.entity_id=b.id AND g.key='genre'
-             WHERE b.available AND b.library_id=ANY($1) AND b.kind='artist' AND b.id<>ALL($2)
-             GROUP BY g.value ORDER BY n DESC,g.value LIMIT 1",
-        )
-        .bind(libs)
-        .bind(hidden)
-        .fetch_optional(&pool)
-        .await
-    })
+    sqlx::query_as(
+        "SELECT g.value,count(DISTINCT b.id) n FROM entities b
+         JOIN entities_details g ON g.entity_id=b.id AND g.key='genre'
+            AND octet_length(g.value)<=2500
+         WHERE b.available AND b.library_id=ANY($1) AND b.kind='artist' AND b.id<>ALL($2)
+         GROUP BY g.value ORDER BY n DESC,g.value LIMIT 1",
+    )
+    .bind(libs)
+    .bind(hidden)
+    .fetch_optional(pool)
     .await
 }
 

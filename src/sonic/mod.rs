@@ -11,21 +11,22 @@ pub(crate) mod text;
 
 // Apply a dispatch boundary to every ordered input. Otherwise a merge join
 // can read the entire processed prefix on one side before returning a file.
+// Foreign keys keep a file, its folder and its songs in one library. Comparing
+// them again here would make the planner give up its fast joins.
 macro_rules! eligible_files {
     ($($lower:literal)?) => {
         concat!(
             "SELECT f.id AS file_id, f.content_stamp, f.library_id
-             FROM library_files f JOIN library_paths r ON r.id = f.library_path_id
-             JOIN libraries l ON l.id = r.library_id
+             FROM library_files f JOIN libraries l ON l.id = f.library_id
              WHERE l.kind = 'music' AND l.removed_at IS NULL
                AND f.class = 'primary' AND f.status = 'ok'
                AND NOT f.inspection_pending AND NOT f.rescan_needed AND NOT f.verification_needed",
             $(" AND f.id >= ", $lower,)?
-            " AND EXISTS (SELECT FROM file_streams a WHERE a.file_id = f.id AND a.kind = 'audio'",
+            " AND f.id IN (SELECT a.file_id FROM file_streams a WHERE a.kind = 'audio'",
             $(" AND a.file_id >= ", $lower,)?
-            ") AND EXISTS (
-               SELECT FROM entity_files m JOIN entities t ON t.id = m.entity_id
-               WHERE m.file_id = f.id AND t.library_id = l.id AND t.kind = 'track' AND t.available",
+            ") AND f.id IN (
+               SELECT m.file_id FROM entity_files m JOIN entities t ON t.id = m.entity_id
+               WHERE t.kind = 'track' AND t.available",
             $(" AND m.file_id >= ", $lower,)?
             ")"
         )
@@ -42,7 +43,7 @@ use crate::library::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::{collections::BTreeMap, path::PathBuf, sync::LazyLock};
+use std::{collections::BTreeMap, path::PathBuf};
 use tokio::process::Command as Process;
 use uuid::Uuid;
 
@@ -283,14 +284,6 @@ pub struct TextCoverage {
 }
 
 pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
-    static KEPT: LazyLock<crate::kept::Kept<(), Vec<TextCoverage>>> =
-        LazyLock::new(Default::default);
-    let pool = pool.clone();
-    KEPT.get((), async move { count_text_coverage(&pool).await })
-        .await
-}
-
-async fn count_text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
     Ok(sqlx::query_as(concat!(
         "SELECT l.id AS library_id, l.name, count(f.file_id) AS tracks,
              count(p.file_id) AS with_text_embedding
