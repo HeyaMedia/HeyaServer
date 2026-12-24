@@ -287,12 +287,7 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
     ).fetch_all(&pool).await?;
     let mut libraries = Vec::with_capacity(rows.len());
     for row in rows {
-        let last_scan = sqlx::query_as(
-            "SELECT r.id,r.library_id,l.name library,r.started_at,r.finished_at,r.outcome,
-                    r.added_count,r.changed_count,r.missing_count,r.failed_count,r.summary
-             FROM task_runs r JOIN libraries l ON l.id=r.library_id
-             WHERE r.library_id=$1 AND r.task='library_scan' ORDER BY r.started_at DESC,r.id LIMIT 1",
-        ).bind(row.id).fetch_optional(&pool).await?;
+        let last_scan = last_scan(&pool, row.id).await?;
         let watch_status = library::watch::status(&pool, row.id, row.watch, row.local).await?;
         libraries.push(Library {
             watch: row.watch,
@@ -1206,6 +1201,18 @@ const FOLDERS: &str = " LEFT JOIN LATERAL (
 const ATTEMPT: &str =
     "SELECT r.id,r.library_id,l.name library,r.started_at,r.finished_at,r.outcome,
             r.added_count,r.changed_count,r.missing_count,r.failed_count,r.summary";
+
+/// The latest scan of a library, with its progress.
+async fn last_scan(pool: &PgPool, library: Uuid) -> sqlx::Result<Option<Attempt>> {
+    let mut builder = sqlx::QueryBuilder::new(ATTEMPT);
+    builder.push(PROGRESS);
+    builder.push(" FROM task_runs r JOIN libraries l ON l.id=r.library_id");
+    builder.push(FOLDERS);
+    builder.push(" WHERE r.task='library_scan' AND r.library_id=");
+    builder.push_bind(library);
+    builder.push(" ORDER BY r.started_at DESC,r.id LIMIT 1");
+    builder.build_query_as().fetch_optional(pool).await
+}
 
 /// The scans that have not finished, with their progress.
 pub(super) async fn unfinished(pool: &PgPool) -> sqlx::Result<Vec<Attempt>> {

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
+use axum::body::Bytes;
 use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
