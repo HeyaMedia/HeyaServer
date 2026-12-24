@@ -578,12 +578,24 @@ fn entry_stamp(entry: &[Held]) -> u64 {
     )
 }
 
-/// Every title that a library holds from each credited artist.
-pub(super) type Made = HashMap<(Uuid, Uuid), BTreeSet<String>>;
+/// Every title that a library holds from each credited artist. None until the
+/// credits of all its matched albums are read.
+type Made = HashMap<(Uuid, Uuid), BTreeSet<String>>;
 
-fn add_titles(made: &mut Made, credits: &HashMap<Uuid, Vec<Credit>>, albums: &[Held]) {
-    for album in albums {
-        for credit in credits[&album.record].iter().filter(|c| !c.featured) {
+async fn titles_made(
+    pool: &PgPool,
+    client: &Client,
+    state: &mut Fill,
+    until: Instant,
+) -> Result<Option<Made>> {
+    let all = matched(pool, None).await?;
+    let records: Vec<Uuid> = all.iter().map(|album| album.record).collect();
+    if !state.read_credits(pool, client, &records, until).await? {
+        return Ok(None);
+    }
+    let mut made = Made::new();
+    for album in &all {
+        for credit in state.credits[&album.record].iter().filter(|c| !c.featured) {
             if let Some(record) = credit.record {
                 made.entry((album.library, record))
                     .or_default()
@@ -591,25 +603,6 @@ fn add_titles(made: &mut Made, credits: &HashMap<Uuid, Vec<Credit>>, albums: &[H
             }
         }
     }
-}
-
-/// The titles of all matched albums of these libraries. None until all their
-/// credits are read.
-async fn titles_made(
-    pool: &PgPool,
-    client: &Client,
-    state: &mut Fill,
-    libraries: &HashSet<Uuid>,
-    until: Instant,
-) -> Result<Option<Made>> {
-    let mut all = matched(pool, None).await?;
-    all.retain(|album| libraries.contains(&album.library));
-    let records: Vec<Uuid> = all.iter().map(|album| album.record).collect();
-    if !state.read_credits(pool, client, &records, until).await? {
-        return Ok(None);
-    }
-    let mut made = Made::new();
-    add_titles(&mut made, &state.credits, &all);
     Ok(Some(made))
 }
 
@@ -658,17 +651,7 @@ async fn albums(
         .into_iter()
         .filter(|album| ready.contains(&album.library))
         .collect();
-    // The titles of all albums, kept for a day. Those that changed come in here.
-    if state
-        .made
-        .as_ref()
-        .is_some_and(|(read, _)| read.elapsed() >= AGE)
-    {
-        state.made = None;
-    }
-    if let Some((_, made)) = &mut state.made {
-        add_titles(made, &state.credits, &held);
-    }
+    let mut made = None;
     let started = Instant::now();
     let mut entries: Vec<_> = held.chunk_by(|a, b| a.artist == b.artist).collect();
     entries.sort_by_key(|entry| state.tried.get(&entry[0].artist).copied());
@@ -714,13 +697,13 @@ async fn albums(
         }
         // The titles are of all albums, also of artists that are not read this
         // time. Read them once an entry needs them.
-        if state.made.is_none() {
-            let Some(made) = titles_made(pool, client, state, &ready, until).await? else {
-                state.next = Some(Instant::now() + SOON);
-                break;
-            };
-            state.made = Some((Instant::now(), made));
+        if made.is_none() {
+            made = titles_made(pool, client, state, until).await?;
         }
+        let Some(made) = &made else {
+            state.next = Some(Instant::now() + SOON);
+            break;
+        };
         // An entry without an answer yet does not hold up the others.
         state.tried.insert(artist.artist, Instant::now() + PAUSE);
         let mut reader = Reader {
@@ -752,11 +735,7 @@ async fn albums(
                 Some(owner) => owner.clone(),
                 None => {
                     let none = BTreeSet::new();
-                    let titles = state
-                        .made
-                        .as_ref()
-                        .and_then(|(_, made)| made.get(&(album.library, record)))
-                        .unwrap_or(&none);
+                    let titles = made.get(&(album.library, record)).unwrap_or(&none);
                     let found = reader.owner(&artist.name, &bound, &credited, printed_id, titles);
                     let Some(owner) = found.await else {
                         continue;

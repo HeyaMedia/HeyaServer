@@ -90,8 +90,6 @@ pub(super) struct Fill {
     seen: split::Seen,
     /// The rows of the checks, see [`kept`].
     whole: Kept<Album>,
-    /// The titles that the libraries hold, and when all of them were read.
-    made: Option<(Instant, split::Made)>,
     albums: split::Rows,
     unmatched: unmatched::Rows,
 }
