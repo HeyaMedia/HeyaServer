@@ -19,6 +19,7 @@ mod kept;
 mod keywords;
 mod listed;
 mod music_credits;
+mod person_join;
 mod ratings;
 pub(crate) use ratings::{RATED, RATING, SETTING as RATING_COUNTRY, country as rating_country};
 mod second_try;

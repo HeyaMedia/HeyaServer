@@ -1099,6 +1099,12 @@ async fn browse(
     };
     let mut f = f;
     f.age = age;
+    // An open page of a person who was joined into another keeps working.
+    if matches!(f.view, View::Person)
+        && let Some(id) = f.person.as_deref().and_then(|id| Uuid::parse_str(id).ok())
+    {
+        f.person = Some(crate::http::people::kept(&pool, id).await?.to_string());
+    }
     // The rules say which copies to merge.
     if matches!(f.view, View::Smart) {
         let rules = smart::SmartRules::of(&pool, user, &f).await?;

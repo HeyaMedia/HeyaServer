@@ -35,6 +35,8 @@ mod markers;
 mod missing_films;
 #[path = "service/music_people.rs"]
 mod music_people;
+#[path = "service/person_redirect.rs"]
+mod person_redirect;
 #[path = "service/play_audio.rs"]
 mod play_audio;
 #[path = "service/play_intent.rs"]

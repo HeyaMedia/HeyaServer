@@ -252,6 +252,19 @@ struct Row {
     details: Stored<BTreeMap<String, Details>>,
 }
 
+/// The ID that a person has now. One who was joined into another still answers
+/// to the old ID, as a page that is open asks for it.
+pub(crate) async fn kept(pool: &PgPool, id: Uuid) -> sqlx::Result<Uuid> {
+    sqlx::query_scalar(
+        "SELECT coalesce((SELECT id FROM people WHERE id=$1),
+             (SELECT id FROM people WHERE external_keys @> ARRAY['local:'||$1::uuid::text] LIMIT 1),
+             $1)",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
 /// The person, when they are credited on a title that the account can see.
 async fn visible(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Row, ApiError> {
     sqlx::query_as(concat!(
@@ -622,6 +635,7 @@ async fn person(
     Path(PersonPath { id }): Path<PersonPath>,
     Query(query): Query<PersonQuery>,
 ) -> Result<Json<Person>, ApiError> {
+    let id = kept(&pool, id).await?;
     let row = visible(&pool, session.user, id).await?;
     let mut saved = row.details.0;
     // The reader's language, only for a person who may be looked up at all.
@@ -770,6 +784,7 @@ async fn picture(
     Query(query): Query<PictureQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let id = kept(&pool, id).await?;
     let row = visible(&pool, session.user, id).await?;
     let source = row
         .photo
@@ -814,10 +829,11 @@ struct PhotoPath {
 async fn photo(
     session: Session,
     State(pool): State<PgPool>,
-    Path(path): Path<PhotoPath>,
+    Path(mut path): Path<PhotoPath>,
     Query(query): Query<PictureQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    path.id = kept(&pool, path.id).await?;
     let row = visible(&pool, session.user, path.id).await?;
     let source = row
         .details
@@ -845,6 +861,7 @@ async fn poster(
     Query(query): Query<PreviewQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let id = kept(&pool, id).await?;
     let row = visible(&pool, session.user, id).await?;
     let source = row
         .details
