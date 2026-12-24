@@ -481,6 +481,11 @@ episodes and songs come by their numbers, specials last, and albums by year and
 title. `GET /v1/admin/metadata/{id}/path` names an item and the items above it,
 and gives its row as the tree shows it.
 
+`GET /v1/admin/libraries/{id}/metadata/search` finds items of every level: by
+`q`, a part of the name, by `state`, `edited` and `missing_picture`, or by both.
+Each row names the items above it. With `count=true` the answer has `total`,
+left out when counting takes more than 200 ms.
+
 Save fields with a body like this example:
 
 ```json

@@ -130,6 +130,38 @@ async fn the_editor_walks_a_series_level_by_level() {
     assert_eq!(steps, ["Harbor", "Season 1", "Part 2"]);
     assert_eq!(way["row"]["id"], json!(episodes[0]));
 
+    // A search names what is above each item, and a filter needs no name.
+    let search = format!("/v1/admin/libraries/{library}/metadata/search");
+    let found = async |query: &str| {
+        api.request(Method::GET, &format!("{search}?{query}"), None, 200)
+            .await
+    };
+    let parts = found("q=PART&count=true&limit=1").await;
+    assert_eq!(names(&parts), ["Part 1"]);
+    assert_eq!(parts["total"], 2, "{parts}");
+    let under: Vec<&str> = parts["rows"][0]["under"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(under, ["Harbor", "Season 1"]);
+    let next = parts["next"].as_str().unwrap();
+    let after = found(&format!("q=part&after={next}")).await;
+    assert_eq!(names(&after), ["Part 2"]);
+    assert!(names(&found("q=%25").await).is_empty());
+    let bare = found("missing_picture=true&kind=series").await;
+    assert_eq!(names(&bare), ["Atoll", "Harbor"]);
+    assert_eq!(names(&found("state=none&kind=series").await).len(), 2);
+    assert!(names(&found("state=review").await).is_empty());
+    sqlx::query("INSERT INTO entity_overrides(entity_id,key,value) VALUES($1,'title','Atoll')")
+        .bind(other)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(names(&found("edited=true").await), ["Atoll"]);
+    api.request(Method::GET, &search, None, 400).await;
+
     let stranger = Api::login(&service, &server, &viewer).await;
     stranger.request(Method::GET, &tree, None, 403).await;
 }

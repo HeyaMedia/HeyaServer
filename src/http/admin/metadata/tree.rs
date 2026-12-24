@@ -1,8 +1,11 @@
-//! What the metadata editor walks: the items of a library level by level, and
-//! the way from the top down to one item.
+//! What the metadata editor walks: the items of a library level by level, the
+//! items of all levels that a search or filter names, and the way from the top
+//! down to one item.
 
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use sqlx::{Postgres, QueryBuilder};
+use std::collections::HashMap;
 
 /// Rows of one page.
 const PAGE: usize = 100;
@@ -16,6 +19,16 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 admin(op, "adminMetadataTree")
                     .summary("List the items of a library, one level at a time")
                     .response::<200, Json<TreePage>>()
+                    .response::<404, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/libraries/{id}/metadata/search",
+            get_with(search, |op| {
+                admin(op, "adminMetadataSearch")
+                    .summary("Find items of a library by name or state")
+                    .response::<200, Json<FoundPage>>()
+                    .response::<400, Json<Problem>>()
                     .response::<404, Json<Problem>>()
             }),
         )
@@ -41,7 +54,7 @@ struct TreeQuery {
 }
 
 /// The numbers that an item has. Each kind has its own.
-#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[derive(Serialize, JsonSchema, sqlx::FromRow, Clone)]
 struct TreeNumber {
     #[serde(skip_serializing_if = "Option::is_none")]
     season: Option<i32>,
@@ -97,10 +110,60 @@ struct ItemPath {
     row: TreeRow,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum FoundState {
+    Matched,
+    Review,
+    Searching,
+    Failed,
+    None,
+}
+
+/// Without a filter, `q` is needed.
+#[derive(Deserialize, JsonSchema)]
+struct SearchQuery {
+    /// A part of the name.
+    q: Option<String>,
+    /// series, season, episode, movie, artist, album, track or book.
+    kind: Option<String>,
+    state: Option<FoundState>,
+    edited: Option<bool>,
+    missing_picture: Option<bool>,
+    after: Option<String>,
+    limit: Option<usize>,
+    /// Also answer how many items there are.
+    #[serde(default)]
+    count: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct FoundRow {
+    #[serde(flatten)]
+    row: TreeRow,
+    /// The items above it, the top first.
+    under: Vec<PathStep>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct FoundPage {
+    rows: Vec<FoundRow>,
+    next: Option<String>,
+    /// Asked for with `count`, and left out when counting takes too long.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<i64>,
+}
+
 /// Where a page ends: the keys of the order and the item.
 type Cursor = (i64, i64, String, Uuid);
 
-fn cursor(after: Option<&str>) -> Result<Option<Cursor>> {
+fn encode(keys: &impl Serialize) -> Option<String> {
+    serde_json::to_vec(keys)
+        .ok()
+        .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn cursor<T: serde::de::DeserializeOwned>(after: Option<&str>) -> Result<Option<T>> {
     after
         .map(|text| {
             URL_SAFE_NO_PAD
@@ -145,21 +208,81 @@ const BELOW: &str = "SELECT id,major,minor,title FROM (
     WHERE $3::text IS NULL OR (major,minor,title,id)>($6,$7,$3,$4)
     ORDER BY major,minor,title,id LIMIT $5";
 
+/// Whether no picture is known for the item `e`.
+macro_rules! missing_picture {
+    () => {
+        "e.kind<>'track'
+          AND NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id
+              AND d.key=CASE e.kind WHEN 'artist' THEN 'artwork_portrait'
+                  WHEN 'episode' THEN 'artwork_still' WHEN 'album' THEN 'artwork_cover'
+                  WHEN 'book' THEN 'artwork_cover' ELSE 'artwork_poster' END)
+          AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id
+              AND o.key IN ('artwork_poster','artwork_still'))"
+    };
+}
+
+/// Time that a count may take, in milliseconds.
+const COUNT_WITHIN: &str = "SET LOCAL statement_timeout=200";
+
+/// The items of `library` that pass, without an order or a limit.
+fn passing(sql: &mut QueryBuilder<Postgres>, library: Uuid, query: &SearchQuery) {
+    sql.push(" FROM entities e");
+    match query.state {
+        Some(FoundState::None) => {
+            sql.push(" LEFT JOIN entity_metadata m ON m.entity_id=e.id");
+        }
+        Some(_) => {
+            sql.push(" JOIN entity_metadata m ON m.entity_id=e.id");
+        }
+        None => {}
+    }
+    sql.push(" WHERE e.available AND e.library_id=")
+        .push_bind(library);
+    // Written out, so that the planner starts from the index of the open rows.
+    if let Some(state) = &query.state {
+        sql.push(match state {
+            FoundState::Matched => " AND m.match_state='ready'",
+            FoundState::Review => " AND m.match_state='needs_review'",
+            FoundState::Searching => " AND m.match_state IN ('queued','pending')",
+            FoundState::Failed => " AND m.match_state='failed'",
+            FoundState::None => " AND coalesce(m.match_state,'no_match')='no_match'",
+        });
+    }
+    if let Some(kind) = &query.kind {
+        sql.push(" AND e.kind=").push_bind(kind.clone());
+    }
+    if let Some(q) = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        // What is typed is text, not a pattern.
+        sql.push(r" AND e.search_title LIKE '%'||replace(replace(replace(heya_search_title(")
+            .push_bind(q.to_owned())
+            .push(r"),'\','\\'),'%','\%'),'_','\_')||'%'");
+    }
+    if let Some(edited) = query.edited {
+        sql.push(if edited {
+            " AND e.id IN"
+        } else {
+            " AND e.id NOT IN"
+        })
+        .push(" (SELECT entity_id FROM entity_overrides)");
+    }
+    if let Some(missing) = query.missing_picture {
+        sql.push(concat!(" AND (", missing_picture!(), ")="))
+            .push_bind(missing);
+    }
+}
+
 /// What a row shows, for the items of `$1` in its order.
-const ROWS: &str = "SELECT e.id,e.kind,e.display_title AS name,
+const ROWS: &str = concat!(
+    "SELECT e.id,e.kind,e.display_title AS name,
         coalesce(s.season_number,above.season_number) AS season,p.episode_number AS episode,
         t.disc_number AS disc,t.track_number AS track,e.year,
         CASE m.match_state WHEN 'ready' THEN 'matched' WHEN 'needs_review' THEN 'review'
              WHEN 'queued' THEN 'searching' WHEN 'pending' THEN 'searching'
              WHEN 'failed' THEN 'failed' ELSE 'none' END AS state,
         EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id) AS edited,
-        e.kind<>'track'
-          AND NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=e.id
-              AND d.key=CASE e.kind WHEN 'artist' THEN 'artwork_portrait'
-                  WHEN 'episode' THEN 'artwork_still' WHEN 'album' THEN 'artwork_cover'
-                  WHEN 'book' THEN 'artwork_cover' ELSE 'artwork_poster' END)
-          AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id
-              AND o.key IN ('artwork_poster','artwork_still')) AS missing_picture,
+        ",
+    missing_picture!(),
+    " AS missing_picture,
         EXISTS (SELECT FROM entities c WHERE c.parent_id=e.id AND c.available) AS has_children
     FROM unnest($1::uuid[]) WITH ORDINALITY w(id,n)
     JOIN entities e ON e.id=w.id
@@ -168,7 +291,8 @@ const ROWS: &str = "SELECT e.id,e.kind,e.display_title AS name,
     LEFT JOIN tv_seasons above ON above.id=e.parent_id AND e.kind='episode'
     LEFT JOIN tv_episodes p ON p.id=e.id
     LEFT JOIN music_tracks t ON t.id=e.id
-    ORDER BY w.n";
+    ORDER BY w.n"
+);
 
 async fn tree(
     editor: Editor,
@@ -179,7 +303,7 @@ async fn tree(
     if !editor.0.rights.admin && !editor.0.rights.libraries.contains(&library) {
         return Err(missing());
     }
-    let after = cursor(query.after.as_deref())?;
+    let after: Option<Cursor> = cursor(query.after.as_deref())?;
     let limit = query.limit.unwrap_or(PAGE).clamp(1, MOST);
     let known: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM libraries l WHERE l.id=$1 AND l.removed_at IS NULL
@@ -213,13 +337,115 @@ async fn tree(
     let next = found
         .last()
         .filter(|_| more)
-        .and_then(|last| serde_json::to_vec(&(last.1, last.2, &last.3, last.0)).ok())
-        .map(|bytes| URL_SAFE_NO_PAD.encode(bytes));
+        .and_then(|last| encode(&(last.1, last.2, &last.3, last.0)));
     let rows = sqlx::query_as(ROWS)
         .bind(found.iter().map(|row| row.0).collect::<Vec<_>>())
         .fetch_all(&pool)
         .await?;
     Ok(Json(TreePage { rows, next }))
+}
+
+async fn search(
+    editor: Editor,
+    State(pool): State<PgPool>,
+    Path(Identity { id: library }): Path<Identity>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<FoundPage>> {
+    if !editor.0.rights.admin && !editor.0.rights.libraries.contains(&library) {
+        return Err(missing());
+    }
+    let named = query.q.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let filtered =
+        query.state.is_some() || query.edited.is_some() || query.missing_picture.is_some();
+    if !(named || filtered) || query.q.as_ref().is_some_and(|q| q.len() > 256) {
+        return Err(invalid());
+    }
+    let after: Option<(String, String, Uuid)> = cursor(query.after.as_deref())?;
+    let limit = query.limit.unwrap_or(PAGE).clamp(1, MOST);
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM libraries WHERE id=$1 AND removed_at IS NULL)",
+    )
+    .bind(library)
+    .fetch_one(&pool)
+    .await?;
+    if !known {
+        return Err(missing());
+    }
+    let mut sql = QueryBuilder::new("SELECT e.id,e.kind,e.sort_title");
+    passing(&mut sql, library, &query);
+    if let Some((kind, title, id)) = &after {
+        sql.push(" AND (e.kind,e.sort_title,e.id)>(")
+            .push_bind(kind.clone())
+            .push(",")
+            .push_bind(title.clone())
+            .push(",")
+            .push_bind(*id)
+            .push(")");
+    }
+    sql.push(" ORDER BY e.kind,e.sort_title,e.id LIMIT ")
+        .push_bind(limit as i64 + 1);
+    let mut found: Vec<(Uuid, String, String)> = sql.build_query_as().fetch_all(&pool).await?;
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let next = found
+        .last()
+        .filter(|_| more)
+        .and_then(|last| encode(&(&last.1, &last.2, last.0)));
+    let ids: Vec<Uuid> = found.iter().map(|row| row.0).collect();
+    let rows: Vec<TreeRow> = sqlx::query_as(ROWS).bind(&ids).fetch_all(&pool).await?;
+    let mut under = above(&pool, &ids).await?;
+    let rows = rows
+        .into_iter()
+        .map(|row| FoundRow {
+            under: under.remove(&row.id).unwrap_or_default(),
+            row,
+        })
+        .collect();
+    let mut total = None;
+    if query.count {
+        let mut tx = pool.begin().await?;
+        sqlx::query(COUNT_WITHIN).execute(&mut *tx).await?;
+        let mut sql = QueryBuilder::new("SELECT count(*)");
+        passing(&mut sql, library, &query);
+        total = sql.build_query_scalar().fetch_one(&mut *tx).await.ok();
+    }
+    Ok(Json(FoundPage { rows, next, total }))
+}
+
+/// For each item of `ids`, the items above it, the top first. A parent that is
+/// hidden is still named. One that is gone ends the way.
+async fn above(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<PathStep>>> {
+    #[derive(sqlx::FromRow)]
+    struct Step {
+        item: Uuid,
+        #[sqlx(flatten)]
+        step: PathStep,
+    }
+    let steps: Vec<Step> = sqlx::query_as(
+        "WITH RECURSIVE up(item,id,depth) AS (
+             SELECT e.id,e.parent_id,1 FROM entities e WHERE e.id=ANY($1)
+             UNION ALL
+             SELECT up.item,e.parent_id,up.depth+1 FROM up JOIN entities e ON e.id=up.id
+             WHERE up.depth<4
+         )
+         SELECT up.item,e.id,e.kind,e.display_title AS name,
+             coalesce(s.season_number,above.season_number) AS season,p.episode_number AS episode,
+             t.disc_number AS disc,t.track_number AS track
+         FROM up JOIN entities e ON e.id=up.id
+         LEFT JOIN tv_seasons s ON s.id=e.id
+         LEFT JOIN tv_seasons above ON above.id=e.parent_id AND e.kind='episode'
+         LEFT JOIN tv_episodes p ON p.id=e.id
+         LEFT JOIN music_tracks t ON t.id=e.id
+         ORDER BY up.item,up.depth DESC",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut ways = HashMap::<Uuid, Vec<PathStep>>::new();
+    for step in steps {
+        ways.entry(step.item).or_default().push(step.step);
+    }
+    Ok(ways)
 }
 
 async fn path(
@@ -233,31 +459,17 @@ async fn path(
         .fetch_optional(&pool)
         .await?
         .ok_or_else(missing)?;
-    // A parent that is hidden is still named. One that is gone ends the way.
-    let path = sqlx::query_as(
-        "WITH RECURSIVE up(id,parent_id,depth) AS (
-             SELECT id,parent_id,0 FROM entities WHERE id=$1
-             UNION ALL
-             SELECT e.id,e.parent_id,up.depth+1 FROM up JOIN entities e ON e.id=up.parent_id
-             WHERE up.depth<4
-         )
-         SELECT e.id,e.kind,e.display_title AS name,
-             coalesce(s.season_number,above.season_number) AS season,p.episode_number AS episode,
-             t.disc_number AS disc,t.track_number AS track
-         FROM up JOIN entities e ON e.id=up.id
-         LEFT JOIN tv_seasons s ON s.id=e.id
-         LEFT JOIN tv_seasons above ON above.id=e.parent_id AND e.kind='episode'
-         LEFT JOIN tv_episodes p ON p.id=e.id
-         LEFT JOIN music_tracks t ON t.id=e.id
-         ORDER BY up.depth DESC",
-    )
-    .bind(id)
-    .fetch_all(&pool)
-    .await?;
-    let row = sqlx::query_as(ROWS).bind(vec![id]).fetch_one(&pool).await?;
+    let mut steps = above(&pool, &[id]).await?.remove(&id).unwrap_or_default();
+    let row: TreeRow = sqlx::query_as(ROWS).bind(vec![id]).fetch_one(&pool).await?;
+    steps.push(PathStep {
+        id,
+        kind: row.kind.clone(),
+        name: row.name.clone(),
+        number: row.number.clone(),
+    });
     Ok(Json(ItemPath {
         library_id,
-        path,
+        path: steps,
         row,
     }))
 }
