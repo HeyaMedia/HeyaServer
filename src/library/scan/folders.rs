@@ -125,6 +125,16 @@ pub(super) async fn scan(
         .filter(|file| file.class == "primary")
         .filter_map(|file| Some(file.path.split_once('/')?.0))
         .collect();
+    // Folders where names were left out for differing only in case.
+    let twins: HashSet<String> = sqlx::query_scalar(
+        "SELECT DISTINCT branch_path FROM scan_checkpoints
+         WHERE library_path_id=$1 AND skip_reason='case_collision'",
+    )
+    .bind(root.id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
     for round in 1..=TRIES {
         let names = view.names()?;
         let mut pending: Vec<(usize, &String)> = names
@@ -135,8 +145,8 @@ pub(super) async fn scan(
         if pending.is_empty() {
             break;
         }
-        // Folders that the library has nothing from yet come first.
-        pending.sort_by_key(|(_, name)| loaded.contains(name.as_str()));
+        // Folders that the library has nothing from yet, or not all of, come first.
+        pending.sort_by_key(|(_, name)| loaded.contains(name.as_str()) && !twins.contains(*name));
         // Where a slow scan spends its time: reading the storage or saving.
         let mut spent = (Duration::ZERO, Duration::ZERO, 0, report.files);
         for group in pending.chunks(PARALLEL) {
