@@ -172,6 +172,7 @@ pub(super) async fn scan(
                     // Storage that stays away ends this claim, not the scan.
                     Err(error) if volume::unreachable(&error) => return Err(error),
                     Err(error) => {
+                        tracing::warn!(library_id=%library.id, folder=%name, error=%format!("{error:#}"), "could not read a folder");
                         left.insert(name, failure_code(&error).to_owned());
                         continue;
                     }
@@ -651,6 +652,42 @@ pub enum Refused {
     Busy,
     /// Not the list the administrator saw.
     Changed,
+}
+
+/// Folders and files inside a library that did not open in the last scan. The
+/// rest was read, and what is saved under them stays as it was.
+#[derive(Serialize, schemars::JsonSchema)]
+#[schemars(rename = "UnreadPaths")]
+pub struct Unread {
+    total: i64,
+    /// At most 500, in name order.
+    paths: Vec<String>,
+}
+
+const UNREAD: &str = "FROM scan_checkpoints c JOIN library_paths p ON p.id=c.library_path_id
+    WHERE p.library_id=$1 AND c.skip_reason='unopenable'";
+
+pub(crate) async fn unread(pool: &PgPool, library_id: Uuid) -> Result<Unread> {
+    let paths = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT c.relative_path {UNREAD} ORDER BY 1 LIMIT 500"
+    )))
+    .bind(library_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Unread {
+        total: unread_count(pool, library_id).await?,
+        paths,
+    })
+}
+
+pub(crate) async fn unread_count(
+    db: impl sqlx::PgExecutor<'_>,
+    library_id: Uuid,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {UNREAD}")))
+        .bind(library_id)
+        .fetch_one(db)
+        .await
 }
 
 /// An administrator's answer to the held files they were shown: those found up

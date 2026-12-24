@@ -24,7 +24,7 @@ use super::{
 };
 
 mod folders;
-pub(crate) use folders::{Confirmation, Held, Refused, confirm, held};
+pub(crate) use folders::{Confirmation, Held, Refused, Unread, confirm, held, unread};
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "ScanReport")]
@@ -188,6 +188,11 @@ pub async fn run(
         }
         if report.missing_held > 0 {
             summary += &format!(", {} files not found and not marked", report.missing_held);
+        }
+        // Counted from what is saved, so a scan that restarted tells the same.
+        let unread = folders::unread_count(&mut *conn, library.id).await?;
+        if unread > 0 {
+            summary += &format!(", {unread} folders or files could not be opened");
         }
         sqlx::query("UPDATE task_runs SET failed_count=$2 WHERE id=$1")
             .bind(run_id)

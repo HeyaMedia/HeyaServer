@@ -13,7 +13,10 @@ pub(crate) mod probe;
 pub(crate) mod progress;
 mod scan;
 mod standstill;
-pub(crate) use scan::{Confirmation, Held, Refused, confirm as confirm_held, held as held_files};
+pub(crate) use scan::{
+    Confirmation, Held, Refused, Unread, confirm as confirm_held, held as held_files,
+    unread as unread_paths,
+};
 pub(crate) mod short_songs;
 pub(crate) use catalog::{
     Credited, absolute_only, alike, arrange, artist_key, is_joint, pieces, place_episodes,

@@ -120,10 +120,16 @@ pub(super) async fn hides_saved_paths(
     name: &str,
     observed: &Snapshot,
 ) -> Result<bool> {
-    if observed.skipped.is_empty() {
+    // What did not open is left as saved and does not hold back the rest.
+    let hidden: Vec<_> = observed
+        .skipped
+        .iter()
+        .filter(|&(_, &reason)| reason != SkipReason::Unopenable)
+        .map(|(path, _)| path)
+        .collect();
+    if hidden.is_empty() {
         return Ok(false);
     }
-    let hidden: Vec<_> = observed.skipped.keys().collect();
     Ok(sqlx::query_scalar("SELECT EXISTS(
         SELECT FROM scan_checkpoints c WHERE c.library_path_id=$1 AND c.branch_path=$2 AND c.size_bytes IS NOT NULL
           AND EXISTS(SELECT FROM unnest($3::text[]) AS p(prefix)

@@ -465,6 +465,44 @@ async fn read_with_backoff<T, F: Future<Output = Result<T>>>(
     operation().await
 }
 
+/// Says something about this one name only. A lost connection, a timeout or
+/// anything unknown still fails the whole top folder.
+fn passable(error: &anyhow::Error) -> bool {
+    !volume::unreachable(error)
+        && error.chain().any(|cause| match cause.downcast_ref() {
+            // Includes a name that the server calls invalid.
+            Some(volume::Error::NotFound(_)) => true,
+            Some(volume::Error::Io(error)) => error.kind() == std::io::ErrorKind::PermissionDenied,
+            _ => false,
+        })
+}
+
+/// Note a name inside a top folder that did not open. Nothing under it is
+/// compared with what was saved, so none of it counts as missing.
+fn pass_over(
+    relative: PathBuf,
+    error: anyhow::Error,
+    passed: &mut Vec<(PathBuf, anyhow::Error)>,
+    observe: &mut Observe<'_>,
+) -> Result<()> {
+    observe(Observation::Skipped(
+        relative_path(&relative)?,
+        SkipReason::Unopenable,
+    ))?;
+    passed.push((relative, error));
+    Ok(())
+}
+
+/// Very many in one top folder is no odd name but, say, its access rights, and
+/// takes one line.
+fn log_passed(passed: &[(PathBuf, anyhow::Error)], folders: usize) {
+    const EACH: usize = 50;
+    let many = passed.len() > EACH || passed.len() > 1 && passed.len() * 2 > folders;
+    for (path, error) in passed.iter().take(if many { 1 } else { EACH }) {
+        tracing::warn!(path=%path.display(), count=passed.len(), error=%format!("{error:#}"), "could not open, the rest is read");
+    }
+}
+
 type Observe<'a> = dyn FnMut(Observation) -> Result<()> + Send + 'a;
 
 /// Walk storage that has no native tree walk, one listing at a time.
@@ -488,6 +526,8 @@ impl Walker<'_> {
     async fn branch(&self, first: &Listed, observe: &mut Observe<'_>) -> Result<()> {
         let mut stack: Vec<(PathBuf, std::vec::IntoIter<Listed>)> = Vec::new();
         let mut next = Some((PathBuf::from(&first.entry.name), first.clone(), true));
+        // What did not open, and the folders below the top one.
+        let (mut passed, mut folders) = (Vec::new(), 0);
         loop {
             ensure!(!self.cancelled.is_cancelled(), "library scan cancelled");
             let (relative, listed, top) = if let Some(next) = next.take() {
@@ -523,13 +563,20 @@ impl Walker<'_> {
             let stat = match entry.stat.filter(|_| !fresh) {
                 Some(stat) => stat,
                 None => {
-                    let Some(stat) = self
+                    let found = self
                         .read(|| {
                             inspect_entry(self.volume, &relative, || self.volume.stat(&relative))
                         })
                         .await
-                        .with_context(|| format!("inspect path {}", relative.display()))?
-                    else {
+                        .with_context(|| format!("inspect path {}", relative.display()));
+                    let found = match found {
+                        Err(error) if !top && passable(&error) => {
+                            pass_over(relative, error, &mut passed, observe)?;
+                            continue;
+                        }
+                        found => found?,
+                    };
+                    let Some(stat) = found else {
                         observe(Observation::Skipped(
                             relative_path(&relative)?,
                             SkipReason::MissingName,
@@ -547,8 +594,13 @@ impl Walker<'_> {
                             generation: self.volume.stamp(&relative, &stat),
                         }))?;
                     }
-                    let children = self.read(|| listing(self.volume, &relative)).await?;
-                    stack.push((relative, children.into_iter()));
+                    folders += usize::from(!top);
+                    match self.read(|| listing(self.volume, &relative)).await {
+                        Err(error) if !top && passable(&error) => {
+                            pass_over(relative, error, &mut passed, observe)?;
+                        }
+                        children => stack.push((relative, children?.into_iter())),
+                    }
                 }
                 (volume::Kind::File, Some(class)) => {
                     observe(Observation::File(observe_file(
@@ -563,6 +615,7 @@ impl Walker<'_> {
                 _ => {}
             }
         }
+        log_passed(&passed, folders);
         Ok(())
     }
 

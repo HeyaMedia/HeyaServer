@@ -158,6 +158,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/admin/libraries/{id}/unread",
+            get_with(unread, |op| {
+                errors::<404>(admin(op, "adminUnreadPaths"), &["not_found"])
+                    .summary("List the folders and files that the last scan could not open")
+                    .response::<200, Json<library::Unread>>()
+            }),
+        )
+        .api_route(
             "/v1/admin/libraries/{id}/missing",
             get_with(missing, |op| {
                 admin(op, "adminMissingFiles")
@@ -788,6 +796,18 @@ async fn held(
 ) -> Result<Json<library::Held>> {
     live(&pool, id).await?;
     library::held_files(&pool, id, limit(q.limit), offset(q.offset, None)?)
+        .await
+        .map(Json)
+        .map_err(ApiError::unavailable)
+}
+
+async fn unread(
+    _: Admin,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<library::Unread>> {
+    live(&pool, id).await?;
+    library::unread_paths(&pool, id)
         .await
         .map(Json)
         .map_err(ApiError::unavailable)
