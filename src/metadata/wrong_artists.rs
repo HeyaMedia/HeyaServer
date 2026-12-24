@@ -284,6 +284,7 @@ fn instead<'a>(
 }
 
 async fn doubted(pool: &PgPool) -> sqlx::Result<HashSet<Uuid>> {
+    let mut tx = hashed(pool).await?;
     let found: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT a.parent_id FROM library_files_details d
          JOIN entity_files x ON x.file_id=d.file_id
@@ -294,8 +295,9 @@ async fn doubted(pool: &PgPool) -> sqlx::Result<HashSet<Uuid>> {
          WHERE d.key='probe_music_tag_musicbrainz_albumartistid' AND lower(d.value)<>lower(b.value)",
     )
     .bind(PROVIDER_ORDINAL)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(found.into_iter().collect())
 }
 
@@ -413,9 +415,22 @@ async fn credited_albums(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<V
     );
     let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(PROVIDER_ORDINAL);
     if let Some(only) = only {
-        query = query.bind(only);
+        return query.bind(only).fetch_all(pool).await;
     }
-    query.fetch_all(pool).await
+    let mut tx = hashed(pool).await?;
+    let albums = query.fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(albums)
+}
+
+/// A read of every music artist is far quicker with its joins hashed than
+/// with one index probe for each row.
+async fn hashed(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL enable_nestloop = off")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 /// What the check of a whole entry reads of an artist.
