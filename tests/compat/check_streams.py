@@ -40,8 +40,9 @@ def expect(what, got, wanted):
         print(f"FAILED {what}: {got!r}, not {wanted!r}")
 
 
-def sign_in():
-    return json.loads(ask("/Users/AuthenticateByName", body={"Username": USER, "Pw": PASSWORD})[1])
+def sign_in(device="TV"):
+    headers = {"Authorization": f'MediaBrowser Client="Infuse", Device="{device}"'}
+    return json.loads(ask("/Users/AuthenticateByName", None, {"Username": USER, "Pw": PASSWORD}, headers=headers)[1])
 
 
 def signed(session, file, week=WEEK):
@@ -65,7 +66,7 @@ def rows(where="true"):
     return int(sql(BOX, f"SELECT count(*) FROM playback_sessions WHERE {where}"))
 
 
-first, second = sign_in(), sign_in()
+first, second = sign_in(), sign_in("Mac")
 # The server makes its key when it needs one for the first time.
 KEY = (pathlib.Path(os.environ["HEYA_TEST_LOG"]).parent / "data/keys/smb.key").read_bytes()
 token, session = first["AccessToken"], first["SessionInfo"]["Id"]
@@ -164,16 +165,19 @@ foreign = sql(BOX, "SELECT s.id FROM account_sessions s JOIN accounts a ON a.id=
 expect("another account without the library", code(item, source=signed(foreign, file)), 404)
 
 
-def slowly(change):
+def slowly(change, source=None):
     """Start a film, change something, and read on. True when it was cut off."""
     big = max(films.values(), key=lambda f: f["MediaSources"][0]["Size"])
+    source = source or big["MediaSources"][0]["Id"]
     link = socket.socket()
     link.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     link.settimeout(20)
     link.connect((HOST.split(":")[0], int(HOST.split(":")[1])))
-    link.sendall(f"GET /Videos/{big['Id']}/stream?static=true&MediaSourceId={big['MediaSources'][0]['Id']}"
+    link.sendall(f"GET /Videos/{big['Id']}/stream?static=true&MediaSourceId={source}"
                  f" HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n".encode())
-    got = len(link.recv(4096))
+    first = link.recv(4096)
+    expect("the film started", first[:12], b"HTTP/1.1 200")
+    got = len(first)
     time.sleep(1.2)
     change()
     try:
@@ -196,6 +200,7 @@ sql(BOX, limit.format("NULL"))
 expect("until it is lifted", code(item, source=source["Id"]), 206)
 sql(BOX, "UPDATE accounts SET max_streams=1")
 expect("a second device has to wait", code(item, token=second["AccessToken"]), 403)
+expect("but not the same one, signed in again", code(item, token=sign_in()["AccessToken"]), 206)
 sql(BOX, "UPDATE accounts SET max_streams=NULL")
 
 take = "DELETE FROM library_access WHERE library_id=(SELECT library_id FROM library_files WHERE id='%s')" % file
@@ -213,8 +218,39 @@ expect("the other device goes on", code(item, source=info["Id"]), 206)
 sql(BOX, "UPDATE accounts SET disabled=true")
 expect("a disabled account", code(item, source=info["Id"]), 401)
 sql(BOX, "UPDATE accounts SET disabled=false")
-sql(BOX, "UPDATE config SET value='false' WHERE key='jellyfin_api'")
-expect("switched off", code(item, source=info["Id"]), 404)
+
+# The switch, which an administrator has.
+def switch(token, on=None):
+    link = http.client.HTTPConnection(HOST, timeout=30)
+    link.request("GET" if on is None else "PUT", "/v1/admin/apps/jellyfin",
+                 None if on is None else json.dumps({"enabled": on}),
+                 {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    answer = link.getresponse()
+    return answer.status, json.loads(answer.read())
+
+
+body = json.dumps({"username": USER, "password": PASSWORD})
+link = http.client.HTTPConnection(HOST, timeout=30)
+link.request("POST", "/v1/sessions", body, {"Content-Type": "application/json"})
+own = json.loads(link.getresponse().read())["token"]
+expect("not for everybody", (switch(own)[0], switch(own, False)[0]), (403, 403))
+expect("nor for an app", switch(second["AccessToken"], False)[0], 401)
+sql(BOX, "UPDATE accounts SET is_admin=true,may_download=true WHERE username<>'other'")
+status, state = switch(own)
+expect("on now", (status, state["enabled"]), (200, True))
+if state["missing"]:
+    expect("cannot be turned on yet", switch(own, True), (409, {"code": "not_ready", "missing": state["missing"]}))
+big = max(films.values(), key=lambda f: f["MediaSources"][0]["Size"])["Id"]
+again = json.loads(ask(f"/Items/{big}/PlaybackInfo", second["AccessToken"], {})[1])["MediaSources"][0]["Id"]
+expect("turning it off cuts a film off", slowly(lambda: switch(own, False), again), True)
+expect("off", (switch(own)[1]["enabled"], code(item, source=info["Id"]), code(item, token=second["AccessToken"])),
+       (False, 404, 404))
+expect("no tickets are left", rows("account_session_id IN (SELECT id FROM account_sessions WHERE app='jellyfin')"), 0)
+expect("written down", sql(BOX, "SELECT count(*) FROM audit_log WHERE action='jellyfin.disabled'"), "1")
+sql(BOX, "UPDATE config SET value='yes' WHERE key='jellyfin_api'")
+expect("a damaged value is off", code(item, source=info["Id"]), 404)
+sql(BOX, "UPDATE config SET value='true' WHERE key='jellyfin_api'")
+expect("the sign-in is still there", code(item, token=second["AccessToken"]), 206)
 
 log = pathlib.Path(os.environ["HEYA_TEST_LOG"]).read_text()
 expect("nothing secret in the log", [s for s in (token, second["AccessToken"], source["Id"], info["Id"], PASSWORD) if s in log], [])

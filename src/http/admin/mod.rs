@@ -1,6 +1,7 @@
 //! Admin permissions never imply library access. Every operation authenticates
 //! an ordinary session first and checks the account's current role.
 mod accounts;
+mod apps;
 mod dashboard;
 mod database;
 mod engine;
@@ -163,6 +164,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminWork"
             | "adminLogLevel"
             | "adminSupportBundle"
+            | "adminJellyfin"
     ) {
         op = errors::<400>(
             op,
@@ -288,6 +290,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(engine::routes())
         .merge(folders::routes())
         .merge(accounts::routes())
+        .merge(apps::routes())
         .merge(libraries::routes())
         .merge(operations::routes())
         .merge(short_songs::routes())

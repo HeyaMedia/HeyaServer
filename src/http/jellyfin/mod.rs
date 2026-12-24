@@ -16,6 +16,7 @@ mod server;
 mod session;
 mod stream;
 mod subtitles;
+mod switch;
 
 use axum::{
     Router,
@@ -29,9 +30,7 @@ use sqlx::PgPool;
 
 use super::{ApiError, Web};
 use answer::Refusal;
-
-/// The server setting. `true` answers the apps.
-const SETTING: &str = "jellyfin_api";
+pub(super) use switch::{enabled, missing, set};
 
 /// First parts of the addresses that Jellyfin's apps ask for.
 const FAMILIES: [&str; 51] = [
@@ -229,17 +228,6 @@ async fn gate(State(gate): State<Gate>, mut request: Request, next: Next) -> Res
         HeaderValue::from_static("no-referrer"),
     );
     response
-}
-
-/// Whether the apps are answered now. Asked with each request, so that turning
-/// the setting off closes the routes at once.
-async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM config WHERE account_id IS NULL AND key=$1 AND value='true')",
-    )
-    .bind(SETTING)
-    .fetch_one(pool)
-    .await
 }
 
 /// The address in lower case when it can be one of an app. A browser that opens
