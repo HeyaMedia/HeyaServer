@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 use axum::{
@@ -21,7 +24,7 @@ use futures_util::StreamExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::sync::{OnceCell, Semaphore};
 
-use super::{Error, Volume, range};
+use super::{Error, Volume, outage, range};
 
 const CONNECTIONS: usize = 32;
 const NAME: &AsciiSet = &NON_ALPHANUMERIC
@@ -43,6 +46,8 @@ struct Grant {
     volume: Volume,
     path: PathBuf,
     stamp: String,
+    /// The storage went away while something read the file.
+    lost: AtomicBool,
 }
 
 impl Drop for Grant {
@@ -57,12 +62,16 @@ impl Drop for Grant {
 #[derive(Clone)]
 pub(crate) struct Lease {
     url: Arc<str>,
-    _grant: Arc<Grant>,
+    grant: Arc<Grant>,
 }
 
 impl Lease {
     pub(crate) fn url(&self) -> &str {
         &self.url
+    }
+
+    pub(super) fn lost(&self) -> bool {
+        self.grant.lost.load(Relaxed)
     }
 }
 
@@ -99,11 +108,12 @@ pub(super) async fn lease(volume: Volume, path: PathBuf, stamp: String) -> Resul
         volume,
         path,
         stamp,
+        lost: AtomicBool::new(false),
     });
     let mut grants = server.grants.lock().unwrap();
     grants.retain(|_, grant| grant.strong_count() > 0);
     grants.insert(token, Arc::downgrade(&grant));
-    Ok(Lease { url, _grant: grant })
+    Ok(Lease { url, grant })
 }
 
 async fn serve(
@@ -127,7 +137,10 @@ async fn serve(
     };
     let file = match grant.volume.checked(&grant.path, &grant.stamp).await {
         Ok(file) => file,
-        Err(Error::Unreachable(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(Error::Unreachable(_)) => {
+            grant.lost.store(true, Relaxed);
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
     let size = file.size();
@@ -153,7 +166,10 @@ async fn serve(
     };
     // Hold the slot and the grant until the transfer ends.
     let body = stream.map(move |chunk| {
-        let _ = (&slot, &grant);
+        let _ = &slot;
+        if chunk.as_ref().is_err_and(|error| outage(error.kind())) {
+            grant.lost.store(true, Relaxed);
+        }
         chunk
     });
     response

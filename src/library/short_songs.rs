@@ -350,9 +350,10 @@ async fn decode(input: &MediaInput, end_only: bool) -> Result<Option<Vec<i16>>> 
         "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
     ]);
     // Room for two hours of samples.
-    let bytes = probe::output(ffmpeg, 128 << 20)
-        .await
-        .context("could not read the audio")?;
+    let bytes = probe::output(ffmpeg, 128 << 20).await;
+    // A song that breaks off because the storage went away is not cut short.
+    input.reached()?;
+    let bytes = bytes.context("could not read the audio")?;
     Ok(bytes.map(|bytes| {
         bytes
             .as_chunks::<2>()

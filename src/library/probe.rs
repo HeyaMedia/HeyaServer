@@ -171,10 +171,9 @@ pub async fn verify(input: &MediaInput) -> Result<bool> {
         .args([
             "-map", "0:V:0?", "-map", "0:a:0?", "-t", "0.25", "-f", "null", "-",
         ]);
-    Ok(output(command, 1024)
-        .await
-        .context("run ffmpeg from PATH")?
-        .is_some())
+    let decoded = output(command, 1024).await;
+    input.reached()?;
+    Ok(decoded.context("run ffmpeg from PATH")?.is_some())
 }
 
 pub(crate) async fn read(file: &File) -> Result<Value> {
@@ -205,9 +204,9 @@ pub(crate) async fn read(file: &File) -> Result<Value> {
         .arg(&input);
     // A missing program is `NotFound` too. Keep it apart from a missing file,
     // which reads as a source that changed.
-    let Some(output) = output(command, 4 << 20)
-        .await
-        .map_err(|error| anyhow::anyhow!("run ffprobe from PATH: {error}"))?
+    let output = output(command, 4 << 20).await;
+    input.reached()?;
+    let Some(output) = output.map_err(|error| anyhow::anyhow!("run ffprobe from PATH: {error}"))?
     else {
         return Ok(json!({"error":"invalid_media"}));
     };

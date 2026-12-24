@@ -759,6 +759,17 @@ impl MediaInput {
             Self::Url(_) => "http,tcp",
         }
     }
+
+    /// An error when the storage went away while a program read this. The program
+    /// cannot tell that from a broken file, so ask before believing its answer.
+    pub(crate) fn reached(&self) -> Result<(), Error> {
+        match self {
+            Self::Url(lease) if lease.lost() => {
+                Err(Error::Unreachable(io::ErrorKind::ConnectionAborted.into()))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl AsRef<OsStr> for MediaInput {
