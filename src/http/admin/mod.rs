@@ -7,6 +7,7 @@ mod dashboard;
 mod database;
 mod engine;
 mod folders;
+mod history;
 mod libraries;
 mod metadata;
 pub(crate) use metadata::sort_reviews;
@@ -293,6 +294,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(accounts::routes())
         .merge(apps::routes())
         .merge(cards::routes())
+        .merge(history::routes())
         .merge(libraries::routes())
         .merge(operations::routes())
         .merge(short_songs::routes())

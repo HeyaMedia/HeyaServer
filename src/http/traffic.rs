@@ -131,6 +131,30 @@ impl Requests {
     }
 }
 
+/// Requests and answer time steps of one minute since the epoch.
+pub(super) fn minute_tally(at: i64) -> (u64, Vec<i32>) {
+    let answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+    let tally = answered.minutes.iter().find(|(minute, _)| *minute == at);
+    let tally = tally.map(|(_, tally)| tally.clone()).unwrap_or_default();
+    (
+        tally.requests,
+        tally.times.iter().map(|n| *n as i32).collect(),
+    )
+}
+
+/// Median and 95th percentile of answer time steps, in milliseconds.
+pub(super) fn percentiles(steps: &[i32]) -> (Option<f64>, Option<f64>) {
+    let mut tally = Tally::default();
+    for (sum, n) in tally.times.iter_mut().zip(steps) {
+        *sum = (*n).max(0) as u32;
+        tally.requests += u64::from(*sum);
+    }
+    if tally.requests == 0 {
+        return (None, None);
+    }
+    (tally.within(0.5), tally.within(0.95))
+}
+
 fn minute() -> i64 {
     chrono::Utc::now().timestamp().div_euclid(60)
 }

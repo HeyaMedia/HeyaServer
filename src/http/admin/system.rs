@@ -104,7 +104,8 @@ fn samples() -> std::sync::MutexGuard<'static, VecDeque<LoadSample>> {
 }
 
 /// Records the host's load until the server stops.
-pub(in crate::http) async fn record_load(stop: tokio_util::sync::CancellationToken) {
+pub(in crate::http) async fn record_load(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
+    let mut recorder = super::history::Recorder::new(pool);
     let Ok(mut system) = System::new() else {
         tracing::warn!("host load history is unavailable");
         return;
@@ -138,6 +139,15 @@ pub(in crate::http) async fn record_load(stop: tokio_util::sync::CancellationTok
             video_jobs: crate::accelerator::active_jobs(),
         };
         (requests, bytes) = now;
+        recorder
+            .add(super::history::Look {
+                cpu_percent: sample.cpu_percent,
+                memory_used_bytes: sample.memory_used_bytes,
+                memory_total_bytes: sample.memory_total_bytes,
+                streams: sample.streams,
+                conversions: sample.video_jobs,
+            })
+            .await;
         let mut kept = samples();
         if kept.len() == KEPT {
             kept.pop_front();

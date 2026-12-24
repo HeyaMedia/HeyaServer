@@ -129,8 +129,8 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
 }
 
 /// Records host load for administrators until the server stops.
-pub async fn record_load(stop: tokio_util::sync::CancellationToken) {
-    admin::record_load(stop).await;
+pub async fn record_load(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
+    admin::record_load(pool, stop).await;
 }
 
 /// The API, and the browser client at every other address when `web` is set.

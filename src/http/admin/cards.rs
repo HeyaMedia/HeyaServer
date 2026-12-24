@@ -41,8 +41,11 @@ struct Card {
     items: BTreeMap<String, i64>,
     files: i64,
     bytes: i64,
-    /// Files that are missing, unreadable or have another problem.
+    /// Files that are missing or cannot be read. Someone has to look at them.
     problems: i64,
+    /// Files that work but have a remark, such as an NFO file or cover that
+    /// disagrees or could not be checked.
+    notes: i64,
     last_scan: Option<Scan>,
     /// Up to five backdrops or covers. Empty when the library has none.
     pictures: Vec<Picture>,
@@ -81,13 +84,17 @@ struct Volume {
 }
 
 async fn cards(_: Admin, State(pool): State<PgPool>) -> Result<Json<Cards>> {
-    let rows: Vec<(Uuid, String, String, i64, i64, i64)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, String, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT l.id,l.name,l.kind,
              coalesce((SELECT sum(files) FROM library_sizes s WHERE s.library_id=l.id),0)::bigint,
              coalesce((SELECT sum(bytes) FROM library_sizes s WHERE s.library_id=l.id),0)::bigint,
-             (SELECT count(*) FROM library_paths p JOIN library_files f ON f.library_path_id=p.id
-                 WHERE p.library_id=l.id AND (f.status<>'ok' OR f.last_error IS NOT NULL))
-         FROM libraries l WHERE l.removed_at IS NULL ORDER BY l.name,l.id",
+             x.problems,x.notes
+         FROM libraries l CROSS JOIN LATERAL (
+             SELECT count(*) FILTER (WHERE f.status<>'ok') AS problems,
+                 count(*) FILTER (WHERE f.status='ok') AS notes
+             FROM library_paths p JOIN library_files f ON f.library_path_id=p.id
+             WHERE p.library_id=l.id AND (f.status<>'ok' OR f.last_error IS NOT NULL)) x
+         WHERE l.removed_at IS NULL ORDER BY l.name,l.id",
     )
     .fetch_all(&pool)
     .await?;
@@ -108,7 +115,9 @@ async fn cards(_: Admin, State(pool): State<PgPool>) -> Result<Json<Cards>> {
     )
     .await?;
     let mut libraries = Vec::with_capacity(rows.len());
-    for ((id, name, kind, files, bytes, problems), pictures) in rows.into_iter().zip(pictures) {
+    for ((id, name, kind, files, bytes, problems, notes), pictures) in
+        rows.into_iter().zip(pictures)
+    {
         let last_scan = sqlx::query_as(
             "SELECT started_at,finished_at,outcome,added_count AS added,
                  changed_count AS changed,missing_count AS missing,failed_count AS failed
@@ -126,6 +135,7 @@ async fn cards(_: Admin, State(pool): State<PgPool>) -> Result<Json<Cards>> {
             files,
             bytes,
             problems,
+            notes,
             last_scan,
             pictures,
         });

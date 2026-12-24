@@ -165,7 +165,7 @@ async fn run(
             Ok(())
         });
         let done = stop.clone().cancelled_owned();
-        let load = http::record_load(stop.clone());
+        let load = http::record_load(pool.clone(), stop.clone());
         tasks.spawn(async move {
             load.await;
             Ok(())
