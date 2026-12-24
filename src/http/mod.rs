@@ -1,5 +1,5 @@
 mod admin;
-pub(crate) use admin::sort_reviews;
+pub(crate) use admin::{measure_folders, sort_reviews};
 pub(crate) use client::list_credits;
 mod bulk;
 mod client;

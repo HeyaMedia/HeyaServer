@@ -280,6 +280,11 @@ fn measured() -> std::sync::MutexGuard<'static, Option<Measured>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Measure once at start, so the first answer has the sizes.
+pub(crate) async fn measure_folders() {
+    folders().await;
+}
+
 /// Answers with the kept sizes and measures old ones again in the background.
 /// The first walk of a large data folder takes seconds, so the first answer
 /// after a restart waits only briefly and can have no folders.

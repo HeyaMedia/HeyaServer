@@ -8,6 +8,7 @@ mod folders;
 mod libraries;
 mod metadata;
 pub(crate) use metadata::sort_reviews;
+pub(crate) use system::measure_folders;
 mod operations;
 mod short_songs;
 mod support;

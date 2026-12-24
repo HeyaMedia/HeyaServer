@@ -153,6 +153,7 @@ async fn run(
             .context("bind HTTP listener")?;
         // A process without a worker still needs the stored engine settings.
         jobs::settings::follow(pool);
+        tokio::spawn(http::measure_folders());
         let app = http::router(db::connect_for_pages().await?, web);
         let done = stop.clone().cancelled_owned();
         let load = http::record_load(stop.clone());
