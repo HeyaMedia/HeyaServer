@@ -49,6 +49,8 @@ mod profile;
 mod progress;
 #[path = "service/progressive.rs"]
 mod progressive;
+#[path = "service/provider_pause.rs"]
+mod provider_pause;
 #[path = "service/reading.rs"]
 mod reading;
 #[path = "service/reading_fixtures.rs"]
