@@ -426,6 +426,7 @@ The account must have access to a title that credits the person. Otherwise the a
 | `language` | The language of the biography and titles |
 | `name`, `photo`, `department` | The name, portrait and main line of work |
 | `biography`, `born`, `died`, `birthplace` | Facts from Heya Metadata. Each can be null |
+| `photos` | Paths of every photo of the person, at most 40. `photo` stays the main one |
 | `also_known_as` | Other names |
 | `links` | `kind`, `label` and `url` for IMDb, TMDB, Wikidata and the person's website |
 | `known_for` | Up to 20 titles, best known first, with those outside the libraries |
@@ -437,7 +438,7 @@ The server reads Heya Metadata in the background when the page is opened. The re
 While `state` is `pending`, ask again after a few seconds.
 Saved details are read again after seven days, or one day if `known_for` is empty.
 
-The language is the metadata language of most of the person's titles. A missing biography uses English.
+Send `?language=` with the reader's language, such as `da-DK`. Without it, the language is the metadata language of most of the person's titles. A missing biography uses English.
 A person is sent to the service only if a title is in a library with metadata lookups on.
 
 ### Music by contributor and work

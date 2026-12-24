@@ -26,6 +26,7 @@ use heya_metadata_client::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, types::Json as Stored};
 use uuid::Uuid;
 
@@ -72,6 +73,26 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .id("personPortrait")
                     .tag("Library")
                     .summary("Read a sized portrait of a credited person")
+                    .response_with::<200, Bytes, _>(|r| {
+                        response_header(r, "ETag", "Entity tag for the returned preview.")
+                            .with(|r| media_types(r, &["image/webp"]))
+                            .description("Sized WebP image")
+                    })
+                    .response_with::<304, (), _>(|r| {
+                        response_header(r, "ETag", "Entity tag for the matching preview.")
+                            .description("The preview matches If-None-Match")
+                    })
+                    .response::<404, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/people/{id}/photos/{key}",
+            get_with(photo, |op| {
+                request_header(op, "If-None-Match", "Entity tag from an earlier preview.")
+                    .with(protected)
+                    .id("personPhoto")
+                    .tag("Library")
+                    .summary("Read one of the sized photos of a credited person")
                     .response_with::<200, Bytes, _>(|r| {
                         response_header(r, "ETag", "Entity tag for the returned preview.")
                             .with(|r| media_types(r, &["image/webp"]))
@@ -149,6 +170,8 @@ struct Person {
     language: Option<String>,
     name: String,
     photo: Option<String>,
+    /// Paths of every photo of the person, the provider's best first.
+    photos: Vec<String>,
     /// The work the person is known for, such as `Acting` or `Directing`.
     department: Option<String>,
     biography: Option<String>,
@@ -190,6 +213,9 @@ struct Details {
     also_known_as: Vec<String>,
     links: Vec<External>,
     known_for: Vec<Title>,
+    /// Where the provider keeps the photos. Absent in what was saved before
+    /// photos were read.
+    photos: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -213,7 +239,7 @@ impl Details {
         } else {
             FRESH
         };
-        self.fetched.is_none_or(|read| Utc::now() - read > limit)
+        self.photos.is_none() || self.fetched.is_none_or(|read| Utc::now() - read > limit)
     }
 }
 
@@ -440,6 +466,21 @@ async fn fetch(
             also_known_as: aliases(&record.aliases, &record.title, language),
             links: links(&record.ids, person.and_then(|p| p.homepage.as_deref())),
             known_for: titles(page.links),
+            photos: Some(
+                record
+                    .artwork
+                    .iter()
+                    .filter(|image| image.category == "profile")
+                    .filter_map(|image| {
+                        remote_poster_source(&json!({"source":image.source,"path":image.path}))
+                    })
+                    .fold(Vec::new(), |mut all, source| {
+                        if all.len() < PHOTOS && !all.contains(&source) {
+                            all.push(source);
+                        }
+                        all
+                    }),
+            ),
         },
         photo,
     )))
@@ -575,10 +616,14 @@ async fn person(
     session: Session,
     State(pool): State<PgPool>,
     Path(PersonPath { id }): Path<PersonPath>,
+    Query(query): Query<PersonQuery>,
 ) -> Result<Json<Person>, ApiError> {
     let row = visible(&pool, session.user, id).await?;
     let mut saved = row.details.0;
-    let wanted = language(&pool, session.user, id).await?;
+    // The reader's language, only for a person who may be looked up at all.
+    let wanted = language(&pool, session.user, id)
+        .await?
+        .map(|titles| query.language.filter(|own| tag(own)).unwrap_or(titles));
     let lookup = wanted.as_deref().zip(record_key(&row.external_keys));
     let (state, language, details) = match lookup {
         Some((language, record)) => {
@@ -610,11 +655,22 @@ async fn person(
     };
     let owned = owned(&pool, session.user, &details.known_for).await?;
     let date = |date: &Option<String>| date.as_deref().and_then(|d| d.parse::<NaiveDate>().ok());
+    let photos = details
+        .photos
+        .iter()
+        .flatten()
+        .filter_map(|source| {
+            let portrait = person_portrait(id, source)?;
+            let query = portrait.split_once('?')?.1;
+            Some(format!("/v1/people/{id}/photos/{}?{query}", key(source)))
+        })
+        .collect();
     Ok(Json(Person {
         state,
         language,
         name: row.name,
         photo: row.photo.and_then(|source| person_portrait(id, &source)),
+        photos,
         born: date(&details.born),
         died: date(&details.died),
         known_for: details
@@ -704,6 +760,58 @@ async fn picture(
         .photo
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
     portrait(id, &source, query, &headers).await
+}
+
+/// The most photos of one person.
+const PHOTOS: usize = 40;
+
+#[derive(Deserialize, JsonSchema)]
+struct PersonQuery {
+    /// The reader's language, such as `da-DK`. A missing biography uses
+    /// English. Without it, the language of the person's titles.
+    language: Option<String>,
+}
+
+/// A language with an optional region.
+fn tag(language: &str) -> bool {
+    let mut parts = language.split('-');
+    let word = |part: &str, length: std::ops::RangeInclusive<usize>| {
+        length.contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphabetic())
+    };
+    parts.next().is_some_and(|part| word(part, 2..=3))
+        && parts.next().is_none_or(|part| word(part, 2..=2))
+        && parts.next().is_none()
+}
+
+/// The name of one photo in its address.
+fn key(source: &str) -> String {
+    hex::encode(&Sha256::digest(source)[..8])
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PhotoPath {
+    id: Uuid,
+    key: String,
+}
+
+/// Only a saved photo of the person is here, so the request never chooses what
+/// the server downloads.
+async fn photo(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(path): Path<PhotoPath>,
+    Query(query): Query<PictureQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let row = visible(&pool, session.user, path.id).await?;
+    let source = row
+        .details
+        .0
+        .into_values()
+        .flat_map(|details| details.photos.unwrap_or_default())
+        .find(|source| key(source) == path.key)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    portrait(path.id, &source, query, &headers).await
 }
 
 #[derive(Deserialize, JsonSchema)]
