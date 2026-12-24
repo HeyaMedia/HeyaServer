@@ -475,6 +475,12 @@ A refresh or rescan keeps the edit. Every change updates the item revision and w
 | `POST /v1/admin/metadata/{id}/artwork/{slot}/upload` | Upload a picture as the request body |
 | `DELETE /v1/admin/metadata/{id}/artwork/{slot}` | Remove the chosen or uploaded picture |
 
+The editor walks a library with `GET /v1/admin/libraries/{id}/metadata/tree`:
+the top without `parent`, then the items below one, a page at a time. Seasons,
+episodes and songs come by their numbers, specials last, and albums by year and
+title. `GET /v1/admin/metadata/{id}/path` names an item and the items above it,
+and gives its row as the tree shows it.
+
 Save fields with a body like this example:
 
 ```json

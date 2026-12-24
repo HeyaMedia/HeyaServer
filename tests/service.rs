@@ -39,6 +39,8 @@ mod listen;
 mod markers;
 #[path = "service/match_undo.rs"]
 mod match_undo;
+#[path = "service/metadata_tree.rs"]
+mod metadata_tree;
 #[path = "service/missing_films.rs"]
 mod missing_films;
 #[path = "service/music_people.rs"]

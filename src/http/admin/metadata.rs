@@ -10,6 +10,7 @@ mod numbering;
 mod review;
 mod settles;
 mod sure;
+mod tree;
 mod undo;
 mod waiting;
 
@@ -30,6 +31,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(files::routes())
         .merge(numbering::routes())
         .merge(review::routes())
+        .merge(tree::routes())
         .merge(undo::routes())
         .api_route(
             "/v1/admin/subtitles/account",
