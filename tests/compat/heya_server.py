@@ -34,7 +34,8 @@ def main():
         raise SystemExit(__doc__)
     program, samples = (pathlib.Path(p).resolve(strict=True) for p in sys.argv[1:3])
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    user, password = "tester", secrets.token_urlsafe(18)
+    user = "tester"
+    password = os.environ.get("HEYA_TEST_PASSWORD") or secrets.token_urlsafe(18)
     box = docker("run", "-d", "--rm", "--memory", "512m", "--label", "heya.compat=heya",
                  "-e", "POSTGRES_USER=heya", "-e", "POSTGRES_PASSWORD=heya", "-p", "127.0.0.1::5432",
                  "--tmpfs", "/var/lib/postgresql", "pgvector/pgvector:pg18-trixie").strip()

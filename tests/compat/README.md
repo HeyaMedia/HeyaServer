@@ -13,6 +13,8 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_lists.py` | Checks lists, titles and pictures, and that they stay hidden without a right to the library |
 | `check_marks.py` | Checks watched marks, saved titles, reports of players and the answer before playing |
 | `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |
+| `check_subtitles.py` | Checks the subtitle files beside a film |
+| `record.py` | Runs a separate Heya server for a client in the home network and records it |
 | `proxy.py` | Records what a client asks. It replaces passwords, tokens, names and addresses |
 
 ## Compare Heya with Jellyfin
@@ -28,6 +30,11 @@ Run each `check_*.py` in the same way.
 The walk changes the watched state of one episode. Do not run it against a server that people use.
 
 ## Record a client
+
+To try a client on invented films, run `python3 record.py ../../../target/debug/heya /tmp/samples /tmp/client.jsonl`.
+It prints the address and the password. Control-C ends it and removes the server.
+
+To record a server that runs already:
 
 1. Start the proxy: `python3 proxy.py http://127.0.0.1:8096 --listen 0.0.0.0:8097 --out infuse.jsonl`
 2. Add the server in the client with the address of this computer and port 8097.
