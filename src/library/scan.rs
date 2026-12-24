@@ -552,18 +552,24 @@ impl Progressive<'_> {
         companions: &companions::Index<'_>,
         root: Option<&Arc<inventory::BootstrapRoot>>,
     ) -> Result<()> {
+        // The storage is asked after the last look at it whose result is written
+        // here, and before the library is locked.
+        let confirmed = if let Some(root) = root {
+            volume::answered(root.clone().confirm()).await??;
+            Some(&root.identity)
+        } else if let Some((volume, identity)) = &self.local_root {
+            confirm_local(volume, identity).await?;
+            Some(identity)
+        } else {
+            None
+        };
         let mut tx = conn.begin().await?;
         lock_library(&mut tx, library.id).await?;
         write_changes(&mut tx, library.id, self.path_id, changes).await?;
         write_companions(&mut tx, library, self.path_id, changes, companions).await?;
         add_counts(&mut tx, self.run_id, changes.len(), 0, 0).await?;
         deferred::schedule(self.pool, &mut tx, library.id).await?;
-        if let Some(root) = root {
-            volume::answered(root.clone().confirm()).await??;
-            inventory::save_root_identity(&mut tx, library.id, self.path_id, &root.identity)
-                .await?;
-        } else if let Some((volume, identity)) = &self.local_root {
-            confirm_local(volume, identity).await?;
+        if let Some(identity) = confirmed {
             inventory::save_root_identity(&mut tx, library.id, self.path_id, identity).await?;
         }
         ensure!(!self.cancelled.is_cancelled(), "library scan cancelled");
@@ -734,6 +740,10 @@ async fn scan_path(
         .unwrap_or_default();
     report.unopenable_names += unopenable;
     let plan = plan(library, args, &snapshot, previous, &published, report);
+    // After the listing that is written, and before the library is locked.
+    if let Some(identity) = &identity {
+        confirm_local(volume, identity).await?;
+    }
     let mut tx = conn.begin().await?;
     lock_library(&mut tx, library.id).await?;
     apply(&mut tx, pool, library, root.id, &plan, run.local).await?;
@@ -759,12 +769,11 @@ async fn scan_path(
         0,
     )
     .await?;
-    if let Some(identity) = &identity {
-        confirm_local(volume, identity).await?;
-        // An allowed empty folder keeps the saved identity, so the real one can return.
-        if !args.allow_empty || !snapshot.files.is_empty() {
-            inventory::save_root_identity(&mut tx, library.id, root.id, identity).await?;
-        }
+    // An allowed empty folder keeps the saved identity, so the real one can return.
+    if let Some(identity) = &identity
+        && (!args.allow_empty || !snapshot.files.is_empty())
+    {
+        inventory::save_root_identity(&mut tx, library.id, root.id, identity).await?;
     }
     ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
     tx.commit().await?;
@@ -793,7 +802,7 @@ fn collided(error: &anyhow::Error) -> bool {
 
 pub(super) async fn lock_library(conn: &mut PgConnection, id: Uuid) -> Result<()> {
     let _: Uuid = sqlx::query_scalar(
-        "SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR UPDATE",
+        "SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(id)
     .fetch_one(conn)
@@ -1435,6 +1444,99 @@ impl Report {
         self.pending_probes = pending as usize;
         self.processing_failed = failed as usize;
         self.processing_pending = queued as usize;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_root_replaced_after_the_listing_writes_nothing() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("scan_root_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let scratch = tempfile::tempdir()?;
+        let base = scratch.path().canonicalize()?;
+        let (root_path, aside) = (base.join("Films"), base.join("Aside"));
+        fs::create_dir(&root_path)?;
+        let library = Library {
+            id: Uuid::now_v7(),
+            name: "Synthetic root".into(),
+            kind: crate::library::Kind::Movies,
+        };
+        let path_id = Uuid::now_v7();
+        sqlx::query("INSERT INTO libraries (id,name,kind) VALUES($1,$2,$3)")
+            .bind(library.id)
+            .bind(&library.name)
+            .bind(library.kind)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("INSERT INTO library_paths (id,library_id,path) VALUES($1,$2,$3)")
+            .bind(path_id)
+            .bind(library.id)
+            .bind(root_path.to_str().unwrap())
+            .execute(&mut *conn)
+            .await?;
+        let run_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO task_runs(library_id,task,queued_at,manual)
+             VALUES($1,'library_scan',now(),true) RETURNING id",
+        )
+        .bind(library.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let volume = Volume::fixture(&root_path);
+        let identity = volume.identity().await?.stable;
+        inventory::save_root_identity(&mut conn, library.id, path_id, &identity).await?;
+
+        // What a listing of the root showed, before the root was replaced.
+        let files = [inventory::File {
+            path: "Film (2000).mkv".into(),
+            class: "primary",
+            asset: None,
+            size_bytes: 1,
+            modified_ns: 1,
+            stamp: "stamp".into(),
+            object_key: None,
+        }];
+        let companions = companions::Index::default();
+        let cancelled = CancellationToken::new();
+        let prior = HashMap::new();
+        let mut progressive = Progressive {
+            pool: &pool,
+            cancelled: &cancelled,
+            path_id,
+            run_id,
+            prior: &prior,
+            ready: HashMap::new(),
+            stamps: HashSet::new(),
+            objects: HashSet::new(),
+            published: HashSet::new(),
+            local_root: Some((volume, identity)),
+        };
+        let written = "SELECT count(*) FROM library_files";
+        fs::rename(&root_path, &aside)?;
+        fs::create_dir(&root_path)?;
+        let refused = progressive
+            .write(&mut conn, &library, &files, &companions, None)
+            .await;
+        assert!(refused.is_err());
+        let count: i64 = sqlx::query_scalar(written).fetch_one(&mut *conn).await?;
+        assert_eq!(count, 0);
+
+        // The same write goes through once the listed root is back.
+        fs::remove_dir(&root_path)?;
+        fs::rename(&aside, &root_path)?;
+        progressive
+            .write(&mut conn, &library, &files, &companions, None)
+            .await?;
+        let count: i64 = sqlx::query_scalar(written).fetch_one(&mut *conn).await?;
+        assert_eq!(count, 1);
         Ok(())
     }
 }

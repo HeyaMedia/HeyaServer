@@ -393,6 +393,9 @@ async fn publish(
         .chain(plan.changes.iter().map(|change| change.id))
         .collect();
     let changes = !plan.changes.is_empty() || !plan.retire.is_empty() || !plan.detach.is_empty();
+    // After the last look at the storage whose result is written, and before
+    // the library is locked.
+    volume::answered(view.clone().confirm()).await??;
     let mut tx = conn.begin().await?;
     // A folder where nothing changed takes no lock and queues nothing.
     if changes {
@@ -427,7 +430,6 @@ async fn publish(
         .execute(&mut *tx)
         .await?;
     }
-    volume::answered(view.clone().confirm()).await??;
     if changes || name.is_none() {
         inventory::save_root_identity(&mut tx, folder.library.id, folder.path_id, &view.identity)
             .await?;
@@ -544,19 +546,30 @@ pub(super) async fn settle_missing(
     if gone.is_empty() {
         return Ok(());
     }
+    // Nothing is marked unless the root answers as the saved one after the
+    // looks that did not find the files.
+    let identity = match allow_empty {
+        true => None,
+        false => Some(root_identity(volume).await?),
+    };
     let mut tx = conn.begin().await?;
     mark(&mut tx, library.id, root.id, &gone).await?;
     add_counts(&mut tx, run.id, 0, 0, gone.len()).await?;
-    if !allow_empty {
-        same_root(&mut tx, root.id, volume).await?;
+    if let Some(identity) = identity {
+        inventory::check_root_identity(&mut tx, root.id, &identity).await?;
     }
     tx.commit().await?;
     report.missing += gone.len();
     Ok(())
 }
 
+/// Asks the storage, so never call it inside a transaction that holds a lock.
+async fn root_identity(volume: &Volume) -> Result<String> {
+    Ok(volume::answered(volume.identity()).await??.stable)
+}
+
 async fn same_root(conn: &mut PgConnection, path_id: Uuid, volume: &Volume) -> Result<()> {
-    let identity = volume::answered(volume.identity()).await??.stable;
+    let identity = root_identity(volume).await?;
     inventory::check_root_identity(conn, path_id, &identity).await
 }
 
@@ -764,6 +777,8 @@ pub(crate) async fn confirm(
                 found.push(id);
             }
         }
+        // After the looks above, and before the library is locked.
+        let identity = root_identity(&volume).await?;
         let mut tx = conn.begin().await?;
         sqlx::query("DELETE FROM scan_missing WHERE file_id=ANY($1)")
             .bind(&found)
@@ -772,7 +787,7 @@ pub(crate) async fn confirm(
         if !gone.is_empty() {
             mark(&mut tx, library_id, root.id, &gone).await?;
         }
-        same_root(&mut tx, root.id, &volume).await?;
+        inventory::check_root_identity(&mut tx, root.id, &identity).await?;
         tx.commit().await?;
         result.marked += gone.len();
         result.found += found.len();

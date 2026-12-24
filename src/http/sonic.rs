@@ -162,7 +162,7 @@ async fn start(
 ) -> Result<(StatusCode, Json<SonicBatch>), ApiError> {
     let mut tx = pool.begin().await?;
     let music: bool = sqlx::query_scalar(
-        "SELECT kind = 'music' FROM libraries WHERE id = $1 AND removed_at IS NULL FOR UPDATE",
+        "SELECT kind = 'music' FROM libraries WHERE id = $1 AND removed_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(id)
     .fetch_one(&mut *tx)

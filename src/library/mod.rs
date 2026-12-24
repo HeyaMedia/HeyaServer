@@ -93,7 +93,9 @@ pub(crate) struct Library {
 }
 
 pub(crate) async fn lock_live(conn: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR UPDATE")
+    // Writers of the library exclude each other and those who read it FOR
+    // SHARE, but not rows that refer to it. Only removal needs more.
+    sqlx::query("SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR NO KEY UPDATE")
         .bind(id)
         .fetch_one(conn)
         .await?;
