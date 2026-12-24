@@ -621,7 +621,7 @@ pub(super) async fn stream_facets(
     let flags = matches!(field, FacetField::Hdr | FacetField::AudioCodec);
     let mut sql = QueryBuilder::new("WITH ");
     if flags {
-        media_flags(&mut sql, libs);
+        media_flags(&mut sql, libs, false);
         sql.push(", ");
     }
     title_files(&mut sql, libs, kinds, &f.copies);

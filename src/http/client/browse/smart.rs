@@ -547,7 +547,7 @@ impl SmartRules {
             sql.push("WITH ");
         }
         if filters.iter().flatten().any(LibraryFilters::needs_flags) {
-            media_flags(&mut sql, libs);
+            media_flags(&mut sql, libs, false);
             sql.push(", ");
         }
         let streams: Vec<String> = (0..filters.len()).map(|i| format!("streams_{i}")).collect();

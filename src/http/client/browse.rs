@@ -1669,6 +1669,17 @@ async fn facet_page(
     })
 }
 
+/// The catalog kinds behind the kinds of a browse request.
+fn entity_kinds(kinds: &[&str]) -> Vec<String> {
+    kinds
+        .iter()
+        .map(|kind| match *kind {
+            "tv" | "anime" => "series".to_owned(),
+            kind => kind.to_owned(),
+        })
+        .collect()
+}
+
 /// The genre facet from `genre_counts`: id, label and count of each.
 fn kept_genres(
     sql: &mut QueryBuilder<Postgres>,
@@ -1676,20 +1687,13 @@ fn kept_genres(
     kinds: &[&str],
     copies: &copies::Copies,
 ) {
-    let entity_kinds: Vec<String> = kinds
-        .iter()
-        .map(|kind| match *kind {
-            "tv" | "anime" => "series".to_owned(),
-            kind => kind.to_owned(),
-        })
-        .collect();
     sql.push(
         "SELECT id,id AS label,sum(n)::bigint AS count FROM (
             SELECT genre AS id,items AS n FROM genre_counts WHERE library_id=ANY(",
     )
     .push_bind(libs.to_vec())
     .push(") AND kind=ANY(")
-    .push_bind(entity_kinds)
+    .push_bind(entity_kinds(kinds))
     .push(")");
     // Copies of one title count once: take off all but one of each.
     let (mut ids, mut shown) = copies.pairs();
@@ -1744,7 +1748,7 @@ macro_rules! container_bitrate {
 // flag. Resolve those once, then use membership for both counts and filtering.
 // Only the title key can sit on a stream of another kind, so titles come from
 // the audio streams.
-fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid]) {
+fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], atmos_only: bool) {
     sql.push(
         "media_evidence AS MATERIALIZED (
             SELECT file_id,
@@ -1768,14 +1772,22 @@ fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid]) {
                 ) THEN ARRAY[e.id,e.parent_id]
                 ELSE ARRAY[e.id] END) AS entity_id
             FROM media_evidence h
-            JOIN library_files f ON f.id=h.file_id AND f.status='ok'
-            JOIN entity_files m ON m.file_id=f.id
-            JOIN entities e ON e.id=m.entity_id AND e.available
-            LEFT JOIN entities p ON p.id=e.parent_id AND p.kind='season'
-            WHERE f.library_id=ANY(",
+            -- One file at a time: the planner expected many and read every link.
+            CROSS JOIN LATERAL (SELECT m.entity_id FROM library_files f
+                JOIN entity_files m ON m.file_id=f.id
+                WHERE f.id=h.file_id AND f.status='ok' AND f.library_id=ANY(",
     )
     .push_bind(libs)
-    .push("))");
+    .push(
+        ") OFFSET 0) m
+            JOIN entities e ON e.id=m.entity_id AND e.available
+            LEFT JOIN entities p ON p.id=e.parent_id AND p.kind='season'",
+    )
+    .push(if atmos_only {
+        " WHERE h.flag='atmos')"
+    } else {
+        ")"
+    });
 }
 
 const UNWATCHED: &str = "h.state IS NULL AND b.kind IN ('movie','series','season','episode','book','audiobook','track')";
@@ -1980,7 +1992,12 @@ async fn library_options(
     let mut sql = QueryBuilder::new("");
     start_history(&mut sql, user, libs, kinds);
     sql.push(", ");
-    media_flags(&mut sql, libs);
+    // Songs, albums and artists have no credits, picture, studio or network.
+    let music = kinds
+        .iter()
+        .all(|kind| matches!(*kind, "track" | "album" | "artist"));
+    // Only songs hold files in music, and Atmos is all they can have of these.
+    media_flags(&mut sql, libs, music);
     // Each question has a query of its own. A count starts from the few items
     // that can match, and whether there is any item stops at the first.
     sql.push(
@@ -1993,17 +2010,27 @@ async fn library_options(
         scope(&mut sql, libs, &[*kind], copies);
         sql.push(")");
     }
-    sql.push(") k) SELECT coalesce(kinds.found,'{}') kinds, ARRAY[");
-    // Songs, albums and artists have no credits, picture, studio or network.
-    let music = kinds
-        .iter()
-        .all(|kind| matches!(*kind, "track" | "album" | "artist"));
+    // Asked once, for the filters and for the sorts. Start from the rated
+    // titles: asked of each title, a library without any rating compared every
+    // song with every rating.
+    sql.push(") k), has_rating AS (SELECT EXISTS(SELECT FROM (")
+        .push(crate::metadata::RATED_IDS)
+        .push(") rated CROSS JOIN LATERAL (SELECT FROM entities b");
+    scope(&mut sql, libs, kinds, copies);
+    sql.push(
+        " AND b.id=rated.entity_id OFFSET 0) b) AS found)
+        SELECT coalesce(kinds.found,'{}') kinds, ARRAY[",
+    );
     for (at, (id, condition)) in QUICK_FILTERS.iter().enumerate() {
         if at > 0 {
             sql.push(",");
         }
         let from = match *id {
-            "unwatched" | "uhd" | "hdr" if music => {
+            "unwatched" | "uhd" | "hdr" | "dolby_vision" | "hdr10_plus" if music => {
+                sql.push("0::bigint");
+                continue;
+            }
+            "atmos" if music && !kinds.contains(&"track") => {
                 sql.push("0::bigint");
                 continue;
             }
@@ -2029,14 +2056,7 @@ async fn library_options(
     sql.push("]::bigint[] counts, array_remove(ARRAY[");
     let any = |sql: &mut QueryBuilder<Postgres>, id: &'static str, from: &str, condition: &str| {
         if condition == HAS_CONTENT_RATING {
-            // Start from the rated titles. Asked of each title, a library
-            // without any rating compared every song with every rating.
-            sql.push("CASE WHEN EXISTS(SELECT FROM (")
-                .push(crate::metadata::RATED_IDS)
-                .push(") rated CROSS JOIN LATERAL (SELECT FROM ")
-                .push(from);
-            scope(sql, libs, kinds, copies);
-            sql.push(" AND b.id=rated.entity_id OFFSET 0) b");
+            sql.push("CASE WHEN (SELECT found FROM has_rating");
         } else {
             sql.push("CASE WHEN EXISTS(SELECT FROM ").push(from);
             scope(sql, libs, kinds, copies);
@@ -2105,7 +2125,16 @@ async fn library_options(
         }
     }
     sql.push("CASE WHEN kinds.found IS NOT NULL THEN 'random' END],NULL) sorts, ");
-    if music {
+    let kept = !copies.age_limited() && kinds.contains(&"tv") == kinds.contains(&"anime");
+    if kept {
+        sql.push("ARRAY(SELECT genre FROM genre_counts WHERE library_id=ANY(")
+            .push_bind(libs.to_vec())
+            .push(") AND kind=ANY(")
+            .push_bind(entity_kinds(kinds))
+            .push(
+                ") GROUP BY genre HAVING sum(items)>0 ORDER BY genre LIMIT 100) genres FROM kinds",
+            );
+    } else if music {
         // Music shares few genres. Step from one name to the next in the index,
         // instead of reading the genres of every song or album.
         let step = |sql: &mut QueryBuilder<Postgres>, after: &str| {
@@ -2566,7 +2595,7 @@ impl Page {
             Some("dolby_vision" | "hdr10_plus" | "atmos")
         ) || combined.needs_flags()
         {
-            media_flags(&mut sql, libs);
+            media_flags(&mut sql, libs, false);
             sql.push(", ");
         }
         if combined.needs_streams() {
