@@ -284,7 +284,6 @@ fn instead<'a>(
 }
 
 async fn doubted(pool: &PgPool) -> sqlx::Result<HashSet<Uuid>> {
-    let mut tx = hashed(pool).await?;
     let found: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT a.parent_id FROM library_files_details d
          JOIN entity_files x ON x.file_id=d.file_id
@@ -295,9 +294,8 @@ async fn doubted(pool: &PgPool) -> sqlx::Result<HashSet<Uuid>> {
          WHERE d.key='probe_music_tag_musicbrainz_albumartistid' AND lower(d.value)<>lower(b.value)",
     )
     .bind(PROVIDER_ORDINAL)
-    .fetch_all(&mut *tx)
+    .fetch_all(pool)
     .await?;
-    tx.commit().await?;
     Ok(found.into_iter().collect())
 }
 
