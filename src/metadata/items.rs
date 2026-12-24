@@ -839,6 +839,8 @@ pub(super) async fn submit(
     let started = std::time::Instant::now();
     let (stop, full, submitted, finished) = (&stop, &full, &submitted, &finished);
     let run = |jobs: Vec<Job>, parents: bool| async move {
+        let placeless = std::sync::Mutex::new(Vec::new());
+        let deferred = &placeless;
         let runs = work::families(pool, jobs, |job| job.id)
             .await?
             .into_iter()
@@ -853,8 +855,15 @@ pub(super) async fn submit(
                         if job.match_state == "queued" && (late || full.load(Ordering::Relaxed)) {
                             continue;
                         }
+                        let id = job.id;
                         let step =
                             Box::pin(submit_one(pool, client, &mut cache, lists, job)).await?;
+                        if step.needs_place {
+                            deferred
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(id);
+                        }
                         full.fetch_or(step.full, Ordering::Relaxed);
                         submitted.fetch_add(step.submitted, Ordering::Relaxed);
                         finished.fetch_add(step.finished, Ordering::Relaxed);
@@ -864,7 +873,15 @@ pub(super) async fn submit(
                 }
             })
             .collect();
-        work::run_groups(runs, LOOKUPS).await
+        let done = work::run_groups(runs, LOOKUPS).await;
+        let placeless = std::mem::take(
+            &mut *placeless
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        // Before the next batch is read, or it would hold these again.
+        wait_for_places(pool, &placeless).await?;
+        done
     };
     // Both ask the same service. Artists and albums only go on beside the
     // songs when these run low, since settled albums are what feeds them.
@@ -949,6 +966,34 @@ struct Step {
     finished: usize,
     stop: bool,
     full: bool,
+    needs_place: bool,
+}
+
+/// A store answers about two items a second. Thousands that all came back
+/// every few minutes would take the turns of those that need no store, so each
+/// one waits for those before it.
+async fn wait_for_places(pool: &PgPool, items: &[Uuid]) -> sqlx::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH items AS (
+             SELECT m.entity_id,m.kind,row_number() OVER (PARTITION BY m.kind ORDER BY u.n) AS place
+             FROM unnest($1::uuid[]) WITH ORDINALITY u(id,n)
+             JOIN entity_metadata m ON m.entity_id=u.id AND m.match_state='queued'),
+         ahead AS (
+             SELECT k.kind,(SELECT count(*) FROM entity_metadata w
+                 WHERE w.match_state='queued' AND w.kind=k.kind AND w.next_retry_at>now()) AS waiting
+             FROM (SELECT DISTINCT kind FROM items) k)
+         UPDATE entity_metadata m SET next_retry_at=now()+greatest(interval '5 minutes',
+             least(interval '6 hours',interval '0.5 seconds'*(a.waiting+i.place-1)))
+         FROM items i JOIN ahead a USING(kind)
+         WHERE m.entity_id=i.entity_id AND m.match_state='queued'",
+    )
+    .bind(items)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn submit_one(
@@ -1081,18 +1126,7 @@ async fn submit_one(
     // The item needs a provider and the queue is full. That is not an attempt.
     // Look at others meanwhile.
     if matches!(&submission, Err(Error::Service { code, .. }) if code == "needs_place") {
-        // A store answers about two items a second. Thousands that all
-        // came back every few minutes would take the turns of those that need
-        // no store, so each one waits for those before it.
-        sqlx::query(
-            "UPDATE entity_metadata m SET next_retry_at=now()+greatest(interval '5 minutes',
-               least(interval '6 hours',interval '0.5 seconds'*(SELECT count(*) FROM entity_metadata w
-                 WHERE w.match_state='queued' AND w.kind=m.kind AND w.next_retry_at>now())))
-             WHERE entity_id=$1 AND match_state='queued'",
-        )
-        .bind(job.id)
-        .execute(pool)
-        .await?;
+        step.needs_place = true;
         return Ok(step);
     }
     // A refusal is not an attempt either. The item stays as it is.

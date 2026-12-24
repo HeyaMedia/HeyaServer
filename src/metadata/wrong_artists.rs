@@ -413,7 +413,7 @@ async fn credited_albums(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<V
          WHERE l.kind='music'{narrow}
          ORDER BY e.id,a.id"
     );
-    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(PROVIDER_ORDINAL);
+    let query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(PROVIDER_ORDINAL);
     if let Some(only) = only {
         return query.bind(only).fetch_all(pool).await;
     }
