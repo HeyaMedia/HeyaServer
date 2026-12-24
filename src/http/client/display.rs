@@ -1233,6 +1233,7 @@ struct StreamRow {
     language: Option<String>,
     title: Option<String>,
     hdr: bool,
+    stream_index: i32,
 }
 
 /// What a card shows of these files, in the shape of a probe.
@@ -1243,14 +1244,38 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
     }
     let rows: Vec<StreamRow> = sqlx::query_as(
         "SELECT s.file_id,f.duration_ms::bigint AS duration_ms,s.kind,s.codec,s.width,s.height,
-                s.channels,s.language,s.title,s.hdr
+                s.channels,s.language,s.title,s.hdr,s.stream_index
          FROM file_streams s JOIN library_files f ON f.id=s.file_id
          WHERE s.file_id=ANY($1) AND s.source='embedded' ORDER BY s.file_id,s.stream_index",
     )
     .bind(files)
     .fetch_all(pool)
     .await?;
+    // Dolby Vision, HDR10+ and Atmos are not columns of a stream. Few files
+    // have one of them. The names of the streams are in the rows above.
+    let flags: Vec<(Uuid, i32, String)> = sqlx::query_as(
+        "SELECT file_id,ordinal::int,key FROM library_files_details
+         WHERE file_id=ANY($1) AND (key='probe_stream_dv_profile'
+             OR (key='probe_stream_codec_tag_string' AND value IN ('dvh1','dvhe'))
+             OR (key='probe_stream_hdr10plus' AND value='true')
+             OR (key='probe_stream_profile' AND value ILIKE '%atmos%'))",
+    )
+    .bind(files)
+    .fetch_all(pool)
+    .await?;
+    let flagged = |file: Uuid, stream: i32, wanted: &[&str]| {
+        flags.iter().any(|(id, ordinal, key)| {
+            *id == file && *ordinal == stream && wanted.contains(&key.as_str())
+        })
+    };
     for row in rows {
+        let dolby = flagged(
+            row.file_id,
+            row.stream_index,
+            &["probe_stream_dv_profile", "probe_stream_codec_tag_string"],
+        );
+        let plus = flagged(row.file_id, row.stream_index, &["probe_stream_hdr10plus"]);
+        let atmos = flagged(row.file_id, row.stream_index, &["probe_stream_profile"]);
         let cover = row.kind == "video"
             && matches!(
                 row.codec.as_deref(),
@@ -1259,6 +1284,9 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
         let card = cards.entry(row.file_id).or_default();
         card.0 = row.duration_ms;
         card.1.push(json!({
+            "codec_tag_string": dolby.then_some("dvh1"),
+            "side_data_list": plus.then_some([json!({"side_data_type": "HDR10+"})]),
+            "profile": atmos.then_some("Atmos"),
             "codec_type": row.kind, "codec_name": row.codec, "width": row.width,
             "height": row.height, "channels": row.channels, "hdr": row.hdr,
             "tags": {"language": row.language, "title": row.title},
