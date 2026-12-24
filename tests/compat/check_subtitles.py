@@ -57,6 +57,13 @@ expect("no row of the database", "Stored" in beside, False)
 status, data, headers = ask(own)
 expect("as it is", (status, data, headers["Content-Type"]), (200, real, "application/x-subrip; charset=utf-8"))
 expect("not kept", (headers["Cache-Control"], headers["Referrer-Policy"]), ("private, no-store", "no-referrer"))
+inner = info("vtt")[1][1:]
+expect("for an app that cannot look inside", {t["DeliveryMethod"] for t in inner}, {"External"})
+for track, line in zip(inner, (b"Line 6", b"Styled 6")):
+    status, data, headers = ask(track["DeliveryUrl"])
+    expect(f"{line.decode()} from inside", (status, data[:6], line in data, headers["Content-Type"]),
+           (200, b"WEBVTT", True, "text/vtt; charset=utf-8"))
+    expect("not as it is", ask(track["DeliveryUrl"].replace(".vtt", ".srt"))[0], 501)
 vtt = info("vtt", "ass")[1][0]["DeliveryUrl"]
 status, data, headers = ask(vtt)
 expect("as WebVTT", (status, data[:6], b"Line 6" in data, headers["Content-Type"]),
@@ -64,7 +71,7 @@ expect("as WebVTT", (status, data[:6], b"Line 6" in data, headers["Content-Type"
 expect("keeps its own format", info("srt")[1][0]["DeliveryUrl"], own)
 base = f"/Videos/{item}/{source['Id']}/Subtitles"
 for what, path, wanted in (("without a start", f"{base}/0/Stream.srt", 200), ("from later on", f"{base}/0/500/Stream.srt", 501),
-                           ("a format that it is not", f"{base}/0/0/Stream.ass", 501), ("a track inside", f"{base}/{inside[0]['Index']}/0/Stream.vtt", 501),
+                           ("a format that it is not", f"{base}/0/0/Stream.ass", 501), ("a track inside", f"{base}/{inside[0]['Index']}/0/Stream.vtt", 200),
                            ("the picture", f"{base}/{len(tracks) + 40}/0/Stream.vtt", 404), ("no number", f"{base}/x/0/Stream.vtt", 400)):
     expect(what, ask(path)[0], wanted)
 expect("wrong ID", ask(own.replace(source["Id"], "0" * 32))[0], 401)
@@ -101,8 +108,10 @@ status, data, _ = ask(play(subtitle_track=track)["playback"]["subtitle_url"])
 expect("Heya's own player", (status, data[:6], b"Line 6" in data), (200, b"WEBVTT", True))
 
 sql(BOX, "UPDATE accounts SET is_admin=false,max_video_height=144")
+expect("above the limits, for the stream that Heya makes", (ask(own)[0], ask(own, token)[0]), (200, 200))
+sql(BOX, "UPDATE accounts SET may_convert_video=false")
 expect("above the limits", (ask(own)[0], ask(own, token)[0]), (404, 404))
-sql(BOX, "UPDATE accounts SET max_video_height=NULL")
+sql(BOX, "UPDATE accounts SET max_video_height=NULL,may_convert_video=true")
 sql(BOX, "DELETE FROM library_access")
 expect("without the library", (ask(own)[0], ask(own, token)[0]), (404, 404))
 print(f"failed: {len(failed)}")

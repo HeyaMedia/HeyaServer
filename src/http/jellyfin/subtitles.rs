@@ -1,5 +1,6 @@
-//! The subtitle files beside a film or an episode, and those that Heya
-//! downloaded for it. Players read the tracks inside a file themselves.
+//! The subtitles of a film or an episode: the files beside it, those that Heya
+//! downloaded for it, and the text tracks inside it for an app that does not
+//! read them itself, such as one that gets a converted stream.
 
 use axum::{
     extract::State,
@@ -27,8 +28,9 @@ fn own_format(codec: Option<&str>) -> Option<&'static str> {
     })
 }
 
-/// The formats that an app reads from an address of their own.
-fn accepted(profile: &Value) -> Vec<String> {
+/// The formats that an app reads in this way: `external` from an address of
+/// their own, `embed` from inside the file.
+fn accepted(profile: &Value, way: &str) -> Vec<String> {
     let field = |value: &Value, name: &str| {
         let (_, found) = value
             .as_object()?
@@ -45,7 +47,7 @@ fn accepted(profile: &Value) -> Vec<String> {
     };
     profiles
         .iter()
-        .filter(|one| text(one, "Method").as_deref() == Some("external"))
+        .filter(|one| text(one, "Method").as_deref() == Some(way))
         .filter_map(|one| text(one, "Format"))
         .collect()
 }
@@ -61,20 +63,42 @@ fn format_for(own: &'static str, accepted: &[String]) -> &'static str {
     if takes { own } else { "vtt" }
 }
 
+/// Whether the app shows a text track from inside a file that it plays itself.
+/// One that says nothing about subtitles does.
+fn reads_inside(own: Option<&str>, inside: &[String], outside: &[String]) -> bool {
+    let names: &[&str] = match own {
+        Some("srt") => &["srt", "subrip"],
+        Some("ass") => &["ass", "ssa"],
+        Some("vtt") => &["vtt", "webvtt"],
+        _ => &["mov_text", "text"],
+    };
+    let vtt = outside.iter().any(|name| name == "vtt" || name == "webvtt");
+    inside.iter().any(|name| names.contains(&name.as_str())) || !vtt
+}
+
 /// Tell the app where each subtitle is. The ID of the file in the address is
 /// signed, so the token does not have to be there.
 pub(super) fn place(title: uuid::Uuid, source: &mut MediaSource, profile: &Value) {
-    let accepted = accepted(profile);
+    let (outside, inside) = (accepted(profile, "external"), accepted(profile, "embed"));
     let (title, file) = (id(title), source.id.clone());
+    let converted = source.transcoding_url.is_some();
     for stream in source.subtitles() {
-        if stream.stored.is_none() {
+        let own = own_format(stream.codec.as_deref());
+        let format = if stream.stored.is_some() {
+            let Some(own) = own else {
+                continue;
+            };
+            format_for(own, &outside)
+        } else if !stream.is_text_subtitle_stream {
+            // Heya draws it into the picture when the app asks for it.
+            stream.delivery_method = Some(if converted { "Encode" } else { "Embed" });
+            continue;
+        } else if !converted && reads_inside(own, &inside, &outside) {
             stream.delivery_method = Some("Embed");
             continue;
-        }
-        let Some(own) = own_format(stream.codec.as_deref()) else {
-            continue;
+        } else {
+            "vtt"
         };
-        let format = format_for(own, &accepted);
         stream.delivery_method = Some("External");
         stream.is_external_url = Some(false);
         stream.delivery_url = Some(format!(
@@ -115,16 +139,21 @@ pub(super) async fn read(
         .subtitles()
         .find(|stream| stream.index == index)
         .ok_or(Refusal::Missing)?;
+    let vtt = wanted == "vtt";
     let own = own_format(stream.codec.as_deref());
-    let Some(stored) = stream
-        .stored
-        .filter(|_| wanted == "vtt" || own == Some(wanted))
-    else {
-        return Err(Refusal::Unsupported);
+    let bytes: axum::body::Bytes = match (stream.stored, stream.probed) {
+        (Some(stored), _) if vtt || own == Some(wanted) => {
+            let account = opened.caller.rights.account;
+            playback::subtitle_file(&pool, account, opened.file, stored, vtt)
+                .await?
+                .into()
+        }
+        (None, Some(track)) if vtt && stream.is_text_subtitle_stream => {
+            let session = opened.caller.heya();
+            playback::embedded_subtitle(&pool, &session, opened.file, track).await?
+        }
+        _ => return Err(Refusal::Unsupported),
     };
-    let account = opened.caller.rights.account;
-    let bytes =
-        playback::subtitle_file(&pool, account, opened.file, stored, wanted == "vtt").await?;
     let kind = match wanted {
         "srt" => "application/x-subrip; charset=utf-8",
         "ass" => "text/x-ssa; charset=utf-8",
@@ -154,11 +183,30 @@ mod tests {
             {"Format": "vtt", "Method": "External"},
             {"Format": "ASS", "Method": "External"},
             {"Format": "srt", "Method": "Embed"}]});
-        let list = accepted(&profile);
+        let list = accepted(&profile, "external");
         assert_eq!(list, ["vtt", "ass"]);
         assert_eq!(format_for("srt", &list), "vtt");
         assert_eq!(format_for("ass", &list), "ass");
-        assert_eq!(format_for("srt", &accepted(&Value::Null)), "srt");
+        assert_eq!(
+            format_for("srt", &accepted(&Value::Null, "external")),
+            "srt"
+        );
         assert_eq!(own_format(Some("hdmv_pgs_subtitle")), None);
+    }
+
+    #[test]
+    fn an_app_that_cannot_look_inside_gets_an_address() {
+        let list = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let (none, vtt) = (list(&[]), list(&["vtt"]));
+        assert!(reads_inside(Some("srt"), &none, &none));
+        assert!(!reads_inside(Some("srt"), &none, &vtt));
+        assert!(reads_inside(Some("srt"), &list(&["subrip"]), &vtt));
+        assert!(!reads_inside(Some("ass"), &list(&["subrip"]), &vtt));
+        assert!(reads_inside(None, &list(&["mov_text"]), &vtt));
     }
 }

@@ -898,6 +898,36 @@ pub(super) async fn subtitle_file(
     tracks::stored(pool, account, file, track, as_vtt).await
 }
 
+/// The same for a text track inside the file, which FFprobe gave this number.
+/// Always WebVTT.
+pub(in crate::http) async fn embedded_subtitle(
+    pool: &PgPool,
+    session: &Session,
+    file: Uuid,
+    track: u32,
+) -> Result<axum::body::Bytes> {
+    let found = source(pool, session, file).await?;
+    let streams = found.probe["streams"].as_array().ok_or_else(hidden)?;
+    let codec = plan::select(streams, "subtitle", Some(track))
+        .ok()
+        .flatten()
+        .and_then(|stream| stream["codec_name"].as_str());
+    if !codec.is_some_and(plan::text_subtitle) {
+        return Err(hidden());
+    }
+    require_ffmpeg().await?;
+    let input = files::input(pool, &found.file).await?;
+    let bytes = tracks::inside(file, &found.file.stamp, track, input)
+        .await
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "conversion_failed"))?;
+    // Reading takes a while. The account may have lost the file meanwhile.
+    files::open(pool, &found.file).await?;
+    if source(pool, session, file).await?.file.stamp != found.file.stamp {
+        return Err(playback_changed());
+    }
+    Ok(bytes)
+}
+
 pub(super) fn record_direct_bytes(id: Uuid, bytes: i64) {
     if let Some(runtime) = live::get(id) {
         runtime.record(|stats| stats.delivered_bytes = stats.delivered_bytes.saturating_add(bytes));

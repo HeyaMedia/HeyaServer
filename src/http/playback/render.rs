@@ -1178,12 +1178,26 @@ pub(super) async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
 const MAX_VTT: u64 = 8 << 20;
 pub(super) const MAX_SIDECAR: u64 = 4 << 20;
 
-pub async fn subtitle(path: &MediaInput, stream: u32) -> Result<Vec<u8>> {
-    let _slot = COPIES.acquire().await?;
+fn subtitle_command(path: &MediaInput, stream: u32) -> Command {
     let mut cmd = input(Path::new("ffmpeg"), path, 0, None, None, false);
     cmd.args(["-map", &format!("0:{stream}"), "-f", "webvtt", "pipe:1"]);
-    probe::output(cmd, MAX_VTT)
-        .await?
+    cmd
+}
+
+pub async fn subtitle(path: &MediaInput, stream: u32) -> Result<Vec<u8>> {
+    let _slot = COPIES.acquire().await?;
+    checked_vtt(probe::output(subtitle_command(path, stream), MAX_VTT).await?)
+}
+
+/// The same with time for a large file. The caller limits how many run.
+pub(super) async fn long_subtitle(path: &MediaInput, stream: u32) -> Result<Vec<u8>> {
+    let budget = Duration::from_secs(30 * 60);
+    let command = subtitle_command(path, stream);
+    checked_vtt(probe::output_with_timeout(command, MAX_VTT, budget).await?)
+}
+
+fn checked_vtt(output: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    output
         .filter(|data| data.starts_with(b"WEBVTT"))
         .context("subtitle conversion failed")
 }

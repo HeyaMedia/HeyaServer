@@ -49,7 +49,6 @@ pub(super) async fn info(
     let profile = Params::nested(&body, "deviceprofile");
     let play = id(uuid::Uuid::new_v4());
     for source in &mut sources {
-        subtitles::place(item, source, &profile);
         let wish = Wish::read(source, &said, &profile);
         let player = wish.player(source);
         let session = caller.heya();
@@ -86,6 +85,7 @@ pub(super) async fn info(
                 source.supports_transcoding = false;
             }
         }
+        subtitles::place(item, source, &profile);
         if wish.audio.is_some() {
             source.default_audio_stream_index = wish.audio;
         }

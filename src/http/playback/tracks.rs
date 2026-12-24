@@ -4,9 +4,15 @@ pub(super) mod item;
 mod signs;
 pub(super) mod styled;
 
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use axum::http::StatusCode;
+use futures_util::FutureExt;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
@@ -896,6 +902,54 @@ async fn external(
     Ok(bytes)
 }
 
+type Reading = futures_util::future::BoxFuture<'static, Option<axum::body::Bytes>>;
+type Readings = HashMap<(Uuid, String, u32), futures_util::future::WeakShared<Reading>>;
+
+/// The one run for a track. It ends when nobody has it any more.
+fn shared(
+    readings: &Mutex<Readings>,
+    key: (Uuid, String, u32),
+    start: impl FnOnce() -> Reading,
+) -> futures_util::future::Shared<Reading> {
+    let mut readings = readings.lock().unwrap_or_else(|e| e.into_inner());
+    readings.retain(|_, reading| reading.upgrade().is_some());
+    if let Some(running) = readings.get(&key).and_then(|reading| reading.upgrade()) {
+        return running;
+    }
+    let new = start().shared();
+    if let Some(weak) = new.downgrade() {
+        readings.insert(key, weak);
+    }
+    new
+}
+
+/// A text track inside a file, as WebVTT. FFmpeg reads the whole file for it,
+/// which takes long over a network. Requests that come together share one run,
+/// and it has places of its own, so that no player waits for it.
+pub(super) async fn inside(
+    file: Uuid,
+    stamp: &str,
+    track: u32,
+    input: MediaInput,
+) -> Option<axum::body::Bytes> {
+    static READINGS: LazyLock<Mutex<Readings>> = LazyLock::new(Mutex::default);
+    static PLACES: Semaphore = Semaphore::const_new(2);
+    let run = shared(&READINGS, (file, stamp.to_owned(), track), || {
+        async move {
+            let _place = PLACES.acquire().await.ok()?;
+            match render::long_subtitle(&input, track).await {
+                Ok(bytes) => Some(bytes.into()),
+                Err(error) => {
+                    tracing::warn!(%file, track, %error, "could not read a subtitle");
+                    None
+                }
+            }
+        }
+        .boxed()
+    });
+    run.await
+}
+
 /// The same for a player without a session of Heya's own. `track` is the
 /// subtitle's row among the tracks of the file.
 pub(super) async fn stored(
@@ -929,6 +983,48 @@ pub(super) async fn stored(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn requests_for_a_track_share_one_run_while_someone_waits() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static STARTED: AtomicU32 = AtomicU32::new(0);
+        static ENDED: AtomicU32 = AtomicU32::new(0);
+        struct Run;
+        impl Drop for Run {
+            fn drop(&mut self) {
+                ENDED.fetch_add(1, SeqCst);
+            }
+        }
+        let readings = Mutex::default();
+        let run = |track, waits: bool| {
+            shared(&readings, (Uuid::nil(), "1".into(), track), || {
+                STARTED.fetch_add(1, SeqCst);
+                let run = Run;
+                async move {
+                    let _run = run;
+                    if waits {
+                        std::future::pending::<()>().await;
+                    }
+                    Some("text".into())
+                }
+                .boxed()
+            })
+        };
+        let (one, two) = (run(1, false), run(1, false));
+        assert_eq!(STARTED.load(SeqCst), 1);
+        assert_eq!(
+            (one.await, two.await.unwrap()),
+            (Some("text".into()), "text".into())
+        );
+        let (one, two) = (run(2, true), run(2, true));
+        assert_eq!((STARTED.load(SeqCst), ENDED.load(SeqCst)), (2, 1));
+        drop(one);
+        assert_eq!(ENDED.load(SeqCst), 1);
+        drop(two);
+        assert_eq!(ENDED.load(SeqCst), 2);
+        drop(run(2, true));
+        assert_eq!(STARTED.load(SeqCst), 3);
+    }
 
     #[test]
     fn normalize_probe_codes_and_saved_labels() {
