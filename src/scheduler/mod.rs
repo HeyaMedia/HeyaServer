@@ -1,4 +1,6 @@
 //! The scheduler publishes jobs to River. Workers can run in another process.
+mod reindex;
+pub(crate) use reindex::{INDEXES, Reindex, Reindexer};
 mod tasks;
 pub(crate) mod window;
 

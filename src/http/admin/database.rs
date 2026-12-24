@@ -1,4 +1,4 @@
-use riverqueue::{Client, database::begin_postgres};
+use riverqueue::{Client, InsertOpts, database::begin_postgres};
 
 use super::*;
 
@@ -22,6 +22,166 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<202, Json<VacuumQueued>>()
             }),
         )
+        .api_route(
+            "/v1/admin/database/indexes",
+            get_with(indexes, |op| {
+                admin(op, "adminDatabaseIndexes")
+                    .summary("List the indexes with their size and the last rebuild")
+                    .response::<200, Json<Indexes>>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/database/reindex",
+            post_with(reindex, |op| {
+                let op = admin(op, "adminReindexDatabase")
+                    .summary("Rebuild one index in the background without blocking writes")
+                    .response::<202, Json<ReindexQueued>>();
+                errors::<404>(errors::<409>(op, &["reindex_running"]), &["not_found"])
+            }),
+        )
+        .api_route(
+            "/v1/admin/database/statements/reset",
+            post_with(reset_statements, |op| {
+                let op = admin(op, "adminResetStatements")
+                    .summary("Reset the statement statistics of the media server")
+                    .response::<204, ()>();
+                errors::<409>(op, &["statistics_unavailable"])
+            }),
+        )
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "DatabaseIndex")]
+struct Index {
+    name: String,
+    #[sqlx(rename = "table_name")]
+    table: String,
+    bytes: i64,
+    /// False after a rebuild that did not finish.
+    valid: bool,
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+#[schemars(rename = "DatabaseReindex")]
+struct LastReindex {
+    job_id: i64,
+    index: String,
+    #[schemars(extend("enum" = ["available","scheduled","running","completed","cancelled","discarded","pending","retryable"]))]
+    state: String,
+    queued_at: crate::Timestamp,
+    started_at: Option<crate::Timestamp>,
+    finished_at: Option<crate::Timestamp>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "DatabaseIndexes")]
+struct Indexes {
+    /// Largest first.
+    indexes: Vec<Index>,
+    /// The most recent rebuild that the job history still holds.
+    reindex: Option<LastReindex>,
+}
+
+async fn indexes(_: Admin, State(pool): State<PgPool>) -> Result<Json<Indexes>> {
+    let indexes = sqlx::query_as(crate::scheduler::INDEXES)
+        .bind(None::<String>)
+        .fetch_all(&pool)
+        .await?;
+    let reindex = sqlx::query_as(
+        "SELECT id AS job_id,args->>'index' AS index,state::text AS state,
+             created_at AS queued_at,attempted_at AS started_at,finalized_at AS finished_at
+         FROM river_job WHERE kind='reindex' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&pool)
+    .await?;
+    Ok(Json(Indexes { indexes, reindex }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReindexRequest {
+    /// A name from `GET /v1/admin/database/indexes`.
+    index: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ReindexQueued {
+    job_id: i64,
+}
+
+async fn reindex(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<ReindexRequest>,
+) -> Result<(StatusCode, Json<ReindexQueued>)> {
+    let jobs = Client::builder(pool.clone())
+        .build()
+        .map_err(ApiError::unavailable)?;
+    let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
+    // Two requests must not both see an empty queue.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('heya.database.reindex.request',0))",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let known: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT FROM ({}) found)",
+        crate::scheduler::INDEXES
+    )))
+    .bind(&data.index)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !known {
+        return Err(hidden());
+    }
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM river_job WHERE kind='reindex'
+           AND state IN ('available','pending','scheduled','retryable','running'))",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if active {
+        return Err(conflict("reindex_running"));
+    }
+    let job_id = jobs
+        .insert(crate::scheduler::Reindex {
+            index: data.index.clone(),
+        })
+        .opts(
+            InsertOpts::default()
+                .with_queue("default")
+                .with_max_attempts(1),
+        )
+        .tx(&mut tx)
+        .await
+        .map_err(ApiError::unavailable)?
+        .id();
+    audit(&mut tx, &actor, "database.reindex_requested", &data.index).await?;
+    tx.commit().await.map_err(ApiError::unavailable)?;
+    Ok((StatusCode::ACCEPTED, Json(ReindexQueued { job_id })))
+}
+
+/// Only the statements of this role in this database. The reset time in the
+/// diagnostics covers the whole server and does not change.
+async fn reset_statements(actor: Admin, State(pool): State<PgPool>) -> Result<StatusCode> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "SELECT pg_stat_statements_reset(
+             (SELECT oid FROM pg_roles WHERE rolname=current_user),
+             (SELECT oid FROM pg_database WHERE datname=current_database()),0)",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| {
+        // The extension is missing, or the role may not reset it.
+        match error.as_database_error().and_then(|e| e.code()).as_deref() {
+            Some("42883" | "42501" | "55000") => conflict("statistics_unavailable"),
+            _ => error.into(),
+        }
+    })?;
+    audit(&mut tx, &actor, "database.statements_reset", "statements").await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize, JsonSchema)]

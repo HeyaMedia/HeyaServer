@@ -73,7 +73,7 @@ fn limit(name: &str) -> Duration {
 }
 
 /// Stops the server side of a statement whose future is dropped.
-struct CancelOnDrop(Option<(PgPool, i32)>);
+pub(super) struct CancelOnDrop(pub(super) Option<(PgPool, i32)>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {

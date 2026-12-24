@@ -43,6 +43,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     workers.add(crate::library::deferred::Processor(pool.clone()))?;
     workers.add(crate::library::deferred::identify::Identifier(pool.clone()))?;
     workers.add(crate::scheduler::Maintenance(pool.clone()))?;
+    workers.add(crate::scheduler::Reindexer(pool.clone()))?;
     workers.add(crate::scrobble::Sender(pool.clone()))?;
     workers.add(crate::scrobble::lastfm::Sender(pool.clone()))?;
     let (tracks, limits) = match settings::apply(&pool).await {
