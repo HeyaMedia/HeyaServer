@@ -318,13 +318,14 @@ pub(super) async fn album_fits(
         return Ok(Some(false));
     }
     if proof == Proof::Half {
-        let held = editions_hold(client, record, &ours, super::hierarchy::near, true).await?;
-        if held.together * 2 >= ours.len() {
+        let held = editions_hold(client, record, &ours, Compare::Names).await?;
+        // A record without any songs says nothing against the album.
+        if held.together * 2 >= ours.len() || !held.waiting && !held.songs {
             return Ok(Some(true));
         }
         return Ok((!held.waiting).then_some(false));
     }
-    let held = editions_hold(client, record, &ours, super::hierarchy::near, false).await?;
+    let held = editions_hold(client, record, &ours, Compare::Exact).await?;
     if held.together == ours.len() {
         return Ok(Some(true));
     }
@@ -339,16 +340,39 @@ struct Held {
     in_one: usize,
     /// An edition is still being fetched.
     waiting: bool,
+    /// The record lists songs at all.
+    songs: bool,
+}
+
+/// How a song of ours is found on an edition.
+#[derive(Clone, Copy, PartialEq)]
+enum Compare {
+    /// By its title and its length with some leeway.
+    Exact,
+    /// By its title and its length within seconds.
+    Length,
+    /// The same, or by title where the edition gives no length.
+    OrTitle,
+    /// By its title without a note. Only for an album that has our name.
+    Names,
+}
+
+/// A title without the notes in brackets.
+fn base(name: &str) -> String {
+    let bare = plain(name.split(['(', '[']).next().unwrap_or_default());
+    if bare.is_empty() { plain(name) } else { bare }
 }
 
 async fn editions_hold(
     client: &Client,
     record: &Record,
     ours: &[(String, Option<i64>)],
-    near: fn(i64, i64) -> bool,
-    // A song without a length there counts by its title.
-    by_title: bool,
+    how: Compare,
 ) -> anyhow::Result<Held> {
+    let near = match how {
+        Compare::Exact => super::hierarchy::near,
+        _ => same_length,
+    };
     let editions: Vec<Uuid> = match record.detail {
         Detail::Release(_) => vec![record.id],
         _ => listed(client, record.id, "release")
@@ -363,6 +387,7 @@ async fn editions_hold(
     let mut waiting = editions.is_empty();
     let mut found = vec![false; ours.len()];
     let mut in_one = 0;
+    let mut songs = false;
     for edition in editions {
         let mut tracks = listed(client, edition, "track").await?;
         if tracks.is_none() {
@@ -379,17 +404,21 @@ async fn editions_hold(
                 .await?
                 .unwrap_or_default();
         }
-        if tracks.len() > ours.len() * 2 {
+        songs |= !tracks.is_empty();
+        if how != Compare::Names && tracks.len() > ours.len() * 2 {
             continue;
         }
         let mut used = vec![false; tracks.len()];
         for ((title, length), found) in ours.iter().zip(&mut found) {
             let at = tracks.iter().enumerate().position(|(at, track)| {
+                if how == Compare::Names {
+                    return !used[at] && base(&track.title) == base(title);
+                }
                 !used[at]
                     && plain(&track.title) == plain(title)
                     && match track.duration_ms.filter(|ms| *ms > 0) {
                         Some(theirs) => length.is_some_and(|ours| near(ours, theirs as i64)),
-                        None => by_title,
+                        None => how == Compare::OrTitle,
                     }
             });
             if let Some(at) = at {
@@ -406,6 +435,7 @@ async fn editions_hold(
         together: found.iter().filter(|found| **found).count(),
         in_one,
         waiting,
+        songs,
     })
 }
 
@@ -497,7 +527,12 @@ pub(super) async fn album_by_tracks(
             Read::Pending(_) => return Ok(ByTracks::Waiting),
             _ => return Ok(ByTracks::None),
         };
-        let held = editions_hold(client, &record, &ours, same_length, ours.len() >= MANY).await?;
+        let how = if ours.len() >= MANY {
+            Compare::OrTitle
+        } else {
+            Compare::Length
+        };
+        let held = editions_hold(client, &record, &ours, how).await?;
         if held.waiting && held.in_one < ours.len() {
             return Ok(ByTracks::Waiting);
         }
@@ -614,11 +649,7 @@ pub(super) async fn none_listed(
     // A short title inside a longer one is the same song with another note.
     let same =
         |a: &str, b: &str| a == b || a.len() >= 4 && b.contains(a) || b.len() >= 4 && a.contains(b);
-    // Another mix of a song is still a song of this record.
-    let base = |name: &str| {
-        let bare = plain(name.split(['(', '[']).next().unwrap_or_default());
-        if bare.is_empty() { plain(name) } else { bare }
-    };
+    // Another mix of a song is still a song of this record, see `base`.
     // Titles in two scripts, as "veronica" and "ベロニカ", cannot be compared.
     let foreign = |name: &str| {
         name.chars().any(char::is_alphabetic)
