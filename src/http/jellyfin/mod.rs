@@ -36,8 +36,8 @@ pub(super) const SWITCH: Switch = Switch {
     // What has to be done and tried before anybody can turn the API on. Take a
     // line out when it is. Tests set the value in their own database.
     missing: &[
-        // The age limit of an account in every list, picture, stream, subtitle and mark.
-        "age_limits",
+        // One real app that has signed in, listed, played, sought, resumed and marked.
+        "real_app",
     ],
 };
 

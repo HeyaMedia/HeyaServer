@@ -219,6 +219,31 @@ sql(BOX, "UPDATE accounts SET disabled=true")
 expect("a disabled account", code(item, source=info["Id"]), 401)
 sql(BOX, "UPDATE accounts SET disabled=false")
 
+# An administrator sets an age limit while a film runs.
+me = sql(BOX, "SELECT id FROM accounts WHERE username<>'other'")
+sql(BOX, "UPDATE accounts SET is_admin=true,may_download=true WHERE username='other'")
+link = http.client.HTTPConnection(HOST, timeout=30)
+link.request("POST", "/v1/sessions", json.dumps({"username": "other", "password": PASSWORD}),
+             {"Content-Type": "application/json"})
+chief = json.loads(link.getresponse().read())["token"]
+
+
+def age(limit):
+    link = http.client.HTTPConnection(HOST, timeout=30)
+    link.request("PATCH", f"/v1/admin/users/{me}", json.dumps({"age": {"max_age": limit}}),
+                 {"Authorization": f"Bearer {chief}", "Content-Type": "application/json"})
+    expect(f"age limit {limit}", link.getresponse().status, 204)
+
+
+old = max(films.values(), key=lambda f: f["MediaSources"][0]["Size"])["Id"]
+sql(BOX, f"UPDATE entities SET min_age=CASE WHEN id='{old}' THEN 18 ELSE 0 END")
+runs = json.loads(ask(f"/Items/{old}/PlaybackInfo", second["AccessToken"], {})[1])["MediaSources"][0]["Id"]
+expect("a new age limit cuts a film off", slowly(lambda: age(12), runs), True)
+expect("and refuses the next", (code(old, source=runs), code(old, token=second["AccessToken"])), (404, 404))
+age(None)
+expect("until it is lifted", code(old, source=runs), 206)
+sql(BOX, "UPDATE accounts SET is_admin=false WHERE username='other'")
+
 # The switch, which an administrator has.
 def switch(token, on=None):
     link = http.client.HTTPConnection(HOST, timeout=30)
