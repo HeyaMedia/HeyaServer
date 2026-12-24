@@ -368,6 +368,12 @@ fn base(name: &str) -> String {
     if bare.is_empty() { plain(name) } else { bare }
 }
 
+/// A title to compare without "(feat. …)" and "(Original Mix)".
+fn unguested(title: &str) -> String {
+    let bare = super::evidence::bare_song(title);
+    plain(bare.as_ref().map_or(title, |(title, _)| title))
+}
+
 async fn editions_hold(
     client: &Client,
     record: &Record,
@@ -420,10 +426,14 @@ async fn editions_hold(
                 if how == Compare::Names {
                     return !used[at] && base(&track.title) == base(title);
                 }
+                // Stores and tags put the guests in different places. That is
+                // the same song only when the length agrees too.
+                let same = plain(&track.title) == plain(title);
                 !used[at]
-                    && plain(&track.title) == plain(title)
+                    && (same || unguested(&track.title) == unguested(title))
                     && match track.duration_ms.filter(|ms| *ms > 0) {
                         Some(theirs) => length.is_some_and(|ours| near(ours, theirs as i64)),
+                        None if !same => false,
                         None => matches!(how, Compare::OrTitle | Compare::LooseOrTitle),
                     }
             });
