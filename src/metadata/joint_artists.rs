@@ -26,7 +26,7 @@ const AGE: Duration = Duration::from_secs(60 * 60);
 /// The songs of a name are still being matched.
 const SOON: Duration = Duration::from_secs(10 * 60);
 /// What one run may spend, so that the service has room for matching.
-const BUDGET: Duration = Duration::from_secs(20);
+const BUDGET: Duration = Duration::from_secs(30);
 /// A credit with many parts needs many searches.
 const PATIENCE: Duration = Duration::from_secs(15);
 /// Matched credits read for one name.
@@ -34,6 +34,8 @@ const CREDITS: i64 = 8;
 const RESULTS: i64 = 20;
 /// Names checked side by side.
 const AT_ONCE: usize = 8;
+/// Names of one run at most.
+const RUN: i64 = 150;
 /// Names searched ahead for one run, and searches at the same time.
 const AHEAD: usize = 400;
 const SEARCHES: usize = 64;
@@ -48,9 +50,13 @@ static NAMED: LazyLock<Mutex<Named>> = LazyLock::new(Default::default);
 #[derive(Default)]
 pub(super) struct Fill {
     next: Option<Instant>,
-    /// When to check a name again, and the wait that led there.
-    read: HashMap<Uuid, (Instant, Duration)>,
 }
+
+/// The detail that keeps when to check a name again and the wait that led
+/// there, so that a restart goes on where the last run ended.
+const CHECKED: &str = "joint_check";
+/// Counted up when the rules change, so that every name is checked again.
+const RULES: &str = "2";
 
 #[derive(sqlx::FromRow)]
 struct Candidate {
@@ -62,6 +68,8 @@ struct Candidate {
     /// The search found artists to choose from. Only the tags or a matched
     /// credit split such a name.
     review: bool,
+    /// Seconds waited for this check, 0 for the first one.
+    waited: i64,
 }
 
 fn fold(name: &str) -> String {
@@ -582,26 +590,28 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                    UNION ALL SELECT c.entity_id FROM music_credits c WHERE c.artist_id=e.id
                ) own JOIN entity_metadata o ON o.entity_id=own.id
                WHERE o.match_state IN ('queued','pending')) AS settled,
-               m.match_state='needs_review' AS review
+               m.match_state='needs_review' AS review,
+               coalesce(split_part(c.value,' ',3)::bigint,0) AS waited
          FROM {ACTIVE_LIBRARIES}
          JOIN entities e ON e.library_id=l.id AND e.kind='artist' AND e.available
          JOIN entity_metadata m ON m.entity_id=e.id
            AND m.match_state IN ('no_match','needs_review') AND m.provider_entity_key IS NULL
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
+         LEFT JOIN entities_details c ON c.entity_id=e.id AND c.key='{CHECKED}' AND c.ordinal=0
+           AND split_part(c.value,' ',1)='{RULES}'
          WHERE l.kind='music'
+           AND (c.value IS NULL
+                OR split_part(c.value,' ',2)::bigint<=extract(epoch FROM now())::bigint)
            AND e.title ~* '( & | / |, | feat\\.? | ft\\.? | featuring | x | vs\\.? | and | with | presents | pres\\.? )'
            -- A part of a recorded split is not split again.
            AND NOT EXISTS (SELECT FROM music_contributors k WHERE k.artist_id=e.id
                AND k.source='local' AND k.label IN ('joint_artist','joint_album_artist'))
-         ORDER BY e.id DESC"
+         ORDER BY c.value IS NOT NULL,m.match_state<>'needs_review',e.id DESC LIMIT {RUN}"
     );
-    let candidates: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let due: Vec<Candidate> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .fetch_all(pool)
         .await?;
-    let due: Vec<_> = candidates
-        .into_iter()
-        .filter(|c| state.read.get(&c.id).is_none_or(|(until, _)| *until <= now))
-        .collect();
+    let full = due.len() as i64 == RUN;
     let ahead = search_ahead(client, due.iter().map(|c| c.title.as_str()));
     // What is not found by then is asked for one by one.
     let _ = tokio::time::timeout(PATIENCE, ahead).await;
@@ -616,10 +626,8 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         .buffer_unordered(AT_ONCE);
     while let Some((artist, waiting, decided)) = decisions.next().await {
         // Each time that a name finds nothing, wait twice as long.
-        let longer = |first: Duration| {
-            let last = state.read.get(&artist.id).map(|(_, wait)| *wait * 2);
-            last.unwrap_or(first).clamp(first, LONGEST)
-        };
+        let longer =
+            |first: Duration| Duration::from_secs(artist.waited as u64 * 2).clamp(first, LONGEST);
         let again = match decided {
             Ok(Ok(Some((parts, evidence)))) => {
                 let names: Vec<_> = parts.iter().map(|p| p.name.as_str()).collect();
@@ -641,11 +649,26 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                 break;
             }
         };
-        state.read.insert(artist.id, (now + again, again));
+        sqlx::query(
+            "INSERT INTO entities_details(entity_id,key,ordinal,value)
+             SELECT id,$2,0,concat_ws(' ',$3::text,extract(epoch FROM now())::bigint+$4,$4)
+             FROM entities WHERE id=$1
+             ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
+        )
+        .bind(artist.id)
+        .bind(CHECKED)
+        .bind(RULES)
+        .bind(again.as_secs() as i64)
+        .execute(pool)
+        .await?;
     }
     drop(decisions);
     // Names are left when the time ran out, so the next run follows soon.
-    let pause = if now.elapsed() > BUDGET { REST } else { PAUSE };
+    let pause = if full || now.elapsed() > BUDGET {
+        REST
+    } else {
+        PAUSE
+    };
     state.next = Some(Instant::now() + pause);
     Ok(())
 }
