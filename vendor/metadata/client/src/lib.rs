@@ -312,6 +312,23 @@ impl Client {
         }
         Ok(page.editions)
     }
+    /// [`Self::search_editions`] for up to 50 albums in one request.
+    pub async fn search_editions_of(&self, albums: Vec<Uuid>) -> Result<Vec<EditionsSearch>> {
+        let asked = albums.len();
+        let request = self
+            .http
+            .post(self.url("exchange"))
+            .timeout(Duration::from_secs(120))
+            .json(&Exchange {
+                store_searches: albums,
+                ..Default::default()
+            });
+        let page: ExchangePage = get(self, request).await?;
+        if page.store_searches.len() != asked {
+            return Err(Error::Protocol);
+        }
+        Ok(page.store_searches)
+    }
     /// Have Deezer searched for further editions of this album. Ask again
     /// while the state is pending.
     pub async fn search_editions(&self, id: Uuid) -> Result<EditionsSearch> {

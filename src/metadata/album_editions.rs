@@ -358,12 +358,15 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
         return Ok(false);
     };
     let due: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now()
+        "SELECT entity_id FROM background_checks WHERE job=$1 AND due_at<=now() AND state=''
          ORDER BY due_at,entity_id LIMIT 500",
     )
     .bind(JOB)
     .fetch_all(pool)
     .await?;
+    // Those that wait for a search are only asked how it stands, so that they
+    // do not take the turn of albums that were never compared.
+    let waiting = look(pool, client).await?;
     let until = Instant::now() + BUDGET;
     for together in due.chunks(ALBUMS) {
         if Instant::now() > until {
@@ -401,6 +404,7 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
             })
             .collect();
         let answers = client.editions_of(asks).await?;
+        let mut sought = Vec::new();
         for (album, answer) in albums.into_iter().zip(answers) {
             // One that did not fit in the answer stays due.
             if answer.status != 200 {
@@ -408,7 +412,11 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
             }
             let id = album.job.id;
             let wait = match settle(pool, client, album, answer).await {
-                Ok(wait) => wait,
+                Ok(None) => AGE,
+                Ok(Some(bound)) => {
+                    sought.push((id, bound));
+                    continue;
+                }
                 Err(error) if work::away(&error) => return Err(error),
                 Err(error) => {
                     tracing::warn!(%error, album = %id, "could not compare an album's editions");
@@ -418,8 +426,55 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
             song_version::enqueue(pool, id).await?;
             save(pool, id, wait).await?;
         }
+        for (id, _) in &sought {
+            song_version::enqueue(pool, *id).await?;
+        }
+        seek(pool, client, &sought).await?;
     }
-    Ok(!due.is_empty())
+    Ok(!due.is_empty() || waiting)
+}
+
+/// Ask how the searches stand that albums wait for. True when more are due.
+async fn look(pool: &PgPool, client: &Client) -> Result<bool> {
+    let waiting: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT entity_id,state FROM background_checks
+         WHERE job=$1 AND due_at<=now() AND state<>'' ORDER BY due_at,entity_id LIMIT 500",
+    )
+    .bind(JOB)
+    .fetch_all(pool)
+    .await?;
+    let sought: Vec<_> = waiting
+        .iter()
+        .filter_map(|(album, bound)| Some((*album, Uuid::parse_str(bound).ok()?)))
+        .collect();
+    seek(pool, client, &sought).await?;
+    Ok(waiting.len() == 500)
+}
+
+/// Have Deezer searched for albums, each with the record that is bound, and
+/// keep in the queue which of them wait for it.
+async fn seek(pool: &PgPool, client: &Client, albums: &[(Uuid, Uuid)]) -> Result<()> {
+    for together in albums.chunks(ALBUMS) {
+        let bound = together.iter().map(|(_, bound)| *bound).collect();
+        let answers = client.search_editions_of(bound).await?;
+        for (&(id, bound), answer) in together.iter().zip(answers) {
+            let wait = match answer.state {
+                EditionsSearchState::Pending => SEARCHING,
+                EditionsSearchState::Unavailable => RETRY,
+                EditionsSearchState::Done => {
+                    sqlx::query("UPDATE album_editions SET searched_at=now() WHERE album_id=$1")
+                        .bind(id)
+                        .execute(pool)
+                        .await?;
+                    // Look once more: what was found is among the editions now.
+                    save(pool, id, Duration::ZERO).await?;
+                    continue;
+                }
+            };
+            checks::save(pool, JOB, &[(id, bound.to_string())], wait).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn save(pool: &PgPool, album: Uuid, wait: Duration) -> sqlx::Result<()> {
@@ -513,14 +568,14 @@ async fn prepare(pool: &PgPool, album: Uuid) -> Result<Option<Album>> {
     }))
 }
 
-/// Judge an album against the editions that the service answered, and say when
-/// to look at it again.
+/// Judge an album against the editions that the service answered. The record to
+/// search Deezer with, when none of them is the files.
 async fn settle(
     pool: &PgPool,
     client: &Client,
     album: Album,
     answer: EditionsAnswer,
-) -> Result<Duration> {
+) -> Result<Option<Uuid>> {
     let Album {
         job,
         bound,
@@ -565,19 +620,6 @@ async fn settle(
         }
     };
     // Where no saved edition is the files, Deezer may have one more.
-    if searched || !matches!(state.as_str(), "none_fits" | "some") {
-        return Ok(AGE);
-    }
-    Ok(match client.search_editions(bound).await?.state {
-        EditionsSearchState::Pending => SEARCHING,
-        EditionsSearchState::Unavailable => RETRY,
-        EditionsSearchState::Done => {
-            sqlx::query("UPDATE album_editions SET searched_at=now() WHERE album_id=$1")
-                .bind(id)
-                .execute(pool)
-                .await?;
-            // Look once more: what was found is among the editions now.
-            Duration::ZERO
-        }
-    })
+    let search = !searched && matches!(state.as_str(), "none_fits" | "some");
+    Ok(search.then_some(bound))
 }

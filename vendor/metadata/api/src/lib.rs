@@ -345,6 +345,11 @@ pub struct Exchange {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 50))]
     pub editions: Vec<EditionsAsk>,
+    /// Albums to have a store searched for, as on
+    /// /v1/catalog/{id}/editions/search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 50))]
+    pub store_searches: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -383,6 +388,8 @@ pub struct ExchangePage {
     pub records: Vec<RecordAnswer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub editions: Vec<EditionsAnswer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_searches: Vec<EditionsSearch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
