@@ -721,6 +721,13 @@ pub struct Held {
     files: Vec<HeldFile>,
 }
 
+impl Held {
+    /// How many wait, and when the newest of them was found.
+    pub(crate) fn seen(&self) -> (i64, Option<crate::Timestamp>) {
+        (self.total, self.as_of)
+    }
+}
+
 pub(crate) async fn held(pool: &PgPool, library_id: Uuid, limit: i64, offset: i64) -> Result<Held> {
     let mut tx = pool.begin().await?;
     // One view, so that the total, the folders and the time belong together.

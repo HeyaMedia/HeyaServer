@@ -1,7 +1,5 @@
 use std::{path::PathBuf, time::Duration};
 
-use riverqueue::{Client, database::begin_postgres};
-
 use super::*;
 use crate::library::{
     self,
@@ -679,17 +677,11 @@ async fn start(
     Json(input): Json<Options>,
 ) -> Result<(StatusCode, Json<Queued>)> {
     let mut tx = pool.begin().await?;
-    let job_id = library::request(&pool, &mut tx, id, input.reprobe, input.verify)
+    let job = library::Scan::asked(id, input.reprobe, input.verify);
+    let by = crate::db::By::Account(actor.0.user);
+    let job_id = library::actions::request_scan(&pool, &mut tx, by, job)
         .await
         .map_err(mutation_error)?;
-    library::audit(
-        &mut tx,
-        Some(actor.0.user),
-        "scan.requested",
-        "river_job",
-        job_id,
-    )
-    .await?;
     tx.commit().await?;
     Ok((StatusCode::ACCEPTED, Json(Queued { job_id })))
 }
@@ -732,47 +724,14 @@ struct ScansCancelled {
 }
 
 async fn cancel_scans(actor: Admin, State(pool): State<PgPool>) -> Result<Json<ScansCancelled>> {
-    let jobs = Client::builder(pool.clone())
-        .build()
+    let by = crate::db::By::Account(actor.0.user);
+    let stopped = library::actions::stop_scans(&pool, by, None)
+        .await
         .map_err(ApiError::unavailable)?;
-    let mut tx = begin_postgres(&pool).await.map_err(ApiError::unavailable)?;
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM river_job WHERE kind='library_scan'
-           AND state IN ('available','pending','scheduled','retryable','running')
-         ORDER BY id FOR UPDATE",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut result = ScansCancelled {
-        cancelled: 0,
-        stopping: 0,
-    };
-    for id in ids {
-        let job = jobs
-            .jobs()
-            .cancel(id)
-            .tx(&mut tx)
-            .await
-            .map_err(ApiError::unavailable)?;
-        if job.state.as_str() == "cancelled" {
-            result.cancelled += 1;
-            sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp(),outcome='cancelled' WHERE job_key=$1 AND finished_at IS NULL")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            result.stopping += 1;
-        }
-    }
-    audit(
-        &mut tx,
-        &actor,
-        "scan.all_cancelled",
-        result.cancelled + result.stopping,
-    )
-    .await?;
-    tx.commit().await.map_err(ApiError::unavailable)?;
-    Ok(Json(result))
+    Ok(Json(ScansCancelled {
+        cancelled: stopped.cancelled,
+        stopping: stopped.stopping,
+    }))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -820,16 +779,14 @@ async fn confirm_held(
     Json(seen): Json<Seen>,
 ) -> Result<Json<library::Confirmation>> {
     live(&pool, id).await?;
-    let done = library::confirm_held(&pool, id, seen.as_of, seen.total)
+    let by = crate::db::By::Account(actor.0.user);
+    let done = library::actions::confirm_missing(&pool, by, id, seen.as_of, seen.total)
         .await
         .map_err(ApiError::unavailable)?
         .map_err(|refused| match refused {
             library::Refused::Busy => conflict("scan_active"),
             library::Refused::Changed => conflict("list_changed"),
         })?;
-    let mut tx = pool.begin().await?;
-    audit(&mut tx, &actor, "library.missing_confirmed", id).await?;
-    tx.commit().await?;
     Ok(Json(done))
 }
 
@@ -1268,6 +1225,19 @@ async fn last_scan(pool: &PgPool, library: Uuid) -> sqlx::Result<Option<Attempt>
     builder.push_bind(library);
     builder.push(" ORDER BY r.started_at DESC,r.id LIMIT 1");
     builder.build_query_as().fetch_optional(pool).await
+}
+
+/// The latest scan of each library that has one, for `library scan-status`.
+pub(crate) async fn latest_scans(pool: &PgPool) -> sqlx::Result<impl Serialize + use<>> {
+    let libraries: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM libraries WHERE removed_at IS NULL ORDER BY name")
+            .fetch_all(pool)
+            .await?;
+    let mut scans = Vec::new();
+    for id in libraries {
+        scans.extend(last_scan(pool, id).await?);
+    }
+    Ok(scans)
 }
 
 /// The scans that have not finished, with their progress.

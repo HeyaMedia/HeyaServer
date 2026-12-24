@@ -93,6 +93,9 @@ async fn start() -> Result<()> {
         Command::Session { action } => operations::sessions(&pool, action).await?,
         Command::User { action } => account::command(&pool, action).await?,
         Command::Library { action } => library::command(&pool, action).await?,
+        Command::Queues {
+            action: cli::Queues::List,
+        } => cli::json(&http::queue_states(&pool).await?)?,
         Command::Serve {
             listen,
             worker,

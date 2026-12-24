@@ -132,6 +132,40 @@ pub async fn ready(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Who did an audited action.
+#[derive(Clone, Copy)]
+pub(crate) enum By<'a> {
+    Account(Uuid),
+    /// A command at the machine, with the name the activity list shows.
+    CommandLine(&'a str),
+}
+
+/// Record an action that a route and a command share.
+pub(crate) async fn audit_by(
+    conn: &mut PgConnection,
+    by: By<'_>,
+    action: &'static str,
+    object_type: &str,
+    key: impl ToString,
+) -> sqlx::Result<()> {
+    let (account, summary) = match by {
+        By::Account(id) => (Some(id), None),
+        By::CommandLine(name) => (None, Some(format!("{name} · command line"))),
+    };
+    sqlx::query(
+        "INSERT INTO audit_log(account_id,action,object_type,object_key,summary)
+         VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(account)
+    .bind(action)
+    .bind(object_type)
+    .bind(key.to_string())
+    .bind(summary)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Record an administrative action. Commands run from the CLI have no actor.
 pub(crate) async fn audit(
     conn: &mut PgConnection,

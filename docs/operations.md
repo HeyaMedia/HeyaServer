@@ -39,6 +39,24 @@ Mount `/var/lib/heya` with write access for user 10001. Publish the port only on
 Run `worker` and `cron` separately or pass `serve --worker --cron`. Disable the image HTTP health check for non-HTTP roles.
 Use one scheduler. Give every worker the same read-only media paths and access to required shared data.
 
+### Work at the server
+
+These commands need the database and no sign-in. Each change appears in the activity list as `command line`, with no account.
+
+| Command | Effect |
+| --- | --- |
+| `heya library scan NAME --queue` | Ask a worker to scan one library. Add `--reprobe` to run ffprobe again. Without `--queue`, the command scans by itself. |
+| `heya library scan-status` | Show the latest scan of each library. |
+| `heya library scan-stop NAME` | Cancel the waiting and running scans of one library. |
+| `heya library missing list NAME` | Show the files that wait for a confirmation. |
+| `heya library missing confirm NAME COUNT` | Mark those files missing. |
+| `heya queues list` | Show each queue with its job counts and whether it is paused. |
+
+Use the count from `missing list`. The command reads the storage again and marks only the files that are not there.
+It changes nothing when the count differs, a scan is running, or a folder does not answer.
+With more than one folder, the folders before the failed one stay confirmed.
+No command pauses or resumes a queue.
+
 ### Manage access and capacity
 
 | Command or setting | Effect |

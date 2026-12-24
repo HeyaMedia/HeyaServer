@@ -1,3 +1,4 @@
+pub(crate) mod actions;
 pub(crate) mod assigned;
 mod books;
 mod bootstrap;
@@ -51,7 +52,7 @@ pub mod watch;
 
 use std::{path::PathBuf, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Subcommand, ValueEnum};
 use riverqueue::{
     Client, InsertOpts, Job, JobArgs, JobState, UniqueOpts, WorkContext, WorkOutcome, Worker,
@@ -229,6 +230,15 @@ pub enum Command {
     },
     /// Show registered libraries and the last successful scan for each.
     List,
+    /// Show the latest scan of each library.
+    ScanStatus,
+    /// Cancel the waiting and running scans of one library.
+    ScanStop { name: String },
+    /// List or confirm the files that a scan did not find and did not mark.
+    Missing {
+        #[command(subcommand)]
+        action: Missing,
+    },
     /// Hide a library, revoke access and queue removal of its index. Media files stay on disk.
     Remove {
         name: String,
@@ -320,6 +330,57 @@ pub enum Command {
         #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(i64).range(1..=1000))]
         limit: i64,
     },
+}
+
+#[derive(clap::Subcommand)]
+pub enum Missing {
+    /// Show the count, the folders and the files. No file is marked.
+    List {
+        name: String,
+        #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(i64).range(1..=1000))]
+        limit: i64,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
+        offset: i64,
+    },
+    /// Look at the storage again and mark the files that are still not there.
+    Confirm {
+        name: String,
+        /// The count that `missing list` shows.
+        count: i64,
+    },
+}
+
+async fn missing(pool: &PgPool, action: Missing) -> Result<()> {
+    match action {
+        Missing::List {
+            name,
+            limit,
+            offset,
+        } => {
+            let library = get(pool, &name).await?;
+            crate::cli::json(&held_files(pool, library.id, limit, offset).await?)
+        }
+        Missing::Confirm { name, count } => {
+            let library = get(pool, &name).await?;
+            let (total, as_of) = held_files(pool, library.id, 0, 0).await?.seen();
+            let as_of = as_of.context("no files wait for a confirmation")?;
+            ensure!(
+                total == count,
+                "the count is not {count}: run `library missing list` again"
+            );
+            let by = crate::db::By::CommandLine(&library.name);
+            let done = actions::confirm_missing(pool, by, library.id, as_of, count)
+                .await
+                .context("cannot check the storage")?;
+            match done {
+                Ok(done) => crate::cli::json(&done),
+                Err(Refused::Busy) => bail!("a scan of this library is running"),
+                Err(Refused::Changed) => {
+                    bail!("the list changed: run `library missing list` again")
+                }
+            }
+        }
+    }
 }
 
 async fn get(pool: &PgPool, name: &str) -> Result<Library> {
@@ -421,6 +482,13 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             tx.commit().await?;
             crate::cli::json(&id)
         }
+        Command::ScanStatus => crate::cli::json(&crate::http::latest_scans(pool).await?),
+        Command::ScanStop { name } => {
+            let library = get(pool, &name).await?;
+            let by = crate::db::By::CommandLine(&library.name);
+            crate::cli::json(&actions::stop_scans(pool, by, Some(library.id)).await?)
+        }
+        Command::Missing { action } => missing(pool, action).await,
         Command::Paths { name } => {
             let library = get(pool, &name).await?;
             crate::cli::json(&paths::list(pool, library.id).await?)
@@ -581,11 +649,16 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                 allow_empty,
                 probe_limit,
             };
+            let by = crate::db::By::CommandLine(&library.name);
             if queue {
-                let id = enqueue(&Client::builder(pool.clone()).build()?, job).await?;
-                crate::scheduler::window::request(pool, id).await?;
+                let mut tx = pool.begin().await?;
+                let id = actions::request_scan(pool, &mut tx, by, job).await?;
+                tx.commit().await?;
                 crate::cli::json(&serde_json::json!({"job_id":id}))
             } else {
+                let mut conn = pool.acquire().await?;
+                crate::db::audit_by(&mut conn, by, "scan.requested", "library", library.id).await?;
+                drop(conn);
                 let bootstrap = batch_size.map(|size| bootstrap::Options {
                     batch_size: size as usize,
                     restart: restart_bootstrap,
@@ -795,17 +868,31 @@ pub async fn request(
     reprobe: bool,
     verify: bool,
 ) -> Result<i64> {
+    request_job(pool, tx, Scan::asked(id, reprobe, verify)).await
+}
+
+impl Scan {
+    /// The scan an administrator asks for through the API.
+    pub(crate) fn asked(id: Uuid, reprobe: bool, verify: bool) -> Self {
+        Self {
+            id,
+            reprobe,
+            verify,
+            allow_empty: false,
+            probe_limit: None,
+        }
+    }
+}
+
+async fn request_job(
+    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: Scan,
+) -> Result<i64> {
     sqlx::query("SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR SHARE")
-        .bind(id)
+        .bind(job.id)
         .fetch_one(&mut **tx)
         .await?;
-    let job = Scan {
-        id,
-        reprobe,
-        verify,
-        allow_empty: false,
-        probe_limit: None,
-    };
     let client = Client::builder(pool.clone()).build()?;
     let id = client.insert(job).opts(options()).tx(&mut *tx).await?.id();
     crate::scheduler::window::request(&mut **tx, id).await?;

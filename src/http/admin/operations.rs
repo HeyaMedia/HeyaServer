@@ -172,6 +172,13 @@ pub(super) async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
     Ok(queues)
 }
 
+/// The queues as the admin page lists them, for `queues list`.
+pub(crate) async fn queue_states(pool: &PgPool) -> anyhow::Result<impl Serialize + use<>> {
+    queues(pool)
+        .await
+        .map_err(|_| anyhow::anyhow!("cannot read the queues"))
+}
+
 async fn list_queues(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Queue>>> {
     Ok(Json(queues(&pool).await?))
 }

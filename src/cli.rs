@@ -63,6 +63,11 @@ pub enum Command {
         #[command(subcommand)]
         action: crate::library::Command,
     },
+    /// Inspect the job queues. Commands cannot pause or resume them.
+    Queues {
+        #[command(subcommand)]
+        action: Queues,
+    },
     /// Query the catalogue or manage local metadata bindings.
     Metadata(crate::metadata::Metadata),
     /// Serve the API and local documentation.
@@ -104,6 +109,12 @@ pub enum Command {
     QueuePing,
     /// Print the OpenAPI contract without opening the database.
     Openapi,
+}
+
+#[derive(Subcommand)]
+pub enum Queues {
+    /// Show each queue with its job counts and whether it is paused.
+    List,
 }
 
 impl Cli {

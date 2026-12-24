@@ -15,6 +15,8 @@ mod browse;
 #[path = "service/client.rs"]
 mod client;
 
+#[path = "service/command_line.rs"]
+mod command_line;
 #[path = "service/dashboard.rs"]
 mod dashboard;
 
