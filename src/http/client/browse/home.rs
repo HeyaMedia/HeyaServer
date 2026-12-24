@@ -474,7 +474,101 @@ fn visible(rows: Vec<Preference>) -> Vec<&'static str> {
     ordered
 }
 
+/// Albums for the `music` banner, one recently played and one new in turn.
+fn in_turn(played: &[Uuid], added: &[Uuid], limit: usize) -> Vec<Uuid> {
+    let mut seen = HashSet::new();
+    (0..played.len().max(added.len()))
+        .flat_map(|i| [played.get(i), added.get(i)])
+        .flatten()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .take(limit)
+        .collect()
+}
+
 impl Page {
+    /// The shelf of the `tonight` or `music` banner. Other choices have none.
+    pub(super) async fn banner_picks(
+        &mut self,
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+        choice: &str,
+    ) -> Result<(), ApiError> {
+        match choice {
+            "tonight" => {
+                let ids = progress::continuing(
+                    pool,
+                    user,
+                    libs,
+                    &mut BTreeMap::new(),
+                    &["movie", "episode"],
+                    0,
+                    4,
+                )
+                .await?;
+                self.put("tonight", ids);
+            }
+            "music" => {
+                let (played, _) = media::MusicAlbumShelf::RecentlyPlayed
+                    .read(pool, user, libs, copies, 0, 6)
+                    .await?;
+                let added = newest(pool, libs, &["album"], copies.hidden(), 0, 6)
+                    .await?
+                    .pop()
+                    .map(|row| row.1)
+                    .unwrap_or_default();
+                self.put("music_banner", in_turn(&played, &added, 6));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Say for each banner title whether it has a local trailer. An episode
+    /// takes the trailer of its series.
+    pub(super) async fn mark_trailers(&mut self, pool: &PgPool) -> sqlx::Result<()> {
+        let Some(featured) = self.shelves.get("featured") else {
+            return Ok(());
+        };
+        let parent = |id: Uuid| self.items.iter().find(|item| item.id == id)?.parent_id;
+        let owners: Vec<_> = featured
+            .iter()
+            .filter_map(|id| {
+                let item = self.items.iter().find(|item| item.id == *id)?;
+                let owner = match item.kind.as_str() {
+                    "movie" => Some((item.id, false)),
+                    "series" => Some((item.id, true)),
+                    "episode" => item.parent_id.and_then(parent).map(|series| (series, true)),
+                    _ => None,
+                };
+                Some((item.id, item.library_id, owner))
+            })
+            .collect();
+        let found = futures_util::future::try_join_all(owners.into_iter().map(
+            |(id, library, owner)| async move {
+                let trailer = match owner {
+                    Some((owner, series)) => {
+                        crate::library::extras::list(pool, library, owner, series, None)
+                            .await?
+                            .iter()
+                            .find_map(|extra| extra.trailer())
+                    }
+                    None => None,
+                };
+                std::result::Result::<_, sqlx::Error>::Ok((id, trailer))
+            },
+        ))
+        .await?;
+        for (id, trailer) in found {
+            if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+                item.trailer = Some(trailer.map(|(id, duration_ms)| Trailer { id, duration_ms }));
+            }
+        }
+        Ok(())
+    }
+
     /// The first page of the For you and Recently added artists rows.
     pub(super) async fn home_picks(
         &mut self,

@@ -490,8 +490,20 @@ impl Item {
     }
 }
 
+/// A local trailer. Ask for a ticket for the file as for any extra.
+#[derive(Serialize, JsonSchema)]
+pub(in crate::http) struct Trailer {
+    id: Uuid,
+    duration_ms: Option<i64>,
+}
+
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 pub(in crate::http) struct Item {
+    /// The local trailer of a Home banner title, null without one. Absent on
+    /// every other row.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trailer: Option<Option<Trailer>>,
     #[serde(flatten)]
     #[sqlx(skip)]
     display: display::Display,

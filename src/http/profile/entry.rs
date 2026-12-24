@@ -628,6 +628,8 @@ fn preference(key: &str) -> Option<Preference> {
     Some(match key {
         "compactGrid"
         | "ambient"
+        | "bannerTrailer"
+        | "tintedCaptions"
         | "autoplay"
         | "radioStreams"
         | "normalize"
@@ -636,7 +638,9 @@ fn preference(key: &str) -> Option<Preference> {
         | "skipIntros"
         | "subtitlesForeignOnly" => Boolean,
         "accent" => Accent,
-        "homeBanner" => Choice(&["mixed", "new", "for-you", "off"]),
+        "homeBanner" => Choice(&["mixed", "new", "for-you", "tonight", "music", "off"]),
+        "ambientStrength" => Choice(&["soft", "normal", "strong"]),
+        "bannerHeight" => Choice(&["low", "normal", "tall"]),
         "surface" => Choice(&["dark", "midnight", "dim", "light"]),
         "corners" => Choice(&["rounded", "square"]),
         "motion" => Choice(&["system", "reduced"]),

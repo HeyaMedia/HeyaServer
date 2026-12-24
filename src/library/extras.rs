@@ -52,6 +52,13 @@ pub(crate) struct Extra {
     pub(crate) picture: Option<String>,
 }
 
+impl Extra {
+    /// The file and length of a trailer.
+    pub(crate) fn trailer(&self) -> Option<(Uuid, Option<i64>)> {
+        matches!(self.kind, ExtraType::Trailer).then_some((self.id, self.duration_ms))
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Row {
     id: Uuid,

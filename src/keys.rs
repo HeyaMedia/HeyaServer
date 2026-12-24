@@ -212,6 +212,8 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "listenbrainz_error" => Text,
         "compact_grid"
         | "ambient"
+        | "banner_trailer"
+        | "tinted_captions"
         | "autoplay"
         | "radio_streams"
         | "normalize"
@@ -227,7 +229,9 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         "subtitle_format" => SubtitleOrder,
         "subtitle_style" => Choice(&["None", "Outline", "Box"]),
         "accent" => Accent,
-        "home_banner" => Choice(&["mixed", "new", "for-you", "off"]),
+        "home_banner" => Choice(&["mixed", "new", "for-you", "tonight", "music", "off"]),
+        "ambient_strength" => Choice(&["soft", "normal", "strong"]),
+        "banner_height" => Choice(&["low", "normal", "tall"]),
         "surface" => Choice(&["dark", "midnight", "dim", "light"]),
         "corners" => Choice(&["rounded", "square"]),
         "motion" => Choice(&["system", "reduced"]),

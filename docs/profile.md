@@ -355,9 +355,11 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 
 | Preference names | Accepted values |
 | --- | --- |
-| `ambient`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros`, `skipPreviews`, `subtitlesForeignOnly` | Boolean |
+| `ambient`, `bannerTrailer`, `tintedCaptions`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros`, `skipPreviews`, `subtitlesForeignOnly` | Boolean |
+| `ambientStrength` | `soft`, `normal`, `strong`. `normal` when unset. |
+| `bannerHeight` | `low`, `normal`, `tall`. `normal` when unset. |
 | `accent` | `violet`, `blue`, `teal`, `green`, `amber`, `rose`, `red`, or a color such as `#5fb0e8` |
-| `homeBanner` | `mixed`, `new`, `for-you`, `off`. `mixed` starts with what is in progress. |
+| `homeBanner` | `mixed`, `new`, `for-you`, `tonight`, `music`, `off`. `mixed` starts with what is in progress. `tonight` has up to four films and next episodes in progress. `music` has up to six albums, recently played and new in turn. |
 | `surface` | `dark`, `midnight`, `dim` |
 | `corners` | `rounded`, `square` |
 | `motion` | `system`, `reduced` |

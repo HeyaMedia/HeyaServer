@@ -429,6 +429,9 @@ impl Page {
         }
         if part.is_none() {
             self.home_playable(pool, libs).await?;
+            if let Some(choice) = home::banner_choice(pool, user).await? {
+                self.banner_picks(pool, user, libs, copies, &choice).await?;
+            }
         }
         Ok(())
     }
@@ -456,6 +459,9 @@ impl Page {
     ) -> Result<(), ApiError> {
         match home::banner_choice(pool, user).await?.as_deref() {
             Some("off") => {}
+            Some(choice @ ("tonight" | "music")) => {
+                self.banner_picks(pool, user, libs, copies, choice).await?;
+            }
             Some("for-you") => {
                 self.home_picks(pool, user, libs, copies, Some("for-you"))
                     .await?;
@@ -632,7 +638,21 @@ impl Page {
         for row in self.shelves.values_mut() {
             row.retain(|id| visible.contains(id));
         }
-        if self.shelves.contains_key("playable") {
+        // The `tonight` and `music` banners show their picks as they are.
+        let picked = ["tonight", "music_banner"].into_iter().find_map(|key| {
+            let mut ids = self.shelves.get(key)?.clone();
+            if key == "tonight" {
+                ids.retain(|id| {
+                    items
+                        .iter()
+                        .any(|item| item.id == *id && item.playable != Some(false))
+                });
+            }
+            Some(ids)
+        });
+        if let Some(picked) = picked {
+            self.put("featured", picked);
+        } else if self.shelves.contains_key("playable") {
             let records: std::collections::HashMap<_, _> =
                 items.iter().map(|r| (r.id, r)).collect();
             let mut selected = Vec::new();
@@ -661,6 +681,7 @@ impl Page {
             self.put("featured", selected);
         }
         self.items = items;
+        self.mark_trailers(pool).await?;
         Ok(())
     }
 

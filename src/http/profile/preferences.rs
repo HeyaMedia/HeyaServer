@@ -11,6 +11,9 @@ use super::{ApiError, invalid};
 const SCALARS: &[(&str, &str)] = &[
     ("accent", "accent"),
     ("ambient", "ambient"),
+    ("ambientStrength", "ambient_strength"),
+    ("bannerHeight", "banner_height"),
+    ("bannerTrailer", "banner_trailer"),
     ("audioLanguage", "audio_language"),
     ("autoplay", "autoplay"),
     ("bass", "bass"),
@@ -41,6 +44,7 @@ const SCALARS: &[(&str, &str)] = &[
     ("surface", "surface"),
     ("textScale", "text_scale"),
     ("textSize", "text_size"),
+    ("tintedCaptions", "tinted_captions"),
     ("typeface", "typeface"),
 ];
 
