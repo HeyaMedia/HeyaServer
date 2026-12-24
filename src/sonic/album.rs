@@ -122,30 +122,6 @@ macro_rules! stale {
     };
 }
 
-/// The albums that can be stale: a song is measured, and none still waits for
-/// it. Only their songs are read in full, which most albums of a library that
-/// is still being measured are spared.
-macro_rules! complete {
-    () => {
-        concat!(
-            " AND t.parent_id = ANY(ARRAY(
-                SELECT c.album FROM (
-                    SELECT DISTINCT x.parent_id AS album FROM sonic_analysis p
-                    JOIN entity_files s ON s.file_id = p.file_id
-                    JOIN entities x ON x.id = s.entity_id AND x.kind = 'track'
-                    WHERE p.loudness_blocks IS NOT NULL
-                ) c
-                WHERE NOT EXISTS (SELECT FROM entities o CROSS JOIN LATERAL (",
-            played!("o"),
-            ") g
-                    WHERE o.parent_id = c.album AND o.kind = 'track' AND o.available
-                      AND NOT EXISTS (SELECT FROM sonic_analysis q
-                          WHERE q.file_id = g.id AND q.loudness_blocks IS NOT NULL)
-                      AND g.id::text NOT IN (SELECT file_id FROM failed))))"
-        )
-    };
-}
-
 type Stale = (Uuid, String, Vec<Uuid>);
 
 async fn store(pool: &PgPool, (album, key, files): Stale) -> Result<()> {
@@ -173,10 +149,30 @@ async fn store(pool: &PgPool, (album, key, files): Stale) -> Result<()> {
 
 /// Bring albums up to date from the stored song measurements. Reads no media.
 pub(crate) async fn sweep(pool: &PgPool) -> Result<usize> {
-    let albums: Vec<Stale> = sqlx::query_as(stale!(complete!())).fetch_all(pool).await?;
+    let round = crate::rounds::begin(pool, "album_loudness", 5).await?;
+    // A song that was given up no longer holds its album back.
+    let given_up: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT s.entity_id FROM river_job j
+         JOIN entity_files s ON s.file_id=(j.args->>'item_id')::uuid
+         WHERE j.kind='track_loudness' AND j.state='discarded' AND j.finalized_at>=$1",
+    )
+    .bind(round.since)
+    .fetch_all(pool)
+    .await?;
+    let albums: Vec<Stale> = sqlx::query_as(stale!(
+        " AND t.parent_id = ANY(ARRAY(SELECT x.parent_id FROM entities x
+              WHERE x.id = ANY($1) AND x.kind = 'track'))"
+    ))
+    .bind([round.songs.as_slice(), &given_up].concat())
+    .fetch_all(pool)
+    .await?;
     let count = albums.len();
     for album in albums {
         store(pool, album).await?;
+    }
+    // A full batch can have left albums behind.
+    if count < 500 {
+        round.finish(pool).await?;
     }
     Ok(count)
 }
