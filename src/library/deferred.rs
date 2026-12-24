@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction, postgres::PgAdvisoryLock};
 use uuid::Uuid;
 
+use super::standstill::Watch;
 use super::{
     Kind, Library, catalog,
     inventory::{self, facts},
@@ -598,9 +599,10 @@ async fn step(
                     let update = Progress::new(Task::LibraryProcess, Some(library.id), phase)
                         .at(&candidate.path);
                     progress::report(&mut *session, update).await;
-                    let outcome = tokio::time::timeout(
-                        Duration::from_secs(45),
-                        process_file(
+                    let watch = Watch::new();
+                    let volume = &volume.watched(&watch);
+                    let outcome = watch
+                        .run(process_file(
                             &mut *session,
                             volume,
                             library.kind,
@@ -610,10 +612,9 @@ async fn step(
                             cache,
                             scope,
                             report,
-                        ),
-                    )
-                    .await;
-                    if let Ok(Ok(Some(result))) = &outcome {
+                        ))
+                        .await;
+                    if let Some(Ok(Some(result))) = &outcome {
                         let size = result
                             .probe
                             .as_ref()
@@ -631,6 +632,11 @@ async fn step(
         .flatten()
         .collect();
     outcomes.sort_by_key(|(index, _)| *index);
+    // A share that answers nothing at all is not the file's fault: the job
+    // waits, and no file spends a try.
+    if outcomes.iter().any(|(_, outcome)| outcome.is_none()) {
+        volume::answered(volume.identity()).await??;
+    }
     for report in extra {
         stats.inspected += report.inspected;
         stats.reused += report.reused;
@@ -640,7 +646,8 @@ async fn step(
     {
         for (index, outcome) in outcomes {
             let candidate = &work[index];
-            let result = match outcome.context("file processing timed out").and_then(|r| r) {
+            let stalled = outcome.is_none();
+            let result = match outcome.unwrap_or_else(|| Err(anyhow::anyhow!("read_stalled"))) {
                 Ok(Some(mut result)) => {
                     // A dropped SMB read looks like a corrupt container to
                     // ffprobe. A system-mounted share also looks local. Give
@@ -691,10 +698,14 @@ async fn step(
                                 Duration::from_secs(5 * 4_u64.pow(candidate.attempts as u32));
                             delay = Some(delay.map_or(wait, |old: Duration| old.max(wait)));
                         }
-                    } else if strict {
+                    } else if strict && !stalled {
                         return Err(error);
                     } else {
-                        result.failure = Some("inspection_failed");
+                        result.failure = Some(if stalled {
+                            "read_stalled"
+                        } else {
+                            "inspection_failed"
+                        });
                         let attempts = candidate.attempts + 1;
                         if attempts < ATTEMPTS {
                             let wait = Duration::from_secs(5 * 4_u64.pow(attempts as u32 - 1));

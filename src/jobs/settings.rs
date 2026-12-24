@@ -71,12 +71,13 @@ macro_rules! limits {
     };
 }
 
-/// A scan loads the library, so it has no limit of its own.
+/// Loading a library has no total limit: a slow share is only slow. Reading a
+/// file ends only when it stands still.
 pub(crate) const LIMITS: [Limit; 14] = limits![
     "library_scan": None,
-    "library_identify": Some(30),
-    "library_process": Some(180),
-    "library_probe": Some(6 * 3600),
+    "library_identify": None,
+    "library_process": None,
+    "library_probe": None,
     "sonic_analysis": Some(300),
     "detect_markers": Some(6 * 3600),
     "track_loudness": Some(660),

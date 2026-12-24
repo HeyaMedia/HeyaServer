@@ -276,6 +276,17 @@ impl<'a> From<&'a mut sqlx::PgConnection> for Access<'a> {
 }
 
 impl Volume {
+    /// The same volume, telling `watch` whenever network storage answers.
+    pub(crate) fn watched(&self, watch: &super::standstill::Watch) -> Self {
+        match self {
+            Self::Local(local) => Self::Local(local.clone()),
+            Self::Remote(remote) => Self::Remote(Arc::new(super::standstill::Reporting {
+                inner: remote.clone(),
+                watch: watch.clone(),
+            })),
+        }
+    }
+
     /// SMB roots load the configuration and credential for their own path.
     /// Scan connections are independent of playback connections.
     pub(crate) async fn open<'a>(

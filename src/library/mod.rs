@@ -12,6 +12,7 @@ mod parse;
 pub(crate) mod probe;
 pub(crate) mod progress;
 mod scan;
+mod standstill;
 pub(crate) use scan::{Confirmation, Held, Refused, confirm as confirm_held, held as held_files};
 pub(crate) mod short_songs;
 pub(crate) use catalog::{

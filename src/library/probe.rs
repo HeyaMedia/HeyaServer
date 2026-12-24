@@ -54,7 +54,7 @@ pub(crate) async fn output_with_timeout(
         .take()
         .context("missing inspector output")?
         .take(limit + 1);
-    tokio::time::timeout(budget, async {
+    tokio::time::timeout(unwatched(budget), async {
         let mut bytes = Vec::new();
         stdout.read_to_end(&mut bytes).await?;
         if bytes.len() as u64 > limit {
@@ -79,6 +79,15 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// Where a standstill watch guards the reading, the tool has no limit of its own.
+fn unwatched(budget: Duration) -> Duration {
+    if super::standstill::watched() {
+        Duration::from_secs(7 * 24 * 3600)
+    } else {
+        budget
+    }
+}
+
 /// Like [`output_with_timeout`], for work whose failure has to be explained.
 /// The error carries the last lines FFmpeg wrote, which can name the source.
 pub(crate) async fn output_or_reason(
@@ -99,6 +108,7 @@ pub(crate) async fn output_or_reason(
         .context("missing media output")?
         .take(limit + 1);
     let mut stderr = child.stderr.take().context("missing media log")?;
+    let budget = unwatched(budget);
     tokio::time::timeout(budget, async {
         let mut bytes = Vec::new();
         let mut log = Vec::new();
