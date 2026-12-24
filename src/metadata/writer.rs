@@ -309,7 +309,7 @@ pub(super) async fn apply(
         }
         _ => {}
     }
-    values.extend(super::ratings::values(&record.detail));
+    values.extend(super::ratings::values(record));
     details(tx, id, values).await
 }
 

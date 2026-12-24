@@ -100,9 +100,27 @@ fn by_country(detail: &Detail) -> BTreeMap<&str, &str> {
     ratings
 }
 
+/// How many voted on a film or show, where the most did. It tells which of a
+/// person's titles is the best known.
+fn votes(record: &Record) -> Option<(&'static str, String)> {
+    matches!(
+        record.detail,
+        Detail::Movie(_) | Detail::Tv(_) | Detail::Anime(_)
+    )
+    .then(|| {
+        record
+            .ratings
+            .iter()
+            .filter_map(|rating| rating.votes)
+            .max()
+    })
+    .flatten()
+    .map(|votes| ("rating_votes", votes.to_string()))
+}
+
 /// The detail rows of a record.
-pub(super) fn values(detail: &Detail) -> Vec<(&'static str, String)> {
-    let ratings = by_country(detail);
+pub(super) fn values(record: &Record) -> Vec<(&'static str, String)> {
+    let ratings = by_country(&record.detail);
     let us = ratings.get("US").map(|v| ("content_rating", v.to_string()));
     us.into_iter()
         .chain(
@@ -110,13 +128,14 @@ pub(super) fn values(detail: &Detail) -> Vec<(&'static str, String)> {
                 .iter()
                 .map(|(region, value)| ("certification", format!("{region}:{value}"))),
         )
+        .chain(votes(record))
         .collect()
 }
 
-/// Titles that were downloaded before the rows existed get them once, from the
-/// saved documents. Nothing is asked from the metadata service. A title
+/// Titles that were downloaded before the rows of ratings by country and of
+/// votes existed get them once, from the saved documents. Nothing is asked from the metadata service. A title
 /// without a saved document waits for its normal refresh.
-const JOB: &str = "certifications:1";
+const JOB: &str = "title_rows:1";
 const ROUND: i64 = 200;
 const PAUSE: Duration = Duration::from_secs(2);
 const DONE: Duration = Duration::from_secs(3600);
@@ -128,7 +147,7 @@ pub(super) async fn run(pool: &PgPool) {
             Ok(true) => PAUSE,
             Ok(false) => DONE,
             Err(error) => {
-                tracing::warn!(%error, "could not fill the age ratings by country");
+                tracing::warn!(%error, "could not fill the rows of saved titles");
                 DONE
             }
         };
@@ -161,7 +180,7 @@ async fn pass(pool: &PgPool) -> Result<bool> {
         });
         let state = match record {
             Some(record) => {
-                add(pool, *id, &record.detail).await?;
+                add(pool, *id, &record).await?;
                 "filled"
             }
             None => "no_document",
@@ -172,12 +191,12 @@ async fn pass(pool: &PgPool) -> Result<bool> {
     Ok(!titles.is_empty())
 }
 
-async fn add(pool: &PgPool, id: Uuid, detail: &Detail) -> Result<()> {
-    let rows: Vec<String> = values(detail)
+/// Adds the rows of a kind that the title has none of.
+async fn add(pool: &PgPool, id: Uuid, record: &Record) -> Result<()> {
+    let (keys, rows): (Vec<&str>, Vec<String>) = values(record)
         .into_iter()
-        .filter(|(key, _)| *key == "certification")
-        .map(|(_, value)| value)
-        .collect();
+        .filter(|(key, _)| matches!(*key, "certification" | "rating_votes"))
+        .unzip();
     if rows.is_empty() {
         return Ok(());
     }
@@ -190,12 +209,13 @@ async fn add(pool: &PgPool, id: Uuid, detail: &Detail) -> Result<()> {
         .await?;
     sqlx::query(
         "INSERT INTO entities_details(entity_id,key,ordinal,value)
-         SELECT $1,'certification',$2+(r.n-1)::int,r.value
-         FROM unnest($3::text[]) WITH ORDINALITY r(value,n)
-         WHERE NOT EXISTS (SELECT FROM entities_details WHERE entity_id=$1 AND key='certification')",
+         SELECT $1,r.key,$2+(row_number() OVER (PARTITION BY r.key ORDER BY r.n)-1)::int,r.value
+         FROM unnest($3::text[],$4::text[]) WITH ORDINALITY r(key,value,n)
+         WHERE NOT EXISTS (SELECT FROM entities_details d WHERE d.entity_id=$1 AND d.key=r.key)",
     )
     .bind(id)
     .bind(writer::PROVIDER_ORDINAL)
+    .bind(keys)
     .bind(rows)
     .execute(&mut *tx)
     .await?;

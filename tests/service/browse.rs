@@ -298,6 +298,12 @@ async fn credits_and_progress(
     assert_eq!(rows(&hit["people"]).len(), 1);
     assert_eq!(hit["people"][0]["id"], person.to_string());
     assert_eq!(hit["people"][0]["titles"], 1);
+    let known: String = sqlx::query_scalar("SELECT title FROM entities WHERE id=$1")
+        .bind(film)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(hit["people"][0]["known"], known);
     assert_eq!(
         page(api, &format!("?view=person&person={person}")).await["items"][0]["details"]["cast"][0]
             ["character"],

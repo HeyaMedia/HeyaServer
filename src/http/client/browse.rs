@@ -3192,6 +3192,9 @@ struct PersonHit {
     name: String,
     photo: Option<String>,
     titles: i64,
+    /// The film or show of the libraries that the person is best known for, of
+    /// those that the account may see.
+    known: Option<String>,
 }
 
 impl Page {

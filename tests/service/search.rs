@@ -179,6 +179,11 @@ async fn pages(api: &Api<'_>, private: Uuid) {
     assert_eq!(ids(&search["filters"]), filters);
     assert_eq!(ids(&search["sections"]), groups);
     assert!(rows(&page["people"]).iter().all(|row| row["titles"] == 2));
+    assert!(
+        rows(&page["people"])
+            .iter()
+            .all(|row| row["known"].is_string())
+    );
     assert!(!page.to_string().contains(&private.to_string()));
     for (section, (group, total)) in rows(&search["sections"]).iter().zip(expected) {
         assert_eq!(section["total"], total);

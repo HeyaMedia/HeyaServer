@@ -581,14 +581,30 @@ impl Query<'_> {
         sql.push(
             " GROUP BY p.id,p.name,p.photo,p.rank)
              SELECT count(*),coalesce((SELECT jsonb_agg(row) FROM (
-                SELECT id,name,photo,titles FROM matches ORDER BY rank,",
+                SELECT found.*,(SELECT coalesce(b.display_title,b.title)
+                    FROM credits c JOIN entities b ON b.id=c.entity_id
+                    LEFT JOIN entities_details v ON v.entity_id=b.id AND v.key='rating_votes'",
+        );
+        // The title that a person is best known for, of those that the
+        // account can see. Read for the people of the page only.
+        scope(
+            &mut sql,
+            self.libraries,
+            &["movie", "tv", "anime"],
+            &self.request.copies,
+        );
+        sql.push(
+            " AND c.person_id=found.id::uuid AND c.role IN ('cast','crew')
+                    ORDER BY v.value::bigint DESC NULLS LAST,b.rating DESC NULLS LAST,b.title,b.id
+                    LIMIT 1) AS known
+                FROM (SELECT id,name,photo,titles FROM matches ORDER BY rank,",
         );
         self.card_order(&mut sql);
         sql.push("titles DESC,name,id LIMIT ")
             .push_bind(i64::from(self.limit))
             .push(" OFFSET ")
             .push_bind(i64::from(self.request.offset))
-            .push(") row),'[]'::jsonb) FROM matches");
+            .push(") found) row),'[]'::jsonb) FROM matches");
         let mut tx = matching::planned(pool).await?;
         let (count, SqlJson(people)): (i64, SqlJson<Vec<PersonHit>>) =
             sql.build_query_as().fetch_one(&mut *tx).await?;
