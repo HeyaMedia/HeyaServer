@@ -65,8 +65,8 @@ pub(super) async fn available(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<U
 #[derive(Serialize, JsonSchema, Debug, PartialEq)]
 pub(super) struct LyricLine {
     /// Milliseconds from the beginning of the track. Null for plain text.
-    at_ms: Option<i64>,
-    text: String,
+    pub(super) at_ms: Option<i64>,
+    pub(super) text: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -82,9 +82,16 @@ pub(super) async fn read(
     Path(Identity { id }): Path<Identity>,
 ) -> Result<axum::response::Response, ApiError> {
     // The header tells where the lines came from.
-    let from = |source: &'static str, lines: Vec<LyricLine>| {
-        ([("lyrics-source", source)], Json(lines)).into_response()
-    };
+    let (source, lines) = lines(&pool, session.user, id).await?;
+    Ok(([("lyrics-source", source)], Json(lines)).into_response())
+}
+
+/// The lines of a song that this account may open, and where they came from.
+pub(super) async fn lines(
+    pool: &PgPool,
+    account: Uuid,
+    id: Uuid,
+) -> Result<(&'static str, Vec<LyricLine>), ApiError> {
     let source = sqlx::query_as::<_, Source>(concat!(
         "SELECT source.* FROM entities i
          JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
@@ -99,8 +106,8 @@ pub(super) async fn read(
     ))
     .bind(id)
     .bind(MAX_BYTES as i64)
-    .bind(session.user)
-    .fetch_optional(&pool)
+    .bind(account)
+    .fetch_optional(pool)
     .await?;
     let invalid = || ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_lyrics");
     let Some(source) = source else {
@@ -115,12 +122,12 @@ pub(super) async fn read(
         ))
         .bind(id)
         .bind(MAX_BYTES as i64)
-        .bind(session.user)
-        .fetch_optional(&pool)
+        .bind(account)
+        .fetch_optional(pool)
         .await?;
         let Some(raw) = raw else {
-            let lines = online::read(&pool, session.user, id).await?;
-            return Ok(from("lrclib", lines));
+            let lines = online::read(pool, account, id).await?;
+            return Ok(("lrclib", lines));
         };
         let value = Key::lookup(Scope::Entity, "lyrics")
             .and_then(|key| key.parse(&raw))
@@ -128,10 +135,10 @@ pub(super) async fn read(
         return value
             .public_text()
             .and_then(parse)
-            .map(|lines| from("catalog", lines))
+            .map(|lines| ("catalog", lines))
             .ok_or_else(invalid);
     };
-    let reader = files::open(&pool, &source.file).await?;
+    let reader = files::open(pool, &source.file).await?;
     let (path, len) = (reader.target().to_owned(), reader.size());
     if source.embedded {
         let file = reader.into_blocking().await;
@@ -140,7 +147,7 @@ pub(super) async fn read(
             .map_err(ApiError::unavailable)?
             .ok_or_else(invalid)?;
         return parse(&text)
-            .map(|lines| from("embedded", lines))
+            .map(|lines| ("embedded", lines))
             .ok_or_else(invalid);
     }
     let mut data = String::new();
@@ -153,7 +160,7 @@ pub(super) async fn read(
         return Err(invalid());
     }
     parse(&data)
-        .map(|lines| from("sidecar", lines))
+        .map(|lines| ("sidecar", lines))
         .ok_or_else(invalid)
 }
 

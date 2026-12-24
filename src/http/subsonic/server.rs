@@ -15,7 +15,11 @@ pub(super) fn extensions() -> Node {
     let entry = |name: &str| Node::new().set("name", name).numbers("versions", vec![1]);
     Node::new().many(
         "openSubsonicExtensions",
-        vec![entry("apiKeyAuthentication"), entry("formPost")],
+        vec![
+            entry("apiKeyAuthentication"),
+            entry("formPost"),
+            entry("songLyrics"),
+        ],
     )
 }
 

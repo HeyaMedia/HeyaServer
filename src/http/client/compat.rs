@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use axum::http::StatusCode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -55,6 +56,27 @@ impl Session {
         length_ms: i64,
     ) -> Result<Result<(), &'static str>, ApiError> {
         progress::listens::played(pool, self, id, song_and_file, started_at, length_ms).await
+    }
+
+    /// The lines of a song, with the time of each in milliseconds when it is
+    /// known. None for a song without lyrics that can be read.
+    pub(in crate::http) async fn lyrics(
+        &self,
+        pool: &PgPool,
+        song: Uuid,
+    ) -> Result<Vec<(Option<i64>, String)>, ApiError> {
+        match super::lyrics::lines(pool, self.user, song).await {
+            Ok((_, lines)) => Ok(lines.into_iter().map(|l| (l.at_ms, l.text)).collect()),
+            Err(error)
+                if matches!(
+                    error.status(),
+                    StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+                ) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The songs that the rules of a smart playlist of this account pick now.

@@ -481,6 +481,18 @@ for name, key in (("getArtists", "index"), ("getMusicFolders", "musicFolder"), (
 expect("search without a library", [len(x) for x in call("search3", ME, query="")["searchResult3"].values()], [0, 0, 0])
 sql(BOX, "INSERT INTO library_access SELECT * FROM kept; DROP TABLE kept")
 
+# Lyrics from a file beside the song. A song without any has an empty list.
+by_title = {s["title"].split()[0]: s["id"] for s in songs}
+got = call("getLyricsBySongId", ME, id=by_title["sine"])["lyricsList"]["structuredLyrics"]
+expect("lyrics with times", got, [{"lang": "und", "synced": True, "line": [
+    {"start": 1500, "value": "One & <two>"}, {"start": 62250, "value": "Three"}]}])
+got = call("getLyricsBySongId", ME, id=by_title["brown"])["lyricsList"]["structuredLyrics"]
+expect("lyrics without times", got, [{"lang": "und", "synced": False, "line": [{"value": "First"}, {"value": "Second"}]}])
+expect("no lyrics", call("getLyricsBySongId", ME, id=by_title["pink"])["lyricsList"], {"structuredLyrics": []})
+call("getLyricsBySongId", ME, code=70, id=album["id"])
+call("getLyricsBySongId", ME, code=10)
+expect("the app is told", "songLyrics" in [e["name"] for e in call("getOpenSubsonicExtensions", "")["openSubsonicExtensions"]], True)
+
 # The switch, the end of a password, and the log.
 switch(False)
 expect("off", ask(f"/rest/ping?{ME}")[0], 404)

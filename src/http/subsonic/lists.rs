@@ -199,6 +199,29 @@ pub(super) async fn song(pool: &PgPool, caller: &Caller, params: &Params) -> Ans
     Ok(Node::new().one("song", found.ok_or(Refusal::Missing)?))
 }
 
+/// The lyrics of a song, with times when Heya has them.
+pub(super) async fn lyrics(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
+    let id = params.id("id")?;
+    songs::songs(pool, caller, &[id])
+        .await?
+        .pop()
+        .ok_or(Refusal::Missing)?;
+    let lines = caller.heya().lyrics(pool, id).await?;
+    let mut found = Vec::new();
+    if !lines.is_empty() {
+        let synced = lines.iter().all(|(at, _)| at.is_some());
+        let lines = lines.into_iter().map(|(at, text)| {
+            let at = at.filter(|_| synced);
+            Node::new().maybe("start", at).text("value", text)
+        });
+        // Heya does not know the language.
+        let lyrics = Node::new().set("lang", "und").set("synced", synced);
+        found.push(lyrics.many("line", lines.collect()));
+    }
+    let list = Node::new().many("structuredLyrics", found);
+    Ok(Node::new().one("lyricsList", list))
+}
+
 /// An artist or an album as a folder.
 pub(super) async fn directory(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
     let id = params.id("id")?;

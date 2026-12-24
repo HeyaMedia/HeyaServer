@@ -130,6 +130,7 @@ async fn answer(
         "getArtist" => lists::artist(pool, &caller, params).await?,
         "getAlbum" => lists::album(pool, &caller, params).await?,
         "getSong" => lists::song(pool, &caller, params).await?,
+        "getLyricsBySongId" => lists::lyrics(pool, &caller, params).await?,
         "getMusicDirectory" => lists::directory(pool, &caller, params).await?,
         "getGenres" => lists::genres(pool, &caller, params).await?,
         "getAlbumList2" => lists::album_list(pool, &caller, params, true).await?,
