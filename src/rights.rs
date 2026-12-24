@@ -18,6 +18,8 @@ pub(crate) struct Rights {
     pub permissions: Permissions,
     #[sqlx(flatten)]
     pub limits: Limits,
+    #[sqlx(flatten)]
+    pub age: Age,
     /// Devices that can play at once. None is no limit.
     pub max_streams: Option<i32>,
 }
@@ -107,13 +109,127 @@ impl Limits {
 macro_rules! columns {
     () => {
         "a.id AS account,a.is_admin AS admin,a.max_video_height,a.max_video_kbps,a.max_music_kbps,
-         a.may_convert_video,a.max_streams,a.may_download,
+         a.may_convert_video,a.max_streams,a.may_download,a.max_age,a.show_unrated,
          (a.is_admin OR a.may_edit_metadata) AS may_edit_metadata,
          (a.is_admin OR a.may_see_activity) AS may_see_activity,
          ARRAY(SELECT g.library_id FROM library_access g
                JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
                WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries"
     };
+}
+
+/// The oldest audience whose films and shows an account may see. Music, books
+/// and podcasts carry no rating, and the limit does not apply to them.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    sqlx::FromRow,
+    serde::Deserialize,
+    serde::Serialize,
+    schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Age {
+    /// Years, 0 to 21. Null or left out is no limit.
+    pub max_age: Option<i16>,
+    /// Whether an account with a limit also sees titles without a rating.
+    #[serde(default)]
+    pub show_unrated: bool,
+}
+
+impl Age {
+    /// Whether a title that no library holds is left out. It has no rating, so
+    /// it counts as unrated.
+    pub(crate) fn hides_unheld(&self) -> bool {
+        self.max_age.is_some() && !self.show_unrated
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.max_age.is_none_or(|age| (0..=21).contains(&age))
+    }
+
+    /// The same condition as [`age_open`] for a query that is put together,
+    /// with the values in it. Nothing for an account without a limit, so that
+    /// its queries are not changed at all. `item` is the alias of the row in
+    /// `entities`.
+    pub(crate) fn condition(&self, item: &str) -> String {
+        match self.max_age {
+            None => String::new(),
+            Some(max) => {
+                let unrated = if self.show_unrated { 0 } else { i16::MAX };
+                format!(" AND coalesce({item}.min_age,{unrated})<={max} ")
+            }
+        }
+    }
+
+    /// Whether something that was open before may be closed now.
+    fn stricter_than(&self, old: &Self) -> bool {
+        match (self.max_age, old.max_age) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(new), Some(before)) => new < before || (old.show_unrated && !self.show_unrated),
+        }
+    }
+}
+
+/// The condition that keeps a list to the films and shows that the age limit of
+/// an account lets through, for a query with the account as a parameter.
+/// `item` is the alias of the row in `entities`. It starts with `AND`.
+macro_rules! age_open {
+    ($item:literal, $account:literal) => {
+        concat!(
+            " AND coalesce(",
+            $item,
+            ".min_age,(SELECT age_unrated(",
+            $account,
+            ")))<=(SELECT age_ceiling(",
+            $account,
+            ")) "
+        )
+    };
+}
+pub(crate) use age_open;
+
+/// Whether the age limit of the account lets it have this file.
+pub(crate) async fn file_allowed(
+    conn: impl sqlx::PgExecutor<'_>,
+    rights: &Rights,
+    file: Uuid,
+) -> sqlx::Result<bool> {
+    if rights.age.max_age.is_none() {
+        return Ok(true);
+    }
+    sqlx::query_scalar("SELECT age_allows_file($1,$2)")
+        .bind(rights.account)
+        .bind(file)
+        .fetch_one(conn)
+        .await
+}
+
+/// Store the age limit. A stricter one ends the running streams.
+pub(crate) async fn set_age(conn: &mut PgConnection, account: Uuid, new: Age) -> sqlx::Result<()> {
+    let old: Age =
+        sqlx::query_as("SELECT max_age,show_unrated FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(account)
+            .fetch_one(&mut *conn)
+            .await?;
+    sqlx::query("UPDATE accounts SET max_age=$2,show_unrated=$3 WHERE id=$1")
+        .bind(account)
+        .bind(new.max_age)
+        .bind(new.show_unrated)
+        .execute(&mut *conn)
+        .await?;
+    if new.stricter_than(&old) {
+        sqlx::query("DELETE FROM playback_sessions WHERE account_id=$1")
+            .bind(account)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
 }
 
 /// The rights of an account that did not come through [`bearer`]. None when it
@@ -450,8 +566,15 @@ pub(crate) async fn unchanged(conn: &mut PgConnection, rights: &Rights) -> sqlx:
          FROM accounts WHERE id=$1 FOR SHARE",
     )
     .bind(rights.account)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
+    let age: Age = sqlx::query_as("SELECT max_age,show_unrated FROM accounts WHERE id=$1")
+        .bind(rights.account)
+        .fetch_one(conn)
+        .await?;
+    if age.max_age != rights.age.max_age || age.show_unrated != rights.age.show_unrated {
+        return Ok(false);
+    }
     let limits = Limits {
         max_video_height: now.max_video_height,
         max_video_kbps: now.max_video_kbps,
@@ -578,10 +701,12 @@ pub(crate) async fn has_limits(conn: &mut PgConnection, account: Uuid) -> sqlx::
 /// Lift every limit, for an account that becomes an administrator.
 pub(crate) async fn clear_limits(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
     set_streaming(conn, account, Streaming::NONE).await?;
-    sqlx::query("UPDATE accounts SET may_download=true,max_age=NULL WHERE id=$1")
-        .bind(account)
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "UPDATE accounts SET may_download=true,max_age=NULL,show_unrated=false WHERE id=$1",
+    )
+    .bind(account)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
