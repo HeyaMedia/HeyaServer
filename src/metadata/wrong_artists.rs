@@ -23,6 +23,7 @@ use super::{
     work::{self, ACTIVE_LIBRARIES},
 };
 use anyhow::Result;
+use futures_util::future::join_all;
 use heya_metadata_client::{Client, Error, Uuid, api::LinkQuery};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
@@ -41,6 +42,8 @@ const RETRY: Duration = Duration::from_secs(60 * 60);
 /// What one run may spend on reads, so that the service has room for matching.
 const BUDGET: Duration = Duration::from_secs(5);
 const PATIENCE: Duration = Duration::from_secs(15);
+/// Credits read at once. The client gathers them into bulk reads.
+const READS: usize = 32;
 
 /// One artist that an album record credits.
 #[derive(Serialize, Deserialize)]
@@ -129,25 +132,17 @@ impl Fill {
             .collect();
         missing.sort_unstable();
         missing.dedup();
-        let fetch = async |record: Option<&Uuid>| match record {
-            Some(&record) => Some((
-                record,
-                tokio::time::timeout(PATIENCE, read(client, record)).await,
-            )),
-            None => None,
-        };
-        // A few at a time: a whole library has many albums.
-        for chunk in missing.chunks(4) {
+        // Several at a time: a whole library has many albums and songs.
+        for chunk in missing.chunks(READS) {
             if self.down || Instant::now() > until {
                 return Ok(false);
             }
-            let found = tokio::join!(
-                fetch(chunk.first()),
-                fetch(chunk.get(1)),
-                fetch(chunk.get(2)),
-                fetch(chunk.get(3)),
-            );
-            for (record, credits) in [found.0, found.1, found.2, found.3].into_iter().flatten() {
+            let found = join_all(chunk.iter().map(|&record| async move {
+                let read = tokio::time::timeout(PATIENCE, read(client, record));
+                (record, read.await)
+            }))
+            .await;
+            for (record, credits) in found {
                 match credits {
                     Ok(Ok(credits)) => {
                         let kept = serde_json::to_string(&Stored {
