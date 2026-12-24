@@ -2,6 +2,7 @@
 //! handlers and queries ask it. `library_access` stays the only truth about
 //! which libraries an account can open.
 
+use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -14,6 +15,159 @@ pub(crate) struct Rights {
     /// The libraries that the account can open.
     #[allow(dead_code)]
     pub libraries: Vec<Uuid>,
+    #[sqlx(flatten)]
+    pub limits: Limits,
+    /// Devices that can play at once. None is no limit.
+    pub max_streams: Option<i32>,
+}
+
+/// The best that an account may receive. None is no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct Limits {
+    /// As in "1080p": a picture of 1080 rows, or one as wide as that allows.
+    pub max_video_height: Option<i32>,
+    pub max_video_kbps: Option<i32>,
+    pub max_music_kbps: Option<i32>,
+    pub may_convert_video: bool,
+}
+
+impl Limits {
+    pub(crate) const NONE: Self = Self {
+        max_video_height: None,
+        max_video_kbps: None,
+        max_music_kbps: None,
+        may_convert_video: true,
+    };
+
+    /// The bitrate of the smaller copy of a song that fits the music limit.
+    /// None without a limit, or when no copy is small enough.
+    pub(crate) fn music_copy(&self) -> Option<u32> {
+        let most = u32::try_from(self.max_music_kbps?).ok()?;
+        [320, 256, 192, 128].into_iter().find(|kbps| *kbps <= most)
+    }
+
+    /// The longer and the shorter side of the largest picture.
+    pub(crate) fn picture(&self) -> Option<(u32, u32)> {
+        let rows = u32::try_from(self.max_video_height?).ok()?;
+        Some((rows.saturating_mul(16).div_ceil(9), rows))
+    }
+
+    /// Whether the original file is within these limits, from its stored
+    /// facts. A file whose size or rate is not known is not.
+    pub(crate) fn allows_original(&self, probe: &Value) -> bool {
+        let bitrate_bound = |streams_video: bool| {
+            if streams_video {
+                self.max_video_kbps
+            } else {
+                self.max_music_kbps
+            }
+        };
+        if self.max_video_height.is_none()
+            && self.max_video_kbps.is_none()
+            && self.max_music_kbps.is_none()
+        {
+            return true;
+        }
+        let Some(streams) = probe["streams"].as_array() else {
+            return false;
+        };
+        let video = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
+        if let (Some(video), Some((long, short))) = (video, self.picture()) {
+            let side = |key: &str| video[key].as_u64().filter(|side| *side > 0);
+            let Some((width, height)) = side("width").zip(side("height")) else {
+                return false;
+            };
+            if width.max(height) > u64::from(long) || width.min(height) > u64::from(short) {
+                return false;
+            }
+        }
+        let Some(most) = bitrate_bound(video.is_some()) else {
+            return true;
+        };
+        let rate = |bits: &Value| {
+            bits.as_u64()
+                .or_else(|| bits.as_str().and_then(|bits| bits.parse().ok()))
+        };
+        // A song is judged by its sound: the cover beside it is not played.
+        let sound = streams
+            .iter()
+            .find(|s| s["codec_type"] == "audio")
+            .filter(|_| video.is_none())
+            .and_then(|s| rate(&s["bit_rate"]));
+        sound
+            .or_else(|| rate(&probe["format"]["bit_rate"]))
+            .is_some_and(|bits| bits.div_ceil(1000) <= u64::try_from(most).unwrap_or_default())
+    }
+}
+
+/// The columns of [`Rights`], for a query over `accounts a`.
+macro_rules! columns {
+    () => {
+        "a.id AS account,a.is_admin AS admin,a.max_video_height,a.max_video_kbps,a.max_music_kbps,
+         a.may_convert_video,a.max_streams,
+         ARRAY(SELECT g.library_id FROM library_access g
+               JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
+               WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries"
+    };
+}
+
+/// The rights of an account that did not come through [`bearer`]. None when it
+/// is disabled or gone.
+#[allow(dead_code)]
+pub(crate) async fn of(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<Rights>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM accounts a WHERE a.id=$1 AND NOT a.disabled"
+    ))
+    .bind(account)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether the account may have this file as it is: for downloads and for
+/// players that take the original. Ask after checking that the file is open to
+/// the account at all.
+pub(crate) async fn original_allowed(
+    pool: &PgPool,
+    rights: &Rights,
+    file: Uuid,
+) -> anyhow::Result<bool> {
+    if rights.limits == Limits::NONE {
+        return Ok(true);
+    }
+    let mut conn = pool.acquire().await?;
+    original_allowed_on(&mut conn, rights, file).await
+}
+
+/// The same, on a connection that the caller already holds.
+pub(crate) async fn original_allowed_on(
+    conn: &mut PgConnection,
+    rights: &Rights,
+    file: Uuid,
+) -> anyhow::Result<bool> {
+    // Books are neither pictures in motion nor sound.
+    if rights.limits == Limits::NONE || is_book(conn, file).await? {
+        return Ok(true);
+    }
+    let facts = crate::library::inventory::facts::load(conn, &[file]).await?;
+    Ok(facts
+        .get(&file)
+        .is_some_and(|facts| rights.limits.allows_original(&facts.probe)))
+}
+
+async fn is_book(conn: &mut PgConnection, file: Uuid) -> sqlx::Result<bool> {
+    let book: Option<bool> = sqlx::query_scalar(
+        "SELECT l.kind::text='books' FROM library_files f
+         JOIN library_paths p ON p.id=f.library_path_id JOIN libraries l ON l.id=p.library_id
+         WHERE f.id=$1",
+    )
+    .bind(file)
+    .fetch_optional(conn)
+    .await?;
+    Ok(book == Some(true))
 }
 
 /// A sign-in or API token that still opens the server.
@@ -31,13 +185,11 @@ pub(crate) struct Bearer {
 /// it was revoked, has expired or its account is disabled. An API token never
 /// has more rights than its account.
 pub(crate) async fn bearer(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<Bearer>> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "WITH active AS (
-            SELECT s.id AS session,a.id AS account,a.is_admin AS admin,a.username,s.api_token,
-                ARRAY(SELECT g.library_id FROM library_access g
-                      JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
-                      WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries
-            FROM account_sessions s JOIN accounts a ON a.id=s.account_id
+            SELECT s.id AS session,a.username,s.api_token,",
+        columns!(),
+        " FROM account_sessions s JOIN accounts a ON a.id=s.account_id
             WHERE s.token_hash=$1 AND NOT a.disabled AND s.revoked_at IS NULL
               AND s.expires_at>now()
          ), seen AS (
@@ -45,8 +197,8 @@ pub(crate) async fn bearer(pool: &PgPool, digest: &[u8]) -> sqlx::Result<Option<
             WHERE s.id=active.session AND s.revoked_at IS NULL
               AND (s.last_seen_at IS NULL OR s.last_seen_at < now() - interval '1 minute'
                    OR (s.api_token AND s.last_seen_at = s.created_at))
-         ) SELECT * FROM active",
-    )
+         ) SELECT * FROM active"
+    ))
     .bind(digest)
     .fetch_optional(pool)
     .await
@@ -118,9 +270,265 @@ pub(crate) async fn set_all_libraries(
     Ok(())
 }
 
+/// How long a stream counts after its player last read from it, so that a
+/// player that crashed does not hold its place for long.
+const QUIET: &str = "60 seconds";
+pub(crate) const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A ticket that reads again after it was quiet gave up its place, and takes one
+/// anew. A route asks this only for such a ticket.
+pub(crate) async fn resume_stream(pool: &PgPool, playback: Uuid) -> sqlx::Result<bool> {
+    let quiet: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT account_id,account_session_id,file_id FROM playback_sessions
+         WHERE id=$1 AND coalesce(last_read_at,created_at)<=clock_timestamp()-$2::interval",
+    )
+    .bind(playback)
+    .bind(QUIET)
+    .fetch_optional(pool)
+    .await?;
+    let Some((account, session, file)) = quiet else {
+        return Ok(true);
+    };
+    let Some(rights) = of(pool, account).await? else {
+        return Ok(false);
+    };
+    let mut tx = pool.begin().await?;
+    if !stream_free(&mut tx, &rights, session, file).await? {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE playback_sessions SET last_read_at=clock_timestamp() WHERE id=$1")
+        .bind(playback)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Whether the sign-in can start a stream of this file. Other sign-ins that play
+/// count against the number; the same one never counts against itself. Books
+/// are read, not streamed: they are never refused and never counted. Holds a lock
+/// on the account until the transaction ends, so take it before any row.
+pub(crate) async fn stream_free(
+    conn: &mut PgConnection,
+    rights: &Rights,
+    session: Uuid,
+    file: Uuid,
+) -> sqlx::Result<bool> {
+    let Some(most) = rights.max_streams else {
+        return Ok(true);
+    };
+    if is_book(conn, file).await? {
+        return Ok(true);
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('heya.streams:'||$1::text,0))")
+        .bind(rights.account)
+        .execute(&mut *conn)
+        .await?;
+    let others: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT s.account_session_id) FROM playback_sessions s
+         JOIN library_files f ON f.id=s.file_id
+         JOIN library_paths p ON p.id=f.library_path_id JOIN libraries l ON l.id=p.library_id
+         WHERE s.account_id=$1 AND s.account_session_id<>$2 AND s.expires_at>clock_timestamp()
+           AND coalesce(s.last_read_at,s.created_at)>clock_timestamp()-$3::interval
+           AND l.kind::text<>'books'",
+    )
+    .bind(rights.account)
+    .bind(session)
+    .bind(QUIET)
+    .fetch_one(conn)
+    .await?;
+    Ok(others < i64::from(most))
+}
+
+/// Whether the limits are still those the request was planned with. Locks the
+/// account row until the transaction ends, so that a change cannot slip in
+/// between this and a new ticket.
+pub(crate) async fn unchanged(conn: &mut PgConnection, rights: &Rights) -> sqlx::Result<bool> {
+    let now: Streaming = sqlx::query_as(
+        "SELECT max_video_height,max_video_kbps,max_music_kbps,may_convert_video,max_streams
+         FROM accounts WHERE id=$1 FOR SHARE",
+    )
+    .bind(rights.account)
+    .fetch_one(conn)
+    .await?;
+    let limits = Limits {
+        max_video_height: now.max_video_height,
+        max_video_kbps: now.max_video_kbps,
+        max_music_kbps: now.max_music_kbps,
+        may_convert_video: now.may_convert_video,
+    };
+    Ok(limits == rights.limits && now.max_streams == rights.max_streams)
+}
+
+/// The streaming limits of an account, as an administrator sets them. A field
+/// that is null or left out is no limit.
+#[derive(
+    Clone, Copy, Debug, sqlx::FromRow, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Streaming {
+    #[serde(default)]
+    #[schemars(range(min = 144, max = 8640))]
+    pub max_video_height: Option<i32>,
+    #[serde(default)]
+    #[schemars(range(min = 500, max = 200000))]
+    pub max_video_kbps: Option<i32>,
+    #[serde(default)]
+    #[schemars(range(min = 128, max = 10000))]
+    pub max_music_kbps: Option<i32>,
+    /// False lets the account only play video that needs no conversion.
+    #[serde(default = "yes")]
+    pub may_convert_video: bool,
+    /// Sign-ins that can play at the same time.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 100))]
+    pub max_streams: Option<i32>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Streaming {
+    const NONE: Self = Self {
+        max_video_height: None,
+        max_video_kbps: None,
+        max_music_kbps: None,
+        may_convert_video: true,
+        max_streams: None,
+    };
+
+    pub(crate) fn valid(&self) -> bool {
+        let within = |value: Option<i32>, least, most| {
+            value.is_none_or(|value| (least..=most).contains(&value))
+        };
+        within(self.max_video_height, 144, 8640)
+            && within(self.max_video_kbps, 500, 200_000)
+            && within(self.max_music_kbps, 128, 10_000)
+            && within(self.max_streams, 1, 100)
+    }
+
+    pub(crate) fn limited(&self) -> bool {
+        Self::NONE.stricter_than(self) || self.stricter_than(&Self::NONE)
+    }
+
+    /// Whether anything that was allowed before is not allowed now.
+    fn stricter_than(&self, old: &Self) -> bool {
+        let lower = |new: Option<i32>, old: Option<i32>| {
+            new.is_some_and(|new| old.is_none_or(|old| new < old))
+        };
+        lower(self.max_video_height, old.max_video_height)
+            || lower(self.max_video_kbps, old.max_video_kbps)
+            || lower(self.max_music_kbps, old.max_music_kbps)
+            || lower(self.max_streams, old.max_streams)
+            || old.may_convert_video && !self.may_convert_video
+    }
+}
+
+/// Store the limits of an account. A limit that got stricter ends the running
+/// streams in the same transaction: the player asks again and gets a plan
+/// within the limits, or a refusal. Raising a limit stops nothing.
+pub(crate) async fn set_streaming(
+    conn: &mut PgConnection,
+    account: Uuid,
+    new: Streaming,
+) -> sqlx::Result<()> {
+    let old: Streaming = sqlx::query_as(
+        "SELECT max_video_height,max_video_kbps,max_music_kbps,may_convert_video,max_streams
+         FROM accounts WHERE id=$1 FOR UPDATE",
+    )
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE accounts SET max_video_height=$2,max_video_kbps=$3,max_music_kbps=$4,
+            may_convert_video=$5,max_streams=$6 WHERE id=$1",
+    )
+    .bind(account)
+    .bind(new.max_video_height)
+    .bind(new.max_video_kbps)
+    .bind(new.max_music_kbps)
+    .bind(new.may_convert_video)
+    .bind(new.max_streams)
+    .execute(&mut *conn)
+    .await?;
+    if new.stricter_than(&old) {
+        sqlx::query("DELETE FROM playback_sessions WHERE account_id=$1")
+            .bind(account)
+            .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Whether the account has any limit that an administrator must not have.
+pub(crate) async fn has_limits(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT max_video_height IS NOT NULL OR max_video_kbps IS NOT NULL
+            OR max_music_kbps IS NOT NULL OR NOT may_convert_video OR max_streams IS NOT NULL
+            OR NOT may_download OR max_age IS NOT NULL
+         FROM accounts WHERE id=$1",
+    )
+    .bind(account)
+    .fetch_one(conn)
+    .await
+}
+
+/// Lift every limit, for an account that becomes an administrator.
+pub(crate) async fn clear_limits(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
+    set_streaming(conn, account, Streaming::NONE).await?;
+    sqlx::query("UPDATE accounts SET may_download=true,max_age=NULL WHERE id=$1")
+        .bind(account)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_original_over_a_limit_is_refused() {
+        let film = serde_json::json!({"format":{"bit_rate":"8000000"},"streams":[
+            {"codec_type":"video","width":1920,"height":800}]});
+        let song = serde_json::json!({"format":{"bit_rate":"900000"},"streams":[
+            {"codec_type":"audio"},
+            {"codec_type":"video","width":3000,"height":3000,"disposition":{"attached_pic":1}}]});
+        assert!(Limits::NONE.allows_original(&Value::Null));
+        let limits = |height, video, music| Limits {
+            max_video_height: height,
+            max_video_kbps: video,
+            max_music_kbps: music,
+            may_convert_video: true,
+        };
+        assert!(limits(Some(1080), Some(8000), Some(320)).allows_original(&film));
+        assert!(!limits(Some(720), None, None).allows_original(&film));
+        assert!(!limits(None, Some(7999), None).allows_original(&film));
+        // A cover is no picture in motion, and a film is no music.
+        assert!(limits(Some(480), Some(1000), None).allows_original(&song));
+        assert!(!limits(None, None, Some(320)).allows_original(&song));
+        assert!(limits(None, None, Some(320)).allows_original(&film));
+        assert!(!limits(Some(1080), None, None).allows_original(&Value::Null));
+    }
+
+    #[test]
+    fn only_a_stricter_limit_ends_streams() {
+        let limited = Streaming {
+            max_video_kbps: Some(4000),
+            max_streams: Some(2),
+            ..Streaming::NONE
+        };
+        assert!(limited.stricter_than(&Streaming::NONE) && limited.limited());
+        assert!(!Streaming::NONE.stricter_than(&limited));
+        assert!(!limited.stricter_than(&limited));
+        let lower = Streaming {
+            max_video_kbps: Some(3000),
+            ..limited
+        };
+        assert!(lower.stricter_than(&limited) && !limited.stricter_than(&lower));
+        assert!(!Streaming::NONE.limited());
+    }
 
     #[test]
     fn the_last_administrator_cannot_leave() {

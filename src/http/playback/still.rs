@@ -42,8 +42,13 @@ pub(in crate::http) async fn still(
         .extension()
         .and_then(|v| v.to_str())
         .unwrap_or("");
-    let plan =
-        plan::decide(&probe, &Profile::default(), extension).map_err(|_| StillError::Failed)?;
+    let plan = plan::decide(
+        &probe,
+        &Profile::default(),
+        extension,
+        &crate::rights::Limits::NONE,
+    )
+    .map_err(|_| StillError::Failed)?;
     let video = plan.video.ok_or(StillError::Failed)?;
     let input = files::input(pool, file)
         .await

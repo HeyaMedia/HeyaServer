@@ -158,7 +158,23 @@ async fn download(
         audible: Some(audible),
         ..PreparedSong::default()
     };
-    if let Some(job) = quality.and_then(|kbps| smaller_copy(&selection, &candidate, kbps)) {
+    // Over the account's music limit, only a smaller copy may be kept.
+    let limits = session.rights.limits;
+    let forced = !limits.allows_original(&candidate.source.probe);
+    let quality = if forced {
+        let most = limits
+            .music_copy()
+            .filter(|_| !profile.bit_perfect)
+            .ok_or_else(|| super::super::refused("quality_not_allowed"))?;
+        Some(quality.map_or(most, |asked| asked.min(most)))
+    } else {
+        quality
+    };
+    let job = quality.and_then(|kbps| smaller_copy(&selection, &candidate, kbps));
+    if forced && job.is_none() {
+        return Err(super::super::refused("quality_not_allowed"));
+    }
+    if let Some(job) = job {
         let (stream, kbps) = (job.stream, job.kbps);
         download.kbps = Some(kbps);
         let Some(copy) = encoded::ready_or_start(pool, job).await? else {

@@ -233,6 +233,7 @@ pub(super) async fn successor(
             state.item_id,
             Some(state.file_id),
             &pending.state.profile,
+            &session.rights.limits,
         )
         .await?;
         if pending.state.part_index != state.part_index + 1

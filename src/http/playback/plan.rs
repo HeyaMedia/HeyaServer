@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::rights::Limits;
+
 #[derive(Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Preset {
@@ -133,6 +135,12 @@ impl Profile {
             .filter(|kbps| matches!(kbps, 128 | 192 | 256 | 320))?;
         self.max_kbps = None;
         (!self.bit_perfect && !self.exclusive).then_some(kbps)
+    }
+
+    /// The player reads only whole, seekable files: it takes no converted
+    /// stream, so a limit reaches it as a smaller copy.
+    pub(super) fn seekable_files_only(&self) -> bool {
+        self.hls == Some(false) && !self.fragmented_mp4
     }
 
     pub(super) fn compatible_stream(&mut self) {
@@ -638,12 +646,39 @@ pub(super) fn bitmap_subtitle(codec: &str) -> bool {
     matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle")
 }
 
-pub fn decide(probe: &Value, profile: &Profile, extension: &str) -> Result<Plan, &'static str> {
-    let result = decide_quality(probe, profile, extension);
+/// How a player gets one file, within what the account may receive. A file
+/// that only the account's limits stand in the way of is `quality_not_allowed`
+/// or `conversion_not_allowed`.
+pub fn decide(
+    probe: &Value,
+    profile: &Profile,
+    extension: &str,
+    limits: &Limits,
+) -> Result<Plan, &'static str> {
+    let result = decide_or_fall_back(probe, profile, extension, limits);
+    match result {
+        Err(code)
+            if *limits != Limits::NONE
+                && code != "conversion_not_allowed"
+                && decide_or_fall_back(probe, profile, extension, &Limits::NONE).is_ok() =>
+        {
+            Err("quality_not_allowed")
+        }
+        result => result,
+    }
+}
+
+fn decide_or_fall_back(
+    probe: &Value,
+    profile: &Profile,
+    extension: &str,
+    limits: &Limits,
+) -> Result<Plan, &'static str> {
+    let result = decide_quality(probe, profile, extension, limits);
     if result.is_err() && profile.allow_quality_fallback && profile.quality != Quality::Auto {
         let mut fallback = profile.clone();
         fallback.quality = Quality::Auto;
-        let mut plan = decide_quality(probe, &fallback, extension)?;
+        let mut plan = decide_quality(probe, &fallback, extension, limits)?;
         plan.reasons.push("quality_fallback".into());
         return Ok(plan);
     }
@@ -651,7 +686,13 @@ pub fn decide(probe: &Value, profile: &Profile, extension: &str) -> Result<Plan,
 }
 
 impl Plan {
-    pub(super) fn offer_qualities(&mut self, probe: &Value, profile: &Profile, extension: &str) {
+    pub(super) fn offer_qualities(
+        &mut self,
+        probe: &Value,
+        profile: &Profile,
+        extension: &str,
+        limits: &Limits,
+    ) {
         let Some(video) = probe["streams"].as_array().and_then(|streams| {
             let index = self.video?;
             streams.iter().find(|stream| stream["index"] == index)
@@ -675,7 +716,14 @@ impl Plan {
             let current = id == self.quality;
             if !current
                 && kbps > 0
-                && (!known_size || hdr && h > 1080 || id != Quality::P240 && long < w && short < h)
+                && (!known_size
+                    || hdr && h > 1080
+                    || id != Quality::P240 && long < w && short < h
+                    // A preset above the account's limits is not offered.
+                    || limits.picture().is_some_and(|(_, rows)| h > rows)
+                    || limits
+                        .max_video_kbps
+                        .is_some_and(|most| u32::try_from(most).is_ok_and(|most| kbps > most)))
             {
                 continue;
             }
@@ -684,7 +732,7 @@ impl Plan {
             } else {
                 let mut candidate = profile.clone();
                 candidate.quality = id;
-                decide_quality(probe, &candidate, extension)
+                decide_quality(probe, &candidate, extension, limits)
                     .ok()
                     .and_then(|plan| plan.output)
             };
@@ -704,7 +752,12 @@ impl Plan {
     }
 }
 
-fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'static str> {
+fn decide_quality(
+    probe: &Value,
+    p: &Profile,
+    extension: &str,
+    limits: &Limits,
+) -> Result<Plan, &'static str> {
     let max_channels = p.max_channels.unwrap_or(match p.preset {
         Preset::Portable => 2,
         Preset::Native => 8,
@@ -807,6 +860,27 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
         None if p.quality == Quality::Original => (None, None, None),
         None => (p.max_width, p.max_height, p.max_kbps),
     };
+    // The account's limits hold whatever the player asks for.
+    let lower = |asked: Option<u32>, most: Option<u32>| asked.into_iter().chain(most).min();
+    let picture = limits.picture().filter(|_| video.is_some());
+    let picture = picture.map(|(long, short)| {
+        if portrait {
+            (short, long)
+        } else {
+            (long, short)
+        }
+    });
+    let max_width = lower(max_width, picture.map(|(width, _)| width));
+    let max_height = lower(max_height, picture.map(|(_, height)| height));
+    let rate_limit = if video.is_some() {
+        limits.max_video_kbps
+    } else {
+        limits.max_music_kbps
+    };
+    let max_kbps = lower(
+        max_kbps,
+        rate_limit.and_then(|rate| u32::try_from(rate).ok()),
+    );
     // Missing transfer tags alone are common. Wide-gamut high-bit-depth material
     // or HDR side data without a recognized transfer cannot be mapped faithfully.
     let ambiguous_hdr = source_dynamic_range == Some(DynamicRange::Unknown)
@@ -1097,6 +1171,9 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
     {
         return Err("unsupported_dolby_vision");
     }
+    if transcode && video.is_some() && !limits.may_convert_video {
+        return Err("conversion_not_allowed");
+    }
     let action = if direct {
         Action::Direct
     } else if transcode {
@@ -1275,6 +1352,45 @@ fn decide_quality(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an account without limits gets.
+    fn decide(probe: &Value, p: &Profile, extension: &str) -> Result<Plan, &'static str> {
+        super::decide(probe, p, extension, &Limits::NONE)
+    }
+
+    #[test]
+    fn account_limits_lower_the_quality_or_refuse_it() {
+        let probe = serde_json::json!({
+            "format":{"format_name":"matroska,webm","duration":"60","bit_rate":"9000000"},
+            "streams":[
+                {"index":0,"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p",
+                 "width":1920,"height":1080},
+                {"index":1,"codec_type":"audio","codec_name":"aac","channels":2}]});
+        let player = Profile::default();
+        let limits = Limits {
+            max_video_height: Some(720),
+            ..Limits::NONE
+        };
+        let plan = super::decide(&probe, &player, "mkv", &limits).unwrap();
+        assert_eq!(plan.action, Action::Transcode);
+        assert_eq!((plan.width, plan.height), (1280, 720));
+        let fixed = Limits {
+            may_convert_video: false,
+            ..limits
+        };
+        assert_eq!(
+            super::decide(&probe, &player, "mkv", &fixed).unwrap_err(),
+            "conversion_not_allowed"
+        );
+        let original = Profile {
+            quality: Quality::Original,
+            ..Profile::default()
+        };
+        assert_eq!(
+            super::decide(&probe, &original, "mkv", &limits).unwrap_err(),
+            "quality_not_allowed"
+        );
+    }
     use serde_json::json;
     #[test]
     fn use_cheapest_compatible_path() {

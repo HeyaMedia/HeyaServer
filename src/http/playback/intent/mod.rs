@@ -209,6 +209,7 @@ async fn build(
         selection.item,
         request.file_id,
         &request.profile,
+        &session.rights.limits,
     )
     .await?;
     let resume = if matches!(request.intent, Intent::Resume | Intent::Episode) {
@@ -313,7 +314,15 @@ impl Pending {
         if action == Transition::NextEpisode
             && let Some(id) = next
             && crate::library::markers::online::enabled(pool).await?
-            && let Ok(work) = versions::choose(pool, session.user, id, None, &state.profile).await
+            && let Ok(work) = versions::choose(
+                pool,
+                session.user,
+                id,
+                None,
+                &state.profile,
+                &session.rights.limits,
+            )
+            .await
             && let Some(part) = work.parts.first()
         {
             crate::library::markers::online::prefetch(pool, part.file_id);

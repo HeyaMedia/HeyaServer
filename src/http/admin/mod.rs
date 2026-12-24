@@ -144,6 +144,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
                 &["invalid_input", "music_library_required"]
             } else if id == "adminDetectMarkers" || id == "adminConfigureLibrary" {
                 &["invalid_input", "episode_library_required"]
+            } else if id == "adminChangeUser" {
+                &["invalid_input", "admin_limit"]
             } else {
                 &["invalid_input"]
             },
@@ -186,7 +188,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
     }
     let conflicts: &[&str] = match id {
         "adminCreateUser" | "adminAddLibrary" => &["already_exists"],
-        "adminChangeUser" | "adminDeleteUser" => &["cannot_remove_own_admin_access"],
+        "adminChangeUser" => &["cannot_remove_own_admin_access", "clears_limits"],
+        "adminDeleteUser" => &["cannot_remove_own_admin_access"],
         "adminConfigureLibrary" => &["already_exists", "scan_active", "network_watch_unsupported"],
         "adminDeleteLibrary" => &["scan_active"],
         "adminReviewDecision" => &[

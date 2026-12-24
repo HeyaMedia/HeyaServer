@@ -55,6 +55,8 @@ struct User {
     library_ids: Vec<Uuid>,
     /// The account gets every library, also the ones added later.
     all_libraries: bool,
+    #[sqlx(flatten)]
+    streaming: crate::rights::Streaming,
     sessions: i64,
     /// Time played in the last 30 days, without pauses and seeks.
     played_ms_30d: i64,
@@ -63,6 +65,7 @@ struct User {
 
 async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<User>>> {
     Ok(Json(sqlx::query_as("SELECT id,username,is_admin admin,NOT disabled AS enabled,all_libraries,
+        max_video_height,max_video_kbps,max_music_kbps,may_convert_video,max_streams,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
         (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
         (SELECT coalesce(sum(played_ms),0)::bigint FROM play_events WHERE account_id=a.id AND started_at>now()-interval '30 days') played_ms_30d,
@@ -130,6 +133,13 @@ struct Change {
     /// Grant every library, also the ones added later. `false` keeps the
     /// libraries the account has now. Do not send `true` with a list.
     all_libraries: Option<bool>,
+    /// Replace all streaming limits. Omit to keep them. A stricter limit ends
+    /// the account's running streams. An administrator cannot have any.
+    streaming: Option<crate::rights::Streaming>,
+    /// Making an account with limits an administrator lifts them. Without
+    /// this the request is refused with `clears_limits`.
+    #[serde(default)]
+    clears_limits: bool,
     /// Resetting the password revokes all current sessions.
     password: Option<String>,
 }
@@ -162,6 +172,22 @@ async fn change(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
+    let admin_after = input.admin.unwrap_or(current);
+    if let Some(streaming) = &input.streaming {
+        if !streaming.valid() {
+            return Err(invalid());
+        }
+        if admin_after && streaming.limited() {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "admin_limit"));
+        }
+    }
+    if admin_after && !current && crate::rights::has_limits(&mut tx, id).await? {
+        if !input.clears_limits {
+            return Err(conflict("clears_limits"));
+        }
+        crate::rights::clear_limits(&mut tx, id).await?;
+        audit(&mut tx, &actor, "user.limits", id).await?;
+    }
     sqlx::query(
         "UPDATE accounts SET disabled=coalesce(NOT $2,disabled),is_admin=coalesce($3,is_admin),
         password_hash=coalesce($4,password_hash) WHERE id=$1",
@@ -177,6 +203,10 @@ async fn change(
         || input.admin.is_some_and(|admin| admin != current)
     {
         crate::account::revoke(&mut *tx, crate::account::Revoke::All(id)).await?;
+    }
+    if let Some(streaming) = input.streaming {
+        crate::rights::set_streaming(&mut tx, id, streaming).await?;
+        audit(&mut tx, &actor, "user.limits", id).await?;
     }
     if let Some(all) = all {
         crate::rights::set_all_libraries(&mut tx, id, all).await?;

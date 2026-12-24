@@ -2,8 +2,12 @@
 
 use reqwest::Method;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::support::{Api, Postgres, Service};
+use super::{
+    reading_fixtures::make_audio,
+    support::{Api, Postgres, Service},
+};
 
 fn text(value: &Value) -> &str {
     value.as_str().expect("string")
@@ -60,6 +64,132 @@ async fn an_account_with_all_libraries_gets_new_ones() {
     let row = users.as_array().unwrap();
     let row = row.iter().find(|row| row["username"] == "viewer").unwrap();
     assert_eq!(row["all_libraries"], false);
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn streaming_limits_are_enforced() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let folder = tempfile::tempdir().unwrap();
+    make_audio(folder.path()).await;
+    let path = folder.path().to_str().unwrap().to_owned();
+    service
+        .cli(&["library", "add", "music", "music", &path])
+        .await;
+    service.cli(&["library", "scan", "music"]).await;
+    service.cli(&["user", "grant", "viewer", "music"]).await;
+    let server = service.start("serve").await;
+    let (administrator, credentials) = (owner, viewer);
+    let owner = Api::login(&service, &server, &administrator).await;
+    let phone = Api::login(&service, &server, &credentials).await;
+    let desk = Api::login(&service, &server, &credentials).await;
+    let account = text(&phone.get("/v1/sessions/current").await["id"]).to_owned();
+    let user = format!("/v1/admin/users/{account}");
+    let file: Uuid = sqlx::query_scalar(
+        "SELECT id FROM library_files WHERE status='ok' AND class='primary' ORDER BY path LIMIT 1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let ticket = format!("/v1/files/{file}/ticket");
+    let content = format!("/v1/files/{file}/content");
+    let limits = |music: Option<i32>, streams: Option<i32>| {
+        json!({"streaming":{"max_video_height":null,"max_video_kbps":null,
+            "max_music_kbps":music,"may_convert_video":true,"max_streams":streams}})
+    };
+
+    let one = limits(None, Some(1));
+    owner.request(Method::PATCH, &user, Some(&one), 204).await;
+    phone.request(Method::POST, &ticket, None, 200).await;
+    // The same sign-in never counts against itself.
+    phone.request(Method::POST, &ticket, None, 200).await;
+    let refused = desk.request(Method::POST, &ticket, None, 409).await;
+    assert_eq!(refused["error"], "stream_limit");
+
+    // A stricter limit ends what runs; the original is then over it.
+    let low = limits(Some(128), Some(1));
+    owner.request(Method::PATCH, &user, Some(&low), 204).await;
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_sessions")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
+    sqlx::query("UPDATE file_streams SET bitrate_bps=900000 WHERE file_id=$1 AND kind='audio'")
+        .bind(file)
+        .execute(&db)
+        .await
+        .unwrap();
+    let refused = phone.request(Method::POST, &ticket, None, 403).await;
+    assert_eq!(refused["error"], "quality_not_allowed");
+    assert_eq!(phone.send_status(Method::GET, &content, None).await, 403);
+
+    // A player of whole files gets a smaller copy, and its ticket opens only that.
+    let track: Uuid = sqlx::query_scalar("SELECT entity_id FROM entity_files WHERE file_id=$1")
+        .bind(file)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let body = json!({"item":track,"intent":"start","profile":{"preset":"native",
+        "max_channels":32,"max_opus_channels":2,"hls":false,"exclusive":false}});
+    let play = phone
+        .request(Method::POST, "/v1/play/audio", Some(&body), 201)
+        .await;
+    let playback = text(&play["playback"]["id"]).to_owned();
+    let copy = text(&play["playback"]["url"]).to_owned();
+    assert!(copy.contains("/audio.m4a?ticket="), "{copy}");
+    let token = copy.split_once("?ticket=").unwrap().1;
+    let closed = [
+        format!("{content}?ticket={token}"),
+        format!("/v1/playback/{playback}/index.m3u8?ticket={token}"),
+        format!("/v1/playback/{playback}/0.ts?ticket={token}"),
+        format!("/v1/playback/{playback}/stream.mp4?ticket={token}"),
+    ];
+    for path in &closed {
+        assert_eq!(
+            phone.send_status(Method::GET, path, None).await,
+            404,
+            "{path}"
+        );
+    }
+    assert_eq!(phone.send_status(Method::GET, &copy, None).await, 200);
+    // After a restart the session is gone from memory and stays closed.
+    server.stop().await;
+    let server = service.start("serve").await;
+    let phone = Api::login(&service, &server, &credentials).await;
+    for path in &closed {
+        let status = phone.send_status(Method::GET, path, None).await;
+        assert!(status >= 400, "{path}: {status}");
+    }
+    let owner = Api::login(&service, &server, &administrator).await;
+
+    // An administrator has no limits, and lifting them is asked for first.
+    let both = json!({"admin":true,"streaming":low["streaming"]});
+    owner.request(Method::PATCH, &user, Some(&both), 400).await;
+    let promote = json!({"admin":true});
+    owner
+        .request(Method::PATCH, &user, Some(&promote), 409)
+        .await;
+    service
+        .cli_result(&["user", "promote", "viewer"], false)
+        .await;
+    let promote = json!({"admin":true,"clears_limits":true});
+    owner
+        .request(Method::PATCH, &user, Some(&promote), 204)
+        .await;
+    let limited: bool = sqlx::query_scalar(
+        "SELECT max_music_kbps IS NOT NULL OR max_streams IS NOT NULL FROM accounts
+         WHERE username='viewer'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(!limited);
     server.stop().await;
 }
 

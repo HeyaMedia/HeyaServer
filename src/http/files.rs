@@ -67,12 +67,38 @@ pub(super) struct Ticket {
     expires_in_seconds: u32,
 }
 
+/// Refuse the original of a file that the account may only have in a lower
+/// quality. Ask after checking that the file is open to the account at all.
+pub(super) async fn check_original(
+    conn: &mut sqlx::PgConnection,
+    rights: &crate::rights::Rights,
+    file: Uuid,
+) -> Result<(), ApiError> {
+    if crate::rights::original_allowed_on(conn, rights, file)
+        .await
+        .map_err(ApiError::unavailable)?
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(StatusCode::FORBIDDEN, "quality_not_allowed"))
+    }
+}
+
 pub(super) async fn ticket(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Ticket>, ApiError> {
     let token = account::token();
+    let mut tx = pool.begin().await?;
+    if !crate::rights::stream_free(&mut tx, &session.rights, session.id, id).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
+    }
+    // The limits must still be the ones of the request, until the ticket exists.
+    // The account row is locked first, as in a change of the limits.
+    if !crate::rights::unchanged(&mut tx, &session.rights).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "playback_changed"));
+    }
     let expires_in_seconds: i32 = sqlx::query_scalar(
         "INSERT INTO playback_sessions (id,account_id,account_session_id,file_id,ticket_hash,file_stamp,expires_at,mode)
          SELECT $1,s.account_id,s.id,f.id,$2,f.content_stamp,least(s.expires_at,now()+interval '4 hours'),'direct'
@@ -91,9 +117,12 @@ pub(super) async fn ticket(
     .bind(id)
     .bind(session.id)
     .bind(session.digest)
-    .fetch_optional(&pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(hidden)?;
+    // The file is open to the account. Is the original within its limits?
+    check_original(&mut tx, &session.rights, id).await?;
+    tx.commit().await?;
     Ok(Json(Ticket {
         url: format!("/v1/files/{id}/content?ticket={token}"),
         expires_in_seconds: expires_in_seconds as u32,
@@ -257,6 +286,7 @@ struct DeliveryFile {
     playback_id: Option<Uuid>,
     subtitle_stamp: Option<String>,
     planned: bool,
+    quiet: bool,
 }
 
 pub(super) async fn content(
@@ -285,12 +315,13 @@ pub(super) async fn content(
     let query = if ticket {
         active_ticket!(
             "SELECT f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
-                    p.id AS playback_id,subtitle.stamp AS subtitle_stamp,p.container IS NOT NULL AS planned",
+                    p.id AS playback_id,subtitle.stamp AS subtitle_stamp,p.container IS NOT NULL AS planned,
+                    a.max_streams IS NOT NULL AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds' AS quiet",
             "AND f.id=$1 AND p.ticket_hash=$2 AND p.mode='direct'"
         )
     } else {
         "SELECT f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
-                NULL::uuid AS playback_id,NULL::text AS subtitle_stamp,false AS planned
+                NULL::uuid AS playback_id,NULL::text AS subtitle_stamp,false AS planned,false AS quiet
          FROM library_files f JOIN library_paths root ON root.id=f.library_path_id
          JOIN libraries l ON l.id=root.library_id JOIN library_access g ON g.library_id=l.id
          JOIN accounts a ON a.id=g.account_id JOIN account_sessions s ON s.account_id=a.id
@@ -307,8 +338,26 @@ pub(super) async fn content(
     let playback_id = delivery.playback_id;
     let planned = delivery.planned;
     let subtitle_stamp = delivery.subtitle_stamp;
+    let quiet = delivery.quiet;
+    // A ticket was checked when it was made, and a stricter limit removes it.
+    // The account token has no such row: ask now, and while the file is sent.
+    let limits = if ticket {
+        None
+    } else {
+        let bearer = crate::rights::bearer(&pool, &hash)
+            .await?
+            .ok_or_else(unauthorized)?;
+        let mut conn = pool.acquire().await?;
+        check_original(&mut conn, &bearer.rights, id).await?;
+        Some(bearer.rights.limits)
+    };
     if let Some(playback) = playback_id.filter(|_| planned) {
-        super::playback::check_direct_state(playback, subtitle_stamp.as_deref())?;
+        super::playback::check_full_file(playback, subtitle_stamp.as_deref())?;
+    }
+    if let Some(playback) = playback_id.filter(|_| quiet)
+        && !crate::rights::resume_stream(&pool, playback).await?
+    {
+        return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
     }
     let file = delivery.file;
     let mut handle = open(&pool, &file).await?;
@@ -370,6 +419,14 @@ pub(super) async fn content(
                 || since.elapsed() >= Duration::from_secs(1)
             {
                 let active = if let Some(playback) = playback_id {
+                    // A reader that stalled for long gave up its place.
+                    if since.elapsed() >= crate::rights::QUIET_FOR
+                        && !crate::rights::resume_stream(&pool, playback)
+                            .await
+                            .map_err(std::io::Error::other)?
+                    {
+                        return Err(std::io::Error::other("playback ended"));
+                    }
                     if planned
                         && super::playback::check_direct_state(playback, subtitle_stamp.as_deref())
                             .is_err()
@@ -395,6 +452,19 @@ pub(super) async fn content(
                         .await
                         .map_err(std::io::Error::other)?
                         .is_some_and(|row| row.file.stamp == stamp)
+                        && match crate::rights::bearer(&pool, &hash)
+                            .await
+                            .map_err(std::io::Error::other)?
+                        {
+                            // A changed limit ends it only when the file is over it now.
+                            Some(now) => {
+                                Some(now.rights.limits) == limits
+                                    || crate::rights::original_allowed(&pool, &now.rights, id)
+                                        .await
+                                        .map_err(std::io::Error::other)?
+                            }
+                            None => false,
+                        }
                 };
                 if !active {
                     return Err(std::io::Error::other("playback ended"));

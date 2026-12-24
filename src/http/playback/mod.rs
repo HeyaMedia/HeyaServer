@@ -62,6 +62,15 @@ fn bad(code: &'static str) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code)
 }
 
+/// Why a file cannot be planned. A limit of the account is a missing right.
+fn refused(code: &'static str) -> ApiError {
+    if matches!(code, "quality_not_allowed" | "conversion_not_allowed") {
+        ApiError::new(StatusCode::FORBIDDEN, code)
+    } else {
+        bad(code)
+    }
+}
+
 fn ticketed(op: TransformOperation<'_>) -> TransformOperation<'_> {
     op.security_requirement(TICKET_SECURITY)
         .response::<401, Json<Problem>>()
@@ -239,6 +248,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 struct Source {
     file: files::LocalFile,
     probe: Value,
+    /// What the account that asks may receive.
+    limits: crate::rights::Limits,
 }
 
 macro_rules! source_access {
@@ -284,7 +295,11 @@ async fn source(pool: &PgPool, session: &Session, id: Uuid) -> Result<Source> {
     if probe["pending"] == true {
         probe = inspect_pending(pool, session, id, &file).await?;
     }
-    Ok(Source { file, probe })
+    Ok(Source {
+        file,
+        probe,
+        limits: session.rights.limits,
+    })
 }
 
 // Inspect on the first play request and publish typed facts under the scanner's lock order.
@@ -353,8 +368,8 @@ async fn inspect_pending(
 
 fn decision(source: &Source, p: &Profile) -> Result<Plan> {
     let extension = source.file.path.rsplit('.').next().unwrap_or("");
-    let mut plan = plan::decide(&source.probe, p, extension).map_err(bad)?;
-    plan.offer_qualities(&source.probe, p, extension);
+    let mut plan = plan::decide(&source.probe, p, extension, &source.limits).map_err(refused)?;
+    plan.offer_qualities(&source.probe, p, extension, &source.limits);
     Ok(plan)
 }
 async fn explain(
@@ -404,6 +419,8 @@ struct Prepared {
     plan: Plan,
     markers: Vec<crate::library::markers::Marker>,
     boundaries: Vec<i64>,
+    /// The ticket opens the smaller copy and no other route.
+    copy_only: bool,
 }
 
 type Observation = Option<crate::Timestamp>;
@@ -488,6 +505,7 @@ async fn prepare_video(
         };
     files::open(pool, &src.file).await?;
     Ok(Prepared {
+        copy_only: false,
         file_id: id,
         stamp: src.file.stamp,
         plan,
@@ -510,6 +528,7 @@ impl Prepared {
             plan,
             markers,
             boundaries,
+            copy_only,
         } = self;
         let (video, item, stage, (part_start, part_duration, next)) = match scope {
             PlayScope::File => (None, None, None, (None, None, None)),
@@ -539,6 +558,12 @@ impl Prepared {
             None
         };
         let mut tx = pool.begin().await?;
+        if !crate::rights::stream_free(&mut tx, &session.rights, session.id, id).await? {
+            return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
+        }
+        if !crate::rights::unchanged(&mut tx, &session.rights).await? {
+            return Err(playback_changed());
+        }
         sqlx::query(source_access!(
             "SELECT l.id",
             "AND f.content_stamp=$4 FOR UPDATE OF l"
@@ -626,6 +651,7 @@ impl Prepared {
             plan.clone(),
             boundaries,
             video.cloned(),
+            copy_only,
             expires,
             slot,
         );
@@ -687,6 +713,7 @@ struct Delivery {
     account_id: Uuid,
     file_id: Uuid,
     subtitle_stamp: Option<String>,
+    quiet: bool,
     #[sqlx(flatten)]
     file: files::LocalFile,
 }
@@ -725,6 +752,11 @@ pub(super) fn check_direct_state(id: Uuid, subtitle_stamp: Option<&str>) -> Resu
     live::require(id)?.check_subtitle_stamp(subtitle_stamp)
 }
 
+/// The same for a route that reads the file itself.
+pub(super) fn check_full_file(id: Uuid, subtitle_stamp: Option<&str>) -> Result<()> {
+    live::full_file(id)?.check_subtitle_stamp(subtitle_stamp)
+}
+
 /// Streams that clients are reading now.
 pub(super) fn active() -> u32 {
     live::active()
@@ -761,11 +793,15 @@ async fn load(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
         return Err(unauthorized());
     }
     let delivery: Delivery = sqlx::query_as(files::active_ticket!(
-        "SELECT p.account_id,p.file_id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,subtitle.stamp AS subtitle_stamp",
+        "SELECT p.account_id,p.file_id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,subtitle.stamp AS subtitle_stamp,
+         a.max_streams IS NOT NULL AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds' AS quiet",
         "AND p.id=$1 AND p.ticket_hash=$2 AND p.container IS NOT NULL"
     ))
     .bind(id).bind(account::digest(&key.ticket)).fetch_one(pool).await?;
-    let runtime = live::require(id)?;
+    let runtime = live::full_file(id)?;
+    if delivery.quiet && !crate::rights::resume_stream(pool, id).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
+    }
     runtime.check_subtitle_stamp(delivery.subtitle_stamp.as_deref())?;
     Ok(Live {
         account_id: delivery.account_id,
@@ -933,7 +969,9 @@ async fn preview(
     Path(Identity { id }): Path<Identity>,
     Query(q): Query<Preview>,
 ) -> Result<Response> {
-    let src = source(&pool, &session, id).await?;
+    let mut src = source(&pool, &session, id).await?;
+    // A still picture for the seek bar is within every limit.
+    src.limits = crate::rights::Limits::NONE;
     let plan = decision(&src, &Profile::default())?;
     if q.at_ms >= plan.duration_ms {
         return Err(bad("invalid_position"));

@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
+use crate::rights::Limits;
+
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub(super) struct VideoPart {
     pub index: usize,
@@ -48,11 +50,12 @@ impl Candidate {
         &self,
         profile: &Profile,
         explicit: Option<Uuid>,
+        limits: &Limits,
     ) -> (bool, bool, u8, bool, std::cmp::Reverse<u64>, Uuid) {
         let (rank, map) = if self.probe["pending"] == true {
             (3, false)
         } else {
-            match plan::decide(&self.probe, profile, &self.extension) {
+            match plan::decide(&self.probe, profile, &self.extension, limits) {
                 Ok(p) => (
                     match p.action {
                         Action::Direct => 0,
@@ -115,6 +118,7 @@ pub(super) async fn choose(
     item: Uuid,
     file: Option<Uuid>,
     profile: &Profile,
+    limits: &Limits,
 ) -> Result<Work> {
     let mut conn = pool.acquire().await?;
     let mut rows = sqlx::query_as::<_, Candidate>(
@@ -186,7 +190,7 @@ pub(super) async fn choose(
                 "not_playable"
             }));
         }
-        candidates.sort_by_key(|c| c.rank(profile, file));
+        candidates.sort_by_key(|c| c.rank(profile, file, limits));
         let active = &candidates[0];
         let duration_ms = active.duration_ms;
         parts.push(VideoPart {

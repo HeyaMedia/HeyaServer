@@ -327,16 +327,19 @@ pub(super) async fn serve(
     if key.ticket.len() != 64 || !key.ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(super::unauthorized());
     }
-    let allowed: Option<Uuid> = sqlx::query_scalar(files::active_ticket!(
-        "SELECT p.id",
+    let quiet: Option<bool> = sqlx::query_scalar(files::active_ticket!(
+        "SELECT a.max_streams IS NOT NULL AND coalesce(p.last_read_at,p.created_at)<=clock_timestamp()-interval '60 seconds'",
         "AND p.id=$1 AND p.ticket_hash=$2 AND p.mode='direct'"
     ))
     .bind(id)
     .bind(account::digest(&key.ticket))
     .fetch_optional(&pool)
     .await?;
-    allowed.ok_or_else(hidden)?;
+    let quiet = quiet.ok_or_else(hidden)?;
     super::check_direct_state(id, None)?;
+    if quiet && !crate::rights::resume_stream(&pool, id).await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
+    }
     let folder = SESSIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -371,6 +374,10 @@ pub(super) async fn download(
     headers: HeaderMap,
 ) -> Result<Response> {
     let source = super::source(&pool, &session, id).await?;
+    let most = session.rights.limits.max_music_kbps;
+    if most.is_some_and(|most| copy.kbps > u32::try_from(most).unwrap_or_default()) {
+        return Err(super::refused("quality_not_allowed"));
+    }
     let folder = folder_of(&version(id, &source.file.stamp, copy.stream, copy.kbps));
     cached(&folder).await.ok_or_else(hidden)?;
     Ok(deliver(&folder, &headers).await?.0)

@@ -395,7 +395,13 @@ async fn consider(
         return Ok(Err("encrypted"));
     }
     let extension = source.file.path.rsplit('.').next().unwrap_or_default();
-    let plan = match plan::decide(&source.probe, profile, extension) {
+    // A player of whole files takes a smaller copy, not a converted stream:
+    // its music limit is applied where the copy is made.
+    let mut limits = source.limits;
+    if profile.seekable_files_only() {
+        limits.max_music_kbps = None;
+    }
+    let plan = match plan::decide(&source.probe, profile, extension, &limits) {
         Ok(p) if p.audio.is_some() && p.video.is_none() => p,
         Ok(_) => return Ok(Err("not_playable")),
         Err("invalid_profile") => return Err(bad("invalid_profile")),
@@ -512,7 +518,7 @@ async fn choose(
             return Ok(candidate);
         }
     }
-    Err(bad(reason))
+    Err(super::refused(reason))
 }
 
 struct Selection {
@@ -705,10 +711,33 @@ async fn issue(
     candidate: Candidate,
     quality: Option<u32>,
 ) -> Result<(StatusCode, Json<AudioPlay>)> {
+    // Over the account's music limit, the player gets the copy or nothing.
+    let limits = session.rights.limits;
+    let forced =
+        req.profile.seekable_files_only() && !limits.allows_original(&candidate.source.probe);
+    let quality = if forced {
+        let most = limits
+            .music_copy()
+            .filter(|_| !req.profile.bit_perfect && !req.profile.exclusive)
+            .ok_or_else(|| super::refused("quality_not_allowed"))?;
+        Some(quality.map_or(most, |asked| asked.min(most)))
+    } else {
+        quality
+    };
     let quality_kbps = quality.unwrap_or_default();
-    let copy = quality
+    let mut copy = quality
         .and_then(|kbps| smaller_copy(&selection, &candidate, kbps))
         .and_then(|job| encoded::start(pool, job));
+    let mut made = None;
+    if forced {
+        let task = copy
+            .take()
+            .ok_or_else(|| super::refused("quality_not_allowed"))?;
+        made = match tokio::time::timeout(std::time::Duration::from_secs(60), task).await {
+            Ok(Ok(Some(ready))) => Some(ready),
+            _ => return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy")),
+        };
+    }
     let next = order_after(&selection, &req);
     if let (Some(kbps), Some(next)) = (quality, next) {
         prepare_next(
@@ -751,7 +780,9 @@ async fn issue(
     let one_mix = candidate.source.probe["streams"]
         .as_array()
         .is_some_and(|s| s.iter().filter(|s| s["codec_type"] == "audio").count() == 1);
-    let prepared = prepare(pool, file_id, candidate.source, &req.profile).await?;
+    let mut prepared = prepare(pool, file_id, candidate.source, &req.profile).await?;
+    // Known before the ticket exists: it opens the copy only.
+    prepared.copy_only = forced;
     let audible = if chapter.is_none() && one_mix {
         let length = i64::try_from(prepared.plan.duration_ms).unwrap_or_default();
         audible(pool, file_id, &stamp, length).await?
@@ -787,9 +818,14 @@ async fn issue(
     };
     let mut playback = prepared.issue(pool, session, scope, None).await?;
     // Past the wait, this song plays from the original and the copy is kept for later.
-    if let Some(task) = copy
-        && let Ok(Ok(Some((folder, info)))) =
+    if made.is_none()
+        && let Some(task) = copy
+        && let Ok(Ok(Some(ready))) =
             tokio::time::timeout(std::time::Duration::from_secs(2), task).await
+    {
+        made = Some(ready);
+    }
+    if let Some((folder, info)) = made
         && let Some((_, ticket)) = playback.url.split_once("?ticket=")
     {
         playback.url = format!("/v1/playback/{}/audio.m4a?ticket={ticket}", playback.id);

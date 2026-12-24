@@ -20,7 +20,12 @@ pub enum Command {
         password_stdin: bool,
     },
     /// Make an existing user an administrator and revoke old sessions and API tokens.
-    Promote { name: String },
+    Promote {
+        name: String,
+        /// Also lift the account's limits, which an administrator cannot have.
+        #[arg(long)]
+        clear_limits: bool,
+    },
     /// Change the password and revoke every session and API token for this account.
     Password {
         name: String,
@@ -170,14 +175,25 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                 .execute(&mut *tx)
                 .await?;
         }
-        Command::Promote { name } => {
+        Command::Promote { name, clear_limits } => {
             let user: Uuid = sqlx::query_scalar(
-                "UPDATE accounts SET is_admin=true WHERE username=$1 AND NOT disabled RETURNING id",
+                "SELECT id FROM accounts WHERE username=$1 AND NOT disabled FOR UPDATE",
             )
             .bind(name)
             .fetch_optional(&mut *tx)
             .await?
             .context("unknown or disabled account")?;
+            if crate::rights::has_limits(&mut tx, user).await? {
+                ensure!(
+                    clear_limits,
+                    "the account has limits, which an administrator cannot have; add --clear-limits to lift them"
+                );
+                crate::rights::clear_limits(&mut tx, user).await?;
+            }
+            sqlx::query("UPDATE accounts SET is_admin=true WHERE id=$1")
+                .bind(user)
+                .execute(&mut *tx)
+                .await?;
             revoke(&mut *tx, Revoke::All(user)).await?;
         }
         Command::Password {

@@ -214,7 +214,13 @@ async fn names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<Uuid, 
                     .extension()
                     .and_then(|v| v.to_str())
                     .unwrap_or("");
-                let plan = plan::decide(&facts.probe, &Profile::default(), extension).ok()?;
+                let plan = plan::decide(
+                    &facts.probe,
+                    &Profile::default(),
+                    extension,
+                    &crate::rights::Limits::NONE,
+                )
+                .ok()?;
                 let video = Video::new(*id, stamp, plan.video?, plan.duration_ms);
                 Some(hex::encode(video.digest))
             });
@@ -453,8 +459,13 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
     crate::accelerator::find_reshaper().await;
     // Both jobs read the whole file, so a large one on a share needs longer.
     let budget = Duration::from_secs(600 + file.size() / 10_000_000);
-    let plan = plan::decide(&probe, &Profile::default(), extension)
-        .map_err(|code| anyhow::anyhow!(code))?;
+    let plan = plan::decide(
+        &probe,
+        &Profile::default(),
+        extension,
+        &crate::rights::Limits::NONE,
+    )
+    .map_err(|code| anyhow::anyhow!(code))?;
     let video = Video::new(id, stamp, plan.video.context("no video")?, plan.duration_ms);
     if preview && video.frame(0).await.is_some() || !preview && video.stored().await.is_some() {
         return Ok(());

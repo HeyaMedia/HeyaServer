@@ -133,6 +133,13 @@ async fn deliver(pool: PgPool, id: Uuid, digest: Vec<u8>, mut pipe: render::Pipe
             }
             permit=tx.reserve(),if !pending.is_empty()=>{
                 let Ok(permit)=permit else{return};
+                // A player that stopped reading for long gave up its place.
+                if idle.elapsed()>=crate::rights::QUIET_FOR
+                    && !matches!(crate::rights::resume_stream(&pool,id).await,Ok(true))
+                {
+                    let _=tx.try_send(Err(io::Error::other("playback ended")));
+                    return;
+                }
                 bytes+=pending.len() as i64;
                 permit.send(Ok(std::mem::take(&mut pending)));
                 idle=tokio::time::Instant::now();

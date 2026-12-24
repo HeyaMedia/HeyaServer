@@ -17,6 +17,8 @@ pub(super) struct Runtime {
     pub plan: Plan,
     pub boundaries: Vec<i64>,
     pub video: Option<intent::StateData>,
+    /// The account may hear the smaller copy of this file, not the file.
+    copy_only: bool,
     expires: crate::Timestamp,
     stats: Arc<Mutex<Stats>>,
     pub mutation: Arc<tokio::sync::Mutex<()>>,
@@ -54,6 +56,7 @@ pub(super) fn register(
     plan: Plan,
     boundaries: Vec<i64>,
     video: Option<intent::StateData>,
+    copy_only: bool,
     expires: crate::Timestamp,
     slot: SemaphorePermit<'static>,
 ) {
@@ -63,6 +66,7 @@ pub(super) fn register(
             plan,
             boundaries,
             video,
+            copy_only,
             expires,
             stats: Arc::new(Mutex::new(Stats::default())),
             mutation: Arc::new(tokio::sync::Mutex::new(())),
@@ -101,6 +105,16 @@ pub(super) fn require(id: Uuid) -> Result<Arc<Runtime>> {
     get(id).ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "playback_changed"))
 }
 
+/// The session, for a route that hands out the file or a conversion of it.
+/// Every such route asks here; only the route of the smaller copy does not.
+pub(super) fn full_file(id: Uuid) -> Result<Arc<Runtime>> {
+    let runtime = require(id)?;
+    if runtime.copy_only {
+        return Err(super::hidden());
+    }
+    Ok(runtime)
+}
+
 pub(super) fn remove(id: Uuid) {
     PLANS.lock().unwrap().remove(&id);
 }
@@ -120,6 +134,7 @@ pub(super) fn drop_subtitle(subtitle: Uuid) {
                 plan,
                 boundaries: entry.boundaries.clone(),
                 video: entry.video.clone(),
+                copy_only: entry.copy_only,
                 expires: entry.expires,
                 stats: entry.stats.clone(),
                 mutation: entry.mutation.clone(),
@@ -137,6 +152,7 @@ pub(super) fn revise(id: Uuid, previous: &Runtime, plan: Plan, video: intent::St
             plan,
             boundaries: previous.boundaries.clone(),
             video: Some(video),
+            copy_only: previous.copy_only,
             expires: previous.expires,
             stats: previous.stats.clone(),
             mutation: previous.mutation.clone(),
