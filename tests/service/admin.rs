@@ -1277,6 +1277,25 @@ async fn library_upkeep_jobs_database_and_own_password() {
     fs::remove_file(folder.join("Beta (2002).mkv")).unwrap();
     scan().await;
     let missing = format!("{base}/missing");
+    // A scan marks nothing on its own: an administrator confirms what it holds.
+    let held = format!("{missing}/held");
+    let seen = eventually("held files", async || {
+        let seen = api.get(&held).await;
+        if seen["total"] != 2 {
+            scan().await;
+            return None;
+        }
+        Some(seen)
+    })
+    .await;
+    assert_eq!(api.get(&missing).await["files"], 0);
+    api.request(
+        Method::POST,
+        &held,
+        Some(&json!({"as_of":seen["as_of"],"total":seen["total"]})),
+        200,
+    )
+    .await;
     let found = api.get(&missing).await;
     assert_eq!(found["files"], 2);
     assert_eq!(found["titles"], 2);
