@@ -92,13 +92,29 @@ impl Lease {
 async fn server() -> Result<&'static Server, Error> {
     SERVER
         .get_or_try_init(|| async {
-            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
             let origin = format!("http://{}", listener.local_addr()?);
             let routes = Router::new().route("/{token}/{name}", get(serve));
-            tokio::spawn(async move {
-                if let Err(error) = axum::serve(listener, routes).await {
+            let served = async move {
+                let served = async {
+                    let listener = tokio::net::TcpListener::from_std(listener)?;
+                    axum::serve(listener, routes).await
+                };
+                if let Err(error) = served.await {
                     tracing::error!(%error, "media loopback stopped");
                 }
+            };
+            #[cfg(not(test))]
+            tokio::spawn(served);
+            // Each test has a runtime of its own, and the server outlives them.
+            #[cfg(test)]
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(served)
             });
             Ok(Server {
                 origin,
