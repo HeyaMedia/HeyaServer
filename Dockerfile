@@ -24,8 +24,9 @@ RUN case "$TARGETARCH:$HEYA_ORT" in amd64:|arm64:|amd64:cuda|amd64:openvino) ;; 
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
-COPY vendor/metadata/ vendor/metadata/
+COPY vendor/ vendor/
 RUN sha256sum --check vendor/metadata/SHA256SUMS \
+    && sha256sum --check vendor/smb2/SHA256SUMS \
     && mkdir src && touch src/main.rs \
     && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 COPY src/ src/

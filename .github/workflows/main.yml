@@ -39,3 +39,5 @@ jobs:
           scripts/check-tree "$RUNNER_TEMP/tree"
       - name: Checksums of the shared metadata client
         run: sha256sum --check --quiet vendor/metadata/SHA256SUMS
+      - name: Checksums of the patched SMB library
+        run: sha256sum --check --quiet vendor/smb2/SHA256SUMS

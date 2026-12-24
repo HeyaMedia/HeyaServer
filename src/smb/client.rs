@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{
         Arc, LazyLock, Mutex, Weak,
@@ -60,6 +60,8 @@ pub(crate) struct Client {
     used: Mutex<Instant>,
     /// Running operations and open files. The connection stays while any remain.
     active: AtomicUsize,
+    /// Names ending in a period or space that opened only as themselves.
+    plain: Mutex<HashSet<String>>,
     /// A verified Samba device renumbering for this path and connection pool.
     pub(crate) mount_proof: tokio::sync::Mutex<Option<(String, u64, Instant)>>,
 }
@@ -166,6 +168,7 @@ impl Client {
             live: Default::default(),
             used: Mutex::new(Instant::now()),
             active: AtomicUsize::new(0),
+            plain: Default::default(),
             mount_proof: tokio::sync::Mutex::new(None),
         }
     }
@@ -212,14 +215,43 @@ impl Client {
         }
     }
 
+    /// Run `op` on `path`. A name that ends in a period or space reaches the
+    /// server in one of two forms, so a "not found" tries the other one.
+    async fn at<T, F, Fut>(self: &Arc<Self>, path: &str, op: F) -> Result<T, Error>
+    where
+        F: Fn(Arc<Tree>, Connection, String) -> Fut,
+        Fut: Future<Output = smb2::Result<T>>,
+    {
+        let plain = self.plain.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut missing = None;
+        for spelling in spellings(path, &plain) {
+            let wire = spelling.wire.as_str();
+            match self.run(|tree, conn| op(tree, conn, wire.to_owned())).await {
+                Ok(value) => {
+                    let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());
+                    for (name, as_itself) in spelling.names {
+                        if as_itself {
+                            plain.insert(name);
+                        } else {
+                            plain.remove(&name);
+                        }
+                    }
+                    return Ok(value);
+                }
+                Err(error) if error.kind == Kind::NotFound => missing = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(missing.unwrap_or_else(|| Error::new(Kind::Other, "invalid SMB path")))
+    }
+
     /// Every entry except `.` and `..`, with file IDs when the server has them.
     pub(crate) async fn list(self: &Arc<Self>, dir: &str) -> Result<Vec<Entry>, Error> {
         let dir = url::path(dir)?;
-        let dir = dir.as_str();
         let options = ListOptions::new().index_numbers(true);
-        let entries =
-            self.run(|tree, mut conn| async move {
-                tree.list_directory_with(&mut conn, dir, options).await
+        let entries = self
+            .at(&dir, |tree, mut conn, at| async move {
+                tree.list_directory_with(&mut conn, &at, options).await
             })
             .await?;
         Ok(entries
@@ -241,18 +273,20 @@ impl Client {
     /// One round trip, including the file ID.
     pub(crate) async fn stat(self: &Arc<Self>, path: &str) -> Result<Entry, Error> {
         let path = url::path(path)?;
-        let at = path.as_str();
         let (info, id) = self
-            .run(|tree, mut conn| async move { tree.stat_with_identity(&mut conn, at).await })
+            .at(&path, |tree, mut conn, at| async move {
+                tree.stat_with_identity(&mut conn, &at).await
+            })
             .await?;
         Ok(entry(&path, &info, id.map(|id| id.index_number)))
     }
 
     pub(crate) async fn root_identity(self: &Arc<Self>, path: &str) -> Result<RootIdentity, Error> {
         let path = url::path(path)?;
-        let at = path.as_str();
         let (info, id) = self
-            .run(|tree, mut conn| async move { tree.stat_with_identity(&mut conn, at).await })
+            .at(&path, |tree, mut conn, at| async move {
+                tree.stat_with_identity(&mut conn, &at).await
+            })
             .await?;
         Ok(RootIdentity {
             host: self.server.host.clone(),
@@ -272,11 +306,10 @@ impl Client {
 
     pub(crate) async fn open(self: &Arc<Self>, path: &str) -> Result<File, Error> {
         let path = url::path(path)?;
-        let at = path.as_str();
         let hold = Hold::new(self);
         let (tree, reader) = self
-            .run(|tree, conn| async move {
-                let reader = tree.open_file_reader(conn, at).await?;
+            .at(&path, |tree, conn, at| async move {
+                let reader = tree.open_file_reader(conn, &at).await?;
                 Ok((tree, reader))
             })
             .await?;
@@ -290,6 +323,75 @@ impl Client {
             info,
             reader: RwLock::new((tree, Arc::new(reader))),
         })
+    }
+}
+
+struct Spelling {
+    /// The path for `smb2`, where NUL asks for the name as itself.
+    wire: String,
+    /// Each name with two forms, and whether this spelling takes it as itself.
+    names: Vec<(String, bool)>,
+}
+
+/// The ways to ask for `path`, the one that opened its folders last first. New
+/// names start in the form that Macs write.
+fn spellings(path: &str, plain: &HashSet<String>) -> Vec<Spelling> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let odd: Vec<(usize, String)> = (0..parts.len())
+        .filter(|&i| parts[i].ends_with(['.', ' ']))
+        .map(|i| (i, parts[..=i].join("/")))
+        .collect();
+    // Only the deepest three are tried both ways.
+    let open = odd.len().min(3);
+    (0..1u32 << open)
+        .map(|flip| {
+            let mut wire: Vec<String> = parts.iter().map(|&part| part.into()).collect();
+            let names = odd
+                .iter()
+                .enumerate()
+                .map(|(n, (i, name))| {
+                    let back = odd.len() - 1 - n;
+                    let as_itself = plain.contains(name) != (back < open && flip >> back & 1 == 1);
+                    if as_itself {
+                        wire[*i].push('\0');
+                    }
+                    (name.clone(), as_itself)
+                })
+                .collect();
+            Spelling {
+                wire: wire.join("/"),
+                names,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::*;
+
+    fn wires(path: &str, plain: &[&str]) -> Vec<String> {
+        let plain = plain.iter().map(|&name| name.into()).collect();
+        spellings(path, &plain)
+            .into_iter()
+            .map(|s| s.wire)
+            .collect()
+    }
+
+    #[test]
+    fn names_ending_in_a_period_or_space_are_asked_for_in_both_forms() {
+        assert_eq!(wires("A/B.flac", &[]), ["A/B.flac"]);
+        assert_eq!(wires("A./x", &[]), ["A./x", "A.\0/x"]);
+        assert_eq!(wires("A./x", &["A."]), ["A.\0/x", "A./x"]);
+        // A known folder keeps its form while the deeper name is tried.
+        assert_eq!(
+            wires("A./B ", &["A."]),
+            ["A.\0/B ", "A.\0/B \0", "A./B ", "A./B \0"]
+        );
+        use smb2::name::encode_name;
+        assert_eq!(encode_name("D.I.E."), "D.I.E\u{f029}");
+        assert_eq!(encode_name("D.I.E.\0"), "D.I.E.");
+        assert_eq!(encode_name("a:b \0"), "a\u{f022}b ");
     }
 }
 

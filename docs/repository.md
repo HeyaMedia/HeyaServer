@@ -67,6 +67,8 @@ The working copy included unpublished book and subtitle changes on top of `9be5d
 The upstream commit alone cannot reproduce those changes. `vendor/metadata/SHA256SUMS` records the exact inputs, including `Cargo.lock`.
 Keep the metadata service, credentials, database and release workflow separate.
 
+`vendor/smb2` is a patched copy of the SMB library. Its [notes](../vendor/smb2/HEYA.md) say what was changed and why. `vendor/smb2/SHA256SUMS` records it.
+
 ### Refresh the snapshot
 
 1. Confirm that the standalone server lockfile resolves the reviewed metadata client and API versions.
