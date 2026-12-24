@@ -40,7 +40,7 @@ The following commands use the combined development workspace. Run them from the
 | `make cli ARGS='cron history'` | Shows the last 50 dispatches |
 | `make cli ARGS='cron run cleanup'` | Queues one cleanup without changing the schedule |
 
-Open the [API reference](http://127.0.0.1:3070/docs) or check [readiness](http://127.0.0.1:3070/health/ready) and [statistics](http://127.0.0.1:3070/stats).
+Open the [API reference](http://127.0.0.1:3070/docs) or check [readiness](http://127.0.0.1:3070/health/ready). `GET /stats` needs an administrator's token.
 The command `make cli ARGS=openapi` exports the same contract as [openapi.json](http://127.0.0.1:3070/openapi.json).
 
 ## Defaults

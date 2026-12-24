@@ -81,7 +81,10 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
                 op.id("statistics")
                     .tag("Service")
                     .summary("Read library totals, queue counts and UTC schedules")
+                    .security_requirement("session")
                     .response::<200, Json<Stats>>()
+                    .response::<401, Json<Problem>>()
+                    .response::<403, Json<Problem>>()
                     .response::<503, Json<Problem>>()
             }),
         )
@@ -184,7 +187,7 @@ async fn limit_changes(limit: Duration, request: Request, next: Next) -> Respons
     }
 }
 
-async fn statistics(State(pool): State<PgPool>) -> Result<Json<Stats>, ApiError> {
+async fn statistics(_: admin::Admin, State(pool): State<PgPool>) -> Result<Json<Stats>, ApiError> {
     stats::read(&pool)
         .await
         .map(Json)

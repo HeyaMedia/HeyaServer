@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use super::play_tracks::ffmpeg;
-use super::support::{Postgres, Service, eventually, get_json};
+use super::support::{Postgres, Service, eventually};
 
 const SCAN_LIMIT: Duration = Duration::from_secs(120);
 const EXPECTED: [(&str, &str, [u64; 6]); 8] = [
@@ -231,14 +231,12 @@ async fn inspect_inventory(
         .await,
         0
     );
-    let server = service.start("serve").await;
-    let stats = get_json(service, &server, "/stats").await;
+    let stats = service.json(&["stats", "--json"]).await;
     assert_eq!(
         stats["library"],
         json!({"libraries":8,"files":793,"identified":376,"needs_review":17,"invalid_media":269,"invalid_sidecars":6})
     );
     assert!(!stats.to_string().contains(path(data)));
-    server.stop().await;
     entries
 }
 

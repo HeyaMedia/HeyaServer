@@ -469,10 +469,8 @@ pub async fn framework(service: &Service, db: &PgPool) {
         );
     }
     assert_eq!(get_json(service, &server, "/openapi.json").await, spec);
-    assert_eq!(
-        get_json(service, &server, "/stats").await,
-        service.json(&["stats", "--json"]).await
-    );
+    // Totals and schedules are for administrators only.
+    service.get(&server.url("/stats"), 401).await;
     service.cli(&["queue-ping"]).await;
     assert_eq!(
         service.json(&["stats", "--json"]).await["queue"]["waiting"],

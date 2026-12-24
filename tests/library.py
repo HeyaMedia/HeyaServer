@@ -11,7 +11,7 @@ import tempfile
 BACKEND = Path(__file__).resolve().parents[1]
 DATA = BACKEND / "testdata"
 sys.path.insert(0, str(BACKEND.parent / "metadata/tests"))
-from acceptance import Service, eventually, http, postgres
+from acceptance import Service, eventually, postgres
 
 # Expected primary plans come from the original Heya scanner contracts.
 # We also keep episode-specific NFO files in the inventory.
@@ -88,11 +88,10 @@ def inspect_inventory(service, sql):
         ids = {i["id"] for i in rows}
         assert all(not i["parent_id"] or i["parent_id"] in ids for i in rows)
     assert sql("SELECT count(*) FROM metadata_item") == "0"
-    with service.run("serve") as url:
-        stats = json.loads(http(url + "/stats")[0])
-        assert stats["library"] == dict(libraries=8, files=793, identified=376, needs_review=17,
-                                        invalid_media=269, invalid_sidecars=6)
-        assert str(DATA) not in json.dumps(stats)
+    stats = json.loads(service.cli("stats", "--json"))
+    assert stats["library"] == dict(libraries=8, files=793, identified=376, needs_review=17,
+                                    invalid_media=269, invalid_sidecars=6)
+    assert str(DATA) not in json.dumps(stats)
     return entries
 
 

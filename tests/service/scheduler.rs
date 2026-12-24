@@ -1,7 +1,7 @@
 use serde_json::Value;
 use sqlx::PgPool;
 
-use super::support::{Postgres, Service, eventually, framework, get_json};
+use super::support::{Postgres, Service, eventually, framework};
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
@@ -83,7 +83,7 @@ async fn scheduler_roles() {
     let server = service.start("serve").await;
     completed_cleanup(&service, 4).await;
     assert_eq!(
-        get_json(&service, &server, "/stats").await["schedules"],
+        service.json(&["stats", "--json"]).await["schedules"],
         service.json(&["cron", "list"]).await
     );
     service.cli(&["queue-ping"]).await;
