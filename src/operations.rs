@@ -89,7 +89,7 @@ pub async fn setup(pool: &PgPool) -> Result<()> {
         !name.is_empty() && !name.contains(char::is_control),
         "invalid name"
     );
-    let password = rpassword::prompt_password("New password (12–1024 UTF-8 bytes): ")?;
+    let password = rpassword::prompt_password("New password (at most 1024 UTF-8 bytes): ")?;
     account::validate_new_password(&password)?;
     ensure!(
         password == rpassword::prompt_password("Repeat password: ")?,
