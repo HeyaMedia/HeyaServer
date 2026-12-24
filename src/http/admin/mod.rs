@@ -10,7 +10,7 @@ mod folders;
 mod history;
 mod libraries;
 mod metadata;
-pub(crate) use metadata::sort_reviews;
+pub(crate) use metadata::{accept_sure, sort_reviews};
 pub(crate) use system::measure_folders;
 mod operations;
 pub(crate) use libraries::latest_scans;

@@ -21,6 +21,7 @@ mod listed;
 mod music_credits;
 mod person_join;
 mod ratings;
+pub(crate) mod sure_album;
 pub(crate) use ratings::{
     RATED, RATED_IDS, RATING, SETTING as RATING_COUNTRY, country as rating_country,
 };

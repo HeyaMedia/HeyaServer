@@ -9,6 +9,7 @@ mod grouping;
 mod numbering;
 mod review;
 mod settles;
+mod sure;
 mod undo;
 mod waiting;
 
@@ -21,6 +22,7 @@ use futures_util::{StreamExt, stream};
 pub(crate) use grouping::sort_reviews;
 use heya_metadata_client::api::{Hit, StoppedProvider, subtitles::SubtitleAccount};
 pub(super) use settles::settles;
+pub(crate) use sure::accept_sure;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -1312,7 +1314,7 @@ async fn select(
     if current_receipt != Some(receipt) {
         return Err(conflict("invalid_candidate"));
     }
-    undo::remember(&mut tx, batch, &actor, id, data.choice).await?;
+    undo::remember(&mut tx, batch, Some(actor.0.user), id, data.choice).await?;
     if !select_in(&mut tx, &id.to_string(), data.choice).await? {
         return Err(conflict("invalid_candidate"));
     }

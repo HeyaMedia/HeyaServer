@@ -207,6 +207,13 @@ async fn run(
             })
             .await
         });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("sure suggestions", || {
+                http::accept_sure(own.clone(), end.clone())
+            })
+            .await
+        });
     }
     if cron {
         let (own, end) = (pool.clone(), stop.clone());

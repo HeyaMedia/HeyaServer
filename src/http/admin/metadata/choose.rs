@@ -139,7 +139,7 @@ async fn apply(
     if current != Some(receipt) {
         return Ok(Outcome::ReviewChanged);
     }
-    undo::remember(&mut tx, batch, actor, item.id, item.choice).await?;
+    undo::remember(&mut tx, batch, Some(actor.0.user), item.id, item.choice).await?;
     if !select_in(&mut tx, &item.id.to_string(), item.choice).await? {
         return Ok(Outcome::ReviewChanged);
     }

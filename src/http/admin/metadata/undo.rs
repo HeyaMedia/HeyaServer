@@ -45,7 +45,7 @@ pub(super) async fn batch(pool: &PgPool, actor: &Admin, asked: Option<Uuid>) -> 
 pub(super) async fn remember(
     conn: &mut PgConnection,
     batch: Uuid,
-    actor: &Admin,
+    account: Option<Uuid>,
     item: Uuid,
     choice: Uuid,
 ) -> Result<()> {
@@ -85,7 +85,7 @@ pub(super) async fn remember(
          WHERE u.undone_at IS NOT NULL",
     )
     .bind(batch)
-    .bind(actor.0.user)
+    .bind(account)
     .bind(item)
     .bind(format!("select:{choice}"))
     .execute(conn)

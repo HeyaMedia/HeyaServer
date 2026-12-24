@@ -1,0 +1,253 @@
+//! Accepts, without a person, the suggestion of an album that nothing speaks
+//! against: the one candidate of the group "clear", by the same artist, of the
+//! same year, with every song on one release at its length. Each goes into
+//! `metadata_undo` under [`BATCH`], so that the review page takes back one or
+//! all of them. What a person dismissed, chose or placed by hand stays.
+
+use std::{collections::HashMap, time::Duration};
+
+use heya_metadata_client::api::EditionSong;
+use sqlx::postgres::PgAdvisoryLock;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{cache, grouping::unattended_client, review, settles::settles, undo, *};
+use crate::metadata::{checks, sure_album::on_release};
+
+/// The undo of everything that was accepted here.
+const BATCH: Uuid = Uuid::from_u128(0x01a2_b000_0000_7000_8000_0000_5afe_0001);
+/// What was compared, with the files and the suggestion it was compared for.
+const JOB: &str = "album_sure:2";
+const ROUND: i64 = 20;
+const PAUSE: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(60);
+const WAIT: Duration = Duration::from_secs(30);
+const AGAIN: Duration = Duration::from_secs(3600);
+const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+pub(crate) async fn accept_sure(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
+    let work = async {
+        let mut later: HashMap<Uuid, Instant> = HashMap::new();
+        loop {
+            let pause = match pass(&pool, &mut later).await {
+                Ok(true) => PAUSE,
+                Ok(false) => IDLE,
+                Err(error) => {
+                    tracing::warn!(%error, "could not accept sure suggestions");
+                    IDLE
+                }
+            };
+            tokio::time::sleep(pause).await;
+        }
+    };
+    stop.run_until_cancelled(work).await;
+    Ok(())
+}
+
+fn api(error: ApiError) -> anyhow::Error {
+    anyhow::anyhow!(error.into_problem().1.code)
+}
+
+#[derive(sqlx::FromRow)]
+struct Due {
+    id: Uuid,
+    title: String,
+    receipt: Uuid,
+    version: String,
+}
+
+/// False when there is nothing to do now.
+async fn pass(pool: &PgPool, later: &mut HashMap<Uuid, Instant>) -> anyhow::Result<bool> {
+    let Some(client) = unattended_client() else {
+        return Ok(false);
+    };
+    // A silent or full service is asked later.
+    if client.lookup_places().await == 0 {
+        return Ok(false);
+    }
+    let lock = PgAdvisoryLock::new("heya:metadata:sure_albums");
+    let Some(_guard) = lock.try_acquire(pool.acquire().await?).await?.left() else {
+        return Ok(false);
+    };
+    later.retain(|_, at| at.elapsed() < AGAIN);
+    let sql = format!(
+        "SELECT e.id,e.display_title AS title,m.lookup_request_key AS receipt,v.version
+         FROM (SELECT entity_id,lookup_request_key FROM entity_metadata
+             WHERE match_state='needs_review' AND review_group='clear'
+               AND review_group_key=lookup_request_key AND dismissed_fingerprint IS NULL
+               AND review_choice_key IS NULL OFFSET 0) m
+         JOIN entities e ON e.id=m.entity_id AND e.kind='album' AND e.available
+         JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
+         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id IS NULL
+             AND c.key='metadata_lookups' AND c.value='true'
+         CROSS JOIN LATERAL (SELECT md5(m.lookup_request_key::text || coalesce(string_agg(
+                 t.id::text || t.title || ':' || coalesce(t.duration_ms,0),',' ORDER BY t.id),''))
+             AS version FROM entities t
+             WHERE t.parent_id=e.id AND t.kind='track' AND t.available) v
+         LEFT JOIN background_checks b ON b.job=$1 AND b.entity_id=e.id
+         WHERE split_part(coalesce(b.state,''),' ',1)<>v.version
+           AND e.id NOT IN (SELECT unnest($2::uuid[]))
+           AND NOT EXISTS (SELECT FROM entities t JOIN entity_files f ON f.entity_id=t.id
+               JOIN library_files_details d ON d.file_id=f.file_id AND d.key='assigned'
+               WHERE t.parent_id=e.id)
+           AND ({}) IS NULL
+         ORDER BY e.id LIMIT $3",
+        settles("e.id", "e.parent_id", "e.kind", "true")
+    );
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL jit=off").execute(&mut *tx).await?;
+    let due: Vec<Due> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(JOB)
+        .bind(later.keys().copied().collect::<Vec<_>>())
+        .bind(ROUND)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if due.is_empty() {
+        return Ok(false);
+    }
+    let items = due
+        .iter()
+        .map(|d| (d.id, "album".to_owned(), d.title.clone()))
+        .collect();
+    let waiting = review::wanted_all(pool, items).await.map_err(api)?;
+    let found = cache::unattended(review::gather(pool, &waiting, Instant::now() + WAIT))
+        .await
+        .map_err(api)?;
+    for ((id, wanted), found) in waiting.iter().zip(&found) {
+        let Some(item) = due.iter().find(|d| d.id == *id) else {
+            continue;
+        };
+        let outcome = match review::only(wanted, found) {
+            Err("candidates_unavailable") => {
+                later.insert(*id, Instant::now());
+                continue;
+            }
+            Err(_) => "not_clear",
+            Ok((hit, judged)) => {
+                let songs: Vec<(String, Option<i64>)> = sqlx::query_as(
+                    "SELECT title,duration_ms FROM entities
+                     WHERE parent_id=$1 AND kind='track' AND available",
+                )
+                .bind(id)
+                .fetch_all(pool)
+                .await?;
+                let releases = match hit.id {
+                    Some(record) if !songs.is_empty() => {
+                        match client.editions(record, songs.len()).await {
+                            Ok(found) => found
+                                .editions
+                                .into_iter()
+                                .filter(|e| hit.kind == "release_group" || e.id == record)
+                                .map(|e| e.songs)
+                                .collect(),
+                            Err(error) => {
+                                tracing::warn!(%error, album = %id, "could not read a track list");
+                                later.insert(*id, Instant::now());
+                                continue;
+                            }
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                let outcome = rule(judged.artist, wanted.year, judged.year, &songs, &releases);
+                if outcome == "takes" {
+                    let Some(choice) = hit.candidate.or(hit.id) else {
+                        continue;
+                    };
+                    accept(pool, *id, item.receipt, choice).await.map_err(api)?;
+                }
+                outcome
+            }
+        };
+        let state = format!("{} {outcome}", item.version);
+        checks::save(pool, JOB, &[(*id, state)], KEEP).await?;
+    }
+    Ok(true)
+}
+
+/// `takes`, or what speaks against it.
+fn rule(
+    artist: Option<bool>,
+    ours: Option<i32>,
+    theirs: Option<i32>,
+    songs: &[(String, Option<i64>)],
+    releases: &[Vec<EditionSong>],
+) -> &'static str {
+    if artist != Some(true) {
+        "artist"
+    } else if ours.is_none() || ours != theirs {
+        "year"
+    } else if !releases.iter().any(|release| on_release(songs, release)) {
+        "songs"
+    } else {
+        "takes"
+    }
+}
+
+/// The choice, made the way a person's is, unless the item changed meanwhile.
+async fn accept(pool: &PgPool, id: Uuid, receipt: Uuid, choice: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let open: Option<Uuid> = sqlx::query_scalar(
+        "SELECT entity_id FROM entity_metadata
+         WHERE entity_id=$1 AND match_state='needs_review' AND lookup_request_key=$2
+           AND dismissed_fingerprint IS NULL AND review_choice_key IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(receipt)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if open.is_none() {
+        return Ok(());
+    }
+    undo::remember(&mut tx, BATCH, None, id, choice).await?;
+    if select_in(&mut tx, &id.to_string(), choice).await? {
+        tx.commit().await?;
+        tracing::info!(album = %id, "accepted a sure suggestion");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::agree::same_artist, EditionSong, rule};
+
+    fn release(songs: &[(&str, i64)]) -> Vec<EditionSong> {
+        songs
+            .iter()
+            .map(|(title, seconds)| EditionSong {
+                title: (*title).to_owned(),
+                duration_ms: Some(seconds * 1000),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn files(songs: &[(&str, i64)]) -> Vec<(String, Option<i64>)> {
+        songs
+            .iter()
+            .map(|(title, seconds)| ((*title).to_owned(), Some(seconds * 1000)))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_record_that_nothing_speaks_against() {
+        let ours = files(&[("1am", 180)]);
+        let single = [release(&[("1am", 181)])];
+        let year = Some(2024);
+        assert_eq!(rule(Some(true), year, year, &ours, &single), "takes");
+        let artist = same_artist("¥$", &["GeL".to_owned()], &[]);
+        assert_eq!(rule(artist, year, year, &ours, &single), "artist");
+        assert_eq!(rule(None, year, year, &ours, &single), "artist");
+        assert_eq!(rule(Some(true), year, Some(2023), &ours, &single), "year");
+
+        let remixes = files(&[("1am (Night Remix)", 180), ("1am (Day Remix)", 180)]);
+        assert_eq!(rule(Some(true), year, year, &remixes, &single), "songs");
+
+        let guests = files(&[("1am (with Someone) ft. Another", 180)]);
+        assert_eq!(rule(Some(true), year, year, &guests, &single), "takes");
+
+        let late = [release(&[("1am", 205)])];
+        assert_eq!(rule(Some(true), year, year, &ours, &late), "songs");
+    }
+}

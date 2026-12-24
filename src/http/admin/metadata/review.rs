@@ -76,11 +76,11 @@ pub(super) struct Candidate {
 }
 
 /// What the local item says about itself.
-struct Wanted {
+pub(super) struct Wanted {
     kind: String,
     title: String,
     artist: Option<String>,
-    year: Option<i32>,
+    pub(super) year: Option<i32>,
     duration_ms: Option<i64>,
 }
 
@@ -118,7 +118,7 @@ async fn paired(pool: PgPool, (id, kind, title): (Uuid, String, String)) -> Resu
     Ok((id, wanted(&pool, id, kind, title).await?))
 }
 
-async fn wanted_all(
+pub(super) async fn wanted_all(
     pool: &PgPool,
     items: Vec<(Uuid, String, String)>,
 ) -> Result<Vec<(Uuid, Wanted)>> {
@@ -134,10 +134,10 @@ async fn wanted_all(
         .collect()
 }
 
-struct Judged {
+pub(super) struct Judged {
     title: bool,
-    artist: Option<bool>,
-    year: Option<i32>,
+    pub(super) artist: Option<bool>,
+    pub(super) year: Option<i32>,
     /// A read that could change the answer is not over.
     unknown: bool,
     /// Such a read failed.
@@ -315,11 +315,15 @@ fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
 
 /// The candidates of an item, or `None` while they are being read. A failed
 /// read is an error.
-type Found = Option<std::result::Result<Arc<Vec<Hit>>, ()>>;
+pub(super) type Found = Option<std::result::Result<Arc<Vec<Hit>>, ()>>;
 
 /// Read the candidates of these items and what is needed to judge them, until
 /// `until`.
-async fn gather(pool: &PgPool, wanted: &[(Uuid, Wanted)], until: Instant) -> Result<Vec<Found>> {
+pub(super) async fn gather(
+    pool: &PgPool,
+    wanted: &[(Uuid, Wanted)],
+    until: Instant,
+) -> Result<Vec<Found>> {
     let ids: Vec<_> = wanted.iter().map(|item| item.0).collect();
     let receipts: HashMap<Uuid, Uuid> = sqlx::query_as(
         "SELECT entity_id,lookup_request_key FROM entity_metadata
@@ -583,7 +587,7 @@ fn kind_fits(item: &str, hit: &str) -> bool {
 
 /// Why the candidates of an item cannot be accepted without a person, or the
 /// one that can.
-fn only<'a>(
+pub(super) fn only<'a>(
     wanted: &Wanted,
     found: &'a Found,
 ) -> std::result::Result<(&'a Hit, Judged), &'static str> {
@@ -753,7 +757,7 @@ async fn approve(
                 if let Some(batch) = batch {
                     let choice = hit.candidate.or(hit.id).ok_or_else(invalid)?;
                     let mut tx = pool.begin().await?;
-                    undo::remember(&mut tx, batch, &actor, item, choice).await?;
+                    undo::remember(&mut tx, batch, Some(actor.0.user), item, choice).await?;
                     if select_in(&mut tx, &item.to_string(), choice).await? {
                         audit(&mut tx, &actor, "metadata.selected", item).await?;
                         tx.commit().await?;
