@@ -14,11 +14,14 @@ use uuid::Uuid;
 
 use super::{
     answer::{Answer, Refusal},
-    lists::{Names, named},
+    lists::{Names, exists, named},
     params::Params,
     session::Caller,
 };
-use crate::http::client::{self, PictureFormat};
+use crate::{
+    http::client::{self, PictureFormat},
+    rights::age_open,
+};
 
 /// The width that an app asks for. It can also give a height, of which the
 /// shape of the picture makes a width.
@@ -71,7 +74,13 @@ pub(super) async fn read(
     };
     let format = format(&params, &headers);
     let account = caller.rights.account;
-    for (role, shape) in roles {
+    let title = match exists(&pool, &caller, item).await {
+        Ok(()) => true,
+        // It can still be a person.
+        Err(Refusal::Missing) => false,
+        Err(other) => return Err(other),
+    };
+    for (role, shape) in roles.iter().filter(|_| title) {
         let found = client::picture(&pool, account, item, role, width(&params, *shape), format)
             .await
             .map_err(Refusal::from)?;
@@ -79,7 +88,8 @@ pub(super) async fn read(
             return answer(found, &headers);
         }
     }
-    if kind == "primary"
+    if !title
+        && kind == "primary"
         && let Some(photo) = photo(&pool, &caller, item).await?
         && let Some(found) =
             client::portrait_picture(item, &photo, width(&params, 2.0 / 3.0), format).await
@@ -90,13 +100,16 @@ pub(super) async fn read(
 }
 
 async fn photo(pool: &PgPool, caller: &Caller, person: Uuid) -> Answer<Option<String>> {
-    Ok(sqlx::query_scalar(
+    Ok(sqlx::query_scalar(concat!(
         "SELECT p.photo FROM people p WHERE p.id=$1 AND p.photo IS NOT NULL
            AND EXISTS (SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
-               WHERE c.person_id=p.id AND e.available AND e.library_id=ANY($2))",
-    )
+               WHERE c.person_id=p.id AND e.available AND e.library_id=ANY($2)",
+        age_open!("e", "$3"),
+        ")"
+    ))
     .bind(person)
     .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
     .fetch_optional(pool)
     .await?)
 }

@@ -16,7 +16,10 @@ use super::{
     params::Params,
     session::Caller,
 };
-use crate::http::client;
+use crate::{
+    http::client,
+    rights::{Age, age_open},
+};
 
 /// Heya's kinds that these lists have, with Jellyfin's names in lower case.
 const KINDS: [(&str, &str); 4] = [
@@ -38,13 +41,20 @@ struct Library {
 
 /// The libraries that these apps can show. Music and books are not among them yet.
 async fn libraries(pool: &PgPool, caller: &Caller) -> Answer<Vec<Library>> {
-    Ok(sqlx::query_as(
-        "SELECT l.id,l.name,l.kind,coalesce((SELECT sum(c.items)::bigint FROM library_counts c
-             WHERE c.library_id=l.id AND c.kind IN ('movie','series')),0) AS titles
+    // The kept numbers are right only for an account without an age limit.
+    Ok(sqlx::query_as(concat!(
+        "SELECT l.id,l.name,l.kind,CASE WHEN (SELECT age_ceiling($2))=32767 THEN
+                 coalesce((SELECT sum(c.items)::bigint FROM library_counts c
+                     WHERE c.library_id=l.id AND c.kind IN ('movie','series')),0)
+             ELSE (SELECT count(*) FROM entities e WHERE e.library_id=l.id
+                 AND e.kind IN ('movie','series') AND e.available",
+        age_open!("e", "$2"),
+        ") END AS titles
          FROM libraries l WHERE l.id=ANY($1) AND l.removed_at IS NULL
-           AND l.kind IN ('movies','tv','anime') ORDER BY lower(l.name),l.id",
-    )
+           AND l.kind IN ('movies','tv','anime') ORDER BY lower(l.name),l.id"
+    ))
     .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
     .fetch_all(pool)
     .await?)
 }
@@ -202,6 +212,8 @@ impl Sort {
 /// What a list has to match.
 #[derive(Default)]
 struct Filter {
+    /// The age limit of the account.
+    age: Age,
     kinds: Vec<&'static str>,
     libraries: Vec<Uuid>,
     /// Titles in this series or season.
@@ -225,7 +237,8 @@ struct Filter {
 impl Filter {
     /// Whether the numbers that the database keeps for a library are enough.
     fn whole(&self) -> bool {
-        self.within.is_none()
+        self.age.max_age.is_none()
+            && self.within.is_none()
             && self.ids.is_none()
             && self.without.is_empty()
             && self.search.is_none()
@@ -243,6 +256,7 @@ impl Filter {
     }
 
     fn write(&self, sql: &mut QueryBuilder<Postgres>) {
+        sql.push(self.age.condition("e"));
         if let Some(parent) = self.within {
             sql.push(" AND (e.parent_id=").push_bind(parent);
             sql.push(
@@ -474,11 +488,13 @@ async fn parent(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<Parent> {
     if caller.rights.libraries.contains(&id) {
         return Ok(Parent::Library(id));
     }
-    let kind: Option<String> = sqlx::query_scalar(
-        "SELECT kind FROM entities WHERE id=$1 AND library_id=ANY($2) AND available",
-    )
+    let kind: Option<String> = sqlx::query_scalar(concat!(
+        "SELECT e.kind FROM entities e WHERE e.id=$1 AND e.library_id=ANY($2) AND e.available",
+        age_open!("e", "$3")
+    ))
     .bind(id)
     .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
     .fetch_optional(pool)
     .await?;
     match kind.as_deref() {
@@ -506,6 +522,7 @@ pub(super) async fn items(
         return views(caller, State(pool)).await;
     }
     let mut filter = Filter {
+        age: caller.rights.age,
         libraries: caller.rights.libraries.clone(),
         without: params.ids("excludeitemids").collect::<Answer<_>>()?,
         starts: params.get("namestartswith").map(str::to_lowercase),
@@ -650,27 +667,29 @@ pub(super) async fn latest(
     let watched = params
         .get("isplayed")
         .map(|value| value.eq_ignore_ascii_case("true"));
-    let found: Vec<Uuid> = sqlx::query_scalar(
+    let found: Vec<Uuid> = sqlx::query_scalar(concat!(
         "WITH films AS (
              SELECT x.id,x.added_at FROM unnest($1::uuid[]) l(id) CROSS JOIN LATERAL (
                  SELECT e.id,e.added_at FROM entities e
                  WHERE $4 AND e.library_id=l.id AND e.kind='movie' AND e.available
                    AND coalesce((SELECT w.finished FROM entity_progress w
-                       WHERE w.entity_id=e.id AND w.account_id=$2),false)=coalesce($6,false)
-                 ORDER BY e.added_at DESC,e.id LIMIT $3) x
+                       WHERE w.entity_id=e.id AND w.account_id=$2),false)=coalesce($6,false)",
+        age_open!("e", "$2"),
+        " ORDER BY e.added_at DESC,e.id LIMIT $3) x
          ), arrivals AS (
              SELECT x.parent_id,x.added_at FROM unnest($1::uuid[]) l(id) CROSS JOIN LATERAL (
                  SELECT e.id,e.parent_id,e.added_at FROM entities e
-                 WHERE $5 AND e.library_id=l.id AND e.kind='episode' AND e.available
-                 ORDER BY e.added_at DESC,e.id LIMIT 5000) x
+                 WHERE $5 AND e.library_id=l.id AND e.kind='episode' AND e.available",
+        age_open!("e", "$2"),
+        " ORDER BY e.added_at DESC,e.id LIMIT 5000) x
              WHERE coalesce((SELECT w.finished FROM entity_progress w
                  WHERE w.entity_id=x.id AND w.account_id=$2),false)=coalesce($6,false)
          ), shows AS (
              SELECT s.parent_id AS id,max(a.added_at) AS added_at
              FROM arrivals a JOIN entities s ON s.id=a.parent_id GROUP BY s.parent_id
          ) SELECT id FROM (SELECT * FROM films UNION ALL SELECT * FROM shows) found
-           ORDER BY added_at DESC,id LIMIT $3",
-    )
+           ORDER BY added_at DESC,id LIMIT $3"
+    ))
     .bind(libraries)
     .bind(caller.rights.account)
     .bind(limit)
@@ -703,13 +722,14 @@ pub(super) async fn resume(
             _ => libraries.clear(),
         }
     }
-    let found: Vec<(Uuid, i64)> = sqlx::query_as(
+    let found: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
         "SELECT e.id,count(*) OVER () FROM entity_progress w JOIN entities e ON e.id=w.entity_id
          WHERE w.account_id=$1 AND NOT w.continue_hidden AND NOT w.finished
            AND w.last_played_at IS NOT NULL AND w.position_unit='ms' AND w.position>=1000
-           AND e.available AND e.kind IN ('movie','episode') AND e.library_id=ANY($2)
-         ORDER BY w.last_played_at DESC,e.id OFFSET $3 LIMIT $4",
-    )
+           AND e.available AND e.kind IN ('movie','episode') AND e.library_id=ANY($2)",
+        age_open!("e", "$1"),
+        " ORDER BY w.last_played_at DESC,e.id OFFSET $3 LIMIT $4"
+    ))
     .bind(caller.rights.account)
     .bind(libraries)
     .bind(start)
@@ -867,29 +887,34 @@ pub(super) async fn persons(
     // The index of the names comes first, and a part in a title is looked up
     // only for the people that it finds.
     let sql = match params.get("searchterm") {
-        Some(_) => {
+        Some(_) => concat!(
             "WITH hits AS MATERIALIZED (SELECT id,name,photo FROM people
                  WHERE search_name LIKE '%'||heya_search_title($1)||'%')
              SELECT p.id,p.name,p.photo FROM hits p CROSS JOIN LATERAL (
                  SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
                  WHERE c.person_id=p.id AND e.available AND e.kind IN ('movie','series')
-                   AND e.library_id=ANY($2) LIMIT 1) part
+                   AND e.library_id=ANY($2)",
+            age_open!("e", "$5"),
+            " LIMIT 1) part
              ORDER BY lower(p.name),p.id OFFSET $3 LIMIT $4"
-        }
-        None => {
+        ),
+        None => concat!(
             "SELECT p.id,p.name,p.photo FROM people p
              WHERE $1::text IS NULL AND EXISTS (
                  SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
                  WHERE c.person_id=p.id AND e.available AND e.kind IN ('movie','series')
-                   AND e.library_id=ANY($2))
+                   AND e.library_id=ANY($2)",
+            age_open!("e", "$5"),
+            ")
              ORDER BY lower(p.name),p.id OFFSET $3 LIMIT $4"
-        }
+        ),
     };
     let found: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(sql)
         .bind(params.get("searchterm"))
         .bind(&caller.rights.libraries)
         .bind(start)
         .bind(limit.min(200))
+        .bind(caller.rights.account)
         .fetch_all(&pool)
         .await?;
     let items = found
@@ -917,13 +942,16 @@ pub(super) async fn one(
         Err(Refusal::Missing) => {}
         found => return json(&found?),
     }
-    let found: Option<(String, Option<String>)> = sqlx::query_as(
+    let found: Option<(String, Option<String>)> = sqlx::query_as(concat!(
         "SELECT p.name,p.photo FROM people p WHERE p.id=$1
            AND EXISTS (SELECT FROM credits c JOIN entities e ON e.id=c.entity_id
-               WHERE c.person_id=p.id AND e.available AND e.library_id=ANY($2))",
-    )
+               WHERE c.person_id=p.id AND e.available AND e.library_id=ANY($2)",
+        age_open!("e", "$3"),
+        ")"
+    ))
     .bind(wanted)
     .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
     .fetch_optional(&pool)
     .await?;
     let (name, photo) = found.ok_or(Refusal::Missing)?;
@@ -951,11 +979,15 @@ pub(super) async fn no_intros(
 }
 
 pub(super) async fn exists(pool: &PgPool, caller: &Caller, id: Uuid) -> Answer<()> {
-    let found: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM entities WHERE id=$1 AND library_id=ANY($2) AND available)",
-    )
+    let found: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT FROM entities e WHERE e.id=$1 AND e.library_id=ANY($2)
+             AND e.available",
+        age_open!("e", "$3"),
+        ")"
+    ))
     .bind(id)
     .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
     .fetch_one(pool)
     .await?;
     if found { Ok(()) } else { Err(Refusal::Missing) }

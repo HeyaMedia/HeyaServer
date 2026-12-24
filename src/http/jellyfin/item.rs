@@ -14,7 +14,7 @@ use super::{
     server,
     session::Caller,
 };
-use crate::http::client;
+use crate::{http::client, rights::age_open};
 
 const TICKS_PER_MS: i64 = 10_000;
 
@@ -202,7 +202,8 @@ struct Row {
     watched: Option<i64>,
 }
 
-const ROWS: &str = "SELECT e.id,e.library_id,e.kind,e.parent_id,e.display_title AS title,e.sort_title,e.year,
+const ROWS: &str = concat!(
+    "SELECT e.id,e.library_id,e.kind,e.parent_id,e.display_title AS title,e.sort_title,e.year,
         e.release_date,e.duration_ms,e.audience_rating,e.critic_rating,e.added_at,e.changed_at,
         p.display_title AS parent_title,s.id AS series_id,s.display_title AS series_title,
         coalesce(se.season_number,ep.episode_number) AS number,ps.season_number AS parent_number,
@@ -212,7 +213,9 @@ const ROWS: &str = "SELECT e.id,e.library_id,e.kind,e.parent_id,e.display_title 
             WHERE m.entity_id=e.id AND own.account_id=$3 AND own.type='saved') AS saved,
         c.seasons,c.episodes,c.watched
     FROM unnest($1::uuid[]) WITH ORDINALITY o(id,n)
-    JOIN entities e ON e.id=o.id AND e.available AND e.library_id=ANY($2)
+    JOIN entities e ON e.id=o.id AND e.available AND e.library_id=ANY($2)",
+    age_open!("e", "$3"),
+    "
     LEFT JOIN entities p ON p.id=e.parent_id
     LEFT JOIN entities s ON e.kind='episode' AND s.id=p.parent_id
     LEFT JOIN tv_series tv ON tv.id=e.id
@@ -229,7 +232,8 @@ const ROWS: &str = "SELECT e.id,e.library_id,e.kind,e.parent_id,e.display_title 
             UNION ALL SELECT t.id FROM entities t
             WHERE e.kind='series' AND t.parent_id=e.id AND t.kind='season')
     ) c ON e.kind IN ('series','season')
-    ORDER BY o.n";
+    ORDER BY o.n"
+);
 
 /// The names that Jellyfin has for Heya's kinds.
 pub(super) fn kind(name: &str) -> Option<&'static str> {

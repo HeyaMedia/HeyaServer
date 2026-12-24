@@ -175,10 +175,13 @@ pub(super) async fn sources(
          JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
          WHERE m.entity_id=ANY($1) AND f.library_id=ANY($2) AND m.part_number=1
            AND f.probed_at IS NOT NULL AND NOT f.rescan_needed
+           -- A file can hold several titles, and all of them count.
+           AND ((SELECT age_ceiling($3))=32767 OR age_allows_file($3,f.id))
          ORDER BY m.entity_id,f.id",
     )
     .bind(titles)
     .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
     .fetch_all(pool)
     .await?;
     let ids: Vec<Uuid> = files.iter().map(|file| file.id).collect();
@@ -233,10 +236,12 @@ pub(super) async fn chosen(
 ) -> Answer<Option<Uuid>> {
     let files: Vec<Uuid> = sqlx::query_scalar(
         "SELECT f.id FROM entity_files m JOIN library_files f ON f.id=m.file_id
-         WHERE m.entity_id=$1 AND f.library_id=ANY($2) AND f.class='primary' AND f.status='ok'",
+         WHERE m.entity_id=$1 AND f.library_id=ANY($2) AND f.class='primary' AND f.status='ok'
+           AND age_allows_file($3,f.id)",
     )
     .bind(title)
     .bind(&caller.rights.libraries)
+    .bind(caller.rights.account)
     .fetch_all(pool)
     .await?;
     let known = named.map(|text| Uuid::parse_str(text).unwrap_or_default());

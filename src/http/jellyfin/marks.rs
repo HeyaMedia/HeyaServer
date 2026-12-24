@@ -21,6 +21,7 @@ use crate::http::{bulk, profile};
 const TICKS_PER_MS: i64 = 10_000;
 
 async fn set_watched(pool: &PgPool, caller: &Caller, item: Uuid, watched: bool) -> Answer<()> {
+    exists(pool, caller, item).await?;
     let account = caller.rights.account;
     bulk::apply(pool, account, item, bulk::Scope::Catalog, watched).await?;
     Ok(())

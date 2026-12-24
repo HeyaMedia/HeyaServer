@@ -12,6 +12,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_sign_in.py` | Checks how apps sign in: tokens, limits on wrong passwords and what ends a sign-in |
 | `check_lists.py` | Checks lists, titles and pictures, and that they stay hidden without a right to the library |
 | `check_marks.py` | Checks watched marks, saved titles, reports of players and the answer before playing |
+| `check_age.py` | Checks that a title above the age limit stays hidden in every route, also through its files and people |
 | `check_streams.py` | Checks files, their parts and signed IDs, and what ends them |
 | `check_subtitles.py` | Checks the subtitle files beside a film |
 | `record.py` | Runs a separate Heya server for a client in the home network and records it |

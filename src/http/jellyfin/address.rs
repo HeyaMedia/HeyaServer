@@ -15,6 +15,7 @@ use super::{
     answer::{Answer, Refusal},
     session::Caller,
 };
+use crate::rights;
 
 const PURPOSE: &str = "heya.jellyfin.source";
 const WEEK: i64 = 7 * 24 * 60 * 60;
@@ -105,7 +106,7 @@ pub(super) async fn open(pool: &PgPool, title: Uuid, named: Uuid) -> Answer<(Cal
         let open = files
             .iter()
             .any(|(id, library)| *id == file && caller.rights.libraries.contains(library));
-        return if open {
+        return if open && rights::file_allowed(pool, &caller.rights, file).await? {
             Ok((caller, file))
         } else {
             Err(Refusal::Missing)
