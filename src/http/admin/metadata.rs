@@ -17,7 +17,7 @@ use crate::metadata::{
 };
 use futures_util::{StreamExt, stream};
 pub(crate) use grouping::sort_reviews;
-use heya_metadata_client::api::Hit;
+use heya_metadata_client::api::{Hit, subtitles::SubtitleAccount};
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -25,6 +25,14 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(files::routes())
         .merge(numbering::routes())
         .merge(review::routes())
+        .api_route(
+            "/v1/admin/subtitles/account",
+            get_with(subtitle_account, |op| {
+                admin(op, "adminSubtitleAccount")
+                    .summary("Check the OpenSubtitles account of the metadata service")
+                    .response::<200, Json<SubtitleAccount>>()
+            }),
+        )
         .api_route(
             "/v1/admin/libraries/{id}/review",
             get_with(review_page, |op| {
@@ -127,6 +135,17 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<202, ()>()
             }),
         )
+}
+
+/// The metadata service holds the credentials and keeps its answer for five
+/// minutes, so repeated checks do not reach OpenSubtitles.
+async fn subtitle_account(_: Admin) -> Result<Json<SubtitleAccount>> {
+    let client = crate::metadata::review_client().map_err(ApiError::unavailable)?;
+    let account = client
+        .subtitle_account()
+        .await
+        .map_err(|error| ApiError::unavailable(anyhow::Error::from(error)))?;
+    Ok(Json(account))
 }
 
 #[derive(Deserialize, JsonSchema)]
