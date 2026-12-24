@@ -293,17 +293,31 @@ pub(super) async fn album_fits(
     if ours.is_empty() {
         return Ok(Some(false));
     }
-    editions_hold(client, record, &ours, super::hierarchy::near, false).await
+    let held = editions_hold(client, record, &ours, super::hierarchy::near, false).await?;
+    if held.together == ours.len() {
+        return Ok(Some(true));
+    }
+    Ok((!held.waiting).then_some(false))
 }
 
-/// Whether one edition alone, or all of them together, hold our songs.
+/// How many of our songs the editions of a record hold.
+struct Held {
+    /// All editions together.
+    together: usize,
+    /// The one edition that holds the most.
+    in_one: usize,
+    /// An edition is still being fetched.
+    waiting: bool,
+}
+
 async fn editions_hold(
     client: &Client,
     record: &Record,
     ours: &[(String, Option<i64>)],
     near: fn(i64, i64) -> bool,
-    in_one: bool,
-) -> anyhow::Result<Option<bool>> {
+    // A song without a length there counts by its title.
+    by_title: bool,
+) -> anyhow::Result<Held> {
     let editions: Vec<Uuid> = match record.detail {
         Detail::Release(_) => vec![record.id],
         _ => listed(client, record.id, "release")
@@ -317,6 +331,7 @@ async fn editions_hold(
     };
     let mut waiting = editions.is_empty();
     let mut found = vec![false; ours.len()];
+    let mut in_one = 0;
     for edition in editions {
         let mut tracks = listed(client, edition, "track").await?;
         if tracks.is_none() {
@@ -336,29 +351,36 @@ async fn editions_hold(
         if tracks.len() > ours.len() * 2 {
             continue;
         }
-        if in_one {
-            found.fill(false);
-        }
         let mut used = vec![false; tracks.len()];
         for ((title, length), found) in ours.iter().zip(&mut found) {
             let at = tracks.iter().enumerate().position(|(at, track)| {
                 !used[at]
                     && plain(&track.title) == plain(title)
-                    && length
-                        .zip(track.duration_ms)
-                        .is_some_and(|(a, b)| near(a, b as i64))
+                    && match track.duration_ms.filter(|ms| *ms > 0) {
+                        Some(theirs) => length.is_some_and(|ours| near(ours, theirs as i64)),
+                        None => by_title,
+                    }
             });
             if let Some(at) = at {
                 used[at] = true;
                 *found = true;
             }
         }
-        if found.iter().all(|found| *found) {
-            return Ok(Some(true));
+        in_one = in_one.max(used.iter().filter(|used| **used).count());
+        if in_one == ours.len() {
+            break;
         }
     }
-    Ok((!waiting).then_some(false))
+    Ok(Held {
+        together: found.iter().filter(|found| **found).count(),
+        in_one,
+        waiting,
+    })
 }
+
+/// Songs from which most of them are enough to tell an album. On a long
+/// compilation some titles are always spelled in another way.
+const MANY: usize = 8;
 
 /// Albums read for one title at most. With more, none can be told apart.
 const ALIKE: usize = 10;
@@ -376,8 +398,9 @@ fn same_length(ours: i64, theirs: i64) -> bool {
     ours > 0 && theirs > 0 && ours.abs_diff(theirs) <= 5_000
 }
 
-/// The one album of our artist, under a reading of our title, that holds all
-/// our songs by title and length. The year does not count.
+/// The one album of our artist, under a reading of our title, that holds our
+/// songs by title and length: all of them, or two thirds of many while no
+/// other album holds even half of those. The year does not count.
 pub(super) async fn album_by_tracks(
     client: &Client,
     pool: &sqlx::PgPool,
@@ -407,7 +430,8 @@ pub(super) async fn album_by_tracks(
     for reading in super::evidence::album_readings(title) {
         let found = client
             .search(&Search {
-                q: reading.to_owned(),
+                // "Vol.10" is one word to the search.
+                q: reading.replace('.', " "),
                 kind: Some(wanted.kind.clone()),
                 limit: Some(50),
                 ..Default::default()
@@ -419,7 +443,8 @@ pub(super) async fn album_by_tracks(
                 .chain(candidates)
                 .filter(|hit| {
                     hit.kind == wanted.kind
-                        && super::evidence::same_name(&wanted.kind, &hit.title, reading)
+                        && (super::evidence::same_name(&wanted.kind, &hit.title, reading)
+                            || super::evidence::same_volume(&hit.title, reading))
                         && hit
                             .artist
                             .as_deref()
@@ -441,14 +466,21 @@ pub(super) async fn album_by_tracks(
             Read::Pending(_) => return Ok(ByTracks::Waiting),
             _ => return Ok(ByTracks::None),
         };
-        match editions_hold(client, &record, &ours, same_length, true).await? {
-            Some(true) => fitting.push(album),
-            Some(false) => {}
-            None => return Ok(ByTracks::Waiting),
+        let held = editions_hold(client, &record, &ours, same_length, ours.len() >= MANY).await?;
+        if held.waiting && held.in_one < ours.len() {
+            return Ok(ByTracks::Waiting);
         }
+        fitting.push((held.in_one, album));
     }
-    Ok(match fitting.as_slice() {
-        [only] => ByTracks::One(*only),
+    fitting.sort_by_key(|(songs, _)| std::cmp::Reverse(*songs));
+    let next = fitting.get(1).map_or(0, |(songs, _)| *songs);
+    Ok(match fitting.first() {
+        Some((all, album)) if *all == ours.len() && next < ours.len() => ByTracks::One(*album),
+        Some((most, album))
+            if ours.len() >= MANY && *most * 3 >= ours.len() * 2 && next * 2 < *most =>
+        {
+            ByTracks::One(*album)
+        }
         _ => ByTracks::None,
     })
 }

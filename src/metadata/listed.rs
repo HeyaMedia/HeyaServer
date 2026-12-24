@@ -554,7 +554,9 @@ async fn borne_out(
 ) -> sqlx::Result<bool> {
     let tagged: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entities_details WHERE entity_id=$1 AND ordinal<$2
-             AND key IN ('musicbrainz','musicbrainz_release','apple','deezer'))",
+             AND key IN ('musicbrainz','musicbrainz_release','apple','deezer')
+             -- A store's number in the form of an ID says nothing.
+             AND value !~ '^(.)\\1{7}-')",
     )
     .bind(album)
     .bind(PROVIDER_ORDINAL)

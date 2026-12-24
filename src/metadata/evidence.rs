@@ -93,6 +93,28 @@ pub(super) async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Re
         .collect())
 }
 
+/// Whether MusicBrainz can have issued this ID. Some download tools write a
+/// store's number in the form of one, as in
+/// "bbbbbbbb-bbbb-bbbb-bbbb-bbbbb5965558" for a Deezer album.
+fn issued(id: &str) -> bool {
+    Uuid::parse_str(id.trim()).is_ok_and(|id| (1..=8).contains(&id.get_version_num()))
+}
+
+/// Whether a folder or tag means a compilation of several artists.
+fn everyone(name: &str) -> bool {
+    matches!(
+        name_key(name).as_str(),
+        "various"
+            | "va"
+            | "variousartist"
+            | "variousartists"
+            | "variosartistas"
+            | "artistivari"
+            | "verschiedeneinterpreten"
+            | "diverseartister"
+    )
+}
+
 pub(super) fn name_key(title: &str) -> String {
     title
         .nfkc()
@@ -102,6 +124,24 @@ pub(super) fn name_key(title: &str) -> String {
 }
 
 /// An album title without its guest. Sources name guests in the credit.
+/// Whether two titles name the same volume of a series, as "Dance 20" and
+/// "Dance, Vol. 20" do. Its songs still have to prove it.
+pub(super) fn same_volume(a: &str, b: &str) -> bool {
+    let words = |title: &str| -> Vec<String> {
+        title
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !matches!(*word, "" | "vol" | "volume" | "the"))
+            .map(|word| match word.trim_start_matches('0') {
+                "" => word.to_owned(),
+                bare => bare.to_owned(),
+            })
+            .collect()
+    };
+    let (a, b) = (words(a), words(b));
+    !a.is_empty() && a == b
+}
+
 fn album_key(title: &str) -> String {
     let lower = title.to_lowercase();
     let guest = [
@@ -371,6 +411,11 @@ pub(super) async fn load(
          WHERE e.id=$1 AND e.available",
     ).bind(id).fetch_optional(&mut *conn).await? else { return Ok(None); };
     let mut details = local_details(conn, id).await?;
+    for key in ["musicbrainz", "musicbrainz_release"] {
+        if details.get(key).is_some_and(|value| !issued(value)) {
+            details.remove(key);
+        }
+    }
     // Nobody has the ID in the file tags any more. Search by name instead.
     let store_id_gone: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entity_metadata WHERE entity_id=$1 AND last_error=$2)",
@@ -469,7 +514,14 @@ pub(super) async fn load(
             .as_deref()
             .and_then(clean)
             .filter(|s| s.len() <= 256)
-            .map(str::to_owned),
+            .map(|name| {
+                if everyone(name) {
+                    "Various Artists"
+                } else {
+                    name
+                }
+                .to_owned()
+            }),
         duration_ms: local.duration_ms.filter(|ms| *ms > 0),
         ..Default::default()
     };
