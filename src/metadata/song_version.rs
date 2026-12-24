@@ -50,6 +50,27 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
     Ok(!due.is_empty())
 }
 
+/// Queue the songs of a judged album whose record has another length than the
+/// file. One that was queued before keeps its turn.
+pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
+         SELECT $1,t.id,'',now(),0 FROM album_editions a
+         JOIN entities t ON t.parent_id=a.album_id AND t.kind='track' AND t.available
+             AND t.duration_ms>0
+         JOIN entity_metadata m ON m.entity_id=t.id AND m.match_state='ready'
+         JOIN entities_details l ON l.entity_id=t.id AND l.key='record_length_ms'
+         WHERE a.album_id=$2 AND a.state IN ('all','most')
+           AND abs(t.duration_ms-l.value::bigint)>greatest(t.duration_ms/50,3000)
+         ON CONFLICT(job,entity_id) DO NOTHING",
+    )
+    .bind(JOB)
+    .bind(album)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct Song {
     album: Uuid,

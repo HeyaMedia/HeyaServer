@@ -7,7 +7,7 @@
 //! Only albums that are queued for the job in `background_checks` are looked at.
 
 use super::{
-    checks, documents, evidence, hierarchy, snapshots,
+    checks, documents, evidence, hierarchy, snapshots, song_version,
     storefront::{plain, unguested},
     work::Job,
 };
@@ -414,6 +414,7 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
                     RETRY
                 }
             };
+            song_version::enqueue(pool, id).await?;
             save(pool, id, wait).await?;
         }
     }
