@@ -58,9 +58,28 @@ impl Choices {
         before: (Option<i32>, Option<i32>),
         asked: (Option<i32>, Option<i32>),
     ) -> Vec<(&'static str, String)> {
+        // Deleting the download that was showing is not a wish for no subtitles.
+        let deleted = before.1.is_some_and(|id| {
+            downloads::gone(id) && !self.subtitle_tracks.iter().any(|t| t.id == id)
+        });
+        let commentary = |t: &Track| Some(t.id) == before.0 && t.commentary;
+        self.wish(
+            asked.0.is_some() && asked.0 != before.0,
+            asked.1.is_some_and(|id| id != before.1.unwrap_or(-1)) && !deleted,
+            self.audio_tracks.iter().any(commentary),
+        )
+    }
+
+    /// The settings that keep the selected tracks: of the audio, the subtitle,
+    /// or both. `left_commentary` says that a commentary would have played.
+    pub(super) fn wish(
+        &self,
+        audio: bool,
+        subtitles: bool,
+        left_commentary: bool,
+    ) -> Vec<(&'static str, String)> {
         let mut picked = Vec::new();
-        if asked.0.is_some()
-            && asked.0 != before.0
+        if audio
             && let Some(track) = self.audio_tracks.iter().find(|t| t.selected)
             // A commentary is for one viewing, not for every later episode.
             && !track.commentary
@@ -68,19 +87,11 @@ impl Choices {
             if track.language != "und" {
                 picked.push(("audio_language", track.language.clone()));
             }
-            let commentary = |t: &Track| Some(t.id) == before.0 && t.commentary;
-            if self.audio_tracks.iter().any(commentary) {
+            if left_commentary {
                 picked.push(("audio_commentary", "false".to_owned()));
             }
         }
-        // Deleting the download that was showing is not a wish for no subtitles.
-        let deleted = before.1.is_some_and(|id| {
-            downloads::gone(id) && !self.subtitle_tracks.iter().any(|t| t.id == id)
-        });
-        if let Some(id) = asked.1
-            && id != before.1.unwrap_or(-1)
-            && !deleted
-        {
+        if subtitles {
             let value = match self.subtitle_tracks.iter().find(|t| t.selected) {
                 None => Some("off".to_owned()),
                 Some(track) if track.forced => Some("forced".to_owned()),
@@ -99,7 +110,7 @@ impl Choices {
 #[derive(Clone, Serialize, JsonSchema)]
 #[schemars(rename = "PlaybackTrack")]
 pub(super) struct Track {
-    id: i32,
+    pub(super) id: i32,
     language: String,
     label: String,
     codec: String,

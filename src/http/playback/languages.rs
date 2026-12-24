@@ -211,6 +211,23 @@ pub(super) async fn remembered(pool: &PgPool, account: Uuid, item: Uuid) -> Resu
     .await?)
 }
 
+/// Drops what was kept of these settings for the film, or for the series of an
+/// episode, so that the account's own languages count again.
+pub(super) async fn forget(pool: &PgPool, account: Uuid, item: Uuid, bases: &[&str]) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM config c USING (SELECT CASE WHEN e.kind='episode' THEN s.parent_id ELSE e.id END AS id
+            FROM entities e LEFT JOIN entities s ON s.id=e.parent_id WHERE e.id=$2) t
+         WHERE c.account_id=$1 AND c.key=ANY(SELECT base||'_'||replace(t.id::text,'-','')
+             FROM unnest($3::text[]) AS base)",
+    )
+    .bind(account)
+    .bind(item)
+    .bind(bases)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// What the account wants for one file.
 #[derive(Default)]
 pub(super) struct Wanted(BTreeMap<String, String>);
