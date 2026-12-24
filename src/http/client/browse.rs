@@ -1565,57 +1565,66 @@ async fn facet_page(
     };
     let single = join.is_empty() || matches!(field, FacetField::Genre);
     let mut sql = QueryBuilder::new("SELECT id,label,count,count(*) OVER () AS total FROM (");
-    if single {
+    let tv = kinds.contains(&"tv");
+    let anime = kinds.contains(&"anime");
+    // The genres of a half a million songs are counted as they change. The kept
+    // counts know neither ages nor which series are anime.
+    let kept = matches!(field, FacetField::Genre) && !f.copies.age_limited() && tv == anime;
+    if kept {
+        kept_genres(&mut sql, libs, &kinds, &f.copies);
+    } else if single {
         sql.push(
             "SELECT id,min(label) AS label,
                 sum(CASE WHEN shown IS NULL THEN count ELSE 1 END)::bigint AS count FROM (",
         );
     }
-    sql.push("SELECT ");
-    sql.push(id)
-        .push(" AS id,min(")
-        .push(label)
-        .push(") AS label,");
-    // Copies of one title count once, as the lists show them.
-    let (mut copies, mut shown) = f.copies.pairs();
-    if single {
-        // One row for each item (and genre, which no item lists twice), so only copies and the titles in their place
-        // need a comparison. The rest are counted as they come.
-        let titles: std::collections::BTreeSet<Uuid> = shown.iter().copied().collect();
-        copies.extend(&titles);
-        shown.extend(&titles);
-        sql.push("copy.shown,count(*)");
-    } else {
-        sql.push("count(DISTINCT coalesce(copy.shown,b.id))");
-    }
-    sql.push(" AS count FROM entities b")
-        .push(join)
-        .push(" LEFT JOIN unnest(")
-        .push_bind(copies)
-        .push("::uuid[],")
-        .push_bind(shown)
-        .push("::uuid[]) AS copy(id,shown) ON copy.id=b.id");
-    scope(&mut sql, libs, &kinds, &f.copies);
-    sql.push(" AND ")
-        .push(id)
-        .push(" IS NOT NULL AND ")
-        .push(label)
-        .push(" IS NOT NULL");
-    if matches!(field, FacetField::ContentRating) {
-        // Few items have one. Start from those.
-        sql.push(" AND ").push(HAS_CONTENT_RATING);
-    }
-    if let Some(role) = role {
+    if !kept {
+        sql.push("SELECT ");
+        sql.push(id)
+            .push(" AS id,min(")
+            .push(label)
+            .push(") AS label,");
+        // Copies of one title count once, as the lists show them.
+        let (mut copies, mut shown) = f.copies.pairs();
+        if single {
+            // One row for each item (and genre, which no item lists twice), so only copies and the titles in their place
+            // need a comparison. The rest are counted as they come.
+            let titles: std::collections::BTreeSet<Uuid> = shown.iter().copied().collect();
+            copies.extend(&titles);
+            shown.extend(&titles);
+            sql.push("copy.shown,count(*)");
+        } else {
+            sql.push("count(DISTINCT coalesce(copy.shown,b.id))");
+        }
+        sql.push(" AS count FROM entities b")
+            .push(join)
+            .push(" LEFT JOIN unnest(")
+            .push_bind(copies)
+            .push("::uuid[],")
+            .push_bind(shown)
+            .push("::uuid[]) AS copy(id,shown) ON copy.id=b.id");
+        scope(&mut sql, libs, &kinds, &f.copies);
         sql.push(" AND ")
-            .push(CREDIT_ROLE)
-            .push("=")
-            .push_bind(role.id());
-    }
-    if single {
-        // Counting distinct titles directly would sort every item first.
-        sql.push(" GROUP BY 1,copy.shown) parts GROUP BY id) facet_counts");
-    } else {
-        sql.push(" GROUP BY 1) facet_counts");
+            .push(id)
+            .push(" IS NOT NULL AND ")
+            .push(label)
+            .push(" IS NOT NULL");
+        if matches!(field, FacetField::ContentRating) {
+            // Few items have one. Start from those.
+            sql.push(" AND ").push(HAS_CONTENT_RATING);
+        }
+        if let Some(role) = role {
+            sql.push(" AND ")
+                .push(CREDIT_ROLE)
+                .push("=")
+                .push_bind(role.id());
+        }
+        if single {
+            // Counting distinct titles directly would sort every item first.
+            sql.push(" GROUP BY 1,copy.shown) parts GROUP BY id) facet_counts");
+        } else {
+            sql.push(" GROUP BY 1) facet_counts");
+        }
     }
     if !f.q.trim().is_empty() {
         sql.push(" WHERE strpos(");
@@ -1637,7 +1646,7 @@ async fn facet_page(
         .push(" OFFSET ")
         .push_bind(i64::from(f.offset));
     let mut tx = pool.begin().await?;
-    if matches!(field, FacetField::Genre) && kinds == ["track"] {
+    if !kept && matches!(field, FacetField::Genre) && kinds == ["track"] {
         // The planner expects a third of the genre rows and leaves the workers idle.
         sqlx::raw_sql(
             "SET LOCAL parallel_setup_cost=0; SET LOCAL parallel_tuple_cost=0.01;
@@ -1658,6 +1667,50 @@ async fn facet_page(
         total,
         ..FacetPage::default()
     })
+}
+
+/// The genre facet from `genre_counts`: id, label and count of each.
+fn kept_genres(
+    sql: &mut QueryBuilder<Postgres>,
+    libs: &[Uuid],
+    kinds: &[&str],
+    copies: &copies::Copies,
+) {
+    let entity_kinds: Vec<String> = kinds
+        .iter()
+        .map(|kind| match *kind {
+            "tv" | "anime" => "series".to_owned(),
+            kind => kind.to_owned(),
+        })
+        .collect();
+    sql.push(
+        "SELECT id,id AS label,sum(n)::bigint AS count FROM (
+            SELECT genre AS id,items AS n FROM genre_counts WHERE library_id=ANY(",
+    )
+    .push_bind(libs.to_vec())
+    .push(") AND kind=ANY(")
+    .push_bind(entity_kinds)
+    .push(")");
+    // Copies of one title count once: take off all but one of each.
+    let (mut ids, mut shown) = copies.pairs();
+    if !ids.is_empty() {
+        let titles: std::collections::BTreeSet<Uuid> = shown.iter().copied().collect();
+        ids.extend(&titles);
+        shown.extend(&titles);
+        sql.push(
+            " UNION ALL SELECT v.value,count(DISTINCT copy.shown)-count(*) FROM unnest(",
+        )
+        .push_bind(ids)
+        .push("::uuid[],")
+        .push_bind(shown)
+        .push(
+            "::uuid[]) AS copy(id,shown) JOIN entities b ON b.id=copy.id
+             JOIN entities_details v ON v.entity_id=b.id AND v.key='genre' AND octet_length(v.value)<=2500",
+        );
+        scope(sql, libs, kinds, copies);
+        sql.push(" GROUP BY v.value");
+    }
+    sql.push(") parts GROUP BY id HAVING sum(n)>0) facet_counts");
 }
 
 macro_rules! available_sources {

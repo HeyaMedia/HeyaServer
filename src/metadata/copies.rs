@@ -19,6 +19,9 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
         if let Err(error) = fold_counts(&pool).await {
             tracing::warn!(%error, "could not add up the library counts");
         }
+        if let Err(error) = fold_genres(&pool).await {
+            tracing::warn!(%error, "could not add up the genre counts");
+        }
         let more = match pass(&pool).await {
             Ok(items) => items as i64 == BATCH,
             Err(error) => {
@@ -67,6 +70,23 @@ async fn fold_counts(pool: &PgPool) -> sqlx::Result<()> {
          INSERT INTO library_counts(library_id,kind,items,roots)
          SELECT library_id,kind,sum(items),sum(roots) FROM old GROUP BY library_id,kind
          HAVING sum(items)<>0 OR sum(roots)<>0",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Turn the changes in `genre_counts` into one row for each library, kind and
+/// genre. There are some thousand of those, so it takes more rows to be worth it.
+async fn fold_genres(pool: &PgPool) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH old AS (DELETE FROM genre_counts
+             WHERE (SELECT count(*) FROM genre_counts)>
+                   2*(SELECT count(*) FROM (SELECT DISTINCT library_id,kind,genre FROM genre_counts) g)+500
+             RETURNING library_id,kind,genre,items)
+         INSERT INTO genre_counts(library_id,kind,genre,items)
+         SELECT library_id,kind,genre,sum(items) FROM old GROUP BY library_id,kind,genre
+         HAVING sum(items)<>0",
     )
     .execute(pool)
     .await?;
