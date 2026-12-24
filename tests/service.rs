@@ -59,6 +59,8 @@ mod provider_pause;
 mod reading;
 #[path = "service/reading_fixtures.rs"]
 mod reading_fixtures;
+#[path = "service/remove_missing.rs"]
+mod remove_missing;
 #[path = "service/rights.rs"]
 mod rights;
 #[path = "service/scanner.rs"]
