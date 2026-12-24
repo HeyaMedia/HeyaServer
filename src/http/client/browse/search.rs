@@ -562,22 +562,29 @@ impl Query<'_> {
                 .push_bind(self.close.people.clone())
                 .push(")");
         }
-        sql.push(concat!(
-            "), matches AS (
-                SELECT p.id::text AS id,p.name,p.photo,p.rank,
-                       count(DISTINCT b.id) AS titles,max(b.added_at) AS recent,
-                       min(", "b.year", ") AS first_year,
-                       max(", "b.year", ") AS last_year,max(b.rating) AS best
-                FROM named p JOIN credits c ON c.person_id=p.id JOIN entities b ON b.id=c.entity_id"
-        ));
+        // From the few people who match to their credits. From the titles, a
+        // first search read every credit of every film and series from disk.
+        sql.push(
+            "), seen AS MATERIALIZED (
+                SELECT b.id,b.added_at,b.rating,b.year FROM entities b",
+        );
         scope(
             &mut sql,
             self.libraries,
             &["movie", "tv", "anime"],
             &self.request.copies,
         );
-        sql.push(" AND c.role IN ('cast','crew')");
         restrict(&mut sql, self.request);
+        sql.push(
+            "), matches AS (
+                SELECT p.id::text AS id,p.name,p.photo,p.rank,
+                       count(DISTINCT b.id) AS titles,max(b.added_at) AS recent,
+                       min(b.year) AS first_year,max(b.year) AS last_year,
+                       max(b.rating) AS best
+                FROM named p CROSS JOIN LATERAL (SELECT c.entity_id FROM credits c
+                    WHERE c.person_id=p.id AND c.role IN ('cast','crew') OFFSET 0) c
+                JOIN seen b ON b.id=c.entity_id",
+        );
         sql.push(
             " GROUP BY p.id,p.name,p.photo,p.rank)
              SELECT count(*),coalesce((SELECT jsonb_agg(row) FROM (
