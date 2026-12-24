@@ -96,16 +96,39 @@ pub(super) fn named_kind(section: Section) -> &'static str {
     }
 }
 
-pub(super) async fn items(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Item>> {
-    sqlx::query_as(
-        "SELECT i.id,i.entity_id,i.position,i.original_position,i.offset_ms,i.note,i.bookmark_page,
+/// What `items` and `singleton_items` read of an item.
+macro_rules! item_rows {
+    ($list:literal) => {
+        concat!(
+            "SELECT i.id,i.entity_id,i.position,i.original_position,i.offset_ms,i.note,i.bookmark_page,
                 i.bookmark_chapter_id,i.queue_removed,i.queue_shuffle_added,i.queue_dj_added,
                 CASE WHEN e.kind<>'track' THEN i.bookmark_file_id END AS bookmark_file_id,
                 CASE WHEN e.kind='track' THEN i.bookmark_file_id END AS track_file_id
-         FROM list_items i JOIN entities e ON e.id=i.entity_id
-         WHERE i.list_id=$1 ORDER BY i.position",
-    )
-    .bind(list)
+         FROM list_items i JOIN entities e ON e.id=i.entity_id WHERE i.list_id=",
+            $list,
+            " ORDER BY i.position"
+        )
+    };
+}
+
+pub(super) async fn items(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Item>> {
+    sqlx::query_as(item_rows!("$1"))
+        .bind(list)
+        .fetch_all(conn)
+        .await
+}
+
+/// The items of the account's list of this kind. None without the list.
+async fn singleton_items(
+    conn: &mut PgConnection,
+    user: Uuid,
+    kind: &str,
+) -> sqlx::Result<Vec<Item>> {
+    sqlx::query_as(item_rows!(
+        "(SELECT id FROM lists WHERE account_id=$1 AND type=$2 ORDER BY id LIMIT 1)"
+    ))
+    .bind(user)
+    .bind(kind)
     .fetch_all(conn)
     .await
 }
@@ -702,10 +725,8 @@ pub(super) async fn rows(
     };
     let mut books = BTreeMap::<Uuid, (Uuid, Vec<BookBookmark>)>::new();
     for &kind in kinds {
-        let Some(list) = singleton(conn, user, kind).await? else {
-            continue;
-        };
-        for item in items(conn, list).await? {
+        // The list and its items in one read: every client asks every few seconds.
+        for item in singleton_items(conn, user, kind).await? {
             let reference = Reference::canonical(item.entity_id);
             let key = item.entity_id.to_string();
             let (key, entry) = match section {

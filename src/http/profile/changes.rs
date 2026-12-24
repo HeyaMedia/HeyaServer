@@ -50,8 +50,9 @@ async fn read_feed(pool: &PgPool, session: Session, input: Since) -> Result<Feed
     let _ = input.since;
     let mut tx = snapshot(pool).await?;
     let mut sections = BTreeMap::new();
+    // The account has one revision, and the snapshot holds it still.
+    let revision = current_revision(&mut tx, session.user, Section::Queue).await?;
     for section in Section::ALL {
-        let revision = current_revision(&mut tx, session.user, section).await?;
         let state = page(
             &mut tx,
             session.user,
