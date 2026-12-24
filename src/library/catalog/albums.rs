@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 use super::super::{Kind, deferred, inventory::facts, parse, parse::Entry, sidecar::Ids};
 
-const RELEASE_IDS: [&str; 3] = [
+const RELEASE_IDS: [&str; 4] = [
     "musicbrainz_release_group",
     "musicbrainz_album",
     "itunes_album",
+    "deezer_album",
 ];
 
 /// The year and release IDs that the songs of a joined album share.
@@ -22,6 +23,8 @@ const RELEASE_IDS: [&str; 3] = [
 pub(super) struct Shared {
     pub year: Option<i32>,
     pub ids: Ids,
+    /// The catalog key of the album that songs of the folder already have.
+    pub top: Option<String>,
 }
 
 #[derive(Default)]
@@ -174,8 +177,29 @@ pub(super) async fn join(
         }
     }
 
+    let existing: HashMap<Uuid, String> = sqlx::query_as(
+        "SELECT x.file_id,a.entity_key FROM entity_files x
+         JOIN entities t ON t.id=x.entity_id AND t.kind='track'
+         JOIN entities a ON a.id=t.parent_id AND a.kind='album'
+         WHERE x.file_id=ANY($1)",
+    )
+    .bind(added.iter().copied().collect::<Vec<_>>())
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+
     let mut joined = Joined::default();
     for files in albums.into_values() {
+        // The album that most songs of the folder are in.
+        let mut counts = BTreeMap::<&String, usize>::new();
+        for key in files.iter().filter_map(|(id, _)| existing.get(id)) {
+            *counts.entry(key).or_default() += 1;
+        }
+        let top = counts
+            .into_iter()
+            .max_by_key(|&(key, count)| (count, std::cmp::Reverse(key)))
+            .map(|(key, _)| key.clone());
         let conflict = RELEASE_IDS.iter().any(|&key| {
             let mut values = files.iter().filter_map(|(_, entry)| entry.ids.get(key));
             values
@@ -186,16 +210,16 @@ pub(super) async fn join(
         let keys: BTreeSet<_> = files
             .iter()
             .map(|(_, entry)| {
-                let id = entry
-                    .ids
-                    .get("musicbrainz_release_group")
-                    .or_else(|| entry.ids.get("itunes_album"));
+                let id = ["musicbrainz_release_group", "itunes_album", "deezer_album"]
+                    .iter()
+                    .find_map(|&key| Some((key, entry.ids.get(key)?)));
                 (id, id.is_none().then_some(entry.year))
             })
             .collect();
         // Release IDs that differ are two albums only with a second sign: two
         // years, or two songs that claim one place.
-        if keys.len() < 2 || (conflict && !one_album(&files)) {
+        let apart = conflict && !one_album(&files);
+        if apart || (keys.len() < 2 && top.is_none()) {
             continue;
         }
         let ids = shared_ids(&files);
@@ -209,7 +233,15 @@ pub(super) async fn join(
             .iter()
             .max_by_key(|&(year, count)| (*count, year.is_some(), std::cmp::Reverse(*year)))
             .and_then(|(year, _)| *year);
-        let shared = Shared { year, ids };
+        let shared = Shared { year, ids, top };
+        // Songs of one key need no publishing together. Only the new ones are
+        // told where their album is.
+        if keys.len() < 2 {
+            for (id, _) in files.iter().filter(|(id, _)| !added.contains(id)) {
+                joined.shared.insert(*id, shared.clone());
+            }
+            continue;
+        }
         joined
             .groups
             .push(files.iter().map(|(id, _)| *id).collect());

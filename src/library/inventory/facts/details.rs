@@ -34,6 +34,7 @@ const NFO_IDS: &[&str] = &[
     "musicbrainz_track",
     "itunes_album",
     "itunes_artist",
+    "deezer_album",
 ];
 const FORMAT_FIELDS: &[(&str, &str)] = &[
     ("format_long_name", "long_name"),

@@ -28,6 +28,15 @@ pub struct Hints {
     pub rating_imdb: Option<String>,
 }
 
+/// The number of a store that pads an ID with one letter, such as
+/// `bbbbbbbb-bbbb-bbbb-bbbb-bbb105816292`.
+fn store_number(value: &str) -> Option<String> {
+    let hex = value.trim().to_ascii_lowercase().replace('-', "");
+    let pad = hex.chars().next().filter(char::is_ascii_alphabetic)?;
+    let number = hex.trim_start_matches(pad);
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then(|| number.to_owned())
+}
+
 fn id_key(key: &str) -> Option<&'static str> {
     Some(match key {
         "tmdb" | "tmdbid" => "tmdb",
@@ -106,6 +115,10 @@ impl Hints {
                     let padded = matches!(key, "musicbrainz_album" | "musicbrainz_release_group")
                         && crate::metadata::tag_mbid(value).is_none();
                     if padded {
+                        // It still tells one album of the store from another.
+                        if let Some(number) = store_number(value) {
+                            self.ids.insert("deezer_album".to_owned(), number);
+                        }
                     } else if self.kind.is_empty() {
                         self.ids.insert(key.to_owned(), value.to_owned());
                     } else if let Some(value) = validated_id(key, value) {

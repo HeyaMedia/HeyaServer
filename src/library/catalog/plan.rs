@@ -743,19 +743,30 @@ impl Plan {
                         ("itunes_album", "apple"),
                     ],
                 );
-                let album_key = entry.anchor.top.clone().unwrap_or_else(|| {
+                // A new file goes to the album that its folder already has.
+                let kept = entry
+                    .anchor
+                    .top
+                    .clone()
+                    .or_else(|| shared.and_then(|shared| shared.top.clone()));
+                album.derived = kept.is_some();
+                let album_key = kept.unwrap_or_else(|| {
+                    // A store number keys an album, and is evidence of nothing.
+                    let mut ids = album.details.clone();
+                    if let Some(number) = album_ids.get("deezer_album") {
+                        ids.insert("deezer".into(), number.clone());
+                    }
                     identity(
                         Layout::Album,
                         Some(&artist_key),
-                        &album.details,
-                        &["musicbrainz", "apple"],
+                        &ids,
+                        &["musicbrainz", "apple", "deezer"],
                         &[
                             &album_title.to_lowercase(),
                             &album_year.map(|year| year.to_string()).unwrap_or_default(),
                         ],
                     )
                 });
-                album.derived = entry.anchor.top.is_some();
                 self.add(album_key.clone(), album, file);
 
                 let track_artist = entry

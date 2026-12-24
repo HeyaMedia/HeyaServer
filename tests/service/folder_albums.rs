@@ -13,6 +13,7 @@ const ONE: &str = "3f2b9c64-5d1a-4f7e-9a21-8c0d6e5b4a10";
 const OTHER: &str = "9d7e1a52-0c3b-4b86-a4f9-2e6c8b1d7f35";
 /// A store number that a tagger wrapped as a MusicBrainz ID.
 const PADDED: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbb105816292";
+const PADDED_OTHER: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbb290851472";
 
 async fn song(folder: &Path, album: &str, year: u16, track: u8, group: Option<&str>) {
     fs::create_dir_all(folder).unwrap();
@@ -66,9 +67,16 @@ async fn one_folder_is_one_album() {
     ] {
         song(&mixed, "Mixed", 2020, track, group).await;
     }
-    for year in [2004, 2020] {
-        let folder = root.join(format!("Folder Artist/Freaks ({year})"));
-        song(&folder, "Freaks", year, 1, Some(PADDED)).await;
+    // Albums of one title, each known by its store number.
+    for (folder, album, year, number) in [
+        ("Freaks (2004)", "Freaks", 2004, 11111),
+        ("Freaks (2020)", "Freaks", 2020, 22222),
+        ("Single - 2004 - X", "X", 2004, 33333),
+        ("Album - 2004 - X", "X", 2004, 44444),
+    ] {
+        let number = format!("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbb{number}");
+        let folder = root.join("Folder Artist").join(folder);
+        song(&folder, album, year, 1, Some(&number)).await;
     }
     let path = root.to_str().unwrap();
     service
@@ -80,13 +88,23 @@ async fn one_folder_is_one_album() {
     service
         .json(&["library", "probe", "folders", "--limit", "10"])
         .await;
-    let expected = vec![
-        ("Freaks".to_owned(), 1),
-        ("Freaks".to_owned(), 1),
-        ("Mixed".to_owned(), 4),
-    ];
-    assert_eq!(albums(&db).await, expected);
-    // A later scan does not part them again.
+    let expected = |mixed| {
+        vec![
+            ("Freaks".to_owned(), 1),
+            ("Freaks".to_owned(), 1),
+            ("Mixed".to_owned(), mixed),
+            ("X".to_owned(), 1),
+            ("X".to_owned(), 1),
+        ]
+    };
+    assert_eq!(albums(&db).await, expected(4));
+    // Songs that come later go to the album of the folder, whatever they say,
+    // and a later scan parts nothing.
+    song(&mixed, "Mixed", 2020, 5, Some(PADDED_OTHER)).await;
+    song(&mixed, "Mixed", 2020, 6, None).await;
     service.json(&["library", "scan", "folders"]).await;
-    assert_eq!(albums(&db).await, expected);
+    service
+        .json(&["library", "probe", "folders", "--limit", "10"])
+        .await;
+    assert_eq!(albums(&db).await, expected(6));
 }
