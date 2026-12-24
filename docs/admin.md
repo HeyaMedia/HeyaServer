@@ -406,6 +406,11 @@ Matching by hand, review queues and playback commands stay with administrators.
 
 The limit applies to films, shows, seasons and episodes. Music and books carry no rating.
 A title above the limit is left out of every list and count, and asking for it gives the same 404 as a title that does not exist.
+Heya knows no rating for titles that are not in a library.
+With `show_unrated` on, such a title can be named in related titles, a person's known work and a collection; with it off, it is left out.
+A title in a library that the account cannot open counts with its rating, and the highest rating of its copies counts.
+A related title is matched by its catalog record, and also by its TMDB, IMDb, TVDB and similar numbers.
+Details saved before 24 December 2026 hold the record only, until the title's details are written again. There is no latest date for that, because scheduled refresh is off unless a library sets it.
 Files that belong to no title of their own, such as trailers, follow the titles of their folder.
 
 The age of a title comes from a hand edit, then from the rating of the country chosen at `/v1/admin/age-ratings`, then from the strictest known rating of any country.

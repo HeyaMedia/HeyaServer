@@ -117,32 +117,8 @@ impl Copies {
         self.age.max_age.is_some()
     }
 
-    pub(super) fn hides_unheld(&self) -> bool {
-        self.age.hides_unheld()
-    }
-
-    /// The records among these links whose title the age limit closes.
-    pub(super) async fn closed_records(
-        &self,
-        pool: &PgPool,
-        libs: &[Uuid],
-        links: &[Value],
-    ) -> Result<HashSet<Uuid>, ApiError> {
-        let records: Vec<Uuid> = links
-            .iter()
-            .filter_map(|link| Uuid::parse_str(link["id"].as_str()?).ok())
-            .collect();
-        let closed: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT m.provider_entity_key FROM entity_metadata m JOIN entities b ON b.id=m.entity_id
-             WHERE m.provider_entity_key=ANY($1) AND b.available AND b.library_id=ANY($2)
-               AND NOT (true{})",
-            self.age.condition("b")
-        )))
-        .bind(records)
-        .bind(libs)
-        .fetch_all(pool)
-        .await?;
-        Ok(closed.into_iter().collect())
+    pub(super) fn age(&self) -> crate::rights::Age {
+        self.age
     }
 
     /// Show this copy in place of the one that was picked for its group.

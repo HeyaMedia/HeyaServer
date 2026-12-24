@@ -3211,6 +3211,17 @@ impl Page {
     }
 }
 
+fn named(link: &Value) -> crate::rights::Named {
+    let id = link["id"].as_str().unwrap_or_default();
+    let mut named = crate::rights::Named::default();
+    named.record = Uuid::parse_str(id).ok();
+    let refs = link["refs"].as_array().into_iter().flatten();
+    for reference in refs.filter_map(Value::as_str).chain([id]) {
+        named.add(reference);
+    }
+    named
+}
+
 // Shared links refer to catalog entities. Only map a link to a local title
 // if this account can read it. Prefer one deterministic local copy.
 async fn resolve_related(
@@ -3264,15 +3275,16 @@ async fn resolve_related(
         }
         // A link also carries the name of its title, so one that the age
         // limit closes is left out whole.
-        if field == "related" && copies.age_limited() {
-            let closed = copies.closed_records(pool, libs, links).await?;
-            links.retain(|link| {
-                link.get("owned").is_some()
-                    || !copies.hides_unheld()
-                        && !link["id"]
-                            .as_str()
-                            .and_then(|s| Uuid::parse_str(s).ok())
-                            .is_some_and(|id| closed.contains(&id))
+        if field == "related" {
+            let titles: Vec<_> = links.iter().map(named).collect();
+            let mut back = copies.age().keeps_back(pool, &titles).await?.into_iter();
+            links.retain_mut(|link| {
+                let back = back.next() == Some(true);
+                // The other IDs are for this check alone.
+                if let Some(link) = link.as_object_mut() {
+                    link.remove("refs");
+                }
+                link.get("owned").is_some() || !back
             });
         }
     }

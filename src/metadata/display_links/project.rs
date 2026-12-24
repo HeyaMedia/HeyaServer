@@ -69,6 +69,27 @@ struct Suggestion<'a> {
     year: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     poster: Option<String>,
+    /// The other IDs of the title, for the age limit. Clients never see them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    refs: Vec<String>,
+}
+
+/// Every ID of a linked film or show, as `source:kind:number`.
+fn references(link: &Link) -> Vec<String> {
+    let Some(target) = &link.target else {
+        return Vec::new();
+    };
+    std::iter::once((&target.scheme, &target.value))
+        .chain(&link.external_ids)
+        .filter(|(scheme, value)| {
+            matches!(
+                scheme.as_str(),
+                "tmdb" | "imdb" | "tvdb" | "tvmaze" | "anidb" | "anilist" | "mal"
+            ) && value.len() <= 32
+                && value.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map(|(scheme, value)| format!("{scheme}:{}:{value}", target.kind))
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -258,6 +279,7 @@ fn suggestions(owner: Uuid, links: &[Link]) -> Vec<Suggestion<'_>> {
                 title,
                 year,
                 poster: urls::image(link),
+                refs: references(link),
             })
         })
         .take(24)

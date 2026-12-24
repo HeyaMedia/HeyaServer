@@ -37,6 +37,8 @@ struct Order {
 struct Entry {
     #[serde(skip)]
     order_id: Uuid,
+    #[serde(skip)]
+    record: Option<Uuid>,
     /// `movie`, `show` or `season`.
     kind: String,
     title: String,
@@ -129,7 +131,7 @@ pub(super) async fn orders(
             SELECT DISTINCT ON (order_id,position) * FROM held
             WHERE parts>0 ORDER BY order_id,position,watched DESC,parts DESC,id
          )
-         SELECT i.order_id,i.kind,i.title,i.year,i.first_episode,i.last_episode,
+         SELECT i.order_id,i.record,i.kind,i.title,i.year,i.first_episode,i.last_episode,
                 b.id AS item_id,b.title_id,b.play_id,
                 CASE WHEN i.kind='season' THEN (SELECT d.value FROM entities_details d
                     WHERE d.entity_id=b.id AND d.key='artwork_poster'
@@ -138,21 +140,33 @@ pub(super) async fn orders(
          FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
          LEFT JOIN best b ON b.order_id=i.order_id AND b.position=i.position
          WHERE o.list_id=$2
-           -- An order names titles that no library has to hold. The name of one
-           -- that the age limit closes is left out whole.
-           AND (b.id IS NOT NULL OR NOT EXISTS(
-               SELECT FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
-               JOIN library_access a ON a.library_id=e.library_id AND a.account_id=$1
-               WHERE m.provider_entity_key=i.record AND e.available
-                 AND NOT coalesce(e.min_age,(SELECT age_unrated($1)))<=(SELECT age_ceiling($1))))
          ORDER BY o.position,i.position",
     ))
     .bind(session.user)
     .bind(list)
     .fetch_all(&pool)
     .await?;
-    if session.rights.age.hides_unheld() {
-        entries.retain(|entry| entry.item_id.is_some());
+    // An order names titles that no library has to hold. The name of one that
+    // the age limit keeps back is left out whole.
+    if session.rights.age.max_age.is_some() {
+        let titles: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let mut title = crate::rights::Named::default();
+                title.record = entry.record;
+                title
+            })
+            .collect();
+        let mut back = session
+            .rights
+            .age
+            .keeps_back(&pool, &titles)
+            .await?
+            .into_iter();
+        entries.retain(|entry| {
+            let back = back.next() == Some(true);
+            entry.item_id.is_some() || !back
+        });
     }
     for entry in &mut entries {
         entry.poster = entry

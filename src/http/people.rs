@@ -38,6 +38,7 @@ use super::{
     },
     openapi::{media_types, request_header, response_header},
 };
+use crate::rights::Named;
 
 /// How long saved details are used before they are read again.
 const FRESH: chrono::TimeDelta = chrono::TimeDelta::days(7);
@@ -657,7 +658,12 @@ async fn person(
         },
     };
     let owned = owned(&pool, session.user, &details.known_for).await?;
-    let closed = crate::rights::Closed::load(&pool, &session.rights).await?;
+    let titles: Vec<_> = details
+        .known_for
+        .iter()
+        .map(|title| Named::tmdb(title.kind == Kind::Movie, title.tmdb, title.entity))
+        .collect();
+    let back = session.rights.age.keeps_back(&pool, &titles).await?;
     let date = |date: &Option<String>| date.as_deref().and_then(|d| d.parse::<NaiveDate>().ok());
     let photos = details
         .photos
@@ -681,11 +687,9 @@ async fn person(
             .known_for
             .into_iter()
             .zip(owned)
-            .filter(|(title, item)| {
-                item.is_some()
-                    || !session.rights.age.hides_unheld()
-                        && !closed.holds(title.kind == Kind::Movie, title.tmdb, title.entity)
-            })
+            .zip(back)
+            .filter(|((_, item), back)| item.is_some() || !back)
+            .map(|(title, _)| title)
             .map(|(title, item_id)| Known {
                 year: date(&title.date).map(|d| d.year()),
                 image: title.poster.as_deref().map(|source| {
@@ -849,12 +853,10 @@ async fn poster(
         .flat_map(|details| details.known_for)
         .find(|title| title.kind == kind && title.tmdb == tmdb_id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    let title = Named::tmdb(source.kind == Kind::Movie, source.tmdb, source.entity);
     if session.rights.age.max_age.is_some()
         && owned(&pool, session.user, std::slice::from_ref(&source)).await?[0].is_none()
-        && (session.rights.age.hides_unheld()
-            || crate::rights::Closed::load(&pool, &session.rights)
-                .await?
-                .holds(source.kind == Kind::Movie, source.tmdb, source.entity))
+        && session.rights.age.keeps_back(&pool, &[title]).await? == [true]
     {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"));
     }

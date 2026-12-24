@@ -33,6 +33,7 @@ use super::{
     },
     openapi::{media_types, request_header, response_header},
 };
+use crate::rights::Named;
 
 mod orders;
 
@@ -275,16 +276,22 @@ async fn missing(
     let mut answer = answer(&pool, session.user, &key, state, collection.as_deref()).await?;
     if session.rights.age.max_age.is_some() {
         let all = answer.parts.len();
-        if session.rights.age.hides_unheld() {
-            answer.parts.clear();
-        } else {
-            let closed = crate::rights::Closed::load(&pool, &session.rights).await?;
-            let films = collection.as_deref().map_or(&[][..], |c| &c.films);
-            answer.parts.retain(|part| {
-                let record = films.iter().find(|film| film.tmdb == part.tmdb_id);
-                !closed.holds(true, part.tmdb_id, record.and_then(|film| film.entity))
-            });
-        }
+        let films = collection.as_deref().map_or(&[][..], |c| &c.films);
+        let titles: Vec<_> = answer
+            .parts
+            .iter()
+            .map(|part| {
+                let film = films.iter().find(|film| film.tmdb == part.tmdb_id);
+                Named::tmdb(true, part.tmdb_id, film.and_then(|film| film.entity))
+            })
+            .collect();
+        let mut back = session
+            .rights
+            .age
+            .keeps_back(&pool, &titles)
+            .await?
+            .into_iter();
+        answer.parts.retain(|_| back.next() != Some(true));
         answer.total = answer.total.saturating_sub(all - answer.parts.len());
     }
     Ok(Json(answer))
@@ -347,8 +354,10 @@ async fn poster(
 ) -> Result<Response, ApiError> {
     let seeds = visible(&pool, session.user, &key).await?;
     let (films, language) = matched(&seeds);
+    // A film that the age limit keeps back answers as one that is not there.
+    let none = || ApiError::new(StatusCode::NOT_FOUND, "artwork_missing");
     // These posters are of films that no library holds.
-    if films.is_empty() || session.rights.age.hides_unheld() {
+    if films.is_empty() {
         return Err(hidden());
     }
     let entry = (key, language.map(str::to_owned));
@@ -357,12 +366,10 @@ async fn poster(
             let film = collection.films.iter().find(|film| film.tmdb == tmdb_id)?;
             Some((film.poster.clone()?, film.entity))
         })
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
-    if crate::rights::Closed::load(&pool, &session.rights)
-        .await?
-        .holds(true, tmdb_id, record)
-    {
-        return Err(hidden());
+        .ok_or_else(none)?;
+    let title = Named::tmdb(true, tmdb_id, record);
+    if session.rights.age.keeps_back(&pool, &[title]).await? == [true] {
+        return Err(none());
     }
     remote_poster(tmdb_id, &source, query, &headers).await
 }

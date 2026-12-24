@@ -1,7 +1,14 @@
 //! An account with an age limit, per route family: no answer names a title
 //! that the limit closes.
 
-use std::{fs, io::Write, path::Path, time::Duration};
+use std::{collections::HashMap, fs, io::Write, path::Path, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{Path as UrlPath, Query as UrlQuery},
+    response::IntoResponse,
+    routing::get,
+};
 
 use flate2::{Compression, write::GzEncoder};
 use reqwest::Method;
@@ -989,6 +996,11 @@ async fn a_closed_title_is_as_one_that_does_not_exist() {
     ] {
         as_unknown(&limited, method, &path, &address, &mut wrong).await;
     }
+    // The missing episodes of one series.
+    let show = adults.to_string();
+    let path = format!("/v1/series/{show}/missing");
+    assert!(free.get(&path).await.to_string().contains("\"Gone\""));
+    as_unknown(&limited, Method::GET, &path, &show, &mut wrong).await;
     // The stream and its subtitles, asked for with the address from before.
     for path in [
         format!("/v1/playback/{session}"),
@@ -1001,6 +1013,341 @@ async fn a_closed_title_is_as_one_that_does_not_exist() {
     }
     let gone = limited.answer(Method::GET, &stream).await.0;
     assert_eq!(gone, 404, "the stream from before the limit");
+    assert_eq!(wrong, Vec::<String>::new());
+    server.stop().await;
+}
+
+/// The record of a film in the provider's catalog.
+fn member(tmdb: u64) -> Uuid {
+    Uuid::from_u128(0xf000_0000 + u128::from(tmdb))
+}
+
+/// A metadata service with one film collection of four films.
+async fn collection_service() -> String {
+    async fn record(UrlPath(id): UrlPath<Uuid>) -> impl IntoResponse {
+        (
+            [("etag", "\"fixture\""), ("x-heya-freshness", "fresh")],
+            Json(json!({"revision":1,"record":{
+                "id":id,"title":"Set","overview":"A set.","language":"en-US",
+                "detail":{"kind":"collection"},"ids":{},"aliases":[],"genres":[],"ratings":[],
+                "artwork":[],"counts":{},"evidence":{},"policy":1
+            }})),
+        )
+    }
+    async fn links(UrlQuery(query): UrlQuery<HashMap<String, String>>) -> Json<Value> {
+        let link = |relation: &str, kind: &str, tmdb: u64, entity: Uuid| {
+            json!({"relation":relation,"title":format!("Film {tmdb}"),"date":"2001-01-01",
+                "target":{"kind":kind,"scheme":"tmdb","value":tmdb.to_string()},
+                "entity_id":entity,"image":"/poster.jpg"})
+        };
+        let links: Vec<Value> = if query["relation"] == "collection" {
+            vec![link("collection", "collection", 645, member(645))]
+        } else {
+            (1..=4)
+                .map(|n| link("member", "movie", n, member(n)))
+                .collect()
+        };
+        Json(json!({"revision":1,"links":links,"next":null}))
+    }
+    let app = Router::new()
+        .route("/v1/catalog/{id}", get(record))
+        .route("/v1/catalog/{id}/links", get(links));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_age_limit_holds_for_provider_titles() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let data = tempfile::tempdir().unwrap();
+    let mut service = Service::new(url);
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.setting("HEYA_METADATA_URL", collection_service().await);
+    service.setting("HEYA_METADATA_TOKEN", "age-fixture");
+    service.cli(&["migrate"]).await;
+    for name in ["films", "other"] {
+        let folder = data.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        service
+            .json(&["library", "add", name, "movies", folder.to_str().unwrap()])
+            .await;
+    }
+    let owner = service.create_account("owner", true).await;
+    let limited = service.create_account("limited", false).await;
+    let free = service.create_account("free", false).await;
+    for name in ["limited", "free"] {
+        service.cli(&["user", "grant", name, "films"]).await;
+    }
+
+    // Young and Grown are in the library. Far is in a library that neither
+    // account can open, and the server knows its rating. No library has Gone.
+    let collection = Uuid::from_u128(0xc1);
+    sqlx::query(
+        "INSERT INTO lists(id,type,name,collection_key)
+         VALUES($1,'collection','Set','tmdb:collection:645')",
+    )
+    .bind(collection)
+    .execute(&db)
+    .await
+    .unwrap();
+    let mut films = Vec::new();
+    for (n, title, library, age) in [
+        (1_u64, "Young", "films", 7_i16),
+        (2, "Grown", "films", 17),
+        (3, "Far", "other", 17),
+        (5, "Twin", "films", 7),
+        (5, "Twin elsewhere", "other", 17),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,kind)
+             SELECT id,$1,$1,lower($1),$1,'movie' FROM libraries WHERE name=$2 RETURNING id",
+        )
+        .bind(title)
+        .bind(library)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE entities SET min_age=$2 WHERE id=$1")
+            .bind(id)
+            .bind(age)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,'tmdb',0,$2)",
+        )
+        .bind(id)
+        .bind(n.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,language)
+             VALUES($1,'ready',$2,'en-US')",
+        )
+        .bind(id)
+        .bind(member(n))
+        .execute(&db)
+        .await
+        .unwrap();
+        if library == "films" {
+            sqlx::query(
+                "INSERT INTO list_items(id,list_id,entity_id,position)
+                 VALUES(gen_random_uuid(),$1,$2,$3)",
+            )
+            .bind(collection)
+            .bind(id)
+            .bind(n as i32)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        films.push(id);
+    }
+    let young = films[0];
+    // A show that neither account can open, with the numbers of three sources.
+    let show: Uuid = sqlx::query_scalar(
+        "INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,kind)
+         SELECT id,'show','Show','show','Show','series' FROM libraries WHERE name='other'
+         RETURNING id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE entities SET min_age=17 WHERE id=$1")
+        .bind(show)
+        .execute(&db)
+        .await
+        .unwrap();
+    for (source, number) in [("tmdb", "6"), ("tvdb", "77"), ("imdb", "tt9")] {
+        sqlx::query("INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,$2,0,$3)")
+            .bind(show)
+            .bind(source)
+            .bind(number)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+
+    // The titles that the provider links to Young, the ones a person is known
+    // for and the entries of a viewing order. "Numbered" is Grown, named by its
+    // TMDB number alone.
+    let poster = "https://image.tmdb.org/t/p/original/poster.jpg";
+    let related: Vec<Value> = [
+        (member(2).to_string(), "Linked Grown"),
+        ("tmdb:movie:2".to_owned(), "Linked Numbered"),
+        (member(3).to_string(), "Linked Far"),
+        (member(4).to_string(), "Linked Gone"),
+    ]
+    .into_iter()
+    .map(|(id, title)| json!({"id":id,"title":title,"year":2001,"poster":poster}))
+    .chain(
+        [
+            ("tmdb:movie:5".to_owned(), "Linked Twin", ""),
+            ("tvdb:tv:77".to_owned(), "Linked Show", ""),
+            // A record that the server does not have, known by another number.
+            (member(90).to_string(), "Linked Imdb", "imdb:tv:tt9"),
+            // A show with the number of a closed film is another title.
+            ("tmdb:tv:2".to_owned(), "Linked Other", ""),
+        ]
+        .into_iter()
+        .map(|(id, title, other)| json!({"id":id,"title":title,"refs":[other]})),
+    )
+    .collect();
+    let key = format!("{:032x}", 7);
+    let folder = data.path().join("metadata").join(&key[30..]);
+    fs::create_dir_all(&folder).unwrap();
+    let file = fs::File::create(folder.join(format!("{key}.json.gz"))).unwrap();
+    let mut archive = GzEncoder::new(file, Compression::fast());
+    let document = json!({"display_links":{"related":related},"record":null});
+    archive.write_all(document.to_string().as_bytes()).unwrap();
+    archive.finish().unwrap();
+    sqlx::query("UPDATE entity_metadata SET document_key=$2 WHERE entity_id=$1")
+        .bind(young)
+        .bind(&key)
+        .execute(&db)
+        .await
+        .unwrap();
+    let known: Vec<Value> = [
+        (1, Some(member(1)), "Known Young"),
+        (2, Some(member(2)), "Known Grown"),
+        (3, Some(member(3)), "Known Far"),
+        (4, Some(member(4)), "Known Gone"),
+    ]
+    .into_iter()
+    .map(|(tmdb, entity, title)| (tmdb, entity, title, "movie"))
+    .chain([(6, None, "Known Show", "series")])
+    .map(|(tmdb, entity, title, kind)| {
+        json!({"title":title,"date":"2001-01-01","kind":kind,"role":"cast",
+            "character":null,"job":null,"tmdb":tmdb,"entity":entity,"poster":poster})
+    })
+    .collect();
+    let person = Uuid::from_u128(0xa1);
+    sqlx::query("INSERT INTO people(id,name,details) VALUES($1,'Known Person',$2)")
+        .bind(person)
+        .bind(json!({"en-US":{"known_for":known}}))
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO credits(entity_id,person_id,role) VALUES($1,$2,'cast')")
+        .bind(young)
+        .bind(person)
+        .execute(&db)
+        .await
+        .unwrap();
+    let order = Uuid::from_u128(0xc2);
+    sqlx::query("INSERT INTO list_orders(id,list_id,position,name) VALUES($1,$2,0,'In order')")
+        .bind(order)
+        .bind(collection)
+        .execute(&db)
+        .await
+        .unwrap();
+    for (n, title) in [
+        (1, "Order Young"),
+        (2, "Order Grown"),
+        (3, "Order Far"),
+        (4, "Order Gone"),
+    ] {
+        sqlx::query(
+            "INSERT INTO list_order_items(order_id,position,record,kind,title)
+             VALUES($1,$2,$3,'movie',$4)",
+        )
+        .bind(order)
+        .bind(n)
+        .bind(member(n as u64))
+        .bind(title)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let limited = Api::login(&service, &server, &limited).await;
+    let free = Api::login(&service, &server, &free).await;
+    let account = text(&limited.get("/v1/sessions/current").await["id"]).to_owned();
+
+    let detail = format!("/v1/browse?view=detail&id={young}");
+    let known_for = format!("/v1/people/{person}");
+    let missing = "/v1/collections/tmdb:collection:645/missing".to_owned();
+    let orders = "/v1/collections/tmdb:collection:645/orders".to_owned();
+    let routes = [
+        (
+            &detail,
+            "Linked ",
+            &[
+                "Grown", "Numbered", "Far", "Gone", "Twin", "Show", "Imdb", "Other",
+            ][..],
+        ),
+        (&known_for, "Known ", &["Grown", "Far", "Gone", "Show"][..]),
+        (&missing, "Film ", &["3", "4"][..]),
+        (&orders, "Order ", &["Grown", "Far", "Gone"][..]),
+    ];
+    let mut wrong = Vec::new();
+    let check = async |api: &Api<'_>, who: &str, shown: &[&str]| {
+        let mut wrong = Vec::new();
+        for (path, prefix, names) in &routes {
+            let body = api.get(path).await.to_string();
+            assert!(!body.contains("\"refs\""), "{path}: {body}");
+            for name in *names {
+                let expected = shown.contains(name);
+                if body.contains(&format!("\"{prefix}{name}\"")) != expected {
+                    let what = if expected { "misses" } else { "shows" };
+                    wrong.push(format!("{who}: {path} {what} {prefix}{name}"));
+                }
+            }
+        }
+        wrong
+    };
+    wrong.extend(
+        check(
+            &free,
+            "no limit",
+            &[
+                "Grown", "Numbered", "Far", "Gone", "Twin", "Show", "Imdb", "Other", "3", "4",
+            ],
+        )
+        .await,
+    );
+    for (unrated, shown) in [(false, &[][..]), (true, &["Gone", "Other", "4"][..])] {
+        let limit = json!({"age":{"max_age":12,"show_unrated":unrated}});
+        owner
+            .request(
+                Method::PATCH,
+                &format!("/v1/admin/users/{account}"),
+                Some(&limit),
+                204,
+            )
+            .await;
+        let who = format!("limit, show_unrated {unrated}");
+        wrong.extend(check(&limited, &who, shown).await);
+        // Their posters, against a title that the page does not have.
+        for base in [
+            format!("/v1/people/{person}/known-for/movie"),
+            format!("/v1/collections/tmdb:collection:645/missing"),
+        ] {
+            let none = limited
+                .answer(Method::GET, &format!("{base}/999/poster"))
+                .await;
+            for n in if unrated { &[2, 3][..] } else { &[2, 3, 4][..] } {
+                let path = format!("{base}/{n}/poster");
+                let got = limited.answer(Method::GET, &path).await;
+                if got != none {
+                    wrong.push(format!(
+                        "{who}: {path} answers {} {} and for no such film {} {}",
+                        got.0,
+                        String::from_utf8_lossy(&got.1),
+                        none.0,
+                        String::from_utf8_lossy(&none.1)
+                    ));
+                }
+            }
+        }
+    }
     assert_eq!(wrong, Vec::<String>::new());
     server.stop().await;
 }

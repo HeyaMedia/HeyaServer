@@ -194,40 +194,102 @@ macro_rules! age_open {
 }
 pub(crate) use age_open;
 
-/// The films and shows of the account's libraries that its age limit closes, as
-/// a metadata provider names them. A list of provider titles leaves them out.
+/// A film or show as a metadata provider names it, with every ID that the name
+/// carries.
 #[derive(Default)]
-pub(crate) struct Closed(Vec<(String, Vec<String>, Option<Uuid>)>);
+pub(crate) struct Named {
+    /// The provider's record.
+    pub record: Option<Uuid>,
+    /// The numbers of other sources: whether it is a film's, the source and the
+    /// number. Sources number films and shows separately.
+    ids: Vec<(bool, String, String)>,
+}
 
-impl Closed {
-    pub(crate) async fn load(pool: &PgPool, rights: &Rights) -> sqlx::Result<Self> {
-        if rights.age.max_age.is_none() {
-            return Ok(Self::default());
+impl Named {
+    pub(crate) fn tmdb(film: bool, number: u64, record: Option<Uuid>) -> Self {
+        Self {
+            record,
+            ids: vec![(film, "tmdb".into(), number.to_string())],
         }
-        sqlx::query_as(concat!(
-            "SELECT e.kind,
-                ARRAY(SELECT d.value FROM entities_details d WHERE d.entity_id=e.id AND d.key='tmdb'),
-                m.provider_entity_key
-             FROM entities e JOIN library_access a ON a.library_id=e.library_id AND a.account_id=$1
-             LEFT JOIN entity_metadata m ON m.entity_id=e.id
-             WHERE e.available AND e.kind IN ('movie','series') AND NOT (true",
-            age_open!("e", "$1"),
-            ")"
-        ))
-        .bind(rights.account)
-        .fetch_all(pool)
-        .await
-        .map(Self)
     }
 
-    /// Whether a provider title is one of them. Films and shows number their
-    /// TMDB records separately.
-    pub(crate) fn holds(&self, film: bool, tmdb: u64, record: Option<Uuid>) -> bool {
-        let tmdb = tmdb.to_string();
-        self.0.iter().any(|(kind, numbers, key)| {
-            (kind == "movie") == film
-                && (numbers.contains(&tmdb) || record.is_some() && *key == record)
-        })
+    /// Add an ID written as `source:kind:number`. Anything else adds nothing.
+    pub(crate) fn add(&mut self, reference: &str) {
+        let mut parts = reference.splitn(3, ':');
+        let (Some(source), Some(kind), Some(number)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        // An anime can be either.
+        for film in [true, false] {
+            if kind == "anime" || film == (kind == "movie") {
+                self.ids.push((film, source.into(), number.into()));
+            }
+        }
+    }
+}
+
+impl Age {
+    /// Which of these titles the limit keeps back from an account that holds no
+    /// open copy of them, by name and by picture. Every list of provider titles
+    /// and every poster of one asks here. A title is rated when any library of
+    /// the server has it, also one that the account cannot open, and the highest
+    /// rating of any of its IDs counts.
+    pub(crate) async fn keeps_back(
+        &self,
+        pool: &PgPool,
+        titles: &[Named],
+    ) -> sqlx::Result<Vec<bool>> {
+        let Some(max) = self.max_age.filter(|_| !self.hides_unheld()) else {
+            return Ok(vec![self.hides_unheld(); titles.len()]);
+        };
+        let records: Vec<Uuid> = titles.iter().filter_map(|title| title.record).collect();
+        let numbers = |wanted: fn(&str) -> bool| -> Vec<String> {
+            titles
+                .iter()
+                .flat_map(|title| &title.ids)
+                .filter(|(_, source, _)| wanted(source))
+                .map(|(_, _, number)| number.clone())
+                .collect()
+        };
+        // TMDB and IMDb numbers have an index of their own, which the query
+        // must name to use it.
+        let closed: Vec<(Option<bool>, String, String)> = sqlx::query_as(
+            "SELECT NULL::boolean,'record',m.provider_entity_key::text
+             FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+             WHERE m.provider_entity_key=ANY($2) AND e.min_age>$1
+             UNION ALL
+             SELECT e.kind='movie',d.key,d.value FROM entities_details d
+             JOIN entities e ON e.id=d.entity_id AND e.kind IN ('movie','series')
+             WHERE d.key='tmdb' AND d.value=ANY($3) AND octet_length(d.value)<=2500 AND e.min_age>$1
+             UNION ALL
+             SELECT e.kind='movie',d.key,d.value FROM entities_details d
+             JOIN entities e ON e.id=d.entity_id AND e.kind IN ('movie','series')
+             WHERE d.key='imdb' AND d.value=ANY($4) AND octet_length(d.value)<=2500 AND e.min_age>$1
+             UNION ALL
+             SELECT e.kind='movie',d.key,d.value FROM entities_details d
+             JOIN entities e ON e.id=d.entity_id AND e.kind IN ('movie','series')
+             WHERE d.key IN ('tvdb','tvmaze','anidb','anilist','mal') AND d.value=ANY($5)
+               AND octet_length(d.value)<=2500 AND e.min_age>$1",
+        )
+        .bind(max)
+        .bind(records)
+        .bind(numbers(|source| source == "tmdb"))
+        .bind(numbers(|source| source == "imdb"))
+        .bind(numbers(|source| !matches!(source, "tmdb" | "imdb")))
+        .fetch_all(pool)
+        .await?;
+        let closed: std::collections::HashSet<_> = closed.into_iter().collect();
+        Ok(titles
+            .iter()
+            .map(|title| {
+                title.record.is_some_and(|record| {
+                    closed.contains(&(None, "record".into(), record.to_string()))
+                }) || title.ids.iter().any(|(film, source, number)| {
+                    closed.contains(&(Some(*film), source.clone(), number.clone()))
+                })
+            })
+            .collect())
     }
 }
 
