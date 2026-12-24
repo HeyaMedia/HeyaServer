@@ -111,10 +111,9 @@ impl Job {
             ),
         };
         // Start with due metadata rows before checking which libraries allow lookups.
-        let due = "m.match_state=$1 AND m.next_retry_at<=now()
-              AND (m.match_state<>'queued' OR NOT EXISTS (SELECT FROM entity_metadata cooldown
-                WHERE cooldown.match_state='queued' AND cooldown.last_error IN ('queue_full','lookup_rate_limited')
-                  AND cooldown.next_retry_at>now()))";
+        // The client keeps to the service's limits. An item that met a busy
+        // store waits by itself and holds up no other.
+        let due = "m.match_state=$1 AND m.next_retry_at<=now()";
         let allowed = "ANY(ARRAY(
                 SELECT l.id FROM libraries l JOIN libraries_config cfg ON cfg.library_id=l.id
                   AND cfg.library_path_id IS NULL AND cfg.key='metadata_lookups' AND cfg.value='true'
