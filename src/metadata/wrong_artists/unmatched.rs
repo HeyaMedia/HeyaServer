@@ -91,6 +91,20 @@ pub(super) async fn pass(
     let scope = state.unmatched.scope(pool, kept::ARTISTS).await?;
     let rows = unbound(pool, scope.only.as_deref()).await?;
     let albums = state.unmatched.update(scope, rows, |album| album.artist);
+    // Read ahead for every artist that is due: one artist has few records.
+    let due: Vec<Uuid> = albums
+        .chunk_by(|a, b| a.artist == b.artist)
+        .filter(|entry| {
+            !entry.iter().any(|item| item.album && item.waiting)
+                && !state.is_settled(Check::Unmatched, entry[0].artist, entry_stamp(entry))
+        })
+        .flatten()
+        .filter_map(|item| item.record)
+        .collect();
+    // False leaves some for the next run.
+    if !state.read_credits(pool, client, &due, until).await? {
+        state.next = Some(Instant::now() + split::SOON);
+    }
     let mut bound = 0;
     for entry in albums.chunk_by(|a, b| a.artist == b.artist) {
         let artist = &entry[0];
@@ -106,8 +120,11 @@ pub(super) async fn pass(
         {
             continue;
         }
-        if !state.read_credits(pool, client, &records, until).await? {
-            break;
+        if records
+            .iter()
+            .any(|record| !state.credits.contains_key(record))
+        {
+            continue;
         }
         let name = fold(&artist.name);
         let named: BTreeSet<Uuid> = records
