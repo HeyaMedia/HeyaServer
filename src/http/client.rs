@@ -510,10 +510,14 @@ async fn libraries(
     sqlx::query_as(
         // The kept counts know nothing of ages.
         concat!(
-            "SELECT l.id,l.name,l.kind,
+            // The copies are counted once. A long list, looked up for each
+            // library, costs more than the rest of the query.
+            "WITH hidden AS MATERIALIZED (SELECT library_id,count(*) AS roots FROM entities
+                 WHERE id IN (SELECT unnest($2::uuid[])) AND parent_id IS NULL
+                 GROUP BY library_id)
+             SELECT l.id,l.name,l.kind,
                 CASE WHEN (SELECT age_ceiling($1))=32767 THEN coalesce(sum(c.roots),0)::bigint
-                    -(SELECT count(*) FROM entities h
-                      WHERE h.id=ANY($2) AND h.library_id=l.id AND h.parent_id IS NULL)
+                    -coalesce((SELECT h.roots FROM hidden h WHERE h.library_id=l.id),0)
                 ELSE (SELECT count(*) FROM entities b
                       WHERE b.library_id=l.id AND b.parent_id IS NULL AND b.available
                         AND b.id NOT IN (SELECT unnest($2::uuid[]))",
