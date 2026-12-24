@@ -293,7 +293,21 @@ async fn rebind(pool: &PgPool, client: &Client, job: &Job, target: Uuid) -> Resu
             .bind(job.id)
             .fetch_one(pool)
             .await?;
-    Ok(now == Some(target))
+    if now != Some(target) {
+        return Ok(false);
+    }
+    // Songs with a match keep it. One that waits for its turn is named by the
+    // new edition's track list, so it takes its turn now.
+    sqlx::query(
+        "UPDATE entity_metadata m SET next_retry_at=now() FROM entities e
+         WHERE e.id=m.entity_id AND e.parent_id=$1 AND e.available AND m.match_state='queued'
+           AND m.attempts=0 AND m.last_error IS NULL AND m.lookup_request_key IS NULL
+           AND m.next_retry_at>now()",
+    )
+    .bind(job.id)
+    .execute(pool)
+    .await?;
+    Ok(true)
 }
 
 /// What one queued album is judged by.
