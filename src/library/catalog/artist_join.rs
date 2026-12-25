@@ -290,8 +290,8 @@ async fn join(
 
     let was = super::visible(&mut tx, library, &affected).await?;
     for statement in [
-        "UPDATE entities SET parent_id=$1,changed_at=now() WHERE parent_id=ANY($2)",
-        "UPDATE entities SET changed_at=now() WHERE $1::uuid IS NOT NULL
+        "UPDATE entities SET parent_id=$1,changed_at=clock_timestamp() WHERE parent_id=ANY($2)",
+        "UPDATE entities SET changed_at=clock_timestamp() WHERE $1::uuid IS NOT NULL
              AND id IN (SELECT entity_id FROM music_credits WHERE artist_id=ANY($2))",
         "INSERT INTO music_credits(entity_id,artist_id,role)
              SELECT entity_id,$1,role FROM music_credits WHERE artist_id=ANY($2)

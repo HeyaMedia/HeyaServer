@@ -68,7 +68,7 @@ async fn refresh_files(
          )
          UPDATE entities e SET available=p.available,duration_ms=p.duration_ms,
              uhd=p.uhd,hdr=p.hdr,lossless=p.lossless,
-             several_files=p.several_files,changed_at=now()
+             several_files=p.several_files,changed_at=clock_timestamp()
          FROM projected p WHERE e.id=p.id AND (e.available,e.duration_ms,e.uhd,e.hdr,e.lossless,e.several_files)
              IS DISTINCT FROM (p.available,p.duration_ms,p.uhd,p.hdr,p.lossless,p.several_files)",
     )
@@ -109,7 +109,7 @@ async fn refresh_parents(
              ) performances ON true
          )
          UPDATE entities e SET available=p.available,duration_ms=p.duration_ms,
-             uhd=p.uhd,hdr=p.hdr,lossless=p.lossless,changed_at=now()
+             uhd=p.uhd,hdr=p.hdr,lossless=p.lossless,changed_at=clock_timestamp()
          FROM projected p WHERE e.id=p.id AND (e.available,e.duration_ms,e.uhd,e.hdr,e.lossless)
              IS DISTINCT FROM (p.available,p.duration_ms,p.uhd,p.hdr,p.lossless)",
     )

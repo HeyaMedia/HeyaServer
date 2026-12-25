@@ -86,7 +86,7 @@ pub(super) async fn publish(
              FROM projected
              ON CONFLICT(id) DO UPDATE SET entity_key=excluded.entity_key,parent_id=excluded.parent_id,
                  title=excluded.title,display_title=excluded.display_title,sort_title=excluded.sort_title,
-                 search_terms=excluded.search_terms,year=excluded.year,changed_at=now()
+                 search_terms=excluded.search_terms,year=excluded.year,changed_at=clock_timestamp()
              WHERE (e.entity_key,e.parent_id,e.title,e.display_title,e.sort_title,e.search_terms,e.year)
                  IS DISTINCT FROM (excluded.entity_key,excluded.parent_id,excluded.title,excluded.display_title,
                                    excluded.sort_title,excluded.search_terms,excluded.year)",
@@ -436,7 +436,7 @@ pub(super) async fn replace_links(
              RETURNING ef.entity_id
          ), touched AS (
              -- An item whose files changed has changed, also when its sums did not.
-             UPDATE entities SET changed_at=now()
+             UPDATE entities SET changed_at=clock_timestamp()
              WHERE id IN (SELECT entity_id FROM removed UNION SELECT entity_id FROM applied)
          )
          SELECT EXISTS(SELECT 1 FROM removed) OR EXISTS(SELECT 1 FROM applied)",

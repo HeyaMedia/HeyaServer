@@ -1032,6 +1032,22 @@ async fn loved_albums_and_artists_are_paged_and_private() {
         assert_eq!(bob.read(section).await["order"], json!([]));
         assert_eq!(alice.feed(None, 200).await["sections"][section]["count"], 2);
 
+        // A change that begins first and is saved last carries an older time
+        // than one that the client has read in between.
+        const CHANGE: &str = "UPDATE entities SET changed_at=clock_timestamp() WHERE id=$1";
+        let before = alice.feed(None, 200).await["cursor"].clone();
+        let mut slow = db.begin().await.unwrap();
+        sqlx::query(CHANGE)
+            .bind(first)
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        sqlx::query(CHANGE).bind(second).execute(&db).await.unwrap();
+        let between = alice.feed(None, 200).await["cursor"].clone();
+        assert_ne!(between, before);
+        slow.commit().await.unwrap();
+        assert_ne!(alice.feed(None, 200).await["cursor"], between);
+
         sqlx::query("UPDATE entities SET available=false WHERE id=$1")
             .bind(first)
             .execute(&db)

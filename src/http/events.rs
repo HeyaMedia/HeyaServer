@@ -149,9 +149,26 @@ struct Revision<'a> {
     items_added: Vec<&'a CatalogItem>,
 }
 
+/// The newest changes of a library, as one text to compare. A change that was
+/// saved late can carry an older time than one that others have seen already,
+/// so the newest time alone would hide it. It is still missed when more than
+/// this many others are written, saved and read by a client between the last
+/// write of a transaction and its commit.
+macro_rules! newest_changes {
+    ($library:literal) => {
+        concat!(
+            "(SELECT md5(string_agg(concat_ws(':',b.id,b.changed_at),',' ORDER BY b.changed_at DESC,b.id))
+               FROM (SELECT e.id,e.changed_at FROM entities e WHERE e.library_id=",
+            $library,
+            " ORDER BY e.changed_at DESC,e.id LIMIT 50) b)"
+        )
+    };
+}
+pub(super) use newest_changes;
+
 // Recheck the session and grants in the statement that reads marker and item data.
 async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Snapshot, ApiError> {
-    let read = sqlx::query_as::<_, Snapshot>(r#"
+    let read = sqlx::query_as::<_, Snapshot>(concat!(r#"
         WITH principal AS (
             SELECT s.id,s.account_id,u.is_admin,u.profile_revision FROM account_sessions s JOIN accounts u ON u.id=s.account_id
             WHERE s.id=$1 AND s.account_id=$2 AND NOT u.disabled AND s.revoked_at IS NULL AND s.expires_at>now()
@@ -162,7 +179,7 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
         ), scope AS (
             SELECT string_agg(g.id::text,',' ORDER BY g.id) grant_scope,
                 string_agg(concat_ws('|',g.id,g.name,
-                    (SELECT changed_at FROM entities b WHERE b.library_id=g.id ORDER BY changed_at DESC LIMIT 1)),
+                    "#, newest_changes!("g.id"), r#"),
                     ',' ORDER BY g.id) content FROM grants g
         ), marks AS (
             SELECT coalesce(jsonb_object_agg(m.section,m.revision),'{}'::jsonb) AS sections
@@ -226,7 +243,7 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
               JOIN libraries l ON l.id=i.library_id
           ) ELSE '[]'::jsonb END recent
         FROM user_state p CROSS JOIN scope CROSS JOIN marks
-    "#).bind(session.id).bind(session.user).bind(catalog).fetch_optional(pool);
+    "#)).bind(session.id).bind(session.user).bind(catalog).fetch_optional(pool);
     timeout(Duration::from_secs(3), read)
         .await
         .map_err(ApiError::unavailable)??

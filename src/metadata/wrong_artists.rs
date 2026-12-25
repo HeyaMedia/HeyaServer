@@ -213,7 +213,7 @@ pub(super) async fn unsettle(conn: &mut PgConnection, records: &[Uuid]) -> sqlx:
              WHERE id IN (SELECT entity_id FROM taken UNION SELECT entity_id FROM queued)
              ORDER BY id FOR NO KEY UPDATE
          )
-         UPDATE entities SET changed_at=now() WHERE id IN (SELECT id FROM held)",
+         UPDATE entities SET changed_at=clock_timestamp() WHERE id IN (SELECT id FROM held)",
     )
     .bind(records)
     .bind(Check::ALL.map(Check::job).to_vec())

@@ -50,10 +50,11 @@ async fn read_feed(pool: &PgPool, session: Session, input: Since) -> Result<Feed
     // Everything that a section reads: the counters of the profile, the account
     // with its age limit, its libraries and their newest change, and the files
     // behind its audiobook chapters. While these stand, none is read.
-    let cursor: Uuid = sqlx::query_scalar(
+    let cursor: Uuid = sqlx::query_scalar(concat!(
         "SELECT md5(concat_ws('/',$1::uuid,(SELECT xmin FROM accounts WHERE id=$1),
-             (SELECT string_agg(concat_ws(':',l.id,l.removed_at,(SELECT changed_at FROM entities e
-                  WHERE e.library_id=l.id ORDER BY changed_at DESC LIMIT 1)),
+             (SELECT string_agg(concat_ws(':',l.id,l.removed_at,",
+        crate::http::events::newest_changes!("l.id"),
+        "),
                   ',' ORDER BY l.id)
                 FROM library_access g JOIN libraries l ON l.id=g.library_id WHERE g.account_id=$1),
              (SELECT string_agg(concat_ws(':',f.id,f.status,f.probed_at),',' ORDER BY f.id)
@@ -62,8 +63,8 @@ async fn read_feed(pool: &PgPool, session: Session, input: Since) -> Result<Feed
                           OR i.bookmark_file_id IS NOT NULL)) held
                 JOIN entity_files ef USING(entity_id) JOIN library_files f ON f.id=ef.file_id),
              (SELECT string_agg(section||':'||revision,',' ORDER BY section)
-                FROM profile_marks WHERE account_id=$1)))::uuid",
-    )
+                FROM profile_marks WHERE account_id=$1)))::uuid"
+    ))
     .bind(session.user)
     .fetch_one(&mut *tx)
     .await?;

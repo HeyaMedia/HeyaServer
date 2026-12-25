@@ -571,7 +571,7 @@ impl Show<'_> {
         .await?;
         if !ids.is_empty() {
             sqlx::query(
-                "UPDATE entities e SET parent_id=x.parent,changed_at=now()
+                "UPDATE entities e SET parent_id=x.parent,changed_at=clock_timestamp()
             FROM unnest($1::uuid[],$2::uuid[]) x(id,parent) WHERE e.id=x.id",
             )
             .bind(&ids)
@@ -588,7 +588,7 @@ impl Show<'_> {
             .await?;
             let affected: Vec<_> = affected.into_iter().collect();
             project::refresh(conn, library, Some(&affected)).await?;
-            sqlx::query("UPDATE entities SET changed_at=now() WHERE id=ANY($1)")
+            sqlx::query("UPDATE entities SET changed_at=clock_timestamp() WHERE id=ANY($1)")
                 .bind(&affected)
                 .execute(&mut *conn)
                 .await?;

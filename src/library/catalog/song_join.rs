@@ -450,7 +450,7 @@ const MOVES: &[&str] = &[
          SELECT FROM song_lyrics_choices k WHERE k.entity_id=$1 AND k.account_id=c.account_id)",
     // An ID that led to the song that goes now leads on.
     "UPDATE song_joins SET into_id=$1 WHERE into_id=$2 AND undone_at IS NULL",
-    "UPDATE entities k SET added_at=least(k.added_at,g.added_at),changed_at=now() FROM entities g
+    "UPDATE entities k SET added_at=least(k.added_at,g.added_at),changed_at=clock_timestamp() FROM entities g
      WHERE k.id=$1 AND g.id=$2",
 ];
 
