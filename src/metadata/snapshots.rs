@@ -990,6 +990,20 @@ pub(super) async fn rebind_artist(
     {
         return Ok(Proof::No);
     }
+    // A credit can name several people and carry the ID of one of them, who is
+    // not the artist of this name.
+    let name: String = sqlx::query_scalar("SELECT title FROM entities WHERE id=$1")
+        .bind(job.id)
+        .fetch_one(pool)
+        .await?;
+    let canonical = super::wrong_artists::plain;
+    if !std::iter::once(&record.title)
+        .chain(record.original_title.iter())
+        .chain(&record.aliases)
+        .any(|candidate| canonical(candidate) == canonical(&name))
+    {
+        return Ok(Proof::No);
+    }
     let mut tx = pool.begin().await?;
     if !job.lock(&mut tx).await? {
         return Ok(Proof::No);
