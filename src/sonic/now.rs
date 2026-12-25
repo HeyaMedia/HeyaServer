@@ -56,7 +56,11 @@ pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> 
         .map(|w| w.file_id)
         .collect();
     let mut tx = pool.begin().await?;
-    super::queue::lock_dispatch(&mut tx).await?;
+    // Not the dispatch lock: filling the background queue can read a whole
+    // library, and a song that starts must not wait for that.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('heya.sonic.now'))")
+        .execute(&mut *tx)
+        .await?;
     let found: Vec<Lacks> = sqlx::query_as(
         "SELECT f.id AS file_id, f.content_stamp AS stamp, f.library_id,
              p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL OR p.analyzed_ms IS NULL AS levels,
