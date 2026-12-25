@@ -439,6 +439,9 @@ const MOVES: &[&str] = &[
     "UPDATE playback_sessions SET next_entity_id=$1 WHERE next_entity_id=$2",
     "UPDATE lists SET queue_page_entity_id=$1 WHERE queue_page_entity_id=$2",
     "UPDATE lists SET queue_music_seed_id=$1 WHERE queue_music_seed_id=$2",
+    // A mix that held both holds the song once.
+    "DELETE FROM music_mix_songs m WHERE m.song_id=$2 AND EXISTS (SELECT FROM music_mix_songs k
+         WHERE k.account_id=m.account_id AND k.mix=m.mix AND k.song_id=$1)",
     "UPDATE music_mix_songs m SET song_id=$1 WHERE m.song_id=$2",
     "UPDATE room_items SET entity_id=$1 WHERE entity_id=$2",
     "UPDATE song_lyrics l SET entity_id=$1 WHERE l.entity_id=$2 AND NOT EXISTS (

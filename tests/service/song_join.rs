@@ -259,3 +259,72 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
     let apart: Vec<Uuid> = songs(&db).await.into_iter().map(|s| s.1).collect();
     assert!(apart.contains(&gone) && apart.contains(&kept), "{apart:?}");
 }
+
+/// Keys to an entry whose rows go with a joined song: they are derived from
+/// its files and matches and built again, or tell what was done with it. A new
+/// table that refers to songs belongs here or in the moves of the join.
+const GOES: &[&str] = &[
+    "artist_credit_reads.entity_id",
+    "background_checks.entity_id",
+    "barcode_due.entity_id",
+    "credits.entity_id",
+    "entities.parent_id,library_id,parent_kind",
+    "entity_copies.entity_id",
+    "entity_metadata.entity_id",
+    // A song with an edit by hand is never joined away.
+    "entity_overrides.entity_id",
+    "entity_progress.undo_root_id",
+    "metadata_undo.entity_id",
+    "metadata_undo.root_id",
+    "music_albums.id,kind",
+    "music_albums.id,primary_artist_id",
+    "music_artists.id,kind",
+    "music_contributors.entity_id",
+    "music_credits.entity_id",
+    "music_credits_due.entity_id",
+    "music_name_people.scope_id",
+    "music_person_credits.album_id",
+    "music_person_credits.entity_id",
+    "music_tracks.id,kind",
+    "music_work_credits.album_id",
+    "music_work_credits.entity_id",
+    "music_works.entity_id",
+    "tv_episodes.id,kind",
+    "tv_seasons.id,kind",
+    "tv_series.id,kind",
+];
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn every_key_to_a_song_is_moved_or_goes_with_it() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    Service::new(url).cli(&["migrate"]).await;
+    let keys: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.conrelid::regclass::text,string_agg(a.attname::text,',' ORDER BY k.n)
+         FROM pg_constraint c
+         CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum,n)
+         JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum
+         WHERE c.contype='f'
+           AND c.confrelid IN ('entities'::regclass,'music_tracks'::regclass)
+         GROUP BY c.oid,c.conrelid",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let source = include_str!("../../src/library/catalog/song_join.rs");
+    let moves = &source[source.find("const MOVES").unwrap()..];
+    let moves = &moves[..moves.find("];").unwrap()];
+    let forgotten: Vec<String> = keys
+        .iter()
+        .filter(|(table, column)| {
+            let moved = moves.contains(&format!("UPDATE {table} "))
+                && column
+                    .split(',')
+                    .any(|one| moves.contains(&format!("{one}=$1")));
+            !moved && !GOES.contains(&format!("{table}.{column}").as_str())
+        })
+        .map(|(table, column)| format!("{table}.{column}"))
+        .collect();
+    assert!(forgotten.is_empty(), "{forgotten:?}");
+}
