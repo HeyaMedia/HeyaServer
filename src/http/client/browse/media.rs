@@ -61,17 +61,28 @@ async fn sidebar_artists(
     libs: &[Uuid],
     recent: &[Uuid],
 ) -> sqlx::Result<Vec<Uuid>> {
+    fold_plays(pool, user).await?;
     sqlx::query_scalar(
                 "SELECT id FROM (
-                    SELECT a.id,0 AS priority,max(p.last_played_at) AS played,NULL::bigint AS n
-                    FROM entity_progress p JOIN entities t ON t.id=p.entity_id
-                    JOIN entities b ON b.id=t.parent_id AND b.available
+                    SELECT a.id,0 AS priority,max(h.last_played_at) AS played,NULL::bigint AS n
+                    FROM account_album_plays h
+                    JOIN entities b ON b.id=h.album_id AND b.available
                     JOIN entities a ON a.id=b.parent_id AND a.available
-                    WHERE p.account_id=$1 AND p.last_played_at IS NOT NULL
-                      AND t.available AND t.kind='track' AND t.library_id=ANY($2) GROUP BY a.id
+                    WHERE h.account_id=$1 AND h.last_played_at IS NOT NULL
+                      AND b.library_id=ANY($2) GROUP BY a.id
                     UNION ALL SELECT id,1,NULL,n FROM unnest($3::uuid[]) WITH ORDINALITY AS r(id,n)
                  ) candidates GROUP BY id ORDER BY min(priority),max(played) DESC NULLS LAST,min(n),id LIMIT 4",
             ).bind(user).bind(libs).bind(recent).fetch_all(pool).await
+}
+
+/// Sums the albums whose plays changed since the last read of an account. Every
+/// query of `account_album_plays` calls it first.
+pub(super) async fn fold_plays(pool: &PgPool, user: Uuid) -> sqlx::Result<()> {
+    sqlx::query("SELECT album_plays_fold($1)")
+        .bind(user)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// The genre with the most artists, and how many.
@@ -246,15 +257,14 @@ impl MusicAlbumShelf {
                 .map(|pick| pick.ids)
                 .unwrap_or_default(),
             Self::RecentlyPlayed => {
+                fold_plays(pool, user).await?;
                 sqlx::query_scalar(
                     "WITH albums AS (
-                    SELECT album.id,max(p.last_played_at) AS played FROM entity_progress p
-                    JOIN entities track ON track.id=p.entity_id AND track.available
-                    JOIN entities album ON album.id=track.parent_id AND album.available
+                    SELECT album.id,h.last_played_at AS played FROM account_album_plays h
+                    JOIN entities album ON album.id=h.album_id AND album.available
                     JOIN entities artist ON artist.id=album.parent_id AND artist.available
-                    WHERE p.account_id=$1 AND p.position_unit='ms' AND p.last_played_at IS NOT NULL
-                      AND track.library_id=ANY($2) AND track.kind='track'
-                    GROUP BY album.id
+                    WHERE h.account_id=$1 AND h.last_played_at IS NOT NULL
+                      AND album.library_id=ANY($2)
                  ) SELECT id FROM albums ORDER BY played DESC,id",
                 )
                 .bind(user)
@@ -298,19 +308,18 @@ impl MusicAlbumShelf {
             // Three or more track plays, none of them in the last 30 days.
             Self::NotLately => {
                 let (hidden, shown) = copies.pairs();
+                fold_plays(pool, user).await?;
                 sqlx::query_scalar(
                     "WITH albums AS (
-                    SELECT coalesce(copy.shown,album.id) AS id,sum(p.play_count) AS n,
-                        max(p.last_played_at) AS last
-                    FROM entity_progress p
-                    JOIN entities track ON track.id=p.entity_id AND track.available
-                    JOIN entities album ON album.id=track.parent_id AND album.available
+                    SELECT coalesce(copy.shown,album.id) AS id,sum(h.plays) AS n,
+                        max(h.last_played_at) AS last
+                    FROM account_album_plays h
+                    JOIN entities album ON album.id=h.album_id AND album.available
                     JOIN entities artist ON artist.id=album.parent_id AND artist.available
                     LEFT JOIN unnest($3::uuid[],$4::uuid[]) AS copy(id,shown) ON copy.id=album.id
-                    WHERE p.account_id=$1 AND p.position_unit='ms' AND track.library_id=ANY($2)
-                      AND track.kind='track'
+                    WHERE h.account_id=$1 AND album.library_id=ANY($2)
                     GROUP BY 1
-                    HAVING sum(p.play_count)>=3 AND max(p.last_played_at)<now()-interval '30 days'
+                    HAVING sum(h.plays)>=3 AND max(h.last_played_at)<now()-interval '30 days'
                  ) SELECT id FROM albums ORDER BY n DESC,last DESC,id",
                 )
                 .bind(user)
@@ -344,14 +353,16 @@ async fn played_artists(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<(Vec<Uuid>, i64)> {
-    let ids = sqlx::query_scalar(concat!(
-        "WITH viewer AS (SELECT $1::uuid AS account_id), listens AS (",
-        include_str!("../music_counts.sql"),
-        "), artists AS (
-            SELECT b.id,l.plays FROM listens l JOIN entities b ON b.id=l.id
-            WHERE b.available AND b.kind='artist' AND b.library_id=ANY($2) AND l.plays>0
-         ) SELECT id FROM artists ORDER BY plays DESC,id DESC",
-    ))
+    fold_plays(pool, user).await?;
+    let ids = sqlx::query_scalar(
+        "SELECT artist.id FROM account_album_plays h
+         JOIN entities album ON album.id=h.album_id AND album.available AND album.kind='album'
+         JOIN entities artist ON artist.id=album.parent_id AND artist.available
+             AND artist.kind='artist' AND artist.library_id=album.library_id
+         WHERE h.account_id=$1 AND artist.library_id=ANY($2)
+         GROUP BY artist.id HAVING sum(h.plays)>0
+         ORDER BY sum(h.plays) DESC,artist.id DESC",
+    )
     .bind(user)
     .bind(libs)
     .fetch_all(pool)
@@ -725,6 +736,151 @@ mod top_genre_tests {
         assert_eq!(all, Some(("Rock".to_owned(), 3)));
         let without = top_genre(&pool, &libs, &[copy]).await?;
         assert_eq!(without, Some(("Rock".to_owned(), 2)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod album_plays_tests {
+    use super::*;
+
+    /// The albums whose kept sums differ from the sums of the progress.
+    const DIFFER: &str = "WITH plain AS (
+            SELECT p.account_id,t.parent_id AS album_id,sum(p.play_count)::bigint AS plays,
+                sum(play_taste(p.play_count,coalesce(p.last_played_at,p.updated_at))) AS taste,
+                max(p.last_played_at) AS last_played_at
+            FROM entity_progress p JOIN entities t ON t.id=p.entity_id
+            WHERE t.kind='track' AND t.available AND t.parent_id IS NOT NULL
+            GROUP BY 1,2
+            HAVING sum(p.play_count)>0 OR max(p.last_played_at) IS NOT NULL
+        )
+        SELECT count(*) FROM plain FULL JOIN account_album_plays k USING(account_id,album_id)
+        WHERE plain.plays IS DISTINCT FROM k.plays
+           OR plain.last_played_at IS DISTINCT FROM k.last_played_at
+           OR abs(plain.taste-k.taste) > 1e-9*plain.taste";
+
+    async fn check(pool: &PgPool, step: &str) -> anyhow::Result<()> {
+        let accounts: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM accounts")
+            .fetch_all(pool)
+            .await?;
+        for account in accounts {
+            fold_plays(pool, account).await?;
+        }
+        let differ: i64 = sqlx::query_scalar(DIFFER).fetch_one(pool).await?;
+        assert_eq!(differ, 0, "{step}");
+        Ok(())
+    }
+
+    async fn run(pool: &PgPool, sql: &'static str) -> anyhow::Result<()> {
+        sqlx::raw_sql(sql).execute(pool).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn kept_album_plays_match_the_progress() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("album_plays_test").await;
+        crate::db::migrate(&pool).await?;
+        run(&pool, "INSERT INTO accounts(id,username,password_hash)
+               SELECT md5(n)::uuid,n,'x' FROM unnest(ARRAY['me','you']) n;
+             INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','music');
+             INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+               SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
+                 ('artist','artist',NULL),('a','album','artist'),('b','album','artist'),
+                 ('1','track','a'),('2','track','a'),('3','track','b'),('4','track','b'))
+                 AS s(k,kind,parent);
+             INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,last_played_at)
+               SELECT md5(a)::uuid,md5(t)::uuid,'ms',n,now()-n*interval '100 days'
+               FROM (VALUES ('me','1',1),('me','3',3),('you','1',2),('you','4',5)) AS s(a,t,n);").await?;
+        check(&pool, "new plays").await?;
+
+        // Two writers on the same albums, while a third reads.
+        let write = async |song: &'static str, account: &'static str| -> anyhow::Result<()> {
+            for _ in 0..50 {
+                sqlx::query(
+                    "INSERT INTO entity_progress AS p(account_id,entity_id,position_unit,play_count,
+                         last_played_at) VALUES (md5($1)::uuid,md5($2)::uuid,'ms',1,now())
+                     ON CONFLICT(account_id,entity_id) DO UPDATE SET
+                         play_count=p.play_count+1,last_played_at=now()",
+                )
+                .bind(account)
+                .bind(song)
+                .execute(&pool)
+                .await?;
+            }
+            Ok(())
+        };
+        let read = async || -> anyhow::Result<()> {
+            let me: Uuid = sqlx::query_scalar("SELECT md5('me')::uuid")
+                .fetch_one(&pool)
+                .await?;
+            for _ in 0..50 {
+                fold_plays(&pool, me).await?;
+            }
+            Ok(())
+        };
+        tokio::try_join!(
+            write("2", "me"),
+            write("2", "me"),
+            write("3", "me"),
+            read(),
+            read()
+        )?;
+        check(&pool, "writers at once").await?;
+        let plays: i64 = sqlx::query_scalar(
+            "SELECT play_count::bigint FROM entity_progress
+             WHERE account_id=md5('me')::uuid AND entity_id=md5('2')::uuid",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(plays, 100);
+
+        run(
+            &pool,
+            "UPDATE entities SET parent_id=md5('b')::uuid WHERE id=md5('1')::uuid",
+        )
+        .await?;
+        check(&pool, "a song moved").await?;
+        run(
+            &pool,
+            "UPDATE entities SET available=false WHERE id=md5('3')::uuid",
+        )
+        .await?;
+        check(&pool, "a song gone missing").await?;
+        run(
+            &pool,
+            "UPDATE entities SET available=true WHERE id=md5('3')::uuid",
+        )
+        .await?;
+        check(&pool, "a song back").await?;
+        // A join takes the progress of one song to another.
+        run(
+            &pool,
+            "DELETE FROM entity_progress
+               WHERE account_id=md5('me')::uuid AND entity_id=md5('2')::uuid;
+             UPDATE entity_progress SET entity_id=md5('2')::uuid
+               WHERE account_id=md5('me')::uuid AND entity_id=md5('3')::uuid",
+        )
+        .await?;
+        check(&pool, "songs joined").await?;
+        run(&pool, "DELETE FROM entities WHERE id=md5('4')::uuid").await?;
+        check(&pool, "a song deleted").await?;
+        run(
+            &pool,
+            "DELETE FROM entities WHERE parent_id=md5('a')::uuid;
+             DELETE FROM entities WHERE id=md5('a')::uuid",
+        )
+        .await?;
+        check(&pool, "an album deleted").await?;
+        run(&pool, "DELETE FROM accounts WHERE id=md5('you')::uuid").await?;
+        check(&pool, "an account deleted").await?;
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM account_album_plays WHERE account_id=md5('you')::uuid",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(left, 0);
         Ok(())
     }
 }

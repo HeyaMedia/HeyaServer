@@ -14,16 +14,6 @@ const MOST: i64 = 100;
 /// How long the Music page waits for the label shelf of the day.
 const PATIENCE: Duration = Duration::from_millis(150);
 
-/// How much the plays of the songs in `p` say about the taste of today. They
-/// count half for each half year since the song was last played. Without that,
-/// years of imported history outweigh what the account plays now.
-macro_rules! taste {
-    () => {
-        "sum(p.play_count*power(0.5::float8,extract(epoch FROM greatest(
-            now()-coalesce(p.last_played_at,p.updated_at),interval '0'))::float8/15552000))"
-    };
-}
-
 #[derive(Clone)]
 pub(in super::super) struct Pick {
     pub title: Cow<'static, str>,
@@ -82,12 +72,12 @@ pub(super) async fn more_by(
     user: Uuid,
     libs: &[Uuid],
 ) -> sqlx::Result<Option<Pick>> {
+    fold_plays(pool, user).await?;
     let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
-        concat!("WITH played AS (
-            SELECT album.parent_id AS id,", taste!(), " AS n FROM entity_progress p
-            JOIN entities track ON track.id=p.entity_id AND track.available AND track.kind='track'
-            JOIN entities album ON album.id=track.parent_id AND album.available
-            WHERE p.account_id=$1 AND p.play_count>0 AND track.library_id=ANY($2)
+        "WITH played AS (
+            SELECT album.parent_id AS id,sum(h.taste) AS n FROM account_album_plays h
+            JOIN entities album ON album.id=h.album_id AND album.available
+            WHERE h.account_id=$1 AND h.plays>0 AND album.library_id=ANY($2)
             GROUP BY album.parent_id
          ), top AS (
             SELECT artist.id,artist.display_title AS name FROM played
@@ -102,7 +92,7 @@ pub(super) async fn more_by(
               WHERE a.parent_id=chosen.id AND a.kind='album' AND a.available
                 AND a.library_id=ANY($2)
               ORDER BY a.release_date DESC NULLS LAST,a.year DESC NULLS LAST,a.id LIMIT $5)
-           FROM chosen")
+           FROM chosen",
     )
     .bind(user)
     .bind(libs)
@@ -129,15 +119,12 @@ pub(super) async fn more_in_genre(
     user: Uuid,
     libs: &[Uuid],
 ) -> sqlx::Result<Option<Pick>> {
-    let mut genres: Vec<String> = sqlx::query_scalar(concat!(
+    fold_plays(pool, user).await?;
+    let mut genres: Vec<String> = sqlx::query_scalar(
         "WITH played AS (
-            SELECT album.id,album.parent_id AS artist,",
-        taste!(),
-        " AS n FROM entity_progress p
-            JOIN entities track ON track.id=p.entity_id AND track.available AND track.kind='track'
-            JOIN entities album ON album.id=track.parent_id AND album.available
-            WHERE p.account_id=$1 AND p.play_count>0 AND track.library_id=ANY($2)
-            GROUP BY album.id
+            SELECT album.id,album.parent_id AS artist,h.taste AS n FROM account_album_plays h
+            JOIN entities album ON album.id=h.album_id AND album.available
+            WHERE h.account_id=$1 AND h.plays>0 AND album.library_id=ANY($2)
          ), top AS (
             SELECT g.value FROM played
             JOIN entities_details g ON g.entity_id IN (played.id,played.artist) AND g.key='genre'
@@ -145,8 +132,8 @@ pub(super) async fn more_in_genre(
             WHERE g.value !~ '^[0-9]+s?$'
               AND g.value NOT IN ('unknown','misc','miscellaneous','other','seen live')
             GROUP BY g.value ORDER BY sum(played.n) DESC,g.value LIMIT 5
-         ) SELECT value FROM top ORDER BY hashtextextended(value,$3)"
-    ))
+         ) SELECT value FROM top ORDER BY hashtextextended(value,$3)",
+    )
     .bind(user)
     .bind(libs)
     .bind(today() as i64)
@@ -266,18 +253,14 @@ pub(super) async fn more_from_label(
 /// One label of the account's most played albums that has enough albums. An
 /// album belongs to a label that one of its files names.
 async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Result<Option<Pick>> {
+    fold_plays(pool, user).await?;
     let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
         // Only the labels the account played, not the label of every album. The
         // tags are read from the index `library_files_labels`, whose three
         // conditions the query repeats.
-        concat!(
-            "WITH played AS MATERIALIZED (
-            SELECT track.parent_id AS id,",
-            taste!(),
-            " AS n FROM entity_progress p
-            JOIN entities track ON track.id=p.entity_id AND track.kind='track'
-            WHERE p.account_id=$1 AND p.play_count>0
-            GROUP BY track.parent_id
+        "WITH played AS MATERIALIZED (
+            SELECT h.album_id AS id,h.taste AS n FROM account_album_plays h
+            WHERE h.account_id=$1 AND h.plays>0
          ), wanted AS MATERIALIZED (
             SELECT tag.label,sum(played.n) AS n FROM played
             JOIN entities album ON album.id=played.id AND album.library_id=ANY($2)
@@ -321,8 +304,7 @@ async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Resu
                 AND album.available AND album.library_id=ANY($2)
             JOIN entities artist ON artist.id=album.parent_id AND artist.available
             GROUP BY album.id,album.year
-         ) own HAVING count(*)>=$4"
-        ),
+         ) own HAVING count(*)>=$4",
     )
     .bind(user)
     .bind(libs)

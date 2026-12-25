@@ -264,6 +264,8 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
 /// its files and matches and built again, or tell what was done with it. A new
 /// table that refers to songs belongs here or in the moves of the join.
 const GOES: &[&str] = &[
+    // Summed again from the progress of the songs.
+    "account_album_plays.album_id",
     "artist_credit_reads.entity_id",
     "background_checks.entity_id",
     "barcode_due.entity_id",
