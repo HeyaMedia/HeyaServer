@@ -384,7 +384,12 @@ async fn answer(url: Url) -> std::result::Result<Vec<Value>, Reading> {
 
 async fn read(pool: &PgPool) -> Result<Reading> {
     let names = other_names(pool).await?;
-    let mut offset = 0;
+    let start: i32 = sqlx::query_scalar("SELECT position FROM radio_directory")
+        .fetch_one(pool)
+        .await?;
+    let start = usize::try_from(start)?;
+    // Names that came in between move the rest on by a few places.
+    let mut offset = start.saturating_sub(PAGE);
     let mut seen = HashSet::new();
     loop {
         let (from, size) = (offset.to_string(), PAGE.to_string());
@@ -407,7 +412,8 @@ async fn read(pool: &PgPool) -> Result<Reading> {
             .filter(|entry| seen.insert(entry.id))
             .collect();
         save(pool, &entries).await?;
-        sqlx::query("UPDATE radio_directory SET due_at=now()+interval '2 minutes'")
+        sqlx::query("UPDATE radio_directory SET due_at=now()+interval '2 minutes',position=$1")
+            .bind(i32::try_from(offset + PAGE)?)
             .execute(pool)
             .await?;
         if rows.len() < PAGE {
@@ -417,6 +423,19 @@ async fn read(pool: &PgPool) -> Result<Reading> {
         if offset > MOST {
             return Ok(Reading::Cut);
         }
+    }
+    sqlx::query("UPDATE radio_directory SET position=0")
+        .execute(pool)
+        .await?;
+    // Only a reading in one piece knows which stations are gone. One that went
+    // on behind the end of the directory missed some, and starts anew.
+    if start > 0 {
+        let end = if seen.is_empty() {
+            Reading::Cut
+        } else {
+            Reading::Complete
+        };
+        return Ok(end);
     }
     let known: i64 = sqlx::query_scalar("SELECT count(*) FROM radio_catalog WHERE missed=0")
         .fetch_one(pool)
