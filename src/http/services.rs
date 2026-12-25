@@ -28,12 +28,24 @@ use crate::{
     services::{
         self, connect,
         links::{self, Choice, Filter},
-        plex, runs,
+        plex, runs, write,
     },
 };
 
 /// The rows of one page at most.
 const MAX_PAGE: usize = 500;
+/// What stops a write.
+const WRITE_ERRORS: &[&str] = &[
+    "not_linked",
+    "not_connected",
+    "unsupported",
+    "smart_playlist",
+    "read_only",
+    "storage_unavailable",
+    "remote_changed",
+    "changed",
+    "busy",
+];
 
 fn signed_in(op: TransformOperation<'_>) -> TransformOperation<'_> {
     client::signed_in(op).tag("Services")
@@ -466,6 +478,71 @@ async fn unlink(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn preview_write(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<IdPath>,
+) -> Result<Json<write::Preview>, ApiError> {
+    write::preview(&pool, session.user, path.id)
+        .await
+        .map(Json)
+        .map_err(failed)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ListWriteConfirm")]
+struct Confirm {
+    /// The token of the preview that was shown.
+    token: String,
+}
+
+async fn confirm_write(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<IdPath>,
+    Json(input): Json<Confirm>,
+) -> Result<Json<ListLinkState>, ApiError> {
+    write::confirm(&pool, session.user, path.id, &input.token)
+        .await
+        .map_err(failed)?;
+    link_state(&pool, session.user, path.id).await
+}
+
+async fn stop_write(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<IdPath>,
+) -> Result<Json<ListLinkState>, ApiError> {
+    write::stop(&pool, session.user, path.id)
+        .await
+        .map_err(failed)?;
+    link_state(&pool, session.user, path.id).await
+}
+
+async fn preview_original(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<IdPath>,
+) -> Result<Json<write::Preview>, ApiError> {
+    write::preview_back(&pool, session.user, path.id)
+        .await
+        .map(Json)
+        .map_err(failed)
+}
+
+async fn put_original_back(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<IdPath>,
+    Json(input): Json<Confirm>,
+) -> Result<Json<ListLinkState>, ApiError> {
+    write::put_back(&pool, session.user, path.id, &input.token)
+        .await
+        .map_err(failed)?;
+    link_state(&pool, session.user, path.id).await
+}
+
 async fn link_rows(
     SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
@@ -878,6 +955,48 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .id("decideListLink")
                     .summary("Accept or refuse the removals that wait")
                     .response::<200, Json<ListLinkState>>()
+            }),
+        )
+        .api_route(
+            "/v1/lists/{id}/link/write",
+            put_with(confirm_write, |op| {
+                errors::<409>(signed_in(op), WRITE_ERRORS)
+                    .id("confirmListWrite")
+                    .summary("Turn writing on for this list and write the preview that was shown")
+                    .response::<200, Json<ListLinkState>>()
+            })
+            .delete_with(stop_write, |op| {
+                errors::<409>(signed_in(op), WRITE_ERRORS)
+                    .id("stopListWrite")
+                    .summary("Stop writing to the other side")
+                    .response::<200, Json<ListLinkState>>()
+            }),
+        )
+        .api_route(
+            "/v1/lists/{id}/link/write/preview",
+            post_with(preview_write, |op| {
+                errors::<409>(signed_in(op), WRITE_ERRORS)
+                    .id("previewListWrite")
+                    .summary("Show what writing would add, remove and move")
+                    .response::<200, Json<write::Preview>>()
+            }),
+        )
+        .api_route(
+            "/v1/lists/{id}/link/original",
+            put_with(put_original_back, |op| {
+                errors::<409>(signed_in(op), WRITE_ERRORS)
+                    .id("restoreListOriginal")
+                    .summary("Put the playlist there back as it was before the first write")
+                    .response::<200, Json<ListLinkState>>()
+            }),
+        )
+        .api_route(
+            "/v1/lists/{id}/link/original/preview",
+            post_with(preview_original, |op| {
+                errors::<409>(signed_in(op), WRITE_ERRORS)
+                    .id("previewListOriginal")
+                    .summary("Show what putting back would change")
+                    .response::<200, Json<write::Preview>>()
             }),
         )
         .api_route(

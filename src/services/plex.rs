@@ -26,6 +26,8 @@ use crate::addresses::private_ip;
 /// The longest playlist that is read.
 pub(crate) const MAX_ENTRIES: usize = 10_000;
 const PAGE: usize = 200;
+/// Titles added with one request.
+const ADD_AT_ONCE: usize = 50;
 /// Playlists of one account.
 const MAX_LISTS: usize = 2_000;
 const MAX_BODY: usize = 16 << 20;
@@ -121,7 +123,7 @@ async fn send(call: RequestBuilder, unreachable: &'static str) -> Result<Respons
         // The error names the address, so it is dropped.
         let response = again.send().await.map_err(|_| Stop(unreachable))?;
         match response.status().as_u16() {
-            200 | 201 => return Ok(response),
+            200 | 201 | 204 => return Ok(response),
             401 | 498 => return Err(Stop("token_refused")),
             403 => return Err(Stop("no_access")),
             404 => return Err(Stop("remote_missing")),
@@ -153,6 +155,10 @@ async fn json(mut response: Response) -> Result<Value, Stop> {
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|_| Stop("unreadable"))
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 32 && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A number or a text that names something.
@@ -341,6 +347,7 @@ async fn ask_identity(client: &Client, url: &str) -> Result<String, Stop> {
 pub(crate) struct Server {
     client: Client,
     url: String,
+    machine_id: String,
     client_id: String,
     token: Secret,
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -354,6 +361,8 @@ pub(crate) struct Playlist {
     pub(crate) smart: bool,
     /// Plex also counts entries whose file is gone.
     pub(crate) count: usize,
+    /// The account may not change it.
+    pub(crate) read_only: bool,
     pub(crate) changed_at: Option<DateTime<Utc>>,
 }
 
@@ -393,6 +402,9 @@ fn playlist(value: &Value) -> Option<Playlist> {
         kind,
         smart: value["smart"] == Value::Bool(true) || value["smart"] == 1 || value["smart"] == "1",
         count: value["leafCount"].as_u64().unwrap_or(0) as usize,
+        read_only: value["readOnly"] == Value::Bool(true)
+            || value["readOnly"] == 1
+            || value["readOnly"] == "1",
         changed_at: value["updatedAt"]
             .as_i64()
             .and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
@@ -477,27 +489,126 @@ impl Server {
         Ok(Self {
             client,
             url: url.to_owned(),
+            machine_id: machine_id.to_owned(),
             client_id: client_id.to_owned(),
             token,
             turn,
         })
     }
 
-    /// `path` is built here from digits alone.
-    async fn get(&self, path: &str) -> Result<Value, Stop> {
-        let call = self
+    fn call(&self, method: Method, path: &str) -> Result<RequestBuilder, Stop> {
+        Ok(self
             .client
-            .get(format!("{}{path}", self.url))
+            .request(method, format!("{}{path}", self.url))
             .header(ACCEPT, "application/json")
             .header("X-Plex-Product", PRODUCT)
             .header("X-Plex-Client-Identifier", &self.client_id)
-            .header("X-Plex-Token", self.token.header()?);
+            .header("X-Plex-Token", self.token.header()?))
+    }
+
+    /// `path` is built here from digits alone.
+    async fn get(&self, path: &str) -> Result<Value, Stop> {
+        self.container(self.call(Method::GET, path)?).await
+    }
+
+    async fn container(&self, call: RequestBuilder) -> Result<Value, Stop> {
         let _turn = self.turn.lock().await;
         let mut answer = json(send(call, "server_unreachable").await?).await?;
         match answer["MediaContainer"].take() {
             Value::Object(container) => Ok(Value::Object(container)),
             _ => Err(Stop("unreadable")),
         }
+    }
+
+    /// A change. The answer is not read.
+    async fn change(&self, method: Method, path: &str) -> Result<(), Stop> {
+        let call = self.call(method, path)?;
+        let _turn = self.turn.lock().await;
+        send(call, "server_unreachable").await.map(drop)
+    }
+
+    // Writing. Only a confirmed plan calls these.
+
+    /// Put titles at the end of an ordinary playlist, in this order.
+    pub(crate) async fn add(&self, list: &str, items: &[String]) -> Result<(), Stop> {
+        let machine = &self.machine_id;
+        if !digits(list)
+            || !items.iter().all(|item| digits(item))
+            || !machine
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Stop("unreadable"));
+        }
+        for batch in items.chunks(ADD_AT_ONCE) {
+            let keys = batch.join(",");
+            let uri =
+                format!("server://{machine}/com.plexapp.plugins.library/library/metadata/{keys}");
+            let call = self
+                .call(Method::PUT, &format!("/playlists/{list}/items"))?
+                .query(&[("uri", uri.as_str())]);
+            let _turn = self.turn.lock().await;
+            send(call, "server_unreachable").await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn remove(&self, list: &str, entry: &str) -> Result<(), Stop> {
+        if !digits(list) || !digits(entry) {
+            return Err(Stop("unreadable"));
+        }
+        self.change(Method::DELETE, &format!("/playlists/{list}/items/{entry}"))
+            .await
+    }
+
+    /// Put an entry after another one, or first.
+    pub(crate) async fn move_entry(
+        &self,
+        list: &str,
+        entry: &str,
+        after: Option<&str>,
+    ) -> Result<(), Stop> {
+        if !digits(list) || !digits(entry) || !after.is_none_or(digits) {
+            return Err(Stop("unreadable"));
+        }
+        let after = after.map_or_else(String::new, |after| format!("?after={after}"));
+        self.change(
+            Method::PUT,
+            &format!("/playlists/{list}/items/{entry}/move{after}"),
+        )
+        .await
+    }
+
+    /// The titles of one kind that carry this title, from every section that
+    /// holds that kind.
+    pub(crate) async fn search(&self, kind: &str, title: &str) -> Result<Vec<Entry>, Stop> {
+        let (section, number) = match kind {
+            "track" => ("artist", "10"),
+            "episode" => ("show", "4"),
+            _ => ("movie", "1"),
+        };
+        let sections = self.get("/library/sections").await?;
+        let mut found = Vec::new();
+        for directory in sections["Directory"].as_array().into_iter().flatten() {
+            let key = id(&directory["key"]).filter(|key| digits(key));
+            let (Some(key), true) = (key, directory["type"] == section) else {
+                continue;
+            };
+            let call = self
+                .call(Method::GET, &format!("/library/sections/{key}/all"))?
+                .query(&[
+                    ("type", number),
+                    ("title", title),
+                    ("includeGuids", "1"),
+                    ("X-Plex-Container-Start", "0"),
+                    ("X-Plex-Container-Size", "50"),
+                ]);
+            let rows = self.container(call).await?;
+            for row in rows["Metadata"].as_array().into_iter().flatten() {
+                found.push(entry(row)?);
+            }
+        }
+        Ok(found)
     }
 
     /// Every entry of one paged answer. The service may ignore the paging, so

@@ -11,8 +11,10 @@ pub(crate) mod connect;
 pub(crate) mod links;
 pub(crate) mod matching;
 mod merge;
+mod plan;
 pub(crate) mod plex;
 pub(crate) mod runs;
+pub(crate) mod write;
 
 /// Why something stopped, as a public code. It never holds a title, a path or
 /// an address.
@@ -75,6 +77,7 @@ type Followed = (
     Option<DateTime<Utc>>,
     bool,
     Option<DateTime<Utc>>,
+    String,
 );
 
 /// Read again the lists that changed there.
@@ -101,18 +104,21 @@ async fn follow(pool: &PgPool) -> anyhow::Result<()> {
         };
         connect::note(pool, opened.id, None).await?;
         let linked: Vec<Followed> = sqlx::query_as(
-            "SELECT list_id,remote_id,remote_changed_at,generated,synced_at FROM list_links
+            "SELECT list_id,remote_id,remote_changed_at,generated,synced_at,direction
+                 FROM list_links
                  WHERE connection_id=$1",
         )
         .bind(opened.id)
         .fetch_all(pool)
         .await?;
-        for (list, remote_id, changed_at, generated, synced_at) in linked {
+        for (list, remote_id, changed_at, generated, synced_at, direction) in linked {
             let there = remote.iter().find(|list| list.id == remote_id);
             let stale = generated
                 && synced_at.is_none_or(|at| (Utc::now() - at).num_hours() >= GENERATED_HOURS);
+            // A list that is written may have changed here alone.
+            let written = direction == "both";
             // A list that is gone there stays here, and its link says so.
-            if there.is_none_or(|there| there.changed_at != changed_at || stale)
+            if there.is_none_or(|there| there.changed_at != changed_at || stale || written)
                 && links::run(pool, account, list, links::Consent::Ask)
                     .await
                     .is_err()

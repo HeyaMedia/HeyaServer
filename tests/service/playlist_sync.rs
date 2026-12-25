@@ -462,9 +462,10 @@ async fn old_playlist_links_move() {
     let folder = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
     let mut migrator = sqlx::migrate::Migrator::new(folder).await.unwrap();
     let all = migrator.migrations.to_vec();
+    // Those after the links build on them.
     migrator.migrations = all
         .iter()
-        .filter(|migration| migration.description != "service links")
+        .take_while(|migration| migration.description != "service links")
         .cloned()
         .collect::<Vec<_>>()
         .into();

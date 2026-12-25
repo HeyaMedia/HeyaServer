@@ -271,7 +271,11 @@ pub(crate) async fn load_items(
     Ok(rows.into_iter().map(Stored::item).collect())
 }
 
-async fn save_items(conn: &mut PgConnection, link: Uuid, items: &[Item]) -> sqlx::Result<()> {
+pub(super) async fn save_items(
+    conn: &mut PgConnection,
+    link: Uuid,
+    items: &[Item],
+) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM list_link_items WHERE link_id=$1")
         .bind(link)
         .execute(&mut *conn)
@@ -310,7 +314,7 @@ async fn save_items(conn: &mut PgConnection, link: Uuid, items: &[Item]) -> sqlx
     Ok(())
 }
 
-async fn members(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Uuid>> {
+pub(super) async fn members(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar("SELECT entity_id FROM list_items WHERE list_id=$1 ORDER BY position,id")
         .bind(list)
         .fetch_all(conn)
@@ -318,7 +322,7 @@ async fn members(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<Vec<Uuid>>
 }
 
 /// Write the songs of a list, if they differ from what it holds.
-async fn write_songs(
+pub(super) async fn write_songs(
     conn: &mut PgConnection,
     account: Uuid,
     list: Uuid,
@@ -351,7 +355,7 @@ async fn write_songs(
     Ok(())
 }
 
-async fn lock_account(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
+pub(super) async fn lock_account(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
     sqlx::query("SELECT FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
         .bind(account)
         .execute(conn)
@@ -441,22 +445,22 @@ pub(crate) enum Target {
 }
 
 #[derive(sqlx::FromRow, Clone)]
-struct Link {
-    id: Uuid,
-    list_id: Uuid,
-    connection_id: Uuid,
-    remote_id: String,
-    direction: String,
-    generated: bool,
-    remote_name: String,
-    synced_at: Option<DateTime<Utc>>,
-    attempted_at: Option<DateTime<Utc>>,
-    error: Option<String>,
-    waiting: Option<String>,
-    waiting_token: Option<Uuid>,
-    waiting_added: Option<i32>,
-    waiting_removed: Option<i32>,
-    service: String,
+pub(super) struct Link {
+    pub(super) id: Uuid,
+    pub(super) list_id: Uuid,
+    pub(super) connection_id: Uuid,
+    pub(super) remote_id: String,
+    pub(super) direction: String,
+    pub(super) generated: bool,
+    pub(super) remote_name: String,
+    pub(super) synced_at: Option<DateTime<Utc>>,
+    pub(super) attempted_at: Option<DateTime<Utc>>,
+    pub(super) error: Option<String>,
+    pub(super) waiting: Option<String>,
+    pub(super) waiting_token: Option<Uuid>,
+    pub(super) waiting_added: Option<i32>,
+    pub(super) waiting_removed: Option<i32>,
+    pub(super) service: String,
 }
 
 macro_rules! link {
@@ -478,6 +482,46 @@ async fn link_of(conn: &mut PgConnection, account: Uuid, list: Uuid) -> sqlx::Re
         .bind(account)
         .fetch_optional(conn)
         .await
+}
+
+/// The link of an account's own list, or `not_linked`.
+pub(super) async fn of_owner(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<Link> {
+    let mut conn = pool.acquire().await?;
+    owned(&mut conn, account, list).await?;
+    Ok(link_of(&mut conn, account, list)
+        .await?
+        .ok_or(Stop("not_linked"))?)
+}
+
+/// Keep a run waiting for a person. `state` names exactly what waits. Without
+/// it the same counts keep the token, so what a person saw stays valid.
+pub(super) async fn wait(
+    conn: impl sqlx::PgExecutor<'_>,
+    link: Uuid,
+    reason: &str,
+    added: usize,
+    removed: usize,
+    remote: &Playlist,
+    state: Option<Uuid>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE list_links SET waiting=$2,
+            waiting_token=coalesce($7,CASE WHEN waiting=$2 AND waiting_added=$3
+                AND waiting_removed=$4 AND remote_changed_at IS NOT DISTINCT FROM $5
+                THEN waiting_token ELSE $6 END),
+            waiting_added=$3,waiting_removed=$4,remote_changed_at=$5,
+            attempted_at=clock_timestamp(),error=NULL WHERE id=$1",
+    )
+    .bind(link)
+    .bind(reason)
+    .bind(added as i32)
+    .bind(removed as i32)
+    .bind(remote.changed_at)
+    .bind(Uuid::new_v4())
+    .bind(state)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The list here of an account, or `not_found`.
@@ -623,6 +667,10 @@ pub(crate) async fn apply(
     let mut tx = pool.begin().await?;
     lock_account(&mut tx, account).await?;
     let (list, link) = target_list(&mut tx, account, connection, remote, target).await?;
+    // A list that is also written has its own run.
+    if link.as_ref().is_some_and(|link| link.direction == "both") {
+        return Err(Stop("writing_on").into());
+    }
     let base: Vec<Item> = match &link {
         Some(link) => load_items(&mut tx, link.id)
             .await?
@@ -643,21 +691,15 @@ pub(crate) async fn apply(
         } else {
             "large_removal"
         };
-        // The same state keeps its token, so what a person saw stays valid.
-        sqlx::query(
-            "UPDATE list_links SET waiting=$2,
-                waiting_token=CASE WHEN waiting=$2 AND waiting_added=$3 AND waiting_removed=$4
-                    AND remote_changed_at IS NOT DISTINCT FROM $5 THEN waiting_token ELSE $6 END,
-                waiting_added=$3,waiting_removed=$4,remote_changed_at=$5,
-                attempted_at=clock_timestamp(),error=NULL WHERE id=$1",
+        wait(
+            &mut *tx,
+            link.id,
+            reason,
+            merged.added,
+            merged.removed,
+            remote,
+            None,
         )
-        .bind(link.id)
-        .bind(reason)
-        .bind(merged.added as i32)
-        .bind(merged.removed as i32)
-        .bind(remote.changed_at)
-        .bind(Uuid::new_v4())
-        .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         return Ok(list);
@@ -726,13 +768,19 @@ pub(crate) async fn run(
             .ok_or(Stop("not_linked"))?
     };
     let result = async {
+        if link.direction == "both" {
+            return super::write::sync(pool, account, list, None)
+                .await
+                .map(drop);
+        }
         let opened = connect::open(pool, account).await?;
         if opened.id != link.connection_id {
             return Err(Stop("not_linked").into());
         }
         let (remote, items) = read_matched(pool, account, &opened, &link.remote_id).await?;
         connect::note(pool, opened.id, None).await?;
-        apply(pool, account, opened.id, &remote, items, None, consent).await
+        apply(pool, account, opened.id, &remote, items, None, consent).await?;
+        Ok(())
     }
     .await;
     if let Err(error) = result {
@@ -744,7 +792,10 @@ pub(crate) async fn run(
             .bind(code)
             .execute(pool)
             .await?;
-        if matches!(code, "sync_failed" | "not_connected" | "not_linked") {
+        if matches!(
+            code,
+            "sync_failed" | "not_connected" | "not_linked" | "busy"
+        ) {
             return Err(error);
         }
     }
@@ -768,6 +819,9 @@ pub(crate) async fn decide(
     };
     if link.waiting_token != Some(token) {
         return Err(Stop("changed").into());
+    }
+    if link.direction == "both" {
+        return super::write::decide(pool, account, list, token, accept).await;
     }
     if !accept {
         // Nothing is written. The next change there asks again.
@@ -840,6 +894,8 @@ pub(crate) struct Status {
     missing: usize,
     left_out: usize,
     waiting: Option<Waiting>,
+    /// Since when what the playlist held there is kept, to put it back.
+    original_at: Option<DateTime<Utc>>,
 }
 
 /// The stored rows of a linked list, with candidates for the unsure ones.
@@ -889,7 +945,18 @@ pub(crate) async fn status(
         }),
         _ => None,
     };
+    let original_at = sqlx::query_scalar(
+        "SELECT o.taken_at FROM service_originals o
+         JOIN service_connections c ON c.server_id=o.server_id AND c.account_id=o.account_id
+         WHERE c.id=$1 AND o.account_id=$2 AND o.remote_id=$3",
+    )
+    .bind(link.connection_id)
+    .bind(account)
+    .bind(&link.remote_id)
+    .fetch_optional(pool)
+    .await?;
     Ok(Some(Status {
+        original_at,
         found: count(State::Found) + count(State::AddedHere),
         unsure: count(State::Unsure),
         missing: count(State::Missing),

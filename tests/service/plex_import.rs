@@ -2,15 +2,20 @@ use std::{
     collections::HashMap,
     fs,
     path::Path as FilePath,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
 };
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -50,6 +55,15 @@ struct Plex {
     updated: i64,
     /// Tokens that reached an address that must never hear one.
     leaked: bool,
+    /// The titles of the server's libraries.
+    catalog: Vec<Value>,
+    /// Every change that was asked for.
+    writes: Vec<String>,
+    /// The number of the last entry that was added.
+    last_entry: u32,
+    /// The lists answer as made by rules, or as closed to the account.
+    smart: bool,
+    read_only: bool,
 }
 
 type Shared = Arc<Mutex<Plex>>;
@@ -124,7 +138,8 @@ fn page(rows: &[Value], query: &HashMap<String, String>) -> Value {
 
 fn described(plex: &Plex, list: &(u32, String, Vec<Value>)) -> Value {
     json!({"ratingKey": list.0.to_string(), "title": list.1, "playlistType": "audio",
-        "smart": false, "leafCount": list.2.len(), "updatedAt": plex.updated})
+        "smart": plex.smart, "readOnly": plex.read_only, "leafCount": list.2.len(),
+        "updatedAt": plex.updated})
 }
 
 async fn playlists(
@@ -188,6 +203,217 @@ async fn items(
         answer["MediaContainer"]["totalSize"] = json!(list.2.len() + 3);
     }
     Json(answer).into_response()
+}
+
+/// A change of list `id`, or why it is refused.
+fn written<'a>(
+    plex: &'a mut Plex,
+    headers: &HeaderMap,
+    id: u32,
+    what: String,
+) -> Result<&'a mut Vec<Value>, Response> {
+    if let Some(refused) = refusal(plex, headers) {
+        return Err(refused);
+    }
+    plex.writes.push(what);
+    plex.updated += 1;
+    plex.lists
+        .iter_mut()
+        .find(|list| list.0 == id)
+        .map(|list| &mut list.2)
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+async fn add_items(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut plex = shared.lock().unwrap();
+    let prefix = format!("server://{MACHINE}/com.plexapp.plugins.library/library/metadata/");
+    let Some(keys) = query.get("uri").and_then(|uri| uri.strip_prefix(&prefix)) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut added = Vec::new();
+    for key in keys.split(',') {
+        let Some(title) = plex.catalog.iter().find(|row| row["ratingKey"] == key) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        added.push(title.clone());
+    }
+    for title in &mut added {
+        plex.last_entry += 1;
+        title["playlistItemID"] = json!(plex.last_entry);
+    }
+    match written(&mut plex, &headers, id, format!("add {keys}")) {
+        Ok(rows) => rows.extend(added),
+        Err(refused) => return refused,
+    }
+    StatusCode::OK.into_response()
+}
+
+fn place(rows: &[Value], entry: u32) -> Option<usize> {
+    rows.iter().position(|row| row["playlistItemID"] == entry)
+}
+
+async fn remove_item(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    Path((id, entry)): Path<(u32, u32)>,
+) -> Response {
+    let mut plex = shared.lock().unwrap();
+    let rows = match written(&mut plex, &headers, id, format!("remove {entry}")) {
+        Ok(rows) => rows,
+        Err(refused) => return refused,
+    };
+    match place(rows, entry) {
+        Some(at) => {
+            rows.remove(at);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn move_item(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    Path((id, entry)): Path<(u32, u32)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let mut plex = shared.lock().unwrap();
+    let rows = match written(&mut plex, &headers, id, format!("move {entry}")) {
+        Ok(rows) => rows,
+        Err(refused) => return refused,
+    };
+    let Some(at) = place(rows, entry) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let row = rows.remove(at);
+    let to = match query.get("after") {
+        Some(after) => match after.parse().ok().and_then(|after| place(rows, after)) {
+            Some(after) => after + 1,
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        None => 0,
+    };
+    rows.insert(to, row);
+    StatusCode::OK.into_response()
+}
+
+async fn sections(headers: HeaderMap) -> Response {
+    if token(&headers) != SERVER_TOKEN {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({"MediaContainer": {"Directory": [
+        {"key": "1", "type": "artist"},
+        {"key": "2", "type": "movie"},
+    ]}}))
+    .into_response()
+}
+
+async fn search(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    Path(key): Path<u32>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let plex = shared.lock().unwrap();
+    if token(&headers) != SERVER_TOKEN {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rows: Vec<&Value> = plex
+        .catalog
+        .iter()
+        .filter(|row| {
+            key == 1
+                && query
+                    .get("title")
+                    .is_some_and(|title| row["title"] == *title)
+        })
+        .collect();
+    Json(json!({"MediaContainer": {"Metadata": rows}})).into_response()
+}
+
+/// The playlist stand-in, with its changes, and how many requests it ever had
+/// at one time.
+async fn stand_in(shared: Shared) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let worst = most.clone();
+    let server = Router::new()
+        .route("/identity", get(identity))
+        .route("/playlists", get(playlists))
+        .route("/playlists/{id}", get(playlist))
+        .route("/playlists/{id}/items", get(items).put(add_items))
+        .route("/playlists/{id}/items/{entry}", delete(remove_item))
+        .route("/playlists/{id}/items/{entry}/move", put(move_item))
+        .route("/library/sections", get(sections))
+        .route("/library/sections/{key}/all", get(search))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let (running, most) = (running.clone(), worst.clone());
+            async move {
+                // The token is a header and never part of an address.
+                assert!(!request.uri().to_string().contains(SERVER_TOKEN));
+                most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let response = next.run(request).await;
+                running.fetch_sub(1, SeqCst);
+                response
+            }
+        }));
+    let router = server
+        .route("/api/v2/pins", post(pin))
+        .route("/api/v2/pins/{id}", get(pin_state))
+        .route("/api/v2/user", get(user))
+        .route("/api/v2/resources", get(resources))
+        .with_state(shared);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{address}"), most)
+}
+
+/// The titles of list `id` on the other side, by their keys.
+fn there(shared: &Shared, id: u32) -> Vec<String> {
+    let plex = shared.lock().unwrap();
+    let list = plex.lists.iter().find(|list| list.0 == id).unwrap();
+    list.2
+        .iter()
+        .map(|row| row["ratingKey"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn writes(shared: &Shared) -> usize {
+    shared.lock().unwrap().writes.len()
+}
+
+/// Put songs into the list here as its owner would.
+async fn arrange(db: &PgPool, list: Uuid, titles: &[&str]) {
+    sqlx::query("DELETE FROM list_items WHERE list_id=$1")
+        .bind(list)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO list_items(list_id,entity_id,position)
+         SELECT $1,e.id,w.at-1 FROM unnest($2::text[]) WITH ORDINALITY w(title,at)
+         JOIN entities e ON e.kind='track' AND e.display_title=w.title",
+    )
+    .bind(list)
+    .bind(titles)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+fn titles(lines: &Value) -> Vec<&str> {
+    lines
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line["title"].as_str().unwrap())
+        .collect()
 }
 
 fn set_list(shared: &Shared, id: u32, title: &str, entries: Vec<Value>) {
@@ -740,5 +966,335 @@ async fn plex_playlist_import() {
     assert_eq!(changes, [format!("{server_id} {plex_url}")]);
     assert!(!shared.lock().unwrap().leaked);
 
+    server.stop().await;
+}
+
+/// Writing a linked playlist, against the stand-in only.
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn plex_playlist_write() {
+    let shared = Shared::default();
+    let (plex_url, most) = stand_in(shared.clone()).await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_PLEX_TV_URL", plex_url.clone());
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner_login = service.create_account("owner", true).await;
+    let listener_login = service.create_account("listener", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_login).await;
+    let api = Api::login(&service, &server, &listener_login).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let music = temp.path().canonicalize().unwrap().join("Music");
+    for number in 1..=5 {
+        song(&music, number).await;
+    }
+    let library = owner
+        .request(
+            Method::POST,
+            "/v1/admin/libraries",
+            Some(&json!({"name":"music","kind":"music",
+                "paths":[{"storage":"local","path":music}]})),
+            201,
+        )
+        .await["id"]
+        .take();
+    let library = library.as_str().unwrap();
+    service.cli(&["user", "grant", "listener", "music"]).await;
+    let worker = service.start("worker").await;
+    owner
+        .request(
+            Method::POST,
+            &format!("/v1/admin/libraries/{library}/scans"),
+            Some(&json!({})),
+            202,
+        )
+        .await;
+    visible_tracks(&db, 5).await;
+    worker.stop().await;
+
+    let added = owner
+        .request(
+            Method::POST,
+            "/v1/admin/service-servers",
+            Some(&json!({"service":"plex","name":"Home","url":plex_url})),
+            201,
+        )
+        .await;
+    shared.lock().unwrap().allowed = true;
+    let sign_in = api
+        .request(
+            Method::POST,
+            "/v1/services/plex/sign-in",
+            Some(&json!({"server_id": added["id"]})),
+            200,
+        )
+        .await;
+    let path = format!(
+        "/v1/services/plex/sign-in/{}",
+        sign_in["id"].as_str().unwrap()
+    );
+    eventually("signed in", async || {
+        (api.get(&path).await["state"] == "done").then_some(())
+    })
+    .await;
+
+    // Plex holds all five songs, and one of its playlists holds a title that
+    // is not here.
+    let files: Vec<(String, u64)> = (1..=5).map(|number| file(&music, number)).collect();
+    let song_there = |place: u32, number: u8| {
+        let found = &files[usize::from(number) - 1];
+        entry(place, number, Some(&found.0), found.1)
+    };
+    shared.lock().unwrap().catalog = (1..=5).map(|number| song_there(0, number)).collect();
+    shared.lock().unwrap().last_entry = 100;
+    let original = vec![
+        song_there(1, 1),
+        song_there(2, 2),
+        entry(3, 8, None, 0),
+        song_there(4, 3),
+    ];
+    set_list(&shared, 10, "Road", original);
+    let road = Uuid::now_v7();
+    let done = run(
+        &api,
+        json!({"preview": false, "lists": [new_list(10, road)]}),
+    )
+    .await;
+    assert_eq!(done["state"], "done", "{done}");
+    let link_path = format!("/v1/lists/{road}/link");
+    let write = format!("{link_path}/write");
+    let preview = format!("{write}/preview");
+    let run_now = async || {
+        api.request(Method::POST, &format!("{link_path}/run"), None, 200)
+            .await["link"]
+            .take()
+    };
+
+    // Writing is off until a preview is confirmed: a change here stays here.
+    arrange(&db, road, &["Song 3", "Song 1", "Song 4"]).await;
+    let link = run_now().await;
+    assert_eq!(link["direction"], "in");
+    assert_eq!(writes(&shared), 0);
+    // That run took the order from Plex again, so the owner sorts once more.
+    arrange(&db, road, &["Song 3", "Song 1", "Song 4"]).await;
+    // Only its owner, not an administrator.
+    owner.request(Method::POST, &preview, None, 404).await;
+
+    // A playlist that held titles and now answers with none is never shown for
+    // a yes, and never written.
+    let held = std::mem::take(&mut shared.lock().unwrap().lists[0].2);
+    let refused = api.request(Method::POST, &preview, None, 409).await;
+    assert_eq!(refused, json!({"code":"empty_answer"}));
+    let refused = api
+        .request(Method::PUT, &write, Some(&json!({"token":"0"})), 409)
+        .await;
+    assert_eq!(refused, json!({"code":"empty_answer"}));
+    assert_eq!(writes(&shared), 0);
+    shared.lock().unwrap().lists[0].2 = held;
+
+    let shown = api.request(Method::POST, &preview, None, 200).await;
+    assert_eq!(titles(&shown["add"]), ["Song 4"], "{shown}");
+    assert_eq!(titles(&shown["remove"]), ["Song 2"]);
+    assert!(!shown["move"].as_array().unwrap().is_empty());
+    assert!(!shown.to_string().contains(SERVER_TOKEN));
+    assert_eq!(writes(&shared), 0);
+    let originals = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM service_originals")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(originals().await, 0);
+    let wrong = api
+        .request(Method::PUT, &write, Some(&json!({"token":"0"})), 409)
+        .await;
+    assert_eq!(wrong, json!({"code":"changed"}));
+    assert_eq!(writes(&shared), 0);
+
+    // Neither a list made by rules nor one that is closed to the account.
+    shared.lock().unwrap().smart = true;
+    let refused = api.request(Method::POST, &preview, None, 409).await;
+    assert_eq!(refused, json!({"code":"smart_playlist"}));
+    shared.lock().unwrap().smart = false;
+    shared.lock().unwrap().read_only = true;
+    let refused = api.request(Method::POST, &preview, None, 409).await;
+    assert_eq!(refused, json!({"code":"read_only"}));
+    shared.lock().unwrap().read_only = false;
+
+    let shown = api.request(Method::POST, &preview, None, 200).await;
+    let link = api
+        .request(
+            Method::PUT,
+            &write,
+            Some(&json!({"token": shown["token"]})),
+            200,
+        )
+        .await["link"]
+        .take();
+    assert_eq!(link["direction"], "both", "{link}");
+    assert!(link["original_at"].is_string());
+    // The title that is not here keeps its place after the one before it.
+    let agreed = there(&shared, 10);
+    assert_eq!(agreed.len(), 4);
+    assert!(agreed.contains(&"908".to_owned()) && !agreed.contains(&"902".to_owned()));
+    let ours: Vec<&str> = agreed
+        .iter()
+        .map(String::as_str)
+        .filter(|key| *key != "908")
+        .collect();
+    assert_eq!(ours, ["903", "901", "904"]);
+    assert_eq!(here(&db, road).await, ["Song 3", "Song 1", "Song 4"]);
+    // A second run has nothing to do.
+    let count = writes(&shared);
+    run_now().await;
+    assert_eq!(writes(&shared), count);
+
+    // Nothing is removed there for a title that the account may not see.
+    sqlx::query("UPDATE entities SET min_age=18 WHERE kind='track' AND display_title='Song 1'")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET max_age=12 WHERE username='listener'")
+        .execute(&db)
+        .await
+        .unwrap();
+    run_now().await;
+    assert_eq!(
+        writes(&shared),
+        count,
+        "{:?}",
+        shared.lock().unwrap().writes
+    );
+    sqlx::query("UPDATE accounts SET max_age=NULL WHERE username='listener'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // Nothing is written while the storage does not answer.
+    arrange(&db, road, &["Song 3", "Song 4"]).await;
+    let away = music.with_extension("away");
+    fs::rename(&music, &away).unwrap();
+    assert_eq!(run_now().await["error"], "storage_unavailable");
+    let refused = api.request(Method::POST, &preview, None, 409).await;
+    assert_eq!(refused, json!({"code":"storage_unavailable"}));
+    // An empty folder in its place is no answer either.
+    fs::create_dir(&music).unwrap();
+    assert_eq!(run_now().await["error"], "storage_unavailable");
+    fs::remove_dir(&music).unwrap();
+    fs::rename(&away, &music).unwrap();
+    // Nor while a scan holds files back.
+    sqlx::query(
+        "INSERT INTO scan_missing(file_id,library_path_id,job_id,reason)
+         SELECT id,library_path_id,1,'held' FROM library_files LIMIT 1",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(run_now().await["error"], "storage_unavailable");
+    sqlx::query("DELETE FROM scan_missing")
+        .execute(&db)
+        .await
+        .unwrap();
+    // Nor when the server does not answer.
+    let address: String = sqlx::query_scalar("SELECT url FROM service_servers")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE service_servers SET url='http://127.0.0.1:1'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(run_now().await["error"], "server_unreachable");
+    sqlx::query("UPDATE service_servers SET url=$1")
+        .bind(address)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(writes(&shared), count);
+
+    // A change on both sides: what was added there comes here, what was
+    // removed here goes there.
+    {
+        let mut plex = shared.lock().unwrap();
+        plex.updated += 1;
+        plex.lists[0].2.push(song_there(50, 5));
+    }
+    let link = run_now().await;
+    assert_eq!(link["error"], Value::Null, "{link}");
+    assert_eq!(here(&db, road).await, ["Song 3", "Song 4", "Song 5"]);
+    let now = there(&shared, 10);
+    assert!(!now.contains(&"901".to_owned()), "{now:?}");
+    assert!(now.contains(&"905".to_owned()) && now.contains(&"908".to_owned()));
+    assert_eq!(writes(&shared), count + 1);
+
+    // A large removal waits, with the titles in the preview.
+    let count = writes(&shared);
+    arrange(&db, road, &["Song 3"]).await;
+    let link = run_now().await;
+    assert_eq!(link["waiting"]["reason"], "large_removal", "{link}");
+    assert_eq!(writes(&shared), count);
+    let shown = api.request(Method::POST, &preview, None, 200).await;
+    assert_eq!(shown["token"], link["waiting"]["token"]);
+    assert_eq!(titles(&shown["remove"]), ["Song 4", "Song 5"]);
+    // A yes counts for these songs, not for as many others.
+    arrange(&db, road, &["Song 5"]).await;
+    let yes = json!({"token": link["waiting"]["token"], "accept": true});
+    let refused = api
+        .request(
+            Method::POST,
+            &format!("{link_path}/decision"),
+            Some(&yes),
+            409,
+        )
+        .await;
+    assert_eq!(refused, json!({"code":"changed"}));
+    assert_eq!(writes(&shared), count);
+    let link = api.get(&link_path).await["link"].take();
+    assert_ne!(link["waiting"]["token"], yes["token"]);
+    // A no turns writing off.
+    let refusal = json!({"token": link["waiting"]["token"], "accept": false});
+    let link = api
+        .request(
+            Method::POST,
+            &format!("{link_path}/decision"),
+            Some(&refusal),
+            200,
+        )
+        .await["link"]
+        .take();
+    assert_eq!(link["direction"], "in");
+    assert_eq!(writes(&shared), count);
+
+    // Back to what it was before the first write.
+    let back = format!("{link_path}/original");
+    owner
+        .request(Method::POST, &format!("{back}/preview"), None, 404)
+        .await;
+    let shown = api
+        .request(Method::POST, &format!("{back}/preview"), None, 200)
+        .await;
+    assert_eq!(titles(&shown["add"]), ["Song 1", "Song 2"], "{shown}");
+    assert_eq!(writes(&shared), count);
+    let link = api
+        .request(
+            Method::PUT,
+            &back,
+            Some(&json!({"token": shown["token"]})),
+            200,
+        )
+        .await["link"]
+        .take();
+    assert_eq!(there(&shared, 10), ["901", "902", "908", "903"]);
+    assert_eq!(link["direction"], "in");
+    assert_eq!(link["original_at"], Value::Null);
+    assert_eq!(originals().await, 0);
+
+    assert_eq!(most.load(SeqCst), 1);
+    assert!(!shared.lock().unwrap().leaked);
     server.stop().await;
 }

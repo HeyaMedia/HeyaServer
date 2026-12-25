@@ -1,7 +1,7 @@
 # Import from Plex
 
 A person brings their Plex playlists into Heya and can keep them up to date.
-Heya only reads Plex.
+Heya writes to a playlist in Plex only when its owner turns that on.
 
 ## Set up
 
@@ -37,6 +37,27 @@ stays as it is.
 
 The number of entries in the list of playlists is approximate: Plex also counts
 entries whose file is gone.
+
+## Writing to Plex
+
+Writing is off for every playlist. To turn it on, the owner reads a preview of
+what is added, removed and moved in Plex, and confirms it. A playlist made by
+rules, or one that the account may not change in Plex, is never written.
+
+- Before the first write, Heya keeps what the playlist held in Plex. The owner
+  can put it back. Writing is off afterwards.
+- A title is removed in Plex only when the owner removed it in Heya. A title
+  that is missing, hidden from the account or deleted stays in Plex.
+- A title new in Heya is added in Plex only when Plex has the same file or the
+  same outside ID. Else it stays in Heya.
+- When both sides changed the order, the order in Heya wins.
+- A removal of more than 20 entries, or more than a quarter, waits for the
+  owner, who sees the titles in the preview. A no turns writing off.
+- A playlist that held titles and answers with none is left alone
+  (`empty_answer`).
+- Nothing is written while a library of the account has held files or a folder
+  that does not answer (`storage_unavailable`), or while Plex does not answer.
+- Heya sends Plex one request at a time.
 
 ## Tests
 
