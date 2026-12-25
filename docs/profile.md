@@ -531,17 +531,17 @@ For loved sections and the queue, `id` and `entry` are `null`.
 }
 ```
 
-The server records each successful operation within the account. The `unchanged` field describes the effect on visible state.
+The server keeps no record of the operations it has applied. The `unchanged` field describes the effect on visible state.
 Removing an absent or hidden member succeeds with `unchanged: true`. Replacing a queue can discard hidden members without changing its visible revision.
-After a lost response, retry with the same `op_id` and request. The server returns the original `applied_revision` and the current visible state.
-The `state.revision` can advance after another device edits the section. A different request with the same `op_id` returns `409 op_id_reused`.
+A repeated `create` finds its list by the ID that it made from `op_id`, returns `200` with `unchanged: true`, and creates nothing.
+Any other operation is applied again. After a lost response, do not repeat `append` or `insert_next` without reading the section: the songs would be added twice.
+Use an `op_id` for one `create` only. The list ID comes from it and is unique over all accounts, so a second account that sends the same `op_id` gets `404`.
 
 Operation and feed responses include `server_time` in RFC 3339 format. Use it to correct the client clock when generating an operation ID.
 Successful responses and `operation_expired` use the database clock. Other errors can use the server process clock.
-For new operations, the server accepts ID timestamps up to seven days old and five minutes ahead of its clock.
-The server keeps receipts for at least seven days after it applies an operation. It can replay older receipts while they remain available.
-Legacy UUIDs can replay with an existing receipt. A legacy UUID without a receipt returns `410 operation_expired` with reason `legacy_id`.
-An ID outside the time window with no receipt returns `410 operation_expired` with reason `too_old` or `too_far_in_future`.
+The server accepts ID timestamps up to seven days old and five minutes ahead of its clock.
+An ID that is not a UUIDv7 returns `410 operation_expired` with reason `legacy_id`.
+An ID outside the time window returns `410 operation_expired` with reason `too_old` or `too_far_in_future`.
 
 If the first attempt for a newly generated ID returns a clock error, use `server_time` to correct the clock.
 Send the same edit once with a fresh ID only if the failed request is the only attempt ever sent for the original ID.
@@ -744,12 +744,9 @@ A removal raises the profile revision, so the event stream tells other devices.
 | `404 not_found` | A play selected for removal is absent or belongs to another account |
 | `409 conflict` | The revision or an operation target changed. Review the current state before retrying. |
 | `409 name_taken` | The account already has a collection with that name in this section |
-| `409 op_id_reused` | The operation ID belongs to a different successful request in this account |
-| `410 operation_expired` | The operation has no receipt and its ID is outside the accepted time window or uses a legacy UUID version |
-| `410 stale_cursor` | The feed requires a fresh read |
+| `410 operation_expired` | The operation ID is outside the accepted time window or is not a UUIDv7 |
 | `413` | The request body exceeds 512 KiB |
 | `503 service_unavailable` | ListenBrainz or Last.fm did not answer |
-| `500 receipt_cutoff_missing` | The database lacks the retention cutoff. Restore it before applying new operations. |
 
 ## Source
 
@@ -768,7 +765,7 @@ HEYA_TEST_BACKEND="$PWD/target/debug/heya" python3 -u backend/tests/profile_visi
 
 The tests cover lost responses, simultaneous retries, feed reconnects, sleeping sessions, and cursor renewal.
 They check unshuffle after additions, playback advances, and grant changes across two devices.
-They cover queue selection through grant changes, loved-track ordering, an exhausted connection pool, and a missing receipt cutoff.
+They cover queue selection through grant changes, loved-track ordering, and an exhausted connection pool.
 They verify that logout rejects both routes with `401` and that each account has its own cursor and operation IDs.
 The [visibility tests](../tests/profile_visibility.py) also check delayed publication, embedded chapter bookmarks,
 queue restoration and podcast membership across devices.

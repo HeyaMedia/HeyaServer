@@ -184,7 +184,6 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .response::<200, Json<changes::Feed>>()
                     .response::<400, Json<TimedProblem>>()
                     .response::<401, Json<TimedProblem>>()
-                    .response::<410, Json<TimedProblem>>()
                     .response::<503, Json<TimedProblem>>()
             }),
         )
