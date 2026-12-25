@@ -534,16 +534,45 @@ async fn moved_in(
 
 /// Only the storage saying so counts. A late answer is an error.
 async fn absent(volume: &Volume, path: &str) -> Result<bool> {
-    let absent = match volume.stat(Path::new(path)).await {
-        Ok(_) => false,
-        Err(volume::Error::NotFound(_)) => true,
+    Ok(look(volume, path).await?.is_none())
+}
+
+async fn look(volume: &Volume, path: &str) -> Result<Option<volume::Stat>> {
+    let found = match volume.stat(Path::new(path)).await {
+        Ok(stat) => Some(stat),
+        Err(volume::Error::NotFound(_)) => None,
         Err(error) => return Err(error.into()),
     };
     #[cfg(test)]
     if let Some(then) = AFTER_LOOK.take() {
         then();
     }
-    Ok(absent)
+    Ok(found)
+}
+
+/// Whether a candidate, a file whose exact name no listing had, is gone. A
+/// share that does not tell capitals apart answers its name with the other
+/// file of a pair such as "In The Room" and "in the Room". So it is gone too if
+/// what answers is not the version saved of it, and is the version saved of a
+/// file whose path differs only in capitals. A file that merely changed, and
+/// one of a pair that only cannot be opened, are not.
+async fn gone(conn: &mut PgConnection, volume: &Volume, id: Uuid, path: &str) -> Result<bool> {
+    let Some(stat) = look(volume, path).await? else {
+        return Ok(true);
+    };
+    let twins: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT f.content_stamp,t.path,t.content_stamp FROM library_files f
+         JOIN library_files t ON t.library_path_id=f.library_path_id AND t.id<>f.id
+             AND lower(t.path)=lower(f.path)
+         WHERE f.id=$1",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await?;
+    Ok(twins.iter().any(|(own, twin, saved)| {
+        volume.stamp(Path::new(path), &stat) != *own
+            && volume.stamp(Path::new(twin), &stat) == *saved
+    }))
 }
 
 // What a test does to the storage right after the next look at it.
@@ -628,7 +657,7 @@ async fn mark_absent(
     let mut gone = Vec::new();
     for (id, path) in rows {
         ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
-        if absent(volume, &path).await? {
+        if self::gone(conn, volume, id, &path).await? {
             gone.push(id);
         }
     }
@@ -868,7 +897,7 @@ pub(crate) async fn confirm(
             same_root(&mut *conn, root.id, &volume).await?;
             let (mut gone, mut found) = (Vec::new(), Vec::new());
             for (id, path) in rows {
-                if absent(&volume, &path).await? {
+                if self::gone(&mut *conn, &volume, id, &path).await? {
                     gone.push(id);
                 } else {
                     found.push(id);
@@ -944,6 +973,116 @@ mod tests {
         fs::create_dir_all(root.join(&path).parent().unwrap()).unwrap();
         fs::write(root.join(&path), b"synthetic network media").unwrap();
         path
+    }
+
+    /// A share that answers a name in any capitals with the one file it has.
+    /// A file's size is its version.
+    struct Folding(Vec<(&'static str, u64)>);
+
+    impl volume::Remote for Folding {
+        fn list<'a>(
+            &'a self,
+            _: &'a Path,
+        ) -> futures_util::future::BoxFuture<'a, Result<Vec<volume::Entry>, volume::Error>>
+        {
+            unreachable!()
+        }
+
+        fn stat<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> futures_util::future::BoxFuture<'a, Result<volume::Stat, volume::Error>> {
+            let asked = path.to_str().unwrap().to_lowercase();
+            let found = self.0.iter().find(|f| f.0.to_lowercase() == asked);
+            Box::pin(async move {
+                let Some(&(_, size)) = found else {
+                    return Err(volume::Error::NotFound(std::io::ErrorKind::NotFound.into()));
+                };
+                Ok(volume::Stat {
+                    kind: volume::Kind::File,
+                    size,
+                    modified_ns: 0,
+                    changed_ns: None,
+                    created_ns: None,
+                    file_id: None,
+                    device: None,
+                })
+            })
+        }
+
+        fn open<'a>(
+            &'a self,
+            _: &'a Path,
+        ) -> futures_util::future::BoxFuture<'a, Result<volume::Opened, volume::Error>> {
+            unreachable!()
+        }
+
+        fn stamp(&self, _: &Path, stat: &volume::Stat) -> String {
+            stat.size.to_string()
+        }
+
+        fn object_key(&self, _: &volume::Stat) -> Option<String> {
+            unreachable!()
+        }
+
+        fn identity(
+            &self,
+        ) -> futures_util::future::BoxFuture<'_, Result<volume::Identity, volume::Error>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_name_that_another_file_answers_is_gone() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("scan_capitals_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let (library, root) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO libraries (id,name,kind) VALUES($1,'Capitals','music')")
+            .bind(library)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("INSERT INTO library_paths (id,library_id,path) VALUES($1,$2,'/music')")
+            .bind(root)
+            .bind(library)
+            .execute(&mut *conn)
+            .await?;
+        // The share has the lower spelling of the pair, a changed file and a
+        // pair that it lists both of but answers with one.
+        let volume = Volume::Remote(std::sync::Arc::new(Folding(vec![
+            ("Band/01 - Loud in the Room.flac", 22),
+            ("Band/02 - Changed.flac", 31),
+        ])));
+        let mut gone = Vec::new();
+        for (path, saved) in [
+            ("Band/01 - Loud In The Room.flac", "4"),
+            ("Band/01 - Loud in the Room.flac", "22"),
+            ("Band/02 - Changed.flac", "30"),
+            ("Band/03 - Deleted.flac", "5"),
+        ] {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO library_files
+                     (id,library_id,library_path_id,path,size_bytes,modified_at,class,content_stamp)
+                 VALUES($1,$2,$3,$4,1,now(),'primary',$5)",
+            )
+            .bind(id)
+            .bind(library)
+            .bind(root)
+            .bind(path)
+            .bind(saved)
+            .execute(&mut *conn)
+            .await?;
+            gone.push((id, path));
+        }
+        let mut answers = Vec::new();
+        for (id, path) in gone {
+            answers.push(super::gone(&mut conn, &volume, id, path).await?);
+        }
+        assert_eq!(answers, [true, false, false, true]);
+        Ok(())
     }
 
     #[tokio::test]
