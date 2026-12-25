@@ -82,98 +82,190 @@ fn typed(name: &str) -> Value {
 
 /// One video or music library with a published hierarchy, and the item of
 /// `kind` in it.
-/// The trigger that spells genres deletes rows of the item while a refresh
-/// writes them, which no statement that deletes rows itself may meet.
-#[tokio::test]
-#[ignore = "requires Docker and disposable PostgreSQL"]
-async fn a_genre_that_changes_its_spelling_survives_refreshes() {
-    let pg = Postgres::start().await;
-    let (url, db) = pg.database("backend").await;
-    let mut service = Service::new(url);
-    let cache = tempfile::tempdir().unwrap();
-    let roots = tempfile::tempdir().unwrap();
-    let root = roots.path().canonicalize().unwrap();
-    let mut index = Catalogue::default();
-    let film = index.root("movie", "Quiet Film", json!({}));
-    index.records.get_mut(&film).unwrap()["record"]["genres"] = json!(["Served;Again"]);
-    let metadata = Metadata::start(index).await;
-    metadata.configure(&mut service, cache.path());
-    service.setting("HEYA_LIBRARY_ROOTS", root.to_str().unwrap());
-    service.cli(&["migrate"]).await;
-    let owner = service.create_account("owner", true).await;
-    let folder = root.join("movies");
-    fs::create_dir_all(&folder).unwrap();
-    fs::File::create(folder.join("Quiet Film (2020).mkv")).unwrap();
-    service
-        .cli(&[
-            "library",
-            "add",
-            "movies",
-            "movies",
-            folder.to_str().unwrap(),
-        ])
+/// A film with its record at the service, published.
+struct Film {
+    _pg: Postgres,
+    _cache: tempfile::TempDir,
+    _roots: tempfile::TempDir,
+    db: PgPool,
+    service: Service,
+    metadata: Metadata,
+    owner: Value,
+    record: Uuid,
+    id: Uuid,
+}
+
+impl Film {
+    async fn published(index: Catalogue, record: Uuid) -> Self {
+        let pg = Postgres::start().await;
+        let (url, db) = pg.database("backend").await;
+        let mut service = Service::new(url);
+        let cache = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let root = roots.path().canonicalize().unwrap();
+        let metadata = Metadata::start(index).await;
+        metadata.configure(&mut service, cache.path());
+        service.setting("HEYA_LIBRARY_ROOTS", root.to_str().unwrap());
+        service.cli(&["migrate"]).await;
+        let owner = service.create_account("owner", true).await;
+        let folder = root.join("movies");
+        fs::create_dir_all(&folder).unwrap();
+        fs::File::create(folder.join("Quiet Film (2020).mkv")).unwrap();
+        let path = folder.to_str().unwrap();
+        service
+            .cli(&["library", "add", "movies", "movies", path])
+            .await;
+        service
+            .cli(&["library", "configure", "movies", "--enrich", "true"])
+            .await;
+        scan(&service, "movies").await;
+        let id: Uuid = eventually("the film is published", async || {
+            service.cli(&["metadata", "sync"]).await;
+            sqlx::query_scalar(
+                "SELECT entity_id FROM entity_metadata WHERE provider_entity_key=$1
+                     AND document_key IS NOT NULL",
+            )
+            .bind(record)
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+        })
         .await;
-    service
-        .cli(&["library", "configure", "movies", "--enrich", "true"])
-        .await;
-    scan(&service, "movies").await;
-    let genres = async || {
-        sqlx::query_scalar::<_, String>(
-            "SELECT coalesce(string_agg(value,',' ORDER BY ordinal),'') FROM entities_details
-             WHERE key='genre'",
-        )
-        .fetch_one(&db)
-        .await
-        .unwrap()
-    };
-    let id: Uuid = eventually("the film is published", async || {
-        service.cli(&["metadata", "sync"]).await;
-        sqlx::query_scalar(
-            "SELECT entity_id FROM entity_metadata WHERE provider_entity_key=$1
-                 AND document_key IS NOT NULL",
-        )
-        .bind(film)
-        .fetch_optional(&db)
-        .await
-        .unwrap()
-    })
-    .await;
-    assert_eq!(genres().await, "Served,Again");
-    let server = service.start("serve").await;
-    let api = crate::support::Api::login(&service, &server, &owner).await;
-    for (revision, sent, shown) in [(2, "served;More", "More"), (3, "SERVED;More", "More")] {
+        Self {
+            _pg: pg,
+            _cache: cache,
+            _roots: roots,
+            db,
+            service,
+            metadata,
+            owner,
+            record,
+            id,
+        }
+    }
+
+    /// Change the record at the service, ask for it again and wait until the
+    /// item has it.
+    async fn refresh(
+        &self,
+        api: &crate::support::Api<'_>,
+        revision: i64,
+        change: impl FnOnce(&mut Catalogue),
+    ) {
         {
-            let mut index = metadata.index.lock().unwrap();
-            let edition = index.records.get_mut(&film).unwrap();
+            let mut index = self.metadata.index.lock().unwrap();
+            change(&mut index);
+            let edition = index.records.get_mut(&self.record).unwrap();
             edition["revision"] = json!(revision);
-            edition["record"]["genres"] = json!([sent]);
             edition["record"]["overview"] = json!(format!("Revision {revision}"));
         }
-        api.request(
-            Method::POST,
-            &format!("/v1/admin/metadata/{id}/refresh"),
-            None,
-            202,
-        )
-        .await;
+        let route = format!("/v1/admin/metadata/{}/refresh", self.id);
+        api.request(Method::POST, &route, None, 202).await;
         eventually("refreshed", async || {
-            service.cli(&["metadata", "sync"]).await;
+            self.service.cli(&["metadata", "sync"]).await;
             let overview: Option<String> = sqlx::query_scalar(
                 "SELECT value FROM entities_details WHERE entity_id=$1 AND key='overview'",
             )
-            .bind(id)
-            .fetch_optional(&db)
+            .bind(self.id)
+            .fetch_optional(&self.db)
             .await
             .unwrap();
             (overview == Some(format!("Revision {revision}"))).then_some(())
         })
         .await;
+    }
+}
+
+/// The trigger that spells genres deletes rows of the item while a refresh
+/// writes them, which no statement that deletes rows itself may meet.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_genre_that_changes_its_spelling_survives_refreshes() {
+    let mut index = Catalogue::default();
+    let film = index.root("movie", "Quiet Film", json!({}));
+    index.records.get_mut(&film).unwrap()["record"]["genres"] = json!(["Served;Again"]);
+    let film = Film::published(index, film).await;
+    let genres = async || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT coalesce(string_agg(value,',' ORDER BY ordinal),'') FROM entities_details
+             WHERE key='genre'",
+        )
+        .fetch_one(&film.db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(genres().await, "Served,Again");
+    let server = film.service.start("serve").await;
+    let api = crate::support::Api::login(&film.service, &server, &film.owner).await;
+    for (revision, sent) in [(2, "served;More"), (3, "SERVED;More")] {
+        film.refresh(&api, revision, |index| {
+            index.records.get_mut(&film.record).unwrap()["record"]["genres"] = json!([sent]);
+        })
+        .await;
         let genres = genres().await;
         assert!(
-            genres.ends_with(shown) && genres.matches(',').count() == 1,
+            genres.ends_with("More") && genres.matches(',').count() == 1,
             "{genres}"
         );
     }
+}
+
+/// A refresh writes the credits that changed, and nothing when none did.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn refreshes_keep_the_cast_of_the_record() {
+    let mut index = Catalogue::default();
+    let film = index.root("movie", "Quiet Film", json!({}));
+    let [anna, ben, cleo, dora, emil] = ["Anna", "Ben", "Cleo", "Dora", "Emil"]
+        .map(|name| index.edition("person", name, json!({})));
+    let cast = |index: &mut Catalogue, people: &[(Uuid, &str)]| {
+        index.links.remove(&(film, "cast".to_owned()));
+        for (position, &(person, part)) in people.iter().enumerate() {
+            let data = json!({"position":position + 1,"character":part});
+            index.link(film, "cast", person, data);
+        }
+        index.records.get_mut(&film).unwrap()["record"]["counts"] =
+            json!({"cast":people.len(),"crew":1});
+    };
+    cast(
+        &mut index,
+        &[(anna, "Host"), (ben, "Guest"), (cleo, "Cook")],
+    );
+    index.link(film, "crew", dora, json!({"role":"Director"}));
+    let film = Film::published(index, film).await;
+    let credits = async || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT string_agg(p.name||' '||coalesce(c.character,c.job,''),', '
+                 ORDER BY c.role,c.ordinal), string_agg(c.xmin::text,',' ORDER BY c.role,c.ordinal)
+             FROM credits c JOIN people p ON p.id=c.person_id",
+        )
+        .fetch_one(&film.db)
+        .await
+        .unwrap()
+    };
+    let first = credits().await;
+    assert_eq!(first.0, "Anna Host, Ben Guest, Cleo Cook, Dora Director");
+    let server = film.service.start("serve").await;
+    let api = crate::support::Api::login(&film.service, &server, &film.owner).await;
+    film.refresh(&api, 2, |_| {}).await;
+    assert_eq!(credits().await, first, "the same cast is not written again");
+    // Ben leaves, Emil is new, Cleo comes first and Anna has a new name.
+    film.refresh(&api, 3, |index| {
+        cast(index, &[(cleo, "Cook"), (anna, "Host"), (emil, "Driver")]);
+        let links = index.links.get_mut(&(film.record, "cast".to_owned()));
+        links.unwrap()[1]["title"] = json!("Anne");
+    })
+    .await;
+    assert_eq!(
+        credits().await.0,
+        "Cleo Cook, Anne Host, Emil Driver, Dora Director"
+    );
+    let people: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM people WHERE name IN ('Anna','Anne')")
+            .fetch_one(&film.db)
+            .await
+            .unwrap();
+    assert_eq!(people, 1, "a renamed person stays one person");
 }
 
 async fn proof(kind: &str) {
