@@ -1030,5 +1030,22 @@ async fn editions_play_their_own_files() {
         )
         .await;
     assert_eq!(kept["kept_files"], 1, "{kept}");
+
+    // Of two files of a song, the one that opens plays. When none opens, the
+    // answer is that of a song with one file.
+    queue_op(
+        &api,
+        "replace",
+        json!({"items":[two],"index":0,"purpose":"album_playback"}),
+        200,
+    )
+    .await;
+    plays(&api, two, old[1], -2.0).await;
+    fs::rename(pressing(2), root.path().join("away.flac")).unwrap();
+    plays(&api, two, new[1], -5.0).await;
+    fs::rename(remaster(2), root.path().join("gone.flac")).unwrap();
+    let extra = json!({"context":"queue"});
+    let refused = play(&api, &two.to_string(), "start", extra, 409).await;
+    assert_eq!(refused["code"], "rescan_required");
     server.stop().await;
 }
