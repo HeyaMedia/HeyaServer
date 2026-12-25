@@ -160,15 +160,19 @@ pub(super) async fn continuing(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<Vec<Uuid>> {
+    // The account's rows are read first: they are far fewer than the items of
+    // its libraries, which the planner else reads one by one.
     let sql = concat!("WITH viewer AS (SELECT $1::uuid account_id),
-        activity AS (
+        mine AS MATERIALIZED (
+          SELECT * FROM entity_progress WHERE account_id=$1
+            AND (finished OR position>0 OR reading_progression>0)
+        ), activity AS (
           SELECT i.id,i.kind,i.parent_id,i.library_id,p.updated_at,
             p.finished,p.continue_hidden,p.position,p.reading_progression>0 AS reading_active
-          FROM entity_progress p JOIN entities i ON i.id=p.entity_id JOIN library_access a USING(library_id)
+          FROM mine p JOIN entities i ON i.id=p.entity_id JOIN library_access a USING(library_id)
           JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
-          WHERE p.account_id=$1 AND a.account_id=$1 AND i.library_id=ANY($2) AND i.available
-          AND (p.finished OR p.position>0 OR p.reading_progression>0) AND i.kind<>'track'
-          AND i.kind=ANY($3)", crate::rights::age_open!("i", "$1"), "
+          WHERE a.account_id=$1 AND i.library_id=ANY($2) AND i.available
+          AND i.kind<>'track' AND i.kind=ANY($3)", crate::rights::age_open!("i", "$1"), "
         ), roots AS (
           SELECT DISTINCT r.id,r.library_id,r.kind FROM activity a
           JOIN entities s ON s.id=a.parent_id AND s.library_id=a.library_id AND s.kind='season' AND s.available
