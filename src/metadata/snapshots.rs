@@ -679,7 +679,9 @@ pub(super) async fn fetch(
             }
             Ok(Read::Redirect(next)) => {
                 id = next;
-                tag = None;
+                // Ask for it: an edition of it that is already held can be
+                // older than what was just merged into it.
+                tag = Some("\"\"");
             }
             Ok(Read::Pending(receipt)) => {
                 defer(pool, job, Some(receipt.id), receipt.retry_after).await?;
