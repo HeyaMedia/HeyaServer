@@ -26,7 +26,10 @@ use super::{
 };
 use anyhow::Result;
 use futures_util::future::join_all;
-use heya_metadata_client::{Client, Error, Uuid, api::LinkQuery};
+use heya_metadata_client::{
+    Client, Error, Uuid,
+    api::{Change, LinkQuery},
+};
 use sqlx::{PgConnection, PgPool, postgres::PgAdvisoryLock};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -56,13 +59,14 @@ struct Credit {
 }
 
 /// Keep the credits of a record that `entity` is matched to, in place of any
-/// that are kept.
+/// that are kept. True when they are not what was kept before, so that the
+/// caller has to [`unsettle`] the record, last in its transaction.
 async fn keep(
     conn: &mut PgConnection,
     entity: Uuid,
     record: Uuid,
     credits: &[Credit],
-) -> sqlx::Result<()> {
+) -> sqlx::Result<bool> {
     // A record that was read with no credits can get some.
     let known: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT FROM artist_credit_reads WHERE record=$1)")
@@ -79,14 +83,11 @@ async fn keep(
     let now = credits
         .iter()
         .map(|c| (c.name.as_str(), c.mbid, c.record, c.featured));
-    if known
+    let changed = known
         && !before
             .iter()
             .map(|(name, mbid, record, featured)| (name.as_str(), *mbid, *record, *featured))
-            .eq(now)
-    {
-        unsettle(conn, record).await?;
-    }
+            .eq(now);
     forget(conn, record).await?;
     // The item can be gone since the record was read.
     let kept = sqlx::query(
@@ -99,7 +100,7 @@ async fn keep(
     .execute(&mut *conn)
     .await?;
     if kept.rows_affected() == 0 {
-        return Ok(());
+        return Ok(changed);
     }
     sqlx::query(
         "INSERT INTO artist_credits(record,position,artist_record,name,mbid,featured)
@@ -114,39 +115,107 @@ async fn keep(
     .bind(credits.iter().map(|c| c.featured).collect::<Vec<_>>())
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(changed)
 }
 
-async fn forget(conn: &mut PgConnection, record: Uuid) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM artist_credit_reads WHERE record=$1")
+/// True when credits of the record were kept.
+async fn forget(conn: &mut PgConnection, record: Uuid) -> sqlx::Result<bool> {
+    let gone = sqlx::query("DELETE FROM artist_credit_reads WHERE record=$1")
         .bind(record)
         .execute(conn)
         .await?;
+    Ok(gone.rows_affected() > 0)
+}
+
+/// Where each artist of these redirects ends up, as a later one can move the
+/// record that an earlier one led to.
+fn ends(changes: &[Change]) -> BTreeMap<Uuid, Uuid> {
+    let mut ends = BTreeMap::new();
+    for event in changes.iter().filter(|event| event.action == "redirect") {
+        let Some(new) = event.target else { continue };
+        for end in ends.values_mut().filter(|end| **end == event.entity_id) {
+            *end = new;
+        }
+        ends.insert(event.entity_id, new);
+    }
+    ends
+}
+
+/// Give the kept credits of merged artists the ID that is kept, and look again
+/// at the artists concerned. Redirects of anything else name no credit.
+pub(super) async fn artists_merged(pool: &PgPool, changes: &[Change]) -> sqlx::Result<()> {
+    let (old, new): (Vec<Uuid>, Vec<Uuid>) = ends(changes).into_iter().unzip();
+    if old.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    let records: Vec<Uuid> = sqlx::query_scalar(
+        "WITH moved AS (SELECT * FROM unnest($1::uuid[],$2::uuid[]) m(old,new)),
+         changed AS (
+             UPDATE artist_credits c SET artist_record=m.new,
+                 mbid=coalesce(c.mbid,(SELECT x.mbid FROM artist_credits x
+                     WHERE x.artist_record=m.new AND x.mbid IS NOT NULL LIMIT 1))
+             FROM moved m WHERE c.artist_record=m.old
+             RETURNING c.record)
+         SELECT DISTINCT record FROM changed",
+    )
+    .bind(&old)
+    .bind(&new)
+    .fetch_all(&mut *tx)
+    .await?;
+    if records.is_empty() {
+        return Ok(());
+    }
+    // One artist is credited once on a record.
+    sqlx::query(
+        "DELETE FROM artist_credits c WHERE c.record=ANY($1) AND c.artist_record=ANY($2)
+             AND EXISTS (SELECT FROM artist_credits o WHERE o.record=c.record
+                 AND o.artist_record=c.artist_record
+                 AND (o.featured,o.position)<(c.featured,c.position))",
+    )
+    .bind(&records)
+    .bind(&new)
+    .execute(&mut *tx)
+    .await?;
+    unsettle(&mut tx, &records).await?;
+    tx.commit().await?;
+    tracing::info!(
+        records = records.len(),
+        "followed merges of credited artists"
+    );
     Ok(())
 }
 
-/// The credits of this record are not what they were: look again at the artists
-/// of the items that are matched to it.
-async fn unsettle(conn: &mut PgConnection, record: Uuid) -> sqlx::Result<()> {
+/// The credits of these records are not what they were: look again at the
+/// artists of the items that are matched to them. Only an artist with a check to
+/// take back or to move ahead is written, in the order of the IDs, as others
+/// write the same artists. Its row stays locked until the commit, so this comes
+/// last in a transaction.
+pub(super) async fn unsettle(conn: &mut PgConnection, records: &[Uuid]) -> sqlx::Result<()> {
     sqlx::query(
         "WITH artists AS (
              SELECT CASE WHEN e.kind='track' THEN album.parent_id ELSE e.parent_id END AS id
              FROM entity_metadata m
              JOIN entities e ON e.id=m.entity_id AND e.kind IN ('album','track')
              LEFT JOIN entities album ON album.id=e.parent_id AND e.kind='track'
-             WHERE m.provider_entity_key=$1
-         ), touched AS (
-             UPDATE entities SET changed_at=now() WHERE id IN (SELECT id FROM artists)
-         )
-         , queued AS (
+             WHERE m.provider_entity_key=ANY($1)
+         ), taken AS (
+             DELETE FROM background_checks
+             WHERE job=ANY($2) AND entity_id IN (SELECT id FROM artists)
+             RETURNING entity_id
+         ), queued AS (
              -- Something new is known: first in line again.
              UPDATE background_checks SET due_at='epoch'
-             WHERE job='kept_split' AND entity_id IN (SELECT id FROM artists)
+             WHERE job='kept_split' AND due_at>'epoch' AND entity_id IN (SELECT id FROM artists)
+             RETURNING entity_id
+         ), held AS (
+             SELECT id FROM entities
+             WHERE id IN (SELECT entity_id FROM taken UNION SELECT entity_id FROM queued)
+             ORDER BY id FOR NO KEY UPDATE
          )
-         DELETE FROM background_checks
-         WHERE job=ANY($2) AND entity_id IN (SELECT id FROM artists)",
+         UPDATE entities SET changed_at=now() WHERE id IN (SELECT id FROM held)",
     )
-    .bind(record)
+    .bind(records)
     .bind(Check::ALL.map(Check::job).to_vec())
     .execute(conn)
     .await?;
@@ -170,13 +239,12 @@ pub(super) async fn published(client: &Client, record: Uuid) -> Published {
 }
 
 impl Published {
-    pub(super) async fn write(&self, conn: &mut PgConnection, entity: Uuid) -> sqlx::Result<()> {
+    /// True when the record has to be [`unsettle`]d, last in the transaction.
+    pub(super) async fn write(&self, conn: &mut PgConnection, entity: Uuid) -> sqlx::Result<bool> {
         match &self.credits {
             Some(credits) => keep(conn, entity, self.record, credits).await,
-            None => {
-                unsettle(conn, self.record).await?;
-                forget(conn, self.record).await
-            }
+            // Unread credits change nothing where none were kept.
+            None => forget(conn, self.record).await,
         }
     }
 }
@@ -343,7 +411,9 @@ impl Fill {
                         .await?;
                         if let Some(entity) = entity {
                             let mut tx = pool.begin().await?;
-                            keep(&mut tx, entity, record, &credits).await?;
+                            if keep(&mut tx, entity, record, &credits).await? {
+                                unsettle(&mut tx, &[record]).await?;
+                            }
                             tx.commit().await?;
                         }
                         self.credits.insert(record, credits);
@@ -678,4 +748,23 @@ async fn whole(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_redirect_takes_the_earlier_ones_along() {
+        let change = |old: u128, new: u128| {
+            serde_json::from_value::<Change>(serde_json::json!({
+                "seq": 1, "entity_id": Uuid::from_u128(old), "action": "redirect",
+                "target": Uuid::from_u128(new), "revision": 0, "language": "en",
+            }))
+            .unwrap()
+        };
+        let ends = ends(&[change(1, 2), change(3, 4), change(2, 5)]);
+        let at = |id: u128| ends[&Uuid::from_u128(id)].as_u128();
+        assert_eq!((at(1), at(2), at(3)), (5, 5, 4));
+    }
 }

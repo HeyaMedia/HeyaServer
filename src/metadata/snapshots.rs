@@ -1346,9 +1346,10 @@ async fn publish(
         unmark(&mut tx, job.id).await?;
     }
     writer::apply(&mut tx, job.id, record, artwork, &links).await?;
-    if let Some(credited) = &credited {
-        credited.write(&mut tx, job.id).await?;
-    }
+    let credits_changed = match &credited {
+        Some(credited) => credited.write(&mut tx, job.id).await?,
+        None => false,
+    };
     credits::apply(&mut tx, job.id, record, &display).await?;
     collections::apply(&mut tx, job.id, &display, &record.language).await?;
     sqlx::query("UPDATE entity_metadata SET provider_entity_key=$2,document_key=$3,
@@ -1371,6 +1372,10 @@ async fn publish(
         .await?;
     }
     hierarchy::apply(&mut tx, children).await?;
+    // Last, as it holds the rows of the artists until the commit.
+    if credits_changed {
+        super::wrong_artists::unsettle(&mut tx, &[record.id]).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

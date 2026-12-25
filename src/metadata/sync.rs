@@ -188,6 +188,7 @@ async fn changes(
         // In short transactions of their own: a page that is read again after a
         // failure finds them done.
         person_join::redirected(pool, &page.changes).await?;
+        wrong_artists::artists_merged(pool, &page.changes).await?;
         let mut tx = pool.begin().await?;
         count += snapshots::change(&mut tx, &page.changes).await?;
         feed.advance(&mut tx, page.stream_id, page.next, page.head)
