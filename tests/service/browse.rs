@@ -661,8 +661,37 @@ async fn the_picks_of_the_day_follow_the_taste_of_today() {
     .execute(&db)
     .await
     .unwrap();
+    // The other account has played the old ones alone, and lately.
+    let other = service.account("other", "Music").await;
+    sqlx::query(
+        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,last_played_at,
+             finished)
+         SELECT a.id,e.id,'ms',5,now()-interval '2 days',true
+         FROM accounts a,entities e
+         WHERE a.username='other' AND e.kind='track' AND e.entity_key LIKE 'Old%'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     let server = service.start("serve").await;
     let api = Api::login(&service, &server, &viewer).await;
+    let others = Api::login(&service, &server, &other).await;
+    // One request reads the albums of its account, and the next one its own.
+    for _ in 0..2 {
+        for (api, time) in [(&api, "New "), (&others, "Old ")] {
+            let music = page(api, "?view=music").await;
+            let artists: Vec<Uuid> =
+                serde_json::from_value(music["shelves"]["sidebar_artists"].clone()).unwrap();
+            let names: Vec<String> =
+                sqlx::query_scalar("SELECT title FROM entities WHERE id=ANY($1)")
+                    .bind(&artists)
+                    .fetch_all(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(names.len(), 4, "{names:?}");
+            assert!(names.iter().all(|name| name.starts_with(time)), "{names:?}");
+        }
+    }
     let home = page(&api, "").await;
     let titles: Vec<&str> = rows(&home["home"]["sections"])
         .iter()

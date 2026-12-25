@@ -1,6 +1,6 @@
 //! Music and reading screens select bounded rows independently of Home.
 use super::*;
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 mod picks;
 
@@ -54,25 +54,77 @@ pub(super) enum MusicAlbumShelf {
 /// A shelf from listening history stays off the page below this many albums.
 pub(super) const HISTORY_MIN: i64 = 4;
 
+/// One album of the account's history, as the libraries now show it.
+#[derive(Clone, sqlx::FromRow)]
+pub(super) struct Heard {
+    album: Uuid,
+    artist: Option<Uuid>,
+    /// The album's artist is there to show.
+    with_artist: bool,
+    /// And counts in the artist rows: an artist of the album's own library.
+    in_artists: bool,
+    plays: i64,
+    taste: f64,
+    last: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What the account played in these libraries, read once for a request: a long
+/// history has thousands of albums, and every shelf of it needs the same ones.
+async fn listened<'a>(
+    pool: &PgPool,
+    user: Uuid,
+    libs: &[Uuid],
+    copies: &'a copies::Copies,
+) -> sqlx::Result<Cow<'a, [Heard]>> {
+    let read = async || {
+        fold_plays(pool, user).await?;
+        sqlx::query_as::<_, Heard>(
+            "SELECT album.id AS album,album.parent_id AS artist,artist.id IS NOT NULL AS with_artist,
+                coalesce(album.kind='album' AND artist.kind='artist'
+                    AND artist.library_id=album.library_id,false) AS in_artists,
+                h.plays,h.taste,h.last_played_at AS last
+             FROM account_album_plays h
+             JOIN entities album ON album.id=h.album_id AND album.available
+                 AND album.library_id=ANY($2)
+             LEFT JOIN entities artist ON artist.id=album.parent_id AND artist.available
+             WHERE h.account_id=$1",
+        )
+        .bind(user)
+        .bind(libs)
+        .fetch_all(pool)
+        .await
+    };
+    let (of, rows) = copies
+        .listened
+        .get_or_try_init(async || Ok::<_, sqlx::Error>((libs.to_vec(), read().await?)))
+        .await?;
+    Ok(if of == libs {
+        Cow::Borrowed(rows)
+    } else {
+        Cow::Owned(read().await?)
+    })
+}
+
 /// The artists beside the page: the last played ones, then the newest.
 async fn sidebar_artists(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
+    copies: &copies::Copies,
     recent: &[Uuid],
 ) -> sqlx::Result<Vec<Uuid>> {
-    fold_plays(pool, user).await?;
-    sqlx::query_scalar(
-                "SELECT id FROM (
-                    SELECT a.id,0 AS priority,max(h.last_played_at) AS played,NULL::bigint AS n
-                    FROM account_album_plays h
-                    JOIN entities b ON b.id=h.album_id AND b.available
-                    JOIN entities a ON a.id=b.parent_id AND a.available
-                    WHERE h.account_id=$1 AND h.last_played_at IS NOT NULL
-                      AND b.library_id=ANY($2) GROUP BY a.id
-                    UNION ALL SELECT id,1,NULL,n FROM unnest($3::uuid[]) WITH ORDINALITY AS r(id,n)
-                 ) candidates GROUP BY id ORDER BY min(priority),max(played) DESC NULLS LAST,min(n),id LIMIT 4",
-            ).bind(user).bind(libs).bind(recent).fetch_all(pool).await
+    let mut played = HashMap::new();
+    for heard in listened(pool, user, libs, copies).await?.iter() {
+        if let (Some(artist), Some(last), true) = (heard.artist, heard.last, heard.with_artist) {
+            let latest = played.entry(artist).or_insert(last);
+            *latest = last.max(*latest);
+        }
+    }
+    let mut artists: Vec<_> = played.iter().map(|(id, last)| (*id, *last)).collect();
+    artists.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let newest = recent.iter().filter(|id| !played.contains_key(id));
+    let artists = artists.iter().map(|(id, _)| *id).chain(newest.copied());
+    Ok(artists.take(4).collect())
 }
 
 /// Sums the albums whose plays changed since the last read of an account. Every
@@ -164,11 +216,12 @@ impl MusicAlbumShelf {
         pool: &PgPool,
         user: Uuid,
         libs: &[Uuid],
+        copies: &copies::Copies,
     ) -> sqlx::Result<Option<picks::Pick>> {
         match self {
             Self::MostPlayed => picks::most_played(pool, user, libs).await,
-            Self::MoreBy => picks::more_by(pool, user, libs).await,
-            Self::MoreInGenre => picks::more_in_genre(pool, user, libs).await,
+            Self::MoreBy => picks::more_by(pool, user, libs, copies).await,
+            Self::MoreInGenre => picks::more_in_genre(pool, user, libs, copies).await,
             Self::MoreFromLabel => picks::more_from_label(pool, user, libs).await,
             _ => Ok(None),
         }
@@ -186,7 +239,7 @@ impl MusicAlbumShelf {
     ) -> sqlx::Result<Option<(Cow<'static, str>, Vec<Uuid>, i64)>> {
         let (title, ids, total) = match self {
             Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => {
-                let Some(mut pick) = self.pick(pool, user, libs).await? else {
+                let Some(mut pick) = self.pick(pool, user, libs, copies).await? else {
                     return Ok(None);
                 };
                 let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
@@ -251,25 +304,19 @@ impl MusicAlbumShelf {
         let mut ids: Vec<Uuid> = match self {
             Self::LatestReleases | Self::RecentlyAdded => Vec::new(),
             Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => self
-                .pick(pool, user, libs)
+                .pick(pool, user, libs, copies)
                 .await?
                 .map(|pick| pick.ids)
                 .unwrap_or_default(),
             Self::RecentlyPlayed => {
-                fold_plays(pool, user).await?;
-                sqlx::query_scalar(
-                    "WITH albums AS (
-                    SELECT album.id,h.last_played_at AS played FROM account_album_plays h
-                    JOIN entities album ON album.id=h.album_id AND album.available
-                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
-                    WHERE h.account_id=$1 AND h.last_played_at IS NOT NULL
-                      AND album.library_id=ANY($2)
-                 ) SELECT id FROM albums ORDER BY played DESC,id",
-                )
-                .bind(user)
-                .bind(libs)
-                .fetch_all(pool)
-                .await?
+                let heard = listened(pool, user, libs, copies).await?;
+                let mut albums: Vec<_> = heard
+                    .iter()
+                    .filter(|heard| heard.with_artist)
+                    .filter_map(|heard| Some((heard.last?, heard.album)))
+                    .collect();
+                albums.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                albums.into_iter().map(|(_, album)| album).collect()
             }
             // Albums played on today's date in an earlier year. While there are
             // too few, the same day of earlier months joins them. Dates are UTC.
@@ -307,26 +354,24 @@ impl MusicAlbumShelf {
             // Three or more track plays, none of them in the last 30 days.
             Self::NotLately => {
                 let (hidden, shown) = copies.pairs();
-                fold_plays(pool, user).await?;
-                sqlx::query_scalar(
-                    "WITH albums AS (
-                    SELECT coalesce(copy.shown,album.id) AS id,sum(h.plays) AS n,
-                        max(h.last_played_at) AS last
-                    FROM account_album_plays h
-                    JOIN entities album ON album.id=h.album_id AND album.available
-                    JOIN entities artist ON artist.id=album.parent_id AND artist.available
-                    LEFT JOIN unnest($3::uuid[],$4::uuid[]) AS copy(id,shown) ON copy.id=album.id
-                    WHERE h.account_id=$1 AND album.library_id=ANY($2)
-                    GROUP BY 1
-                    HAVING sum(h.plays)>=3 AND max(h.last_played_at)<now()-interval '30 days'
-                 ) SELECT id FROM albums ORDER BY n DESC,last DESC,id",
-                )
-                .bind(user)
-                .bind(libs)
-                .bind(hidden)
-                .bind(shown)
-                .fetch_all(pool)
-                .await?
+                let shown: HashMap<Uuid, Uuid> = hidden.into_iter().zip(shown).collect();
+                let mut albums = HashMap::new();
+                for heard in listened(pool, user, libs, copies).await?.iter() {
+                    if heard.with_artist {
+                        let id = shown.get(&heard.album).copied().unwrap_or(heard.album);
+                        let sum = albums.entry(id).or_insert((0, None));
+                        sum.0 += heard.plays;
+                        sum.1 = sum.1.max(heard.last);
+                    }
+                }
+                let before = chrono::Utc::now() - chrono::Duration::days(30);
+                let mut albums: Vec<_> = albums
+                    .into_iter()
+                    .filter_map(|(id, (plays, last))| Some((plays, last?, id)))
+                    .filter(|(plays, last, _)| *plays >= 3 && *last < before)
+                    .collect();
+                albums.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+                albums.into_iter().map(|(_, _, id)| id).collect()
             }
         };
         // Suggestions leave out what the account turned down. The plain lists
@@ -352,20 +397,15 @@ async fn played_artists(
     offset: i64,
     limit: i64,
 ) -> sqlx::Result<(Vec<Uuid>, i64)> {
-    fold_plays(pool, user).await?;
-    let ids = sqlx::query_scalar(
-        "SELECT artist.id FROM account_album_plays h
-         JOIN entities album ON album.id=h.album_id AND album.available AND album.kind='album'
-         JOIN entities artist ON artist.id=album.parent_id AND artist.available
-             AND artist.kind='artist' AND artist.library_id=album.library_id
-         WHERE h.account_id=$1 AND artist.library_id=ANY($2)
-         GROUP BY artist.id HAVING sum(h.plays)>0
-         ORDER BY sum(h.plays) DESC,artist.id DESC",
-    )
-    .bind(user)
-    .bind(libs)
-    .fetch_all(pool)
-    .await?;
+    let mut plays = HashMap::new();
+    for heard in listened(pool, user, libs, copies).await?.iter() {
+        if let (Some(artist), true) = (heard.artist, heard.in_artists) {
+            *plays.entry(artist).or_insert(0) += heard.plays;
+        }
+    }
+    let mut artists: Vec<_> = plays.into_iter().filter(|(_, n)| *n > 0).collect();
+    artists.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    let ids = artists.into_iter().map(|(id, _)| id).collect();
     Ok(copies.page(ids, offset, limit))
 }
 
@@ -513,7 +553,7 @@ impl Page {
                 top_genre(pool, libs, f.copies.hidden()),
             )?;
             genre = top;
-            let sidebar = sidebar_artists(pool, user, libs, &recent).await?;
+            let sidebar = sidebar_artists(pool, user, libs, &f.copies, &recent).await?;
             self.put("sidebar_artists", sidebar);
             let row = self
                 .music_artists(pool, user, libs, f, artists, recent)
@@ -605,7 +645,7 @@ impl Page {
                 let recent =
                     super::home::newest_artists(pool, libs, f.copies.hidden(), MUSIC_PREVIEW)
                         .await?;
-                let sidebar = sidebar_artists(pool, user, libs, &recent).await?;
+                let sidebar = sidebar_artists(pool, user, libs, &f.copies, &recent).await?;
                 self.put("sidebar_artists", sidebar);
                 recent
             };

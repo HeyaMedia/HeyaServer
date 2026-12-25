@@ -3,6 +3,7 @@
 use super::*;
 use std::{
     borrow::Cow,
+    collections::HashMap,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -65,14 +66,18 @@ pub(super) async fn more_by(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
+    copies: &copies::Copies,
 ) -> sqlx::Result<Option<Pick>> {
-    fold_plays(pool, user).await?;
+    let mut taste = HashMap::new();
+    for heard in listened(pool, user, libs, copies).await?.iter() {
+        if let (Some(artist), true) = (heard.artist, heard.plays > 0) {
+            *taste.entry(artist).or_insert(0.0) += heard.taste;
+        }
+    }
+    let (artists, taste): (Vec<Uuid>, Vec<f64>) = taste.into_iter().unzip();
     let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
         "WITH played AS (
-            SELECT album.parent_id AS id,sum(h.taste) AS n FROM account_album_plays h
-            JOIN entities album ON album.id=h.album_id AND album.available
-            WHERE h.account_id=$1 AND h.plays>0 AND album.library_id=ANY($2)
-            GROUP BY album.parent_id
+            SELECT * FROM unnest($1::uuid[],$6::float8[]) AS p(id,n)
          ), top AS (
             SELECT artist.id,artist.display_title AS name FROM played
             JOIN entities artist ON artist.id=played.id AND artist.available AND artist.kind='artist'
@@ -88,11 +93,12 @@ pub(super) async fn more_by(
               ORDER BY a.release_date DESC NULLS LAST,a.year DESC NULLS LAST,a.id LIMIT $5)
            FROM chosen",
     )
-    .bind(user)
+    .bind(artists)
     .bind(libs)
     .bind(today() as i64)
     .bind(HISTORY_MIN)
     .bind(MOST)
+    .bind(taste)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(name, ids)| Pick {
@@ -112,24 +118,30 @@ pub(super) async fn more_in_genre(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
+    copies: &copies::Copies,
 ) -> sqlx::Result<Option<Pick>> {
-    fold_plays(pool, user).await?;
+    let heard = listened(pool, user, libs, copies).await?;
+    let played = heard.iter().filter(|heard| heard.plays > 0);
+    let albums: Vec<Uuid> = played.clone().map(|heard| heard.album).collect();
+    let artists: Vec<Option<Uuid>> = played.clone().map(|heard| heard.artist).collect();
+    let taste: Vec<f64> = played.map(|heard| heard.taste).collect();
     let mut genres: Vec<String> = sqlx::query_scalar(
         "WITH played AS (
-            SELECT album.id,album.parent_id AS artist,h.taste AS n FROM account_album_plays h
-            JOIN entities album ON album.id=h.album_id AND album.available
-            WHERE h.account_id=$1 AND h.plays>0 AND album.library_id=ANY($2)
+            SELECT * FROM unnest($1::uuid[],$2::uuid[],$3::float8[]) AS p(id,artist,n)
          ), top AS (
             SELECT g.value FROM played
+            -- The length lets the small index of genres answer alone.
             JOIN entities_details g ON g.entity_id IN (played.id,played.artist) AND g.key='genre'
+                AND octet_length(g.value)<=2500
             -- Listeners also file years and decades as genres.
             WHERE g.value !~ '^[0-9]+s?$'
               AND g.value NOT IN ('unknown','misc','miscellaneous','other','seen live')
             GROUP BY g.value ORDER BY sum(played.n) DESC,g.value LIMIT 5
-         ) SELECT value FROM top ORDER BY hashtextextended(value,$3)",
+         ) SELECT value FROM top ORDER BY hashtextextended(value,$4)",
     )
-    .bind(user)
-    .bind(libs)
+    .bind(albums)
+    .bind(artists)
+    .bind(taste)
     .bind(today() as i64)
     .fetch_all(pool)
     .await?;

@@ -11,6 +11,9 @@ pub(super) struct Copies {
     hidden: Vec<Uuid>,
     /// The age limit of the account that the lists are for.
     age: crate::rights::Age,
+    /// The albums that the account played, once a shelf has asked, and the
+    /// libraries they were read for. It lives as long as the request.
+    pub(super) listened: std::sync::Arc<tokio::sync::OnceCell<(Vec<Uuid>, Vec<media::Heard>)>>,
 }
 
 impl Copies {
