@@ -1,6 +1,6 @@
 # Jellyfin apps
 
-Apps made for Jellyfin can show and play the films and series in Heya.
+Apps made for Jellyfin can show and play the films, series and music in Heya.
 This is not ready. Heya does not let an administrator turn it on yet.
 
 ## What works
@@ -11,6 +11,7 @@ This is not ready. Heya does not let an administrator turn it on yet.
 - A stream that Heya converts while you watch, when the app cannot play the file or you choose a lower quality
 - Another audio track, and subtitles in the file and beside it
 - Mark as watched and as a favorite
+- Music: artists, albums, songs, genres, playlists, lyrics and mixes. A favorite song gets a thumb up
 
 The app follows the rights of the account: its libraries, its age limit, its quality, its streams at once and downloads.
 An account that may not convert video gets only the files that the app can play.
@@ -29,7 +30,7 @@ Heya converts nothing in advance. It works only while the app reads the stream.
 ## What does not work
 
 A film that lies in several files does not play to its end in these apps.
-Music, live TV, and watching together are missing.
+Live TV and watching together are missing.
 
 ## Apps that were tried
 
@@ -37,6 +38,10 @@ Music, live TV, and watching together are missing.
 | --- | --- |
 | [jftui](https://github.com/Aanok/jftui) 0.7.7, for a terminal | Films and series: signing in, browsing, search, playing, seeking, a subtitle file, resuming, marks and the next episode work |
 | [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) 12.4, in Chrome | Films and shows work: signing in, the home page, search, watched marks, favorites, playing a file as it is and a converted one, seeking, resuming, the next episode, another audio track, both kinds of subtitle and a lower quality. Three people with different rights played at once. Pictures show, and music does not appear |
+| [Feishin](https://github.com/jeffvli/feishin) 1.17.0, its web version | Music works: signing in, browsing, search, playing, seeking, the next song, lyrics, favorites and playlists. Some covers are missing. Its desktop version was not tried |
+
+Feishin plays songs through the address for downloads. So the account needs the right to download.
+The browser stops web apps that run on another address, such as Feishin's web version. Apps for a computer or a phone are not affected.
 
 After a change from a text subtitle to a picture subtitle, Jellyfin Web can show the old line once more.
 No app for a phone or a television was tried yet.
