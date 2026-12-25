@@ -31,6 +31,12 @@ pub struct Image {
     /// Fanart.tv upvotes. A missing count is distinct from a reported zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub likes: Option<u32>,
+    /// How many TMDB users voted for the picture, when any did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub votes: Option<u32>,
+    /// Their average out of ten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
