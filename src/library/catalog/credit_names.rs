@@ -294,6 +294,15 @@ pub(crate) fn people(entry: &str, known: &Known, ask: &mut Vec<String>) -> Optio
     if !(2..=MOST_PARTS).contains(&texts.len()) {
         return None;
     }
+    // A list of one name, such as "X;X", is that name, known or not.
+    if between
+        .iter()
+        .all(|sign| !joins_one(&sign.trim().to_lowercase()))
+        && texts.iter().all(|text| fold(text) == fold(texts[0]))
+        && !fold(texts[0]).is_empty()
+    {
+        return Some(vec![texts[0].trim().to_owned()]);
+    }
     // The longest run that is a known name stays one.
     let mut pieces: Vec<Piece> = Vec::new();
     let mut i = 0;
@@ -923,6 +932,22 @@ mod tests {
             "Don Schlitz, Nobody Known",
             "AC/DC",
         ] {
+            assert_eq!(split(entry), None, "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_one_name_is_that_name() {
+        for entry in [
+            "Nobody;Nobody",
+            "Nobody; nobody",
+            "Nobody, Nobody",
+            "Nobody/Nobody/Nobody",
+        ] {
+            assert_eq!(split(entry).unwrap(), ["Nobody"], "{entry}");
+        }
+        // Different names follow the rules as before, and so do duos.
+        for entry in ["Nobody;Nobody Else", "Nobody & Nobody", "Nobody;"] {
             assert_eq!(split(entry), None, "{entry}");
         }
     }
