@@ -25,6 +25,7 @@ use super::support::{Postgres, Service};
 const BOUND: Uuid = Uuid::from_u128(0x3b1c9f42_7a15_4c8e_9d21_5f6a8b2e41a1);
 const OTHER: Uuid = Uuid::from_u128(0x8e42d7a9_1c36_4b5f_a274_c9031d6f52b2);
 const ALBUM: Uuid = Uuid::from_u128(0x5a9f13c8_6d27_4e90_8b45_2e7c4a10d3c3);
+const OWN: Uuid = Uuid::from_u128(0x6c1e8a52_4b9d_4f37_a1c6_8d20e5b7f914);
 
 async fn record(Segment(id): Segment<Uuid>) -> Response {
     if id != BOUND && id != OTHER {
@@ -213,4 +214,43 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
     .unwrap();
     let log = sync().await;
     assert_eq!(state(&db).await, (Some(BOUND.to_string()), vec![]), "{log}");
+
+    // The album that was taken back is all of the entry, so nothing waits.
+    let in_line = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM background_checks WHERE job='kept_split'")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(in_line().await, 0, "{log}");
+
+    // With an album of its own beside that one, a check settles the entry and
+    // the next round finds it as it was.
+    let own = root.path().join("Same Name/2021 - Own Album");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("01 - Own Song.flac"), "own song").unwrap();
+    service.cli(&["library", "scan", "music"]).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state,language,refreshed_at)
+             SELECT id,'{OWN}','ready','en-US',now() FROM entities
+             WHERE kind='album' AND title LIKE '%Own Album%'
+             ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
+                 match_state='ready',refreshed_at=now();
+         INSERT INTO artist_credit_reads SELECT '{OWN}',id FROM entities
+             WHERE kind='album' AND title LIKE '%Own Album%';
+         INSERT INTO artist_credits(record,position,artist_record,name,mbid,featured)
+             VALUES('{OWN}',0,'{BOUND}','Same Name','{BOUND}',false);"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+    service.cli_log(&["metadata", "sync"]).await;
+    let log = service.cli_log(&["metadata", "sync"]).await;
+    assert_eq!(in_line().await, 0, "{log}");
+    let settled: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM background_checks WHERE job='artist_albums:1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(settled, 1, "{log}");
 }

@@ -1015,6 +1015,14 @@ async fn albums(
         .await?;
     let rows = matched(pool, scope.only.as_deref()).await?;
     let held = state.albums.update(scope, rows, |album| album.artist);
+    // An album whose move was taken back is no part of what the check reads.
+    // Left out before the stamps: an entry with nothing else is not in line,
+    // and the others are compared with what they were settled as.
+    let taken_back = taken_back(pool).await?;
+    let held: Vec<Held> = held
+        .into_iter()
+        .filter(|album| !taken_back.contains(&(album.album, album.record.to_string())))
+        .collect();
     let changed: HashSet<Uuid> = held
         .chunk_by(|a, b| a.artist == b.artist)
         .filter(|entry| !state.is_settled(Check::Albums, entry[0].artist, entry_stamp(entry)))
@@ -1038,17 +1046,9 @@ async fn albums(
             state.next = Some(Instant::now() + SOON);
         }
     }
-    let taken_back: HashSet<(Uuid, String)> =
-        sqlx::query_as("SELECT entity_id,state FROM background_checks WHERE job=$1")
-            .bind(UNDO)
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect();
     let held: Vec<Held> = held
         .into_iter()
         .filter(|album| changed.contains(&album.artist) && !waiting.contains(&album.library))
-        .filter(|album| !taken_back.contains(&(album.album, album.record.to_string())))
         .collect();
     let records: Vec<Uuid> = held.iter().map(|album| album.record).collect();
     if !state.read_credits(pool, client, &records, until).await? {
@@ -1263,7 +1263,12 @@ async fn albums(
             continue;
         }
         let current = matched(pool, Some(&[artist.artist])).await?;
-        if entry_stamp(&current) != seen {
+        let read: Vec<Held> = current
+            .iter()
+            .filter(|album| !taken_back.contains(&(album.album, album.record.to_string())))
+            .cloned()
+            .collect();
+        if entry_stamp(&read) != seen {
             state.albums.replace(artist.artist, current);
             continue;
         }
@@ -1333,6 +1338,16 @@ const UNDO: &str = "namesake_undo:1";
 /// On the albums of an entry that moved whole: the record and the MusicBrainz ID
 /// that the entry had.
 const FROM: &str = "namesake_from";
+
+/// The albums that no check moves again, each with the record that it keeps.
+async fn taken_back(pool: &PgPool) -> sqlx::Result<HashSet<(Uuid, String)>> {
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT entity_id,state FROM background_checks WHERE job=$1")
+            .bind(UNDO)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
 
 /// Name the artist that moved albums belong to.
 async fn mark(pool: &PgPool, albums: &[Uuid], to: Uuid, from: Option<&str>) -> sqlx::Result<()> {
