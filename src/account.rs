@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::db::By;
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Create an account with no library access. Read the password without echo.
@@ -53,6 +55,10 @@ pub fn hash(password: &str) -> Result<String> {
 }
 
 const MAX_PASSWORD_BYTES: usize = 1024;
+
+/// What [`valid_username`] asks for, for those who type a name.
+pub const USERNAME_RULE: &str =
+    "A name has 1 to 100 characters, no spaces at the ends and no control characters.";
 
 /// The rule for the name of a new account.
 pub fn valid_username(name: &str) -> bool {
@@ -135,6 +141,17 @@ pub(crate) async fn revoke<'e>(db: impl sqlx::PgExecutor<'e>, target: Revoke) ->
     .await
 }
 
+/// List what a command did to an account. The activity list shows the
+/// account's name and that the command line did it.
+async fn record(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    action: &'static str,
+    account: Uuid,
+) -> sqlx::Result<()> {
+    crate::db::audit_by(conn, By::CommandLine(name), action, "user", account).await
+}
+
 pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
     let mut tx = pool.begin().await?;
     match action {
@@ -164,22 +181,22 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             admin,
             password_stdin,
         } => {
-            ensure!(
-                !name.trim().is_empty() && name.trim() == name,
-                "invalid user name"
-            );
-            sqlx::query("INSERT INTO accounts(username,password_hash,is_admin) VALUES ($1,$2,$3)")
-                .bind(name)
-                .bind(read_hash(password_stdin)?)
-                .bind(admin)
-                .execute(&mut *tx)
-                .await?;
+            ensure!(valid_username(&name), USERNAME_RULE);
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(username,password_hash,is_admin) VALUES ($1,$2,$3) RETURNING id",
+            )
+            .bind(&name)
+            .bind(read_hash(password_stdin)?)
+            .bind(admin)
+            .fetch_one(&mut *tx)
+            .await?;
+            record(&mut tx, &name, "user.created", id).await?;
         }
         Command::Promote { name, clear_limits } => {
             let user: Uuid = sqlx::query_scalar(
                 "SELECT id FROM accounts WHERE username=$1 AND NOT disabled FOR UPDATE",
             )
-            .bind(name)
+            .bind(&name)
             .fetch_optional(&mut *tx)
             .await?
             .context("unknown or disabled account")?;
@@ -189,12 +206,14 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                     "the account has limits, which an administrator cannot have; add --clear-limits to lift them"
                 );
                 crate::rights::clear_limits(&mut tx, user).await?;
+                record(&mut tx, &name, "user.limits", user).await?;
             }
             sqlx::query("UPDATE accounts SET is_admin=true WHERE id=$1")
                 .bind(user)
                 .execute(&mut *tx)
                 .await?;
             revoke(&mut *tx, Revoke::All(user)).await?;
+            record(&mut tx, &name, "user.role", user).await?;
         }
         Command::Password {
             name,
@@ -203,12 +222,13 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             let id: Uuid = sqlx::query_scalar(
                 "UPDATE accounts SET password_hash=$2 WHERE username=$1 RETURNING id",
             )
-            .bind(name)
+            .bind(&name)
             .bind(read_hash(password_stdin)?)
             .fetch_optional(&mut *tx)
             .await?
             .context("unknown user")?;
             revoke(&mut *tx, Revoke::All(id)).await?;
+            record(&mut tx, &name, "user.password", id).await?;
         }
         Command::Enable { ref name } | Command::Disable { ref name } => {
             let enabled = matches!(action, Command::Enable { .. });
@@ -235,6 +255,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
             if !enabled {
                 revoke(&mut *tx, Revoke::All(id)).await?;
             }
+            record(&mut tx, name, "user.status", id).await?;
         }
         Command::Grant {
             ref name,
@@ -279,6 +300,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                 .execute(&mut *tx)
                 .await?;
             }
+            record(&mut tx, name, "user.grants", user).await?;
         }
     }
     tx.commit().await?;

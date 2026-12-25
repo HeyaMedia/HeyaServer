@@ -85,10 +85,7 @@ pub async fn setup(pool: &PgPool) -> Result<()> {
     let mut name = String::new();
     io::stdin().read_line(&mut name)?;
     let name = name.trim();
-    ensure!(
-        !name.is_empty() && !name.contains(char::is_control),
-        "invalid name"
-    );
+    ensure!(account::valid_username(name), account::USERNAME_RULE);
     let password = rpassword::prompt_password("New password (at most 1024 UTF-8 bytes): ")?;
     account::validate_new_password(&password)?;
     ensure!(
@@ -101,18 +98,23 @@ pub async fn setup(pool: &PgPool) -> Result<()> {
     sqlx::query("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    let inserted = sqlx::query(
+    let id: Option<uuid::Uuid> = sqlx::query_scalar(
         "INSERT INTO accounts(username,password_hash,is_admin)
-         SELECT $1,$2,true WHERE NOT EXISTS (SELECT FROM accounts)",
+         SELECT $1,$2,true WHERE NOT EXISTS (SELECT FROM accounts) RETURNING id",
     )
     .bind(name)
     .bind(hash)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    ensure!(
-        inserted.rows_affected() == 1,
-        "another operator created an account"
-    );
+    let id = id.context("another operator created an account")?;
+    db::audit_by(
+        &mut tx,
+        db::By::CommandLine(name),
+        "account.first_administrator",
+        "account",
+        id,
+    )
+    .await?;
     tx.commit().await?;
     println!("Administrator created. Run `heya serve --worker --cron` and sign in locally.");
     println!(

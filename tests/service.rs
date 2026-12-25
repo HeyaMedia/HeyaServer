@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "service/accounts.rs"]
+mod accounts;
 #[path = "service/acoustic.rs"]
 mod acoustic;
 #[path = "service/admin.rs"]

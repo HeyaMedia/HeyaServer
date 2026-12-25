@@ -196,6 +196,12 @@ impl Attempt {
         state.seen.accepted += 1;
     }
 
+    /// The right password outside a sign-in: the failures of the account stop
+    /// counting, as after one.
+    pub fn forget_failures(&self) {
+        state().failures.remove(&self.keys[1]);
+    }
+
     pub fn refused(&self, limited: bool) {
         let mut state = state();
         if limited {

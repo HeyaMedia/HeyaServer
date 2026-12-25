@@ -118,34 +118,40 @@ impl Service {
     }
 
     pub async fn create_account(&self, username: &str, admin: bool) -> Value {
+        let password = Uuid::new_v4().simple().to_string();
+        let mut args = vec!["user", "add", username, "--password-stdin"];
+        if admin {
+            args.push("--admin");
+        }
+        self.cli_input(&args, &password).await;
+        serde_json::json!({"username": username, "password": password})
+    }
+
+    /// Run a command that reads one line, such as a password.
+    pub async fn cli_input(&self, args: &[&str], line: &str) {
         use tokio::io::AsyncWriteExt;
 
-        let password = Uuid::new_v4().simple().to_string();
         let data = tempfile::tempdir().unwrap();
         let mut command = tokio::process::Command::from(self.command(data.path()));
         command
-            .args(["user", "add", username, "--password-stdin"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if admin {
-            command.arg("--admin");
-        }
-        let mut child = command.spawn().expect("start user add");
+        let mut child = command.spawn().expect("start the command");
         let output = timeout(WAIT, async {
             let mut input = child.stdin.take().unwrap();
             input
-                .write_all(format!("{password}\n").as_bytes())
+                .write_all(format!("{line}\n").as_bytes())
                 .await
                 .unwrap();
             drop(input);
             child.wait_with_output().await.unwrap()
         })
         .await
-        .expect("user add timed out");
-        stdout(output, "create fixture account", true);
-        serde_json::json!({"username": username, "password": password})
+        .expect("the command timed out");
+        stdout(output, "run a command with input", true);
     }
 
     /// Scan until `count` files that are gone are held, then confirm them as

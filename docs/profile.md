@@ -25,6 +25,7 @@ Send the session token in the `Authorization: Bearer` header. The server selects
 
 `PUT /v1/account/password` accepts `current_password`, `password`, and optional `revoke_api_tokens`.
 It ends your other sign-ins. Set `revoke_api_tokens` to `true` to revoke your API tokens too. The default is `false`.
+A wrong `current_password` returns HTTP 403 `wrong_password` and counts like a wrong sign-in. After too many, the request returns HTTP 429 `too_many_attempts`, and so does a sign-in to the account. Your sessions stay signed in. The right password clears the count.
 
 ### API tokens
 

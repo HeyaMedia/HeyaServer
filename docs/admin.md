@@ -12,6 +12,7 @@ make cli ARGS='user add owner --admin'
 ```
 
 The password prompt hides input.
+A name has 1 to 100 characters, no spaces at the ends and no control characters. The audit list shows account commands as done at the command line.
 To promote an existing account, run `make cli ARGS='user promote NAME'`.
 Promotion revokes previous sessions.
 An administrator needs a separate library grant for media playback.

@@ -218,7 +218,7 @@ pub fn routes() -> ApiRouter<PgPool> {
             use super::admin::errors;
             let op=errors::<400>(protected(op),&["invalid_input"]);
             let op=errors::<403>(op,&["sign_in_required","wrong_password"]);
-            let op=errors::<429>(op,&["busy"]);
+            let op=errors::<429>(op,&["busy","too_many_attempts"]);
             errors::<503>(op,&["service_unavailable"]).id("changeOwnPassword").tag("Sessions")
                 .summary("Change your own password and end your other sign-ins").response::<204,()>()
         }))
@@ -340,8 +340,9 @@ pub(super) async fn sign_in(
     app: Option<account::App>,
 ) -> Result<String, ApiError> {
     let attempt = Attempt::new(peer, &username, client_name.as_deref());
-    // No account has such a name, and PostgreSQL refuses to look for some.
-    let impossible = username.chars().any(char::is_control);
+    // PostgreSQL refuses to look for such a name. Other control characters are
+    // refused for new accounts only: an older one may have them.
+    let impossible = username.contains('\0');
     let mut limited = attempt.wait().is_some();
     let mut slot = None;
     if !limited {
@@ -446,11 +447,29 @@ struct PasswordChange {
 
 async fn change_password(
     SignedIn(session): SignedIn,
+    peer: Peer,
     State(pool): State<PgPool>,
     Json(input): Json<PasswordChange>,
 ) -> Result<StatusCode, ApiError> {
     account::validate_new_password(&input.password).map_err(|_| invalid())?;
-    let _slot = password_slot()?;
+    // A wrong current password counts like a wrong sign-in: a stolen session
+    // must not be a way around the limit.
+    let attempt = Attempt::new(&peer, &session.username, None);
+    let mut limited = attempt.wait().is_some();
+    let mut slot = None;
+    if !limited {
+        slot = Some(password_slot()?);
+        // Others can have failed before this one got its place.
+        limited = attempt.wait().is_some();
+    }
+    if limited {
+        attempt.refused(true);
+        attempt.note(Some(session.username), true);
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+        ));
+    }
     let changed = account::change_password(
         &pool,
         session.user,
@@ -463,8 +482,13 @@ async fn change_password(
     .map_err(ApiError::unavailable)?;
     // Not 401: the session itself is still valid.
     if !changed {
+        // Counted before the place is free, so that the next one sees it.
+        attempt.refused(false);
+        drop(slot);
+        attempt.note(Some(session.username), false);
         return Err(ApiError::new(StatusCode::FORBIDDEN, "wrong_password"));
     }
+    attempt.forget_failures();
     Ok(StatusCode::NO_CONTENT)
 }
 
