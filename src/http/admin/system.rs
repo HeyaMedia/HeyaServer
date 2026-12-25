@@ -458,8 +458,8 @@ async fn storage_report(_: Admin, State(pool): State<PgPool>) -> Result<Json<Sto
     let libraries: Vec<LibrarySize> = sqlx::query_as(
         "SELECT l.id,l.name,l.kind,coalesce(f.files,0) AS files,coalesce(f.bytes,0) AS bytes
          FROM libraries l LEFT JOIN (
-            SELECT library_id,count(*) AS files,sum(size_bytes)::bigint AS bytes
-            FROM library_files WHERE status<>'missing' GROUP BY library_id) f ON f.library_id=l.id
+            SELECT library_id,sum(files)::bigint AS files,sum(bytes)::bigint AS bytes
+            FROM library_sizes GROUP BY library_id) f ON f.library_id=l.id
          WHERE l.removed_at IS NULL ORDER BY bytes DESC,l.name",
     )
     .fetch_all(&pool)
