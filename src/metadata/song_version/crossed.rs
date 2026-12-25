@@ -12,7 +12,7 @@ use anyhow::Result;
 use heya_metadata_client::{
     Client, Read, Uuid,
     api::{
-        Detail, Link,
+        Detail, Link, LinkQuery,
         versions::{Agreement, Word, agreement, same_cut, words},
     },
 };
@@ -196,6 +196,32 @@ async fn editions(pool: &PgPool, client: &Client, album: Uuid) -> Result<Vec<Vec
     hierarchy::track_list(pool, client, album, &document, release.as_deref()).await
 }
 
+/// The track lists of every release of the album's record. The release the
+/// album is matched to can be the concert's alone, where another lists both.
+async fn every_list(pool: &PgPool, client: &Client, album: Uuid) -> Result<Vec<Vec<Link>>> {
+    let record: Option<Uuid> = sqlx::query_scalar(
+        "SELECT provider_entity_key FROM entity_metadata
+         WHERE entity_id=$1 AND match_state='ready' AND provider_entity_key IS NOT NULL",
+    )
+    .bind(album)
+    .fetch_optional(pool)
+    .await?;
+    let Some(record) = record else {
+        return Ok(Vec::new());
+    };
+    let of = |relation: &str| LinkQuery {
+        relation: Some(relation.into()),
+        limit: Some(100),
+        ..Default::default()
+    };
+    let releases = client.links(record, &of("release")).await?.links;
+    let mut lists = Vec::new();
+    for release in releases.iter().filter_map(|link| link.entity_id).take(16) {
+        lists.push(client.links(release, &of("track")).await?.links);
+    }
+    Ok(lists)
+}
+
 /// The songs on a shared recording that are of another version. It reads only.
 pub(super) async fn found(pool: &PgPool, client: &Client, recording: Uuid) -> Result<Vec<Apart>> {
     let songs: Vec<(Uuid, String, i64, Uuid, String, bool)> = sqlx::query_as(
@@ -286,7 +312,7 @@ pub(super) async fn found(pool: &PgPool, client: &Client, recording: Uuid) -> Re
             Some((id, name, ms))
                 if live_album(&album_title, &release_type, &beside)
                     && !words(&name).contains(&Word::Live)
-                    && !two_takes(&editions(pool, client, album).await?, &title)
+                    && !two_takes(&every_list(pool, client, album).await?, &title)
                     && !at_its_place(pool, client, album, song, id, duration_ms).await? =>
             {
                 None
