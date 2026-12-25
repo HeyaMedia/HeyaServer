@@ -425,10 +425,7 @@ async fn a_name_without_an_id_follows_the_credits_of_its_album_artist() {
     // A second person of that name: the credit with its own ID keeps it, and
     // the one without becomes nameless again.
     credit(&db, "b", "composer", "Jo Writer", Some(OTHER_WILLIAMS)).await;
-    sqlx::query("UPDATE background_rounds SET marked_at='epoch' WHERE job='music_names'")
-        .execute(&db)
-        .await
-        .unwrap();
+    // The change wakes a pass over its name, long before one over everything.
     for _ in 0..900 {
         if rows().await.is_empty() {
             break;
@@ -438,6 +435,20 @@ async fn a_name_without_an_id_follows_the_credits_of_its_album_artist() {
     assert!(rows().await.is_empty());
     assert_eq!(tracks(WILLIAMS).await, json!([id(&db, "a").await]));
     assert_eq!(tracks(OTHER_WILLIAMS).await, json!([id(&db, "b").await]));
+
+    // The song with the other person goes, and its credit with it: the name is
+    // one person's again.
+    sqlx::query("DELETE FROM entities WHERE id=md5('b')::uuid")
+        .execute(&db)
+        .await
+        .unwrap();
+    for _ in 0..900 {
+        if !rows().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(rows().await, [(band, WILLIAMS.to_owned())]);
     worker.stop().await;
     server.stop().await;
 }

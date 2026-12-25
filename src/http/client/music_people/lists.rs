@@ -378,7 +378,9 @@ async fn store(tx: &mut sqlx::PgConnection, items: &[Uuid], note: bool) -> sqlx:
             LEFT JOIN entities al ON e.kind='track' AND al.id=e.parent_id AND al.available
             WHERE c.entity_id=ANY($1)
                 AND (e.kind='album' OR (e.kind='track' AND al.id IS NOT NULL))
-            RETURNING folded,mbid)
+            RETURNING folded,mbid),
+        due AS (
+            INSERT INTO music_names_due(folded) SELECT DISTINCT folded FROM stored WHERE $2)
         INSERT INTO music_credit_names(work,folded,mbid)
         SELECT DISTINCT false,folded,mbid FROM stored WHERE $2",
     )
@@ -484,6 +486,14 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
              SELECT DISTINCT false,folded,mbid FROM music_person_credits WHERE artist_id=ANY($1)
              UNION ALL
              SELECT DISTINCT true,folded,mbid FROM music_work_credits WHERE album_id=ANY($1)",
+        )
+        .bind(&items)
+        .execute(&mut *tx)
+        .await?;
+        // An artist among them: the names that the artist's credits show.
+        sqlx::query(
+            "INSERT INTO music_names_due(folded)
+             SELECT DISTINCT folded FROM music_person_credits WHERE artist_id=ANY($1)",
         )
         .bind(&items)
         .execute(&mut *tx)
