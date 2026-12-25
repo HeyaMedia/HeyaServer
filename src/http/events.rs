@@ -4,8 +4,8 @@ mod catalog;
 mod live;
 mod watch;
 
-pub(super) use catalog::notify_watch;
 pub(crate) use catalog::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
+pub(super) use catalog::{notify_podcast, notify_watch};
 
 use std::{
     collections::HashMap,

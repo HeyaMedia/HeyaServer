@@ -4,7 +4,10 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::support::{Api, Postgres, Service};
+use super::{
+    profile::ops::{event, socket},
+    support::{Api, Postgres, Service},
+};
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
@@ -25,6 +28,7 @@ async fn private_radio_and_podcasts() {
     radio(&alice, &bob, &db).await;
     directory(&alice, &db).await;
     podcast(&alice, &bob, &db).await;
+    arrivals(&alice, &bob, &db).await;
     server.stop().await;
 }
 
@@ -695,4 +699,129 @@ async fn preview(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     .await;
     assert_eq!(followed["id"], page["id"]);
     assert_eq!(bob.get(route).await["saved"], page["id"]);
+}
+
+/// Save episodes as a reading of the feed does, and tell the sockets.
+async fn found(db: &PgPool, feed: &str, titles: &[(&str, Option<bool>)]) {
+    let mut tx = db.begin().await.unwrap();
+    let (key, at): (String, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT feed_key,now() FROM podcast_feeds WHERE feed_url=$1")
+            .bind(feed)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    for (title, explicit) in titles {
+        let episode = hex::encode(Sha256::digest(title.as_bytes()));
+        sqlx::query(
+            "INSERT INTO podcast_episodes(id,feed_key,episode_key,title,audio_url,published_at,
+                 explicit,found_at)
+             VALUES ($1,$2,$3,$4,'https://8.8.8.8/a.mp3',clock_timestamp(),$5,now())",
+        )
+        .bind(episode_id(&key, &episode))
+        .bind(&key)
+        .bind(episode)
+        .bind(title)
+        .bind(explicit)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("SELECT pg_notify('heya_live_events_v1',$1)")
+        .bind(json!({"type":"podcast","feed_key":key,"found_at":at}).to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Accounts hear of the episodes that come after they began to follow a show.
+async fn arrivals(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
+    const FEED: &str = "https://8.8.8.8/preview.xml";
+    let all = "/v1/podcasts/episodes?filter=new";
+    let show = async |api: &Api<'_>, title: &str| {
+        let shows = api.get("/v1/podcasts?limit=100").await;
+        let shows = shows["items"].as_array().unwrap();
+        let show = shows.iter().find(|show| show["title"] == title).unwrap();
+        text(&show["id"]).to_owned()
+    };
+    let follow = async |api: &Api<'_>, id: &str, value: bool| {
+        let path = format!("/v1/podcasts/{id}/subscription");
+        write(api, &path, Method::PUT, json!({"subscribed":value}), 200).await;
+    };
+    let preview = show(bob, "Preview").await;
+    // She removed it, and the fixture has no key that importing would find.
+    sqlx::query(
+        "INSERT INTO podcast_state(account_id,feed_key,feed_url)
+         SELECT a.id,f.feed_key,f.feed_url FROM accounts a,podcast_feeds f
+         WHERE a.username='alice' AND f.feed_url=$1",
+    )
+    .bind(ALICE_FEED)
+    .execute(db)
+    .await
+    .unwrap();
+    let own = show(alice, "Alice Feed").await;
+    follow(alice, &own, true).await;
+    assert_eq!(bob.get(all).await["total"], 0);
+
+    let mut bobs = socket(bob).await;
+    let mut others = socket(alice).await;
+    event(&mut bobs, "resync").await;
+    event(&mut others, "resync").await;
+    // The first socket starts the listener, which takes a moment.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let titles = ["One", "Two", "Three", "Four"].map(|title| (title, None));
+    found(db, FEED, &titles).await;
+    let heard = event(&mut bobs, "podcasts").await;
+    let shows = heard["shows"].as_array().unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(
+        (&shows[0]["id"], &shows[0]["count"]),
+        (&json!(preview), &json!(4))
+    );
+    assert_eq!(shows[0]["episodes"].as_array().unwrap().len(), 3);
+    assert_eq!(shows[0]["episodes"][0]["title"], "Four");
+    // Alice does not follow it, so her first word is of her own show.
+    found(db, ALICE_FEED, &[("Hers", None)]).await;
+    let heard = event(&mut others, "podcasts").await;
+    assert_eq!(heard["shows"].as_array().unwrap().len(), 1);
+    assert_eq!(heard["shows"][0]["id"], json!(own));
+
+    let page = bob.get(all).await;
+    assert_eq!(page["total"], 4);
+    assert_eq!(page["items"][0]["new"], true);
+    let route = format!("/v1/podcasts/{preview}");
+    assert_eq!(bob.get(&route).await["new_count"], 4);
+    let old = bob.get(&format!("{route}/episodes?q=Episode")).await;
+    assert_eq!(old["items"][0]["new"], false);
+    // One is started and one is heard.
+    for (index, finished) in [(0, false), (1, true)] {
+        let episode = text(&page["items"][index]["id"]);
+        let path = format!("{route}/episodes/{episode}/progress");
+        let body = json!({"position_ms":1000,"finished":finished});
+        write(bob, &path, Method::PUT, body, 200).await;
+    }
+    let browse = bob.get("/v1/podcasts?browse=true").await;
+    assert_eq!(browse["podcasts"]["new"], 2);
+
+    sqlx::query("UPDATE podcast_feeds SET explicit=false WHERE feed_url=$1")
+        .bind(FEED)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET max_age=12,show_unrated=false WHERE username='bob'")
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(event(&mut bobs, "resync").await["reason"], "scope_changed");
+    found(db, FEED, &[("Closed", Some(true))]).await;
+    found(db, FEED, &[("Open", Some(false))]).await;
+    let heard = event(&mut bobs, "podcasts").await;
+    assert_eq!(heard["shows"].as_array().unwrap().len(), 1);
+    assert_eq!(heard["shows"][0]["episodes"][0]["title"], "Open");
+
+    // Following again begins anew.
+    follow(bob, &preview, false).await;
+    assert_eq!(bob.get(all).await["total"], 0);
+    follow(bob, &preview, true).await;
+    assert_eq!(bob.get(all).await["total"], 0);
 }

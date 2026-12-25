@@ -39,6 +39,11 @@ pub(super) enum Notice {
         account_id: Uuid,
         id: Uuid,
     },
+    /// A reading of a feed found episodes. Each socket asks which its account gets.
+    Podcast {
+        feed_key: String,
+        found_at: DateTime<Utc>,
+    },
     Gap,
 }
 
@@ -106,6 +111,15 @@ pub(in crate::http) async fn notify_watch(
     id: Uuid,
 ) -> sqlx::Result<()> {
     notify(conn, &Notice::Watch { account_id, id }).await
+}
+
+pub(in crate::http) async fn notify_podcast(
+    conn: &mut PgConnection,
+    feed_key: &str,
+    found_at: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    let feed_key = feed_key.to_owned();
+    notify(conn, &Notice::Podcast { feed_key, found_at }).await
 }
 
 /// Each HTTP router shares one listener and a bounded ring across its sockets.

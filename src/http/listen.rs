@@ -37,8 +37,8 @@ pub(crate) use catalog::follow as keep_stations;
 pub(crate) use feeds::follow as keep_podcasts;
 pub(super) use net::{picture, picture_host};
 use radio::Station;
+pub(super) use store::{Arrival, EpisodeRef, arrival, episode_id, episode_ref, podcast_id};
 use store::{Episode, Podcast, Progress};
-pub(super) use store::{EpisodeRef, episode_id, episode_ref, podcast_id};
 pub(super) use undo::{bulk_mark, bulk_restore};
 
 type Result<T> = std::result::Result<T, ApiError>;
@@ -368,6 +368,8 @@ enum EpisodeFilter {
     Played,
     Unplayed,
     InProgress,
+    /// Came after the account began to follow the show, neither started nor heard.
+    New,
 }
 
 /// The first item of a page and how many it holds.

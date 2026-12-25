@@ -40,7 +40,8 @@ pub(super) async fn set_subscription(
         return if value { Err(hidden()) } else { Ok(false) };
     };
     let count = sqlx::query(
-        "UPDATE podcast_state SET subscribed=$3,updated_at=clock_timestamp()
+        "UPDATE podcast_state SET subscribed=$3,updated_at=clock_timestamp(),
+             followed_at=CASE WHEN $3 THEN clock_timestamp() END
          WHERE account_id=$1 AND feed_url=$2 AND episode_key IS NULL AND subscribed<>$3",
     )
     .bind(user)

@@ -1,9 +1,12 @@
 //! Public feeds in tables, and the task that keeps them up to date.
 use std::{collections::HashSet, time::Duration};
 
+use chrono::{DateTime, Utc};
 use reqwest::Url;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
+
+use crate::http::events::notify_podcast;
 
 use super::{
     ApiError, Result,
@@ -12,7 +15,12 @@ use super::{
     store::{episode_id, feed_key},
 };
 
-/// Write a feed. Episodes that it no longer names stay.
+/// An episode dated this long before the last reading is no news. It is there
+/// again under another key, or the feed goes further back than before.
+const LATE: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
+/// Write a feed. Episodes that it no longer names stay. Those that come once the
+/// whole feed was read are new, and the accounts that follow it hear of them.
 pub(super) async fn save(
     pool: &PgPool,
     key: &str,
@@ -21,7 +29,7 @@ pub(super) async fn save(
     whole: bool,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
-    sqlx::query(
+    let (now, known_since): (DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(
         "INSERT INTO podcast_feeds AS f(feed_key,feed_url,title,publisher,summary,website,image_url,
              language,categories,explicit,checked_at,whole_at,due_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$11,now(),CASE WHEN $10 THEN now() END,
@@ -31,7 +39,8 @@ pub(super) async fn save(
              language=excluded.language,categories=excluded.categories,
              explicit=excluded.explicit,checked_at=now(),failures=0,
              whole_at=coalesce(excluded.whole_at,f.whole_at),
-             due_at=CASE WHEN f.whole_at IS NULL THEN excluded.due_at ELSE now()+interval '1 hour' END",
+             due_at=CASE WHEN f.whole_at IS NULL THEN excluded.due_at ELSE now()+interval '1 hour' END
+         RETURNING now(),CASE WHEN OLD.whole_at IS NOT NULL THEN OLD.checked_at END",
     )
     .bind(key)
     .bind(url)
@@ -44,7 +53,7 @@ pub(super) async fn save(
     .bind(&feed.categories)
     .bind(whole)
     .bind(feed.explicit)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     let entries = &feed.episodes;
     macro_rules! column {
@@ -52,10 +61,11 @@ pub(super) async fn save(
             entries.iter().map($value).collect::<Vec<_>>()
         };
     }
-    sqlx::query(
-        "INSERT INTO podcast_episodes AS e(id,feed_key,episode_key,title,summary,published_at,
-             duration_seconds,audio_url,explicit)
-         SELECT n.id,$1,n.key,n.title,n.summary,n.published_at,n.duration,n.audio,n.explicit
+    let found: bool = sqlx::query_scalar(
+        "WITH saved AS (INSERT INTO podcast_episodes AS e(id,feed_key,episode_key,title,summary,
+             published_at,duration_seconds,audio_url,explicit,found_at)
+         SELECT n.id,$1,n.key,n.title,n.summary,n.published_at,n.duration,n.audio,n.explicit,
+             CASE WHEN $10::timestamptz<coalesce(n.published_at,'infinity') THEN now() END
          FROM unnest($2::uuid[],$3::text[],$4::text[],$5::text[],$6::timestamptz[],$7::int[],
              $8::text[],$9::boolean[]) AS n(id,key,title,summary,published_at,duration,audio,explicit)
          ON CONFLICT(feed_key,episode_key) DO UPDATE SET title=excluded.title,
@@ -64,7 +74,9 @@ pub(super) async fn save(
              explicit=excluded.explicit
          WHERE (e.title,e.summary,e.published_at,e.duration_seconds,e.audio_url,e.explicit) IS DISTINCT FROM
              (excluded.title,excluded.summary,excluded.published_at,excluded.duration_seconds,
-              excluded.audio_url,excluded.explicit)",
+              excluded.audio_url,excluded.explicit)
+         RETURNING OLD.id IS NULL AND NEW.found_at IS NOT NULL AS found)
+         SELECT coalesce(bool_or(found),false) FROM saved",
     )
     .bind(key)
     .bind(column!(|e| episode_id(key, &e.source_key)))
@@ -75,8 +87,12 @@ pub(super) async fn save(
     .bind(column!(|e| e.duration_seconds))
     .bind(column!(|e| e.audio_url.as_str()))
     .bind(column!(|e| e.explicit))
-    .execute(&mut *tx)
+    .bind(known_since.map(|at| at - LATE))
+    .fetch_one(&mut *tx)
     .await?;
+    if found {
+        notify_podcast(&mut tx, key, now).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

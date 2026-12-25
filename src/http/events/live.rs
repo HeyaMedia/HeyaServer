@@ -29,7 +29,7 @@ use super::{
     catalog::{self, Bus, DELTA_LIMIT, Notice},
     unauthorized, watch,
 };
-use crate::http::players;
+use crate::http::{listen, players};
 
 const PROTOCOL: &str = "heya.events.v1";
 const CREDENTIAL_PREFIX: &str = "heya.bearer.";
@@ -41,7 +41,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/events/ws", get_with(open, |op| {
             op.id("liveEvents").tag("Library").security_requirement("session")
                 .summary("Open the read-only authenticated WebSocket event stream")
-                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, queue, players, command or admin-only activity). Refresh authorized resources on connect and resync.")
+                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, players, command or admin-only activity). Refresh authorized resources on connect and resync.")
                 .response::<101, ()>()
                 .response::<401, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -141,6 +141,10 @@ enum Event<'a> {
         changes: Vec<watch::Change>,
         up_next: Vec<watch::UpNext>,
     },
+    /// Shows that the account follows have new episodes.
+    Podcasts {
+        shows: Vec<listen::Arrival>,
+    },
     Activity {
         #[serde(flatten)]
         snapshot: &'a activity::Snapshot,
@@ -195,6 +199,7 @@ struct Sample {
     resync: Option<&'static str>,
     catalog: catalog::Changes,
     watch: watch::Changes,
+    podcasts: Vec<listen::Arrival>,
     activity: Option<activity::Snapshot>,
 }
 
@@ -293,6 +298,13 @@ async fn sample(
         previous.watch_seen.clear();
         catalog = catalog::Changes::default();
     }
+    // A gap may have hidden others, but these are known.
+    let mut podcasts = Vec::new();
+    for notice in &notices {
+        if let Notice::Podcast { feed_key, found_at } = notice.as_ref() {
+            podcasts.extend(listen::arrival(&mut tx, session.user, feed_key, *found_at).await?);
+        }
+    }
     let activity = if scope.admin {
         Some(activity::snapshot(&mut tx).await?)
     } else {
@@ -307,6 +319,7 @@ async fn sample(
         resync,
         catalog,
         watch,
+        podcasts,
         activity,
     }))
 }
@@ -359,6 +372,9 @@ async fn serve(
                 if (!sample.watch.rows.is_empty() || !sample.watch.up_next.is_empty()) && !send(socket,
                     Event::Watch { changes: sample.watch.rows, up_next: sample.watch.up_next },
                 ).await { break; }
+                if !sample.podcasts.is_empty()
+                    && !send(socket, Event::Podcasts { shows: sample.podcasts }).await
+                { break; }
                 if state.activity != sample.activity {
                     if let Some(snapshot) = &sample.activity && !send(socket, Event::Activity { snapshot }).await {
                         break;
