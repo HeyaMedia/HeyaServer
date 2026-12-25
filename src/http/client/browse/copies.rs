@@ -314,6 +314,20 @@ async fn left_out_of(
     age: crate::rights::Age,
     kinds: &[&str],
 ) -> Result<Vec<Uuid>, ApiError> {
+    // Without an age limit one question answers for all of them: the copies of
+    // a library are grouped within it.
+    if age.max_age.is_none() {
+        return Ok(sqlx::query_scalar(
+            "SELECT unnest(ids[2:]) FROM (
+                SELECT array_agg(entity_id ORDER BY lossless DESC,documented DESC,entity_id) AS ids
+                FROM entity_copies WHERE available AND library_id=ANY($1) AND kind=ANY($2)
+                GROUP BY library_id,group_id,kind HAVING count(*)>1) copies",
+        )
+        .bind(libraries)
+        .bind(kinds)
+        .fetch_all(pool)
+        .await?);
+    }
     let mut left_out = Vec::new();
     for library in libraries {
         let mut copies = Copies::read(pool, &[*library], kinds).await?;
