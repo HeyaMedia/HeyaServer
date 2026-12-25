@@ -118,7 +118,7 @@ pub(crate) async fn cache_usage() -> Result<(u64, u64)> {
 }
 
 /// The names that have preview pictures on disk.
-async fn preview_names() -> Result<HashSet<String>> {
+pub(crate) async fn preview_names() -> Result<HashSet<String>> {
     spawn_blocking(|| {
         Ok(entries(&crate::storage::dir("video"))?
             .into_iter()
@@ -199,31 +199,10 @@ async fn names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<Uuid, 
         }
     }
     for batch in unknown.chunks(500) {
-        let ids: Vec<_> = batch.iter().map(|f| f.0).collect();
-        let sources: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT id,path FROM library_files WHERE id=ANY($1)")
-                .bind(&ids)
-                .fetch_all(pool)
-                .await?;
-        let paths: HashMap<_, _> = sources.into_iter().collect();
-        let mut facts = facts::load(&mut *pool.acquire().await?, &ids).await?;
+        let mut planned = plan_names(pool, batch).await?;
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         for (id, stamp) in batch {
-            let name = facts.remove(id).and_then(|facts| {
-                let extension = Path::new(paths.get(id)?)
-                    .extension()
-                    .and_then(|v| v.to_str())
-                    .unwrap_or("");
-                let plan = plan::decide(
-                    &facts.probe,
-                    &Profile::default(),
-                    extension,
-                    &crate::rights::Limits::NONE,
-                )
-                .ok()?;
-                let video = Video::new(*id, stamp, plan.video?, plan.duration_ms);
-                Some(hex::encode(video.digest))
-            });
+            let name = planned.remove(id);
             if let Some(name) = &name {
                 result.insert(*id, name.clone());
             }
@@ -237,15 +216,95 @@ async fn names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<Uuid, 
     Ok(result)
 }
 
-/// Whether each file that can have preview pictures has them. Files that
-/// playback cannot plan are left out.
-pub(crate) async fn previews(pool: &PgPool, files: &[(Uuid, String)]) -> Result<Vec<(Uuid, bool)>> {
-    let names = names(pool, files).await?;
-    let ready = preview_names().await?;
-    Ok(names
-        .into_iter()
-        .map(|(id, name)| (id, ready.contains(&name)))
-        .collect())
+/// The cache name of each of these files that playback can plan.
+async fn plan_names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<Uuid, String>> {
+    let ids: Vec<_> = files.iter().map(|f| f.0).collect();
+    let sources: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id,path FROM library_files WHERE id=ANY($1)")
+            .bind(&ids)
+            .fetch_all(pool)
+            .await?;
+    let paths: HashMap<_, _> = sources.into_iter().collect();
+    let mut facts = facts::load(&mut *pool.acquire().await?, &ids).await?;
+    let mut result = HashMap::new();
+    for (id, stamp) in files {
+        let name = facts.remove(id).and_then(|facts| {
+            let extension = Path::new(paths.get(id)?)
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("");
+            let plan = plan::decide(
+                &facts.probe,
+                &Profile::default(),
+                extension,
+                &crate::rights::Limits::NONE,
+            )
+            .ok()?;
+            let video = Video::new(*id, stamp, plan.video?, plan.duration_ms);
+            Some(hex::encode(video.digest))
+        });
+        if let Some(name) = name {
+            result.insert(*id, name);
+        }
+    }
+    Ok(result)
+}
+
+/// Keep the picture name of the video files that are marked as due, so that
+/// the previews page counts them without planning. Reads no media and starts
+/// no work. A file that changes while it is planned stays marked. True while
+/// more are due.
+pub(crate) async fn name_due(pool: &PgPool) -> Result<bool> {
+    const TOGETHER: usize = 500;
+    let due: Vec<(Uuid, i32, String)> = sqlx::query_as(
+        "SELECT d.file_id,d.changes,f.content_stamp FROM preview_names_due d
+         JOIN library_files f ON f.id=d.file_id LIMIT $1",
+    )
+    .bind(TOGETHER as i64)
+    .fetch_all(pool)
+    .await?;
+    if due.is_empty() {
+        return Ok(false);
+    }
+    let files: Vec<_> = due.iter().map(|d| (d.0, d.2.clone())).collect();
+    let planned = plan_names(pool, &files).await?;
+    let ids: Vec<_> = due.iter().map(|d| d.0).collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO preview_names(file_id,stamp,format,name)
+         SELECT f.id,d.stamp,$4,d.name FROM unnest($1::uuid[],$2::text[],$3::text[]) d(id,stamp,name)
+         JOIN library_files f ON f.id=d.id ORDER BY f.id
+         ON CONFLICT (file_id) DO UPDATE
+         SET stamp=excluded.stamp,format=excluded.format,name=excluded.name",
+    )
+    .bind(&ids)
+    .bind(due.iter().map(|d| d.2.as_str()).collect::<Vec<_>>())
+    .bind(ids.iter().map(|id| planned.get(id)).collect::<Vec<_>>())
+    .bind(FORMAT)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM preview_names_due d USING unnest($1::uuid[],$2::int[]) done(id,changes)
+         WHERE d.file_id=done.id AND d.changes=done.changes",
+    )
+    .bind(&ids)
+    .bind(due.iter().map(|d| d.1).collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(due.len() == TOGETHER)
+}
+
+/// Name anew what was named under another format.
+pub(crate) async fn mark_old_names(pool: &PgPool) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO preview_names_due(file_id)
+         SELECT file_id FROM preview_names WHERE format<>$1 ON CONFLICT DO NOTHING",
+    )
+    .bind(FORMAT)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// The format of what is made of a video. A new one makes every file due.

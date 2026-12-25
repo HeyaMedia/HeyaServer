@@ -2,10 +2,7 @@
 //! their results. Neither a scan nor a playback request waits for the queue.
 pub(super) mod artwork;
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use riverqueue::{
@@ -369,49 +366,49 @@ pub(crate) struct Previews {
     missing: Vec<Target>,
 }
 
-/// The same files that the trickplay task accepts.
+/// The same files that the trickplay task accepts, without those that playback
+/// cannot plan. Read from the kept names, so no file is planned here unless it
+/// changed since the last look.
 pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
     let mut result = Previews::default();
-    let selection = Selection {
-        library: Some(library),
-        ..Selection::default()
-    };
-    // All in one read: in pages of 500, a large library took three times as long.
-    let found = Task::Trickplay.page(pool, selection, i64::MAX).await?;
-    let files: Vec<_> = found.iter().map(|t| (t.item_id, t.stamp.clone())).collect();
-    let state: HashMap<_, _> = http::prepared::previews(pool, &files)
-        .await?
-        .into_iter()
-        .collect();
-    let stamps: Vec<_> = files
-        .iter()
-        .map(|(_, stamp)| format!("{}:{stamp}", http::prepared::FORMAT))
-        .collect();
-    let ids: Vec<_> = files.iter().map(|file| file.0).collect();
-    let noted: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT m.file_id,m.outcome FROM unnest($1::uuid[],$2::text[]) p(id,stamp)
-         JOIN video_made m ON m.file_id=p.id AND m.kind='trickplay' AND m.stamp=p.stamp",
+    http::prepared::mark_old_names(pool).await?;
+    while http::prepared::name_due(pool).await? {}
+    let found: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT f.id,f.content_stamp,p.name,m.outcome
+         FROM libraries l
+         JOIN library_files f ON f.library_id=l.id
+         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id=f.library_path_id
+           AND c.key='share_type'
+         JOIN preview_names p ON p.file_id=f.id AND p.stamp=f.content_stamp
+         LEFT JOIN video_made m ON m.file_id=f.id AND m.kind='trickplay'
+           AND m.stamp=$2||':'||f.content_stamp
+         WHERE l.id=$1 AND l.removed_at IS NULL AND l.kind IN ('movies','tv','anime')
+           AND f.status='ok' AND f.class='primary' AND f.probed_at IS NOT NULL
+           AND NOT f.rescan_needed AND NOT f.inspection_pending
+           AND NOT f.verification_needed AND f.duration_ms>0 AND p.name IS NOT NULL
+         ORDER BY f.id",
     )
-    .bind(ids)
-    .bind(stamps)
+    .bind(library)
+    .bind(http::prepared::FORMAT)
     .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
-    for target in found {
-        match state.get(&target.item_id) {
-            Some(true) => result.ready += 1,
-            Some(false) => {
-                match noted.get(&target.item_id).map(String::as_str) {
-                    Some("made") => result.dropped += 1,
-                    Some("failed") => result.failed += 1,
-                    _ => {}
-                }
-                result.missing.push(target);
-            }
-            None => continue,
-        }
+    .await?;
+    let ready = http::prepared::preview_names().await?;
+    for (item_id, stamp, name, outcome) in found {
         result.eligible += 1;
+        if ready.contains(&name) {
+            result.ready += 1;
+            continue;
+        }
+        match outcome.as_deref() {
+            Some("made") => result.dropped += 1,
+            Some("failed") => result.failed += 1,
+            _ => {}
+        }
+        result.missing.push(Target {
+            library_id: library,
+            item_id,
+            stamp,
+        });
     }
     Ok(result)
 }
@@ -630,6 +627,18 @@ pub(super) async fn maintain(pool: &PgPool) -> Result<()> {
             }
         }
         cursors.rotate_left(1);
+        // The previews page counts from kept names. Catch them up here, so
+        // that it has little left to do.
+        for _ in 0..8 {
+            match http::prepared::name_due(pool).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "could not name preview pictures");
+                    break;
+                }
+            }
+        }
         // Albums whose files changed. Reads stored measurements, no media.
         if albums <= Instant::now() {
             albums = Instant::now() + Duration::from_secs(600);
