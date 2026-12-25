@@ -3382,17 +3382,23 @@ impl Page {
 struct Revision {
     grants: String,
     content: String,
+    /// The account has an age limit, so a client keeps no page of it on disk.
+    age_limited: bool,
 }
 
+/// `grants` changes with what the account may see: its libraries and its age
+/// limit. A client drops the pages it has kept when it does.
 async fn fingerprint(pool: &PgPool, user: Uuid) -> Result<Revision, ApiError> {
     Ok(sqlx::query_as("SELECT
-        md5(coalesce(string_agg(l.id::text,',' ORDER BY l.id),'')) AS grants,
+        md5(concat_ws('|',string_agg(l.id::text,',' ORDER BY l.id),
+            (SELECT concat_ws(',',max_age,show_unrated) FROM accounts WHERE id=$1))) AS grants,
         md5(concat_ws('|',string_agg(concat_ws('|',l.id,l.name,l.kind,
             (SELECT b.changed_at FROM entities b WHERE b.library_id=l.id ORDER BY b.changed_at DESC LIMIT 1)),
             ',' ORDER BY l.id),
             (SELECT max(p.shelf_changed_at) FROM entity_progress p WHERE p.account_id=$1),
             (SELECT profile_revision FROM accounts WHERE id=$1),
-            (SELECT concat_ws(',',max_age,show_unrated) FROM accounts WHERE id=$1))) AS content
+            (SELECT concat_ws(',',max_age,show_unrated) FROM accounts WHERE id=$1))) AS content,
+        coalesce((SELECT max_age IS NOT NULL FROM accounts WHERE id=$1),true) AS age_limited
         FROM library_access a JOIN libraries l ON l.id=a.library_id
         WHERE a.account_id=$1 AND l.removed_at IS NULL")
         .bind(user).fetch_one(pool).await?)

@@ -363,6 +363,7 @@ async fn credits_and_progress(
     artist: &str,
 ) -> (Uuid, Uuid) {
     let before = api.get("/v1/browse/revision").await;
+    assert_eq!(before["age_limited"], false, "an account without a library");
     let library = library(service, "films", "movies", root).await;
     service.cli(&["user", "grant", "listener", "films"]).await;
     let film: Uuid = sqlx::query_scalar("INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,search_terms,kind) VALUES($1,'film','Test film','test film','Test film','test film','movie') RETURNING id").bind(library).fetch_one(db).await.unwrap();

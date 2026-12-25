@@ -358,9 +358,17 @@ async fn an_age_limit_hides_titles_everywhere() {
         }
     }
 
+    // What an account may see is part of `grants`: a client drops kept pages.
+    let revision = async || viewer.get("/v1/browse/revision").await;
+    let grants = async || revision().await["grants"].clone();
+    let unlimited = grants().await;
+    assert_eq!(revision().await["age_limited"], false);
     owner
         .request(Method::PATCH, &user, Some(&limit(false)), 204)
         .await;
+    let limited = grants().await;
+    assert_ne!(limited, unlimited);
+    assert_eq!(revision().await["age_limited"], true);
 
     let mut open = Vec::new();
     for path in &lists {
@@ -461,6 +469,7 @@ async fn an_age_limit_hides_titles_everywhere() {
     owner
         .request(Method::PATCH, &user, Some(&limit(true)), 204)
         .await;
+    assert_ne!(grants().await, limited, "unrated titles came in");
     viewer.get(&format!("/v1/items/{unrated}")).await;
     let path = format!("/v1/items/{grown}");
     assert_eq!(viewer.send_status(Method::GET, &path, None).await, 404);
@@ -468,6 +477,8 @@ async fn an_age_limit_hides_titles_everywhere() {
     // Lifting it gives everything back.
     let none = json!({"age":{"max_age":null,"show_unrated":false}});
     owner.request(Method::PATCH, &user, Some(&none), 204).await;
+    assert_eq!(grants().await, unlimited);
+    assert_eq!(revision().await["age_limited"], false);
     viewer.get(&path).await;
     server.stop().await;
 }
