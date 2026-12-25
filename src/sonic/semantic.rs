@@ -79,12 +79,14 @@ async fn window(input: &MediaInput, start: usize, expected: usize) -> Result<Vec
         ))
         .args(["-ac", "1", "-f", "f32le", "pipe:1"]);
     let bytes = probe::output(ffmpeg, (CLIP * 4) as u64).await;
-    input.reached()?;
+    input.whole()?;
     let bytes = bytes?.context("CLAP audio decode failed")?;
     ensure!(
         !bytes.is_empty()
             && bytes.len() % 4 == 0
-            && (bytes.len() / 4).abs_diff(expected) <= RATE / 10,
+            // A damaged place shortens a window, which is then repeated.
+            && bytes.len() / 4 >= expected / 2
+            && bytes.len() / 4 <= expected + RATE / 10,
         "incomplete CLAP audio window"
     );
     Ok(bytes)
@@ -186,8 +188,21 @@ pub(super) async fn audio(file: &File, analyzed_ms: u64, dir: PathBuf) -> Result
     );
     let samples = (duration * RATE as f64).round() as usize;
     let mut clips = Vec::new();
+    let mut failed = None;
     for start in starts(samples) {
-        clips.push(window(&input, start, samples.min(CLIP)).await?);
+        match window(&input, start, samples.min(CLIP)).await {
+            Ok(clip) => clips.push(clip),
+            Err(err) => {
+                input.whole()?;
+                super::damaged("a part is left out of the description");
+                failed = Some(err);
+            }
+        }
+    }
+    if let Some(err) = failed
+        && clips.is_empty()
+    {
+        return Err(err);
     }
     tokio::task::spawn_blocking(move || {
         let windows: Vec<_> = clips.iter().map(|clip| patches(&mel(clip))).collect();

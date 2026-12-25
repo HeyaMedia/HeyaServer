@@ -251,6 +251,9 @@ Files without CLAP vectors can still match by label during backfill.
 Run `make cli ARGS='sonic queue music'` to update an existing library named `music`.
 The worker fills the missing vector without recomputing Discogs, tempo, key or fingerprints.
 
+A damaged audio file is analyzed as far as it decodes, when that is at least 30 seconds or about the whole file.
+The server writes a warning to its log and does not change the file. A file that gives less fails and is not queued again while its job is kept.
+
 ### Songs that are played
 
 A played or loaded-ahead song, and each song sent to `POST /v1/songs/analyze`, gets what it lacks without waiting for the background run.

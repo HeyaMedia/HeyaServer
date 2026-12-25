@@ -844,6 +844,18 @@ impl MediaInput {
         }
     }
 
+    /// For an answer that may be kept: an error, to try again later, when the
+    /// storage went away or a read failed. What a program made of the file may
+    /// then be only a part of it, which says nothing about the file.
+    pub(crate) fn whole(&self) -> Result<(), Error> {
+        self.reached()?;
+        if self.unbroken() {
+            Ok(())
+        } else {
+            Err(Error::Unreachable(io::ErrorKind::ConnectionAborted.into()))
+        }
+    }
+
     /// The same file, to read parts of it here.
     pub(crate) async fn random(&self) -> Result<Random, Error> {
         match self {
@@ -1058,6 +1070,7 @@ mod tests {
         let url = AsRef::<OsStr>::as_ref(&later).to_str().unwrap().to_owned();
         assert_eq!(reqwest::get(&url).await.unwrap().status(), 404);
         assert!(later.reached().is_ok() && !later.unbroken());
+        assert!(unreachable(&later.whole().unwrap_err().into()));
         assert!(matches!(
             volume.checked(path, &stamp).await,
             Err(Error::Changed)

@@ -74,7 +74,7 @@ fn complete(log: &[u8], duration: f64) -> bool {
             .parse::<u64>()
             .ok()
     });
-    microseconds.is_some_and(|us| super::reached(us as f64 / 1_000_000.0, duration))
+    microseconds.is_some_and(|us| super::enough(us as f64 / 1_000_000.0, duration))
 }
 
 /// Only publish a complete measurement from a successful decoder. A missing
@@ -90,8 +90,8 @@ pub(super) async fn measure(
 ) -> Option<Meter> {
     let mut meter = super::ffmpeg();
     if recovered_duration.is_some() {
-        // The analysis decoder already recovered this file. Require the
-        // full duration here, even for works longer than its ten-minute sample.
+        // A damaged file. Its loudness is that of the part that decodes, the
+        // whole of it even for works longer than the ten-minute sample.
         meter.args([
             "-max_error_rate",
             super::DAMAGED,
@@ -174,10 +174,11 @@ pub(super) async fn measure(
 mod tests {
     use super::*;
     #[test]
-    fn recovery_needs_the_entire_mix() {
+    fn recovery_needs_enough_of_the_mix() {
         let report = b"out_time_us=600000000\nprogress=end\n";
         assert!(complete(report, 600.02));
-        assert!(!complete(report, 640.0));
+        assert!(complete(report, 640.0));
+        assert!(!complete(b"out_time_us=20000000\nprogress=end\n", 640.0));
         assert!(!complete(b"out_time_us=1000000\nprogress=continue\n", 1.0));
     }
     #[test]

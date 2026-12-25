@@ -114,8 +114,18 @@ struct Profile {
     meter: Option<mix::Meter>,
 }
 
-/// The share of damaged packets that a song may lose. A player skips them too.
-const DAMAGED: &str = "0.01";
+/// The share of broken packets at which FFmpeg gives up: none. A damaged file is
+/// read as far as it decodes, and `enough` says whether that is worth keeping.
+const DAMAGED: &str = "1";
+
+/// Sound of a damaged file that is enough to describe it, in seconds.
+const PART: f64 = 30.0;
+
+/// Whether what a damaged file gave is worth keeping: about its whole length, or
+/// enough of it to describe.
+fn enough(seconds: f64, duration: f64) -> bool {
+    reached(seconds, duration) || duration.is_finite() && seconds >= PART
+}
 
 /// Whether a decode that skipped damaged packets reached about the whole length.
 fn reached(seconds: f64, duration: f64) -> bool {
@@ -150,13 +160,13 @@ async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
             "pipe:1",
         ]);
     let bytes = probe::output(ffmpeg, 20 << 20).await;
-    input.reached()?;
+    input.whole()?;
     bytes
 }
 
 fn complete_audio(duration: f64, bytes: usize) -> bool {
     // At 16 kHz, mono s16le has 32,000 bytes per second.
-    duration.is_finite() && reached(bytes as f64 / 32_000.0, duration.min(600.0))
+    duration.is_finite() && enough(bytes as f64 / 32_000.0, duration.min(600.0))
 }
 
 /// The first ten minutes as 16 kHz mono, and the length if damaged packets
@@ -165,8 +175,7 @@ async fn decoded(file: &File, input: &MediaInput) -> Result<(Vec<u8>, Option<f64
     let found = match decode(input, false).await? {
         Some(bytes) => (bytes, None),
         None => {
-            // Many files have a few damaged packets. Require both a low
-            // error rate and the expected length.
+            // Many files have a few damaged packets, and some are cut off.
             let info = probe::read(file).await?;
             let duration = info["format"]["duration"]
                 .as_str()
@@ -176,6 +185,11 @@ async fn decoded(file: &File, input: &MediaInput) -> Result<(Vec<u8>, Option<f64
                 .await?
                 .filter(|data| complete_audio(duration, data.len()))
                 .context("audio decode failed")?;
+            damaged(&format!(
+                "analyzed {} of {} seconds",
+                bytes.len() / 32_000,
+                duration.min(600.0) as u64
+            ));
             (bytes, Some(duration))
         }
     };
@@ -202,7 +216,7 @@ async fn levels(file: &File) -> Result<Value> {
     let input = file.input().await?;
     let (bytes, _) = decoded(file, &input).await?;
     let found = tokio::task::spawn_blocking(move || dsp::features(&samples(&bytes))).await??;
-    input.reached()?;
+    input.whole()?;
     Ok(found.0)
 }
 
@@ -224,6 +238,19 @@ impl Lap {
 tokio::task_local! {
     /// Whether this job is for a song that nobody is playing.
     static LOW: bool;
+    /// The file of this job, to name it in the log.
+    static FILE: Option<Uuid>;
+}
+
+/// Says once for each file that it is damaged, whichever job or pass finds it.
+fn damaged(found: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let file = FILE.try_with(|file| *file).ok().flatten();
+    let new = file.is_none_or(|file| SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(file));
+    if new {
+        tracing::warn!(file_id = ?file, "damaged audio file, {found}");
+    }
 }
 
 /// FFmpeg, behind `nice` for work that nobody waits to hear.
@@ -290,7 +317,7 @@ async fn analyze(
         let ms = recovered.map(|seconds| (seconds * 1000.0) as i64);
         mix::measure(&input, recovered, ms, None).await
     };
-    input.reached()?;
+    input.whole()?;
     tracing::info!(decode_ms, clap_ms, meter_ms = lap.ms(), "analysis parts");
     details["mix"] = json!(meter.as_ref().map(|meter| meter.mix));
     Ok(Profile {
@@ -504,9 +531,28 @@ mod tests {
     fn recovery_needs_the_expected_audio_length() {
         assert!(complete_audio(347.297959, 11_113_536));
         assert!(complete_audio(700.0, 600 * 32_000));
-        assert!(!complete_audio(140.0, 139 * 32_000));
-        assert!(!complete_audio(42.0, 44 * 32_000));
+        // A short file as a whole, and a part of a longer one.
+        assert!(complete_audio(12.0, 12 * 32_000));
+        assert!(complete_audio(140.0, 30 * 32_000));
+        assert!(!complete_audio(140.0, 29 * 32_000));
+        assert!(!complete_audio(25.0, 20 * 32_000));
         assert!(!complete_audio(f64::INFINITY, 600 * 32_000));
         assert!(!complete_audio(f64::NAN, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_that_fails_is_no_damaged_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.wav"), [0; 4096]).unwrap();
+        let volume = Volume::fixture(&root);
+        let path = std::path::Path::new("a.wav");
+        let stamp = volume.stamp(path, &volume.stat(path).await.unwrap());
+        let file = volume.checked(path, &stamp).await.unwrap();
+        let input = file.input().await.unwrap();
+        // Every read of FFmpeg now fails, and not as an outage.
+        std::fs::write(root.join("a.wav"), b"changed").unwrap();
+        let err = decoded(&file, &input).await.unwrap_err();
+        assert!(crate::library::volume::unreachable(&err), "{err:#}");
     }
 }

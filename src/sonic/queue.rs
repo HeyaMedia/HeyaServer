@@ -696,7 +696,7 @@ async fn process(
         if missing_mix {
             let input = file.input().await?;
             mix = super::mix::measure(&input, None, None, None).await;
-            input.reached()?;
+            input.whole()?;
         }
     } else {
         profile = Some(analyze(&file, metered, known).await?);
@@ -780,6 +780,9 @@ async fn log_step(pool: &PgPool, job: &Job<Analyze>, started: Instant, done: boo
         "analysis step");
 }
 
+/// Snoozes of a minute each before a read that fails counts as an attempt: a day.
+const PATIENT: i64 = 24 * 60;
+
 /// An address of a share or of a stream can hold a name and a password.
 fn without_addresses(text: &str) -> String {
     text.split_whitespace()
@@ -844,7 +847,14 @@ impl Worker<Analyze> for Analyzer {
         // other steps. Loudness with 3 is of a song further down a list.
         let playing = job.row.priority == 1
             || job.row.priority == 3 && !matches!(job.args.target, Target::Loudness { .. });
-        let run = super::LOW.scope(!playing, run);
+        let file = match job.args.target {
+            Target::File { file_id, .. }
+            | Target::Now { file_id, .. }
+            | Target::Loudness { file_id, .. }
+            | Target::Levels { file_id, .. } => Some(file_id),
+            _ => None,
+        };
+        let run = super::FILE.scope(file, super::LOW.scope(!playing, run));
         let started = Instant::now();
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => {
@@ -860,8 +870,14 @@ impl Worker<Analyze> for Analyzer {
         match result {
             Ok(outcome) => Ok(outcome),
             Err(err) if err.to_string() == "no audible signal" => Ok(WorkOutcome::Discard),
-            // Storage that went away is no failed attempt.
-            Err(err) if crate::library::volume::unreachable(&err) => {
+            // Storage that went away is no failed attempt. A file whose read
+            // still fails after a day, while its folder answers, fails as any
+            // other: a bad place on a disk would otherwise be read for ever.
+            Err(err)
+                if crate::library::volume::unreachable(&err)
+                    && (job.row.metadata.get::<i64>("snoozes").ok().flatten() < Some(PATIENT)
+                        || folder_is_away(&self.0, &job.args.target).await) =>
+            {
                 Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
             }
             Err(_) if folder_is_away(&self.0, &job.args.target).await => {
