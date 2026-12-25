@@ -360,3 +360,84 @@ async fn music_people_and_works_follow_identity_and_grants() {
     }
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_name_without_an_id_follows_the_credits_of_its_album_artist() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let data = tempfile::tempdir().unwrap();
+    let mut service = Service::new(url);
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    for name in ["Music", "hidden"] {
+        let folder = data.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        service
+            .json(&["library", "add", name, "music", folder.to_str().unwrap()])
+            .await;
+    }
+    for (library, artist, album, tracks) in [
+        ("Music", "Band", "First", &["a", "b"][..]),
+        ("Music", "Band", "Second", &["c"][..]),
+        ("hidden", "Ghost", "Secret", &["s"][..]),
+    ] {
+        if album != "Second" {
+            entity(&db, library, artist, "artist", None).await;
+        }
+        entity(&db, library, album, "album", Some(artist)).await;
+        for track in tracks {
+            entity(&db, library, track, "track", Some(album)).await;
+        }
+    }
+    credit(&db, "a", "composer", "Jo Writer", Some(WILLIAMS)).await;
+    credit(&db, "c", "composer", "Jo Writer", None).await;
+    // The same name elsewhere proves nothing.
+    credit(&db, "s", "composer", "Jo Writer", None).await;
+
+    let viewer = service.account("viewer", "Music").await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &viewer).await;
+    let rows = async || -> Vec<(uuid::Uuid, String)> {
+        sqlx::query_as("SELECT scope_id,mbid::text FROM music_name_people WHERE folded='jo writer'")
+            .fetch_all(&db)
+            .await
+            .unwrap()
+    };
+    let tracks = async |mbid: &str| -> Value {
+        let key = encode(&format!("mbid:{mbid}"));
+        api.get(&format!("/v1/music/person?key={key}")).await["track_ids"].clone()
+    };
+    let worker = service.start("worker").await;
+    for _ in 0..900 {
+        if !rows().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let band: uuid::Uuid = sqlx::query_scalar("SELECT md5('Band')::uuid")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(rows().await, [(band, WILLIAMS.to_owned())]);
+    assert_eq!(tracks(WILLIAMS).await.as_array().unwrap().len(), 2);
+
+    // A second person of that name: the credit with its own ID keeps it, and
+    // the one without becomes nameless again.
+    credit(&db, "b", "composer", "Jo Writer", Some(OTHER_WILLIAMS)).await;
+    sqlx::query("UPDATE background_rounds SET marked_at='epoch' WHERE job='music_names'")
+        .execute(&db)
+        .await
+        .unwrap();
+    for _ in 0..900 {
+        if rows().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(rows().await.is_empty());
+    assert_eq!(tracks(WILLIAMS).await, json!([id(&db, "a").await]));
+    assert_eq!(tracks(OTHER_WILLIAMS).await, json!([id(&db, "b").await]));
+    worker.stop().await;
+    server.stop().await;
+}

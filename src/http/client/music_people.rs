@@ -47,6 +47,8 @@ macro_rules! any_role {
     };
 }
 
+use names::derived_id;
+
 /// The credits on available tracks and albums in the libraries of account `$1`.
 /// PostgreSQL pushes the conditions of each use into the indexes.
 macro_rules! credit {
@@ -57,7 +59,16 @@ macro_rules! credit {
         concat!(
             "credit AS NOT MATERIALIZED (
             SELECT c.entity_id,c.role,c.name,lower(btrim(c.name)) AS folded,e.library_id,
-                c.musicbrainz_key AS mbid,c.artist_id,
+                c.musicbrainz_key AS own,
+                coalesce(c.musicbrainz_key,",
+            derived_id!(
+                "e.library_id",
+                "coalesce(al.id,e.id)",
+                "coalesce(al.parent_id,e.parent_id)",
+                "lower(btrim(c.name))",
+                "c.artist_id"
+            ),
+            ") AS mbid,c.artist_id,
                 CASE WHEN e.kind='track' THEN e.id END AS track_id,
                 CASE WHEN e.kind='track' THEN al.id ELSE e.id END AS album_id
             FROM music_contributors c
@@ -87,12 +98,13 @@ macro_rules! person {
                     SELECT $3::text UNION
                     SELECT folded FROM credit WHERE ",
             any_role!(),
-            " AND mbid=$2)
+            " AND own=$2)
                 GROUP BY folded),
             mine AS MATERIALIZED (
-                SELECT * FROM credit WHERE ",
+                SELECT credit.* FROM credit JOIN wanted USING(folded)
+                WHERE ",
             any_role!(),
-            " AND mbid=$2
+            " AND credit.mbid=$2
                 UNION ALL
                 SELECT credit.* FROM credit JOIN wanted USING(folded)
                 WHERE ",
@@ -204,6 +216,7 @@ macro_rules! works {
 }
 
 pub(crate) mod lists;
+mod names;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()

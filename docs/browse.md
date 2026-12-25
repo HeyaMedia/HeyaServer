@@ -466,6 +466,9 @@ right away. The page of one person or work reads the credits themselves.
 
 A name without an ID counts under an ID when the visible credits give that name exactly one.
 A key with such a name returns the `mbid:` key. Two different IDs never merge.
+A credit without an ID also takes an ID from the other credits of its album artist, or of its compilation album,
+in the same library. They must give the name one ID only. The album artist's own name means the album artist.
+One word that two people bear needs two songs or albums. The worker rebuilds this at most every 10 minutes.
 A work without an ID is identified by its title and its composers. Treat a work key as opaque.
 Send each key as a percent-encoded query value.
 

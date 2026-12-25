@@ -3,6 +3,7 @@
 //! `music_person_credits` and `music_work_credits` and counts again only the
 //! names and works that they carry. A read of all credits fills the page until
 //! those tables are filled, and once a day after that.
+use super::names::{self, derived_id};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -172,6 +173,7 @@ async fn step(pool: &PgPool, asked: bool) -> sqlx::Result<bool> {
     .fetch_one(pool)
     .await?;
     let more = round(pool).await?;
+    names::rebuild(pool).await?;
     if daily {
         pass(pool).await?;
         sqlx::query(
@@ -424,6 +426,7 @@ async fn fill(pool: &PgPool, after: Option<Uuid>) -> sqlx::Result<()> {
         let noted: i64 = sqlx::query_scalar("SELECT coalesce(max(id),0) FROM music_credit_names")
             .fetch_one(pool)
             .await?;
+        names::changed(&mut tx).await?;
         pass(pool).await?;
         sqlx::query("DELETE FROM music_credit_names WHERE id<=$1")
             .bind(noted)
@@ -471,6 +474,7 @@ async fn round(pool: &PgPool) -> sqlx::Result<bool> {
         .fetch_all(&mut *tx)
         .await?;
         store(&mut tx, &items, true).await?;
+        names::changed(&mut tx).await?;
         // An artist among them: the credits that name them. An album: the works
         // on it, whose composers may be the album's.
         sqlx::query(
@@ -637,10 +641,21 @@ async fn count(pool: &PgPool, noted: &[Noted], ids: &[i64]) -> sqlx::Result<()> 
 /// statement and then nests the steps, which takes minutes; of a table it knows
 /// the size.
 const PEOPLE_INPUT: [&str; 2] = [
-    "CREATE TEMP TABLE c_credit_people ON COMMIT DROP AS
-     SELECT library_id,role,name,folded,mbid,artist_id,
+    concat!(
+        "CREATE TEMP TABLE c_credit_people ON COMMIT DROP AS
+     SELECT c.library_id,role,name,folded,
+         coalesce(mbid,",
+        derived_id!(
+            "c.library_id",
+            "c.album_id",
+            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
+            "c.folded",
+            "c.artist_id"
+        ),
+        ") AS mbid,artist_id,
          CASE WHEN entity_id<>album_id THEN entity_id END AS track_id,album_id
-     FROM music_person_credits WHERE folded=ANY(ARRAY(SELECT folded FROM c_spellings))",
+     FROM music_person_credits c WHERE folded=ANY(ARRAY(SELECT folded FROM c_spellings))"
+    ),
     "ANALYZE c_credit_people",
 ];
 const WORKS_INPUT: [&str; 5] = [
@@ -651,11 +666,21 @@ const WORKS_INPUT: [&str; 5] = [
      WHERE folded=ANY(ARRAY(SELECT folded FROM c_work_titles))
          OR mbid=ANY(ARRAY(SELECT mbid FROM c_work_ids))",
     "ANALYZE c_work",
-    "CREATE TEMP TABLE c_credit ON COMMIT DROP AS
-     SELECT entity_id,library_id,role,name,folded,mbid FROM music_person_credits
+    concat!(
+        "CREATE TEMP TABLE c_credit ON COMMIT DROP AS
+     SELECT entity_id,library_id,role,name,folded,coalesce(mbid,",
+        derived_id!(
+            "c.library_id",
+            "c.album_id",
+            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
+            "c.folded",
+            "c.artist_id"
+        ),
+        ") AS mbid FROM music_person_credits c
      WHERE folded=ANY(ARRAY(SELECT folded FROM music_person_credits
          WHERE role='composer' AND entity_id=ANY(ARRAY(
-             SELECT track_id FROM c_work UNION SELECT album_id FROM c_work))))",
+             SELECT track_id FROM c_work UNION SELECT album_id FROM c_work))))"
+    ),
     "CREATE INDEX ON c_credit(entity_id)",
     "ANALYZE c_credit",
 ];
@@ -691,7 +716,15 @@ async fn count_works(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
         // only of the works that are counted here.
         ",
         theirs AS MATERIALIZED (
-            SELECT entity_id,library_id,role,name,folded,mbid FROM music_person_credits
+            SELECT entity_id,library_id,role,name,folded,coalesce(mbid,",
+        derived_id!(
+            "c.library_id",
+            "c.album_id",
+            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
+            "c.folded",
+            "c.artist_id"
+        ),
+        ") AS mbid FROM music_person_credits c
             WHERE folded=ANY(ARRAY(SELECT folded FROM composer UNION
                 SELECT folded FROM music_person_credits WHERE mbid=ANY(ARRAY(
                     SELECT substr(key,6)::uuid FROM composed WHERE key LIKE 'mbid:%'))))),
