@@ -259,6 +259,10 @@ If every album of an entry belongs to the other artist, the whole entry moves to
 
 Guests without albums of their own stay as they are.
 
+#### Names in the credits
+
+A tag entry such as "A, B" is read as two people only when each is a known person, and a name that a sign joins stays whole until MusicBrainz was asked whether it is one artist. A credit that names a person without an ID takes one only when the whole library has exactly one MusicBrainz ID for that name and that ID stands with the same role on the same song or album. Heya never picks an ID by looking a name up alone, because several artists can bear it.
+
 #### Artists that only their albums identify
 
 An artist without a match is bound to the record that its matched albums credit. Every matched album must credit that one main artist, and its title or an alias must be the artist's name.
