@@ -213,9 +213,15 @@ pub(super) struct Prepared {
     saved_artist_credit: bool,
     guard: Option<guard::Guard>,
     tracks_differ: bool,
+    seen: Vec<Uuid>,
 }
 
 impl Prepared {
+    /// The children that were read, and so are not missed.
+    pub(super) fn seen(&self) -> &[Uuid] {
+        &self.seen
+    }
+
     /// The album's record lists tracks, and no song of ours is one of them.
     pub(super) fn tracks_differ(&self) -> bool {
         self.tracks_differ
@@ -640,6 +646,7 @@ pub(super) async fn prepare(
         saved_artist_credit,
         guard,
         tracks_differ,
+        seen: children.iter().map(|child| child.id).collect(),
     })
 }
 

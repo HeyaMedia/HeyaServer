@@ -1300,6 +1300,20 @@ async fn publish(
         next_retry_at=NULL,attempts=0,last_error=NULL,refresh_request_key=NULL,dismissed_fingerprint=NULL
         WHERE entity_id=$1")
         .bind(job.id).bind(record.id).bind(key).execute(&mut *tx).await?;
+    // A child can close while its parent is first being published: it was not
+    // among those read, and found no published parent to read again.
+    if job.document_key.is_none() {
+        sqlx::query(
+            "UPDATE entity_metadata SET next_retry_at=now() WHERE entity_id=$1 AND EXISTS (
+                SELECT FROM entities c JOIN entity_metadata m ON m.entity_id=c.id
+                WHERE c.parent_id=$1 AND c.available AND m.match_state='no_match'
+                  AND m.provider_entity_key IS NULL AND c.id NOT IN (SELECT unnest($2::uuid[])))",
+        )
+        .bind(job.id)
+        .bind(children.seen())
+        .execute(&mut *tx)
+        .await?;
+    }
     hierarchy::apply(&mut tx, children).await?;
     tx.commit().await?;
     Ok(())

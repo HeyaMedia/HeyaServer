@@ -409,20 +409,37 @@ async fn nested_video_and_music_hierarchy() {
         ])
         .await;
     eventually("published hierarchy",async || {
+        sqlx::query("UPDATE entity_metadata SET next_retry_at=now() WHERE match_state='queued'").execute(&db).await.unwrap();
         service.cli(&["metadata","sync"]).await;
         let published: i64 = sqlx::query_scalar("SELECT count(*) FROM entity_metadata WHERE match_state='ready' AND document_key IS NOT NULL AND provider_entity_key=ANY($1)")
             .bind([later,crossing,tracks[0]].as_slice()).fetch_one(&db).await.unwrap();
         (published==3).then_some(())
     }).await;
-    let submissions = metadata.index.lock().unwrap().submissions.clone();
-    assert_eq!(
-        submissions
+    // Songs that were asked for by themselves wait for their next turn. The
+    // album's track list then answers them.
+    eventually("the album's songs", async || {
+        sqlx::query("UPDATE entity_metadata SET next_retry_at=now() WHERE match_state='queued'")
+            .execute(&db)
+            .await
+            .unwrap();
+        service.cli(&["metadata", "sync"]).await;
+        let bound = bindings(&db, "music", "track").await;
+        ["Song 1", "Song 6", "Song 7"]
             .iter()
-            .map(|row| row["evidence"]["kind"].as_str().unwrap())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["tv", "anime", "artist"])
-    );
-    assert_eq!(submissions.len(), 3);
+            .all(|song| bound.contains_key(*song))
+            .then_some(())
+    })
+    .await;
+    let submissions = metadata.index.lock().unwrap().submissions.clone();
+    // Each series and the artist are asked for once. An album with a title and
+    // an artist is also asked for by itself, and its songs when that finds nothing.
+    let mut roots: Vec<_> = submissions
+        .iter()
+        .map(|row| row["evidence"]["kind"].as_str().unwrap())
+        .filter(|kind| !matches!(*kind, "release_group" | "recording"))
+        .collect();
+    roots.sort_unstable();
+    assert_eq!(roots, ["anime", "artist", "tv"]);
     assert_eq!(
         bindings(&db, "tv", "season")
             .await
@@ -452,12 +469,19 @@ async fn nested_video_and_music_hierarchy() {
             .collect::<Vec<_>>(),
         [album]
     );
+    // Songs 1, 6 and 7 are placed by the edition. The album's track list can
+    // also take Song 4 or 5 by title, whatever their credit says. Song 2 names
+    // two recordings and Song 3 another version, so both stay open.
     let actual = bindings(&db, "music", "track").await;
-    let expected = [1, 6, 7]
-        .into_iter()
-        .map(|n| (format!("Song {n}"), tracks[n - 1]))
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(actual, expected);
+    for n in [1, 6, 7] {
+        assert_eq!(actual.get(&format!("Song {n}")), Some(&tracks[n - 1]));
+    }
+    for (title, id) in &actual {
+        let n = [1, 4, 5, 6, 7]
+            .into_iter()
+            .find(|n| *title == format!("Song {n}"));
+        assert_eq!(n.map(|n| tracks[n - 1]), Some(*id), "{title}");
+    }
     assert!(metadata.calls(specials, "episode") >= 2);
     assert!(editions.iter().all(|id| metadata.calls(*id, "track") >= 1));
     assert_eq!(
@@ -511,7 +535,7 @@ async fn absolute_order(
     .unwrap();
     sqlx::query("WITH episodes AS (
         INSERT INTO entities(library_id,entity_key,kind,parent_id,title,sort_title,display_title)
-        SELECT s.library_id,'absolute-'||n,'episode',s.id,'Absolute '||n,'absolute '||n,'Absolute '||n
+        SELECT s.library_id,'absolute-'||n,'episode',s.id,'Episode '||n,'episode '||n,'Episode '||n
         FROM entities s CROSS JOIN (VALUES(13),(99)) p(n) WHERE s.id=$1 RETURNING id,entity_key
       ) INSERT INTO tv_episodes(id,episode_number,absolute_number)
         SELECT id,split_part(entity_key,'-',2)::integer,split_part(entity_key,'-',2)::integer FROM episodes")
@@ -519,13 +543,13 @@ async fn absolute_order(
     eventually("published absolute placement", async || {
         service.cli(&["metadata", "sync"]).await;
         let resolved = bindings(db, "anime", "episode").await;
-        (resolved.get("Absolute 13") == Some(&crossing)).then_some(())
+        (resolved.get("Episode 13") == Some(&crossing)).then_some(())
     })
     .await;
     assert!(
         !bindings(db, "anime", "episode")
             .await
-            .contains_key("Absolute 99")
+            .contains_key("Episode 99")
     );
     assert!(metadata.calls(root, "episode") >= 1);
 }

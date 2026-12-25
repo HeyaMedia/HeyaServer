@@ -74,7 +74,7 @@ fn typed(name: &str) -> Value {
         "content_rating" => json!("15"),
         "genres" => json!(["Hand Genre"]),
         "keywords" => json!(["hand word"]),
-        "album_type" => json!("ep"),
+        "album_type" => json!("EP"),
         "label" => json!("Hand Label"),
         other => panic!("a field without a test value: {other}"),
     }
@@ -325,6 +325,10 @@ async fn proof(kind: &str) {
         }
         _ => {
             let (artist, album, _, tracks) = music(&mut index);
+            // The service also knows the album by its title.
+            if kind == "album" {
+                index.roots.insert("release_group".into(), album);
+            }
             let (record, other) = match kind {
                 "artist" => (artist, index.edition("artist", "Alex Trio", json!({}))),
                 "album" => (
@@ -552,5 +556,7 @@ proofs!(
     series_edits_survive: "series",
     season_edits_survive: "season",
     episode_edits_survive: "episode",
-    artist_edits_survive: "artist"
+    artist_edits_survive: "artist",
+    album_edits_survive: "album",
+    song_edits_survive: "track"
 );

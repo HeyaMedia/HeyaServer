@@ -1767,6 +1767,12 @@ async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) ->
                     .fetch_one(&mut *tx)
                     .await?;
             if let Some(parent) = parent {
+                // A parent that is being published right now is waited for,
+                // or it would count as not published and not be read again.
+                sqlx::query("SELECT FROM entity_metadata WHERE entity_id=$1 FOR SHARE")
+                    .bind(parent)
+                    .execute(&mut *tx)
+                    .await?;
                 hierarchy::queue(&mut tx, vec![parent]).await?;
                 // A new library leaves thousands of items due for a refresh.
                 // This song waits for its album, so the album goes first.
