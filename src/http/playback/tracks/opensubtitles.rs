@@ -38,7 +38,7 @@ const PARTS: [(&str, &[u8]); 3] = [
 ];
 
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
-    Client::builder()
+    crate::outbound::builder()
         .user_agent(concat!("Heya v", env!("CARGO_PKG_VERSION")))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())

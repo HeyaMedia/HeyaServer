@@ -5,7 +5,7 @@ use std::{io::Read, path::Path, time::Duration};
 use tokio::io::AsyncWriteExt;
 
 pub fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(crate::outbound::builder()
         .https_only(true)
         .user_agent("Heya")
         .timeout(Duration::from_secs(300))

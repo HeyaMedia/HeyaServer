@@ -57,8 +57,8 @@ fn loopback(address: &str) -> bool {
     })
 }
 
-fn builder() -> reqwest::ClientBuilder {
-    Client::builder()
+fn configured(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder
         .timeout(TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
         .user_agent("heya")
@@ -66,9 +66,11 @@ fn builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-static ONLINE: LazyLock<Option<Client>> = LazyLock::new(|| builder().build().ok());
+static ONLINE: LazyLock<Option<Client>> =
+    LazyLock::new(|| configured(crate::outbound::builder()).build().ok());
 /// A server at home is asked directly, never through a proxy.
-static HOME: LazyLock<Option<Client>> = LazyLock::new(|| builder().no_proxy().build().ok());
+static HOME: LazyLock<Option<Client>> =
+    LazyLock::new(|| configured(crate::outbound::direct()).build().ok());
 
 /// One request at a time for each server.
 static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
@@ -298,6 +300,9 @@ async fn reach(url: &str) -> Result<Client, Stop> {
         .ok_or_else(unreachable)?
         .trim_matches(['[', ']']);
     let port = parsed.port_or_known_default().ok_or_else(unreachable)?;
+    if crate::outbound::blocked(host) {
+        return Err(unreachable());
+    }
     let found: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::net::lookup_host((host, port)),
@@ -312,8 +317,7 @@ async fn reach(url: &str) -> Result<Client, Stop> {
     if !found.iter().all(|address| private_ip(address.ip())) {
         return Err(Stop("needs_https"));
     }
-    builder()
-        .no_proxy()
+    configured(crate::outbound::direct())
         .resolve_to_addrs(host, &found)
         .build()
         .map_err(|_| unreachable())

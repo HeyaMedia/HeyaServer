@@ -37,7 +37,7 @@ pub(super) fn base(variable: &str, default: &str) -> String {
 }
 
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
-    Client::builder()
+    crate::outbound::builder()
         .timeout(TIMEOUT)
         .user_agent("heya")
         .referer(false)

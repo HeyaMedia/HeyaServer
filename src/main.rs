@@ -11,6 +11,7 @@ mod keys;
 mod library;
 mod metadata;
 mod operations;
+mod outbound;
 mod pinned;
 mod rights;
 mod rounds;
@@ -185,6 +186,9 @@ async fn run(
             load.await;
             Ok(())
         });
+        if outbound::offline() {
+            tracing::info!("offline: no requests leave this computer");
+        }
         tracing::info!(address = %socket.local_addr()?, version = VERSION, "serving {TITLE}");
         tasks.spawn(async move {
             axum::serve(

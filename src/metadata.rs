@@ -50,7 +50,7 @@ pub(crate) use episodes::{ListedEpisode, SeasonList};
 pub(crate) use evidence::load_local as local_evidence;
 pub(crate) use evidence::{name_key, performer, scope_series_ids, tag_mbid, usable_claim};
 use heya_metadata_client::{
-    Client, Read, Uuid,
+    Read, Uuid,
     api::{LinkQuery, Search},
 };
 pub(crate) use hierarchy::parts;
@@ -206,7 +206,7 @@ impl Metadata {
             } => {
                 let token = std::env::var("HEYA_METADATA_TOKEN")
                     .context("set HEYA_METADATA_TOKEN to your installation's metadata token")?;
-                let client = Client::new(&self.url, &token)?;
+                let client = crate::outbound::metadata(&self.url, &token)?;
                 let checked = hierarchy::reconcile_series(&local().await?, &client, id).await?;
                 return json(&serde_json::json!({"checked": checked}));
             }
@@ -253,7 +253,7 @@ impl Metadata {
         };
         let token = std::env::var("HEYA_METADATA_TOKEN")
             .context("set HEYA_METADATA_TOKEN to your installation's metadata token")?;
-        let client = Client::new(&self.url, &token)?;
+        let client = crate::outbound::metadata(&self.url, &token)?;
         let lang = Some(self.language.as_str());
         match action {
             Action::Sync => json(

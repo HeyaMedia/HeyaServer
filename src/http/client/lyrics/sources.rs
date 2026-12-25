@@ -30,7 +30,7 @@ const KEPT: usize = 3;
 const VERSIONS: [&str; 5] = ["live", "remix", "instrumental", "cover", "karaoke"];
 
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
-    Client::builder()
+    crate::outbound::builder()
         .timeout(TIMEOUT)
         .user_agent(concat!("Heya/", env!("CARGO_PKG_VERSION")))
         .referer(false)

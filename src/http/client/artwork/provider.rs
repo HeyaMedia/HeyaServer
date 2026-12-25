@@ -10,9 +10,8 @@ const TIMEOUT: Duration = Duration::from_secs(4);
 // Leave time for the listed size after a slow full-size download.
 const RESERVE: Duration = Duration::from_secs(1);
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
-    Client::builder()
+    crate::outbound::direct()
         .https_only(true)
-        .no_proxy()
         .timeout(TIMEOUT)
         .redirect(Policy::custom(|hop| {
             let archive = hop
@@ -246,9 +245,8 @@ static FIXTURE: LazyLock<Option<(Client, Url)>> = LazyLock::new(|| {
     }
     let pem = std::fs::read(std::env::var_os("HEYA_ARTWORK_TEST_CA")?).ok()?;
     let ca = reqwest::Certificate::from_pem(&pem).ok()?;
-    let client = Client::builder()
+    let client = crate::outbound::direct()
         .https_only(true)
-        .no_proxy()
         .timeout(TIMEOUT)
         .tls_certs_only([ca])
         .redirect(Policy::none())

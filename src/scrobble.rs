@@ -50,7 +50,7 @@ static BASE: LazyLock<String> = LazyLock::new(|| {
 });
 
 static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
-    reqwest::Client::builder()
+    crate::outbound::builder()
         .timeout(Duration::from_secs(10))
         .user_agent("heya")
         .referer(false)

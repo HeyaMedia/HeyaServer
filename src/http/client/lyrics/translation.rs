@@ -33,7 +33,7 @@ pub(in crate::http) const MONTH_SETTING: &str = "translation_month";
 pub(in crate::http) const DAY_SETTING: &str = "translation_day";
 
 static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
-    Client::builder()
+    crate::outbound::builder()
         .timeout(TIMEOUT)
         .user_agent(concat!("Heya/", env!("CARGO_PKG_VERSION")))
         .referer(false)

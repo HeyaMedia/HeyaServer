@@ -397,7 +397,7 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
     let root =
         std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
     // Unattended work leaves room for what a person asks for.
-    let client = Client::new(&root, &token)?.background();
+    let client = crate::outbound::metadata(&root, &token)?.background();
     // Looks through all of its files, so not on a thread of the server.
     tokio::task::spawn_blocking(|| {
         heya_metadata_client::keep_documents_in(crate::storage::dir("metadata-shared"));

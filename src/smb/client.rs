@@ -93,7 +93,11 @@ pub(super) fn config(server: &Server) -> ClientConfig {
         None => (String::new(), "Guest".into()),
     };
     ClientConfig {
-        addr: url::addr(&server.host, server.port),
+        addr: if crate::outbound::blocked(&server.host) {
+            "127.0.0.1:1".into()
+        } else {
+            url::addr(&server.host, server.port)
+        },
         username,
         domain,
         password: server

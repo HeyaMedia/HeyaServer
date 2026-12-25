@@ -36,6 +36,10 @@ pub(super) fn name() -> String {
 }
 
 pub(super) async fn enabled(pool: &PgPool) -> sqlx::Result<bool> {
+    // An offline server is not announced, whatever the setting says.
+    if crate::outbound::offline() {
+        return Ok(false);
+    }
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM config WHERE account_id IS NULL AND key=$1 AND value='true')",
     )

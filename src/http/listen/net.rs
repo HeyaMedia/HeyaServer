@@ -1,7 +1,7 @@
 //! Keep untrusted feed URLs out of the server's private network.
 use crate::addresses::public_ip;
 use reqwest::{
-    Client, Response, StatusCode, Url,
+    Response, StatusCode, Url,
     dns::{Addrs, Name, Resolve, Resolving},
     header,
 };
@@ -158,6 +158,9 @@ async fn resolve(host: &str) -> Result<Vec<SocketAddr>, Error> {
     if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
         return checked_addresses(std::iter::once(SocketAddr::new(ip, 443)));
     }
+    if crate::outbound::blocked(host) {
+        return Err(Error::Unreachable);
+    }
     let host = host.to_owned();
     let permit = DNS
         .clone()
@@ -243,8 +246,7 @@ async fn step(
         host: host.into(),
         addresses: addresses(target).await?,
     };
-    let client = Client::builder()
-        .no_proxy()
+    let client = crate::outbound::direct()
         .user_agent("heya")
         .https_only(secure)
         .referer(false)
