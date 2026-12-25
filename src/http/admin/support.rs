@@ -150,11 +150,7 @@ struct TaskCount {
 }
 
 async fn bundle(actor: Admin, State(pool): State<PgPool>) -> Result<Response> {
-    let redactor =
-        Redactor::new(std::env::vars_os().filter_map(|(name, value)| {
-            Some((name.into_string().ok()?, value.into_string().ok()?))
-        }))
-        .map_err(ApiError::unavailable)?;
+    let redactor = Redactor::from_environment()?;
     let generated_at = chrono::Utc::now();
 
     let processes: Vec<Process> = sqlx::query_as(
@@ -326,7 +322,7 @@ fn zipped(files: &[(&str, Vec<u8>)]) -> zip::result::ZipResult<Vec<u8>> {
 
 /// Removes secrets from a log line or name. File paths, titles, host names and
 /// account names can remain.
-struct Redactor {
+pub(super) struct Redactor {
     /// Secret values from the environment, removed wherever they occur.
     known: Vec<String>,
     url: Regex,
@@ -338,6 +334,20 @@ struct Redactor {
 }
 
 impl Redactor {
+    /// One that also knows the secrets of this process.
+    pub(super) fn from_environment() -> Result<Self> {
+        Self::new(std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        }))
+        .map_err(ApiError::unavailable)
+    }
+
+    /// Cleans a log line as the log routes send it out.
+    pub(super) fn line(&self, message: &mut String, details: &mut String) {
+        *message = self.clean(message);
+        *details = self.clean(details);
+    }
+
     fn new(
         environment: impl IntoIterator<Item = (String, String)>,
     ) -> std::result::Result<Self, regex::Error> {
@@ -422,4 +432,23 @@ fn opaque(word: &str) -> bool {
         && word.bytes().any(|b| b.is_ascii_digit())
         && word.bytes().filter(|b| matches!(b, b'_' | b'-')).count() <= 3;
     mixed || word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_line_goes_out_without_its_secrets() {
+        let redactor = Redactor::new([]).unwrap();
+        let mut message = "could not read https://me:hunter2pass@host.test/feed".to_owned();
+        let made_up = "abc123".repeat(2);
+        let mut details = format!("token={made_up} url=http://host.test/a?user=me&sig=99");
+        redactor.line(&mut message, &mut details);
+        let line = format!("{message} {details}");
+        for secret in ["hunter2pass", &made_up, "sig=99", "user=me"] {
+            assert!(!line.contains(secret), "{secret} in {line}");
+        }
+        assert!(line.contains("host.test"), "{line}");
+    }
 }

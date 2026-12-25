@@ -85,8 +85,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 }
 
 /// Separate worker and cron processes keep running.
-async fn restart(_: Admin) -> StatusCode {
+async fn restart(actor: Admin, State(pool): State<PgPool>) -> StatusCode {
     tracing::warn!("an administrator asked for a restart");
+    // Written before the stop, which ends this process. A database that does
+    // not answer can be the reason for the restart, so it does not hold it up.
+    let written = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut conn = pool.acquire().await?;
+        audit(&mut conn, &actor, "server.restart", "server").await?;
+        Ok::<_, ApiError>(())
+    })
+    .await;
+    if !matches!(written, Ok(Ok(()))) {
+        tracing::warn!("the restart is not in the audit log");
+    }
     // Let this answer leave first.
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -539,17 +550,27 @@ fn wanted(
 }
 
 async fn logs(_: Admin, Query(p): Query<LogPage>) -> Result<Json<Vec<journal::Line>>> {
-    Ok(Json(journal::read(
+    let redactor = super::support::Redactor::from_environment()?;
+    let mut lines = journal::read(
         &wanted(p.level, p.part, p.q)?,
         p.until,
         p.before,
         p.after,
         limit(p.limit) as usize,
-    )))
+    );
+    for line in &mut lines {
+        redactor.line(&mut line.message, &mut line.details);
+    }
+    Ok(Json(lines))
 }
 
 async fn log_summary(_: Admin, Query(p): Query<LogFilter>) -> Result<Json<journal::Summary>> {
-    Ok(Json(journal::summary(&wanted(p.level, p.part, p.q)?)))
+    let redactor = super::support::Redactor::from_environment()?;
+    let mut summary = journal::summary(&wanted(p.level, p.part, p.q)?);
+    for line in &mut summary.repeated {
+        redactor.line(&mut line.message, &mut line.details);
+    }
+    Ok(Json(summary))
 }
 
 #[derive(Serialize, JsonSchema)]
