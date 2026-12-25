@@ -779,20 +779,35 @@ async fn sweep(pool: &PgPool) -> Result<()> {
 
 /// Recover listens whose job gave up, or finished as they completed.
 pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
-    let mut timer = tokio::time::interval(SWEEP);
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        timer.tick().await;
-        if let Err(error) = sweep(pool).await {
-            tracing::warn!(%error, "could not queue waiting ListenBrainz listens");
+    let waiting = async {
+        let mut timer = tokio::time::interval(SWEEP);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if let Err(error) = sweep(pool).await {
+                tracing::warn!(%error, "could not queue waiting ListenBrainz listens");
+            }
+            if let Err(error) = lastfm::sweep(pool).await {
+                tracing::warn!(%error, "could not queue waiting Last.fm listens");
+            }
+            if let Err(error) = playlists::sync_due(pool).await {
+                tracing::warn!(%error, "could not sync playlists");
+            }
         }
-        if let Err(error) = lastfm::sweep(pool).await {
-            tracing::warn!(%error, "could not queue waiting Last.fm listens");
+    };
+    // Apart from the others: comparing every song of a library takes a while.
+    let arrived = async {
+        let mut timer = tokio::time::interval(SWEEP);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            if let Err(error) = history::arrivals(pool).await {
+                tracing::warn!(%error, "could not add the plays of songs that arrived");
+            }
         }
-        if let Err(error) = playlists::sync_due(pool).await {
-            tracing::warn!(%error, "could not sync playlists");
-        }
-    }
+    };
+    let ((), ()) = tokio::join!(waiting, arrived);
+    Ok(())
 }
 
 #[derive(Serialize, JsonSchema)]

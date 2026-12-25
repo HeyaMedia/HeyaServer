@@ -132,6 +132,7 @@ async fn listenbrainz_scrobbling() {
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
     service.setting("HEYA_LISTENBRAINZ_URL", format!("http://{address}"));
+    service.setting("HEYA_ARRIVAL_SETTLE_SECONDS", "0");
     // The server seals the token and the worker opens it.
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
@@ -485,6 +486,103 @@ async fn listenbrainz_scrobbling() {
     assert_eq!(other["waiting"], 0);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(shared.lock().unwrap().requests.len(), 9);
+
+    // A kept listen becomes a play, with its ID, when its song is open to the
+    // account, without a new import. The worker looks when it starts.
+    worker.stop().await;
+    let arrived: Uuid = sqlx::query_scalar(
+        "WITH account AS (SELECT account_id FROM play_events LIMIT 1),
+         stale AS (
+            INSERT INTO outside_seen(account_id,song,open)
+            SELECT account_id,'00000000-0000-0000-0000-000000000000','' FROM account
+            ON CONFLICT(account_id) DO UPDATE SET open=''
+         )
+         INSERT INTO outside_listens(account_id,source,artist,title,artist_key,title_key,
+            started_at,played_ms)
+         SELECT account_id,'lastfm','Artist','Fourth','artist','fourth',to_timestamp($1),0
+         FROM account RETURNING id",
+    )
+    .bind(HEARD - 5000)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let worker = service.start("worker").await;
+    let source = eventually("the listen is a play", async || {
+        sqlx::query_scalar::<_, String>("SELECT source FROM play_events WHERE id=$1")
+            .bind(arrived)
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(source, "lastfm");
+
+    // The ordinary pass looks only at songs added since the last one. A song
+    // that the age limit closes does not turn its listen into a play.
+    let position = "SELECT open FROM outside_seen";
+    let before: String = sqlx::query_scalar(position).fetch_one(&db).await.unwrap();
+    worker.stop().await;
+    sqlx::query(
+        "UPDATE accounts SET max_age=12,show_unrated=true
+         WHERE id=(SELECT account_id FROM play_events LIMIT 1)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let worker = service.start("worker").await;
+    eventually("the limit is noted", async || {
+        let now: String = sqlx::query_scalar(position).fetch_one(&db).await.unwrap();
+        (now != before).then_some(())
+    })
+    .await;
+    worker.stop().await;
+    let mut kept = Vec::new();
+    for (number, title, age) in [(1, "Closed", Some(18_i16)), (2, "Fifth", None)] {
+        sqlx::query(
+            "INSERT INTO entities(library_id,id,entity_key,kind,parent_id,title,display_title,
+                sort_title,search_terms,available)
+             SELECT library_id,uuidv7(),'test-'||$1,'track',parent_id,$1,$1,sort_title,
+                search_terms,true FROM entities WHERE kind='track' AND display_title='Fourth'",
+        )
+        .bind(title)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE entities SET min_age=$2 WHERE display_title=$1")
+            .bind(title)
+            .bind(age)
+            .execute(&db)
+            .await
+            .unwrap();
+        let listen: Uuid = sqlx::query_scalar(
+            "INSERT INTO outside_listens(account_id,source,artist,title,artist_key,title_key,
+                started_at,played_ms)
+             SELECT account_id,'lastfm','Artist',$1,'artist',lower($1),to_timestamp($2),0
+             FROM play_events LIMIT 1 RETURNING id",
+        )
+        .bind(title)
+        .bind(HEARD - 9000 + number * 100)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        kept.push(listen);
+    }
+    let worker = service.start("worker").await;
+    // The later listen is a play, so the earlier one was looked at too.
+    eventually("the added song has its play", async || {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM play_events WHERE id=$1")
+            .bind(kept[1])
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+    })
+    .await;
+    let closed: i64 = sqlx::query_scalar("SELECT count(*) FROM outside_listens WHERE id=$1")
+        .bind(kept[0])
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(closed, 1);
 
     worker.stop().await;
     server.stop().await;

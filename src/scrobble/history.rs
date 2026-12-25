@@ -389,10 +389,22 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     pub(crate) async fn read(pool: &PgPool, account: Uuid) -> sqlx::Result<Self> {
+        Self::read_between(pool, account, Uuid::nil(), Uuid::max(), Duration::ZERO).await
+    }
+
+    /// The songs with an ID in the range. A song that the account's age limit
+    /// hides is not one of them: a play of it would show that it is there.
+    /// `pause` is a wait between pages, for a read that nobody waits for.
+    async fn read_between(
+        pool: &PgPool,
+        account: Uuid,
+        mut after: Uuid,
+        upto: Uuid,
+        pause: Duration,
+    ) -> sqlx::Result<Self> {
         let mut catalog = Self::default();
-        let mut after = Uuid::nil();
         loop {
-            let songs: Vec<Song> = sqlx::query_as(
+            let songs: Vec<Song> = sqlx::query_as(concat!(
                 "SELECT t.id,t.display_title AS title,t.duration_ms,
                     array_remove(ARRAY[ar.display_title]||ARRAY(SELECT a.display_title
                         FROM music_credits c JOIN entities a ON a.id=c.artist_id
@@ -404,17 +416,20 @@ impl Catalog {
                  JOIN libraries l ON l.id=t.library_id AND l.kind='music' AND l.removed_at IS NULL
                  LEFT JOIN entities al ON al.id=t.parent_id
                  LEFT JOIN entities ar ON ar.id=al.parent_id
-                 WHERE t.kind='track' AND t.available AND t.id>$2
-                 ORDER BY t.id LIMIT 5000",
-            )
+                 WHERE t.kind='track' AND t.available AND t.id>$2 AND t.id<=$3",
+                crate::rights::age_open!("t", "$1"),
+                " ORDER BY t.id LIMIT 5000"
+            ))
             .bind(account)
             .bind(after)
+            .bind(upto)
             .fetch_all(pool)
             .await?;
             let Some(last) = songs.last() else {
                 return Ok(catalog);
             };
             after = last.id;
+            tokio::time::sleep(pause).await;
             for song in songs {
                 let entry = (song.id, song.duration_ms);
                 if let Some(id) = song.recording.as_deref().and_then(tag_mbid) {
@@ -562,11 +577,40 @@ async fn store(
     listens: Vec<Heard>,
 ) -> Result<()> {
     let (account, device) = key;
-    let source = if device == LASTFM {
-        "lastfm"
-    } else {
-        "listenbrainz"
-    };
+    let counts = add(pool, account, device, catalog, listens).await?;
+    update(key, |import| {
+        import.read += read as u64;
+        import.added += counts.added;
+        import.already_here += counts.matched.saturating_sub(counts.added);
+        import.unmatched += counts.unmatched;
+    });
+    Ok(())
+}
+
+struct Counts {
+    added: u64,
+    matched: u64,
+    unmatched: u64,
+}
+
+/// The device name of an imported play, and its source.
+const SERVICES: [(&str, &str); 3] = [
+    (LISTENBRAINZ, "listenbrainz"),
+    (LASTFM, "lastfm"),
+    ("Plex", "plex"),
+];
+
+async fn add(
+    pool: &PgPool,
+    account: Uuid,
+    device: &str,
+    catalog: &Catalog,
+    listens: Vec<Heard>,
+) -> sqlx::Result<Counts> {
+    let source = SERVICES
+        .iter()
+        .find(|(name, _)| *name == device)
+        .map_or("listenbrainz", |(_, source)| source);
     let (mut number, mut song, mut at, mut length, mut chosen) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut artists, mut titles) = (Vec::new(), Vec::new());
@@ -658,11 +702,118 @@ async fn store(
     .bind(titles)
     .fetch_one(pool)
     .await?;
-    update(key, |import| {
-        import.read += read as u64;
-        import.added += added as u64;
-        import.already_here += matched.saturating_sub(added as u64);
-        import.unmatched += unmatched;
-    });
+    Ok(Counts {
+        added: added as u64,
+        matched,
+        unmatched,
+    })
+}
+
+/// A song has its names within this time after it is added.
+static SETTLE: LazyLock<i64> = LazyLock::new(|| {
+    std::env::var("HEYA_ARRIVAL_SETTLE_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3600)
+});
+
+/// Make plays of the kept listens whose songs arrived. It compares the songs
+/// added since the last time with them, and all songs only when more of them are
+/// open to the account than before.
+pub(crate) async fn arrivals(pool: &PgPool) -> Result<()> {
+    // An ID of a song begins with the time it was made.
+    let settled = Utc::now() - chrono::Duration::seconds(*SETTLE);
+    let settled = Uuid::from_u128((settled.timestamp_millis() as u128) << 80 | (u128::MAX >> 48));
+    let accounts: Vec<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        "SELECT q.id,q.open,s.song,s.open FROM (
+            SELECT a.id,md5(concat_ws('|',(SELECT string_agg(l.id::text,',' ORDER BY l.id)
+                    FROM library_access g JOIN libraries l ON l.id=g.library_id
+                        AND l.removed_at IS NULL
+                    WHERE g.account_id=a.id),a.max_age,a.show_unrated)) AS open
+            FROM accounts a
+            WHERE EXISTS (SELECT FROM outside_listens o WHERE o.account_id=a.id)
+         ) q LEFT JOIN outside_seen s ON s.account_id=q.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (account, open, song, was) in accounts {
+        // The first time there is nothing to do: an import has just compared
+        // every song, and what is added from now on comes later.
+        if let (Some(song), Some(was)) = (song, was) {
+            let after = if was == open { song } else { Uuid::nil() };
+            let pause = Duration::from_millis(100);
+            let catalog = Catalog::read_between(pool, account, after, settled, pause).await?;
+            arrived(pool, account, &catalog).await?;
+        }
+        sqlx::query(
+            "INSERT INTO outside_seen(account_id,song,open) VALUES($1,$2,$3)
+             ON CONFLICT(account_id) DO UPDATE SET song=excluded.song,open=excluded.open",
+        )
+        .bind(account)
+        .bind(settled)
+        .bind(open)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct Kept {
+    source: String,
+    artist: String,
+    album: Option<String>,
+    title: String,
+    started_at: DateTime<Utc>,
+    played_ms: i64,
+    recording: Option<Uuid>,
+}
+
+/// Add the kept listens that are among these songs, as their service's plays.
+async fn arrived(pool: &PgPool, account: Uuid, catalog: &Catalog) -> sqlx::Result<()> {
+    if catalog.names.is_empty() && catalog.recordings.is_empty() {
+        return Ok(());
+    }
+    let titles: HashSet<String> = catalog
+        .names
+        .keys()
+        .map(|(_, title)| title.chars().take(200).collect())
+        .collect();
+    let kept: Vec<Kept> = sqlx::query_as(
+        "SELECT source,artist,album,title,started_at,played_ms,recording FROM (
+            SELECT * FROM outside_listens WHERE account_id=$1 AND title_key=ANY($2)
+            UNION
+            SELECT * FROM outside_listens WHERE account_id=$1 AND recording=ANY($3)
+         ) o ORDER BY started_at,id",
+    )
+    .bind(account)
+    .bind(titles.into_iter().collect::<Vec<_>>())
+    .bind(catalog.recordings.keys().copied().collect::<Vec<_>>())
+    .fetch_all(pool)
+    .await?;
+    for (device, source) in SERVICES {
+        let listens: Vec<Heard> = kept
+            .iter()
+            .filter(|kept| kept.source == source)
+            .map(|kept| Heard {
+                at: kept.started_at,
+                artist: kept.artist.clone(),
+                album: kept.album.clone(),
+                title: kept.title.clone(),
+                recording: kept.recording,
+                duration_ms: (kept.played_ms > 0).then_some(kept.played_ms),
+            })
+            .filter(|listen| !catalog.find(listen).is_empty())
+            .collect();
+        let mut listens = listens.into_iter();
+        loop {
+            let page: Vec<Heard> = listens.by_ref().take(500).collect();
+            if page.is_empty() {
+                break;
+            }
+            add(pool, account, device, catalog, page).await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     Ok(())
 }
