@@ -1,0 +1,216 @@
+//! A whole entry moves to another artist of its name only on the word of
+//! releases that MusicBrainz holds, and it can be taken back.
+
+use axum::{
+    Json, Router,
+    extract::{Path as Segment, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use std::{
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use uuid::Uuid;
+
+use super::support::{Postgres, Service};
+
+// Not padded with one digit: such an ID counts as no MusicBrainz ID.
+const BOUND: Uuid = Uuid::from_u128(0x3b1c9f42_7a15_4c8e_9d21_5f6a8b2e41a1);
+const OTHER: Uuid = Uuid::from_u128(0x8e42d7a9_1c36_4b5f_a274_c9031d6f52b2);
+const ALBUM: Uuid = Uuid::from_u128(0x5a9f13c8_6d27_4e90_8b45_2e7c4a10d3c3);
+
+async fn record(Segment(id): Segment<Uuid>) -> Response {
+    if id != BOUND && id != OTHER {
+        return (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"}))).into_response();
+    }
+    let document = json!({"revision":1,"record":{
+        "id":id,"title":"Same Name","language":"en-US","detail":{"kind":"artist","data":{}},
+        "ids":{"musicbrainz":id},"aliases":[],"genres":[],"ratings":[],"artwork":[],
+        "counts":{},"evidence":{},"policy":1
+    }});
+    (
+        [("etag", "\"fixture\""), ("x-heya-freshness", "fresh")],
+        Json(document),
+    )
+        .into_response()
+}
+
+async fn metadata(proof: Arc<AtomicBool>) -> String {
+    let stream = Uuid::new_v4();
+    let app =
+        Router::new()
+            .route(
+                "/v1/changes",
+                get(move || async move {
+                    Json(json!({"stream_id":stream,"head":0,"next":0,"changes":[]}))
+                }),
+            )
+            .route(
+                "/v1/completions",
+                get(move || async move {
+                    Json(json!({"stream_id":stream,"head":0,"next":0,"completions":[]}))
+                }),
+            )
+            .route("/v1/catalog/{id}", get(record))
+            .route(
+                "/v1/catalog/{id}/links",
+                get(|| async { Json(json!({"revision":1,"links":[],"next":null})) }),
+            )
+            .route(
+                "/v1/catalog/{id}/discography",
+                get(|Segment(id): Segment<Uuid>| async move {
+                    Json(json!({"artist_id":id,"items":[]}))
+                }),
+            )
+            .route(
+                "/v1/artists/{id}/memberships",
+                get(|Segment(id): Segment<Uuid>| async move {
+                    Json(json!({"artist_id":id,"kind":null,"members":[],"groups":[]}))
+                }),
+            )
+            .route(
+                "/v1/artists/{id}/move-proof",
+                get(
+                    |State(proof): State<Arc<AtomicBool>>, Segment(id): Segment<Uuid>| async move {
+                        Json(json!({"artist_id":id,"credited":false,
+                        "page_proven":proof.load(Ordering::Relaxed),"page_disputed":false}))
+                    },
+                ),
+            )
+            .fallback(|uri: axum::http::Uri| async move {
+                eprintln!("the fixture has no {uri}");
+                StatusCode::NOT_FOUND
+            })
+            // What was asked and answered, shown when the test fails.
+            .layer(axum::middleware::from_fn(
+                |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let asked = format!("{} {}", request.method(), request.uri());
+                    let answer = next.run(request).await;
+                    eprintln!("{asked} {}", answer.status().as_u16());
+                    answer
+                },
+            ))
+            .with_state(proof);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+/// The ID that the entry is bound to, and the marks on its album.
+async fn state(db: &PgPool) -> (Option<String>, Vec<String>) {
+    sqlx::query_as(
+        "SELECT (SELECT string_agg(d.value,',') FROM entities_details d
+              WHERE d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal>=10000),
+           array(SELECT d.key FROM entities_details d WHERE d.entity_id=a.id
+              AND d.key LIKE 'namesake%' ORDER BY d.key)
+         FROM entities a JOIN entities e ON e.id=a.parent_id WHERE a.kind='album'",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("Same Name/2020 - Only Album");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("01 - Song.flac"), "song").unwrap();
+    let path = root.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "music", "music", path])
+        .await;
+    service.cli(&["library", "scan", "music"]).await;
+    service
+        .cli(&["library", "configure", "music", "--enrich", "true"])
+        .await;
+
+    // The entry is bound to one artist, and its only album is by the other.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state,language,refreshed_at)
+             SELECT id,CASE kind WHEN 'artist' THEN '{BOUND}'::uuid ELSE '{ALBUM}'::uuid END,
+                 'ready','en-US',now() FROM entities WHERE kind IN ('artist','album')
+             ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
+                 match_state='ready',refreshed_at=now();
+         INSERT INTO entities_details(entity_id,key,ordinal,value)
+             SELECT id,'musicbrainz',10000,'{BOUND}' FROM entities WHERE kind='artist';
+         INSERT INTO library_files_details(file_id,key,value)
+             SELECT id,'probe_music_tag_musicbrainz_albumid','{ALBUM}' FROM library_files;
+         INSERT INTO artist_credit_reads SELECT '{ALBUM}',id FROM entities WHERE kind='album';
+         INSERT INTO artist_credits(record,position,artist_record,name,mbid,featured)
+             VALUES('{ALBUM}',0,'{OTHER}','Same Name','{OTHER}',false);"
+    )))
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let proof = Arc::new(AtomicBool::new(false));
+    service.setting("HEYA_METADATA_URL", metadata(proof.clone()).await);
+    service.setting("HEYA_METADATA_TOKEN", "namesake-fixture");
+    service.setting("HEYA_DATA_DIR", cache.path().to_str().unwrap());
+
+    // The checks run in the worker, or in a sync that is asked for.
+    let sync = async || service.cli_log(&["metadata", "sync"]).await;
+
+    // Without proof the check looks at the entry and leaves it.
+    let log = sync().await;
+    let looked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM background_checks WHERE job='artist_albums:1')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let waiting: Vec<(String, String)> =
+        sqlx::query_as("SELECT job,state FROM background_checks ORDER BY 1")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    let kept: Vec<(String, String)> = sqlx::query_as(
+        "SELECT job,due_at::text FROM background_checks
+         UNION ALL SELECT 'round '||job,marked_at::text FROM background_rounds
+         UNION ALL SELECT 'credit read',record::text FROM artist_credit_reads
+         UNION ALL SELECT 'album '||match_state,coalesce(provider_entity_key::text,'-')
+             FROM entity_metadata ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(looked, "not looked at: {waiting:?}\n{kept:?}\n{log}");
+    assert_eq!(state(&db).await, (Some(BOUND.to_string()), vec![]), "{log}");
+
+    proof.store(true, Ordering::Relaxed);
+    sqlx::raw_sql(
+        "DELETE FROM background_checks WHERE job='artist_albums:1';
+         UPDATE entities SET changed_at=now() WHERE kind='artist';",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let log = sync().await;
+    let marks = vec!["namesake_artist".to_owned(), "namesake_from".to_owned()];
+    assert_eq!(state(&db).await, (Some(OTHER.to_string()), marks), "{log}");
+
+    sqlx::query(
+        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
+         SELECT 'namesake_undo:1',id,'',now(),0 FROM entities WHERE kind='album'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let log = sync().await;
+    assert_eq!(state(&db).await, (Some(BOUND.to_string()), vec![]), "{log}");
+}

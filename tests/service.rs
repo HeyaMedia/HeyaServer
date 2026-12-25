@@ -57,6 +57,8 @@ mod metadata_tree;
 mod missing_films;
 #[path = "service/music_people.rs"]
 mod music_people;
+#[path = "service/namesake_moves.rs"]
+mod namesake_moves;
 #[path = "service/person_redirect.rs"]
 mod person_redirect;
 #[path = "service/play_audio.rs"]

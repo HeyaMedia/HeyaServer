@@ -433,21 +433,42 @@ impl Reader<'_> {
 
     async fn profile(&mut self, id: Uuid) -> Option<Arc<Profile>> {
         let found = self.read_profile(id).await;
-        self.unsure |= found.is_none();
+        if found.is_none() {
+            self.unsure = true;
+            tracing::info!(id = %id, "no answer about a record; the entry waits");
+        }
         found
     }
 
     async fn releases(&mut self, artist: Uuid) -> Option<Arc<Vec<Release>>> {
         let found = self.read_releases(artist).await;
-        self.unsure |= found.is_none();
+        if found.is_none() {
+            self.unsure = true;
+            tracing::info!(artist = %artist, "no answer about a discography; the entry waits");
+        }
         found
     }
 
     /// The MusicBrainz artists that a search for this name finds.
     async fn namesakes(&mut self, name: &str) -> Option<Vec<(String, Uuid)>> {
         let found = self.read_namesakes(name).await;
-        self.unsure |= found.is_none();
+        if found.is_none() {
+            self.unsure = true;
+            tracing::info!(name = %name, "no answer about a search; the entry waits");
+        }
         found
+    }
+
+    /// Whether releases that MusicBrainz holds say that this record is the
+    /// artist's. `None` means that the service has no answer yet.
+    async fn proven(&mut self, artist: Uuid, record: Uuid) -> Option<bool> {
+        if self.late() {
+            return None;
+        }
+        let read = tokio::time::timeout(PATIENCE, self.client.move_proof(artist, record));
+        let proof = read.await.ok().and_then(Result::ok);
+        self.unsure |= proof.is_none();
+        proof.map(|proof| proof.holds())
     }
 
     async fn read_profile(&mut self, id: Uuid) -> Option<Arc<Profile>> {
@@ -574,17 +595,22 @@ impl Reader<'_> {
         // The ID that the album record itself credits.
         printed: Option<Uuid>,
         titles: &BTreeSet<String>,
-    ) -> Option<Option<Arc<Profile>>> {
+    ) -> Option<std::result::Result<Arc<Profile>, &'static str>> {
         if holds(&*self.releases(bound.record).await?, titles) > 0 {
-            return Some(None);
+            return Some(Err("the entry's artist lists a title of this record"));
         }
         if let Some(mbid) = printed {
-            return Some(self.profile(credited.record).await.filter(|found| {
-                found.mbid == Some(mbid) && bound.mbid.is_some_and(|other| other != mbid)
-            }));
+            let found = self.profile(credited.record).await?;
+            let is_other =
+                found.mbid == Some(mbid) && bound.mbid.is_some_and(|other| other != mbid);
+            return Some(if is_other {
+                Ok(found)
+            } else {
+                Err("the credited ID is not that of another MusicBrainz artist")
+            });
         }
         if titles.len() < PROOF {
-            return Some(None);
+            return Some(Err("one title does not name an artist"));
         }
         let mut names = bound.names.clone();
         names.extend(credited.names.iter().cloned());
@@ -615,7 +641,11 @@ impl Reader<'_> {
         }
         let mut owners = owners.into_values();
         let first = owners.next();
-        Some(first.filter(|_| owners.next().is_none()))
+        Some(match (first, owners.next()) {
+            (Some(found), None) => Ok(found),
+            (None, _) => Err("no artist of this name lists these titles"),
+            _ => Err("several artists of this name list these titles"),
+        })
     }
 }
 
@@ -964,6 +994,13 @@ fn others<'a>(
         .collect()
 }
 
+/// Say why an album of another record stays, so that a check that moves nothing
+/// shows its reason.
+fn stays(entry: &Held, album: &Held, why: &str) {
+    tracing::info!(artist=%entry.name, title=%album.title, album=%album.album,
+        record=%album.record, why, "the album stays");
+}
+
 /// Give the albums of a second artist their own entry. One entry in a pass.
 async fn albums(
     pool: &PgPool,
@@ -1101,16 +1138,24 @@ async fn albums(
             continue;
         }
         let mut owners: BTreeMap<Uuid, (Arc<Profile>, Vec<&Held>)> = BTreeMap::new();
-        let mut asked: HashMap<Uuid, Option<Arc<Profile>>> = HashMap::new();
+        let mut asked: HashMap<Uuid, std::result::Result<Arc<Profile>, &'static str>> =
+            HashMap::new();
         for (album, record, printed, printed_id) in other {
             let Some(credited) = reader.profile(record).await else {
                 continue;
             };
             let same_name =
                 |name: &String| *name == fold(&artist.name) || bound.names.contains(name);
-            if share(&bound, &credited)
-                || !same_name(&printed) && !credited.names.iter().any(same_name)
-            {
+            if share(&bound, &credited) {
+                stays(
+                    artist,
+                    album,
+                    "the credited record is the entry's own artist",
+                );
+                continue;
+            }
+            if !same_name(&printed) && !credited.names.iter().any(same_name) {
+                stays(artist, album, "the record credits another name");
                 continue;
             }
             let owner = match asked.get(&record) {
@@ -1125,43 +1170,79 @@ async fn albums(
                     owner
                 }
             };
-            let Some(owner) = owner else {
-                continue;
+            let owner = match owner {
+                Ok(owner) => owner,
+                Err(why) => {
+                    stays(artist, album, why);
+                    continue;
+                }
             };
             // The name in the tags must be a name of the artist that gets it.
             let spelled = plain(&artist.name);
             if !owner.names.iter().any(|name| plain(name) == spelled) {
+                stays(artist, album, "the other artist does not spell the name so");
                 continue;
             }
             // A singer and the band of that name keep one page.
-            if reader.linked(&bound, &owner).await != Some(false) {
-                continue;
+            match reader.linked(&bound, &owner).await {
+                Some(false) => {}
+                Some(true) => {
+                    stays(artist, album, "the two artists are one for the listener");
+                    continue;
+                }
+                None => {
+                    stays(artist, album, "no answer about the artist's members");
+                    continue;
+                }
             }
             let Some(own) = reader.releases(bound.record).await else {
                 continue;
             };
             let names = BTreeSet::from([title(&album.title), title(&album.shown)]);
-            if holds(&own, &names) == 0 {
-                match borne_out(pool, client, album.album, album.record).await? {
-                    Some(true) => {}
-                    Some(false) => {
-                        // Its own match is in doubt: listed, not changed.
-                        tracing::info!(artist=%artist.name, title=%album.title,
-                            album=%album.album, record=%album.record,
-                            "the files do not bear out this album's record");
-                        continue;
-                    }
-                    None => {
-                        reader.unsure = true;
-                        continue;
-                    }
-                }
-                owners
-                    .entry(owner.record)
-                    .or_insert_with(|| (owner, Vec::new()))
-                    .1
-                    .push(album);
+            if holds(&own, &names) > 0 {
+                stays(artist, album, "the entry's artist lists the album");
+                continue;
             }
+            // A shop names the artist of an album only by name, and its page
+            // can hang on another of that name. So no album moves without
+            // the word of releases that MusicBrainz itself holds.
+            match reader.proven(owner.record, album.record).await {
+                Some(true) => {}
+                Some(false) => {
+                    stays(
+                        artist,
+                        album,
+                        "no release of MusicBrainz bears out this move",
+                    );
+                    continue;
+                }
+                None => {
+                    stays(artist, album, "no answer about the proof of this move");
+                    continue;
+                }
+            }
+            match borne_out(pool, client, album.album, album.record).await? {
+                Some(true) => {}
+                Some(false) => {
+                    // Its own match is in doubt: listed, not changed.
+                    stays(
+                        artist,
+                        album,
+                        "the files do not bear out this album's record",
+                    );
+                    continue;
+                }
+                None => {
+                    reader.unsure = true;
+                    stays(artist, album, "no answer about the editions of the record");
+                    continue;
+                }
+            }
+            owners
+                .entry(owner.record)
+                .or_insert_with(|| (owner, Vec::new()))
+                .1
+                .push(album);
         }
         if reader.cut {
             // It goes on where it stopped, with what it read, and so it stays
@@ -1197,6 +1278,13 @@ async fn albums(
             && moving.len() as i64 == total
         {
             let albums: Vec<Uuid> = moving.iter().map(|album| album.album).collect();
+            let Some(to) = owner.mbid else {
+                continue;
+            };
+            // Marked first: a stop in between must not leave a move without
+            // its way back.
+            let former = format!("{} {mbid}", artist.bound_record);
+            mark(pool, &albums, to, Some(&former)).await?;
             if rebind(
                 pool,
                 client,
@@ -1209,11 +1297,12 @@ async fn albums(
             .await?
             {
                 tracing::info!(artist=%artist.name, entry=%artist.artist, ?albums,
-                    from=%mbid, from_record=%artist.bound_record, to=?owner.mbid,
+                    from=%mbid, from_record=%artist.bound_record, %to,
                     "moved a whole entry to another artist of this name");
                 state.seen.moved += albums.len();
                 return Ok(());
             }
+            unmark(pool, &albums).await?;
             continue;
         }
         let from = mbid;
@@ -1222,18 +1311,9 @@ async fn albums(
                 continue;
             };
             let ids: Vec<Uuid> = moving.iter().map(|album| album.album).collect();
-            sqlx::query(
-                "INSERT INTO entities_details(entity_id,key,ordinal,value)
-                 SELECT id,'namesake_artist',0,$2 FROM entities WHERE id=ANY($1)
-                 ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
-            )
-            .bind(&ids)
-            .bind(mbid.to_string())
-            .execute(pool)
-            .await?;
+            mark(pool, &ids, mbid, None).await?;
             let titles: Vec<&str> = moving.iter().map(|album| album.title.as_str()).collect();
-            // The way back: drop `namesake_artist` of these albums and publish
-            // them again.
+            // The way back is a row of `UNDO` for each.
             tracing::info!(artist=%artist.name, entry=%artist.artist, %from, to=%mbid,
                 albums=?ids, ?titles, "moving albums of another artist of this name");
             crate::library::republish_albums(pool, artist.library, &ids).await?;
@@ -1250,29 +1330,152 @@ async fn albums(
 /// tags name. Its state then holds the album's record, and while the album
 /// keeps that record, no check moves it again.
 const UNDO: &str = "namesake_undo:1";
+/// On the albums of an entry that moved whole: the record and the MusicBrainz ID
+/// that the entry had.
+const FROM: &str = "namesake_from";
 
-async fn take_back(pool: &PgPool) -> Result<()> {
-    let asked: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
-        "SELECT a.id,a.library_id,m.provider_entity_key FROM background_checks c
+/// Name the artist that moved albums belong to.
+async fn mark(pool: &PgPool, albums: &[Uuid], to: Uuid, from: Option<&str>) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT a.id,m.key,0,m.value FROM entities a
+         CROSS JOIN (VALUES ('namesake_artist',$2),($4,$3)) m(key,value)
+         WHERE a.id=ANY($1) AND m.value IS NOT NULL
+         ON CONFLICT(entity_id,key,ordinal) DO UPDATE SET value=excluded.value",
+    )
+    .bind(albums)
+    .bind(to.to_string())
+    .bind(from)
+    .bind(FROM)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn unmark(pool: &PgPool, albums: &[Uuid]) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM entities_details WHERE entity_id=ANY($1) AND key IN ('namesake_artist',$2)",
+    )
+    .bind(albums)
+    .bind(FROM)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Say how the taking back of a move ended: with the record that the album
+/// keeps, or why nothing was done.
+async fn answered(pool: &PgPool, album: Uuid, state: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
+         VALUES ($1,$2,$3,now(),0)
+         ON CONFLICT(job,entity_id) DO UPDATE SET state=excluded.state",
+    )
+    .bind(UNDO)
+    .bind(album)
+    .bind(state)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// An entry that moved whole goes back whole, with all that moved with it.
+async fn give_back(
+    pool: &PgPool,
+    client: &Client,
+    cache: &mut hierarchy::EditionCache,
+    artist: Uuid,
+    record: Uuid,
+    mbid: Uuid,
+) -> Result<()> {
+    let albums: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT a.id,m.provider_entity_key FROM entities a
+         JOIN entities_details d ON d.entity_id=a.id AND d.key=$2
+         LEFT JOIN entity_metadata m ON m.entity_id=a.id
+         WHERE a.parent_id=$1",
+    )
+    .bind(artist)
+    .bind(FROM)
+    .fetch_all(pool)
+    .await?;
+    let job = match work::Job::find(pool, artist).await {
+        Ok(job) => Some(job),
+        Err(sqlx::Error::RowNotFound) => None,
+        Err(error) => return Err(error.into()),
+    };
+    // A match that an administrator chose since stays.
+    let job = job.filter(|job| job.match_state == "ready" && job.review_choice_key.is_none());
+    let back = match job {
+        Some(job) => {
+            // The entry set this ID aside when it left it.
+            sqlx::query(
+                "DELETE FROM entities_details
+                 WHERE entity_id=$1 AND key='musicbrainz_rejected' AND lower(value)=$2",
+            )
+            .bind(artist)
+            .bind(mbid.to_string())
+            .execute(pool)
+            .await?;
+            snapshots::rebind_artist(pool, client, &job, record, mbid, cache).await?
+        }
+        None => Proof::No,
+    };
+    match back {
+        // Asked again in the next pass.
+        Proof::Waiting => return Ok(()),
+        Proof::No => {
+            tracing::warn!(entry=%artist, to=%mbid, "a whole entry could not be taken back");
+            for (album, _) in albums {
+                answered(pool, album, "failed").await?;
+            }
+        }
+        Proof::Bound => {
+            let ids: Vec<Uuid> = albums.iter().map(|album| album.0).collect();
+            unmark(pool, &ids).await?;
+            for (album, record) in albums {
+                let state = record.map_or_else(|| "none".into(), |id| id.to_string());
+                answered(pool, album, &state).await?;
+            }
+            tracing::info!(entry=%artist, to=%mbid, "took back the move of a whole entry");
+        }
+    }
+    Ok(())
+}
+
+async fn take_back(
+    pool: &PgPool,
+    client: &Client,
+    cache: &mut hierarchy::EditionCache,
+) -> Result<()> {
+    type Asked = (Uuid, Uuid, Uuid, Option<Uuid>, Option<String>);
+    let asked: Vec<Asked> = sqlx::query_as(
+        "SELECT a.id,a.library_id,a.parent_id,m.provider_entity_key,
+           (SELECT value FROM entities_details WHERE entity_id=a.id AND key=$2 AND ordinal=0)
+         FROM background_checks c
          JOIN entities a ON a.id=c.entity_id AND a.kind='album' AND a.available
          LEFT JOIN entity_metadata m ON m.entity_id=a.id
          WHERE c.job=$1 AND c.state=''",
     )
     .bind(UNDO)
+    .bind(FROM)
     .fetch_all(pool)
     .await?;
-    for (album, library, record) in asked {
-        sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND key='namesake_artist'")
-            .bind(album)
-            .execute(pool)
-            .await?;
+    let mut entries = HashSet::new();
+    for (album, library, artist, record, from) in asked {
+        let former = from
+            .as_deref()
+            .and_then(|from| from.split_once(' '))
+            .and_then(|(record, mbid)| Some((record.parse().ok()?, tag_mbid(mbid)?)));
+        if let Some((former, mbid)) = former {
+            if entries.insert(artist) {
+                give_back(pool, client, cache, artist, former, mbid).await?;
+            }
+            continue;
+        }
+        unmark(pool, &[album]).await?;
         crate::library::republish_albums(pool, library, &[album]).await?;
-        sqlx::query("UPDATE background_checks SET state=$3 WHERE job=$1 AND entity_id=$2")
-            .bind(UNDO)
-            .bind(album)
-            .bind(record.map_or_else(|| "none".into(), |id| id.to_string()))
-            .execute(pool)
-            .await?;
+        let state = record.map_or_else(|| "none".into(), |id| id.to_string());
+        answered(pool, album, &state).await?;
         tracing::info!(%album, "took back the move of an album");
     }
     Ok(())
@@ -1294,7 +1497,7 @@ pub(super) async fn pass(
             "albums moved to other artists of their name in a day"
         );
     }
-    take_back(pool).await?;
+    take_back(pool, client, cache).await?;
     albums(pool, client, state, cache, until).await
 }
 

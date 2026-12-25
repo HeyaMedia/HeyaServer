@@ -89,6 +89,17 @@ impl Service {
         )
     }
 
+    /// What a successful command logged.
+    pub async fn cli_log(&self, args: &[&str]) -> String {
+        let data = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::from(self.command(data.path()));
+        command.args(args);
+        let output = command_output(command, WAIT).await;
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        let said = stdout(output, &format!("{args:?}"), true);
+        format!("{said}\n{log}")
+    }
+
     pub async fn failure(&self, args: &[&str], error: &str) {
         let data = tempfile::tempdir().unwrap();
         let mut command = tokio::process::Command::from(self.command(data.path()));

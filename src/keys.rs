@@ -156,7 +156,11 @@ impl<'name> Key<'name> {
             (Entity, "anilist" | "mal" | "deezer") => NumericProviderId,
             (
                 Entity,
-                "musicbrainz" | "musicbrainz_release" | "musicbrainz_rejected" | "namesake_artist",
+                "musicbrainz"
+                | "musicbrainz_release"
+                | "musicbrainz_rejected"
+                | "namesake_artist"
+                | "namesake_from",
             ) => MusicBrainz,
             (Entity, "record_length_ms" | "rating_votes") => NonnegativeInteger,
             (Entity, "record_version" | "recording_choice") => Text,
