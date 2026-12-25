@@ -272,17 +272,6 @@ pub fn track(path: &Path) -> Option<Entry> {
             }
         }
     }
-    // Hibiki appends a short cache key to numbered file names. Preserve
-    // other bracketed text, including mix names, and never edit a tagged title.
-    if track.is_some()
-        && let Some((name, suffix)) = title.rsplit_once(" [")
-        && !name.is_empty()
-        && suffix
-            .strip_suffix(']')
-            .is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        title.truncate(name.len());
-    }
     let mut artist = creator.clone();
     if let Some((credit, song)) = title.split_once(" - ")
         && (creator.eq_ignore_ascii_case("various artists")
@@ -375,20 +364,6 @@ mod tests {
                 .unwrap()
                 .ids
                 .contains_key("musicbrainz_artist")
-        );
-    }
-
-    #[test]
-    fn only_trim_cache_keys_from_numbered_filename_titles() {
-        let parse = |file: &str| track(Path::new(file)).unwrap().title;
-        assert_eq!(
-            parse("Solo/Dawn/01 - Light [Live] [abc123def456].flac"),
-            "Light [Live]"
-        );
-        assert_eq!(parse("Solo/Dawn/02 - Light [Live].flac"), "Light [Live]");
-        assert_eq!(
-            parse("Solo/Dawn/Light [abc123def456].flac"),
-            "Light [abc123def456]"
         );
     }
 
