@@ -361,9 +361,8 @@ The worker keeps the models in `models/sonic/v1` under `HEYA_DATA_DIR`, `.data` 
 When the server and worker use separate storage, run `sonic models` on the server too.
 The HTTP process reads verified files from disk. It never downloads models during search.
 The CLAP model is [CLAP2 small](https://huggingface.co/laion/clap2-small-audioxl-s1B) from LAION, converted to half precision.
-The server downloads its tokenizer. The two model files have no download address yet.
-Make them with `scripts/clap2/export.py`, and put them into `models/sonic/v1/clap2`.
-Without them, a song gets every other measurement, search by description finds no new songs, and the model list of the admin page says so.
+The server downloads the converted files from [HeyaModels](https://github.com/HeyaMedia/HeyaModels), with the other models.
+That repository also holds the script that converts them.
 Each vector is stored with the name of its model in `clap_version`.
 Search by words reads only vectors of the present model, and a song with an older one counts as not analyzed.
 The next run then makes its CLAP vector again, and nothing else.

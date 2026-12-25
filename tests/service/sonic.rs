@@ -124,10 +124,6 @@ async fn run(real: bool) {
                 }
             }
         }
-        assert!(
-            models.join("clap2/audio.onnx").is_file() && models.join("clap2/text.onnx").is_file(),
-            "the CLAP2 files have no download yet: set HEYA_TEST_MODELS_SOURCE to a models directory with them"
-        );
         service
             .cli_timeout(&["sonic", "models"], true, Duration::from_secs(300))
             .await;
@@ -273,8 +269,7 @@ async fn analysis_controls(check: &Check<'_>) {
     assert_eq!(check.admin.get(path).await["tracks_at_once"], 3);
     let models = format!("{path}/models");
     let first = check.admin.request(Method::POST, &models, None, 202).await;
-    // The two converted CLAP files have no download yet.
-    assert_eq!(first["missing"], 11);
+    assert_eq!(first["missing"], 13);
     let second = check.admin.request(Method::POST, &models, None, 202).await;
     assert_eq!(first["job_id"], second["job_id"]);
     // The download must not count as analysis work, and it leaves the queue here.

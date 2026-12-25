@@ -21,7 +21,8 @@ Its [license and notice](https://github.com/lindera/lindera/blob/v7.4.3/lindera-
 
 For search by description, the server uses [CLAP2 small](https://huggingface.co/laion/clap2-small-audioxl-s1B) by LAION,
 at revision `c36ea6e8`, under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
-The two model files are changed from the original: `scripts/clap2/export.py` converts them to ONNX with half-precision weights.
+The two model files are changed from the original: they are converted to ONNX with half-precision weights.
+[HeyaModels](https://github.com/HeyaMedia/HeyaModels) publishes them, with the script that converts them.
 They are not in the images.
 
 The images carry the license files of the Debian, NVIDIA and OpenVINO packages.

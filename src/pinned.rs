@@ -7,6 +7,7 @@ use tokio::io::AsyncWriteExt;
 pub fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .https_only(true)
+        .user_agent("Heya")
         .timeout(Duration::from_secs(300))
         .build()?)
 }

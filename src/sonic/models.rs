@@ -14,10 +14,9 @@ pub const TOKENIZER: &str = "clap2/text_words.json";
 /// the CLAP vectors are made again.
 pub const CLAP_VERSION: &str = "clap2-small-audioxl-v1";
 const WORDS: &str = "https://huggingface.co/laion/clap2-small-audioxl-s1B/resolve/c36ea6e8f98edc0e2ae847c6cf534f72655337d0";
-/// Where the two converted model files can be downloaded. `scripts/clap2`
-/// makes them. Until an address is stated, they are put into the model folder
-/// by hand.
-const CONVERTED: Option<&str> = None;
+/// The two encoders, converted to ONNX. The repository also holds the script
+/// that converts them.
+const CONVERTED: &str = "https://github.com/HeyaMedia/HeyaModels/releases/download/clap2-small-1";
 
 pub fn manifest() -> BTreeMap<String, String> {
     serde_json::from_str(include_str!("manifest.json")).expect("model manifest")
@@ -33,30 +32,24 @@ pub fn path(dir: &Path, name: &str) -> PathBuf {
     }
 }
 
-/// Where a file comes from, if anywhere, and its most bytes.
-fn source(name: &str) -> (Option<String>, usize) {
+fn source(name: &str) -> (String, usize) {
     let essentia = "https://essentia.upf.edu/models";
-    let converted = |file| CONVERTED.map(|base| format!("{base}/{file}"));
     match name {
-        AUDIO => (converted("audio.onnx"), 85_122_070),
-        TEXT => (converted("text.onnx"), 124_377_570),
-        TOKENIZER => (Some(format!("{WORDS}/tokenizer.json")), 3_559_421),
+        AUDIO => (format!("{CONVERTED}/clap2-small-audio.onnx"), 85_122_070),
+        TEXT => (format!("{CONVERTED}/clap2-small-text.onnx"), 124_377_570),
+        TOKENIZER => (format!("{WORDS}/tokenizer.json"), 3_559_421),
         BASE => (
-            Some(format!(
-                "{essentia}/feature-extractors/discogs-effnet/{name}.onnx"
-            )),
+            format!("{essentia}/feature-extractors/discogs-effnet/{name}.onnx"),
             24 << 20,
         ),
         _ => (
-            Some(format!(
-                "{essentia}/classification-heads/{name}/{name}-discogs-effnet-1.onnx"
-            )),
+            format!("{essentia}/classification-heads/{name}/{name}-discogs-effnet-1.onnx"),
             1 << 20,
         ),
     }
 }
 
-/// Hashes the whole file. The text encoder alone is 500 MB.
+/// Hashes the whole file. The text encoder alone is 124 MB.
 pub fn verified(dir: &Path, name: &str) -> Result<PathBuf> {
     let dest = path(dir, name);
     crate::pinned::verify(&dest, source(name).1, &manifest()[name])?;
@@ -74,9 +67,6 @@ pub struct Model {
     size_bytes: u64,
     /// False when `size_bytes` is only an upper bound for the download.
     size_exact: bool,
-    /// Installed, or there is an address to download it from.
-    #[serde(skip)]
-    pub obtainable: bool,
 }
 
 fn purpose(name: &str) -> &'static str {
@@ -96,26 +86,6 @@ fn purpose(name: &str) -> &'static str {
         "mood_sad" => "Scores a sad mood",
         _ => "Scores a track feature",
     }
-}
-
-const MISSING: &str = "Not in the model folder, and there is no address to download it from yet";
-
-/// Whether songs can get a CLAP vector. Says once in the log when they cannot.
-pub async fn audio_ready() -> Result<bool> {
-    // Asked at every play, so it looks at the one file. That file is hashed
-    // once for each size and modification time.
-    let ready = source(AUDIO).0.is_some() || {
-        let dir = directory()?;
-        tokio::task::spawn_blocking(move || installed(&dir, AUDIO).is_some()).await?
-    };
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !ready && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(
-            path = %path(&directory()?, AUDIO).display(),
-            "CLAP model not available, so search by description finds no new songs"
-        );
-    }
-    Ok(ready)
 }
 
 /// Hash a file once for each size and modification time.
@@ -146,10 +116,8 @@ fn list(dir: &Path) -> Vec<Model> {
         .into_keys()
         .map(|name| {
             let found = installed(dir, &name);
-            let obtainable = found.is_some() || source(&name).0.is_some();
             Model {
-                purpose: if obtainable { purpose(&name) } else { MISSING },
-                obtainable,
+                purpose: purpose(&name),
                 installed: found.is_some(),
                 size_bytes: found.unwrap_or(source(&name).1 as u64),
                 size_exact: found.is_some() || name.starts_with("clap"),
@@ -178,9 +146,7 @@ pub async fn prepare_for(discogs: bool) -> Result<PathBuf> {
         if !discogs && !name.starts_with("clap") {
             continue;
         }
-        let (Some(url), most) = source(&name) else {
-            continue;
-        };
+        let (url, most) = source(&name);
         crate::pinned::fetch(&client, &url, most, &expected, &path(&dir, &name)).await?;
     }
     Ok(dir)
@@ -204,7 +170,5 @@ mod tests {
         );
         let text = found.iter().find(|model| model.name == TEXT).unwrap();
         assert_eq!((text.size_bytes, text.size_exact), (124_377_570, true));
-        // A file without an address cannot be had, and the list says so.
-        assert!(!text.obtainable && text.purpose == MISSING);
     }
 }
