@@ -601,18 +601,17 @@ impl Reader<'_> {
 
 /// Whether every file has its own song: of its title and at its length within a
 /// tenth, or, where one title is in Latin letters and the other is not, closer
-/// still, as the titles then say nothing. One song alone proves less, so its
-/// length has to be as close.
+/// still, as the titles then say nothing. One song alone proves nothing so: it
+/// can stand on an album of the other artist, whose songs are not listed here.
 fn sung(files: &[(String, Option<i64>)], songs: &[EditionSong]) -> bool {
     let mut used = HashSet::new();
-    !files.is_empty()
+    files.len() >= 2
         && !songs.is_empty()
         && files.iter().all(|(title, length)| {
             let Some(length) = *length else {
                 return false;
             };
             let close = (length * 3 / 100).max(3_000);
-            let far = if files.len() == 1 { close } else { length / 10 };
             let latin_title = latin(&words(title));
             let closest = songs
                 .iter()
@@ -621,7 +620,7 @@ fn sung(files: &[(String, Option<i64>)], songs: &[EditionSong]) -> bool {
                 .filter_map(|(at, song)| {
                     let off = (song.duration_ms? - length).abs();
                     let fits = if album_editions::same_title(title, &song.title) {
-                        off <= far
+                        off <= length / 10
                     } else {
                         latin(&words(&song.title)) != latin_title && off <= close
                     };
@@ -630,6 +629,59 @@ fn sung(files: &[(String, Option<i64>)], songs: &[EditionSong]) -> bool {
                 .min();
             closest.is_some_and(|(_, at)| used.insert(at))
         })
+}
+
+/// A title as these signs compare it. A title that says nothing gives none.
+fn telling(text: &str) -> Option<String> {
+    let text = fold(text)
+        .replace("(original mix)", "")
+        .replace('&', " and ");
+    let words = words(&text);
+    let general = words.iter().all(|word| {
+        matches!(
+            word.as_str(),
+            "intro" | "outro" | "interlude" | "untitled" | "track" | "skit"
+        ) || word.chars().all(|c| c.is_ascii_digit())
+    });
+    (!general).then(|| words.concat())
+}
+
+/// Signs that hold for a release that the artist of the tag does not have:
+/// four songs or more that all agree in title, whatever their lengths, as with
+/// hidden tracks and long versions; or two or more, half of the album at least,
+/// that agree in title and within two seconds, of the same year where both say
+/// one.
+fn titled(
+    files: &[(String, Option<i64>)],
+    songs: &[EditionSong],
+    years: (Option<&str>, Option<&str>),
+) -> bool {
+    let mut used = HashSet::new();
+    let (mut agree, mut exact) = (0, 0);
+    for (title, length) in files {
+        let Some(title) = telling(title) else {
+            continue;
+        };
+        // The one closest in length, as versions share a title.
+        let found = songs
+            .iter()
+            .enumerate()
+            .filter(|(at, song)| {
+                !used.contains(at) && telling(&song.title).as_ref() == Some(&title)
+            })
+            .map(|(at, song)| {
+                let off = song.duration_ms.zip(*length).map(|(a, b)| (a - b).abs());
+                (off.unwrap_or(i64::MAX), at)
+            })
+            .min();
+        if let Some((off, at)) = found {
+            used.insert(at);
+            agree += 1;
+            exact += usize::from(off <= 2_000);
+        }
+    }
+    let year = !matches!(years, (Some(a), Some(b)) if a != b);
+    files.len() >= 4 && agree == files.len() || exact >= 2 && exact * 2 >= files.len() && year
 }
 
 /// Whether the files of an album bear out the record that it is matched to:
@@ -682,14 +734,26 @@ async fn borne_out(
                 .any(|ours| ours == code.trim_start_matches('0'))
         })
     };
+    let year: Option<String> = sqlx::query_scalar(
+        "SELECT min(left(d.value,4)) FROM entities t
+         JOIN entity_files x ON x.entity_id=t.id
+         JOIN library_files_details d ON d.file_id=x.file_id
+             AND d.key='probe_music_tag_date'
+         WHERE t.parent_id=$1",
+    )
+    .bind(album)
+    .fetch_one(pool)
+    .await?;
     let read = tokio::time::timeout(PATIENCE, client.editions(record, files.len()));
     Ok(match read.await {
-        Ok(Ok(found)) => Some(
-            found
-                .editions
-                .iter()
-                .any(|e| coded(&e.barcode) || sung(&files, &e.songs)),
-        ),
+        Ok(Ok(found)) => Some(found.editions.iter().any(|e| {
+            let theirs = e.date.as_deref().and_then(|date| date.get(..4));
+            coded(&e.barcode)
+                        || sung(&files, &e.songs)
+                        // The caller asks only for releases that the artist of
+                        // the tag does not have.
+                        || titled(&files, &e.songs, (year.as_deref(), theirs))
+        })),
         Ok(Err(Error::Service {
             status: 404 | 410, ..
         })) => Some(false),
@@ -1167,10 +1231,10 @@ async fn albums(
 const UNDO: &str = "namesake_undo:1";
 
 async fn take_back(pool: &PgPool) -> Result<()> {
-    let asked: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+    let asked: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT a.id,a.library_id,m.provider_entity_key FROM background_checks c
          JOIN entities a ON a.id=c.entity_id AND a.kind='album' AND a.available
-         JOIN entity_metadata m ON m.entity_id=a.id AND m.provider_entity_key IS NOT NULL
+         LEFT JOIN entity_metadata m ON m.entity_id=a.id
          WHERE c.job=$1 AND c.state=''",
     )
     .bind(UNDO)
@@ -1185,7 +1249,7 @@ async fn take_back(pool: &PgPool) -> Result<()> {
         sqlx::query("UPDATE background_checks SET state=$3 WHERE job=$1 AND entity_id=$2")
             .bind(UNDO)
             .bind(album)
-            .bind(record.to_string())
+            .bind(record.map_or_else(|| "none".into(), |id| id.to_string()))
             .execute(pool)
             .await?;
         tracing::info!(%album, "took back the move of an album");
@@ -1226,11 +1290,11 @@ mod tests {
             duration_ms,
         };
         let file = |title: &str, length| (title.to_owned(), Some(length));
-        // One song alone has to be close.
-        let single = [file("One", 200_000)];
-        assert!(sung(&single, &[song("One", Some(204_000))]));
-        assert!(!sung(&single, &[song("One", Some(210_000))]));
-        assert!(!sung(&single, &[song("One", None)]));
+        // One song alone proves nothing so.
+        assert!(!sung(
+            &[file("One", 200_000)],
+            &[song("One", Some(200_000))]
+        ));
         let both = [file("One", 200_000), file("Two", 100_000)];
         assert!(sung(
             &both,
@@ -1238,10 +1302,70 @@ mod tests {
         ));
         assert!(!sung(&both, &[song("One", Some(200_000))]));
         // A romanised title and the original one: the length decides.
-        let romanised = [file("Nomad", 232_000)];
-        assert!(sung(&romanised, &[song("ノマド", Some(233_000))]));
-        assert!(!sung(&romanised, &[song("ノマド", Some(240_000))]));
-        assert!(!sung(&romanised, &[song("Other", Some(232_000))]));
+        let romanised = [file("Nomad", 232_000), file("Kaze", 100_000)];
+        let kaze = song("風", Some(100_000));
+        assert!(sung(
+            &romanised,
+            &[song("ノマド", Some(233_000)), kaze.clone()]
+        ));
+        assert!(!sung(
+            &romanised,
+            &[song("ノマド", Some(240_000)), kaze.clone()]
+        ));
+        assert!(!sung(&romanised, &[song("Other", Some(232_000)), kaze]));
+    }
+
+    #[test]
+    fn titles_bear_out_a_release_that_the_other_artist_lacks() {
+        let song = |title: &str, seconds: i64| EditionSong {
+            title: title.into(),
+            disc: 1,
+            position: 1,
+            duration_ms: Some(seconds * 1000),
+        };
+        let file = |title: &str, seconds: i64| (title.to_owned(), Some(seconds * 1000));
+        // All titles, one long version among them.
+        let files = [
+            file("Straws", 100),
+            file("Gleam", 200),
+            file("Art", 300),
+            file("Hop", 400),
+        ];
+        let songs = [
+            song("Straws", 100),
+            song("Gleam", 200),
+            song("Art", 900),
+            song("Hop", 400),
+        ];
+        assert!(titled(&files, &songs, (Some("2010"), Some("2010"))));
+        // Three of four to the second; the fourth is spelled otherwise.
+        let other = [
+            song("Straws", 100),
+            song("Gleam", 200),
+            song("Art", 300),
+            song("Hopp", 400),
+        ];
+        assert!(titled(&files, &other, (Some("2024"), None)));
+        assert!(!titled(&files, &other, (Some("2024"), Some("2001"))));
+        // Nothing in common, and titles that say nothing.
+        let apart = [
+            song("Sol", 100),
+            song("Mar", 200),
+            song("Lua", 300),
+            song("Ceu", 400),
+        ];
+        assert!(!titled(&files, &apart, (None, None)));
+        let general = [file("Intro", 100), file("Track 2", 200)];
+        assert!(!titled(
+            &general,
+            &[song("Intro", 100), song("Track 2", 200)],
+            (None, None)
+        ));
+        assert!(titled(
+            &[file("Arcade (Original Mix)", 337), file("Me & You", 200)],
+            &[song("Arcade", 337), song("Me and You", 200)],
+            (None, None)
+        ));
     }
 
     #[test]
