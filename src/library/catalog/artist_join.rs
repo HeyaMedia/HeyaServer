@@ -342,7 +342,7 @@ async fn join(
         .bind(gone)
         .execute(&mut *tx)
         .await?;
-    super::project::refresh(&mut tx, library, Some(&affected)).await?;
+    super::project::refresh(&mut tx, library, &affected).await?;
     let mut now = super::visible(&mut tx, library, &affected).await?;
     let mut events = Vec::new();
     for (id, (item, stamp)) in was {

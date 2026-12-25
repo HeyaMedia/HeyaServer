@@ -384,21 +384,9 @@ async fn apply_batch(
         namesakes::follow(conn, library_id, &ids, &left).await?;
         credit_names::tidy(conn, &affected, names).await?;
     }
-    project::refresh(conn, library_id, Some(&affected)).await?;
-    let mut after = visible(conn, library_id, &affected).await?;
-    let mut events = Vec::new();
-    for (id, (item, stamp)) in before {
-        match after.remove(&id) {
-            None => events.push((Some(item), None)),
-            Some((current, updated))
-                if links_changed || stamp != updated || item.parent_id != current.parent_id =>
-            {
-                events.push((Some(item), Some(current)));
-            }
-            _ => {}
-        }
-    }
-    events.extend(after.into_values().map(|(item, _)| (None, Some(item))));
+    project::refresh(conn, library_id, &affected).await?;
+    let after = visible(conn, library_id, &affected).await?;
+    let events = changes(before, after, links_changed);
     crate::http::notify_catalog_batch(conn, library_id, events).await?;
     if enrich != Enrich::Off {
         // Existing items keep their lookups through a split, and so does an
@@ -460,11 +448,7 @@ async fn apply_batch(
 }
 
 // Bounded by the files and ancestor IDs of one publication batch.
-async fn visible(
-    conn: &mut PgConnection,
-    library: Uuid,
-    ids: &[Uuid],
-) -> sqlx::Result<BTreeMap<Uuid, (crate::http::CatalogEntity, crate::Timestamp)>> {
+async fn visible(conn: &mut PgConnection, library: Uuid, ids: &[Uuid]) -> sqlx::Result<Visible> {
     let rows = sqlx::query_as::<_, (Uuid, Option<Uuid>, String, crate::Timestamp)>(
         "SELECT id,parent_id,kind,changed_at FROM entities WHERE library_id=$1 AND id=ANY($2) AND available",
     )
@@ -579,15 +563,77 @@ async fn identities(
     Ok(ids)
 }
 
-/// Refresh the projection after an inventory marks files missing or changes
-/// their class without applying a new parsed entry.
+/// The items that these files play, the items above them and the artists that
+/// they credit: what can change when the files are retired. Ask before the links
+/// of the files change.
+pub(super) async fn items_of(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    files: &[Uuid],
+) -> sqlx::Result<Vec<Uuid>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "WITH RECURSIVE lineage(id,parent_id) AS (
+             SELECT e.id,e.parent_id FROM entity_files ef
+             JOIN entities e ON e.id=ef.entity_id
+             WHERE ef.file_id=ANY($2) AND e.library_id=$1
+             UNION
+             SELECT p.id,p.parent_id FROM lineage l JOIN entities p ON p.id=l.parent_id
+         )
+         SELECT id FROM lineage
+         UNION
+         SELECT c.artist_id FROM lineage l JOIN music_credits c ON c.entity_id=l.id",
+    )
+    .bind(library_id)
+    .bind(files)
+    .fetch_all(conn)
+    .await
+}
+
+/// Refresh what these items show after an inventory marks their files missing
+/// or changes their class without applying a new parsed entry. No other item of
+/// the library is read or changed.
 pub(super) async fn reconcile_availability(
     conn: &mut PgConnection,
     library_id: Uuid,
+    items: &[Uuid],
 ) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
     let mut tx = conn.begin().await?;
     lock_library(&mut tx, library_id).await?;
-    project::refresh(&mut tx, library_id, None).await?;
+    let before = visible(&mut tx, library_id, items).await?;
+    project::refresh(&mut tx, library_id, items).await?;
+    let after = visible(&mut tx, library_id, items).await?;
+    let events = changes(before, after, false);
+    crate::http::notify_catalog_batch(&mut tx, library_id, events).await?;
     tx.commit().await?;
     Ok(())
+}
+
+type Visible = BTreeMap<Uuid, (crate::http::CatalogEntity, crate::Timestamp)>;
+type Change = (
+    Option<crate::http::CatalogEntity>,
+    Option<crate::http::CatalogEntity>,
+);
+
+/// What a client is told: the items that left, changed or appeared.
+fn changes(before: Visible, mut after: Visible, links_changed: bool) -> Vec<Change> {
+    let mut events = Vec::new();
+    for (id, (item, stamp)) in before {
+        match after.remove(&id) {
+            None => events.push((Some(item), None)),
+            Some((current, updated))
+                if links_changed || stamp != updated || item.parent_id != current.parent_id =>
+            {
+                events.push((Some(item), Some(current)));
+            }
+            _ => {}
+        }
+    }
+    events.extend(after.into_values().map(|(item, _)| (None, Some(item))));
+    events
 }

@@ -1034,7 +1034,19 @@ impl Worker<Scan> for Scanner {
             }
             return Ok(WorkOutcome::Cancel);
         };
-        tracing::info!(job_id = job.id(), ?report, "library scan complete");
+        tracing::info!(
+            job_id = job.id(),
+            library = %report.library,
+            files = report.files,
+            added = report.added,
+            updated = report.updated,
+            moved = report.moved,
+            replaced = report.replaced,
+            missing_held = report.missing_held,
+            processing_pending = report.processing_pending,
+            processing_failed = report.processing_failed,
+            "library scan complete"
+        );
         Ok(WorkOutcome::Complete)
     }
 }

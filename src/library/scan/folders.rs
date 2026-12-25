@@ -699,6 +699,8 @@ async fn mark(
     ids: &[Uuid],
 ) -> Result<()> {
     lock_library(tx, library_id).await?;
+    // Asked before any link changes.
+    let items = catalog::items_of(tx, library_id, ids).await?;
     retire(tx, ids).await?;
     sqlx::query(
         "UPDATE library_files a SET primary_file_id=NULL FROM library_files p
@@ -708,7 +710,7 @@ async fn mark(
     .bind(path_id)
     .execute(&mut **tx)
     .await?;
-    catalog::reconcile_availability(tx, library_id).await?;
+    catalog::reconcile_availability(tx, library_id, &items).await?;
     // Kept, so that the limit counts them for the rest of this job.
     sqlx::query("UPDATE scan_missing SET reason='marked' WHERE file_id=ANY($1)")
         .bind(ids)

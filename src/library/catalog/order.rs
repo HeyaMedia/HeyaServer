@@ -587,7 +587,7 @@ impl Show<'_> {
             .execute(&mut *conn)
             .await?;
             let affected: Vec<_> = affected.into_iter().collect();
-            project::refresh(conn, library, Some(&affected)).await?;
+            project::refresh(conn, library, &affected).await?;
             sqlx::query("UPDATE entities SET changed_at=clock_timestamp() WHERE id=ANY($1)")
                 .bind(&affected)
                 .execute(&mut *conn)

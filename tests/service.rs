@@ -99,6 +99,8 @@ mod reading;
 mod reading_fixtures;
 #[path = "service/remove_missing.rs"]
 mod remove_missing;
+#[path = "service/retired_files.rs"]
+mod retired_files;
 #[path = "service/rights.rs"]
 mod rights;
 #[path = "service/rooms.rs"]

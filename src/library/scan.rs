@@ -29,12 +29,12 @@ pub(crate) use folders::{Confirmation, Held, Refused, Unread, confirm, held, unr
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "ScanReport")]
 pub struct Report {
-    library: String,
+    pub(super) library: String,
     /// Top folders that could not be settled and stayed as they were.
     folders_left: usize,
     /// Files that were not seen and were not marked missing.
-    missing_held: usize,
-    files: usize,
+    pub(super) missing_held: usize,
+    pub(super) files: usize,
     classes: BTreeMap<&'static str, usize>,
     identified: usize,
     needs_review: usize,
@@ -47,15 +47,15 @@ pub struct Report {
     /// Names that a network mount lists but cannot open.
     unopenable_names: usize,
     decode_checks: usize,
-    added: usize,
-    updated: usize,
+    pub(super) added: usize,
+    pub(super) updated: usize,
     unchanged: usize,
     restored: usize,
-    moved: usize,
-    replaced: usize,
+    pub(super) moved: usize,
+    pub(super) replaced: usize,
     missing: usize,
-    processing_pending: usize,
-    processing_failed: usize,
+    pub(super) processing_pending: usize,
+    pub(super) processing_failed: usize,
     inventory_ms: u64,
     processing_ms: Option<u64>,
 }
@@ -168,7 +168,13 @@ pub async fn run(
                 report.decode_checks = stats.verified;
                 report.processing_ms = Some(start.elapsed().as_millis() as u64);
             }
-            report.refresh(&mut conn, library.id).await?;
+            // A queued scan keeps only what it has yet to process. The other
+            // counts read every file, and only the command line shows them.
+            if job_key.is_some() {
+                report.count_processing(&mut conn, library.id).await?;
+            } else {
+                report.refresh(&mut conn, library.id).await?;
+            }
             Ok(())
         } => result,
     };
@@ -1020,6 +1026,15 @@ async fn apply(
     local: bool,
 ) -> Result<()> {
     let retired: Vec<_> = plan.retire.iter().copied().collect();
+    // Asked before any link changes: the items that the retired files played,
+    // and those of the files that this write brings back.
+    let items = if retired.is_empty() {
+        Vec::new()
+    } else {
+        let mut files = retired.clone();
+        files.extend(plan.changes.iter().map(|change| change.id));
+        catalog::items_of(tx, library.id, &files).await?
+    };
     retire(tx, &retired).await?;
     for batch in plan.changes.chunks(512) {
         write_changes(tx, library.id, path_id, batch).await?;
@@ -1040,9 +1055,7 @@ async fn apply(
         .execute(&mut **tx)
         .await?;
     }
-    if !retired.is_empty() {
-        catalog::reconcile_availability(tx, library.id).await?;
-    }
+    catalog::reconcile_availability(tx, library.id, &items).await?;
     if !local {
         deferred::schedule(pool, tx, library.id).await?;
     }
@@ -1440,6 +1453,26 @@ impl Report {
         self.updated + self.restored + self.moved + self.replaced
     }
 
+    /// The files that wait for processing and those that failed. Indexes of
+    /// files with a problem or a wait answer this.
+    async fn count_processing(&mut self, conn: &mut PgConnection, id: Uuid) -> Result<()> {
+        let (failed, queued): (i64, i64) = sqlx::query_as(
+            "SELECT
+              (SELECT count(*) FROM library_paths p JOIN library_files f ON f.library_path_id=p.id
+                WHERE p.library_id=$1 AND f.status<>'missing'
+                  AND (f.rescan_needed OR (f.status='error' AND NOT f.inspection_pending))),
+              (SELECT count(*) FROM library_paths p JOIN library_files f ON f.library_path_id=p.id
+                WHERE p.library_id=$1 AND f.status<>'missing'
+                  AND (f.inspection_pending OR f.verification_needed))",
+        )
+        .bind(id)
+        .fetch_one(conn)
+        .await?;
+        self.processing_failed = failed as usize;
+        self.processing_pending = queued as usize;
+        Ok(())
+    }
+
     async fn refresh(&mut self, conn: &mut PgConnection, id: Uuid) -> Result<()> {
         let (identified,needs_review,invalid_media,invalid_sidecars,pending,failed,queued): (i64,i64,i64,i64,i64,i64,i64) = sqlx::query_as(
             "SELECT count(*) FILTER(WHERE f.class='primary' AND EXISTS(SELECT FROM entity_files e WHERE e.file_id=f.id)),
@@ -1467,6 +1500,66 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_queued_scan_counts_only_what_is_left_to_process() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("scan_counts_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let (library, path) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO libraries (id,name,kind) VALUES($1,'Counts','movies')")
+            .bind(library)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("INSERT INTO library_paths (id,library_id,path) VALUES($1,$2,'/films')")
+            .bind(path)
+            .bind(library)
+            .execute(&mut *conn)
+            .await?;
+        // Status, waits for inspection, needs a rescan, waits for verification.
+        for (at, (status, pending, rescan, verify)) in [
+            ("ok", false, false, false),
+            ("ok", true, false, false),
+            ("ok", false, false, true),
+            ("error", false, false, false),
+            ("error", true, false, false),
+            ("ok", false, true, false),
+            ("missing", false, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO library_files (id,library_id,library_path_id,path,size_bytes,
+                     modified_at,class,content_stamp,status,inspection_pending,rescan_needed,
+                     verification_needed,last_error)
+                 VALUES($1,$2,$3,$4,1,now(),'primary','stamp',$5,$6,$7,$8,'invalid_sidecar')",
+            )
+            .bind(Uuid::now_v7())
+            .bind(library)
+            .bind(path)
+            .bind(format!("{at}.mkv"))
+            .bind(status)
+            .bind(pending)
+            .bind(rescan)
+            .bind(verify)
+            .execute(&mut *conn)
+            .await?;
+        }
+        let (mut queued, mut full) = (Report::default(), Report::default());
+        queued.count_processing(&mut conn, library).await?;
+        full.refresh(&mut conn, library).await?;
+        assert_eq!(queued.processing_pending, full.processing_pending);
+        assert_eq!(queued.processing_failed, full.processing_failed);
+        assert_eq!(
+            (queued.processing_pending, queued.processing_failed),
+            (3, 2)
+        );
+        assert_eq!((queued.invalid_sidecars, full.invalid_sidecars), (0, 6));
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires Docker and disposable PostgreSQL"]

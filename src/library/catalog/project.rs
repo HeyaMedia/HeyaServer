@@ -5,30 +5,23 @@ use uuid::Uuid;
 pub(super) async fn refresh(
     conn: &mut PgConnection,
     library_id: Uuid,
-    affected: Option<&[Uuid]>,
+    affected: &[Uuid],
 ) -> Result<()> {
-    if affected.is_some_and(<[Uuid]>::is_empty) {
+    if affected.is_empty() {
         return Ok(());
     }
-    let mut changed = refresh_files(conn, library_id, affected).await?;
+    refresh_files(conn, library_id, affected).await?;
     for kinds in [["season", "album"], ["series", "artist"]] {
-        changed += refresh_parents(conn, library_id, affected, &kinds).await?;
-    }
-    if affected.is_none() && changed > 0 {
-        crate::http::notify_catalog_reset(conn, library_id).await?;
+        refresh_parents(conn, library_id, affected, &kinds).await?;
     }
     Ok(())
 }
 
-async fn refresh_files(
-    conn: &mut PgConnection,
-    library_id: Uuid,
-    affected: Option<&[Uuid]>,
-) -> Result<u64> {
-    let rows = sqlx::query(
+async fn refresh_files(conn: &mut PgConnection, library_id: Uuid, affected: &[Uuid]) -> Result<()> {
+    sqlx::query(
         "WITH scoped AS MATERIALIZED (
              SELECT id FROM entities WHERE library_id=$1
-             AND ($2::uuid[] IS NULL OR id=ANY($2))
+             AND id=ANY($2)
              AND kind IN ('movie','episode','track','book','audiobook')
          ), parts AS (
              SELECT ef.entity_id,ef.edition_label,ef.part_number,count(*) AS files,
@@ -76,19 +69,19 @@ async fn refresh_files(
     .bind(affected)
     .execute(conn)
     .await?;
-    Ok(rows.rows_affected())
+    Ok(())
 }
 
 async fn refresh_parents(
     conn: &mut PgConnection,
     library_id: Uuid,
-    affected: Option<&[Uuid]>,
+    affected: &[Uuid],
     kinds: &[&str],
-) -> Result<u64> {
-    let rows = sqlx::query(
+) -> Result<()> {
+    sqlx::query(
         "WITH scoped AS MATERIALIZED (
              SELECT id,kind,duration_ms FROM entities
-             WHERE library_id=$1 AND ($2::uuid[] IS NULL OR id=ANY($2)) AND kind=ANY($3)
+             WHERE library_id=$1 AND id=ANY($2) AND kind=ANY($3)
          ), grouped AS (
              SELECT p.id,count(c.id)>0 AS available,
                     CASE WHEN count(c.duration_ms)>0 THEN
@@ -118,5 +111,5 @@ async fn refresh_parents(
     .bind(kinds)
     .execute(conn)
     .await?;
-    Ok(rows.rows_affected())
+    Ok(())
 }
