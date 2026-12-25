@@ -300,7 +300,7 @@ async fn save(
     // A name from a tag may now stand beside its person. No names to split by
     // here: reading all known names for every album takes too long, and the
     // scan splits.
-    crate::library::tidy_credits(&mut tx, &entities, &mut Some(Default::default())).await?;
+    crate::library::tidy_credits(&mut tx, &entities, false).await?;
     tx.commit().await?;
     Ok(())
 }

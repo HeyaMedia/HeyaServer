@@ -188,7 +188,7 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
     .bind(&patterns)
     .fetch_all(&mut *tx)
     .await?;
-    crate::library::tidy_credits(&mut tx, &songs, &mut None).await?;
+    crate::library::tidy_credits(&mut tx, &songs, true).await?;
     tx.commit().await?;
     Ok(names.len() == BATCH as usize)
 }

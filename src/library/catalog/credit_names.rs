@@ -7,7 +7,7 @@
 //! in the file details.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Write,
     path::PathBuf,
 };
@@ -29,6 +29,9 @@ const SUFFIXES: [&str; 8] = ["jr", "sr", "ii", "iii", "iv", "phd", "md", "esq"];
 const FIRST_NAME: usize = 5;
 /// Above these ordinals stand the parts of split artists.
 const SPLIT_ARTISTS: i32 = 1_000_000;
+/// An entry with more parts is a broken tag, and stays as it is. Every run of
+/// parts is a name to look up, so their text grows with the cube of the parts.
+const MOST_PARTS: usize = 100;
 
 fn fold(name: &str) -> String {
     name.trim().to_lowercase()
@@ -121,25 +124,90 @@ impl Known {
         known
     }
 
-    pub(crate) async fn load(conn: &mut PgConnection) -> Result<Self> {
-        let rows: Vec<(String, bool, Option<Uuid>)> = sqlx::query_as(
-            "SELECT lower(btrim(name)),false,musicbrainz_key
-             FROM music_contributors
-             WHERE musicbrainz_key IS NOT NULL OR artist_id IS NOT NULL
-             UNION
-             SELECT lower(btrim(e.title)),true,
-                 m.provider_entity_key
-             FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id
-             WHERE e.kind='artist' AND e.available",
-        )
-        .fetch_all(&mut *conn)
-        .await?;
+    /// What the library knows about the names that these entries can be cut
+    /// into, and about nothing else.
+    async fn load(conn: &mut PgConnection, entries: &[&str]) -> Result<Self> {
+        let (mut names, words) = candidates(entries);
+        if !words.is_empty() {
+            // The names that start with one of these words say whether it is
+            // a first name. Their parts say whether each of them counts.
+            let starting: Vec<String> = sqlx::query_scalar(STARTING)
+                .bind(Vec::from_iter(words))
+                .fetch_all(&mut *conn)
+                .await?;
+            for name in starting {
+                names.extend(cut(&name).0.iter().map(|part| fold(part)));
+                names.insert(name);
+            }
+        }
+        let rows: Vec<(String, bool, Option<Uuid>)> = sqlx::query_as(NAMED)
+            .bind(Vec::from_iter(names))
+            .fetch_all(&mut *conn)
+            .await?;
         let answers: Vec<(String, Option<Uuid>)> =
             sqlx::query_as("SELECT name,mbid FROM music_artist_names WHERE checked_at IS NOT NULL")
                 .fetch_all(conn)
                 .await?;
         Ok(Self::new(rows, answers))
     }
+}
+
+/// The contributors and artists of these names. Every role stands in the list,
+/// so that the index on the role and the name answers.
+const NAMED: &str = "SELECT lower(btrim(name)),false,musicbrainz_key
+     FROM music_contributors
+     WHERE role=ANY(ARRAY['performer','featured','composer','lyricist','conductor',
+           'orchestra','ensemble','producer','engineer','mixer','remixer','arranger','other'])
+       AND lower(btrim(name))=ANY($1)
+       AND (musicbrainz_key IS NOT NULL OR artist_id IS NOT NULL)
+     UNION
+     SELECT lower(btrim(e.title)),true,m.provider_entity_key
+     FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id
+     WHERE e.kind='artist' AND e.available AND lower(btrim(e.title))=ANY($1)";
+
+/// The known names of several words that start with one of these.
+const STARTING: &str = "SELECT lower(btrim(name)) FROM music_contributors
+     WHERE split_part(lower(btrim(name)),' ',1)=ANY($1)
+       AND (musicbrainz_key IS NOT NULL OR artist_id IS NOT NULL)
+       AND strpos(lower(btrim(name)),' ')>0 AND octet_length(name)<=2000
+     UNION
+     SELECT lower(btrim(title)) FROM entities
+     WHERE kind='artist' AND available AND split_part(lower(btrim(title)),' ',1)=ANY($1)
+       AND strpos(lower(btrim(title)),' ')>0";
+
+/// Every name that `people` can ask `Known` about for these entries, and the
+/// words that can be a first name.
+fn candidates(entries: &[&str]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut names, mut words) = (BTreeSet::new(), BTreeSet::new());
+    for entry in entries {
+        let (texts, between) = cut(entry);
+        if texts.len() > MOST_PARTS {
+            continue;
+        }
+        names.insert(fold(entry));
+        let run = |from: usize, to: usize| {
+            let mut run = texts[from].to_owned();
+            for at in from + 1..to {
+                run.push_str(between[at - 1]);
+                run.push_str(texts[at]);
+            }
+            fold(&run)
+        };
+        for from in 0..texts.len() {
+            for to in from + 1..=texts.len() {
+                let name = run(from, to);
+                if entry.contains(',') && !name.is_empty() && !name.contains(' ') {
+                    words.insert(name.clone());
+                }
+                names.insert(name);
+            }
+        }
+        // "Davis, Miles" can be known as "Miles Davis".
+        for at in 1..texts.len() {
+            names.insert(format!("{} {}", run(at, texts.len()), run(0, at)));
+        }
+    }
+    (names, words)
 }
 
 fn suffix(name: &str) -> bool {
@@ -223,7 +291,7 @@ pub(crate) fn people(entry: &str, known: &Known, ask: &mut Vec<String>) -> Optio
         return None;
     }
     let (texts, between) = cut(entry);
-    if texts.len() < 2 {
+    if !(2..=MOST_PARTS).contains(&texts.len()) {
         return None;
     }
     // The longest run that is a known name stays one.
@@ -392,11 +460,11 @@ pub(crate) struct Tidied {
 
 /// Split the entries that name several people, and give a name the ID of the
 /// person it means: the only one of that name, with the same role on the same
-/// song or album. `known` is read once, when the first entry asks for it.
+/// song or album. Without `split`, the second part runs alone.
 pub(crate) async fn tidy(
     conn: &mut PgConnection,
     entities: &[Uuid],
-    known: &mut Option<Known>,
+    split: bool,
 ) -> Result<Tidied> {
     let mut done = Tidied::default();
     // A file may give one of a duo the ID of the duo.
@@ -423,18 +491,25 @@ pub(crate) async fn tidy(
     if !saved.iter().any(Row::loose) {
         return Ok(done);
     }
+    let joined = |row: &Row| row.loose() && !cut(&row.name).1.is_empty();
+    let entries: Vec<&str> = saved
+        .iter()
+        .filter(|row| split && joined(row))
+        .map(|row| row.name.as_str())
+        .collect();
+    let known = match entries.is_empty() {
+        true => Known::default(),
+        false => Known::load(conn, &entries).await?,
+    };
     let mut songs: Vec<(Vec<Row>, Vec<Row>)> = Vec::new();
     for old in saved.chunk_by(|a, b| a.entity_id == b.entity_id) {
         let mut new: Vec<Row> = Vec::new();
         for row in old {
-            let joined = row.loose() && !cut(&row.name).1.is_empty();
-            if joined && known.is_none() {
-                *known = Some(Known::load(conn).await?);
-            }
-            let names = known
-                .as_ref()
-                .filter(|_| joined)
-                .and_then(|known| people(&row.name, known, &mut ask));
+            let names = if split && joined(row) {
+                people(&row.name, &known, &mut ask)
+            } else {
+                None
+            };
             let Some(names) = names else {
                 new.push(row.clone());
                 continue;
@@ -598,12 +673,11 @@ pub(crate) async fn run(pool: &PgPool, apply: bool) -> Result<()> {
         }
         false => None,
     };
-    let mut known = None;
     let (mut split, mut joined, mut changed) = (0, 0, 0);
     let mut cuts = BTreeMap::new();
     for batch in songs.chunks(500) {
         let mut tx = pool.begin().await?;
-        let done = tidy(&mut tx, batch, &mut known).await?;
+        let done = tidy(&mut tx, batch, true).await?;
         split += done.split.len();
         cuts.extend(done.split);
         joined += done.joined;
@@ -851,5 +925,44 @@ mod tests {
         ] {
             assert_eq!(split(entry), None, "{entry}");
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn only_the_names_of_the_entries_are_read() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("credit_names_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        sqlx::query(
+            "WITH l AS (INSERT INTO libraries (name,kind) VALUES('Names','music') RETURNING id),
+                  a AS (INSERT INTO entities (library_id,entity_key,kind,title,sort_title,display_title)
+                        SELECT id,'artist','artist','Somebody Else','x','x' FROM l RETURNING id)
+             INSERT INTO music_contributors(entity_id,source,ordinal,role,label,name,musicbrainz_key)
+             SELECT a.id,'local',n,'composer','composer',name,gen_random_uuid()
+             FROM a, unnest(ARRAY['Lennon','McCartney','Miles','Davis','Miles Ahead',
+                 'Miles Apart','Miles Away','Miles Kane','Miles Okazaki']) WITH ORDINALITY x(name,n)",
+        )
+        .execute(&mut *conn)
+        .await?;
+        let known = Known::load(&mut conn, &["Lennon, McCartney"]).await?;
+        assert!(known.whole.contains("mccartney"));
+        assert!(!known.whole.contains("somebody else"));
+        assert!(!known.whole.contains("davis"));
+        // "Miles" starts five known names, so "Davis, Miles" is one person.
+        let known = Known::load(&mut conn, &["Davis, Miles"]).await?;
+        assert_eq!(people("Davis, Miles", &known, &mut Vec::new()), None);
+        assert_eq!(known.first.get("miles"), Some(&5));
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_of_thousands_of_parts_is_left_alone() {
+        let entry = "Miles, ".repeat(5_000);
+        let (names, words) = candidates(&[&entry]);
+        assert!(names.is_empty() && words.is_empty());
+        let mut ask = Vec::new();
+        assert_eq!(people(&entry, &known(), &mut ask), None);
+        assert!(ask.is_empty());
     }
 }
