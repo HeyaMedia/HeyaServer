@@ -102,6 +102,8 @@ mod sonic;
 mod sonic_recommendations;
 #[path = "service/storage.rs"]
 mod storage;
+#[path = "service/subtitles.rs"]
+mod subtitles;
 #[path = "service/support.rs"]
 mod support;
 #[path = "service/upcoming.rs"]

@@ -303,7 +303,7 @@ async fn an_age_limit_hides_titles_everywhere() {
         .await;
     assert_eq!(refused["code"], "admin_limit");
     let editing = json!({"age":{"max_age":12,"show_unrated":false},
-        "permissions":{"may_download":true,"may_edit_metadata":true,"may_see_activity":false,"may_translate":true}});
+        "permissions":{"may_download":true,"may_edit_metadata":true,"may_see_activity":false,"may_translate":true,"may_fetch_subtitles":true}});
     let refused = owner
         .request(Method::PATCH, &user, Some(&editing), 400)
         .await;
@@ -649,7 +649,7 @@ async fn an_age_limit_holds_while_playing() {
     assert_eq!(first["up_next"]["item"]["id"], json!(grown));
 
     let limit = json!({"age":{"max_age":12,"show_unrated":false},
-        "permissions":{"may_download":true,"may_edit_metadata":false,"may_see_activity":true,"may_translate":true}});
+        "permissions":{"may_download":true,"may_edit_metadata":false,"may_see_activity":true,"may_translate":true,"may_fetch_subtitles":true}});
     owner
         .request(
             Method::PATCH,

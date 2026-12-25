@@ -1,4 +1,5 @@
-//! File-bound subtitle offers. Only the metadata service knows the provider account.
+//! File-bound subtitle offers. The account of this server is asked, else that of
+//! the metadata service.
 use std::{
     collections::VecDeque,
     io::SeekFrom,
@@ -14,7 +15,7 @@ use axum::{
 };
 use heya_metadata_client::{
     Client,
-    api::subtitles::{SubtitleIdentity, SubtitleReply, SubtitleRequest},
+    api::subtitles::{SubtitleCandidate, SubtitleIdentity, SubtitleReply, SubtitleRequest},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,10 @@ use super::super::{
     ApiError, Identity, Result, Session, bad, files, live, preference, protected, render,
     source_access,
 };
-use super::{LANGUAGES, Language, clean_tag, downloads, external_track_id, language, normalize};
+use super::{
+    LANGUAGES, Language, clean_tag, downloads, external_track_id, language, normalize,
+    opensubtitles::{self, Account, Search},
+};
 
 pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
@@ -80,7 +84,10 @@ pub(super) enum Discovery {
         remaining: Option<u32>,
     },
     Limited {
+        /// The allowance of the whole server is used up.
         quota: bool,
+        /// This account used up its own part of the day.
+        share: bool,
         retry_seconds: u64,
     },
     Failed {
@@ -240,6 +247,8 @@ pub(super) enum Scope {
 struct Offer {
     scope: Scope,
     choice: Uuid,
+    /// The file at OpenSubtitles. `None` when the metadata service knows it.
+    remote: Option<i64>,
     binding: Binding,
     language: String,
     forced: bool,
@@ -251,6 +260,100 @@ struct Offer {
 static OFFERS: LazyLock<Mutex<VecDeque<Offer>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 static ACQUIRE: Mutex<()> = Mutex::const_new(());
 static SLOTS: Semaphore = Semaphore::const_new(4);
+
+/// Who is asked.
+enum Way {
+    Own(Account),
+    Metadata(Client),
+}
+
+impl Way {
+    async fn find(pool: &PgPool) -> Result<Option<Self>> {
+        let own = Account::read(pool).await?.map(Self::Own);
+        Ok(own.or_else(|| metadata().map(Self::Metadata)))
+    }
+
+    async fn status(&self) -> SubtitleReply {
+        match self {
+            Self::Own(account) => match opensubtitles::ready(account) {
+                Ok(()) => SubtitleReply::Ready,
+                Err(reply) => reply,
+            },
+            Self::Metadata(client) => client
+                .subtitles(&SubtitleRequest::Status)
+                .await
+                .unwrap_or(SubtitleReply::Unavailable),
+        }
+    }
+
+    /// The offers, each with its file when this server asked.
+    async fn search(
+        &self,
+        search: Search<'_>,
+    ) -> std::result::Result<Vec<(SubtitleCandidate, Option<i64>)>, SubtitleReply> {
+        match self {
+            Self::Own(account) => {
+                let found = opensubtitles::search(account, &search).await?;
+                let offer = |one: opensubtitles::Found| {
+                    let candidate = SubtitleCandidate {
+                        choice: Uuid::new_v4(),
+                        release: one.release,
+                        fingerprint: one.fingerprint,
+                        trusted: one.trusted,
+                        downloads: one.downloads,
+                    };
+                    (candidate, Some(one.file))
+                };
+                Ok(found.into_iter().map(offer).collect())
+            }
+            Self::Metadata(client) => {
+                let request = SubtitleRequest::Search {
+                    identity: search.identity.clone(),
+                    moviehash: search.moviehash.map(str::to_owned),
+                    language: search.language.into(),
+                    hearing_impaired: search.hearing_impaired,
+                    forced: search.forced,
+                };
+                match client.subtitles(&request).await {
+                    Ok(SubtitleReply::Matches { candidates }) => {
+                        Ok(candidates.into_iter().map(|one| (one, None)).collect())
+                    }
+                    reply => Err(reply.unwrap_or(SubtitleReply::Unavailable)),
+                }
+            }
+        }
+    }
+
+    /// The text of an offer. `spent` tells whether it may have been counted.
+    async fn fetch(
+        &self,
+        offer: &Offer,
+        spent: &mut bool,
+    ) -> std::result::Result<(String, Option<u32>), SubtitleReply> {
+        match (self, offer.remote) {
+            (Self::Own(account), Some(file)) => opensubtitles::fetch(account, file, spent).await,
+            (Self::Metadata(client), None) => {
+                let choice = offer.choice;
+                let reply = client
+                    .subtitles(&SubtitleRequest::Acquire { choice })
+                    .await
+                    .unwrap_or(SubtitleReply::Unavailable);
+                *spent = matches!(
+                    reply,
+                    SubtitleReply::Downloaded { .. }
+                        | SubtitleReply::InvalidSubtitle
+                        | SubtitleReply::Unavailable
+                );
+                match reply {
+                    SubtitleReply::Downloaded { srt, remaining } => Ok((srt, remaining)),
+                    reply => Err(reply),
+                }
+            }
+            // The account came or went since the search.
+            _ => Err(SubtitleReply::Expired),
+        }
+    }
+}
 
 fn metadata() -> Option<Client> {
     let token = std::env::var("HEYA_METADATA_TOKEN").ok()?;
@@ -273,10 +376,12 @@ fn failure(reply: SubtitleReply) -> Discovery {
         },
         SubtitleReply::Limited { retry_seconds } => Discovery::Limited {
             quota: false,
+            share: false,
             retry_seconds,
         },
         SubtitleReply::Quota { retry_seconds } => Discovery::Limited {
             quota: true,
+            share: false,
             retry_seconds,
         },
         _ => Discovery::Failed {
@@ -304,7 +409,13 @@ pub(super) async fn respond(
         .try_acquire()
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
     let current = video(pool, session, scope).await?;
-    let Some(client) = metadata() else {
+    let may = session.rights.permissions.may_fetch_subtitles;
+    if !may || opensubtitles::daily(pool).await? == 0 {
+        return Ok(Json(Discovery::Disabled {
+            reason: "not_allowed",
+        }));
+    }
+    let Some(way) = Way::find(pool).await? else {
         return Ok(Json(failure(SubtitleReply::Disabled)));
     };
     let Some(identity) = current.identity() else {
@@ -313,10 +424,7 @@ pub(super) async fn respond(
         }));
     };
     if matches!(request, DiscoveryRequest::Status) {
-        let status = client
-            .subtitles(&SubtitleRequest::Status)
-            .await
-            .unwrap_or(SubtitleReply::Unavailable);
+        let status = way.status().await;
         if !matches!(status, SubtitleReply::Ready) {
             return Ok(Json(failure(status)));
         }
@@ -359,31 +467,29 @@ pub(super) async fn respond(
                 .find(|(code, _, _)| *code == language)
                 .ok_or_else(|| bad("invalid_language"))?
                 .1;
-            let search = SubtitleRequest::Search {
-                identity: binding.identity.clone(),
-                moviehash: binding.hash.clone(),
-                language: short.into(),
+            let search = Search {
+                identity: &binding.identity,
+                moviehash: binding.hash.as_deref(),
+                language: short,
                 hearing_impaired,
                 forced,
             };
-            let response = client
-                .subtitles(&search)
-                .await
-                .unwrap_or(SubtitleReply::Unavailable);
-            let SubtitleReply::Matches { candidates } = response else {
-                return Ok(Json(failure(response)));
+            let candidates = match way.search(search).await {
+                Ok(candidates) => candidates,
+                Err(reply) => return Ok(Json(failure(reply))),
             };
             check(pool, session, scope, &binding).await?;
             let mut offers = OFFERS.lock().await;
             offers.retain(|entry| entry.until > Instant::now() && entry.scope != scope);
             let mut matches = Vec::new();
-            for candidate in candidates.into_iter().take(12) {
+            for (candidate, remote) in candidates.into_iter().take(12) {
                 if offers.len() >= 512 {
                     offers.pop_front();
                 }
                 offers.push_back(Offer {
                     scope,
                     choice: candidate.choice,
+                    remote,
                     binding: binding.clone(),
                     language: language.clone(),
                     forced,
@@ -427,17 +533,36 @@ pub(super) async fn respond(
             let _acquire = ACQUIRE
                 .try_lock()
                 .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
+            // Somebody took the same one for this file before. It costs nothing.
+            if let Some(remote) = offer.remote
+                && let Some(subtitle) = downloads::kept(pool, binding.file, remote).await?
+            {
+                return Ok(Json(Discovery::Acquired {
+                    track: external_track_id(subtitle),
+                    subtitle,
+                    remaining: None,
+                }));
+            }
             if !downloads::room(pool, binding.file).await? {
                 return Ok(Json(Discovery::Failed {
                     reason: "cache_full",
                 }));
             }
-            let response = client
-                .subtitles(&SubtitleRequest::Acquire { choice })
-                .await
-                .unwrap_or(SubtitleReply::Unavailable);
-            let SubtitleReply::Downloaded { srt, remaining } = response else {
-                return Ok(Json(failure(response)));
+            let Some(day) = opensubtitles::count(pool, session.user).await? else {
+                return Ok(Json(Discovery::Limited {
+                    quota: false,
+                    share: true,
+                    retry_seconds: until_tomorrow(),
+                }));
+            };
+            let mut spent = false;
+            let fetched = way.fetch(&offer, &mut spent).await;
+            if !spent {
+                opensubtitles::give_back(pool, session.user, day).await?;
+            }
+            let (srt, remaining) = match fetched {
+                Ok(fetched) => fetched,
+                Err(reply) => return Ok(Json(failure(reply))),
             };
             if srt.len() > 524_288 || srt.contains('\0') || !srt.contains(" --> ") {
                 return Ok(Json(failure(SubtitleReply::InvalidSubtitle)));
@@ -461,12 +586,13 @@ pub(super) async fn respond(
                     playback,
                     files::active_ticket!(
                         "INSERT INTO file_streams (file_id,kind,source,codec,external_path,language,
-                            title,is_forced,hearing_impaired,provider,downloaded_by)
-                         SELECT f.id,'subtitle','download','webvtt',$6,$7,$8,$9,$10,'opensubtitles',a.id",
+                            title,is_forced,hearing_impaired,provider,downloaded_by,provider_file)
+                         SELECT f.id,'subtitle','download','webvtt',$6,$7,$8,$9,$10,'opensubtitles',a.id,$11",
                         "AND p.id=$1 AND s.id=$2 AND s.token_hash=$3 AND p.entity_id=$4
                            AND f.content_stamp=$5
                          ON CONFLICT (file_id,source,stream_index,external_path) DO UPDATE
-                            SET downloaded_by=coalesce(file_streams.downloaded_by,excluded.downloaded_by)
+                            SET downloaded_by=coalesce(file_streams.downloaded_by,excluded.downloaded_by),
+                                provider_file=coalesce(file_streams.provider_file,excluded.provider_file)
                          RETURNING id"
                     ),
                 ),
@@ -474,13 +600,14 @@ pub(super) async fn respond(
                     file,
                     source_access!(
                         "INSERT INTO file_streams (file_id,kind,source,codec,external_path,language,
-                            title,is_forced,hearing_impaired,provider,downloaded_by)
-                         SELECT f.id,'subtitle','download','webvtt',$6,$7,$8,$9,$10,'opensubtitles',a.id",
+                            title,is_forced,hearing_impaired,provider,downloaded_by,provider_file)
+                         SELECT f.id,'subtitle','download','webvtt',$6,$7,$8,$9,$10,'opensubtitles',a.id,$11",
                         "AND f.content_stamp=$5 AND EXISTS (SELECT FROM entity_files link
                              JOIN entities e ON e.id=link.entity_id AND e.library_id=l.id AND e.available
                              WHERE link.file_id=f.id AND e.id=$4)
                          ON CONFLICT (file_id,source,stream_index,external_path) DO UPDATE
-                            SET downloaded_by=coalesce(file_streams.downloaded_by,excluded.downloaded_by)
+                            SET downloaded_by=coalesce(file_streams.downloaded_by,excluded.downloaded_by),
+                                provider_file=coalesce(file_streams.provider_file,excluded.provider_file)
                          RETURNING id"
                     ),
                 ),
@@ -496,6 +623,7 @@ pub(super) async fn respond(
                 .bind(release)
                 .bind(offer.forced)
                 .bind(offer.hearing_impaired)
+                .bind(offer.remote)
                 .fetch_one(&mut *tx)
                 .await?;
             tx.commit().await?;
@@ -506,6 +634,12 @@ pub(super) async fn respond(
             }))
         }
     }
+}
+
+/// The shares begin anew at midnight UTC.
+fn until_tomorrow() -> u64 {
+    let now = chrono::Utc::now().timestamp().rem_euclid(86_400);
+    (86_400 - now).unsigned_abs()
 }
 
 async fn check(pool: &PgPool, session: &Session, scope: Scope, binding: &Binding) -> Result<()> {

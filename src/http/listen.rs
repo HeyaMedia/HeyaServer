@@ -37,7 +37,7 @@ use super::{
 pub(crate) use catalog::follow as keep_stations;
 pub(crate) use feeds::follow as keep_podcasts;
 pub(super) use icons::{addresses as logo_addresses, icon as home_icon, station as logo_of};
-pub(super) use net::{picture, picture_host};
+pub(super) use net::{direct, picture, picture_host};
 use radio::Station;
 pub(super) use store::{Arrival, EpisodeRef, arrival, episode_id, episode_ref, podcast_id};
 use store::{Episode, Podcast, Progress};

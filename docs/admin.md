@@ -383,7 +383,7 @@ Sending `library_ids` turns it off.
 
 #### Permissions
 
-`permissions` replaces all four. An administrator has all of them, and `may_download` cannot be turned off for one.
+`permissions` replaces all five. An administrator has all of them, and `may_download` cannot be turned off for one.
 
 | Field | Default | What it allows |
 | --- | --- | --- |
@@ -391,6 +391,7 @@ Sending `library_ids` turns it off.
 | `may_edit_metadata` | Off | Correct the fields and pictures of items in libraries that the account can open |
 | `may_see_activity` | Off | See what plays now from those libraries, and pick from titles that nobody has started |
 | `may_translate` | On | Have lyrics translated. See [translated lyrics](client.md#translated-lyrics) |
+| `may_fetch_subtitles` | On | Download [subtitles from online](subtitles-and-events.md#subtitle-lookup) |
 
 | Error | Meaning |
 | --- | --- |

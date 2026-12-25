@@ -126,6 +126,12 @@ async fn personal_api_tokens() {
             "/v1/admin/translation/deepl/key".into(),
             None,
         ),
+        (
+            Method::PUT,
+            "/v1/admin/subtitles".into(),
+            Some(json!({"api_key":"aaaaaaaaaa","username":"a","password":"b"})),
+        ),
+        (Method::DELETE, "/v1/admin/subtitles".into(), None),
     ] {
         let refused = script.request(method, &path, body.as_ref(), 403).await;
         assert_eq!(refused["code"], "sign_in_required", "{path}");

@@ -89,7 +89,8 @@ const ROWS: &str = "
 /// A stored file, when it is a regular file within the sidecar limit.
 async fn open(name: &str) -> Option<crate::library::volume::File> {
     use crate::library::volume::{Kind, Volume};
-    let root = directory();
+    // A volume compares real paths, and the data directory may be behind a link.
+    let root = tokio::fs::canonicalize(directory()).await.ok()?;
     let volume = Volume::local(root.to_str()?, None);
     let name = FsPath::new(name);
     let stat = volume.stat(name).await.ok()?;
@@ -192,6 +193,24 @@ pub(super) async fn delivery(
         return Err(hidden());
     }
     Ok(Some(bytes))
+}
+
+/// The download of this file at the provider, if the media file has it already
+/// and it still is on the disk.
+pub(super) async fn kept(pool: &PgPool, file: Uuid, remote: i64) -> Result<Option<Uuid>> {
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT id,external_path FROM file_streams
+         WHERE file_id=$1 AND source='download' AND provider=$2 AND provider_file=$3 LIMIT 1",
+    )
+    .bind(file)
+    .bind(super::opensubtitles::NAME)
+    .bind(remote)
+    .fetch_optional(pool)
+    .await?;
+    let Some((id, name)) = row else {
+        return Ok(None);
+    };
+    Ok(open(&name).await.map(|_| id))
 }
 
 /// Whether the media file can keep one more download.

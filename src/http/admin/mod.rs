@@ -16,6 +16,7 @@ mod operations;
 pub(crate) use libraries::latest_scans;
 pub(crate) use operations::queue_states;
 mod short_songs;
+mod subtitles;
 mod support;
 mod system;
 mod translation;
@@ -304,6 +305,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(libraries::routes())
         .merge(operations::routes())
         .merge(short_songs::routes())
+        .merge(subtitles::routes())
         .merge(support::routes())
         .merge(metadata::routes())
         .merge(system::routes())

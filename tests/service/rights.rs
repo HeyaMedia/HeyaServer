@@ -238,7 +238,7 @@ async fn permissions_open_only_their_own_routes() {
     let roulette = "/v1/browse?view=shuffle&filter=unwatched_everyone";
     let may = |download: bool, edit: bool, activity: bool| {
         json!({"permissions":{"may_download":download,"may_edit_metadata":edit,
-            "may_see_activity":activity,"may_translate":true}})
+            "may_see_activity":activity,"may_translate":true,"may_fetch_subtitles":true}})
     };
 
     // The defaults: download, and nothing else.

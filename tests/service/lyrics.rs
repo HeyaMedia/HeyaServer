@@ -586,7 +586,7 @@ async fn lyrics_in_another_language() {
             .await
             .unwrap();
     let may = json!({"permissions": {"may_download": true, "may_edit_metadata": false,
-        "may_see_activity": false, "may_translate": false}});
+        "may_see_activity": false, "may_translate": false,"may_fetch_subtitles":true}});
     owner
         .request(
             Method::PATCH,

@@ -257,6 +257,60 @@ pub(super) async fn open_stream(
     travel(target, headers, false, TIMEOUT).await
 }
 
+/// One request to a public address. A redirect is not followed.
+async fn step(
+    target: &Url,
+    headers: &[(header::HeaderName, &str)],
+    secure: bool,
+    patience: Duration,
+) -> Result<Response, Error> {
+    let host = target.host_str().ok_or(Error::Url)?;
+    let pinned = Pinned {
+        host: host.into(),
+        addresses: addresses(target).await?,
+    };
+    let client = Client::builder()
+        .no_proxy()
+        .user_agent("heya")
+        .https_only(secure)
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .dns_resolver(Arc::new(pinned))
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(patience)
+        .build()
+        .map_err(|_| Error::Unreachable)?;
+    let mut request = client.get(target.clone());
+    for (name, value) in headers {
+        request = request.header(name, *value);
+    }
+    request.send().await.map_err(|_| Error::Unreachable)
+}
+
+/// Read a file from exactly this address, up to `most` bytes. The caller has
+/// checked the host, this makes sure that it is a public one.
+pub(in crate::http) async fn direct(target: &Url, most: usize) -> Option<Vec<u8>> {
+    let headers = [(header::ACCEPT_ENCODING, "identity")];
+    let mut response = step(target, &headers, true, TIMEOUT).await.ok()?;
+    if response.status() != StatusCode::OK
+        || response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|value| value != "identity")
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > most {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
+}
+
 async fn travel(
     mut target: Url,
     headers: &[(header::HeaderName, &str)],
@@ -265,28 +319,7 @@ async fn travel(
 ) -> Result<(Url, Response), Error> {
     let accept = if secure { url } else { stream };
     for hop in 0..=MAX_REDIRECTS {
-        let host = target.host_str().ok_or(Error::Url)?;
-        let pinned = Pinned {
-            host: host.into(),
-            addresses: addresses(&target).await?,
-        };
-        let client = Client::builder()
-            .no_proxy()
-            .user_agent("heya")
-            .https_only(secure)
-            .referer(false)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .dns_resolver(Arc::new(pinned))
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(patience)
-            .build()
-            .map_err(|_| Error::Unreachable)?;
-        let mut request = client.get(target.clone());
-        for (name, value) in headers {
-            request = request.header(name, *value);
-        }
-        let response = request.send().await.map_err(|_| Error::Unreachable)?;
+        let response = step(&target, headers, secure, patience).await?;
         if matches!(
             response.status(),
             StatusCode::MOVED_PERMANENTLY

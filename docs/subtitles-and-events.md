@@ -16,7 +16,7 @@ These endpoints require a current Heya session. Use the `Authorization` bearer h
 | `search` | `language` from `languages[].code`, `hearing_impaired` and `forced` booleans | `matches` with up to 12 `candidates`. An empty array indicates no match. |
 | `acquire` | `choice` from one candidate | `acquired` with `track`, the stored `subtitle` ID and the provider's `remaining` allowance, when known. |
 
-The player opens lookup from **Subtitles**. A search sends the title identifier, language, flags and available file fingerprint to Heya Metadata.
+The player opens lookup from **Subtitles**. A search sends the title identifier, language, flags and available file fingerprint to OpenSubtitles. It sends no file name.
 The server uses a movie identifier or a series identifier with season and episode numbers.
 It prefers The Movie Database (TMDB) and accepts Internet Movie Database (IMDb) identifiers when TMDB identifiers are missing.
 It excludes ambiguous episodes, multi-file subtitle sets and results that disagree with the requested flags.
@@ -160,20 +160,27 @@ The additions are a bounded notification, so large batches can coalesce. Profile
 
 ## Defaults
 
-Subtitle lookup is off until both services have configuration. The media server uses `HEYA_METADATA_URL` and `HEYA_METADATA_TOKEN`.
-The metadata service accepts `POST /v1/subtitles` only from the authorized installation for provider work.
-Set the following values in its private service environment.
+Subtitle lookup is off until an administrator stores an OpenSubtitles account. It needs an application key, a user name and a password.
 
-| Metadata setting | Meaning |
+| Request | Purpose |
 | --- | --- |
-| `HEYA_OPENSUBTITLES_INSTALLATION` | Client UUID of the single Heya installation allowed to use the account. |
-| `HEYA_OPENSUBTITLES_API_KEY` | Registered OpenSubtitles application key. |
-| `HEYA_OPENSUBTITLES_USERNAME` | OpenSubtitles account name. |
-| `HEYA_OPENSUBTITLES_PASSWORD` | Account password. |
+| `GET /v1/admin/subtitles` | Tells whether an account is stored, and the downloads that each account of the server has in a day |
+| `PUT /v1/admin/subtitles` | Stores `api_key`, `username` and `password` together |
+| `PATCH /v1/admin/subtitles` | Changes `downloads_per_account_and_day`. The default is 5 |
+| `DELETE /v1/admin/subtitles` | Removes the account |
+| `GET /v1/admin/subtitles/account` | Signs in and tells the downloads that are left |
 
-Use a protected connection between services. Restart Heya Metadata after changing these values. The client never receives provider secrets or temporary URLs.
+The three values are stored encrypted and never returned. They go to OpenSubtitles only. The temporary link for a download gets none of them.
+An API token cannot change the account.
 
-The service serializes provider requests and bounds the provider operation to nine seconds. The media server allows four concurrent discovery requests.
+All accounts of the server share the allowance of the OpenSubtitles account. Each has its own part of a day (UTC).
+A download counts before the request. It is given back when OpenSubtitles surely did not count it.
+A subtitle that the media file already has is not downloaded again and costs nothing. With a share of 0, nobody can look up subtitles.
+When OpenSubtitles refuses the account, the server waits an hour, or six hours after a refused sign-in. A newly stored account is tried at once.
+
+Without a stored account, the server asks Heya Metadata as before, if that service has an account in `HEYA_OPENSUBTITLES_*`. This way will be removed.
+
+The server sends one request at a time to OpenSubtitles and waits nine seconds at most. It allows four concurrent discovery requests.
 Choices expire after 285 seconds or a new search on that playback. Each choice can be used once.
 The provider charges the shared account when it issues a download link. A later transfer or conversion failure can still consume quota.
 
@@ -189,8 +196,8 @@ The server-sent event feed samples every two seconds and sends keepalive comment
 
 | Result | Action |
 | --- | --- |
-| `disabled` | Check `not_configured`, `credentials_rejected` or `missing_identity`. Correct the service configuration or match the title first. |
-| `limited` | Wait `retry_seconds`. `quota` distinguishes an exhausted download allowance from a request limit. No automatic download retry occurs. |
+| `disabled` | `not_allowed`: the account lacks `may_fetch_subtitles`. Otherwise check `not_configured`, `credentials_rejected` or `missing_identity`. Correct the service configuration or match the title first. |
+| `limited` | Wait `retry_seconds`. `quota` means that the server's allowance is used up. `share` means that this account used up its own part of the day. No automatic download retry occurs. |
 | `failed` | Search again for `expired`. Choose another release for `invalid_subtitle`. Delete a download for `cache_full`. Check service availability for `unavailable`. |
 | HTTP 401 or 404 | Sign in again or reopen the authorized playback. Older servers may lack these endpoints. |
 | HTTP 409 | The file changed. Reopen playback after the library reflects the current file. |

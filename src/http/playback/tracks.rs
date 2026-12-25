@@ -2,6 +2,7 @@ pub(super) mod discovery;
 pub(super) mod downloads;
 pub(super) mod item;
 mod mkv;
+pub(in crate::http) mod opensubtitles;
 mod signs;
 pub(super) mod styled;
 

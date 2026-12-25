@@ -35,6 +35,7 @@ const SERVER_SETTINGS: &[&str] = &[
     "translators",
     "translation_month",
     "translation_day",
+    "subtitle_downloads_day",
     "lan_announcement",
     "rating_country",
     "workers_default",

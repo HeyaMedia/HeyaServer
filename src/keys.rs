@@ -109,7 +109,9 @@ impl<'name> Key<'name> {
             (Server, "video_prepare") => Choice(&["on_demand", "all"]),
             (Server, "online_markers" | "lan_announcement" | "lyrics_words_first") => Bool,
             (Server, "lyrics_sources" | "translators") => Text,
-            (Server, "translation_month" | "translation_day") => NonnegativeInteger,
+            (Server, "translation_month" | "translation_day" | "subtitle_downloads_day") => {
+                NonnegativeInteger
+            }
             (Server, "sonic_tracks") => SonicTracks,
             (Server, name)
                 if let Some(queue) =

@@ -113,6 +113,7 @@ macro_rules! columns {
          (a.is_admin OR a.may_edit_metadata) AS may_edit_metadata,
          (a.is_admin OR a.may_see_activity) AS may_see_activity,
          (a.is_admin OR a.may_translate) AS may_translate,
+         (a.is_admin OR a.may_fetch_subtitles) AS may_fetch_subtitles,
          ARRAY(SELECT g.library_id FROM library_access g
                JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
                WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries"
@@ -404,6 +405,8 @@ pub(crate) struct Permissions {
     pub may_see_activity: bool,
     /// Have lyrics translated by the services that the server is set up for.
     pub may_translate: bool,
+    /// Download subtitles from OpenSubtitles.
+    pub may_fetch_subtitles: bool,
 }
 
 pub(crate) async fn set_permissions(
@@ -413,13 +416,14 @@ pub(crate) async fn set_permissions(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE accounts SET may_download=$2,may_edit_metadata=$3,may_see_activity=$4,
-             may_translate=$5 WHERE id=$1",
+             may_translate=$5,may_fetch_subtitles=$6 WHERE id=$1",
     )
     .bind(account)
     .bind(permissions.may_download)
     .bind(permissions.may_edit_metadata)
     .bind(permissions.may_see_activity)
     .bind(permissions.may_translate)
+    .bind(permissions.may_fetch_subtitles)
     .execute(conn)
     .await?;
     Ok(())

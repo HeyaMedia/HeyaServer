@@ -14,6 +14,7 @@ pub(in crate::http) use still::{StillError, still};
 mod progressive;
 mod render;
 mod tracks;
+pub(in crate::http) use tracks::opensubtitles;
 
 use super::{
     ApiError, Problem,
