@@ -12,7 +12,7 @@ use uuid::Uuid;
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
 pub async fn connect() -> Result<PgPool> {
-    connect_up_to(limit("HEYA_DB_MAX_CONNS", 32)?, 0, 100).await
+    connect_up_to(limit("HEYA_DB_MAX_CONNS", 56)?, 0, 100).await
 }
 
 /// Connections for pages alone. Matching can use all of the others at once,

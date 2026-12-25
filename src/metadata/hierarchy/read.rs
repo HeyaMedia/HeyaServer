@@ -78,8 +78,37 @@ impl EditionCache {
             depth,
             queue_missing,
         };
-        // Only deferred roots are eligible for another, smaller bulk read.
-        let Ok(page) = client.bulk(&request).await else {
+        self.keep(client.bulk(&request).await, request);
+    }
+
+    /// The same for records that are here already and may have changed.
+    pub(crate) async fn prefetch_changed(
+        &mut self,
+        client: &Client,
+        ids: Vec<Uuid>,
+        lang: &str,
+        queue_missing: bool,
+    ) {
+        self.clear_batch();
+        if ids.is_empty() {
+            return;
+        }
+        let request = heya_metadata_client::api::CatalogBulk {
+            ids,
+            language: Some(lang.to_owned()),
+            depth: 0,
+            queue_missing,
+        };
+        self.keep(client.changed(&request).await, request);
+    }
+
+    /// Only deferred roots are eligible for another, smaller bulk read.
+    fn keep(
+        &mut self,
+        page: heya_metadata_client::Result<heya_metadata_client::api::CatalogBulkPage>,
+        request: heya_metadata_client::api::CatalogBulk,
+    ) {
+        let Ok(page) = page else {
             return;
         };
         let mut records = BTreeMap::new();
@@ -112,7 +141,7 @@ impl EditionCache {
         self.pending = page.pending;
         self.busy = page.busy.into_iter().collect();
         self.batch = std::sync::Arc::new(records);
-        self.batch_language = Some(lang.to_owned());
+        self.batch_language = request.language;
     }
 
     /// One best-effort edition read exposes the embedded recording IDs to

@@ -63,7 +63,7 @@ struct Feed {
 impl Feed {
     async fn load(pool: &PgPool, key: &'static str) -> sqlx::Result<Self> {
         let saved: Option<(Option<Uuid>, i64, bool)> = sqlx::query_as(
-            "SELECT stream_key,cursor,last_sync_at IS NULL OR last_sync_at<=now()-interval '10 minutes'
+            "SELECT stream_key,cursor,last_sync_at IS NULL OR last_sync_at<=now()-interval '1 minute'
              FROM metadata_sync WHERE feed_key=$1",
         ).bind(key).fetch_optional(pool).await?;
         let (stream, position, due) = saved.unwrap_or((None, 0, true));

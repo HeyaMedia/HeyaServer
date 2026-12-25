@@ -498,6 +498,11 @@ impl Client {
         }
         self.bulk_direct(request).await
     }
+    /// Read these records by themselves. For single changes of records that
+    /// the caller has already: the document of an artist can hold thousands.
+    pub async fn changed(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
+        gather::directly(self, request.ids.clone(), request).await
+    }
     async fn bulk_direct(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {
         get(self, self.http.post(self.url("catalog/bulk")).json(request)).await
     }

@@ -18,13 +18,13 @@ use tokio::sync::{Semaphore, oneshot};
 /// How long the first question of a kind waits for others: lookups, questions
 /// about records, and searches, which only background checks send.
 const GATHER: [Duration; 3] = [
-    Duration::from_millis(250),
-    Duration::from_millis(400),
+    Duration::from_millis(100),
+    Duration::from_millis(50),
     Duration::from_millis(1000),
 ];
 /// Exchanges of one kind and documents that are under way at the same time.
-const EXCHANGES: usize = 2;
-const LOADS: usize = 8;
+const EXCHANGES: usize = 8;
+const LOADS: usize = 32;
 /// A record is taken from its document for this long before asking again
 /// where it is. The change feed says earlier when it changed.
 const PLACED_FOR: Duration = Duration::from_secs(20 * 60);
@@ -682,15 +682,41 @@ pub(crate) async fn bulk(client: &Client, request: &CatalogBulk) -> Result<Catal
         level = next;
     }
     // Those without a document, and those that have to be looked up first.
-    for ids in direct.chunks(32) {
-        let more = client
-            .bulk_direct(&CatalogBulk {
-                ids: ids.to_vec(),
-                language: request.language.clone(),
-                depth: 0,
-                queue_missing: request.queue_missing,
-            })
-            .await?;
+    let more = directly(client, direct, request).await?;
+    page.items.extend(more.items);
+    page.pending.extend(more.pending);
+    page.busy.extend(more.busy);
+    page.unavailable.extend(more.unavailable);
+    page.deferred.extend(more.deferred);
+    Ok(page)
+}
+
+/// Read records without their documents, as many in one request as it takes.
+pub(crate) async fn directly(
+    client: &Client,
+    ids: Vec<Uuid>,
+    request: &CatalogBulk,
+) -> Result<CatalogBulkPage> {
+    let mut reads = Vec::new();
+    for ids in ids.chunks(32) {
+        let client = client.clone();
+        let part = CatalogBulk {
+            ids: ids.to_vec(),
+            language: request.language.clone(),
+            depth: 0,
+            queue_missing: request.queue_missing,
+        };
+        reads.push(tokio::spawn(async move { client.bulk_direct(&part).await }));
+    }
+    let mut page = CatalogBulkPage {
+        items: Vec::new(),
+        pending: BTreeMap::new(),
+        busy: Vec::new(),
+        unavailable: Vec::new(),
+        deferred: Vec::new(),
+    };
+    for read in reads {
+        let more = read.await.map_err(|_| Error::Protocol)??;
         page.items.extend(more.items);
         page.pending.extend(more.pending);
         page.busy.extend(more.busy);

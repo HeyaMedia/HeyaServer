@@ -193,12 +193,14 @@ pub(super) async fn refresh(
     cache: &mut hierarchy::EditionCache,
 ) -> Result<usize> {
     use work::Lane;
-    const BATCH: usize = 32;
+    const BATCH: usize = 160;
+    // The most that one status request takes.
+    const RECEIPTS: usize = 32;
     let due = |limit: usize, lane| Job::due_in_lane(pool, "ready", limit as i64, lane);
     // Collect one status page first. Only committed publications release slots.
     // The following read page can refill them immediately, even after a restart.
     let (waiting, mut reads) =
-        tokio::try_join!(due(BATCH, Lane::Receipt), due(BATCH, Lane::Update),)?;
+        tokio::try_join!(due(RECEIPTS, Lane::Receipt), due(BATCH, Lane::Update),)?;
     let checked = waiting.len();
     if !waiting.is_empty() {
         let mut receipts = hierarchy::EditionCache::default();
@@ -237,29 +239,29 @@ pub(super) async fn refresh(
     }
     let mut updates = hierarchy::EditionCache::default();
     let mut parents = hierarchy::EditionCache::default();
-    prefetch_jobs(
-        client,
-        cache,
-        reads.iter().chain(&seasons).chain(&initial),
-        true,
-    )
-    .await;
-    for lane in [&mut updates, &mut parents] {
-        lane.batch = cache.batch.clone();
-        lane.batch_language = cache.batch_language.clone();
-        lane.pending.clone_from(&cache.pending);
-        lane.busy.clone_from(&cache.busy);
-        lane.deferred.clone_from(&cache.deferred);
-    }
-    let (updated, expanded, started) = tokio::join!(
-        refresh_batch(pool, client, reads, &mut updates),
-        refresh_batch(pool, client, seasons, &mut parents),
-        refresh_batch(pool, client, initial, cache),
-    );
-    cache.clear_batch();
-    updated?;
-    expanded?;
-    started?;
+    let changed = async {
+        if let Some((lang, ids)) = largest_language(reads.iter()) {
+            updates.prefetch_changed(client, ids, lang, true).await;
+        }
+        refresh_batch(pool, client, reads, &mut updates).await
+    };
+    let new = async {
+        prefetch_jobs(client, cache, seasons.iter().chain(&initial), true).await;
+        parents.batch = cache.batch.clone();
+        parents.batch_language = cache.batch_language.clone();
+        parents.pending.clone_from(&cache.pending);
+        parents.busy.clone_from(&cache.busy);
+        parents.deferred.clone_from(&cache.deferred);
+        let (expanded, started) = tokio::join!(
+            refresh_batch(pool, client, seasons, &mut parents),
+            refresh_batch(pool, client, initial, cache),
+        );
+        cache.clear_batch();
+        expanded.and(started)
+    };
+    let (changed, new) = tokio::join!(changed, new);
+    changed?;
+    new?;
     Ok(count)
 }
 
@@ -346,12 +348,8 @@ async fn receipt_ready(
     Ok(false)
 }
 
-async fn prefetch_jobs<'a>(
-    client: &Client,
-    cache: &mut hierarchy::EditionCache,
-    jobs: impl Iterator<Item = &'a Job>,
-    queue_missing: bool,
-) {
+/// The language that most of these jobs share, and their records.
+fn largest_language<'a>(jobs: impl Iterator<Item = &'a Job>) -> Option<(&'static str, Vec<Uuid>)> {
     let mut groups = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
     for job in jobs {
         let language = heya_metadata_client::api::locale(job.language.as_deref());
@@ -359,11 +357,19 @@ async fn prefetch_jobs<'a>(
             groups.entry(lang).or_default().insert(id);
         }
     }
+    let (lang, ids) = groups.into_iter().max_by_key(|(_, ids)| ids.len())?;
+    Some((lang, ids.into_iter().collect()))
+}
+
+async fn prefetch_jobs<'a>(
+    client: &Client,
+    cache: &mut hierarchy::EditionCache,
+    jobs: impl Iterator<Item = &'a Job>,
+    queue_missing: bool,
+) {
     cache.clear_batch();
-    if let Some((lang, ids)) = groups.into_iter().max_by_key(|(_, ids)| ids.len()) {
-        cache
-            .prefetch(client, ids.into_iter().collect(), lang, 0, queue_missing)
-            .await;
+    if let Some((lang, ids)) = largest_language(jobs) {
+        cache.prefetch(client, ids, lang, 0, queue_missing).await;
     }
 }
 
@@ -462,7 +468,7 @@ async fn refresh_batch(
 }
 
 /// Songs, albums, artists or series that one lane reads at once.
-const LANE_WIDTH: usize = 3;
+const LANE_WIDTH: usize = 12;
 
 async fn refresh_side_by_side(
     pool: &PgPool,
