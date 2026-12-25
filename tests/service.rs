@@ -37,6 +37,8 @@ mod inventory_scale;
 mod item_files;
 #[path = "service/library.rs"]
 mod library;
+#[path = "service/listed_releases.rs"]
+mod listed_releases;
 #[path = "service/listen.rs"]
 mod listen;
 #[path = "service/lyrics.rs"]

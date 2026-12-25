@@ -220,6 +220,11 @@ pub struct Record {
     pub counts: BTreeMap<String, usize>,
     pub evidence: BTreeMap<String, Evidence>,
     pub policy: u32,
+    /// Only a name from a list so far: no provider was asked about it, so most
+    /// of the record is missing. A read of it by itself asks. A holder of a
+    /// fuller record keeps that one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub listed: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema, Clone, Deserialize)]

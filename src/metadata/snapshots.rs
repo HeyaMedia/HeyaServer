@@ -544,19 +544,13 @@ pub(super) async fn refresh_one(
 }
 
 /// What a batch read gave of a record, where that can stand for the record. A
-/// release that no shop was asked about comes as a preview: a title and a list
-/// cover. Read by itself it is asked for, so a preview never takes the place of
-/// a release.
-fn batched<'a>(
-    cache: &'a hierarchy::EditionCache,
-    client: &Client,
-    id: Uuid,
-    language: Option<&str>,
-) -> Option<&'a CatalogBundle> {
-    let language = heya_metadata_client::api::locale(language);
+/// release that is only a name from a list is read by itself, which asks its
+/// shop. Other kinds are not: songs and people are mostly such names, and a
+/// shop request for each would gain nothing that was not saved before.
+fn batched(cache: &hierarchy::EditionCache, id: Uuid) -> Option<&CatalogBundle> {
     cache.batch.get(&id).filter(|item| {
-        !(matches!(item.edition.record.detail, Detail::Release(_))
-            && client.previewed(id, language))
+        let record = &item.edition.record;
+        !(record.listed && matches!(record.detail, Detail::Release(_)))
     })
 }
 
@@ -571,7 +565,7 @@ pub(super) async fn fetch(
     // A verified first edition can arrive before its private receipt is
     // polled. A refresh of a previously saved edition still needs the receipt.
     let published = job.document_key.is_none()
-        && batched(cache, client, target, job.language.as_deref()).is_some()
+        && batched(cache, target).is_some()
         && heya_metadata_client::api::locale(job.language.as_deref())
             == cache.batch_language.as_deref();
     if let Some(receipt) = job.refresh_request_key.filter(|_| !published) {
@@ -608,7 +602,7 @@ pub(super) async fn fetch(
         }
         let response = if language == cache.batch_language.as_deref()
             && id == target
-            && let Some(item) = batched(cache, client, id, job.language.as_deref())
+            && let Some(item) = batched(cache, id)
         {
             let etag = item.etag.clone();
             if tag == Some(&etag) {
@@ -637,6 +631,21 @@ pub(super) async fn fetch(
                             .is_some_and(|rev| rev > value.revision))
                 {
                     work::failure(pool, job, "invalid_edition", false).await?;
+                    return Ok(());
+                }
+                // A name from a list is not the record, whether the shop
+                // cannot answer now or no longer has it: what was saved of
+                // it stays.
+                if value.record.listed
+                    && saved["record"]["id"].as_str() == Some(&value.record.id.to_string())
+                    && saved["record"]["listed"] != true
+                {
+                    let mut tx = pool.begin().await?;
+                    if job.lock(&mut tx).await? {
+                        sqlx::query("UPDATE entity_metadata SET refreshed_at=now(),next_retry_at=NULL,attempts=0,last_error=NULL,refresh_request_key=NULL WHERE entity_id=$1")
+                            .bind(job.id).execute(&mut *tx).await?;
+                        tx.commit().await?;
+                    }
                     return Ok(());
                 }
                 return Box::pin(publish(

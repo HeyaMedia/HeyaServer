@@ -142,6 +142,7 @@ async fn projects_paginated_links_at_the_published_revision() -> Result<()> {
             watch: None,
             evidence: BTreeMap::new(),
             policy: 1,
+            listed: false,
         },
     };
     let calls = Arc::new(Mutex::new(Vec::new()));

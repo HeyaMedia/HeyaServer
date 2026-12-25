@@ -86,9 +86,6 @@ struct State {
     /// Records that are only a name with links so far. They answer questions
     /// about links, and never one for the record.
     references: HashMap<(Uuid, String), (Arc<Loaded>, Instant)>,
-    /// What was read as a preview. It outlives the previews themselves: a
-    /// batch that is worked through slowly still has to know.
-    previews: HashSet<(Uuid, String)>,
     /// The latest used last.
     loaded: VecDeque<Arc<Loaded>>,
     loading: HashMap<DocumentAddress, Vec<Answer<Arc<Loaded>>>>,
@@ -363,11 +360,6 @@ fn located(client: &Client, id: Uuid, language: Option<&str>) -> Option<Document
     (at.elapsed() < PLACED_FOR).then(|| address.clone())
 }
 
-pub(crate) fn previewed(client: &Client, id: Uuid, language: Option<&str>) -> bool {
-    let key = (id, language.unwrap_or_default().to_owned());
-    client.desk.state().previews.contains(&key)
-}
-
 pub(crate) async fn preload(
     client: &Client,
     ids: &[Uuid],
@@ -513,10 +505,6 @@ async fn find(
         if state.references.len() >= 5_000 {
             state.references.clear();
         }
-        if state.previews.len() >= 100_000 {
-            state.previews.clear();
-        }
-        state.previews.insert(key.clone());
         state
             .references
             .insert(key, (reference.clone(), Instant::now()));
