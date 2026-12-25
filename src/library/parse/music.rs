@@ -196,6 +196,9 @@ pub(super) fn loose(path: &Path, probe: &Value) -> Option<Entry> {
 
 pub fn track(path: &Path) -> Option<Entry> {
     static DISC: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:disc|disk|cd)\s*([0-9]+)$"));
+    // Two folder habits that are common beyond one library: "Artist - type -
+    // year - Title" of download managers, and the names of release groups.
+    // Folders are read only when the tags do not name the song.
     static ALBUM: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
             r"(?i)^(.+) - (?:album|ep|single|compilation|live|soundtrack) - ([12][0-9]{3}) - (.+)$",

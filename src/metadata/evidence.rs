@@ -96,7 +96,9 @@ pub(super) async fn local_details(conn: &mut PgConnection, id: Uuid) -> sqlx::Re
 
 /// Whether MusicBrainz can have issued this ID. Some download tools write a
 /// store's number in the form of one, as in
-/// "bbbbbbbb-bbbb-bbbb-bbbb-bbbbb5965558" for a Deezer album.
+/// "bbbbbbbb-bbbb-bbbb-bbbb-bbbbb5965558" for a Deezer album. A public tool
+/// does this, so any library can hold such files. Title and length must still
+/// agree with the record.
 fn issued(id: &str) -> bool {
     Uuid::parse_str(id.trim()).is_ok_and(|id| (1..=8).contains(&id.get_version_num()))
 }
@@ -350,7 +352,8 @@ fn album_key(title: &str) -> String {
 
 /// The text before the source tag that ends a rip's title: "X WEB", "X [CDM]"
 /// or "X-Promo CDS". Brackets mark a tag in any spelling. Without them only
-/// capitals do.
+/// capitals do. Release groups name their files so, wherever they are kept.
+/// The songs still have to prove the shorter title.
 fn cut_tag(title: &str) -> Option<&str> {
     let title = title.trim();
     if let Some(inner) = title.strip_suffix([')', ']'])

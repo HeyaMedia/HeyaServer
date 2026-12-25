@@ -311,6 +311,14 @@ A track artist such as `Name Sound System (N.S. System)`, on an album by `Name S
 When a folder gives the album title, a source mark at its end is removed: `-WEB`, `-CD`, `-CDM` or `-CDS`, in capitals, also after `_`.
 A title from a file tag stays as it is.
 
+#### Habits of tools and release groups
+
+Heya reads some naming habits that many libraries share.
+
+- A public download tool writes Deezer numbers in the form of MusicBrainz IDs. Heya reads the number. Title and length must still agree with the record.
+- Release groups end a title with a source mark, such as `WEB` or `CDM`. Heya also tries the title without it, and the songs must prove it.
+- Download managers name a folder `Artist - Album - 2020 - Title`, and release groups use their own form. Heya reads them only when tags do not name the song.
+
 #### Choose the artist when you assign
 
 The credit of the picked record decides the artist. The first credited artist counts, not a featured one.
