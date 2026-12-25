@@ -1228,10 +1228,12 @@ async fn publish(
             {
                 continue;
             }
+            // An episode ID that the file's own NFO states beats a place
+            // counted by number, which TMDB can count differently.
             if key == "tmdb_order"
-                && kind == "anime_episode"
+                && matches!(kind, "episode" | "anime_episode")
                 && let Some(tvdb) = record.ids.get("tvdb")
-                && hierarchy::sidecar_names(pool, job.id, tvdb).await?
+                && hierarchy::sidecar_names(pool, job.id, tvdb, kind == "episode").await?
             {
                 continue;
             }

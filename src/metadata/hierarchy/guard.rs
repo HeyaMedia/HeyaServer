@@ -39,6 +39,7 @@ pub(in crate::metadata) async fn names(
     pool: &sqlx::PgPool,
     episode: Uuid,
     tvdb: &str,
+    alone: bool,
 ) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entity_files ef
@@ -47,10 +48,14 @@ pub(in crate::metadata) async fn names(
                AND x.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
                AND x.class='sidecar' AND x.status='ok'
              JOIN library_files_details d ON d.file_id=x.id AND d.key='nfo_tvdb' AND d.value=$2
-             WHERE ef.entity_id=$1)",
+             WHERE ef.entity_id=$1
+               -- The NFO keeps one ID, so it cannot speak for two episodes.
+               AND (NOT $3 OR NOT EXISTS (SELECT FROM entity_files o
+                   WHERE o.file_id=ef.file_id AND o.entity_id<>ef.entity_id)))",
     )
     .bind(episode)
     .bind(tvdb)
+    .bind(alone)
     .fetch_one(pool)
     .await
 }

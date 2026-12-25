@@ -1307,3 +1307,95 @@ async fn an_episode_id_binds_under_a_show_whose_year_disagrees() {
     }
     assert_eq!(rows, expected);
 }
+
+/// TMDB counts a place of its own. The ID that the file's NFO states says
+/// which episode the file is, where it names the record.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_episode_id_outweighs_a_tmdb_slot() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut index = Catalogue::default();
+    let tv = index.root("tv", "Red Harbor", json!({}));
+    index.records.get_mut(&tv).unwrap()["record"]["ids"] = json!({"tmdb":"777"});
+    let season = index.edition("season", "Season 1", json!({"series_id":"100","number":1}));
+    index.link(tv, "season", season, json!({"position":1}));
+    for (title, number) in ["Alpha", "Beta", "Gamma", "Delta"].into_iter().zip(1..) {
+        let id = index.edition(
+            "episode",
+            title,
+            json!({"series_id":"100","season":1,"episode":number}),
+        );
+        // All but the first are counted two places further by TMDB.
+        let slot = if number == 1 { 1 } else { number + 2 };
+        index.records.get_mut(&id).unwrap()["record"]["ids"] =
+            json!({"tvdb":format!("2{number}"),"tmdb_order":format!("777/1/{slot}")});
+        index.link(season, "episode", id, json!({"position":number}));
+    }
+    let metadata = Metadata::start(index).await;
+    metadata.configure(&mut service, cache.path());
+    let folder = root.path().join("Red Harbor/Season 01");
+    fs::create_dir_all(&folder).unwrap();
+    for number in 1..=4 {
+        File::create(folder.join(format!("Red Harbor - S01E0{number}.mkv"))).unwrap();
+    }
+    // The show's own TMDB ID, which the slot of an episode is made from.
+    fs::write(
+        root.path().join("Red Harbor/tvshow.nfo"),
+        "<tvshow><title>Red Harbor</title><uniqueid type=\"tmdb\">777</uniqueid></tvshow>",
+    )
+    .unwrap();
+    // The second states its own ID, the third that of another record, the
+    // fourth has no NFO.
+    for (number, id) in [(2, 22), (3, 99)] {
+        fs::write(
+            folder.join(format!("Red Harbor - S01E0{number}.nfo")),
+            format!(
+                "<episodedetails><season>1</season><episode>{number}</episode>\
+                 <uniqueid type=\"tvdb\">{id}</uniqueid></episodedetails>"
+            ),
+        )
+        .unwrap();
+    }
+    service
+        .cli(&[
+            "library",
+            "add",
+            "shows",
+            "tv",
+            root.path().to_str().unwrap(),
+        ])
+        .await;
+    service
+        .cli(&["library", "configure", "shows", "--enrich", "true"])
+        .await;
+    scan(&service, "shows").await;
+    let episodes = async || {
+        sqlx::query_as::<_, (i32, Option<String>, bool)>(
+            "SELECT t.episode_number,m.last_error,m.document_key IS NOT NULL
+             FROM tv_episodes t JOIN entity_metadata m ON m.entity_id=t.id ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    let refused = Some("binding_conflict".to_owned());
+    let expected = vec![
+        (1, None, true),
+        (2, None, true),
+        (3, refused.clone(), false),
+        (4, refused, false),
+    ];
+    for _ in 0..60 {
+        service.cli(&["metadata", "sync"]).await;
+        if episodes().await == expected {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(episodes().await, expected);
+}
