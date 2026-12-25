@@ -111,7 +111,7 @@ macro_rules! plays {
     ($rest:expr) => {
         concat!(
             "WITH plays AS (
-                SELECT e.*,i.kind,i.parent_id,e.started_at AT TIME ZONE 'UTC'+$2*interval '1 minute' AS local,
+                SELECT e.entity_id,e.started_at,e.played_ms,e.completed,e.device_name,i.kind,i.parent_id,e.started_at AT TIME ZONE 'UTC'+$2*interval '1 minute' AS local,
                     CASE i.kind WHEN 'track' THEN 'music' WHEN 'movie' THEN 'movies'
                         WHEN 'episode' THEN 'tv' ELSE 'audiobooks' END AS \"group\"
                 FROM play_events e JOIN entities i ON i.id=e.entity_id
