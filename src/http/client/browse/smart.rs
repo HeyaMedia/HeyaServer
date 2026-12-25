@@ -830,11 +830,76 @@ impl Page {
         });
         let (_, words) = search_words(pool, &f.q).await?;
 
+        // The songs are sorted once and numbered only as they are taken.
         let mut sql = QueryBuilder::new(
-            "SELECT s.id,s.duration_ms FROM (SELECT b.* FROM (
-                SELECT b.id,b.duration_ms,b.parent_id,b.search_terms,
-                row_number() OVER (ORDER BY ",
+            "SELECT s.id,s.duration_ms FROM (SELECT b.*,row_number() OVER () AS place FROM (
+                SELECT b.id,b.duration_ms,b.parent_id,b.search_terms",
         );
+        sql.push(
+            " FROM entities b LEFT JOIN music_tracks t ON t.id=b.id
+            LEFT JOIN entity_progress h ON h.entity_id=b.id AND h.account_id=",
+        )
+        .push_bind(user);
+        if sort == SmartSort::Closest {
+            let (ids, scores): (Vec<_>, Vec<_>) = scores.into_iter().unzip();
+            sql.push(" LEFT JOIN unnest(")
+                .push_bind(ids)
+                .push("::uuid[],")
+                .push_bind(scores)
+                .push("::real[]) AS sound(id,score) ON sound.id=b.id");
+        }
+        let shunned = sonic::taste::shunned(pool, user).await?;
+        let most = i64::from(rules.limit.unwrap_or(DEFAULT_SONGS));
+        let scope = |sql: &mut QueryBuilder<Postgres>| {
+            sql.push(" WHERE b.available AND b.kind='track' AND b.library_id=ANY(")
+                .push_bind(libs.to_vec())
+                .push(") AND b.id NOT IN (SELECT unnest(")
+                .push_bind(f.copies.hidden().to_vec())
+                .push(")) AND b.id NOT IN (SELECT unnest(")
+                .push_bind(shunned.clone())
+                .push("))");
+        };
+        // Both checks stay checks of one row each, so that the songs keep their
+        // order: a join could bring them in another, and the limit would take
+        // other songs. OFFSET 0 and IS TRUE keep the planner from joining.
+        let playable = |sql: &mut QueryBuilder<Postgres>| {
+            sql.push(
+                " EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
+                   WHERE s.entity_id=b.id AND f.status='ok' OFFSET 0) AND (NOT ",
+            );
+            in_list(sql, user, "disliked");
+            sql.push(") IS TRUE");
+        };
+        scope(&mut sql);
+        if sort == SmartSort::Added && rules.rules.is_empty() {
+            // Sort only the songs of the hours that can reach the list.
+            sql.push(
+                " AND b.added_at>=coalesce((SELECT date_trunc('hour',min(q.added_at)) FROM (
+                    SELECT b.added_at FROM entities b",
+            );
+            scope(&mut sql);
+            sql.push(" AND");
+            playable(&mut sql);
+            sql.push(" ORDER BY b.added_at DESC LIMIT ")
+                .push_bind(most)
+                .push(") q),'-infinity')");
+        }
+        if !rules.rules.is_empty() {
+            sql.push(" AND (");
+            for (i, (rule, found)) in rules.rules.iter().zip(found).enumerate() {
+                if i > 0 {
+                    sql.push(if rules.matching == SmartMatch::Any {
+                        " OR "
+                    } else {
+                        " AND "
+                    });
+                }
+                condition(&mut sql, user, rule, found);
+            }
+            sql.push(")");
+        }
+        // OFFSET 0 sorts first. Then each song is checked until the list is full.
+        sql.push(" ORDER BY ");
         match sort {
             // A scan adds an album's songs moments apart.
             SmartSort::Added => {
@@ -866,67 +931,7 @@ impl Page {
                 sql.push("b.title");
             }
         }
-        sql.push(
-            ",b.id) AS place FROM entities b LEFT JOIN music_tracks t ON t.id=b.id
-            LEFT JOIN entity_progress h ON h.entity_id=b.id AND h.account_id=",
-        )
-        .push_bind(user);
-        if sort == SmartSort::Closest {
-            let (ids, scores): (Vec<_>, Vec<_>) = scores.into_iter().unzip();
-            sql.push(" LEFT JOIN unnest(")
-                .push_bind(ids)
-                .push("::uuid[],")
-                .push_bind(scores)
-                .push("::real[]) AS sound(id,score) ON sound.id=b.id");
-        }
-        let shunned = sonic::taste::shunned(pool, user).await?;
-        let most = i64::from(rules.limit.unwrap_or(DEFAULT_SONGS));
-        let scope = |sql: &mut QueryBuilder<Postgres>| {
-            sql.push(" WHERE b.available AND b.kind='track' AND b.library_id=ANY(")
-                .push_bind(libs.to_vec())
-                .push(") AND b.id NOT IN (SELECT unnest(")
-                .push_bind(f.copies.hidden().to_vec())
-                .push(")) AND b.id NOT IN (SELECT unnest(")
-                .push_bind(shunned.clone())
-                .push("))");
-        };
-        let playable = |sql: &mut QueryBuilder<Postgres>| {
-            sql.push(
-                " EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id
-                   WHERE s.entity_id=b.id AND f.status='ok') AND NOT ",
-            );
-            in_list(sql, user, "disliked");
-        };
-        scope(&mut sql);
-        if sort == SmartSort::Added && rules.rules.is_empty() {
-            // Sort only the songs of the hours that can reach the list.
-            sql.push(
-                " AND b.added_at>=coalesce((SELECT date_trunc('hour',min(q.added_at)) FROM (
-                    SELECT b.added_at FROM entities b",
-            );
-            scope(&mut sql);
-            sql.push(" AND");
-            playable(&mut sql);
-            sql.push(" ORDER BY b.added_at DESC LIMIT ")
-                .push_bind(most)
-                .push(") q),'-infinity')");
-        }
-        if !rules.rules.is_empty() {
-            sql.push(" AND (");
-            for (i, (rule, found)) in rules.rules.iter().zip(found).enumerate() {
-                if i > 0 {
-                    sql.push(if rules.matching == SmartMatch::Any {
-                        " OR "
-                    } else {
-                        " AND "
-                    });
-                }
-                condition(&mut sql, user, rule, found);
-            }
-            sql.push(")");
-        }
-        // OFFSET 0 sorts first. Then each song is checked until the list is full.
-        sql.push(" ORDER BY place OFFSET 0) b WHERE");
+        sql.push(",b.id OFFSET 0) b WHERE");
         playable(&mut sql);
         sql.push(" LIMIT ").push_bind(most).push(") s");
         if !words.is_empty() {
@@ -1002,5 +1007,74 @@ mod tests {
             );
         }
         assert!(SmartRules::named("other").is_none());
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    /// A list far longer than a rule may ask for, so that the planner would
+    /// rather join than check song by song.
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_long_list_keeps_its_order() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("smart_order_test").await;
+        crate::db::migrate(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO accounts(id,username,password_hash) VALUES (md5('me')::uuid,'me','x');
+             INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','music');
+             INSERT INTO library_paths(id,library_id,path) VALUES (md5('p')::uuid,md5('l')::uuid,'/m');
+             INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+               SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
+                 ('artist','artist',NULL),('album','album','artist')) AS s(k,kind,parent);
+             INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+               SELECT md5('s'||n)::uuid,md5('l')::uuid,'s'||n,t,t,t,'track',md5('album')::uuid
+               FROM generate_series(1,20000) n, LATERAL (SELECT lpad(n::text,5,'0') AS t) x;
+             -- Every other song has a file.
+             INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,class,
+                 content_stamp,status)
+               SELECT md5('f'||n)::uuid,md5('l')::uuid,md5('p')::uuid,n::text,1,now(),'primary','s','ok'
+               FROM generate_series(2,20000,2) n;
+             INSERT INTO entity_files(entity_id,file_id)
+               SELECT md5('s'||n)::uuid,md5('f'||n)::uuid FROM generate_series(2,20000,2) n;
+             ANALYZE;",
+        )
+        .execute(&pool)
+        .await?;
+        let id =
+            |name: &'static str| sqlx::query_scalar::<_, Uuid>("SELECT md5($1)::uuid").bind(name);
+        let me = id("me").fetch_one(&pool).await?;
+        let library = id("l").fetch_one(&pool).await?;
+        let expected: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT md5('s'||n)::uuid FROM generate_series(2,10000,2) n ORDER BY n",
+        )
+        .fetch_all(&pool)
+        .await?;
+        for offset in [0, 2500, 4900] {
+            let mut page = Page {
+                smart: Some(SmartRules {
+                    media: None,
+                    matching: SmartMatch::All,
+                    rules: Vec::new(),
+                    sort: Some(SmartSort::Title),
+                    limit: Some(5000),
+                }),
+                ..Page::default()
+            };
+            let asked = Browse {
+                offset,
+                limit: Some(100),
+                ..Browse::default()
+            };
+            page.smart_page(&pool, me, &[library], &asked)
+                .await
+                .map_err(|_| anyhow::anyhow!("the list at {offset} failed"))?;
+            let from = offset as usize;
+            assert_eq!(page.total, Some(5000));
+            assert_eq!(page.shelves["results"], expected[from..from + 100]);
+        }
+        Ok(())
     }
 }
