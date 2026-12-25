@@ -246,7 +246,8 @@ async fn library_shelves(
 /// newest title first, or by the year of their first title.
 fn collection_order(sort: Option<&str>, order: Option<Direction>) -> Result<String, ApiError> {
     let (column, usual) = match sort.unwrap_or("count") {
-        "count" => ("count(DISTINCT b.id)", Direction::Desc),
+        // The third column of the shelf: the number that the card shows.
+        "count" => ("3", Direction::Desc),
         "title" => ("lower(l.name)", Direction::Asc),
         "added" => ("max(b.added_at)", Direction::Desc),
         "year" => ("min(b.year)", Direction::Asc),

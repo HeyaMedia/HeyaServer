@@ -449,7 +449,7 @@ async fn music_album_shelves_keep_order_and_scope_across_pages() {
 }
 
 /// The page of all collections by size, title, newest title and first year. A
-/// title of a library without a grant changes nothing. The two collections
+/// title of a library without a grant changes nothing. The collections
 /// that the test adds are gone afterwards.
 async fn collections_in_order(api: &Api<'_>, db: &PgPool, one: &str) {
     sqlx::raw_sql(
@@ -464,20 +464,33 @@ async fn collections_in_order(api: &Api<'_>, db: &PgPool, one: &str) {
          INSERT INTO list_items(list_id,entity_id,position) VALUES
             (md5('set-2')::uuid,md5('film2')::uuid,0),
             (md5('set-2')::uuid,md5('private')::uuid,1),
-            (md5('set-3')::uuid,md5('film3')::uuid,0);",
+            (md5('set-3')::uuid,md5('film3')::uuid,0);
+         INSERT INTO lists(id,type,collection_key,name)
+            VALUES (md5('set-4')::uuid,'collection','set-4','Watched in order');
+         INSERT INTO list_items(list_id,entity_id,position)
+            VALUES (md5('set-4')::uuid,md5('film6')::uuid,0);
+         INSERT INTO list_orders(id,list_id,position,name)
+            VALUES (md5('order-4')::uuid,md5('set-4')::uuid,0,'In order');
+         INSERT INTO list_order_items(order_id,position,record,kind,title)
+            SELECT md5('order-4')::uuid,n,md5('entry'||n)::uuid,'movie','Entry '||n FROM generate_series(0,3) n;
+         UPDATE entities SET year=2000,added_at=now()-interval '5 days' WHERE entity_key='film6';",
     )
     .execute(db)
     .await
     .unwrap();
     let page = json!({"view":"dashboard","group":"movies","section":"collections"});
     for (sort, order, wanted) in [
-        (None, None, [one, "set-2", "set-3"]),
-        (Some("count"), Some("asc"), ["set-2", "set-3", one]),
-        (Some("title"), None, ["set-2", one, "set-3"]),
-        (Some("title"), Some("desc"), ["set-3", one, "set-2"]),
-        (Some("added"), None, ["set-3", one, "set-2"]),
-        (Some("year"), None, ["set-2", one, "set-3"]),
-        (Some("year"), Some("desc"), ["set-3", one, "set-2"]),
+        (None, None, ["set-4", one, "set-2", "set-3"]),
+        (Some("count"), Some("asc"), ["set-2", "set-3", one, "set-4"]),
+        (Some("title"), None, ["set-2", one, "set-3", "set-4"]),
+        (
+            Some("title"),
+            Some("desc"),
+            ["set-4", "set-3", one, "set-2"],
+        ),
+        (Some("added"), None, ["set-3", one, "set-4", "set-2"]),
+        (Some("year"), None, ["set-2", one, "set-4", "set-3"]),
+        (Some("year"), Some("desc"), ["set-3", "set-4", one, "set-2"]),
     ] {
         let mut query = page.clone();
         if let Some(sort) = sort {
@@ -499,9 +512,9 @@ async fn collections_in_order(api: &Api<'_>, db: &PgPool, one: &str) {
     unknown["sort"] = json!("colour");
     read(api, unknown, 400).await;
     sqlx::raw_sql(
-        "DELETE FROM lists WHERE collection_key IN ('set-2','set-3');
+        "DELETE FROM lists WHERE collection_key IN ('set-2','set-3','set-4');
          UPDATE entities SET year=NULL,added_at=now()
-         WHERE entity_key IN ('more','film1','film2','film3','private');",
+         WHERE entity_key IN ('more','film1','film2','film3','film6','private');",
     )
     .execute(db)
     .await
