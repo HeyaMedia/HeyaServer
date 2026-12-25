@@ -23,6 +23,7 @@ const AGAIN: Duration = Duration::from_secs(3600);
 pub(crate) async fn sort_reviews(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
     let work = async {
         let mut failed: HashMap<Uuid, Instant> = HashMap::new();
+        crate::runtime::after_start(60).await;
         loop {
             let pause = match pass(&pool, &mut failed).await {
                 Ok(true) => PAUSE,

@@ -390,7 +390,7 @@ pub(super) async fn tick(
 }
 
 pub async fn consume(pool: &PgPool) -> Result<()> {
-    use crate::runtime::guarded;
+    use crate::runtime::{after_start, guarded};
     let Ok(token) = std::env::var("HEYA_METADATA_TOKEN") else {
         return std::future::pending().await;
     };
@@ -431,19 +431,30 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
     };
     tokio::join!(
         guarded("metadata sync", consumer),
-        guarded("combined artists", || joint_artists::run(pool, &client)),
-        guarded("artist checks", || wrong_artists::run(pool, &client)),
-        guarded("songs on album lists", || listed::run(pool, &client)),
+        guarded("combined artists", || async {
+            after_start(70).await;
+            joint_artists::run(pool, &client).await
+        }),
+        guarded("artist checks", || async {
+            after_start(80).await;
+            wrong_artists::run(pool, &client).await
+        }),
+        guarded("songs on album lists", || async {
+            after_start(90).await;
+            listed::run(pool, &client).await
+        }),
         guarded("documents ahead", || ahead::run(pool, &client)),
         guarded("viewing orders", || viewing_orders::run(pool, &client)),
         guarded("unlisted songs", || items::seed_unlisted_songs(pool)),
         guarded("second search", || second_try::run(pool)),
-        guarded("artist entries", || crate::library::join_artist_entries(
-            pool, &client
-        )),
-        guarded("songs of one recording", || crate::library::join_songs(
-            pool, &client
-        )),
+        guarded("artist entries", || async {
+            after_start(100).await;
+            crate::library::join_artist_entries(pool, &client).await
+        }),
+        guarded("songs of one recording", || async {
+            after_start(110).await;
+            crate::library::join_songs(pool, &client).await
+        }),
         guarded("artist names", || artist_names::run(pool, &client)),
         guarded("age ratings", || ratings::run(pool)),
         guarded("album editions", || album_editions::run(pool, &client)),

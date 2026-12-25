@@ -30,7 +30,8 @@ impl Service {
             binary: env!("CARGO_BIN_EXE_heya"),
             database_variable: "HEYA_DATABASE_URL",
             database_url,
-            settings: Vec::new(),
+            // The tests wait for what the passes do.
+            settings: vec![("HEYA_NO_START_DELAY", "1".into())],
             client: Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(10))

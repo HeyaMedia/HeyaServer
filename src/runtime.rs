@@ -169,6 +169,15 @@ impl<F: Future> Future for Named<F> {
     }
 }
 
+/// A pass that nobody waits for takes its first look this long after the start,
+/// each at its own second: the first pages are asked for right after a start.
+/// What is due stays in the database. The service tests turn the wait off.
+pub(crate) async fn after_start(seconds: u64) {
+    if std::env::var_os("HEYA_NO_START_DELAY").is_none() {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
+}
+
 /// How often the runtime shows that it moves, and how late it may be.
 const BEAT: Duration = Duration::from_millis(250);
 const LATE: Duration = Duration::from_secs(1);
