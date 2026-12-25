@@ -182,23 +182,6 @@ impl Client {
             .expect("validated service root")
     }
 
-    /// A service without this route reports that nothing is configured.
-    pub async fn subtitle_account(&self) -> Result<subtitles::SubtitleAccount> {
-        let response = self
-            .http
-            .get(self.url("subtitles/account"))
-            .header(header::ACCEPT_ENCODING, "identity")
-            .send()
-            .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(subtitles::SubtitleAccount::default());
-        }
-        if !response.status().is_success() || !matches!(response.content_length(), Some(1..=4096)) {
-            return Err(Error::Protocol);
-        }
-        Ok(response.json().await?)
-    }
-
     /// The providers that the service does not ask now. A service without this
     /// route names none.
     pub async fn stopped_providers(&self) -> Result<Vec<StoppedProvider>> {
@@ -212,29 +195,6 @@ impl Client {
             return Ok(Vec::new());
         }
         if !response.status().is_success() || !matches!(response.content_length(), Some(1..=16384))
-        {
-            return Err(Error::Protocol);
-        }
-        Ok(response.json().await?)
-    }
-
-    /// Never queue or retry a subtitle request. Acquiring a choice can consume quota.
-    pub async fn subtitles(
-        &self,
-        input: &subtitles::SubtitleRequest,
-    ) -> Result<subtitles::SubtitleReply> {
-        let response = self
-            .http
-            .post(self.url("subtitles"))
-            .header(header::ACCEPT_ENCODING, "identity")
-            .json(input)
-            .send()
-            .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(subtitles::SubtitleReply::Disabled);
-        }
-        if !response.status().is_success()
-            || !matches!(response.content_length(), Some(1..=4_194_304))
         {
             return Err(Error::Protocol);
         }

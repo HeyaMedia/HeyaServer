@@ -4,7 +4,6 @@ mod books;
 mod locales;
 mod lookup;
 mod orders;
-pub mod subtitles;
 pub use books::*;
 pub use locales::{LOCALES, locale};
 pub mod model;
