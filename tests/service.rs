@@ -130,6 +130,8 @@ mod subtitles;
 mod support;
 #[path = "service/upcoming.rs"]
 mod upcoming;
+#[path = "service/video_made.rs"]
+mod video_made;
 #[path = "service/video_progress.rs"]
 mod video_progress;
 #[path = "service/work.rs"]

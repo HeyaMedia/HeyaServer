@@ -248,6 +248,63 @@ pub(crate) async fn previews(pool: &PgPool, files: &[(Uuid, String)]) -> Result<
         .collect())
 }
 
+/// The format of what is made of a video. A new one makes every file due.
+pub(crate) const FORMAT: &str = "v1";
+
+/// The file itself cannot be prepared, so another attempt would not either.
+#[derive(Debug)]
+pub(crate) struct Unfit;
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the file cannot be prepared")
+    }
+}
+
+/// Whether a failure says that the data of the file is at fault. Only what a
+/// tool says about the data counts: a share, a disk or a tool that fails says
+/// something else, and anything unknown counts for them.
+fn data_fault(error: &anyhow::Error) -> bool {
+    const SAID: [&str; 6] = [
+        "Invalid data found when processing input",
+        "moov atom not found",
+        "Invalid NAL unit size",
+        "does not contain any stream",
+        "matches no streams",
+        "invalid previews",
+    ];
+    let said = format!("{error:#}");
+    SAID.iter().any(|sign| said.contains(sign))
+}
+
+/// The name of an output in `video_made`.
+pub(crate) fn kind_of(preview: bool) -> &'static str {
+    if preview { "trickplay" } else { "keyframes" }
+}
+
+/// Keep that a file is done, for as long as its content is the same.
+pub(crate) async fn note(
+    pool: &PgPool,
+    file: Uuid,
+    stamp: &str,
+    preview: bool,
+    outcome: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO video_made(file_id,kind,stamp,outcome)
+         SELECT id,$2,$3,$4 FROM library_files WHERE id=$1
+         ON CONFLICT (file_id,kind) DO UPDATE
+         SET stamp=excluded.stamp,outcome=excluded.outcome,at=now()",
+    )
+    .bind(file)
+    .bind(kind_of(preview))
+    .bind(format!("{FORMAT}:{stamp}"))
+    .bind(outcome)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Video {
     digest: [u8; 32],
@@ -257,7 +314,7 @@ pub(crate) struct Video {
 
 impl Video {
     pub(crate) fn new(file: Uuid, stamp: &str, stream: u32, duration: u64) -> Self {
-        let digest = Sha256::digest(format!("v1:{file}:{stamp}:{stream}:{duration}")).into();
+        let digest = Sha256::digest(format!("{FORMAT}:{file}:{stamp}:{stream}:{duration}")).into();
         Self {
             digest,
             stream,
@@ -465,21 +522,53 @@ pub(crate) async fn prepare(pool: &PgPool, id: Uuid, stamp: &str, preview: bool)
         extension,
         &crate::rights::Limits::NONE,
     )
-    .map_err(|code| anyhow::anyhow!(code))?;
-    let video = Video::new(id, stamp, plan.video.context("no video")?, plan.duration_ms);
+    .map_err(|code| {
+        let error = anyhow::anyhow!(code);
+        if code == "not_playable" {
+            error.context(Unfit)
+        } else {
+            error
+        }
+    })?;
+    let Some(stream) = plan.video else {
+        return Err(anyhow::anyhow!("no video").context(Unfit));
+    };
+    let video = Video::new(id, stamp, stream, plan.duration_ms);
     if preview && video.frame(0).await.is_some() || !preview && video.stored().await.is_some() {
-        return Ok(());
+        return note(pool, id, stamp, preview, "made").await;
     }
     let input = file.input().await?;
-    let data = if preview {
-        frames(&input, video, &plan.workload, budget).await?
+    let made = if preview {
+        frames(&input, video, &plan.workload, budget)
+            .await
+            .map(Some)
     } else {
-        video.boundaries(&input, budget).await?;
-        return Ok(());
+        video.boundaries(&input, budget).await.map(|_| None)
     };
-    let current = source.checked(pool, Purpose::Scan).await?;
-    ensure!(current.target() == file.target(), "source changed");
-    save(video.path("frames"), data).await
+    let data = match made {
+        Ok(data) => data,
+        Err(error) => {
+            // What a tool says of a file that it could not read counts for
+            // nothing.
+            input.reached()?;
+            return Err(if input.unbroken() && data_fault(&error) {
+                error.context(Unfit)
+            } else {
+                error
+            });
+        }
+    };
+    match data {
+        Some(data) => {
+            let current = source.checked(pool, Purpose::Scan).await?;
+            ensure!(current.target() == file.target(), "source changed");
+            save(video.path("frames"), data).await?;
+        }
+        // Boundaries that could not be kept are only good for one playback.
+        None if video.stored().await.is_none() => return Ok(()),
+        None => {}
+    }
+    note(pool, id, stamp, preview, "made").await
 }
 
 async fn save(path: PathBuf, data: Vec<u8>) -> Result<()> {
@@ -549,4 +638,27 @@ fn make_room(dir: &Path, path: &Path, max: u64, bytes: u64) -> Result<u64> {
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::data_fault;
+
+    #[test]
+    fn only_what_is_said_about_the_data_blames_the_file() {
+        let of = |said: &str| data_fault(&anyhow::anyhow!("media tool exit status: 1: {said}"));
+        assert!(of("x.mkv: Invalid data found when processing input"));
+        assert!(of("moov atom not found"));
+        for other in [
+            "Input/output error",
+            "Server returned 5XX Server Error reply",
+            "No such filter: 'libplacebo'",
+            "Unknown encoder 'mjpeg'",
+            "No space left on device",
+            "Cannot allocate memory",
+        ] {
+            assert!(!of(other), "{other}");
+        }
+        assert!(!data_fault(&anyhow::anyhow!("start media tool")));
+    }
 }

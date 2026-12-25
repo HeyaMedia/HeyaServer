@@ -629,6 +629,11 @@ struct LibraryPreviews {
     ready: u64,
     /// Files that can have preview pictures.
     eligible: u64,
+    /// Files whose pictures were made and then dropped by the cache. They are
+    /// made again when the file is played or an administrator asks.
+    dropped: u64,
+    /// Files that are at fault themselves, so no pictures can be made.
+    failed: u64,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -660,6 +665,8 @@ async fn previews(_: Admin, State(pool): State<PgPool>) -> Result<Json<Previews>
             kind,
             ready: coverage.ready,
             eligible: coverage.eligible,
+            dropped: coverage.dropped,
+            failed: coverage.failed,
         });
     }
     Ok(Json(Previews {

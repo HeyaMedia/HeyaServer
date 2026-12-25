@@ -65,6 +65,7 @@ macro_rules! worker {
             }
 
             async fn work(&self, ctx: WorkContext, job: Job<$args>) -> Result<WorkOutcome> {
+                let last = job.row.attempt >= job.row.max_attempts;
                 if let Some(wait) =
                     crate::scheduler::window::hold(&self.0, Some(&job.row.queue), job.id()).await?
                 {
@@ -92,6 +93,11 @@ macro_rules! worker {
                         Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
                     }
                     Err(error) => {
+                        if last && error.is::<http::prepared::Unfit>() {
+                            let preview = Task::$task == Task::Trickplay;
+                            let (file, stamp) = (target.item_id, &target.stamp);
+                            http::prepared::note(&self.0, file, stamp, preview, "failed").await?;
+                        }
                         let cause = cause(&error);
                         tracing::warn!(job = $name, file_id = %target.item_id, %cause, "job failed");
                         anyhow::bail!("{} failed: {cause}", $name)
@@ -354,6 +360,10 @@ pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
 pub(crate) struct Previews {
     pub ready: u64,
     pub eligible: u64,
+    /// Made once, and since then dropped by the cache.
+    pub dropped: u64,
+    /// The file itself could not be prepared.
+    pub failed: u64,
     /// Eligible files without pictures.
     missing: Vec<Target>,
 }
@@ -372,10 +382,32 @@ pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
         .await?
         .into_iter()
         .collect();
+    let stamps: Vec<_> = files
+        .iter()
+        .map(|(_, stamp)| format!("{}:{stamp}", http::prepared::FORMAT))
+        .collect();
+    let ids: Vec<_> = files.iter().map(|file| file.0).collect();
+    let noted: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT m.file_id,m.outcome FROM unnest($1::uuid[],$2::text[]) p(id,stamp)
+         JOIN video_made m ON m.file_id=p.id AND m.kind='trickplay' AND m.stamp=p.stamp",
+    )
+    .bind(ids)
+    .bind(stamps)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     for target in found {
         match state.get(&target.item_id) {
             Some(true) => result.ready += 1,
-            Some(false) => result.missing.push(target),
+            Some(false) => {
+                match noted.get(&target.item_id).map(String::as_str) {
+                    Some("made") => result.dropped += 1,
+                    Some("failed") => result.failed += 1,
+                    _ => {}
+                }
+                result.missing.push(target);
+            }
             None => continue,
         }
         result.eligible += 1;
@@ -530,14 +562,19 @@ impl Cursor {
         if let Some(kind) = video_kind.filter(|_| !page.is_empty()) {
             let ids: Vec<_> = page.iter().map(|t| t.item_id).collect();
             let stamps: Vec<_> = page.iter().map(|t| &t.stamp).collect();
+            // River forgets a finished job after a day; `video_made` does not.
             let seen = sqlx::query_scalar::<_, Uuid>(
                 "SELECT p.id FROM unnest($1::uuid[], $2::text[]) p(id,stamp)
-                 WHERE EXISTS (SELECT FROM river_job j WHERE j.kind=$3
+                 WHERE EXISTS (SELECT FROM video_made m WHERE m.file_id=p.id AND m.kind=$4
+                    AND m.stamp=$5||':'||p.stamp)
+                    OR EXISTS (SELECT FROM river_job j WHERE j.kind=$3
                     AND j.args @> jsonb_build_object('item_id',p.id,'stamp',p.stamp))",
             )
             .bind(ids)
             .bind(stamps)
             .bind(kind)
+            .bind(http::prepared::kind_of(self.task == Task::Trickplay))
+            .bind(http::prepared::FORMAT)
             .fetch_all(pool)
             .await?;
             known.extend(seen);
