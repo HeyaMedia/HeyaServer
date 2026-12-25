@@ -232,11 +232,13 @@ fn discography(links: &Value, albums: &[OwnedAlbum]) -> Vec<ReleaseGroup> {
     groups
 }
 
-pub(super) async fn read(
-    session: Session,
-    State(pool): State<PgPool>,
-    Path(Identity { id }): Path<Identity>,
-) -> Result<Json<ArtistCatalog>, ApiError> {
+/// The artist and accessible copies of the same identity, and the songs of
+/// theirs that the account can play, the most played by it first.
+async fn owned(
+    pool: &PgPool,
+    user: Uuid,
+    id: Uuid,
+) -> Result<(Vec<Uuid>, Vec<OwnedTrack>), ApiError> {
     // The requested artist first, then accessible copies with the same identity.
     let artists: Vec<Uuid> = sqlx::query_scalar(
         "WITH requested AS MATERIALIZED (
@@ -254,9 +256,9 @@ pub(super) async fn read(
          JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
          JOIN library_access g ON g.library_id=e.library_id AND g.account_id=$1",
     )
-    .bind(session.user)
+    .bind(user)
     .bind(id)
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await?;
     if artists.is_empty() {
         return Err(hidden());
@@ -283,10 +285,38 @@ pub(super) async fn read(
          ORDER BY plays DESC,(al.parent_id=ANY($2)) DESC,
                   (lower(ma.release_type)='album') DESC NULLS LAST,al.year NULLS LAST,al.id,t.id",
     )
-    .bind(session.user)
+    .bind(user)
     .bind(&artists)
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await?;
+    Ok((artists, tracks))
+}
+
+/// What the service says about the first of these artists that it knows.
+async fn links(pool: &PgPool, artists: &[Uuid]) -> Result<Value, ApiError> {
+    let mut links = Value::Null;
+    for &artist in artists {
+        (links, _) = crate::metadata::display_links(pool, artist).await?;
+        if links.get("popular").is_some() || links.get("discography").is_some() {
+            break;
+        }
+    }
+    Ok(links)
+}
+
+/// The songs of the popular chart that the library has, the best first.
+pub(super) async fn popular(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Uuid>, ApiError> {
+    let (artists, tracks) = owned(pool, user, id).await?;
+    let chart = chart(&links(pool, &artists).await?, &tracks);
+    Ok(chart.into_iter().filter_map(|song| song.track_id).collect())
+}
+
+pub(super) async fn read(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(Identity { id }): Path<Identity>,
+) -> Result<Json<ArtistCatalog>, ApiError> {
+    let (artists, tracks) = owned(&pool, session.user, id).await?;
     let albums: Vec<OwnedAlbum> = sqlx::query_as(
         "SELECT al.id,al.display_title AS title,ma.release_type,m.provider_entity_key AS provider
          FROM entities al
@@ -301,13 +331,7 @@ pub(super) async fn read(
     .bind(&artists)
     .fetch_all(&pool)
     .await?;
-    let mut links = Value::Null;
-    for &artist in &artists {
-        (links, _) = crate::metadata::display_links(&pool, artist).await?;
-        if links.get("popular").is_some() || links.get("discography").is_some() {
-            break;
-        }
-    }
+    let links = links(&pool, &artists).await?;
     let played = tracks
         .iter()
         .filter(|t| t.plays > 0)

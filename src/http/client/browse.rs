@@ -2537,7 +2537,19 @@ impl Page {
         } else {
             None
         };
+        // An artist's songs: the chart's in its order, then the others as in
+        // "sequence", the newest release first.
+        let popular = match (sort, f.id) {
+            ("popular", Some(artist)) if !saved && group == ["track"] => {
+                Some(music_artist::popular(pool, user, artist).await?)
+            }
+            ("popular", _) => return Err(invalid()),
+            _ => None,
+        };
         let order = f.order.unwrap_or_else(|| {
+            if popular.is_some() {
+                return Direction::Asc;
+            }
             if song_key.is_some() {
                 return song_order(sort);
             }
@@ -2558,6 +2570,7 @@ impl Page {
             }
             (_, "newest" | "oldest") => YEAR,
             (_, "sequence") => "album.year",
+            (_, "popular") => "ARRAY[coalesce(array_position(",
             (_, "random") => "hashtextextended(b.id::text,",
             (_, "plays") => "coalesce(listens.plays,0)",
             _ => SORT_FIELDS
@@ -2601,7 +2614,7 @@ impl Page {
         let history = sort_key.starts_with("h.")
             || quick.is_some_and(|condition| condition.starts_with("h."))
             || combined.needs_history();
-        let sequence = sort == "sequence";
+        let sequence = sort == "sequence" || popular.is_some();
         if sequence && f.after.is_some() {
             return Err(invalid());
         }
@@ -2691,6 +2704,10 @@ impl Page {
         }
         if sort == "random" {
             sql.push_bind(f.seed.unwrap_or_default()).push(")");
+        }
+        if let Some(ids) = popular {
+            sql.push_bind(ids)
+                .push("::uuid[],b.id),2147483647)::bigint,-coalesce(album.year,0)]");
         }
         sql.push(" AS sort_key");
         if saved && first {

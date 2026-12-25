@@ -111,5 +111,16 @@ async fn a_song_starts_at_zero_unless_the_queue_waits_in_it() {
     heard(&api, &db, two, false).await;
     assert_eq!(waiting().await, 0);
     assert_eq!(queued(one).await, 0);
+
+    // The order of an artist's Play, for the next pages of its queue. With no
+    // chart from the service it is release and track order.
+    let artist: Uuid = sqlx::query_scalar("SELECT id FROM entities WHERE kind='artist'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let path = format!("/v1/browse?view=library&group=songs&sort=popular&id={artist}");
+    let page = api.get(&path).await;
+    // The page also carries the songs' album and artist; the shelf is the list.
+    assert_eq!(page["shelves"]["results"], json!(songs), "{page}");
     running.stop().await;
 }
