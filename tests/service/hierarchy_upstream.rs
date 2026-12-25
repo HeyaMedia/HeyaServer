@@ -17,6 +17,9 @@ use uuid::Uuid;
 use super::{Postgres, Service};
 use crate::support::eventually;
 
+#[path = "metadata_edits.rs"]
+mod metadata_edits;
+
 type Index = Arc<Mutex<Catalogue>>;
 
 #[derive(Default)]
@@ -130,6 +133,10 @@ async fn lookup(State(index): State<Index>, Json(payload): Json<Value>) -> Json<
     let mut index = index.lock().unwrap();
     let kind = payload["evidence"]["kind"].as_str().unwrap();
     index.submissions.push(payload.clone());
+    // A record that a person chose is the answer.
+    if let Some(id) = payload["entity_id"].as_str() {
+        return Json(json!({"request_id":Uuid::new_v4(),"state":"ready","entity_id":id}));
+    }
     if payload["evidence"]["ids"]["tmdb"]
         .as_str()
         .is_some_and(|id| index.rejected.contains(id))
@@ -165,10 +172,14 @@ async fn record(State(index): State<Index>, Path(id): Path<Uuid>, request: Heade
     let Some(edition) = index.records.get(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"}))).into_response();
     };
-    let headers = [("etag", "\"fixture\""), ("x-heya-freshness", "fresh")];
+    let tag = format!("\"r{}\"", edition["revision"]);
+    let headers = [
+        ("etag", tag.clone()),
+        ("x-heya-freshness", "fresh".to_owned()),
+    ];
     if request
         .get("if-none-match")
-        .is_some_and(|tag| tag == "\"fixture\"")
+        .is_some_and(|known| known == tag.as_str())
     {
         (StatusCode::NOT_MODIFIED, headers).into_response()
     } else {
@@ -194,8 +205,12 @@ async fn links(
     let rows = index.links.get(&key).map(Vec::as_slice).unwrap_or_default();
     let first = page.offset.unwrap_or_default().min(rows.len());
     let last = (first + page.limit.unwrap_or(100)).min(rows.len());
+    let revision = index
+        .records
+        .get(&id)
+        .map_or(json!(1), |edition| edition["revision"].clone());
     Json(
-        json!({"revision":1,"links":&rows[first..last],"next":(last < rows.len()).then_some(last)}),
+        json!({"revision":revision,"links":&rows[first..last],"next":(last < rows.len()).then_some(last)}),
     )
 }
 
