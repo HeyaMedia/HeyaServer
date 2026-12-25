@@ -99,6 +99,7 @@ async fn upcoming_episodes_follow_grants_and_files() {
                 .unwrap();
         }
     }
+    listed_only(&db, data.path(), episode(-3, 2), episode(8, 3)).await;
     let viewer = service.account("viewer", "TV").await;
     sqlx::query(
         "INSERT INTO entity_progress(account_id,entity_id,position,position_unit)
@@ -118,12 +119,44 @@ async fn upcoming_episodes_follow_grants_and_files() {
                 .map(|a| a["title"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(titles("coming"), ["Running"]);
-        assert_eq!(titles("missing"), ["Behind"]);
+        assert_eq!(titles("coming"), ["Running", "Listed"]);
+        assert_eq!(titles("missing"), ["Listed", "Behind"]);
+        assert_eq!(answer["coming"][1]["number"], 3);
+        assert_eq!(answer["missing"][0]["number"], 2);
         assert_eq!(answer["coming"][0]["started"], true);
         assert_eq!(answer["coming"][0]["number"], 2);
-        assert_eq!(answer["missing"][0]["started"], false);
-        assert_eq!(answer["missing"][0]["channel"], "One");
+        assert_eq!(answer["missing"][1]["started"], false);
+        assert_eq!(answer["missing"][1]["channel"], "One");
     }
     server.stop().await;
+}
+
+/// "Listed" has no broadcast, only the episodes of its season list: one that
+/// aired and is not here, and one that is still to come.
+async fn listed_only(db: &sqlx::PgPool, data: &std::path::Path, aired: Value, coming: Value) {
+    let key = format!("{:032x}", 9);
+    let dir = data.join("metadata").join(&key[30..]);
+    fs::create_dir_all(&dir).unwrap();
+    let file = fs::File::create(dir.join(format!("{key}.json.gz"))).unwrap();
+    let mut archive = GzEncoder::new(file, Compression::fast());
+    let listed = |e: &Value| {
+        json!({"number": e["number"], "date": e["date"], "title": "Part",
+               "id": "00000000-0000-7000-8000-000000000000"})
+    };
+    let document = json!({
+        "record": {"detail": {"data": {"seasons": 1}}},
+        "season_lists": [{"number": 1, "episodes": [listed(&aired), listed(&coming)]}]
+    });
+    archive.write_all(document.to_string().as_bytes()).unwrap();
+    archive.finish().unwrap();
+    for statement in [
+        "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+         SELECT md5('Listed')::uuid,id,'Listed','Listed','listed','Listed','series'
+         FROM libraries WHERE name='TV' AND $1<>''",
+        "INSERT INTO tv_series(id,status) SELECT md5('Listed')::uuid,'Returning Series' WHERE $1<>''",
+        "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,document_key)
+         SELECT md5('Listed')::uuid,'ready',gen_random_uuid(),$1",
+    ] {
+        sqlx::query(statement).bind(&key).execute(db).await.unwrap();
+    }
 }

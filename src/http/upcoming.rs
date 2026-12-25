@@ -1,6 +1,6 @@
-//! Coming and recent episodes of the library's running series, from the
-//! broadcast details in each series' metadata document. The calendar and the
-//! missing episodes also read the season lists in that document.
+//! Coming and recent episodes of the library's running series. The calendar, the
+//! upcoming and the missing episodes read the season lists and the broadcast
+//! details in each series' metadata document.
 mod calendar;
 mod missing;
 
@@ -115,12 +115,58 @@ struct Broadcast {
 struct Schedule {
     previous: Option<Broadcast>,
     next: Option<Broadcast>,
+    /// The network or the streaming service.
+    channel: Option<String>,
     /// The number of seasons, from a series document.
     seasons: Option<i32>,
     /// The number of episodes, from a season document.
     episode_count: Option<i32>,
     /// The episode lists, from a series document.
     lists: Arc<Lists>,
+}
+
+impl Schedule {
+    /// Take the last and the next episode from the season lists. Newer documents
+    /// carry no broadcast details. Details that know a later last episode or an
+    /// earlier next one stay.
+    fn follow_lists(&mut self, today: NaiveDate) {
+        let listed = || {
+            self.lists
+                .iter()
+                .filter(|&(&season, _)| season > 0)
+                .flat_map(|(&season, episodes)| {
+                    episodes
+                        .values()
+                        .filter_map(move |e| Some((e.date?, season, e)))
+                })
+        };
+        let broadcast = |(date, season, e): (NaiveDate, i32, &ListedEpisode)| Broadcast {
+            date,
+            airs_at: None,
+            season: Some(season),
+            number: Some(e.number),
+            name: e.title.clone(),
+            channel: self.channel.clone(),
+        };
+        let last = listed()
+            .filter(|e| e.0 < today)
+            .max_by_key(|e| (e.0, e.1, e.2.number))
+            .map(broadcast);
+        let next = listed()
+            .filter(|e| e.0 >= today)
+            .min_by_key(|e| (e.0, e.1, e.2.number))
+            .map(broadcast);
+        if let Some(last) = last
+            && self.previous.as_ref().is_none_or(|p| p.date < last.date)
+        {
+            self.previous = Some(last);
+        }
+        if let Some(next) = next
+            && self.next.as_ref().is_none_or(|n| next.date < n.date)
+        {
+            self.next = Some(next);
+        }
+    }
 }
 
 fn schedule(document: &Value) -> Schedule {
@@ -172,6 +218,7 @@ fn schedule(document: &Value) -> Schedule {
         lists: Arc::new(lists),
         previous: episode(&broadcast["previous"]),
         next: episode(&broadcast["next"]).or_else(|| dated(&data["next_air_date"])),
+        channel: channel.clone(),
         seasons: number(&data["seasons"]),
         episode_count: number(&data["episode_count"]).filter(|n| *n > 0),
     }
@@ -181,6 +228,17 @@ fn schedule(document: &Value) -> Schedule {
 static SCHEDULES: LazyLock<Mutex<HashMap<String, Schedule>>> = LazyLock::new(Mutex::default);
 
 async fn schedules(keys: Vec<String>) -> HashMap<String, Schedule> {
+    let mut found = documents(keys).await;
+    // The day changes while a schedule is kept, so this is not kept with it.
+    let today = Utc::now().date_naive();
+    for schedule in found.values_mut() {
+        schedule.follow_lists(today);
+    }
+    found
+}
+
+/// What the documents say, without regard to the day.
+async fn documents(keys: Vec<String>) -> HashMap<String, Schedule> {
     let known = |keys: &[String]| {
         let cache = SCHEDULES.lock().unwrap_or_else(|e| e.into_inner());
         keys.iter()
@@ -214,54 +272,77 @@ async fn schedules(keys: Vec<String>) -> HashMap<String, Schedule> {
     found
 }
 
-#[derive(sqlx::FromRow)]
-struct Series {
-    id: Uuid,
-    title: String,
-    document_key: String,
-    started: bool,
-}
+/// How far ahead the next episode of a series is looked for.
+const AHEAD_DAYS: u64 = 366;
 
 async fn upcoming(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Upcoming>, ApiError> {
-    let series: Vec<Series> = sqlx::query_as(concat!(
-        "SELECT e.id,e.display_title AS title,m.document_key,EXISTS(
-            SELECT FROM entities season JOIN entities episode ON episode.parent_id=season.id
-            JOIN entity_progress p ON p.entity_id=episode.id AND p.account_id=$1
-            WHERE season.parent_id=e.id AND (p.finished OR p.position>0)) AS started
-         FROM tv_series t JOIN entities e ON e.id=t.id
-         JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
-         JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
-         JOIN entity_metadata m ON m.entity_id=e.id AND m.document_key IS NOT NULL
-         WHERE e.available AND coalesce(t.status,'') NOT IN ('Ended','Canceled')",
-        crate::rights::age_open!("e", "$1")
-    ))
-    .bind(session.user)
-    .fetch_all(&pool)
-    .await?;
-    let schedules = schedules(series.iter().map(|s| s.document_key.clone()).collect()).await;
     let now = Utc::now();
     // Yesterday in UTC is still today in the west.
     let today = now.date_naive() - Days::new(1);
     let recent = today - Days::new(RECENT_DAYS);
-    let aired = |episode: &Broadcast| match episode.airs_at {
-        Some(at) => at <= now,
-        None => episode.date < today,
+    let window = calendar::Window {
+        from: recent,
+        to: today + Days::new(AHEAD_DAYS),
+        library_id: None,
+        specials: false,
     };
-    let (mut coming, mut missing) = (Vec::new(), Vec::new());
-    for series in series {
-        let Some(schedule) = schedules.get(&series.document_key).cloned() else {
+    let found = calendar::entries(&pool, session.user, &window).await?;
+    let running: HashMap<_, _> = found
+        .series
+        .iter()
+        .filter(|s| !matches!(s.status.as_deref(), Some("Ended" | "Canceled")))
+        .map(|s| (s.id, s))
+        .collect();
+    let schedule = |id| {
+        let key = running.get(&id)?.document_key.as_ref()?;
+        found.documents.get(key)
+    };
+    let (mut coming, mut gone) = (Vec::new(), Vec::new());
+    let mut listed = HashSet::new();
+    for entry in &found.episodes {
+        let Some(series) = running.get(&entry.series_id) else {
             continue;
         };
-        for episode in [schedule.previous, schedule.next].into_iter().flatten() {
-            let past = aired(&episode);
-            if past && (episode.date < recent || episode.number.is_none()) {
+        let episode = Broadcast {
+            date: entry.date,
+            airs_at: entry.airs_at,
+            season: Some(entry.season),
+            number: Some(entry.number),
+            name: entry.name.clone(),
+            channel: entry
+                .channel
+                .clone()
+                .or_else(|| schedule(series.id)?.channel.clone()),
+        };
+        let list = if missing::aired(&episode, now) {
+            if entry.on_server {
                 continue;
             }
-            let list = if past { &mut missing } else { &mut coming };
-            list.push(Airing {
+            &mut gone
+        } else {
+            // The episodes come by date, so the first is the next.
+            if !listed.insert(series.work) {
+                continue;
+            }
+            &mut coming
+        };
+        list.push(Airing {
+            series_id: series.id,
+            title: entry.title.clone(),
+            started: entry.started,
+            episode,
+        });
+    }
+    // The broadcast may know a date that no list has, without a number.
+    for series in found.series.iter().filter(|s| running.contains_key(&s.id)) {
+        let next = schedule(series.id).and_then(|s| s.next.clone());
+        if let Some(episode) = next.filter(|e| !missing::aired(e, now))
+            && listed.insert(series.work)
+        {
+            coming.push(Airing {
                 series_id: series.id,
                 title: series.title.clone(),
                 started: series.started,
@@ -269,43 +350,14 @@ async fn upcoming(
             });
         }
     }
-    let present = present(&pool, &missing).await?;
-    missing.retain(|airing| !present.contains(&(airing.series_id, airing.episode.date)));
     coming.sort_by_cached_key(|a| (a.episode.date, a.episode.airs_at, a.title.to_lowercase()));
-    missing.sort_by_cached_key(|a| (std::cmp::Reverse(a.episode.date), a.title.to_lowercase()));
+    gone.sort_by_cached_key(|a| (std::cmp::Reverse(a.episode.date), a.title.to_lowercase()));
     coming.truncate(LIMIT);
-    missing.truncate(LIMIT);
-    Ok(Json(Upcoming { coming, missing }))
-}
-
-/// The aired episodes that the server has, by number or by a date at most a
-/// day apart, because numbering differs between sources.
-async fn present(pool: &PgPool, aired: &[Airing]) -> sqlx::Result<HashSet<(Uuid, NaiveDate)>> {
-    if aired.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let ids: Vec<_> = aired.iter().map(|a| a.series_id).collect();
-    let dates: Vec<_> = aired.iter().map(|a| a.episode.date).collect();
-    let seasons: Vec<_> = aired.iter().map(|a| a.episode.season).collect();
-    let numbers: Vec<_> = aired.iter().map(|a| a.episode.number).collect();
-    Ok(sqlx::query_as(
-        "SELECT DISTINCT wanted.series,wanted.day
-         FROM unnest($1::uuid[],$2::date[],$3::int[],$4::int[]) AS wanted(series,day,season,number)
-         JOIN entities season ON season.parent_id=wanted.series
-         JOIN tv_seasons s ON s.id=season.id
-         JOIN entities episode ON episode.parent_id=season.id AND episode.available
-         JOIN tv_episodes n ON n.id=episode.id
-         WHERE (s.season_number=wanted.season AND n.episode_number=wanted.number)
-            OR abs(episode.release_date-wanted.day)<=1",
-    )
-    .bind(ids)
-    .bind(dates)
-    .bind(seasons)
-    .bind(numbers)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect())
+    gone.truncate(LIMIT);
+    Ok(Json(Upcoming {
+        coming,
+        missing: gone,
+    }))
 }
 
 #[cfg(test)]
@@ -353,5 +405,27 @@ mod tests {
         assert_eq!(read.next.unwrap().date.to_string(), "2027-07-08");
         let read = schedule(&document(json!({"next_air_date": "soon"})));
         assert!(read.next.is_none() && read.previous.is_none());
+    }
+
+    #[test]
+    fn the_season_lists_give_the_last_and_the_next_episode() {
+        let mut read = schedule(&json!({
+            "record": {"detail": {"data": {"broadcast": {"network": "One"}}}},
+            "season_lists": [
+                {"number": 0, "episodes": [{"number": 1, "date": "2027-01-04"}]},
+                {"number": 2, "episodes": [
+                    {"number": 1, "date": "2027-01-01", "title": "First"},
+                    {"number": 2, "date": "2027-01-08"},
+                    {"number": 3, "date": "2027-01-15"}
+                ]}
+            ]
+        }));
+        read.follow_lists("2027-01-08".parse().unwrap());
+        let previous = read.previous.unwrap();
+        assert_eq!((previous.season, previous.number), (Some(2), Some(1)));
+        assert_eq!(previous.name.as_deref(), Some("First"));
+        let next = read.next.unwrap();
+        assert_eq!((next.season, next.number), (Some(2), Some(2)));
+        assert_eq!(next.channel.as_deref(), Some("One"));
     }
 }

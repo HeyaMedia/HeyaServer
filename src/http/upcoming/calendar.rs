@@ -1,6 +1,6 @@
 //! The episodes of a date window: those on the server with their release date,
 //! those of the saved season lists, and the previous and next broadcast of
-//! each series.
+//! each series. The calendar and the upcoming episodes both read them here.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::{
@@ -26,12 +26,12 @@ const LIMIT: usize = 2000;
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct Window {
-    from: NaiveDate,
+    pub(super) from: NaiveDate,
     /// The last day, which counts. A window has at most 93 days.
-    to: NaiveDate,
-    library_id: Option<Uuid>,
+    pub(super) to: NaiveDate,
+    pub(super) library_id: Option<Uuid>,
     #[serde(default)]
-    specials: bool,
+    pub(super) specials: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -54,21 +54,21 @@ enum Milestone {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "CalendarEpisode")]
-struct Entry {
-    series_id: Uuid,
+pub(super) struct Entry {
+    pub(super) series_id: Uuid,
     library_id: Uuid,
-    title: String,
+    pub(super) title: String,
     /// The account started the series.
-    started: bool,
-    season: i32,
-    number: i32,
-    name: Option<String>,
-    date: NaiveDate,
-    airs_at: Option<DateTime<Utc>>,
-    channel: Option<String>,
+    pub(super) started: bool,
+    pub(super) season: i32,
+    pub(super) number: i32,
+    pub(super) name: Option<String>,
+    pub(super) date: NaiveDate,
+    pub(super) airs_at: Option<DateTime<Utc>>,
+    pub(super) channel: Option<String>,
     /// The episode on the server.
     episode_id: Option<Uuid>,
-    on_server: bool,
+    pub(super) on_server: bool,
     milestone: Option<Milestone>,
 }
 
@@ -134,7 +134,26 @@ pub(super) async fn calendar(
     if let Some(library) = window.library_id {
         missing::granted(&pool, session.user, library).await?;
     }
-    let series = missing::visible(&pool, session.user, window.library_id).await?;
+    let Found { mut episodes, .. } = entries(&pool, session.user, &window).await?;
+    let truncated = episodes.len() > LIMIT;
+    episodes.truncate(LIMIT);
+    Ok(Json(Calendar {
+        episodes,
+        truncated,
+    }))
+}
+
+/// What a window holds, with the series that the account may see and their
+/// schedules.
+pub(super) struct Found {
+    /// By date, then time and series title.
+    pub(super) episodes: Vec<Entry>,
+    pub(super) series: Vec<Series>,
+    pub(super) documents: HashMap<String, Schedule>,
+}
+
+pub(super) async fn entries(pool: &PgPool, user: Uuid, window: &Window) -> Result<Found, ApiError> {
+    let series = missing::visible(pool, user, window.library_id).await?;
     let documents = schedules(
         series
             .iter()
@@ -149,7 +168,7 @@ pub(super) async fn calendar(
     // Read the episodes only of series that have one in the window.
     let libraries: BTreeSet<_> = series.iter().map(|s| s.library_id).collect();
     let mut wanted: BTreeSet<Uuid> =
-        released(&pool, &libraries.into_iter().collect::<Vec<_>>(), &window)
+        released(pool, &libraries.into_iter().collect::<Vec<_>>(), window)
             .await?
             .into_iter()
             .collect();
@@ -176,7 +195,7 @@ pub(super) async fn calendar(
         .filter(|s| works.contains(&s.work))
         .map(|s| (s.id, s))
         .collect();
-    let owned = missing::episodes(&pool, &copies.keys().copied().collect::<Vec<_>>()).await?;
+    let owned = missing::episodes(pool, &copies.keys().copied().collect::<Vec<_>>()).await?;
     let mut held = HashMap::<Uuid, Vec<&Owned>>::new();
     for episode in &owned {
         held.entry(copies[&episode.series].work)
@@ -342,10 +361,10 @@ pub(super) async fn calendar(
             e.number,
         )
     });
-    let truncated = episodes.len() > LIMIT;
-    episodes.truncate(LIMIT);
-    Ok(Json(Calendar {
+    drop((copies, held));
+    Ok(Found {
         episodes,
-        truncated,
-    }))
+        series,
+        documents,
+    })
 }

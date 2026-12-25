@@ -355,8 +355,8 @@ Use `reading.restart` for restart availability. `reading.sections` excludes the 
 
 ### Coming episodes
 
-`GET /v1/upcoming` reads the broadcast details in the metadata of series that have not ended.
-`coming` lists the next episode of each series, soonest first. A series without a scheduled episode can still have a date.
+`GET /v1/upcoming` lists the episodes that the [calendar](#episode-calendar) knows, of series that have not ended.
+`coming` lists the next episode of each series, soonest first, up to a year ahead. A series without a listed episode can still have a date.
 `missing` lists episodes from the last 14 days that are not on the server. An episode counts as present when its number matches or its release date is at most one day away.
 Each list holds up to 100 entries. `date` is the day where the episode is first shown. `airs_at` is set when the exact time is known.
 `started` is true when the account has progress in the series. Resolve `series_id` with `POST /v1/browse/resolve` for artwork.
@@ -365,7 +365,7 @@ Each list holds up to 100 entries. `date` is the day where the episode is first 
 
 `GET /v1/upcoming/calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` lists the episodes of a date window. The window includes both days and holds at most 93 days. Add `library_id` for one library and `specials=true` for season 0.
 
-The server lists each episode on the server that has a release date in the window. It adds the episodes of the saved [season lists](enrichment.md#season-lists), and the previous and next broadcast of each series. Until a list is saved, the calendar omits the other episodes of that series.
+The server lists each episode on the server that has a release date in the window. It adds the episodes of the saved [season lists](enrichment.md#season-lists), and the previous and next broadcast of each series when the metadata names them. The last and the next listed episode stand for those that it does not name. Until a list is saved, the calendar omits the other episodes of that series.
 
 `episodes` is in date order. Each entry has `series_id`, `library_id`, `title`, `started`, `season`, `number`, `name`, `date`, `airs_at`, `channel`, `episode_id`, `on_server` and `milestone`. `milestone` is `series_premiere`, `season_premiere`, `season_finale`, `series_finale` or `null`. An answer holds at most 2,000 entries, and `truncated` is true when the window has more.
 
