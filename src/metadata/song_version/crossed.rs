@@ -310,28 +310,41 @@ pub(super) async fn found(pool: &PgPool, client: &Client, recording: Uuid) -> Re
 /// do not all say the same about the version. Only those can hold a pair.
 async fn shared(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
     let sql = format!(
-        "SELECT m.provider_entity_key,t.title,al.title,m.xmin::text
-         FROM {ACTIVE_LIBRARIES}
-         JOIN entities t ON t.library_id=l.id AND t.kind='track' AND t.available
-         JOIN entity_metadata m ON m.entity_id=t.id AND m.match_state='ready'
-           AND m.provider_entity_key IS NOT NULL
-         JOIN entities al ON al.id=t.parent_id
-         WHERE l.kind='music' ORDER BY 1,t.id"
+        "SELECT recording,title,album,version FROM (
+             SELECT m.provider_entity_key AS recording,t.id,t.title,al.title AS album,
+                    m.xmin::text AS version,
+                    count(*) OVER (PARTITION BY m.provider_entity_key) AS songs
+             FROM {ACTIVE_LIBRARIES}
+             JOIN entities t ON t.library_id=l.id AND t.kind='track' AND t.available
+             JOIN entity_metadata m ON m.entity_id=t.id AND m.match_state='ready'
+               AND m.provider_entity_key IS NOT NULL
+             JOIN entities al ON al.id=t.parent_id
+             WHERE l.kind='music') s
+         WHERE songs>1 ORDER BY recording,id"
     );
     let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .fetch_all(pool)
         .await?;
-    Ok(rows
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter(|songs| {
-            let said = |song: &(Uuid, String, String, String)| (words(&song.1), words(&song.2));
-            songs.iter().any(|song| said(song) != said(&songs[0]))
-        })
-        .map(|songs| {
-            let versions: Vec<&str> = songs.iter().map(|song| song.3.as_str()).collect();
-            (songs[0].0, versions.join(","))
-        })
-        .collect())
+    // Reading the words of so many titles takes seconds, in which a thread of
+    // the server would answer no one.
+    let shared = tokio::task::spawn_blocking(move || {
+        rows.chunk_by(|a, b| a.0 == b.0)
+            .filter(|songs| {
+                let said = |song: &(Uuid, String, String, String)| (words(&song.1), words(&song.2));
+                let first = said(&songs[0]);
+                songs[1..].iter().any(|song| {
+                    (&song.1, &song.2) != (&songs[0].1, &songs[0].2) && said(song) != first
+                })
+            })
+            .map(|songs| {
+                let versions: Vec<&str> = songs.iter().map(|song| song.3.as_str()).collect();
+                (songs[0].0, versions.join(","))
+            })
+            .collect()
+    });
+    shared
+        .await
+        .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))
 }
 
 /// Move the songs to their own version, each shared recording once until it
