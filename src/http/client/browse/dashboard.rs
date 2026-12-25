@@ -407,31 +407,6 @@ impl Dashboard {
         self.sections.push(section);
     }
 
-    async fn progress(
-        &mut self,
-        page: &mut Page,
-        pool: &PgPool,
-        user: Uuid,
-        libs: &[Uuid],
-    ) -> sqlx::Result<()> {
-        for &(id, title, kind, key) in self.group.continuing() {
-            let ids =
-                progress::continuing(pool, user, libs, &mut page.totals, &[kind], 0, 24).await?;
-            let total = page
-                .totals
-                .get(&format!("in_progress_{key}"))
-                .copied()
-                .unwrap_or_default();
-            self.summary.in_progress += total;
-            self.add(
-                page,
-                DashboardSection::new(id, title, HomeLayout::Continue, total),
-                ids,
-            );
-        }
-        Ok(())
-    }
-
     async fn recommendation_rows(
         &mut self,
         page: &mut Page,
@@ -467,16 +442,7 @@ impl Dashboard {
         Ok(())
     }
 
-    async fn collection_rows(
-        &mut self,
-        page: &mut Page,
-        pool: &PgPool,
-        libs: &[Uuid],
-        copies: &copies::Copies,
-    ) -> Result<(), ApiError> {
-        let order = collection_order(None, None)?;
-        let (total, rows) =
-            collection_shelf(pool, libs, self.group.roots(), 0, 16, &order, copies).await?;
+    fn collection_rows(&mut self, page: &mut Page, total: i64, rows: Vec<CollectionRow>) {
         for row in rows {
             self.collections
                 .push(DashboardCollection::new(self.group, self.library_id, row));
@@ -486,7 +452,6 @@ impl Dashboard {
             DashboardSection::new("collections", "Collections", HomeLayout::Collections, total),
             self.collections.iter().map(|c| c.cover_item_id).collect(),
         );
-        Ok(())
     }
 }
 
@@ -558,8 +523,60 @@ impl Page {
             self.dashboard = Some(dashboard);
             return Ok(());
         }
-        dashboard.progress(self, pool, user, libs).await?;
-        let recommendations = picks(pool, user, libs, group.roots(), 0, 12).await?;
+        // The parts that do not depend on each other are read together, and
+        // added to the page in their order.
+        let audiobooks = dashboard.summary.audiobooks > 0;
+        let order = collection_order(None, None)?;
+        let continuing = async {
+            let mut totals = BTreeMap::new();
+            let mut rows = Vec::new();
+            for &(id, title, kind, key) in group.continuing() {
+                let ids =
+                    progress::continuing(pool, user, libs, &mut totals, &[kind], 0, 24).await?;
+                rows.push((id, title, key, ids));
+            }
+            Ok::<_, ApiError>((totals, rows))
+        };
+        let recommendations =
+            async { Ok::<_, ApiError>(picks(pool, user, libs, group.roots(), 0, 12).await?) };
+        let shelves = async {
+            let mut rows = Vec::new();
+            for audio in [false, true] {
+                if audio && !audiobooks {
+                    continue;
+                }
+                let roots = if audio {
+                    &["audiobook"][..]
+                } else {
+                    group.roots()
+                };
+                let saved = saved_shelf(pool, user, libs, roots, 0, 16).await?;
+                let recent = recent_shelf(pool, libs, roots, f.copies.hidden(), 0, 16).await?;
+                rows.push((audio, saved, recent));
+            }
+            Ok::<_, ApiError>(rows)
+        };
+        let collections = async {
+            Ok::<_, ApiError>(
+                collection_shelf(pool, libs, group.roots(), 0, 16, &order, &f.copies).await?,
+            )
+        };
+        let ((totals, continuing), recommendations, shelves, (collection_total, collections)) =
+            tokio::try_join!(continuing, recommendations, shelves, collections)?;
+        self.totals.extend(totals);
+        for (id, title, key, ids) in continuing {
+            let total = self
+                .totals
+                .get(&format!("in_progress_{key}"))
+                .copied()
+                .unwrap_or_default();
+            dashboard.summary.in_progress += total;
+            dashboard.add(
+                self,
+                DashboardSection::new(id, title, HomeLayout::Continue, total),
+                ids,
+            );
+        }
         if recommendations.eligible > 0 {
             dashboard.roulette = Some(Roulette {
                 view: "shuffle",
@@ -579,14 +596,10 @@ impl Page {
             DashboardSection::new(id, title, HomeLayout::Posters, recommendations.total),
             recommendations.items,
         );
-        for audio in [false, true] {
-            let (name, roots, layout, total, id, title, saved) = if audio {
-                if dashboard.summary.audiobooks == 0 {
-                    continue;
-                }
+        for (audio, (count, kept), items) in shelves {
+            let (name, layout, total, id, title, saved) = if audio {
                 (
                     "audiobooks",
-                    &["audiobook"][..],
                     HomeLayout::Squares,
                     dashboard.summary.audiobooks,
                     "audiobooks",
@@ -596,7 +609,6 @@ impl Page {
             } else {
                 (
                     group.name(),
-                    group.roots(),
                     HomeLayout::Posters,
                     dashboard.summary.titles,
                     "recent",
@@ -604,7 +616,6 @@ impl Page {
                     "saved",
                 )
             };
-            let (count, kept) = saved_shelf(pool, user, libs, roots, 0, 16).await?;
             dashboard.summary.saved += count;
             dashboard.add(
                 self,
@@ -617,7 +628,6 @@ impl Page {
                 .more("saved", name, f.library_id),
                 kept,
             );
-            let items = recent_shelf(pool, libs, roots, f.copies.hidden(), 0, 16).await?;
             dashboard.add(
                 self,
                 DashboardSection::new(id, title, layout, total).more("library", name, f.library_id),
@@ -631,9 +641,7 @@ impl Page {
                 .recommendation_rows(self, pool, user, libs, f, recommendations.personalized)
                 .await?;
         }
-        dashboard
-            .collection_rows(self, pool, libs, &f.copies)
-            .await?;
+        dashboard.collection_rows(self, collection_total, collections);
         // Do not repeat the combined shelf when there is only one source.
         let mut rows = Vec::new();
         if f.library_id.is_none() {
