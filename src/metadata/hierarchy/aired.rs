@@ -2,6 +2,8 @@
 use super::{Binding, Link, Result, Tx, Uuid, resolve::episode_title};
 use std::collections::BTreeMap;
 
+pub(super) mod titled;
+
 /// The files whose sidecar states a TVDB episode, and the matches by number
 /// that give way to them.
 #[derive(Default)]
@@ -10,6 +12,8 @@ pub(super) struct Stated {
     /// Automatic matches to an episode that another file states, held by files
     /// that state another one.
     pub(super) released: Vec<Uuid>,
+    /// Records that a match by number must not give to a file.
+    pub(super) proof: titled::Proof,
 }
 
 #[derive(sqlx::FromRow)]
@@ -145,7 +149,9 @@ pub(super) async fn extend(
         anime.push(animated);
     }
     if targets.is_empty() {
-        return Ok(Stated::default());
+        let mut stated = Stated::default();
+        titled::extend(tx, series, language, links, &mut stated).await?;
+        return Ok(stated);
     }
     // Use the scanner's file association and typed NFO fields. Reject shared
     // files, conflicting sidecars, alternate orders and matches made by hand.
@@ -154,11 +160,12 @@ pub(super) async fn extend(
             SELECT * FROM unnest($2::int[], $3::int[], $4::text[], $5::uuid[], $6::bool[])
               AS v(season,number,tvdb,target,anime)
          ), local AS MATERIALIZED (
-            SELECT e.id,e.title,e.display_title AS shown,e.library_id,m.provider_entity_key AS current,v.* FROM entities p
+            SELECT e.id,e.title,e.display_title AS shown,e.library_id,m.provider_entity_key AS current,
+                   v.season,v.number,v.tvdb,v.target,root.anime FROM entities p
             JOIN tv_series root ON root.id=p.parent_id
             JOIN tv_seasons sn ON sn.id=p.id JOIN entities e ON e.parent_id=p.id AND e.available
             JOIN tv_episodes ep ON ep.id=e.id
-            JOIN slots v ON v.season=sn.season_number AND v.number=ep.episode_number AND v.anime=root.anime
+            JOIN slots v ON v.season=sn.season_number AND v.number=ep.episode_number
             LEFT JOIN entity_metadata pm ON pm.entity_id=p.id
             LEFT JOIN entity_metadata m ON m.entity_id=e.id
             WHERE p.parent_id=$1 AND p.available AND e.library_id=p.library_id
@@ -280,5 +287,24 @@ pub(super) async fn extend(
             preview: Vec::new(),
         });
     }
+    titled::extend(tx, series, language, links, &mut stated).await?;
     Ok(stated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Link, identity};
+
+    /// The page that the metadata service wrote in its own test of these links.
+    #[test]
+    fn a_published_placement_gives_the_tvdb_id() {
+        let page: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/placement_links.json"))
+                .unwrap();
+        let links: Vec<Link> = serde_json::from_value(page["links"].clone()).unwrap();
+        let found: Vec<_> = links.iter().filter_map(identity).collect();
+        assert_eq!(links.len(), 5);
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert!(found.contains(&"298001"), "{found:?}");
+    }
 }

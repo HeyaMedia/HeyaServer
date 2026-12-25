@@ -556,6 +556,12 @@ pub(super) async fn prepare(
             .get(&binding.local_id)
             .is_some_and(|wrong| wrong.contains(&binding.entity_id))
     });
+    if matches!(
+        parent.record.detail,
+        Detail::Season(_) | Detail::AnimeSeason(_)
+    ) {
+        aired::titled::keep_apart(pool, &mut bindings, &links).await?;
+    }
     if local.order_choice.is_none()
         && matches!(parent.record.detail, Detail::Season(_))
         && children.len().saturating_sub(bindings.len()) >= 3
@@ -925,16 +931,24 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         let aired::Stated {
             bindings: verified,
             released,
+            proof,
         } = aired::extend(tx, series, &language, &links).await?;
         let confirmed: BTreeSet<_> = verified.iter().map(|b| b.local_id).collect();
         let named: BTreeSet<_> = verified.iter().map(|b| b.entity_id).collect();
         // A match by number neither moves a file that states its episode nor
         // takes an episode that another file states.
-        bindings.retain(|b| !confirmed.contains(&b.local_id) && !named.contains(&b.entity_id));
+        bindings.retain(|b| {
+            !confirmed.contains(&b.local_id)
+                && !named.contains(&b.entity_id)
+                && !proof.refuses(b.local_id, b.entity_id)
+        });
         let mapped: Vec<_> = mapped
             .into_iter()
             .filter(|row| {
-                !confirmed.contains(&row.0) && !named.contains(&row.2) && allowed(row.0, row.2)
+                !confirmed.contains(&row.0)
+                    && !named.contains(&row.2)
+                    && !proof.refuses(row.0, row.2)
+                    && allowed(row.0, row.2)
             })
             .collect();
         let (local_ids, provider_ids): (Vec<_>, Vec<_>) = mapped

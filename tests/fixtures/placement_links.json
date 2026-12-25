@@ -1,0 +1,166 @@
+{
+  "links": [
+    {
+      "character": null,
+      "credits": [],
+      "date": "2003-06-28",
+      "duration_ms": null,
+      "entity_id": "01a2ac7f-9698-7c96-b36c-1adb1c9f3424",
+      "external_ids": {
+        "tmdb": "4257250",
+        "tvdb": "298002"
+      },
+      "image": null,
+      "medium": 0,
+      "placements": [
+        {
+          "absolute": "11",
+          "episode": "13",
+          "scheme": "tvdb",
+          "season": 1
+        }
+      ],
+      "position": 1,
+      "relation": "placement",
+      "role": null,
+      "source": null,
+      "target": {
+        "kind": "episode",
+        "scheme": "tmdb",
+        "value": "4257250"
+      },
+      "title": "Trash",
+      "track_number": null
+    },
+    {
+      "character": null,
+      "credits": [],
+      "date": "2003-07-15",
+      "duration_ms": null,
+      "entity_id": "01a2ac7f-9699-7107-87ef-f04ef91e1cee",
+      "external_ids": {
+        "tmdb": "4257251",
+        "tvdb": "298003"
+      },
+      "image": null,
+      "medium": 0,
+      "placements": [
+        {
+          "absolute": "12",
+          "episode": "14",
+          "scheme": "tvdb",
+          "season": 1
+        }
+      ],
+      "position": 2,
+      "relation": "placement",
+      "role": null,
+      "source": null,
+      "target": {
+        "kind": "episode",
+        "scheme": "tmdb",
+        "value": "4257251"
+      },
+      "title": "The Message",
+      "track_number": null
+    },
+    {
+      "character": null,
+      "credits": [],
+      "date": "2003-08-19",
+      "duration_ms": null,
+      "entity_id": "01a2ac7f-9699-720e-b89a-d1fe9e6b9674",
+      "external_ids": {
+        "tmdb": "4257252",
+        "tvdb": "298001"
+      },
+      "image": null,
+      "medium": 0,
+      "placements": [
+        {
+          "absolute": "13",
+          "episode": "12",
+          "scheme": "tvdb",
+          "season": 1
+        }
+      ],
+      "position": 3,
+      "relation": "placement",
+      "role": null,
+      "source": null,
+      "target": {
+        "kind": "episode",
+        "scheme": "tmdb",
+        "value": "4257252"
+      },
+      "title": "Heart of Gold",
+      "track_number": null
+    },
+    {
+      "character": null,
+      "credits": [],
+      "date": "2002-09-20",
+      "duration_ms": null,
+      "entity_id": "01a2a3b6-a835-7b86-aab0-1c6a30a04cf5",
+      "external_ids": {
+        "tmdb": "1048594",
+        "tvdb": "297989"
+      },
+      "image": null,
+      "medium": 1,
+      "placements": [
+        {
+          "absolute": "2",
+          "episode": "1",
+          "scheme": "tvdb",
+          "season": 1
+        }
+      ],
+      "position": 1,
+      "relation": "placement",
+      "role": null,
+      "source": null,
+      "target": {
+        "kind": "episode",
+        "scheme": "tmdb",
+        "value": "1048594"
+      },
+      "title": "The Train Job",
+      "track_number": null
+    },
+    {
+      "character": null,
+      "credits": [],
+      "date": "2002-09-27",
+      "duration_ms": null,
+      "entity_id": "01a2a3b6-a93c-7a63-81a1-afd117724b39",
+      "external_ids": {
+        "tmdb": "1048595",
+        "tvdb": "297990"
+      },
+      "image": null,
+      "medium": 1,
+      "placements": [
+        {
+          "absolute": "3",
+          "episode": "2",
+          "scheme": "tvdb",
+          "season": 1
+        }
+      ],
+      "position": 2,
+      "relation": "placement",
+      "role": null,
+      "source": null,
+      "target": {
+        "kind": "episode",
+        "scheme": "tmdb",
+        "value": "1048595"
+      },
+      "title": "Bushwhacked",
+      "track_number": null
+    }
+  ],
+  "next": null,
+  "revision": 1798201815009023
+}

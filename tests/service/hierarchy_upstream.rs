@@ -1023,3 +1023,136 @@ async fn a_stated_episode_id_beats_a_match_by_number() {
     .unwrap();
     assert_eq!(rows, expected, "{files:#?}");
 }
+
+/// Files without an ID that have the titles of one another's numbers change
+/// places together. A file whose episode another one rightly holds stays. One
+/// whose ID and title both contradict its episode gives it to the file that
+/// names it, and has no match then.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn titles_move_a_ring_of_files_as_a_whole() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut index = Catalogue::default();
+    let tv = index.root("tv", "Red Harbor", json!({}));
+    index.records.get_mut(&tv).unwrap()["record"]["ids"] = json!({"tvdb":"1"});
+    let season = index.edition("season", "Season 1", json!({"series_id":"100","number":1}));
+    index.link(tv, "season", season, json!({"position":1}));
+    let names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta"];
+    let records: Vec<_> = names
+        .into_iter()
+        .zip(1..)
+        .map(|(title, number)| {
+            let id = index.edition(
+                "episode",
+                title,
+                json!({"series_id":"100","season":1,"episode":number}),
+            );
+            index.link(season, "episode", id, json!({"position":number}));
+            index.link(
+                tv,
+                "placement",
+                id,
+                json!({"target":{"kind":"episode","scheme":"tmdb","value":format!("9{number}")},
+                    "external_ids":{"tvdb":format!("{number}")},
+                    "placements":[{"scheme":"tvdb","season":1,"episode":number.to_string()}]}),
+            );
+            id
+        })
+        .collect();
+    let metadata = Metadata::start(index).await;
+    metadata.configure(&mut service, cache.path());
+    let folder = root.path().join("Red Harbor/Season 01");
+    fs::create_dir_all(&folder).unwrap();
+    for number in 1..=7 {
+        File::create(folder.join(format!("Red Harbor - S01E0{number}.mkv"))).unwrap();
+    }
+    service
+        .cli(&[
+            "library",
+            "add",
+            "shows",
+            "tv",
+            root.path().to_str().unwrap(),
+        ])
+        .await;
+    service
+        .cli(&["library", "configure", "shows", "--enrich", "true"])
+        .await;
+    scan(&service, "shows").await;
+    let held = async || {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT m.provider_entity_key FROM tv_episodes t
+             LEFT JOIN entity_metadata m ON m.entity_id=t.id ORDER BY t.episode_number",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    let by_number: Vec<_> = records.iter().copied().map(Some).collect();
+    eventually("the files are matched by number", async || {
+        service.cli(&["metadata", "sync"]).await;
+        (held().await == by_number).then_some(())
+    })
+    .await;
+
+    // The first three are a ring. The fourth has the fifth's title, and the
+    // fifth is what it says. The seventh is the sixth's episode, and the sixth
+    // is none that the series has.
+    let other = "<uniqueid type=\"tvdb\">999</uniqueid>";
+    for (number, title, id) in [
+        (1, "Beta", ""),
+        (2, "Gamma", ""),
+        (3, "Alpha", ""),
+        (4, "Epsilon", ""),
+        (5, "Epsilon", ""),
+        (6, "Nothing Of The Kind", other),
+        (7, "Zeta", ""),
+    ] {
+        fs::write(
+            folder.join(format!("Red Harbor - S01E0{number}.nfo")),
+            format!(
+                "<episodedetails><title>{title}</title><season>1</season>\
+                 <episode>{number}</episode>{id}</episodedetails>"
+            ),
+        )
+        .unwrap();
+    }
+    scan(&service, "shows").await;
+    sqlx::query("UPDATE library_files SET inspection_pending=false,rescan_needed=false")
+        .execute(&db)
+        .await
+        .unwrap();
+    let expected = vec![
+        by_number[1],
+        by_number[2],
+        by_number[0],
+        by_number[3],
+        by_number[4],
+        None,
+        by_number[5],
+    ];
+    let mut rows = Vec::new();
+    for round in 0..40 {
+        sqlx::query("UPDATE entity_metadata SET next_retry_at=now() WHERE provider_entity_key=$1")
+            .bind(tv)
+            .execute(&db)
+            .await
+            .unwrap();
+        service.cli(&["metadata", "sync"]).await;
+        rows = held().await;
+        if rows == expected && round > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(rows, expected);
+    // Another scan does not turn it back.
+    scan(&service, "shows").await;
+    service.cli(&["metadata", "sync"]).await;
+    assert_eq!(held().await, expected);
+}
