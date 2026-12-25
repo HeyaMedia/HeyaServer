@@ -139,15 +139,14 @@ impl Terms {
     /// that of the rank and of the indexes `entities_search_start*`, which
     /// find the rows.
     pub(super) fn starting(&self, sql: &mut QueryBuilder<Postgres>, kinds: &[&str]) {
-        sql.push(
-            " AND b.id=ANY(ARRAY(SELECT e.id FROM entities e WHERE e.available AND e.kind=ANY(",
-        )
-        .push_bind(kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>())
-        .push(") AND heya_search_squashed(");
+        // `IN` hashes the ids. `=ANY(ARRAY(...))` compares each row with every one.
+        sql.push(" AND b.id IN (SELECT e.id FROM entities e WHERE e.available AND e.kind=ANY(")
+            .push_bind(kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>())
+            .push(") AND heya_search_squashed(");
         self.key(sql, "e.display_title");
         sql.push(") LIKE ")
             .push_bind(format!("{}%", escape(&self.start())))
-            .push("))");
+            .push(")");
     }
 
     /// True when the row `b` holds every word.
