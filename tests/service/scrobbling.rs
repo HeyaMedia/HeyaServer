@@ -382,6 +382,79 @@ async fn listenbrainz_scrobbling() {
         months["sources"][2],
         json!({"source": "listenbrainz", "plays": 4})
     );
+    // The statistics count them. An artist that is here counts under its ID,
+    // another one by name.
+    let stats = api
+        .get("/v1/profile/stats?group=music&year=2020&part=numbers")
+        .await;
+    assert_eq!(stats["totals"][0]["plays"], 5, "{stats}");
+    assert_eq!(stats["totals"][0]["plays_outside"], 3, "{stats}");
+    assert_eq!(stats["totals"][0]["titles"], 4, "{stats}");
+    assert_eq!(stats["years"].as_array().unwrap().len(), 2, "{stats}");
+    let top = |kind: &str| -> Vec<Value> {
+        let entries = stats["top"].as_array().unwrap().iter();
+        entries
+            .filter(|entry| entry["kind"] == kind)
+            .cloned()
+            .collect()
+    };
+    let artists = top("artist");
+    assert_eq!(artists[0]["title"], "Other", "{stats}");
+    assert!(artists[0]["id"].is_null());
+    assert_eq!(artists[0]["plays"], 3);
+    assert!(artists[1]["id"].is_string());
+    let labels = api.get("/v1/profile/stats?part=labels").await;
+    assert_eq!(labels["totals"], json!([]));
+    api.request(Method::GET, "/v1/profile/stats?year=2020&days=7", None, 400)
+        .await;
+
+    // An account that sees everything gets its sums another way than one with a
+    // limit. Both ways give the same numbers, also without a title that is gone.
+    let numbers = async || {
+        let mut answers = Vec::new();
+        for path in [
+            "/v1/profile/stats",
+            "/v1/profile/stats?days=30",
+            "/v1/profile/stats?group=music&year=2020",
+            "/v1/profile/plays/months",
+            "/v1/profile/plays/months?q=First",
+        ] {
+            answers.push(api.get(path).await);
+        }
+        answers
+    };
+    let available =
+        "UPDATE entities SET available=$1 WHERE kind='track' AND display_title='Second'";
+    let limit = "UPDATE accounts SET max_age=$1,show_unrated=true
+        WHERE id=(SELECT account_id FROM play_events LIMIT 1)";
+    sqlx::query(available)
+        .bind(false)
+        .execute(&db)
+        .await
+        .unwrap();
+    let without_limit = numbers().await;
+    sqlx::query(limit).bind(18_i16).execute(&db).await.unwrap();
+    assert_eq!(numbers().await, without_limit);
+    sqlx::query(limit)
+        .bind(None::<i16>)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(available)
+        .bind(true)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_ne!(numbers().await, without_limit);
+    let kinds: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM play_events p JOIN entities e ON e.id=p.entity_id
+         WHERE p.kind<>e.kind",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(kinds, 0);
+
     let kept = format!("/v1/profile/plays/{}", entries[1]["id"].as_str().unwrap());
     api.request(Method::DELETE, &kept, None, 204).await;
     api.request(Method::DELETE, &kept, None, 404).await;

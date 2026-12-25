@@ -255,7 +255,7 @@ pub(crate) fn plain(name: &str) -> String {
 
 /// A name as it is kept and compared for a listen without a song. The index
 /// takes it however long the name is.
-fn key_of(name: &str) -> String {
+pub(crate) fn key_of(name: &str) -> String {
     plain(name)
         .chars()
         .filter(|&c| c != '\0')

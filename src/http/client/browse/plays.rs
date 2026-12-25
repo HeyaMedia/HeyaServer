@@ -305,24 +305,66 @@ const OUTSIDE: &str = "SELECT id,NULL::uuid AS item_id,'track' AS kind,title,
            OR album ILIKE $6 ESCAPE '!')
      ORDER BY started_at DESC,id DESC LIMIT $7";
 
-/// Plays per month of the reader's clock and per source. $1 is the account, $2
-/// the kinds, $3 whether songs are among them, $4 the reader's offset.
-macro_rules! months {
-    ($with:expr, $found:literal, $outside:literal) => {
+/// The plays that the account can see, as the CTE `shown`, out of a CTE `ev` of
+/// its plays with an `entity_id`. $1 is the account. Both ways give the same
+/// rows. `all` is for an account that `sees_all`: only the few titles that are
+/// not available are taken out. `limited` looks up each title that was played.
+macro_rules! shown {
+    (all) => {
+        "closed AS MATERIALIZED (
+            SELECT id FROM entities WHERE NOT available
+         ), shown AS (
+            SELECT e.* FROM ev e
+            WHERE NOT EXISTS (SELECT FROM closed c WHERE c.id=e.entity_id)
+         )"
+    };
+    (limited) => {
         concat!(
-            "WITH ",
-            $with,
-            "seen AS MATERIALIZED (
-                SELECT i.id FROM (SELECT DISTINCT entity_id FROM play_events WHERE account_id=$1) h
+            "allowed AS MATERIALIZED (
+                SELECT i.id FROM (SELECT DISTINCT entity_id FROM ev) h
                 JOIN entities i ON i.id=h.entity_id AND i.available
                 JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$1
                 JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
-                WHERE i.kind=ANY($2)",
+                WHERE true",
             crate::rights::age_open!("i", "$1"),
+            "), shown AS (SELECT e.* FROM ev e JOIN allowed s ON s.id=e.entity_id)"
+        )
+    };
+}
+pub(super) use shown;
+
+/// Whether no title is hidden from the account for who it is: it has no age
+/// limit and every library, and no removed library has titles left. Anything
+/// unsure is a no. Whoever adds a new reason to hide a title from an account must
+/// add it here.
+pub(super) async fn sees_all(pool: &PgPool, user: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT coalesce((SELECT max_age IS NULL FROM accounts WHERE id=$1),false)
+            AND NOT EXISTS (SELECT FROM libraries l WHERE CASE WHEN l.removed_at IS NULL
+                THEN NOT EXISTS (SELECT FROM library_access a
+                    WHERE a.library_id=l.id AND a.account_id=$1)
+                ELSE EXISTS (SELECT FROM entities e WHERE e.library_id=l.id) END)",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await
+}
+
+/// Plays per month of the reader's clock and per source. $1 is the account, $2
+/// the kinds, $3 whether songs are among them, $4 the reader's offset.
+macro_rules! months {
+    ($way:tt, $with:expr, $found:literal, $outside:literal) => {
+        concat!(
+            "WITH ",
+            $with,
+            "ev AS MATERIALIZED (
+                SELECT entity_id,started_at,source FROM play_events
+                WHERE account_id=$1 AND kind=ANY($2)",
             $found,
-            "), found AS (
-                SELECT e.started_at,e.source FROM play_events e JOIN seen s ON s.id=e.entity_id
-                WHERE e.account_id=$1
+            "), ",
+            shown!($way),
+            ", found AS (
+                SELECT started_at,source FROM shown
                 UNION ALL
                 SELECT started_at,source FROM outside_listens WHERE account_id=$1 AND $3",
             $outside,
@@ -332,14 +374,20 @@ macro_rules! months {
     };
 }
 
-const MONTHS: &str = months!("", "", "");
-
 /// $5 is the pattern.
-const MONTHS_FOUND: &str = months!(
-    concat!(matched!("$5"), ", "),
-    " AND i.id=ANY(ARRAY(SELECT id FROM matched))",
-    " AND (title ILIKE $5 ESCAPE '!' OR artist ILIKE $5 ESCAPE '!' OR album ILIKE $5 ESCAPE '!')"
-);
+macro_rules! months_found {
+    ($way:tt) => {
+        months!(
+            $way,
+            concat!(matched!("$5"), ", "),
+            " AND entity_id=ANY(ARRAY(SELECT id FROM matched))",
+            " AND (title ILIKE $5 ESCAPE '!' OR artist ILIKE $5 ESCAPE '!' OR album ILIKE $5 ESCAPE '!')"
+        )
+    };
+}
+
+const MONTHS: [&str; 2] = [months!(all, "", "", ""), months!(limited, "", "", "")];
+const MONTHS_FOUND: [&str; 2] = [months_found!(all), months_found!(limited)];
 
 /// A search text as a pattern that means only itself.
 fn pattern(q: Option<&str>) -> Result<Option<String>, ApiError> {
@@ -365,15 +413,17 @@ async fn months(
     }
     let pattern = pattern(query.q.as_deref())?;
     let kinds = query.kind.unwrap_or_default().kinds();
-    let mut read = sqlx::query_as::<_, (String, String, i64)>(if pattern.is_some() {
+    let way = usize::from(!sees_all(&pool, session.user).await?);
+    let statements = if pattern.is_some() {
         MONTHS_FOUND
     } else {
         MONTHS
-    })
-    .bind(session.user)
-    .bind(kinds)
-    .bind(kinds.contains(&"track"))
-    .bind(query.utc_offset);
+    };
+    let mut read = sqlx::query_as::<_, (String, String, i64)>(statements[way])
+        .bind(session.user)
+        .bind(kinds)
+        .bind(kinds.contains(&"track"))
+        .bind(query.utc_offset);
     if let Some(pattern) = pattern {
         read = read.bind(pattern);
     }
