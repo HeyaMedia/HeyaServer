@@ -13,7 +13,7 @@
 use super::{Check, Credit, Fill, PATIENCE, PAUSE, RETRY, fold, stamp};
 use crate::Timestamp;
 use crate::metadata::{
-    PROVIDER_ORDINAL, barcode, hierarchy,
+    PROVIDER_ORDINAL, album_editions, hierarchy,
     kept::{self, Kept},
     snapshots::{self, Proof},
     tag_mbid,
@@ -405,11 +405,15 @@ struct Reader<'a> {
     until: Instant,
     /// A read gave no answer.
     unsure: bool,
+    /// A read was left for later because the time of the pass was up.
+    cut: bool,
 }
 
 impl Reader<'_> {
-    fn late(&self) -> bool {
-        Instant::now() > self.until
+    fn late(&mut self) -> bool {
+        let late = Instant::now() > self.until;
+        self.cut |= late;
+        late
     }
 
     async fn profile(&mut self, id: Uuid) -> Option<Arc<Profile>> {
@@ -553,11 +557,40 @@ impl Reader<'_> {
     }
 }
 
-/// Whether an edition is borne out by the files: each has its own song at its
-/// length, or a whole album of them is as many as the edition, within a tenth.
+/// Whether every file has its own song: of its title and at its length within a
+/// tenth, or, where one title is in Latin letters and the other is not, closer
+/// still, as the titles then say nothing.
+fn sung(files: &[(String, Option<i64>)], songs: &[EditionSong]) -> bool {
+    let mut used = HashSet::new();
+    files.iter().all(|(title, length)| {
+        let Some(length) = *length else {
+            return false;
+        };
+        let latin_title = latin(&words(title));
+        let closest = songs
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !used.contains(at))
+            .filter_map(|(at, song)| {
+                let off = (song.duration_ms? - length).abs();
+                let fits = if album_editions::same_title(title, &song.title) {
+                    off <= length / 10
+                } else {
+                    latin(&words(&song.title)) != latin_title
+                        && off <= (length * 3 / 100).max(3_000)
+                };
+                fits.then_some((off, at))
+            })
+            .min();
+        closest.is_some_and(|(_, at)| used.insert(at))
+    })
+}
+
+/// Whether an edition is borne out by the files: they are its songs, or a whole
+/// album of them is as many as the edition, within a tenth.
 fn fits_files(files: &[(String, Option<i64>)], songs: &[EditionSong]) -> bool {
     !songs.is_empty()
-        && (barcode::holds(files, songs)
+        && (sung(files, songs)
             || files.len() >= COUNTED && files.len().abs_diff(songs.len()) * 10 <= files.len())
 }
 
@@ -907,6 +940,7 @@ async fn albums(
             seen: &mut state.seen,
             until,
             unsure: false,
+            cut: false,
         };
         let Some(bound) = reader.profile(artist.bound_record).await else {
             continue;
@@ -977,6 +1011,17 @@ async fn albums(
                     .1
                     .push(album);
             }
+        }
+        if reader.cut {
+            // It goes on where it stopped, with what it read, and so it stays
+            // first in line.
+            sqlx::query(
+                "UPDATE background_checks SET due_at='epoch'
+                 WHERE job='kept_split' AND entity_id=$1",
+            )
+            .bind(artist.artist)
+            .execute(pool)
+            .await?;
         }
         if owners.is_empty() {
             if !reader.unsure {
@@ -1113,6 +1158,11 @@ mod tests {
         // As many songs says nothing of a single, and unknown is not enough.
         assert!(!fits_files(&single, &[song("One", Some(260_000))]));
         assert!(!fits_files(&single, &[song("One", None)]));
+        // A romanised title and the original one: the length decides.
+        let romanised = [file("Nomad", 232_000)];
+        assert!(fits_files(&romanised, &[song("ノマド", Some(233_000))]));
+        assert!(!fits_files(&romanised, &[song("ノマド", Some(240_000))]));
+        assert!(!fits_files(&romanised, &[song("Other", Some(232_000))]));
         let album: Vec<_> = (0..10).map(|n| file(&n.to_string(), 100_000)).collect();
         let songs = |count| (0..count).map(|_| song("x", None)).collect::<Vec<_>>();
         assert!(fits_files(&album, &songs(11)));

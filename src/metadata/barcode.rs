@@ -202,7 +202,7 @@ fn credited(tag: &str, release: &BarcodeRelease) -> bool {
 }
 
 /// Whether every file has its own song, by title and by length within a tenth.
-pub(super) fn holds(ours: &[(String, Option<i64>)], theirs: &[EditionSong]) -> bool {
+fn holds(ours: &[(String, Option<i64>)], theirs: &[EditionSong]) -> bool {
     let mut used = HashSet::new();
     ours.iter().all(|(title, length)| {
         let Some(length) = *length else {
