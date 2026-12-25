@@ -1158,3 +1158,152 @@ async fn titles_move_a_ring_of_files_as_a_whole() {
     service.cli(&["metadata", "sync"]).await;
     assert_eq!(held().await, expected);
 }
+
+/// A show whose own sidecar disagrees with its folder marks every file. The
+/// episode ID still binds the file whose place in this show it is, and no
+/// other, and a match made by hand stays.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_episode_id_binds_under_a_show_whose_year_disagrees() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut index = Catalogue::default();
+    let tv = index.root("tv", "Red Harbor", json!({}));
+    index.records.get_mut(&tv).unwrap()["record"]["ids"] = json!({"tvdb":"1"});
+    let season = index.edition("season", "Season 1", json!({"series_id":"100","number":1}));
+    index.link(tv, "season", season, json!({"position":1}));
+    // TVDB places all of them; the season lists only the first three.
+    let records: Vec<_> = [
+        ("Alpha", 1),
+        ("Beta", 2),
+        ("Gamma", 3),
+        ("Delta", 4),
+        ("Eta", 7),
+    ]
+    .into_iter()
+    .map(|(title, number)| {
+        let id = index.edition(
+            "episode",
+            title,
+            json!({"series_id":"100","season":1,"episode":number}),
+        );
+        if number <= 3 {
+            index.link(season, "episode", id, json!({"position":number}));
+        }
+        index.link(
+            tv,
+            "placement",
+            id,
+            json!({"target":{"kind":"episode","scheme":"tmdb","value":format!("9{number}")},
+                "external_ids":{"tvdb":format!("{number}")},
+                "placements":[{"scheme":"tvdb","season":1,"episode":number.to_string()}]}),
+        );
+        id
+    })
+    .collect();
+    let metadata = Metadata::start(index).await;
+    metadata.configure(&mut service, cache.path());
+    let show = root.path().join("Red Harbor (1992)");
+    let folder = show.join("Season 01");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        show.join("tvshow.nfo"),
+        "<tvshow><title>Red Harbor</title><year>1993</year></tvshow>",
+    )
+    .unwrap();
+    for number in 1..=6 {
+        File::create(folder.join(format!("Red Harbor - S01E0{number}.mkv"))).unwrap();
+    }
+    service
+        .cli(&[
+            "library",
+            "add",
+            "shows",
+            "tv",
+            root.path().to_str().unwrap(),
+        ])
+        .await;
+    service
+        .cli(&["library", "configure", "shows", "--enrich", "true"])
+        .await;
+    scan(&service, "shows").await;
+    let held = async || {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT m.provider_entity_key FROM tv_episodes t
+             LEFT JOIN entity_metadata m ON m.entity_id=t.id ORDER BY t.episode_number",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    let [alpha, beta, gamma, delta, _] = records[..] else {
+        unreachable!()
+    };
+    let by_number = vec![Some(alpha), Some(beta), Some(gamma), None, None, None];
+    eventually("the first three are matched by number", async || {
+        service.cli(&["metadata", "sync"]).await;
+        (held().await == by_number).then_some(())
+    })
+    .await;
+    // The second is matched by hand to the third record.
+    sqlx::query(
+        "UPDATE entity_metadata SET provider_entity_key=$1,review_choice_key='by hand'
+         WHERE entity_id=(SELECT id FROM tv_episodes WHERE episode_number=2)",
+    )
+    .bind(gamma)
+    .execute(&db)
+    .await
+    .unwrap();
+    // The fourth states its own ID, the fifth that of another place and the
+    // sixth that of another show.
+    for (number, id) in [(1, 1), (2, 2), (4, 4), (5, 7), (6, 999)] {
+        fs::write(
+            folder.join(format!("Red Harbor - S01E0{number}.nfo")),
+            format!(
+                "<episodedetails><title>Special {number}</title><season>1</season>\
+                 <episode>{number}</episode>\
+                 <uniqueid type=\"tvdb\">{id}</uniqueid></episodedetails>"
+            ),
+        )
+        .unwrap();
+    }
+    scan(&service, "shows").await;
+    sqlx::query("UPDATE library_files SET inspection_pending=false,rescan_needed=false")
+        .execute(&db)
+        .await
+        .unwrap();
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM library_files WHERE class='primary' AND last_error='sidecar_conflict'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(marked, 6, "the show's sidecar marks every file");
+    let expected = vec![
+        Some(alpha),
+        Some(gamma),
+        Some(gamma),
+        Some(delta),
+        None,
+        None,
+    ];
+    let mut rows = Vec::new();
+    for round in 0..40 {
+        sqlx::query("UPDATE entity_metadata SET next_retry_at=now() WHERE provider_entity_key=$1")
+            .bind(tv)
+            .execute(&db)
+            .await
+            .unwrap();
+        service.cli(&["metadata", "sync"]).await;
+        rows = held().await;
+        if rows == expected && round > 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(rows, expected);
+}

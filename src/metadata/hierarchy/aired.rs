@@ -185,8 +185,10 @@ pub(super) async fn extend(
             SELECT l.id,l.title,l.shown,l.tvdb,l.target,l.current FROM local l JOIN entity_files ef ON ef.entity_id=l.id
             JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND f.class='primary'
               AND NOT f.rescan_needed AND NOT f.inspection_pending
-              AND (f.last_error IS NULL OR (l.anime
-                AND f.last_error IN ('sidecar_unverified','sidecar_conflict')))
+              -- A conflict is about the name or year of the show, which the
+              -- ID from that show's own list answers.
+              AND (f.last_error IS NULL OR f.last_error='sidecar_conflict'
+                OR (l.anime AND f.last_error='sidecar_unverified'))
             JOIN library_files n ON n.primary_file_id=f.id AND n.library_path_id=f.library_path_id
               AND n.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
               AND n.class='sidecar' AND n.status='ok' AND n.last_error IS NULL
