@@ -261,7 +261,10 @@ pub(super) fn image_url(image: &Value, slot: &str) -> Option<String> {
             .unwrap_or_else(|| path.to_string());
         return Some(format!("https://image.tmdb.org/t/p/{size}/{name}"));
     }
-    let raw = if slot == "poster" && image["source"] != "anilist" {
+    // A grid takes the small picture. The one of Discogs is 150 pixels, too
+    // small for any place a poster or cover is drawn.
+    let small = !matches!(image["source"].as_str(), Some("anilist" | "discogs"));
+    let raw = if slot == "poster" && small {
         image["thumbnail"]
             .as_str()
             .filter(|s| s.starts_with("https://"))
@@ -1581,6 +1584,15 @@ mod tests {
         assert_eq!(
             choose(&art, "poster").unwrap(),
             "https://coverartarchive.org/release/923ae2c4-5eba-4770-9e03-a394a16d1e28/front-500"
+        );
+    }
+
+    #[test]
+    fn a_discogs_picture_is_taken_in_full() {
+        let image = json!({"source":"discogs","path":"https://i.discogs.com/full.jpg","thumbnail":"https://i.discogs.com/small.jpg"});
+        assert_eq!(
+            image_url(&image, "poster").as_deref(),
+            Some("https://i.discogs.com/full.jpg")
         );
     }
 
