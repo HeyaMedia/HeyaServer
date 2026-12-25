@@ -50,6 +50,14 @@ const RETRY: Duration = Duration::from_secs(300);
 const PATIENCE: Duration = Duration::from_secs(60);
 /// The wait for the service to replace an expired record.
 const REFETCH: Duration = Duration::from_secs(20);
+/// The waits before the first questions after a person who is being fetched.
+/// Most are there within a second or two. Later ones take the service's time.
+const SOON: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(1),
+];
 const READERS: usize = 8;
 const ALIASES: usize = 6;
 
@@ -163,6 +171,14 @@ struct External {
     url: String,
 }
 
+/// The source of a photo whose licence asks to be named.
+#[derive(Serialize, JsonSchema, Debug, PartialEq)]
+#[schemars(rename = "PhotoCredit")]
+struct Credit {
+    label: String,
+    url: String,
+}
+
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "Person")]
 struct Person {
@@ -171,6 +187,8 @@ struct Person {
     language: Option<String>,
     name: String,
     photo: Option<String>,
+    /// Whom to name beside `photo`, as a link. Null when nobody asks for it.
+    photo_credit: Option<Credit>,
     /// Paths of every photo of the person, the provider's best first.
     photos: Vec<String>,
     /// The work the person is known for, such as `Acting` or `Directing`.
@@ -214,6 +232,8 @@ struct Details {
     also_known_as: Vec<String>,
     links: Vec<External>,
     known_for: Vec<Title>,
+    /// The person's ID at TVmaze.
+    tvmaze: Option<String>,
     /// Where the provider keeps the photos. Absent in what was saved before
     /// photos were read.
     photos: Option<Vec<String>>,
@@ -410,6 +430,7 @@ async fn read(
     language: &str,
 ) -> Result<Option<Box<Record>>, Error> {
     let mut asked: Option<Instant> = None;
+    let mut soon = SOON.into_iter();
     // A redirect and a few polls of a record that the service is fetching.
     loop {
         match client.record(*id, Some(language), None).await? {
@@ -426,13 +447,15 @@ async fn read(
                     }
                     asked = Some(Instant::now());
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(soon.next().unwrap_or(Duration::from_secs(2))).await;
             }
             Read::Redirect(current) if current != *id => *id = current,
             Read::Pending(pending) => {
-                let wait = pending
-                    .retry_after
-                    .clamp(Duration::from_secs(1), Duration::from_secs(10));
+                let wait = soon.next().unwrap_or_else(|| {
+                    pending
+                        .retry_after
+                        .clamp(Duration::from_secs(1), Duration::from_secs(10))
+                });
                 tokio::time::sleep(wait).await;
             }
             Read::Redirect(_) | Read::Unchanged { .. } => return Ok(None),
@@ -486,6 +509,7 @@ async fn fetch(
             also_known_as: aliases(&record.aliases, &record.title, language),
             links: links(&record.ids, person.and_then(|p| p.homepage.as_deref())),
             known_for: titles(page.links),
+            tvmaze: record.ids.get("tvmaze").cloned(),
             photos: Some(
                 record
                     .artwork
@@ -540,6 +564,20 @@ fn aliases(names: &[String], title: &str, language: &str) -> Vec<String> {
     other.truncate(ALIASES);
     other.extend(own);
     other
+}
+
+/// TVmaze allows its pictures under CC BY-SA with a link back.
+fn credit(source: &str, tvmaze: Option<&str>) -> Option<Credit> {
+    source.starts_with("https://static.tvmaze.com/").then(|| {
+        let page = tvmaze
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+            .map(|id| format!("people/{id}"))
+            .unwrap_or_default();
+        Credit {
+            label: "TVmaze".into(),
+            url: format!("https://www.tvmaze.com/{page}"),
+        }
+    })
 }
 
 fn links(ids: &BTreeMap<String, String>, homepage: Option<&str>) -> Vec<External> {
@@ -696,6 +734,10 @@ async fn person(
         state,
         language,
         name: row.name,
+        photo_credit: row
+            .photo
+            .as_deref()
+            .and_then(|source| credit(source, details.tvmaze.as_deref())),
         photo: row.photo.and_then(|source| person_portrait(id, &source)),
         photos,
         born: date(&details.born),
@@ -886,4 +928,24 @@ async fn poster(
         .poster
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
     remote_poster(tmdb_id, &source, query, &headers).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_photo_of_tvmaze_names_its_source() {
+        let url = |source, id| credit(source, id).map(|c| c.url);
+        let photo = "https://static.tvmaze.com/uploads/images/original_untouched/1/2.jpg";
+        let person = "https://www.tvmaze.com/people/12";
+        assert_eq!(url(photo, Some("12")).as_deref(), Some(person));
+        for id in [None, Some(""), Some("1/../x")] {
+            assert_eq!(url(photo, id).as_deref(), Some("https://www.tvmaze.com/"));
+        }
+        assert_eq!(
+            url("https://image.tmdb.org/t/p/w342/a.jpg", Some("12")),
+            None
+        );
+    }
 }

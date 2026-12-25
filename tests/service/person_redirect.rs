@@ -200,12 +200,19 @@ async fn two_people_who_are_one_are_joined() {
         format!("provider:person:{last}")
     );
 
+    sql(
+        &db,
+        "UPDATE people SET photo='https://static.tvmaze.com/uploads/images/1.jpg' WHERE name='kept'",
+    )
+    .await;
     // A page that still has the old ID shows the kept person and their titles.
     let running = service.start("serve").await;
     let api = Api::login(&service, &running, &reader).await;
     for person in [gone, kept] {
         let page = api.get(&format!("/v1/people/{person}")).await;
         assert_eq!(page["name"], "kept");
+        assert!(page["photo"].is_string());
+        assert_eq!(page["photo_credit"]["label"], "TVmaze");
         let titles = api
             .request(
                 Method::GET,

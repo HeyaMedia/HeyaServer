@@ -427,6 +427,7 @@ The account must have access to a title that credits the person. Otherwise the a
 | `language` | The language of the biography and titles |
 | `name`, `photo`, `department` | The name, portrait and main line of work |
 | `biography`, `born`, `died`, `birthplace` | Facts from Heya Metadata. Each can be null |
+| `photo_credit` | `label` and `url` of the source to name beside `photo`, as a link. Null when none is asked for |
 | `photos` | Paths of every photo of the person, at most 40. `photo` stays the main one |
 | `also_known_as` | Other names |
 | `links` | `kind`, `label` and `url` for IMDb, TMDB, Wikidata and the person's website |
