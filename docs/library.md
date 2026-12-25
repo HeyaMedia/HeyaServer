@@ -295,6 +295,16 @@ The album must have a tag for its record, or at least half of its songs on the l
 A new song without a store ID or ISRC is compared before its lookup.
 A song or album that gets no answer waits a minute, then longer each time, up to an hour.
 
+#### An album known by its songs
+
+The title and year do not settle every album without tagged IDs. Heya then searches under readings of its title.
+The record must be by your artist, and its songs must agree by title and length.
+All songs must agree. Two thirds are enough for eight songs or more, if no other record holds half of them.
+Heya also checks a record that the lookup offered under an alias.
+
+A reading can leave out the source mark of a rip, notes in brackets, or a catalog number.
+`ABC123 Artist - Title` reads as `Title` only when `Artist` is the album artist.
+
 #### Names and release folders
 
 A track artist such as `Name Sound System (N.S. System)`, on an album by `Name Sound System`, is the album artist. The initials must spell the name.

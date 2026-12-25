@@ -463,12 +463,12 @@ pub(super) fn bare_song(title: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// Readings of an album title, each of which its songs still have to prove: as
-/// it is, without the source tag of a rip, without an "ASOT123 Artist - "
-/// prefix and without notes in brackets.
-pub(super) fn album_readings(title: &str) -> Vec<&str> {
+/// it is, without the source tag of a rip, without a catalog number and the
+/// album's artist in front, and without notes in brackets.
+pub(super) fn album_readings<'a>(title: &'a str, artist: &str) -> Vec<&'a str> {
     let mut readings = vec![title];
     readings.extend(untagged(title));
-    readings.extend(after_episode(title));
+    readings.extend(after_number(title, artist));
     let mut base = readings[readings.len() - 1];
     while let Some(bare) = unbracketed(base) {
         readings.push(bare);
@@ -482,18 +482,22 @@ pub(super) fn album_readings(title: &str) -> Vec<&str> {
     readings
 }
 
-/// "ASOT123 Artist - Title" reads "Title".
-fn after_episode(title: &str) -> Option<&str> {
-    let (label, rest) = title.trim().split_at_checked(4)?;
-    if !label.eq_ignore_ascii_case("asot") {
+/// "ABC123 Artist - Title" reads "Title" when Artist is the album's artist.
+/// Labels sell releases under their catalog number.
+fn after_number<'a>(title: &'a str, artist: &str) -> Option<&'a str> {
+    let title = title.trim();
+    let rest = title.trim_start_matches(char::is_alphabetic);
+    if rest.len() == title.len() {
         return None;
     }
-    let rest = rest.trim_start();
+    // "ABC123" and "ABC 123" are one number.
+    let rest = rest.strip_prefix(' ').unwrap_or(rest);
     let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
     if tail.len() == rest.len() || !tail.starts_with(' ') {
         return None;
     }
-    tail.split_once(" - ").map(|(_, title)| title.trim())
+    let (credit, name) = tail.trim_start().split_once(" - ")?;
+    leads(artist, credit).then(|| name.trim())
 }
 
 fn unbracketed(title: &str) -> Option<&str> {
@@ -801,7 +805,26 @@ pub(super) async fn load_with(
 
 #[cfg(test)]
 mod tests {
-    use super::isrc;
+    use super::{after_number, isrc};
+
+    #[test]
+    fn a_catalog_number_is_read_over_only_before_the_albums_artist() {
+        for title in ["XY007 Ann Example - Night", "XY 007 Ann Example - Night"] {
+            assert_eq!(after_number(title, "Ann Example"), Some("Night"));
+        }
+        assert_eq!(
+            after_number("XY7 Ann Example & Bo - Night", "Ann Example"),
+            Some("Night")
+        );
+        for title in [
+            "XY007 Somebody Else - Night",
+            "XY007 Ann Example Night",
+            "Ann Example - Night",
+            "007 Ann Example - Night",
+        ] {
+            assert_eq!(after_number(title, "Ann Example"), None, "{title}");
+        }
+    }
 
     #[test]
     fn a_recording_code_has_a_country_an_owner_and_seven_digits() {

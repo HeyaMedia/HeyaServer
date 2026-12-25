@@ -523,7 +523,8 @@ pub(super) async fn album_by_tracks(
     };
     // Whether it comes from a store and still has to name its artist.
     let mut alike = std::collections::BTreeMap::new();
-    for reading in super::evidence::album_readings(title) {
+    let readings = super::evidence::album_readings(title, artist);
+    for &reading in &readings {
         let found = client
             .search(&Search {
                 // "Vol.10" is one word to the search.
@@ -548,6 +549,36 @@ pub(super) async fn album_by_tracks(
                 })
                 .filter_map(|hit| Some((hit.id?, (store(hit), hit.artist.is_none())))),
         );
+    }
+    // The lookup also offers records that it knows by an alias. A hit carries
+    // the main title only, so the aliases come from the record.
+    for hit in candidates {
+        let Some(album) = hit.id.filter(|album| !alike.contains_key(album)) else {
+            continue;
+        };
+        if !(hit.kind == wanted.kind || store(hit))
+            || !hit
+                .artist
+                .as_deref()
+                .map_or(store(hit), |credit| super::evidence::leads(artist, credit))
+        {
+            continue;
+        }
+        let record = match client
+            .record(album, wanted.language.as_deref(), None)
+            .await?
+        {
+            Read::Found { value, .. } => value.record,
+            Read::Pending(_) => return Ok(ByTracks::Waiting),
+            _ => continue,
+        };
+        if record.aliases.iter().any(|alias| {
+            readings
+                .iter()
+                .any(|reading| super::evidence::same_name(&wanted.kind, alias, reading))
+        }) {
+            alike.insert(album, (store(hit), hit.artist.is_none()));
+        }
     }
     if alike.len() > ALIKE {
         return Ok(ByTracks::None);
