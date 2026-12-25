@@ -158,19 +158,18 @@ impl MusicAlbumShelf {
     }
 
     /// The subject shelves, whole. `None` for the other shelves and for a
-    /// subject without enough albums. `wait` lets a slow read finish first.
+    /// subject without enough albums.
     async fn pick(
         self,
         pool: &PgPool,
         user: Uuid,
         libs: &[Uuid],
-        wait: bool,
     ) -> sqlx::Result<Option<picks::Pick>> {
         match self {
             Self::MostPlayed => picks::most_played(pool, user, libs).await,
             Self::MoreBy => picks::more_by(pool, user, libs).await,
             Self::MoreInGenre => picks::more_in_genre(pool, user, libs).await,
-            Self::MoreFromLabel => picks::more_from_label(pool, user, libs, wait).await,
+            Self::MoreFromLabel => picks::more_from_label(pool, user, libs).await,
             _ => Ok(None),
         }
     }
@@ -187,7 +186,7 @@ impl MusicAlbumShelf {
     ) -> sqlx::Result<Option<(Cow<'static, str>, Vec<Uuid>, i64)>> {
         let (title, ids, total) = match self {
             Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => {
-                let Some(mut pick) = self.pick(pool, user, libs, false).await? else {
+                let Some(mut pick) = self.pick(pool, user, libs).await? else {
                     return Ok(None);
                 };
                 let shunned = crate::http::sonic::taste::shunned(pool, user).await?;
@@ -252,7 +251,7 @@ impl MusicAlbumShelf {
         let mut ids: Vec<Uuid> = match self {
             Self::LatestReleases | Self::RecentlyAdded => Vec::new(),
             Self::MostPlayed | Self::MoreBy | Self::MoreInGenre | Self::MoreFromLabel => self
-                .pick(pool, user, libs, true)
+                .pick(pool, user, libs)
                 .await?
                 .map(|pick| pick.ids)
                 .unwrap_or_default(),
@@ -736,6 +735,80 @@ mod top_genre_tests {
         assert_eq!(all, Some(("Rock".to_owned(), 3)));
         let without = top_genre(&pool, &libs, &[copy]).await?;
         assert_eq!(without, Some(("Rock".to_owned(), 2)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod album_labels_tests {
+    use super::*;
+
+    async fn labels(pool: &PgPool) -> anyhow::Result<Vec<String>> {
+        sqlx::query("SELECT album_labels_fold()")
+            .execute(pool)
+            .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT e.title||':'||l.label||CASE WHEN l.main THEN '*' ELSE '' END
+             FROM album_labels l JOIN entities e ON e.id=l.album_id ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await?)
+    }
+
+    async fn run(pool: &PgPool, sql: &'static str) -> anyhow::Result<()> {
+        sqlx::raw_sql(sql).execute(pool).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn kept_album_labels_follow_files_and_songs() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("album_labels_test").await;
+        crate::db::migrate(&pool).await?;
+        run(&pool, "INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','music');
+             INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+               SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
+                 ('artist','artist',NULL),('a','album','artist'),('b','album','artist'),
+                 ('1','track','a'),('2','track','a')) AS s(k,kind,parent);
+             INSERT INTO library_paths(id,library_id,path) VALUES (md5('p')::uuid,md5('l')::uuid,'/m');
+             INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,class,
+                 content_stamp,status)
+               SELECT md5('f'||n)::uuid,md5('l')::uuid,md5('p')::uuid,n,1,now(),'primary','s','ok'
+               FROM unnest(ARRAY['1','2']) n;
+             INSERT INTO library_files_details(file_id,key,ordinal,value) VALUES
+               (md5('f1')::uuid,'probe_music_tag_label',0,' Blue '),
+               (md5('f2')::uuid,'probe_music_tag_publisher',0,'Red');
+             INSERT INTO entity_files(entity_id,file_id)
+               SELECT md5(n)::uuid,md5('f'||n)::uuid FROM unnest(ARRAY['1','2']) n;").await?;
+        assert_eq!(labels(&pool).await?, ["a:blue*", "a:red"]);
+        run(
+            &pool,
+            "UPDATE entities SET parent_id=md5('b')::uuid WHERE id=md5('1')::uuid",
+        )
+        .await?;
+        assert_eq!(labels(&pool).await?, ["a:red*", "b:blue*"]);
+        run(
+            &pool,
+            "UPDATE library_files_details SET value='Green' WHERE file_id=md5('f1')::uuid",
+        )
+        .await?;
+        assert_eq!(labels(&pool).await?, ["a:red*", "b:green*"]);
+        run(
+            &pool,
+            "UPDATE entities SET available=false WHERE id=md5('2')::uuid",
+        )
+        .await?;
+        assert_eq!(labels(&pool).await?, ["b:green*"]);
+        run(
+            &pool,
+            "UPDATE entities SET available=true WHERE id=md5('2')::uuid",
+        )
+        .await?;
+        run(&pool, "DELETE FROM library_files WHERE id=md5('f1')::uuid").await?;
+        assert_eq!(labels(&pool).await?, ["a:red*"]);
+        run(&pool, "DELETE FROM entities WHERE id=md5('2')::uuid").await?;
+        assert!(labels(&pool).await?.is_empty());
         Ok(())
     }
 }

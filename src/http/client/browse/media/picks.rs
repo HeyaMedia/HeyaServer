@@ -3,17 +3,11 @@
 use super::*;
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
-    sync::{LazyLock, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// The most albums one of these shelves holds.
 const MOST: i64 = 100;
-/// How long the Music page waits for the label shelf of the day.
-const PATIENCE: Duration = Duration::from_millis(150);
-
 #[derive(Clone)]
 pub(in super::super) struct Pick {
     pub title: Cow<'static, str>,
@@ -192,123 +186,49 @@ pub(super) async fn more_in_genre(
     Ok(None)
 }
 
-type Key = (Uuid, u64);
-/// The label shelf of each account and set of libraries, with its day.
-static LABELS: LazyLock<Mutex<HashMap<Key, (u64, Option<Pick>)>>> = LazyLock::new(Default::default);
-static READING: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Default::default);
-
-/// Labels live in file tags, which no index finds by value. The day's shelf is
-/// therefore read once and kept. Without `wait` a slow first read finishes in
-/// the background and the shelf appears on a later visit.
+/// One label of the account's most played albums that has enough albums. An
+/// album belongs to a label that one of its files names.
 pub(super) async fn more_from_label(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
-    wait: bool,
 ) -> sqlx::Result<Option<Pick>> {
-    let mut hasher = DefaultHasher::new();
-    let mut sorted = libs.to_vec();
-    sorted.sort_unstable();
-    sorted.hash(&mut hasher);
-    let key = (user, hasher.finish());
-    let day = today();
-    if let Some((read, pick)) = LABELS.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
-        && *read == day
-    {
-        return Ok(pick.clone());
-    }
-    if !wait
-        && !READING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key)
-    {
-        return Ok(None);
-    }
-    let pool = pool.clone();
-    let libs = sorted;
-    let task = tokio::spawn(async move {
-        let pick = label(&pool, user, &libs, day).await;
-        if let Ok(pick) = &pick {
-            LABELS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, (day, pick.clone()));
-        }
-        READING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-        pick
-    });
-    if wait {
-        return task.await.unwrap_or(Ok(None));
-    }
-    match tokio::time::timeout(PATIENCE, task).await {
-        Ok(pick) => pick.unwrap_or(Ok(None)),
-        Err(_) => Ok(None),
-    }
-}
-
-/// One label of the account's most played albums that has enough albums. An
-/// album belongs to a label that one of its files names.
-async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Result<Option<Pick>> {
     fold_plays(pool, user).await?;
+    sqlx::query("SELECT album_labels_fold()")
+        .execute(pool)
+        .await?;
     let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
-        // Only the labels the account played, not the label of every album. The
-        // tags are read from the index `library_files_labels`, whose three
-        // conditions the query repeats.
-        "WITH played AS MATERIALIZED (
-            SELECT h.album_id AS id,h.taste AS n FROM account_album_plays h
-            WHERE h.account_id=$1 AND h.plays>0
-         ), wanted AS MATERIALIZED (
-            SELECT tag.label,sum(played.n) AS n FROM played
-            JOIN entities album ON album.id=played.id AND album.library_id=ANY($2)
-            CROSS JOIN LATERAL (
-                SELECT lower(btrim(d.value)) AS label FROM entities t
-                JOIN entity_files s ON s.entity_id=t.id
-                JOIN library_files_details d ON d.file_id=s.file_id AND d.ordinal=0
-                    AND d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
-                    AND octet_length(d.value)<=1000
-                WHERE t.parent_id=album.id AND t.kind='track' AND t.available
-                ORDER BY d.key,t.id LIMIT 1
-            ) tag
-            WHERE tag.label NOT IN ('','[no label]')
-            GROUP BY tag.label ORDER BY n DESC,tag.label LIMIT 40
-         ), sized AS MATERIALIZED (
-            -- Whether a label has enough albums shows in its first files. The
-            -- albums themselves are read for the one that is picked. The labels
-            -- come in order, so the test ends with the tenth that passes.
+        "WITH wanted AS (
+            SELECT l.label,sum(h.taste) AS n FROM account_album_plays h
+            JOIN entities album ON album.id=h.album_id AND album.library_id=ANY($2)
+            JOIN album_labels l ON l.album_id=h.album_id AND l.main
+            WHERE h.account_id=$1 AND h.plays>0 AND l.label<>'[no label]'
+            GROUP BY l.label ORDER BY n DESC,l.label LIMIT 40
+         ), sized AS (
+            -- The labels come in order, so the test ends with the tenth that
+            -- passes.
             SELECT wanted.n,wanted.label FROM wanted
-            WHERE (SELECT count(DISTINCT head.album) FROM (
-                SELECT t.parent_id AS album FROM library_files_details d
-                JOIN entity_files s ON s.file_id=d.file_id
-                JOIN entities t ON t.id=s.entity_id AND t.kind='track' AND t.available
-                    AND t.library_id=ANY($2)
-                WHERE d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
-                    AND d.ordinal=0 AND octet_length(d.value)<=1000
-                    AND lower(btrim(d.value))=wanted.label LIMIT 1000) head)>=$4
-            LIMIT 10
-         ), picked AS MATERIALIZED (
+            WHERE (SELECT count(*) FROM (
+                SELECT FROM album_labels l
+                JOIN entities album ON album.id=l.album_id AND album.available
+                    AND album.library_id=ANY($2)
+                WHERE l.label=wanted.label LIMIT $4) enough)>=$4
+            ORDER BY wanted.n DESC,wanted.label LIMIT 10
+         ), picked AS (
             SELECT label FROM sized
             ORDER BY hashtextextended(label,$3) LIMIT 1
          ) SELECT min(own.name),(array_agg(own.id ORDER BY own.year DESC NULLS LAST,own.id))[1:$5]
          FROM (
-            SELECT album.id,album.year,min(btrim(d.value)) AS name FROM picked
-            JOIN library_files_details d ON lower(btrim(d.value))=picked.label
-                AND d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
-                AND d.ordinal=0 AND octet_length(d.value)<=1000
-            JOIN entity_files s ON s.file_id=d.file_id
-            JOIN entities t ON t.id=s.entity_id AND t.kind='track' AND t.available
-            JOIN entities album ON album.id=t.parent_id AND album.kind='album'
+            SELECT album.id,album.year,l.name FROM picked
+            JOIN album_labels l ON l.label=picked.label
+            JOIN entities album ON album.id=l.album_id AND album.kind='album'
                 AND album.available AND album.library_id=ANY($2)
             JOIN entities artist ON artist.id=album.parent_id AND artist.available
-            GROUP BY album.id,album.year
          ) own HAVING count(*)>=$4",
     )
     .bind(user)
     .bind(libs)
-    .bind(day as i64)
+    .bind(today() as i64)
     .bind(HISTORY_MIN)
     .bind(MOST)
     .fetch_optional(pool)

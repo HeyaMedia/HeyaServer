@@ -149,6 +149,17 @@ async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
             sqlx::query("DELETE FROM metadata_undo WHERE accepted_at < now() - interval '30 days'")
                 .execute(pool)
                 .await?;
+            // Marks of changed albums are summed by the next read of a shelf.
+            // With no reader they would grow with every scan.
+            sqlx::query("SELECT album_labels_fold()")
+                .execute(pool)
+                .await?;
+            sqlx::query(
+                "SELECT album_plays_fold(account_id)
+                 FROM (SELECT DISTINCT account_id FROM album_plays_due) marked",
+            )
+            .execute(pool)
+            .await?;
             sqlx::query("DELETE FROM playback_sessions WHERE expires_at <= now()")
                 .execute(pool)
                 .await?;
