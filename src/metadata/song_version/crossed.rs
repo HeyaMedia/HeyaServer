@@ -373,23 +373,30 @@ async fn shared(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
         .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))
 }
 
+/// Shared recordings to look through, each with the state of its songs.
+pub(crate) type Open = checks::Due<(Uuid, String)>;
+
 /// Move the songs to their own version, each shared recording once until it
 /// changes. False when some are left for the next run.
 pub(crate) async fn pass(
     pool: &PgPool,
     client: &Client,
     cache: &mut hierarchy::EditionCache,
+    open: &mut Open,
     until: Instant,
 ) -> Result<bool> {
-    let checked = checks::load(pool, JOB).await?;
-    for (recording, songs) in shared(pool).await? {
-        let seen = checks::stamp(&songs).to_string();
-        if checked.get(&recording).is_some_and(|(old, _)| *old == seen) {
-            continue;
-        }
-        if Instant::now() > until {
-            return Ok(false);
-        }
+    if open.stale() {
+        let checked = checks::load(pool, JOB).await?;
+        open.fill(shared(pool).await?.into_iter().filter_map(|(id, songs)| {
+            let seen = checks::stamp(&songs).to_string();
+            (checked.get(&id).is_none_or(|(old, _)| *old != seen)).then_some((id, seen))
+        }));
+    }
+    while Instant::now() <= until {
+        crate::http::give_way().await;
+        let Some((recording, seen)) = open.left.pop_front() else {
+            break;
+        };
         let apart = match found(pool, client, recording).await {
             Ok(apart) => apart,
             Err(error) if work::away(&error) => return Err(error),
@@ -437,7 +444,7 @@ pub(crate) async fn pass(
         }
         checks::save(pool, JOB, &[(recording, seen)], AGE).await?;
     }
-    Ok(true)
+    Ok(open.left.is_empty())
 }
 
 #[cfg(test)]

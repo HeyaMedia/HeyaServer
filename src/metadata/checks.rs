@@ -4,11 +4,42 @@
 
 use sqlx::PgPool;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+/// The items of a pass that are still to do. The statement that finds them
+/// reads a whole library, so it does not run again at every round.
+pub(crate) struct Due<T> {
+    pub left: VecDeque<T>,
+    read: Option<Instant>,
+}
+
+/// How long after reading them the items are read again.
+const REREAD: Duration = Duration::from_secs(600);
+
+impl<T> Default for Due<T> {
+    fn default() -> Self {
+        Self {
+            left: VecDeque::new(),
+            read: None,
+        }
+    }
+}
+
+impl<T> Due<T> {
+    /// Whether all are done and it is time to look for new ones.
+    pub fn stale(&self) -> bool {
+        self.left.is_empty() && self.read.is_none_or(|at| at.elapsed() >= REREAD)
+    }
+
+    pub fn fill(&mut self, items: impl IntoIterator<Item = T>) {
+        self.left = items.into_iter().collect();
+        self.read = Some(Instant::now());
+    }
+}
 
 /// Changes when the facts that a check reads change.
 pub(super) fn stamp(facts: impl Hash) -> u64 {

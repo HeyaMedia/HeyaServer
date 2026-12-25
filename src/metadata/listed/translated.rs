@@ -274,42 +274,64 @@ const MOVABLE: &str = "EXISTS (SELECT FROM entities s
        AND (m.match_state IN ('needs_review','no_match')
            OR m.match_state='ready' AND substr(m.provider_entity_key::text,15,1)='7'))";
 
+/// An album to look through: its ID, document, tagged release, the state of
+/// its songs, which is what the check remembers.
+pub(super) type Open = checks::Due<(Uuid, String, Option<String>, String)>;
+
+/// The letters that `foreign` counts, for the database.
+const FOREIGN: &str = r"'[\u0370-\u1dff\u3040-\u9fff\uac00-\ud7af]'";
+
 /// Look through the matched albums, each once until it changes. False when
 /// some are left for the next run.
 pub(super) async fn pass(
     pool: &PgPool,
     client: &Client,
     cache: &mut hierarchy::EditionCache,
+    open: &mut Open,
     until: Instant,
 ) -> Result<bool> {
-    let checked = checks::load(pool, JOB).await?;
-    let sql = format!(
-        "SELECT t.id,am.document_key,
-                (SELECT d.value FROM entities_details d
-                     WHERE d.entity_id=t.id AND d.key='musicbrainz_release' AND d.ordinal<$1
-                     ORDER BY d.ordinal LIMIT 1),
-                (SELECT coalesce(string_agg(m.xmin::text,',' ORDER BY s.id),'')
-                     FROM entities s JOIN entity_metadata m ON m.entity_id=s.id
-                     WHERE s.parent_id=t.id)
-         FROM {ACTIVE_LIBRARIES}
-         JOIN entities t ON t.library_id=l.id AND t.kind='album' AND t.available
-         JOIN entity_metadata am ON am.entity_id=t.id AND am.match_state='ready'
-           AND am.document_key IS NOT NULL
-         WHERE l.kind='music' AND {MOVABLE} ORDER BY t.id"
-    );
-    let albums: Vec<(Uuid, String, Option<String>, Option<String>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(PROVIDER_ORDINAL)
-            .fetch_all(pool)
-            .await?;
-    for (album, document, release, songs) in albums {
-        let seen = checks::stamp((&document, &release, &songs)).to_string();
-        if checked.get(&album).is_some_and(|(old, _)| *old == seen) {
-            continue;
-        }
-        if Instant::now() > until {
-            return Ok(false);
-        }
+    if open.stale() {
+        let checked = checks::load(pool, JOB).await?;
+        // Albums that show another script here come first. The others can
+        // hold one in their list alone, so none is left out.
+        let sql = format!(
+            "SELECT t.id,am.document_key,
+                    (SELECT d.value FROM entities_details d
+                         WHERE d.entity_id=t.id AND d.key='musicbrainz_release' AND d.ordinal<$1
+                         ORDER BY d.ordinal LIMIT 1),
+                    (SELECT coalesce(string_agg(m.xmin::text,',' ORDER BY s.id),'')
+                         FROM entities s JOIN entity_metadata m ON m.entity_id=s.id
+                         WHERE s.parent_id=t.id)
+             FROM {ACTIVE_LIBRARIES}
+             JOIN entities t ON t.library_id=l.id AND t.kind='album' AND t.available
+             JOIN entity_metadata am ON am.entity_id=t.id AND am.match_state='ready'
+               AND am.document_key IS NOT NULL
+             WHERE l.kind='music' AND {MOVABLE}
+             ORDER BY (t.title ~ {FOREIGN}
+                 OR EXISTS (SELECT FROM entities s WHERE s.parent_id=t.id AND s.title ~ {FOREIGN})
+                 OR EXISTS (SELECT FROM music_albums ma JOIN entities a ON a.id=ma.primary_artist_id
+                     WHERE ma.id=t.id AND a.title ~ {FOREIGN})) DESC,t.id"
+        );
+        let albums: Vec<(Uuid, String, Option<String>, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(PROVIDER_ORDINAL)
+                .fetch_all(pool)
+                .await?;
+        open.fill(
+            albums
+                .into_iter()
+                .filter_map(|(album, document, release, songs)| {
+                    let seen = checks::stamp((&document, &release, &songs)).to_string();
+                    (checked.get(&album).is_none_or(|(old, _)| *old != seen))
+                        .then_some((album, document, release, seen))
+                }),
+        );
+    }
+    while Instant::now() <= until {
+        crate::http::give_way().await;
+        let Some((album, document, release, seen)) = open.left.pop_front() else {
+            break;
+        };
         match found(pool, client, album, &document, release.as_deref()).await {
             Ok(moves) => {
                 for (song, id) in moves {
@@ -321,7 +343,7 @@ pub(super) async fn pass(
             Err(error) => tracing::debug!(%error, %album, "could not compare titles"),
         }
     }
-    Ok(true)
+    Ok(open.left.is_empty())
 }
 
 #[cfg(test)]

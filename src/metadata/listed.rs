@@ -54,6 +54,9 @@ const SOON: Duration = Duration::from_secs(5);
 const LONGEST: Duration = Duration::from_secs(3_600);
 /// What one run may spend, so that the service has room for matching.
 const BUDGET: Duration = Duration::from_secs(10);
+/// What one run may spend on titles in another script, which looks through
+/// every album with a song that could move.
+const TITLES: Duration = Duration::from_secs(30);
 /// Albums compared side by side.
 const ALBUMS: usize = 16;
 fn plain(text: &str) -> String {
@@ -744,6 +747,9 @@ struct Pass {
     /// that led there. Others get their turn meanwhile.
     later: HashMap<Uuid, (Instant, Duration)>,
     cache: hierarchy::EditionCache,
+    /// The albums and shared recordings that the two other passes still do.
+    titles: translated::Open,
+    shared: super::song_version::crossed::Open,
 }
 
 impl Pass {
@@ -1187,11 +1193,23 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
     loop {
         let found: Result<bool> = async {
             let done = pass(pool, client, &mut state).await?;
-            let until = Instant::now() + BUDGET;
-            let cache = &state.cache;
-            let titled = translated::pass(pool, client, &mut cache.fork(), until).await?;
-            let moved =
-                super::song_version::crossed::pass(pool, client, &mut cache.fork(), until).await?;
+            // Each has its own time, the short list first.
+            let moved = super::song_version::crossed::pass(
+                pool,
+                client,
+                &mut state.cache.fork(),
+                &mut state.shared,
+                Instant::now() + BUDGET,
+            )
+            .await?;
+            let titled = translated::pass(
+                pool,
+                client,
+                &mut state.cache.fork(),
+                &mut state.titles,
+                Instant::now() + TITLES,
+            )
+            .await?;
             Ok(done && titled && moved)
         }
         .await;
