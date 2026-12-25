@@ -1019,7 +1019,7 @@ async fn settle(
         BY_LIST
     };
     let mut tx = pool.begin().await?;
-    crate::http::remember_undo(&mut tx, batch, None, song.id, id)
+    crate::http::remember_rule(&mut tx, batch, song.id, id)
         .await
         .map_err(|_| anyhow::anyhow!("could not keep the old match"))?;
     tx.commit().await?;

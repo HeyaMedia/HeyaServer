@@ -62,19 +62,9 @@ pub(super) fn crossed(
 /// One song that the rule takes off its recording.
 pub(super) struct Apart {
     pub song: Uuid,
-    pub title: String,
-    pub duration_ms: i64,
-    pub old: Uuid,
-    pub old_name: String,
-    pub old_ms: Option<i64>,
     /// The recording of the artist that has the file's title, version and
     /// length, when there is one such take.
-    pub new: Option<(Uuid, String, i64)>,
-}
-
-fn name(title: &str, note: &str, ms: Option<i64>) -> String {
-    let seconds = ms.map_or_else(|| "?".to_owned(), |ms| (ms / 1000).to_string());
-    format!("{title} [{note}] {seconds} s")
+    pub new: Option<Uuid>,
 }
 
 /// Whether the matched album's own list holds the recording at the song's own
@@ -302,14 +292,13 @@ pub(super) async fn found(pool: &PgPool, client: &Client, recording: Uuid) -> Re
                 .or_else(|| take.first())
                 .map(|one| {
                     let note = one.disambiguation.as_deref().unwrap_or_default();
-                    let ms = one.length_ms.unwrap_or_default();
-                    (one.id, name(&one.title, note, Some(ms)), ms)
+                    (one.id, format!("{} [{note}]", one.title))
                 }),
             _ => None,
         };
         // On a concert's album, length alone gives no studio recording.
         let new = match new {
-            Some((id, name, ms))
+            Some((id, name))
                 if live_album(&album_title, &release_type, &beside)
                     && !words(&name).contains(&Word::Live)
                     && !two_takes(&every_list(pool, client, album).await?, &title)
@@ -321,12 +310,7 @@ pub(super) async fn found(pool: &PgPool, client: &Client, recording: Uuid) -> Re
         };
         apart.push(Apart {
             song,
-            title,
-            duration_ms,
-            old: recording,
-            old_name: name(&value.record.title, &note, held_ms),
-            old_ms: held_ms,
-            new,
+            new: new.map(|(id, _)| id),
         });
     }
     Ok(apart)
@@ -425,7 +409,7 @@ pub(crate) async fn pass(
             }
         };
         for one in apart {
-            let Some((new, ..)) = one.new else {
+            let Some(new) = one.new else {
                 sqlx::query(
                     "INSERT INTO entities_details(entity_id,key,ordinal,value)
                      VALUES($1,'match_note',0,'version_differs') ON CONFLICT DO NOTHING",
@@ -443,23 +427,26 @@ pub(crate) async fn pass(
                 continue;
             };
             let mut tx = pool.begin().await?;
-            crate::http::remember_undo(&mut tx, BATCH, None, one.song, new)
+            crate::http::remember_rule(&mut tx, BATCH, one.song, new)
                 .await
                 .map_err(|_| anyhow::anyhow!("could not keep the old match"))?;
             tx.commit().await?;
             // The tag named the other version, so it is no claim.
             wanted.ids.clear();
             snapshots::initial(pool, client, &job, new, &wanted, cache).await?;
-            sqlx::query(
+            let moved = sqlx::query(
                 "UPDATE entity_metadata SET review_choice_key=$2
                  WHERE entity_id=$1 AND provider_entity_key=$3",
             )
             .bind(one.song)
-            .bind(format!("select:{new}"))
+            .bind(format!("rule:{new}"))
             .bind(new)
             .execute(pool)
             .await?;
-            tracing::info!(song=%one.song, recording=%new, "moved a song to the version of its file");
+            // A record that the service no longer has is not published.
+            if moved.rows_affected() > 0 {
+                tracing::info!(song=%one.song, recording=%new, "moved a song to the version of its file");
+            }
         }
         checks::save(pool, JOB, &[(first, seen)], AGE).await?;
     }

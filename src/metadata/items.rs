@@ -537,6 +537,8 @@ fn candidate<'a>(result: &'a LookupResult, id: Uuid, kind: &str) -> Option<&'a H
 
 fn choice(job: &Job) -> Option<(&str, Uuid)> {
     let (mode, key) = job.review_choice_key.as_deref()?.split_once(':')?;
+    // A matching rule's choice is looked up like a person's.
+    let mode = if mode == "rule" { "select" } else { mode };
     Some((mode, Uuid::parse_str(key).ok()?))
 }
 

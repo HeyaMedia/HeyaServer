@@ -373,6 +373,46 @@ async fn accepted_matches_are_taken_back() {
     let report = take_back(batch).await;
     assert_eq!(report["kept"][0]["reason"], "edited_since", "{report}");
 
+    // A rule that chooses from an album's list leaves no key: the record says
+    // whether its choice still stands. A later edit by hand keeps the song.
+    let song = item(&db, library, "track", Some(album), "Placed").await;
+    for edited in [false, true] {
+        let batch = Uuid::now_v7();
+        sqlx::query("DELETE FROM entity_metadata WHERE entity_id=$1")
+            .bind(song)
+            .execute(&db)
+            .await
+            .unwrap();
+        state(&db, song, "ready", None).await;
+        sqlx::query(
+            "INSERT INTO metadata_undo(batch_id,root_id,entity_id,choice_key,had_row,no_year)
+             SELECT $1,$2,$2,'rule:'||provider_entity_key,false,false
+             FROM entity_metadata WHERE entity_id=$2",
+        )
+        .bind(batch)
+        .bind(song)
+        .execute(&db)
+        .await
+        .unwrap();
+        if edited {
+            sqlx::query(
+                "INSERT INTO audit_log(action,object_type,object_key)
+                 VALUES('metadata.title_edited','metadata',$1::text)",
+            )
+            .bind(song)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let report = take_back(batch).await;
+        if edited {
+            assert_eq!(report["kept"][0]["reason"], "edited_since", "{report}");
+            assert_eq!(row(&db, song).await.unwrap().0, "ready");
+        } else {
+            assert_eq!(report["restored"], json!([song]), "{report}");
+        }
+    }
+
     // A lookup that is under way does not write over the undo.
     sqlx::query(
         "UPDATE entity_metadata SET match_state='needs_review',review_choice_key=NULL

@@ -244,7 +244,7 @@ async fn bind(
         return Ok(());
     };
     let mut tx = pool.begin().await?;
-    crate::http::remember_undo(&mut tx, BATCH, None, song, id)
+    crate::http::remember_rule(&mut tx, BATCH, song, id)
         .await
         .map_err(|_| anyhow::anyhow!("could not keep the old match"))?;
     tx.commit().await?;
@@ -256,7 +256,7 @@ async fn bind(
          WHERE entity_id=$1 AND provider_entity_key=$3",
     )
     .bind(song)
-    .bind(format!("select:{id}"))
+    .bind(format!("rule:{id}"))
     .bind(id)
     .execute(pool)
     .await?;

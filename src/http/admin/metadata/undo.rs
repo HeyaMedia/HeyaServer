@@ -49,6 +49,27 @@ pub(crate) async fn remember(
     item: Uuid,
     choice: Uuid,
 ) -> Result<()> {
+    keep(conn, batch, account, item, format!("select:{choice}")).await
+}
+
+/// The same before a matching rule writes its choice. A rule's choice is kept
+/// apart from a person's: `rule:<id>`.
+pub(crate) async fn remember_rule(
+    conn: &mut PgConnection,
+    batch: Uuid,
+    item: Uuid,
+    choice: Uuid,
+) -> Result<()> {
+    keep(conn, batch, None, item, format!("rule:{choice}")).await
+}
+
+async fn keep(
+    conn: &mut PgConnection,
+    batch: Uuid,
+    account: Option<Uuid>,
+    item: Uuid,
+    choice: String,
+) -> Result<()> {
     sqlx::query(
         "WITH ids(id) AS (
              SELECT $3::uuid
@@ -89,7 +110,7 @@ pub(crate) async fn remember(
     .bind(batch)
     .bind(account)
     .bind(item)
-    .bind(format!("select:{choice}"))
+    .bind(choice)
     .execute(conn)
     .await?;
     Ok(())
@@ -237,9 +258,12 @@ pub(super) async fn take_back(
         .fetch_optional(&mut **tx)
         .await?;
     // A choice keeps its key until another choice, a rejection or a failed
-    // lookup takes it.
+    // lookup takes it. The rules that choose from an album's list leave none,
+    // so there the record says whether the choice still stands.
     let unchanged: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT m.review_choice_key IS NOT DISTINCT FROM u.choice_key
+        "SELECT (m.review_choice_key IS NOT DISTINCT FROM u.choice_key
+                    OR m.review_choice_key IS NULL
+                    AND m.provider_entity_key::text=split_part(u.choice_key,':',2))
                     AND coalesce(m.dismissed_fingerprint,'undone')='undone',
                 m.match_state='ready' OR m.document_key IS NOT NULL
          FROM metadata_undo u JOIN entity_metadata m ON m.entity_id=u.entity_id
