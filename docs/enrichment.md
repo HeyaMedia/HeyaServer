@@ -119,6 +119,8 @@ For anime, a season number never outranks the sidecar's TVDB episode ID. Heya do
 
 For example, the continuous episode 12 of *86 EIGHTY-SIX* becomes Season 2, Episode 1. Its scanner key still refers to the original file numbering. A rescan reuses that key.
 
+An episode ID that a file's own sidecar states beats a place counted by number, also where the number matched first. The file moves to the named episode, and a file that held it by number and states another ID gives it up. A match made by hand stays.
+
 A file that holds several episodes can carry only the first TVDB ID. Heya counts on from that ID only when the first number in the filename is its TVDB number and each following file number is the next episode of the same TVDB season.
 
 A season record follows the episodes bound under it. Heya releases an automatic season match when its episodes belong to other TVDB seasons and the record lists none of them. An unmatched season takes a record only when that record alone lists all its bound episodes and no other season holds it.

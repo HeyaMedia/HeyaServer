@@ -867,3 +867,137 @@ async fn an_item_whose_record_is_gone_is_looked_for_again() {
     .unwrap();
     assert!(waits);
 }
+
+/// A file matched by its number moves to the episode its sidecar states.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_stated_episode_id_beats_a_match_by_number() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut index = Catalogue::default();
+    let tv = index.root("tv", "Blue Harbor", json!({}));
+    // The TVDB places of a series are read only when TVDB knows it.
+    index.records.get_mut(&tv).unwrap()["record"]["ids"] = json!({"tvdb":"1"});
+    let season = index.edition("season", "Season 1", json!({"series_id":"100","number":1}));
+    index.link(tv, "season", season, json!({"position":1}));
+    let records: Vec<_> = ["Alpha", "Beta", "Gamma"]
+        .into_iter()
+        .zip(1..)
+        .map(|(title, number)| {
+            let id = index.edition(
+                "episode",
+                title,
+                json!({"series_id":"100","season":1,"episode":number}),
+            );
+            index.link(season, "episode", id, json!({"position":number}));
+            id
+        })
+        .collect();
+    // TVDB counts Beta first and Gamma second.
+    for (number, record, tvdb) in [(1, records[1], "12"), (2, records[2], "13")] {
+        index.link(
+            tv,
+            "placement",
+            record,
+            json!({"source":"tvdb",
+                "target":{"kind":"episode","scheme":"tvdb","value":tvdb},
+                "placements":[{"scheme":"tvdb","season":1,"episode":number.to_string()}]}),
+        );
+    }
+    let metadata = Metadata::start(index).await;
+    metadata.configure(&mut service, cache.path());
+    let folder = root.path().join("Blue Harbor/Season 01");
+    fs::create_dir_all(&folder).unwrap();
+    for number in 1..=3 {
+        File::create(folder.join(format!("Blue Harbor - S01E0{number}.mkv"))).unwrap();
+    }
+    service
+        .cli(&[
+            "library",
+            "add",
+            "shows",
+            "tv",
+            root.path().to_str().unwrap(),
+        ])
+        .await;
+    service
+        .cli(&["library", "configure", "shows", "--enrich", "true"])
+        .await;
+    scan(&service, "shows").await;
+    let held = async || {
+        sqlx::query_as::<_, (i32, String, Option<Uuid>)>(
+            "SELECT t.episode_number,e.display_title,m.provider_entity_key
+             FROM tv_episodes t JOIN entities e ON e.id=t.id
+             LEFT JOIN entity_metadata m ON m.entity_id=e.id ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    eventually("the files are matched by number", async || {
+        service.cli(&["metadata", "sync"]).await;
+        let rows = held().await;
+        (rows.iter().map(|row| row.2).collect::<Vec<_>>()
+            == records.iter().copied().map(Some).collect::<Vec<_>>())
+        .then_some(())
+    })
+    .await;
+
+    // The matches came from searches, which keep their keys when they are done.
+    sqlx::query("UPDATE entity_metadata SET lookup_request_key=uuidv7() WHERE match_state='ready'")
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // The sidecars arrive: the third states an episode that nothing knows.
+    for (number, title, tvdb) in [(1, "Beta", "12"), (2, "Gamma", "13"), (3, "Delta", "99")] {
+        fs::write(
+            folder.join(format!("Blue Harbor - S01E0{number}.nfo")),
+            format!(
+                "<episodedetails><title>{title}</title><season>1</season>\
+                 <episode>{number}</episode><uniqueid type=\"tvdb\">{tvdb}</uniqueid></episodedetails>"
+            ),
+        )
+        .unwrap();
+    }
+    scan(&service, "shows").await;
+    // Nothing probes these empty files, and only inspected ones count.
+    sqlx::query("UPDATE library_files SET inspection_pending=false,rescan_needed=false")
+        .execute(&db)
+        .await
+        .unwrap();
+    metadata.index.lock().unwrap().records.get_mut(&tv).unwrap()["revision"] = json!(2);
+    let expected = [
+        (1, "Beta".to_owned(), Some(records[1])),
+        (2, "Gamma".to_owned(), Some(records[2])),
+        (3, "Delta".to_owned(), None),
+    ];
+    let mut rows = Vec::new();
+    for _ in 0..40 {
+        sqlx::query("UPDATE entity_metadata SET next_retry_at=now() WHERE provider_entity_key=$1")
+            .bind(tv)
+            .execute(&db)
+            .await
+            .unwrap();
+        service.cli(&["metadata", "sync"]).await;
+        rows = held().await;
+        if rows == expected {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let files: Vec<(String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT f.path,f.class,f.status,f.last_error,
+                (SELECT string_agg(d.key||'='||d.value,' ') FROM library_files_details d
+                 WHERE d.file_id=f.id AND d.key LIKE 'nfo_%')
+         FROM library_files f ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(rows, expected, "{files:#?}");
+}

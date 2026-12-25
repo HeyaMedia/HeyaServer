@@ -1,7 +1,30 @@
 //! Cross-check TVDB's aired order independently of TMDb season numbering.
-use super::{Binding, Link, Result, Tx, Uuid};
-use std::collections::{BTreeMap, BTreeSet};
+use super::{Binding, Link, Result, Tx, Uuid, resolve::episode_title};
+use std::collections::BTreeMap;
 
+/// The files whose sidecar states a TVDB episode, and the matches by number
+/// that give way to them.
+#[derive(Default)]
+pub(super) struct Stated {
+    pub(super) bindings: Vec<Binding>,
+    /// Automatic matches to an episode that another file states, held by files
+    /// that state another one.
+    pub(super) released: Vec<Uuid>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Claim {
+    id: Uuid,
+    title: String,
+    shown: String,
+    tvdb: String,
+    target: Uuid,
+    current: Option<Uuid>,
+}
+
+/// An ID that a file states beats a place counted by number, also where the
+/// number matched first.
+///
 /// The episode claim and its placement must come from the same TVDB link.
 /// A TheXEM placement on a TMDb target is a crosswalk, not a TVDB ID.
 pub(super) async fn extend(
@@ -9,8 +32,7 @@ pub(super) async fn extend(
     series: Uuid,
     language: &str,
     links: &[Link],
-    bindings: &mut Vec<Binding>,
-) -> Result<()> {
+) -> Result<Stated> {
     let mut slots = BTreeMap::new();
     let mut positions = BTreeMap::new();
     for link in links {
@@ -53,14 +75,13 @@ pub(super) async fn extend(
                 .or_insert(Some(slot));
         }
     }
-    let reserved: BTreeSet<_> = bindings.iter().map(|b| b.entity_id).collect();
     let (mut seasons, mut numbers, mut keys, mut targets, mut anime) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (slot, identity) in slots {
         let Some((id, key, animated)) = identity else {
             continue;
         };
-        if positions[&id] != Some(slot) || reserved.contains(&id) {
+        if positions[&id] != Some(slot) {
             continue;
         }
         seasons.push(slot.0);
@@ -70,16 +91,16 @@ pub(super) async fn extend(
         anime.push(animated);
     }
     if targets.is_empty() {
-        return Ok(());
+        return Ok(Stated::default());
     }
     // Use the scanner's file association and typed NFO fields. Reject shared
-    // files, conflicting sidecars, alternate orders, and already occupied IDs.
-    let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+    // files, conflicting sidecars, alternate orders and matches made by hand.
+    let claims: Vec<Claim> = sqlx::query_as(
         "WITH slots AS MATERIALIZED (
             SELECT * FROM unnest($2::int[], $3::int[], $4::text[], $5::uuid[], $6::bool[])
               AS v(season,number,tvdb,target,anime)
          ), local AS MATERIALIZED (
-            SELECT e.id,e.title,e.library_id,v.* FROM entities p
+            SELECT e.id,e.title,e.display_title AS shown,e.library_id,m.provider_entity_key AS current,v.* FROM entities p
             JOIN tv_series root ON root.id=p.parent_id
             JOIN tv_seasons sn ON sn.id=p.id JOIN entities e ON e.parent_id=p.id AND e.available
             JOIN tv_episodes ep ON ep.id=e.id
@@ -90,15 +111,17 @@ pub(super) async fn extend(
               AND pm.season_order IS NULL AND pm.review_choice_key IS NULL AND pm.dismissed_fingerprint IS NULL
               AND pm.last_error IS DISTINCT FROM 'binding_conflict'
               AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-              AND m.lookup_request_key IS NULL AND m.refresh_request_key IS NULL AND m.season_order IS NULL
-              AND (m.entity_id IS NULL OR (m.match_state='no_match' AND m.provider_entity_key IS NULL AND m.last_error IS NULL)
-                OR (m.match_state='ready' AND (m.provider_entity_key=v.target OR (m.document_key IS NULL
-                    AND m.last_error IN ('identity_conflict','not_cached','queue_full')))))
-              AND NOT EXISTS (SELECT FROM entity_metadata used JOIN entities other ON other.id=used.entity_id
-                  WHERE used.provider_entity_key=v.target AND other.id<>e.id
-                    AND other.available AND other.library_id=e.library_id)
+              -- A finished search keeps its key; only a running one is left alone.
+              AND (m.lookup_request_key IS NULL OR m.match_state IN ('ready','no_match'))
+              AND m.refresh_request_key IS NULL AND m.season_order IS NULL
+              AND (m.entity_id IS NULL OR m.match_state='ready'
+                OR (m.match_state='no_match' AND m.provider_entity_key IS NULL AND m.last_error IS NULL))
+              -- A record that states the same ID is that episode already.
+              AND (m.provider_entity_key IS NULL OR m.provider_entity_key=v.target
+                OR NOT EXISTS (SELECT FROM entities_details own WHERE own.entity_id=e.id
+                    AND own.key='tvdb' AND own.ordinal>=10000 AND own.value=v.tvdb))
          ), evidence AS (
-            SELECT l.id,l.title,l.target FROM local l JOIN entity_files ef ON ef.entity_id=l.id
+            SELECT l.id,l.title,l.shown,l.tvdb,l.target,l.current FROM local l JOIN entity_files ef ON ef.entity_id=l.id
             JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND f.class='primary'
               AND NOT f.rescan_needed AND NOT f.inspection_pending
               AND (f.last_error IS NULL OR (l.anime
@@ -115,23 +138,65 @@ pub(super) async fn extend(
                  WHERE a.entity_id=l.id AND a.file_id<>f.id AND other.class='primary' AND other.status='ok')
               AND NOT EXISTS (SELECT FROM entities_details claim WHERE claim.entity_id=l.id
                  AND claim.key='tvdb' AND claim.ordinal<10000 AND claim.value<>l.tvdb)
-            GROUP BY l.id,l.title,l.target,l.tvdb,l.number,l.season,l.anime,n.id
+            GROUP BY l.id,l.title,l.shown,l.current,l.target,l.tvdb,l.number,l.season,l.anime,n.id
             HAVING count(*) FILTER (WHERE d.key<>'nfo_episode')=3 AND (l.anime OR count(*)=4) AND bool_and(d.value=CASE d.key WHEN 'nfo_tvdb' THEN l.tvdb
                 WHEN 'nfo_season' THEN l.season::text WHEN 'nfo_episode' THEN l.number::text
                 WHEN 'nfo_kind' THEN 'episodedetails' END)
-         ) SELECT id,title,target FROM (SELECT *,count(*) OVER (PARTITION BY target) AS uses FROM evidence) c
+         ) SELECT id,title,shown,tvdb,target,current
+           FROM (SELECT *,count(*) OVER (PARTITION BY target) AS uses FROM evidence) c
            WHERE uses=1",
     ).bind(series).bind(seasons).bind(numbers).bind(keys).bind(targets).bind(anime)
         .fetch_all(&mut **tx).await?;
-    for (local_id, title, entity_id) in rows {
-        bindings.push(Binding {
-            local_id,
-            title,
-            entity_id,
+    // Another record with the file's own title is the same episode.
+    let claims: Vec<_> = claims
+        .into_iter()
+        .filter(|claim| {
+            claim.current.is_none_or(|current| current == claim.target)
+                || episode_title(&claim.shown) != episode_title(&claim.title)
+        })
+        .collect();
+    // Who holds these episodes now. A holder gives way only if the match was
+    // automatic, its file holds one episode and states another ID.
+    let holders: Vec<(Uuid, Uuid, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT e.id,m.provider_entity_key,
+                m.match_state='ready' AND m.review_choice_key IS NULL
+                  AND m.dismissed_fingerprint IS NULL AND m.refresh_request_key IS NULL AND m.season_order IS NULL
+                  AND NOT EXISTS (SELECT FROM entity_files a JOIN entity_files b
+                      ON b.file_id=a.file_id AND b.entity_id<>a.entity_id WHERE a.entity_id=e.id),
+                ARRAY(SELECT d.value FROM entity_files a
+                    JOIN library_files n ON n.primary_file_id=a.file_id AND n.class='sidecar'
+                    JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0 AND d.key='nfo_tvdb'
+                    WHERE a.entity_id=e.id)
+         FROM entities s JOIN entities e ON e.library_id=s.library_id AND e.available
+         JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE s.id=$1 AND m.provider_entity_key=ANY($2)",
+    )
+    .bind(series)
+    .bind(claims.iter().map(|claim| claim.target).collect::<Vec<_>>())
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut stated = Stated::default();
+    for claim in claims {
+        let mut others = holders
+            .iter()
+            .filter(|(id, held, ..)| *held == claim.target && *id != claim.id);
+        if others
+            .clone()
+            .any(|(.., gives_way, ids)| !gives_way || ids.is_empty() || ids.contains(&claim.tvdb))
+        {
+            continue;
+        }
+        stated
+            .released
+            .extend(others.by_ref().map(|holder| holder.0));
+        stated.bindings.push(Binding {
+            local_id: claim.id,
+            title: claim.title,
+            entity_id: claim.target,
             language: language.to_owned(),
             confirms_artist: false,
             preview: Vec::new(),
         });
     }
-    Ok(())
+    Ok(stated)
 }

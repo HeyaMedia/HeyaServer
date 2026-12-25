@@ -921,27 +921,38 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         };
         // Resolve identity after TheXEM has placed files in their final slots.
         // A verified TVDB episode ID takes precedence over a positional stub.
-        let mut verified = Vec::new();
-        aired::extend(tx, series, &language, &links, &mut verified).await?;
+        let aired::Stated {
+            bindings: verified,
+            released,
+        } = aired::extend(tx, series, &language, &links).await?;
         let confirmed: BTreeSet<_> = verified.iter().map(|b| b.local_id).collect();
+        let named: BTreeSet<_> = verified.iter().map(|b| b.entity_id).collect();
+        // A match by number neither moves a file that states its episode nor
+        // takes an episode that another file states.
+        bindings.retain(|b| !confirmed.contains(&b.local_id) && !named.contains(&b.entity_id));
         let mapped: Vec<_> = mapped
             .into_iter()
-            .filter(|row| !confirmed.contains(&row.0) && allowed(row.0, row.2))
+            .filter(|row| {
+                !confirmed.contains(&row.0) && !named.contains(&row.2) && allowed(row.0, row.2)
+            })
             .collect();
         let (local_ids, provider_ids): (Vec<_>, Vec<_>) = mapped
             .iter()
             .map(|row| (row.0, row.2))
             .chain(verified.iter().map(|b| (b.local_id, b.entity_id)))
+            // No record has the nil ID, so these lose the one they hold.
+            .chain(released.iter().map(|&id| (id, Uuid::nil())))
             .unzip();
         bindings.extend(verified);
         // Only supersede automatic bindings when a published split changes.
         let stale: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE entity_metadata m SET provider_entity_key=NULL,document_key=NULL,
-                 match_state='no_match',refreshed_at=NULL,refresh_request_key=NULL,next_retry_at=NULL
+                 match_state='no_match',refreshed_at=NULL,refresh_request_key=NULL,next_retry_at=NULL,
+                 lookup_request_key=NULL
              FROM unnest($1::uuid[],$2::uuid[]) x(id,provider)
              WHERE m.entity_id=x.id AND m.match_state='ready' AND m.provider_entity_key<>x.provider
                AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-               AND m.lookup_request_key IS NULL AND m.refresh_request_key IS NULL AND m.season_order IS NULL
+               AND m.refresh_request_key IS NULL AND m.season_order IS NULL
              RETURNING m.entity_id",
         ).bind(local_ids).bind(provider_ids).fetch_all(&mut **tx).await?;
         for id in stale {
