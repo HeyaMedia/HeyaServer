@@ -292,19 +292,10 @@ pub(super) async fn libraries(
     pool: &PgPool,
     user: Uuid,
     f: &Browse,
+    age: crate::rights::Age,
 ) -> Result<Vec<Library>, ApiError> {
     let group = DashboardGroup::read(f)?;
-    Ok(sqlx::query_as(concat!(
-        "SELECT l.id,l.name,l.kind,count(b.id) AS roots FROM library_access g
-         JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
-         LEFT JOIN entities b ON b.library_id=l.id AND b.parent_id IS NULL AND b.available",
-        age_open!("b", "$1"),
-        "WHERE g.account_id=$1 AND l.kind=ANY($2) GROUP BY l.id ORDER BY lower(l.name),l.id"
-    ))
-    .bind(user)
-    .bind(group.libraries())
-    .fetch_all(pool)
-    .await?)
+    counted_libraries(pool, user, age, Some(group.libraries())).await
 }
 
 /// The most titles one spin returns: enough to fill the client's reel.

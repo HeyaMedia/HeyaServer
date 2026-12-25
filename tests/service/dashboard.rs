@@ -240,6 +240,7 @@ async fn dashboards_respect_grants_and_history() {
             .unwrap()
             .contains(&collection["cover_item_id"])
     );
+    libraries_count_a_copy_once(&api, &db, &ids["Library"]).await;
     collections_in_order(&api, &db, collection["id"].as_str().unwrap()).await;
     let more = read(&api, collection["more"].clone(), 200).await;
     let members = more["shelves"]["results"]
@@ -505,4 +506,33 @@ async fn collections_in_order(api: &Api<'_>, db: &PgPool, one: &str) {
     .execute(db)
     .await
     .unwrap();
+}
+
+/// Two copies of one film are one title, in the dashboard, on Home and in the
+/// list of libraries. The copies are gone afterwards.
+async fn libraries_count_a_copy_once(api: &Api<'_>, db: &PgPool, library: &str) {
+    let counts = async || {
+        let of = |rows: &Value| {
+            let mut rows = rows.as_array().unwrap().iter();
+            rows.find(|row| row["id"] == library).unwrap()["roots"].clone()
+        };
+        let group = dashboard(api, "movies", None).await;
+        let home = read(api, json!({"view":"home"}), 200).await;
+        let list = api.get("/v1/libraries").await;
+        [of(&group["libraries"]), of(&home["libraries"]), of(&list)]
+    };
+    assert_eq!(counts().await, [35, 35, 35]);
+    sqlx::query(
+        "INSERT INTO entity_copies(entity_id,group_id,kind,library_id,available,lossless,documented)
+         SELECT id,md5('film4')::uuid,kind,library_id,true,false,false FROM entities
+         WHERE entity_key IN ('film4','film5')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    assert_eq!(counts().await, [34, 34, 34]);
+    sqlx::query("DELETE FROM entity_copies")
+        .execute(db)
+        .await
+        .unwrap();
 }

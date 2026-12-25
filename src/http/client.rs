@@ -508,16 +508,29 @@ async fn libraries(
     session: Session,
     State(pool): State<PgPool>,
 ) -> Result<Json<Vec<Library>>, ApiError> {
-    // A title counts once in its library, as browsing that library shows it.
+    counted_libraries(&pool, session.user, session.rights.age, None)
+        .await
+        .map(Json)
+}
+
+/// The account's libraries, or those of some kinds, with how many titles each
+/// has. A title counts once in its library, as browsing that library shows it.
+async fn counted_libraries(
+    pool: &PgPool,
+    user: Uuid,
+    age: crate::rights::Age,
+    kinds: Option<&[&str]>,
+) -> Result<Vec<Library>, ApiError> {
     let libraries: Vec<Uuid> = sqlx::query_scalar(
         "SELECT g.library_id FROM library_access g JOIN libraries l ON l.id=g.library_id
-         WHERE g.account_id=$1 AND l.removed_at IS NULL",
+         WHERE g.account_id=$1 AND l.removed_at IS NULL AND ($2::text[] IS NULL OR l.kind=ANY($2))",
     )
-    .bind(session.user)
-    .fetch_all(&pool)
+    .bind(user)
+    .bind(kinds)
+    .fetch_all(pool)
     .await
     .map_err(ApiError::unavailable)?;
-    let copies = browse::left_out_titles(&pool, &libraries, session.rights.age).await?;
+    let copies = browse::left_out_titles(pool, &libraries, age).await?;
     sqlx::query_as(
         // The kept counts know nothing of ages.
         concat!(
@@ -536,14 +549,15 @@ async fn libraries(
             ") END AS roots
              FROM library_access g JOIN libraries l ON l.id=g.library_id
              LEFT JOIN library_counts c ON c.library_id=l.id
-             WHERE g.account_id=$1 AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name"
+             WHERE g.account_id=$1 AND l.id=ANY($3) AND l.removed_at IS NULL
+             GROUP BY l.id ORDER BY lower(l.name),l.id"
         ),
     )
-    .bind(session.user)
+    .bind(user)
     .bind(&copies)
-    .fetch_all(&pool)
+    .bind(&libraries)
+    .fetch_all(pool)
     .await
-    .map(Json)
     .map_err(ApiError::unavailable)
 }
 

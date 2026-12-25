@@ -1116,7 +1116,7 @@ async fn browse(
     let mut page = Page::default();
     let allowed: Vec<Uuid> = if matches!(f.view, View::Dashboard) {
         page.revision = Some(fingerprint(&pool, user).await?);
-        page.libraries = dashboard::libraries(&pool, user, &f).await?;
+        page.libraries = dashboard::libraries(&pool, user, &f, age).await?;
         page.libraries.iter().map(|l| l.id).collect()
     } else if matches!(f.view, View::Home) {
         page.revision = Some(fingerprint(&pool, user).await?);
