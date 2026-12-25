@@ -1,7 +1,7 @@
 """Read the data models in Jellyfin's app kits, and check an answer as strictly as an app does.
 
 Kotlin reads jellyfin-sdk-kotlin (Android TV, Android, Findroid) and Swift reads
-jellyfin-sdk-swift (Swiftfin). Both only read the sources and run nothing.
+jellyfin-sdk-swift (Swiftfin). Dart reads the models of Finamp. All only read the sources and run nothing.
 """
 
 import datetime
@@ -111,3 +111,34 @@ class Swift(Kotlin):
         elif found := re.fullmatch(r"\[(.*)\]", kind):
             kind = f"List<{cls.turn(found[1])}>"
         return {"Bool": "Boolean", "Date": "DateTime", "Int": "Long"}.get(kind, kind) + optional
+
+
+class Dart(Kotlin):
+    """Finamp reads with code that a tool wrote. A cast without a question mark must hold."""
+
+    KINDS = {"bool": "Boolean", "String": "String", "num": "Double", "List<dynamic>": "List", "Map": "Map"}
+
+    def __init__(self, root):
+        self.models, self.enums, self.answers = {}, {}, {}
+        text = read(pathlib.Path(root) / "lib/models/jellyfin_models.g.dart")
+        for model, body in re.findall(r"^(\w+) _\$\w+FromJson\(\s*Map(?:<[^>]*>)? json,?\s*\) =>(.*?);\n", text, re.S | re.M):
+            # One part for each field, up to the next that begins with a name and a colon.
+            fields = {}
+            for part in re.split(r"\n\s*(?:\w+:\s|\.\.\w+ =\s)", body):
+                found = re.search(r"json\['(\w+)'\]( as ([\w<>]+)(\??))?", part)
+                if not found:
+                    continue
+                name, cast, kind, optional = found.groups()
+                optional = bool(optional) or f"json['{name}'] == null" in part or not cast
+                inner = re.search(r"(\w+)\.fromJson", part)
+                if "as List" in part:
+                    kind = f"List<{inner[1] if inner else 'Any'}>"
+                elif inner:
+                    kind = inner[1]
+                else:
+                    kind = "Long" if ".toInt()" in part else self.KINDS.get(kind, "Any")
+                fields[name] = (name, kind + "?" * optional, optional)
+            self.models[model] = list(fields.values())
+
+    def simple(self, kind, value):
+        return kind in ("Any", "Map") or kind not in ("Long", "Double", "String", "Boolean") or super().simple(kind, value)

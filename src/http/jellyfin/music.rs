@@ -106,7 +106,7 @@ pub(super) async fn complete(
     let mut songs: HashMap<String, Song> = songs.into_iter().map(|s| (id(s.id), s)).collect();
     let mut albums: HashMap<String, Album> = albums.into_iter().map(|a| (id(a.id), a)).collect();
     let mut artists: HashMap<String, _> = artists.into_iter().map(|a| (id(a.id), a)).collect();
-    for item in items {
+    for item in &mut *items {
         if let Some(song) = songs.remove(&item.id) {
             let cover = covers.get(&song.album_id).cloned();
             of_song(item, song, cover);
@@ -116,6 +116,21 @@ pub(super) async fn complete(
             item.child_count = Some(artist.albums);
             item.user_data.is_favorite = artist.starred.is_some();
         }
+    }
+    // The page of an artist says how much there is. A list has no use for it.
+    if let [item] = items
+        && item.kind == "MusicArtist"
+    {
+        let (songs, length): (i64, i64) = sqlx::query_as(
+            "SELECT count(*),coalesce(sum(t.duration_ms),0)::bigint
+             FROM entities a JOIN entities t ON t.parent_id=a.id AND t.kind='track' AND t.available
+             WHERE a.parent_id=$1 AND a.kind='album' AND a.available",
+        )
+        .bind(Uuid::parse_str(&item.id).map_err(|_| Refusal::Missing)?)
+        .fetch_one(pool)
+        .await?;
+        item.recursive_item_count = Some(songs);
+        item.run_time_ticks = Some(ticks(length));
     }
     Ok(())
 }

@@ -113,6 +113,8 @@ expect("not one of films", "Test Hop" in names("/Genres", parentId=films), False
 expect("genres of songs", "Test Hop" in ask("/Items/Filters", includeItemTypes="Audio")[1]["Genres"], True)
 for path in (f"/Items/{song['Id']}/Similar", f"/Artists/{artist['Id']}/Similar", f"/Albums/{album['Id']}/Similar"):
     expect(path, ids(path), [])
+whole = ask(f"/Items/{artist['Id']}")[1]
+expect("all of an artist", (whole["RecursiveItemCount"], whole["RunTimeTicks"]), (4, sum(s["RunTimeTicks"] for s in songs)))
 expect("a mix begins with its song", ids(f"/Items/{song['Id']}/InstantMix")[:1], [song["Id"]])
 expect("pictures", [ask(f"/Items/{i['Id']}/Images/Primary", maxWidth=60)[1][:2] for i in (album, song)], [b"\xff\xd8"] * 2)
 expect("by the tag alone", ask(f"/Items/{album['Id']}/Images/Primary", bare=True, tag=album["ImageTags"]["Primary"])[0], 200)

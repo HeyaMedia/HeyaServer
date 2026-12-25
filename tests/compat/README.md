@@ -21,6 +21,7 @@ They need Python 3, Docker and `ffmpeg`. None of them belongs to the server.
 | `check_subtitles.py` | Checks the subtitles beside a film and the text tracks inside it |
 | `check_convert.py` | Checks the streams that Heya converts for an app: quality, tracks, limits, and what ends them |
 | `check_songs.py` | Checks music through the Jellyfin API: lists, sorting, playing, lyrics, playlists, mixes, and who may load a file |
+| `check_finamp.py` | What Finamp asks, read as strictly as its own code reads it. `HEYA_FINAMP` names a folder with its sources |
 | `check_music.py` | Checks the Subsonic API in XML and JSON: sign-in, lists, playing, marks, playlists, lyrics and rights |
 | `check_web.py` | Checks that Heya's own pages and the apps' addresses do not get in each other's way |
 | `record.py` | Runs a separate Heya server for a client in the home network and records it |

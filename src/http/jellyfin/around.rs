@@ -77,10 +77,17 @@ pub(super) async fn all_music_genres(
     shelf("MusicGenre", "genre", found, &params)
 }
 
-async fn genre_values(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Vec<String>> {
+/// The genres, and what the protocol calls them. Those of music have their own
+/// kind, by which a music app knows what to open.
+async fn genre_values(
+    pool: &PgPool,
+    caller: &Caller,
+    params: &Params,
+) -> Answer<(&'static str, Vec<String>)> {
     let kinds = kinds(params, "includeitemtypes");
     if of_music(&kinds) {
-        return music_genres(pool, caller, params, &kinds).await;
+        let found = music_genres(pool, caller, params, &kinds).await?;
+        return Ok(("MusicGenre", found));
     }
     // An app that names only the library means what is in it.
     if params.get("includeitemtypes").is_none()
@@ -89,9 +96,10 @@ async fn genre_values(pool: &PgPool, caller: &Caller, params: &Params) -> Answer
         && is_music(pool, id).await?
     {
         let kinds = music::KINDS.map(str::to_owned);
-        return music_genres(pool, caller, params, &kinds).await;
+        let found = music_genres(pool, caller, params, &kinds).await?;
+        return Ok(("MusicGenre", found));
     }
-    values(pool, caller, params, &["genre"]).await
+    Ok(("Genre", values(pool, caller, params, &["genre"]).await?))
 }
 
 /// The library that an app names, or all of them.
@@ -134,10 +142,21 @@ async fn values(
 fn shelf(
     kind: &'static str,
     space: &str,
-    names: Vec<String>,
+    mut names: Vec<String>,
     params: &Params,
 ) -> Answer<Json<Value>> {
     let (start, limit) = window(params)?;
+    let letters = |name| params.get(name).map(str::to_lowercase);
+    if let Some(first) = letters("namestartswith") {
+        names.retain(|name| name.to_lowercase().starts_with(&first));
+    }
+    if let Some(end) = letters("namelessthan") {
+        names.retain(|name| name.to_lowercase() < end);
+    }
+    let order = params.get("sortorder").unwrap_or_default();
+    if order.to_ascii_lowercase().starts_with("desc") {
+        names.reverse();
+    }
     let total = names.len() as i64;
     let items = names
         .into_iter()
@@ -160,8 +179,8 @@ pub(super) async fn genres(
     State(pool): State<PgPool>,
     params: Params,
 ) -> Answer<Json<Value>> {
-    let found = genre_values(&pool, &caller, &params).await?;
-    shelf("Genre", "genre", found, &params)
+    let (kind, found) = genre_values(&pool, &caller, &params).await?;
+    shelf(kind, "genre", found, &params)
 }
 
 pub(super) async fn studios(
@@ -194,7 +213,7 @@ pub(super) async fn filters(
     State(pool): State<PgPool>,
     params: Params,
 ) -> Answer<Json<Value>> {
-    let (genres, ratings, years) = tokio::try_join!(
+    let ((_, genres), ratings, years) = tokio::try_join!(
         genre_values(&pool, &caller, &params),
         values(&pool, &caller, &params, &["content_rating"]),
         years(&pool, &caller, &params)
@@ -209,7 +228,7 @@ pub(super) async fn filters2(
     State(pool): State<PgPool>,
     params: Params,
 ) -> Answer<Json<Value>> {
-    let genres = genre_values(&pool, &caller, &params).await?;
+    let (_, genres) = genre_values(&pool, &caller, &params).await?;
     let genres: Vec<_> = genres
         .into_iter()
         .map(|name| item::named("genre", name))
