@@ -35,6 +35,11 @@ pub(super) use mixes::extend_music;
 use search::SimilarItem;
 pub(super) use search::sounds_like;
 
+/// Draw the listeners' mixes after each midnight.
+pub(crate) async fn keep_mixes(pool: PgPool, stop: tokio_util::sync::CancellationToken) {
+    made::keep(pool, stop).await;
+}
+
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .merge(stations::routes())
@@ -375,6 +380,10 @@ async fn listed(
     let mut options = mixes::options(&mut tx, user).await?;
     options.extend(mixes::made_options(&mut tx, user, made).await?);
     mixes::pictured(&mut tx, user, &mut options).await?;
+    let drawing = made::drawing(user);
+    for option in &mut options {
+        option.drawing = drawing;
+    }
     tx.commit().await?;
     Ok(Json(options))
 }

@@ -63,6 +63,8 @@ pub(super) struct MixOption {
     /// about no one artist, the one with most of its songs. Within one answer
     /// an artist is named twice only when no other is left.
     artist: Option<MixArtist>,
+    /// A new set of the account is being drawn. Read the list again shortly.
+    pub(super) drawing: bool,
     /// The albums behind the mix, the strongest first, one entry for each song.
     #[serde(skip)]
     seeds: Vec<Uuid>,
@@ -396,6 +398,7 @@ pub(super) async fn options(
             Vec::new()
         },
         artist: None,
+        drawing: false,
         seeds: if available {
             strongest_first(source(id), id)
                 .iter()
@@ -471,6 +474,7 @@ pub(super) async fn made_options(
                 expires_at: Some(mix.expires_at),
                 covers,
                 artist: None,
+                drawing: false,
                 seeds: songs.iter().map(|track| track.album).collect(),
             })
         })
@@ -612,6 +616,7 @@ pub(super) async fn artist_of(
         expires_at: None,
         covers: Vec::new(),
         artist: None,
+        drawing: false,
         seeds,
     }];
     pictured(conn, user, &mut option).await?;

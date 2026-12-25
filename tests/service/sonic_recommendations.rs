@@ -274,6 +274,14 @@ async fn mix_pages(
     viewer
         .request(Method::POST, "/v1/music/mixes/refresh", None, 200)
         .await;
+    // The set is drawn after the answer.
+    for _ in 0..100 {
+        let listed = viewer.get("/v1/music/mixes").await;
+        if listed[0]["drawing"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     viewer
         .request(Method::GET, "/v1/music/mixes/genre-test", None, 404)
         .await;

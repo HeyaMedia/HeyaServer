@@ -10,6 +10,7 @@ pub(crate) use discovery::announce as announce_on_network;
 mod first_admin;
 pub(crate) use first_admin::announce as announce_setup;
 pub(crate) use listen::{keep_podcasts, keep_stations};
+pub(crate) use sonic::keep_mixes;
 mod collections;
 mod error;
 mod events;

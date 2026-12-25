@@ -119,7 +119,9 @@ Loved, liked and often played songs come up more often. A song played within a d
 Genre comes from the song's tags, or else the first three of its album or artist.
 Sound and mood mixes need [analyzed tracks](#contract).
 
-`POST /v1/music/mixes/refresh` draws a new set now, the weekly mixes too, and returns the same list as `GET /v1/music/mixes`. One request runs at a time per account, and at most one a minute. The other requests return HTTP 429 with `busy` or `too_soon`.
+`POST /v1/music/mixes/refresh` asks for a new set, the weekly mixes too, and answers at once with the list as it is. The set is drawn after the answer; while it is on its way every mix of `GET /v1/music/mixes` has `drawing: true`. One draw runs at a time per account, and at most one request a minute. The other requests return HTTP 429 with `busy` or `too_soon`.
+
+An ended set is also drawn outside the request: the list answers with the mixes it has, and the new ones replace them. Shortly after midnight UTC the server draws the sets of accounts that listened in the last three days.
 
 The server keeps each account's lists in the database.
 A reload or restart shows the same songs. Every read checks grants, files and thumbs down again.

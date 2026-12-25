@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{ApiError, VERSION, lists, mixes, search, snapshot};
@@ -189,25 +190,94 @@ async fn stored(pool: &PgPool, user: Uuid, libraries: &[Uuid]) -> sqlx::Result<O
     }))
 }
 
-/// This account's mixes, made now if the stored ones have ended.
+/// Accounts whose set is being drawn, and how many draws wait for it.
+static DRAWING: LazyLock<Mutex<HashMap<Uuid, u32>>> = LazyLock::new(Default::default);
+
+/// Accounts whose last draw failed or found nothing, and when. They wait
+/// before the next one, so that a client that asks again sees it end.
+static NOTHING: LazyLock<Mutex<HashMap<Uuid, Instant>>> = LazyLock::new(Default::default);
+const NOTHING_WAIT: Duration = Duration::from_secs(300);
+
+/// Whether a new set is on its way for this account.
+pub(super) fn drawing(user: Uuid) -> bool {
+    DRAWING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&user)
+}
+
+/// Counts one draw for as long as it lives.
+struct Drawing(Uuid);
+
+impl Drawing {
+    /// Join the draws of this account. With `alone`, only when none is under way.
+    fn start(user: Uuid, alone: bool) -> Option<Self> {
+        let mut all = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
+        if alone && all.contains_key(&user) {
+            return None;
+        }
+        *all.entry(user).or_default() += 1;
+        Some(Self(user))
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        let mut all = DRAWING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = all.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                all.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// This account's mixes as they are kept. An ended set is completed outside
+/// the request, so the answer may still be yesterday's, or none at first.
 pub(super) async fn current(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiError> {
     let libraries = granted(pool, user).await?;
-    let now = Utc::now();
-    if let Some(stored) = stored(pool, user, &libraries).await?
-        && stored.until > now
+    let stored = stored(pool, user, &libraries).await?;
+    if stored.as_ref().is_none_or(|set| set.until <= Utc::now())
+        && !libraries.is_empty()
+        && !NOTHING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&user)
+            .is_some_and(|at| at.elapsed() < NOTHING_WAIT)
+        && let Some(drawing) = Drawing::start(user, true)
     {
-        return Ok(stored.mixes);
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            if complete(&pool, user, false).await.is_err() {
+                tracing::warn!(account = %user, "could not draw the account's mixes");
+            }
+            drop(drawing);
+        });
     }
+    Ok(stored.map(|set| set.mixes).unwrap_or_default())
+}
+
+/// Complete an ended set, or with `renew` replace every mix, the weekly too.
+async fn complete(pool: &PgPool, user: Uuid, renew: bool) -> Result<(), ApiError> {
     let _building = BUILDING.lock().await;
+    let libraries = granted(pool, user).await?;
+    let now = Utc::now();
     let old = stored(pool, user, &libraries).await?;
-    if let Some(old) = &old
-        && old.until > now
-    {
-        return Ok(old.mixes.clone());
+    if !renew && old.as_ref().is_some_and(|old| old.until > now) {
+        return Ok(());
     }
-    let turn = old.as_ref().map_or(0, |old| old.turn);
+    // A failed draw leaves the mark; a set with mixes takes it away.
+    NOTHING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(user, Instant::now());
+    let turn = old
+        .as_ref()
+        .map_or(0, |old| old.turn)
+        .wrapping_add(u32::from(renew));
     let (kept, made_at): (Vec<Made>, HashMap<String, DateTime<Utc>>) =
-        old.map_or_else(Default::default, |old| {
+        old.filter(|_| !renew).map_or_else(Default::default, |old| {
             let kept = old
                 .mixes
                 .into_iter()
@@ -215,28 +285,22 @@ pub(super) async fn current(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiE
                 .collect();
             (kept, old.made_at)
         });
-    make(pool, user, libraries, kept, made_at, turn, now).await
+    if !make(pool, user, libraries, kept, made_at, turn, now)
+        .await?
+        .is_empty()
+    {
+        NOTHING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&user);
+    }
+    Ok(())
 }
 
-/// Replace every made mix with a new draw, the weekly ones too.
+/// Draw every mix anew, outside the request. The answer is the set as it was.
 pub(super) async fn refresh(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiError> {
     let mut slot = Refreshing::take(user)?;
     let libraries = granted(pool, user).await?;
-    let _building = BUILDING.lock().await;
-    let turn = stored(pool, user, &libraries)
-        .await?
-        .map_or(0, |old| old.turn)
-        .wrapping_add(1);
-    let made = make(
-        pool,
-        user,
-        libraries,
-        Vec::new(),
-        HashMap::new(),
-        turn,
-        Utc::now(),
-    )
-    .await?;
     // The ranked lists are drawn anew when they are next opened.
     sqlx::query(
         "UPDATE music_mix_lists SET renew_at=now()
@@ -246,8 +310,59 @@ pub(super) async fn refresh(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiE
     .bind(lists::ranked_ids())
     .execute(pool)
     .await?;
-    slot.1 = true;
-    Ok(made)
+    let old = stored(pool, user, &libraries).await?;
+    let drawing = Drawing::start(user, false);
+    let owned = pool.clone();
+    tokio::spawn(async move {
+        match complete(&owned, user, true).await {
+            Ok(()) => slot.1 = true,
+            Err(_) => tracing::warn!(account = %user, "could not renew the account's mixes"),
+        }
+        drop(drawing);
+    });
+    Ok(old.map(|set| set.mixes).unwrap_or_default())
+}
+
+/// Shortly after each midnight, complete the sets of those who listen, one
+/// after the other, so that nobody waits for it in the morning.
+pub(super) async fn keep(pool: PgPool, stop: CancellationToken) {
+    loop {
+        let now = Utc::now();
+        let wait = (ends(now).0 - now).to_std().unwrap_or_default() + Duration::from_secs(60);
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+        let listeners: sqlx::Result<Vec<Uuid>> = sqlx::query_scalar(
+            "SELECT a.id FROM accounts a
+             WHERE EXISTS (SELECT FROM music_mix_lists l WHERE l.account_id=a.id)
+               AND EXISTS (SELECT FROM entity_progress p WHERE p.account_id=a.id
+                           AND p.last_played_at>now()-interval '3 days')",
+        )
+        .fetch_all(&pool)
+        .await;
+        let listeners = match listeners {
+            Ok(listeners) => listeners,
+            Err(error) => {
+                tracing::warn!(%error, "could not list who listens");
+                continue;
+            }
+        };
+        for user in listeners {
+            let Some(drawing) = Drawing::start(user, true) else {
+                continue;
+            };
+            tokio::select! {
+                () = stop.cancelled() => return,
+                done = complete(&pool, user, false) => {
+                    if done.is_err() {
+                        tracing::warn!(account = %user, "could not draw an account's mixes");
+                    }
+                }
+            }
+            drop(drawing);
+        }
+    }
 }
 
 /// Make and keep a set. The caller holds [`BUILDING`].
