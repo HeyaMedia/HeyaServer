@@ -524,6 +524,8 @@ pub(super) async fn send(
             {
                 // The check at the start of the request is still good, so nobody
                 // waits for this one. A jump is often a request for a few bytes.
+                // A report within milliseconds of the first byte may not count
+                // yet, because only a noted read counts. The next report does.
                 let checked = since.elapsed() < Duration::from_secs(1) && pending < 4 << 20;
                 let active = if let Some(playback) = playback_id {
                     // A reader that stalled for long gave up its place.

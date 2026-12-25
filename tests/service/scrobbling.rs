@@ -383,6 +383,18 @@ async fn play(api: &Api<'_>, db: &PgPool, title: &str) -> Playback {
             .await,
         b"fLaC"
     );
+    // The server notes the read beside the answer, and only a noted read counts.
+    eventually("the read is noted", async || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT last_read_at IS NOT NULL FROM playback_sessions WHERE id=$1",
+        )
+        .bind(playback.id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+        .then_some(())
+    })
+    .await;
     sqlx::query("UPDATE playback_sessions SET created_at=now()-interval '10 seconds' WHERE id=$1")
         .bind(playback.id)
         .execute(db)
