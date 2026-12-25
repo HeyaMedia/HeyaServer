@@ -484,6 +484,14 @@ async fn link_of(conn: &mut PgConnection, account: Uuid, list: Uuid) -> sqlx::Re
         .await
 }
 
+/// Whether a write of this link stopped halfway.
+pub(super) async fn unfinished(conn: impl sqlx::PgExecutor<'_>, link: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM service_writes WHERE link_id=$1)")
+        .bind(link)
+        .fetch_one(conn)
+        .await
+}
+
 /// The link of an account's own list, or `not_linked`.
 pub(super) async fn of_owner(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<Link> {
     let mut conn = pool.acquire().await?;
@@ -667,8 +675,10 @@ pub(crate) async fn apply(
     let mut tx = pool.begin().await?;
     lock_account(&mut tx, account).await?;
     let (list, link) = target_list(&mut tx, account, connection, remote, target).await?;
-    // A list that is also written has its own run.
-    if link.as_ref().is_some_and(|link| link.direction == "both") {
+    // A list that is also written, or has a write to finish, has its own run.
+    if let Some(link) = &link
+        && (link.direction == "both" || unfinished(&mut *tx, link.id).await?)
+    {
         return Err(Stop("writing_on").into());
     }
     let base: Vec<Item> = match &link {
@@ -768,7 +778,7 @@ pub(crate) async fn run(
             .ok_or(Stop("not_linked"))?
     };
     let result = async {
-        if link.direction == "both" {
+        if link.direction == "both" || unfinished(pool, link.id).await? {
             return super::write::sync(pool, account, list, None)
                 .await
                 .map(drop);
@@ -820,6 +830,13 @@ pub(crate) async fn decide(
     if link.waiting_token != Some(token) {
         return Err(Stop("changed").into());
     }
+    // A write that cannot go on can only be given up.
+    if unfinished(pool, link.id).await? {
+        if accept {
+            return Err(Stop("remote_changed").into());
+        }
+        return super::write::stop(pool, account, list).await;
+    }
     if link.direction == "both" {
         return super::write::decide(pool, account, list, token, accept).await;
     }
@@ -865,7 +882,8 @@ pub(crate) async fn decide(
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "ListLinkWaiting")]
 struct Waiting {
-    /// `large_removal` or `empty_answer`.
+    /// `large_removal`, `empty_answer` or `remote_changed`: a write stopped
+    /// halfway and the playlist was changed since. It can only be refused.
     reason: String,
     token: Uuid,
     added: i32,
@@ -1136,6 +1154,7 @@ pub(crate) async fn fill_missing(pool: &PgPool) -> anyhow::Result<()> {
     let links: Vec<Link> = sqlx::query_as(link!(
         "JOIN accounts a ON a.id=owned.account_id AND NOT a.disabled
          WHERE c.service='plex' AND k.waiting IS NULL
+           AND NOT EXISTS (SELECT FROM service_writes w WHERE w.link_id=k.id)
            AND EXISTS (SELECT FROM list_link_items i WHERE i.link_id=k.id
              AND (i.state='missing' OR (i.state='found' AND i.entity_id IS NULL)))"
     ))

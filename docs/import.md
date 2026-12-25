@@ -58,6 +58,11 @@ rules, or one that the account may not change in Plex, is never written.
 - Nothing is written while a library of the account has held files or a folder
   that does not answer (`storage_unavailable`), or while Plex does not answer.
 - Heya sends Plex one request at a time.
+- A write goes on when the app that asked for it closes. One that stops
+  halfway, with the server or by an error, is finished by the next run; until
+  then a preview answers `write_unfinished`. If the playlist was changed in Plex
+  meanwhile, nothing more is written: the link waits with `remote_changed`, and
+  the owner turns writing off.
 
 ## Tests
 

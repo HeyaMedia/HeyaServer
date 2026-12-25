@@ -66,6 +66,10 @@ struct Plex {
     read_only: bool,
     /// How often the playlists were listed, as a follow run does first.
     listed: usize,
+    /// Each change takes a while.
+    slow: bool,
+    /// The change of this number is made and never answered.
+    hang_at: Option<usize>,
 }
 
 type Shared = Arc<Mutex<Plex>>;
@@ -346,6 +350,7 @@ async fn stand_in(shared: Shared) -> (String, Arc<AtomicUsize>) {
     let address = listener.local_addr().unwrap();
     let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let worst = most.clone();
+    let watched = shared.clone();
     let server = Router::new()
         .route("/identity", get(identity))
         .route("/playlists", get(playlists))
@@ -357,12 +362,27 @@ async fn stand_in(shared: Shared) -> (String, Arc<AtomicUsize>) {
         .route("/library/sections/{key}/all", get(search))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let (running, most) = (running.clone(), worst.clone());
+            let watched = watched.clone();
             async move {
                 // The token is a header and never part of an address.
                 assert!(!request.uri().to_string().contains(SERVER_TOKEN));
                 most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
                 tokio::time::sleep(Duration::from_millis(5)).await;
+                let changes = request.method() != Method::GET;
+                let slow = changes && watched.lock().unwrap().slow;
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
                 let response = next.run(request).await;
+                let hang = {
+                    let plex = watched.lock().unwrap();
+                    changes && plex.hang_at == Some(plex.writes.len())
+                };
+                if hang {
+                    // The server that asked is killed meanwhile.
+                    running.fetch_sub(1, SeqCst);
+                    std::future::pending::<()>().await;
+                }
                 running.fetch_sub(1, SeqCst);
                 response
             }
@@ -972,6 +992,14 @@ async fn plex_playlist_import() {
     server.stop().await;
 }
 
+/// Writes that stopped halfway.
+async fn unfinished(db: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM service_writes")
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
 /// Writing a linked playlist, against the stand-in only.
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
@@ -1320,5 +1348,180 @@ async fn plex_playlist_write() {
 
     assert_eq!(most.load(SeqCst), 1);
     assert!(!shared.lock().unwrap().leaked);
+
+    // A playlist of its own for what stops a write: songs 1 to 3 there, and 4,
+    // 3, 1 here. Turning writing on then takes a removal, an addition and two
+    // moves.
+    let numbers = |keys: &[u8]| -> Vec<String> { keys.iter().map(|n| format!("90{n}")).collect() };
+    let names = |keys: &[u8]| -> Vec<String> { keys.iter().map(|n| format!("Song {n}")).collect() };
+    let link_new = async |api: &Api<'_>| {
+        let old: Option<Uuid> =
+            sqlx::query_scalar("SELECT list_id FROM list_links WHERE remote_id='20'")
+                .fetch_optional(&db)
+                .await
+                .unwrap();
+        if let Some(old) = old {
+            api.request(Method::DELETE, &format!("/v1/lists/{old}/link"), None, 204)
+                .await;
+        }
+        // The plan goes with the link.
+        assert_eq!(unfinished(&db).await, 0);
+        let rows = vec![song_there(1, 1), song_there(2, 2), song_there(3, 3)];
+        set_list(&shared, 20, "Stops", rows);
+        let list = Uuid::now_v7();
+        let done = run(
+            api,
+            json!({"preview": false, "lists": [new_list(20, list)]}),
+        )
+        .await;
+        assert_eq!(done["state"], "done", "{done}");
+        arrange(&db, list, &["Song 4", "Song 3", "Song 1"]).await;
+        (list, format!("/v1/lists/{list}/link"))
+    };
+    let shown = async |api: &Api<'_>, request: &str| {
+        let preview = format!("{request}/preview");
+        let shown = api.request(Method::POST, &preview, None, 200).await;
+        json!({"token": shown["token"]})
+    };
+
+    // A request that is dropped halfway still ends the write.
+    let (_, path) = link_new(&api).await;
+    let write = format!("{path}/write");
+    let token = shown(&api, &write).await;
+    shared.lock().unwrap().slow = true;
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(900),
+        api.request(Method::PUT, &write, Some(&token), 200),
+    )
+    .await;
+    assert!(dropped.is_err());
+    eventually("the write ended", async || {
+        (api.get(&path).await["link"]["direction"] == "both").then_some(())
+    })
+    .await;
+    shared.lock().unwrap().slow = false;
+    assert_eq!(there(&shared, 20), numbers(&[4, 3, 1]));
+
+    // A server that is killed after any change: the next run ends the write,
+    // with nothing twice and nothing lost.
+    let mut server = server;
+    // Ask for a write and kill the server after its change `at`.
+    macro_rules! killed {
+        ($request:expr, $token:expr, $at:expr, $api:expr) => {{
+            let stop = writes(&shared) + $at;
+            shared.lock().unwrap().hang_at = Some(stop);
+            tokio::select! {
+                _ = $api.request(Method::PUT, $request, Some($token), 200) => {
+                    panic!("answered before change {}", $at)
+                }
+                _ = eventually("the change was made", async || {
+                    (writes(&shared) == stop).then_some(())
+                }) => {}
+            }
+        }};
+    }
+    for (back, changes) in [(false, 4), (true, 3)] {
+        for at in 1..=changes {
+            let (list, path) = {
+                let api = Api::login(&service, &server, &listener_login).await;
+                let (list, path) = link_new(&api).await;
+                let mut request = format!("{path}/write");
+                let mut token = shown(&api, &request).await;
+                if back {
+                    api.request(Method::PUT, &request, Some(&token), 200).await;
+                    request = format!("{path}/original");
+                    token = shown(&api, &request).await;
+                }
+                killed!(&request, &token, at, api);
+                (list, path)
+            };
+            drop(server);
+            shared.lock().unwrap().hang_at = None;
+            server = service.start("serve").await;
+            let api = Api::login(&service, &server, &listener_login).await;
+            let link = api
+                .request(Method::POST, &format!("{path}/run"), None, 200)
+                .await["link"]
+                .take();
+            let case = format!("back {back}, after change {at}");
+            let (keys, direction): (&[u8], &str) = if back {
+                (&[1, 2, 3], "in")
+            } else {
+                (&[4, 3, 1], "both")
+            };
+            assert_eq!(link["error"], Value::Null, "{case}");
+            assert_eq!(there(&shared, 20), numbers(keys), "{case}");
+            assert_eq!(here(&db, list).await, names(&[4, 3, 1]), "{case}");
+            assert_eq!(link["direction"], direction, "{case}");
+            assert_eq!(unfinished(&db).await, 0, "{case}");
+        }
+    }
+
+    // A playlist that was changed in Plex after the stop is left alone, and so
+    // is one while the storage does not answer.
+    let (list, path) = {
+        let api = Api::login(&service, &server, &listener_login).await;
+        let (list, path) = link_new(&api).await;
+        let request = format!("{path}/write");
+        let token = shown(&api, &request).await;
+        killed!(&request, &token, 1, api);
+        (list, path)
+    };
+    drop(server);
+    shared.lock().unwrap().hang_at = None;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &listener_login).await;
+    let run_path = format!("{path}/run");
+    let run_now = async || api.request(Method::POST, &run_path, None, 200).await["link"].take();
+    let count = writes(&shared);
+
+    // A plan of another version is not guessed at.
+    let version = async |version: i32| {
+        sqlx::query("UPDATE service_writes SET plan=jsonb_set(plan,'{version}',to_jsonb($1))")
+            .bind(version)
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+    version(0).await;
+    let link = run_now().await;
+    assert_eq!(link["waiting"]["reason"], "remote_changed", "{link}");
+    assert_eq!((writes(&shared), unfinished(&db).await), (count, 1));
+    version(1).await;
+
+    let away = music.with_extension("away");
+    fs::rename(&music, &away).unwrap();
+    assert_eq!(run_now().await["error"], "storage_unavailable");
+    fs::rename(&away, &music).unwrap();
+    assert_eq!((writes(&shared), unfinished(&db).await), (count, 1));
+    let preview = format!("{path}/write/preview");
+    let refused = api.request(Method::POST, &preview, None, 409).await;
+    assert_eq!(refused, json!({"code":"write_unfinished"}));
+
+    {
+        let mut plex = shared.lock().unwrap();
+        plex.updated += 1;
+        let list = plex.lists.iter_mut().find(|list| list.0 == 20).unwrap();
+        list.2.push(song_there(60, 5));
+    }
+    let link = run_now().await;
+    assert_eq!(link["waiting"]["reason"], "remote_changed", "{link}");
+    assert_eq!((writes(&shared), unfinished(&db).await), (count, 1));
+    let decision = format!("{path}/decision");
+    let yes = json!({"token": link["waiting"]["token"], "accept": true});
+    let refused = api.request(Method::POST, &decision, Some(&yes), 409).await;
+    assert_eq!(refused, json!({"code":"remote_changed"}));
+    let no = json!({"token": link["waiting"]["token"], "accept": false});
+    let link = api.request(Method::POST, &decision, Some(&no), 200).await["link"].take();
+    assert_eq!(link["waiting"], Value::Null);
+    assert_eq!(link["direction"], "in");
+    assert_eq!((writes(&shared), unfinished(&db).await), (count, 0));
+    // The follow afterwards takes nothing out of the list here.
+    run_now().await;
+    let songs = here(&db, list).await;
+    for song in names(&[1, 3, 4, 5]) {
+        assert!(songs.contains(&song), "{songs:?}");
+    }
+    assert_eq!(writes(&shared), count);
     server.stop().await;
 }

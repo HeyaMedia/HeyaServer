@@ -45,6 +45,7 @@ const WRITE_ERRORS: &[&str] = &[
     "remote_changed",
     "changed",
     "busy",
+    "write_unfinished",
 ];
 
 fn signed_in(op: TransformOperation<'_>) -> TransformOperation<'_> {
@@ -60,6 +61,7 @@ fn failed(error: anyhow::Error) -> ApiError {
         "invalid_input" | "not_plex" => StatusCode::BAD_REQUEST,
         "server_unreachable" | "service_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         "too_soon" => StatusCode::TOO_MANY_REQUESTS,
+        "write_failed" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::CONFLICT,
     };
     ApiError::new(status, code)
@@ -439,7 +441,9 @@ async fn run_link(
             .await
             .map_err(failed)?;
     } else {
-        playlists::run(&pool, session.user, path.id)
+        // It writes to ListenBrainz, so it goes on without the request.
+        let (own, user, list) = (pool.clone(), session.user, path.id);
+        write::detached(async move { playlists::run(&own, user, list).await.map(drop) })
             .await
             .map_err(failed)?;
     }

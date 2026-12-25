@@ -2,19 +2,23 @@
 //! confirms, the runs after it and putting the list back as it was.
 //!
 //! A list is written only after its owner confirmed the preview of that list.
-//! Its entries there are kept before the first write. Nothing at all is written
-//! while a library of the account holds files back or its storage does not
+//! Its entries there are kept before the first write. What a write is to do is
+//! stored before its first request. A write that stops halfway, by an error or
+//! with the server, is finished by the next run, but only when the playlist is
+//! as some step of that write left it. Nothing at all is written while a library of the account holds files back or its storage does not
 //! answer: what looks removed then may only be out of reach.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
 use schemars::JsonSchema;
-use serde::Serialize;
-use sqlx::{PgConnection, PgPool};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, PgPool, types::Json};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use super::{
@@ -80,7 +84,7 @@ pub(crate) struct Preview {
 }
 
 /// Both sides as they are, and what is to be done.
-struct State_ {
+struct Sides {
     link: Link,
     opened: connect::Opened,
     remote: Playlist,
@@ -91,7 +95,7 @@ struct State_ {
     titles: HashMap<Uuid, Title>,
 }
 
-impl State_ {
+impl Sides {
     /// Names both sides and what is to be done: the same value is the same
     /// songs added, removed and moved.
     fn token(&self) -> Uuid {
@@ -364,7 +368,7 @@ async fn prepare(
 }
 
 /// Read both sides and say what is to be done. Nothing is written.
-async fn look(pool: &PgPool, account: Uuid, list: Uuid, ask_again: bool) -> anyhow::Result<State_> {
+async fn look(pool: &PgPool, account: Uuid, list: Uuid, ask_again: bool) -> anyhow::Result<Sides> {
     let (link, opened) = prepare(pool, account, list).await?;
     let (remote, entries) = read_there(&opened, &link.remote_id).await?;
     connect::note(pool, opened.id, None).await?;
@@ -396,7 +400,7 @@ async fn look(pool: &PgPool, account: Uuid, list: Uuid, ask_again: bool) -> anyh
         .collect();
     let known = there_for(pool, account, &opened, &new, &titles, ask_again).await?;
     let plan = plan::plan(&base, &local, there, &usable, &known);
-    Ok(State_ {
+    Ok(Sides {
         link,
         opened,
         remote,
@@ -407,91 +411,8 @@ async fn look(pool: &PgPool, account: Uuid, list: Uuid, ask_again: bool) -> anyh
     })
 }
 
-/// Make the playlist there hold `slots`, in order. Gives the entry of each slot
-/// that has one, and the change of the playlist.
-async fn arrange(
-    opened: &connect::Opened,
-    remote_id: &str,
-    before: &[Entry],
-    delete: &[Item],
-    slots: &[Slot],
-) -> anyhow::Result<(Vec<Option<Entry>>, Playlist)> {
-    let server = &opened.server;
-    for item in delete {
-        if let Some(entry) = &item.entry.entry {
-            server.remove(remote_id, entry).await?;
-        }
-    }
-    let add: Vec<String> = slots.iter().filter_map(|slot| slot.add.clone()).collect();
-    server.add(remote_id, &add).await?;
-    let (remote, now) = read_there(opened, remote_id).await?;
-
-    // Find each slot's entry: the old ones by their number, the new ones by the
-    // title in the order in which they were added.
-    let old: HashSet<&Option<String>> = before.iter().map(|entry| &entry.entry).collect();
-    let mut new: HashMap<&str, VecDeque<&Entry>> = HashMap::new();
-    for entry in now.iter().filter(|entry| !old.contains(&entry.entry)) {
-        new.entry(&entry.item).or_default().push_back(entry);
-    }
-    let by_number: HashMap<&Option<String>, &Entry> =
-        now.iter().map(|entry| (&entry.entry, entry)).collect();
-    let mut found: Vec<Option<Entry>> = Vec::with_capacity(slots.len());
-    for slot in slots {
-        let entry = match (&slot.there, &slot.add) {
-            (Some(item), _) => Some(
-                *by_number
-                    .get(&item.entry.entry)
-                    .ok_or(Stop("remote_changed"))?,
-            ),
-            (None, Some(add)) => Some(
-                new.get_mut(add.as_str())
-                    .and_then(VecDeque::pop_front)
-                    .ok_or(Stop("remote_changed"))?,
-            ),
-            (None, None) => None,
-        };
-        found.push(entry.cloned());
-    }
-    let target: Vec<&str> = found
-        .iter()
-        .flatten()
-        .filter_map(|entry| entry.entry.as_deref())
-        .collect();
-    if target.len() != now.len() {
-        return Err(Stop("remote_changed").into());
-    }
-    let place: HashMap<&str, usize> = now
-        .iter()
-        .enumerate()
-        .filter_map(|(at, entry)| Some((entry.entry.as_deref()?, at)))
-        .collect();
-    let order: Vec<usize> = target.iter().map(|entry| place[entry]).collect();
-    let stays = plan::staying(&order);
-    let mut previous = None;
-    let mut moved = false;
-    for (entry, at) in target.iter().zip(&order) {
-        if !stays.contains(at) {
-            server.move_entry(remote_id, entry, previous).await?;
-            moved = true;
-        }
-        previous = Some(*entry);
-    }
-    if !moved {
-        return Ok((found, remote));
-    }
-    let (remote, after) = read_there(opened, remote_id).await?;
-    if !after
-        .iter()
-        .filter_map(|entry| entry.entry.as_deref())
-        .eq(target)
-    {
-        return Err(Stop("remote_changed").into());
-    }
-    Ok((found, remote))
-}
-
 /// Keep what the playlist holds there, if nothing is kept yet.
-async fn keep(pool: &PgPool, account: Uuid, state: &State_) -> sqlx::Result<()> {
+async fn keep(pool: &PgPool, account: Uuid, state: &Sides) -> sqlx::Result<()> {
     let column = |value: fn(&Entry) -> &str| -> Vec<String> {
         state
             .entries
@@ -518,77 +439,523 @@ async fn keep(pool: &PgPool, account: Uuid, state: &State_) -> sqlx::Result<()> 
     Ok(())
 }
 
-/// Write the other side and then the list here and the agreed state.
-async fn carry_out(pool: &PgPool, account: Uuid, list: Uuid, state: State_) -> anyhow::Result<()> {
-    keep(pool, account, &state).await?;
-    let (entries, remote) = arrange(
-        &state.opened,
-        &state.link.remote_id,
-        &state.entries,
-        &state.plan.delete,
-        &state.plan.slots,
-    )
-    .await?;
-    let items: Vec<Item> = state
-        .plan
-        .slots
-        .iter()
-        .zip(entries)
-        .filter_map(|(slot, entry)| {
-            let entry = entry?;
-            let old = slot.there.as_ref();
-            Some(match slot.song {
-                Some(song) => Item {
-                    entry,
-                    entity: Some(song),
-                    state: State::Found,
-                    proof: old.and_then(|item| item.proof).or(Some(Proof::Path)),
-                },
-                None => Item {
-                    entry,
-                    entity: old.and_then(|item| item.entity),
-                    state: old.map_or(State::Missing, |item| item.state),
-                    proof: old.and_then(|item| item.proof),
-                },
+/// How the stored plan is written. A plan of another version is never guessed
+/// at: its link waits for a person. Raise it when a field changes its meaning.
+const PLAN_VERSION: u32 = 1;
+
+/// A write that is under way.
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    version: u32,
+    /// Puts the playlist back: writing is off afterwards.
+    restore: bool,
+    /// The entry numbers there before the first request, in order.
+    before: Vec<String>,
+    /// Entry numbers, in the order in which they are removed.
+    remove: Vec<String>,
+    /// The entries there afterwards, in order.
+    target: Vec<Step>,
+    /// The list here before and after.
+    local: Vec<Uuid>,
+    songs: Vec<Uuid>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Step {
+    /// An entry that is there, by its number, or a title that is added.
+    entry: Option<String>,
+    add: Option<String>,
+    entity: Option<Uuid>,
+    state: String,
+    proof: Option<String>,
+}
+
+fn number(entry: &Entry) -> String {
+    entry.entry.clone().unwrap_or_default()
+}
+
+impl Journal {
+    fn new(state: &Sides, restore: bool) -> Self {
+        let target = state
+            .plan
+            .slots
+            .iter()
+            .filter(|slot| slot.there.is_some() || slot.add.is_some())
+            .map(|slot| {
+                let old = slot.there.as_ref();
+                let (entity, found, proof) = match slot.song {
+                    Some(song) => (
+                        Some(song),
+                        State::Found,
+                        old.and_then(|item| item.proof).or(Some(Proof::Path)),
+                    ),
+                    None => (
+                        old.and_then(|item| item.entity),
+                        old.map_or(State::Missing, |item| item.state),
+                        old.and_then(|item| item.proof),
+                    ),
+                };
+                Step {
+                    entry: old.map(|item| number(&item.entry)),
+                    add: slot.add.clone(),
+                    entity,
+                    state: found.name().to_owned(),
+                    proof: proof.map(|proof| proof.name().to_owned()),
+                }
             })
+            .collect();
+        Self {
+            version: PLAN_VERSION,
+            restore,
+            before: state.entries.iter().map(number).collect(),
+            remove: state
+                .plan
+                .delete
+                .iter()
+                .map(|item| number(&item.entry))
+                .collect(),
+            target,
+            local: state.local.clone(),
+            songs: if restore {
+                state.local.clone()
+            } else {
+                state.plan.songs()
+            },
+        }
+    }
+
+    /// The titles that are added, in the order in which they are added.
+    fn added(&self) -> Vec<String> {
+        self.target
+            .iter()
+            .filter_map(|step| step.add.clone())
+            .collect()
+    }
+}
+
+/// What an entry there is, as far as a plan can tell: one of those that were
+/// there, or a title that the plan adds.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Old(String),
+    New(String),
+}
+
+/// The requests of a plan. What the playlist holds between them is not kept:
+/// it is walked through once when that is asked.
+struct Requests {
+    /// Every entry that the plan knows: those that were there, in their order,
+    /// then those that are added.
+    keys: Vec<Key>,
+    /// The entries that are removed, in the order in which that is done.
+    removed: Vec<Option<usize>>,
+    /// The entries in the order in which the playlist ends.
+    order: Vec<usize>,
+    /// The moves: an entry and the one that it comes after.
+    moves: Vec<(usize, Option<usize>)>,
+}
+
+impl Requests {
+    fn new(journal: &Journal) -> Option<Self> {
+        let old: HashMap<&str, usize> =
+            journal.before.iter().map(String::as_str).zip(0..).collect();
+        let added = journal.added();
+        let mut next = journal.before.len();
+        let order: Vec<usize> = journal
+            .target
+            .iter()
+            .map(|step| match &step.entry {
+                Some(entry) => old.get(entry.as_str()).copied(),
+                None => {
+                    next += 1;
+                    Some(next - 1)
+                }
+            })
+            .collect::<Option<_>>()?;
+        let removed = journal
+            .remove
+            .iter()
+            .map(|entry| old.get(entry.as_str()).copied())
+            .collect();
+        let keys = journal
+            .before
+            .iter()
+            .cloned()
+            .map(Key::Old)
+            .chain(added.into_iter().map(Key::New))
+            .collect();
+        let stays = plan::staying(&order);
+        let mut moves = Vec::new();
+        let mut previous = None;
+        for &place in &order {
+            if !stays.contains(&place) {
+                moves.push((place, previous));
+            }
+            previous = Some(place);
+        }
+        Some(Self {
+            keys,
+            removed,
+            order,
+            moves,
         })
-        .collect();
-    let songs = state.plan.songs();
-    save(
+    }
+
+    /// How many requests come before the first move.
+    fn arranged(&self) -> usize {
+        self.removed.len() + self.keys.len() - self.before()
+    }
+
+    fn total(&self) -> usize {
+        self.arranged() + self.moves.len()
+    }
+
+    /// How many entries were there before the first request.
+    fn before(&self) -> usize {
+        self.keys
+            .iter()
+            .take_while(|key| matches!(key, Key::Old(_)))
+            .count()
+    }
+
+    /// How many requests are done, if the playlist is as this plan leaves it at
+    /// some point: the last such point.
+    fn done(&self, now: &[Entry]) -> Option<usize> {
+        // One small number for each entry: all added entries of a title share
+        // theirs.
+        let mut titles: HashMap<&str, usize> = HashMap::new();
+        let mut old: HashMap<&str, usize> = HashMap::new();
+        let mut class = Vec::with_capacity(self.keys.len());
+        for (at, key) in self.keys.iter().enumerate() {
+            class.push(match key {
+                Key::Old(entry) => {
+                    old.insert(entry, at);
+                    at
+                }
+                Key::New(item) => *titles.entry(item).or_insert(at),
+            });
+        }
+        let now: Vec<usize> = now
+            .iter()
+            .map(|entry| {
+                let number = entry.entry.as_deref().unwrap_or_default();
+                old.get(number)
+                    .or_else(|| titles.get(entry.item.as_str()))
+                    .copied()
+            })
+            .collect::<Option<_>>()?;
+        let before = self.before();
+        let mut chain = Chain::new(class, before, &now);
+        let mut fits = chain.is(&now).then_some(0);
+        let mut done = 0;
+        let mut step = |chain: &Chain| {
+            done += 1;
+            if chain.is(&now) {
+                fits = Some(done);
+            }
+        };
+        for &place in &self.removed {
+            if let Some(place) = place {
+                chain.take(place);
+            }
+            step(&chain);
+        }
+        for place in before..self.keys.len() {
+            chain.put(place, chain.last());
+            step(&chain);
+        }
+        for &(place, after) in &self.moves {
+            chain.take(place);
+            chain.put(place, after.unwrap_or(chain.head));
+            step(&chain);
+        }
+        fits
+    }
+}
+
+/// A playlist as linked places, with a sum over its neighbours that tells
+/// cheaply whether it can be the one that is looked for.
+struct Chain {
+    class: Vec<usize>,
+    next: Vec<usize>,
+    previous: Vec<usize>,
+    head: usize,
+    tail: usize,
+    length: usize,
+    sum: u64,
+    wanted: u64,
+}
+
+/// What two neighbours add to the sum.
+fn pair(first: usize, second: usize) -> u64 {
+    let mut n = ((first as u64) << 32) ^ second as u64;
+    n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    n ^ (n >> 31)
+}
+
+impl Chain {
+    /// The first `before` places, in order.
+    fn new(mut class: Vec<usize>, before: usize, wanted: &[usize]) -> Self {
+        let (head, tail) = (class.len(), class.len() + 1);
+        class.extend([head, tail]);
+        let mut chain = Self {
+            next: vec![tail; class.len()],
+            previous: vec![head; class.len()],
+            class,
+            head,
+            tail,
+            length: 0,
+            sum: pair(head, tail),
+            wanted: 0,
+        };
+        let ends = std::iter::once(head)
+            .chain(wanted.iter().copied())
+            .chain([tail]);
+        chain.wanted = ends
+            .clone()
+            .zip(ends.skip(1))
+            .fold(0, |sum, (a, b)| sum.wrapping_add(pair(a, b)));
+        for place in 0..before {
+            chain.put(place, chain.last());
+        }
+        chain
+    }
+
+    fn last(&self) -> usize {
+        self.previous[self.tail]
+    }
+
+    fn between(&self, a: usize, b: usize) -> u64 {
+        pair(self.class[a], self.class[b])
+    }
+
+    fn put(&mut self, place: usize, after: usize) {
+        let then = self.next[after];
+        self.sum = self
+            .sum
+            .wrapping_sub(self.between(after, then))
+            .wrapping_add(self.between(after, place))
+            .wrapping_add(self.between(place, then));
+        self.next[after] = place;
+        self.previous[place] = after;
+        self.next[place] = then;
+        self.previous[then] = place;
+        self.length += 1;
+    }
+
+    fn take(&mut self, place: usize) {
+        let (after, then) = (self.previous[place], self.next[place]);
+        self.sum = self
+            .sum
+            .wrapping_sub(self.between(after, place))
+            .wrapping_sub(self.between(place, then))
+            .wrapping_add(self.between(after, then));
+        self.next[after] = then;
+        self.previous[then] = after;
+        self.length -= 1;
+    }
+
+    fn is(&self, wanted: &[usize]) -> bool {
+        if self.length != wanted.len() || self.sum != self.wanted {
+            return false;
+        }
+        let mut at = self.head;
+        wanted.iter().all(|&class| {
+            at = self.next[at];
+            self.class[at] == class
+        })
+    }
+}
+
+/// The plan of a link, if it has one: `None` inside for one that this server
+/// cannot read.
+async fn pending(pool: &PgPool, link: Uuid) -> sqlx::Result<Option<Option<Journal>>> {
+    let stored: Option<Json<serde_json::Value>> =
+        sqlx::query_scalar("SELECT plan FROM service_writes WHERE link_id=$1")
+            .bind(link)
+            .fetch_optional(pool)
+            .await?;
+    Ok(stored.map(|Json(plan)| {
+        (plan["version"] == PLAN_VERSION)
+            .then(|| serde_json::from_value(plan).ok())
+            .flatten()
+    }))
+}
+
+/// Finish a write that stopped halfway.
+async fn recover(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<()> {
+    let link = links::of_owner(pool, account, list).await?;
+    let Some(journal) = pending(pool, link.id).await? else {
+        return Ok(());
+    };
+    let (link, opened) = prepare(pool, account, list).await?;
+    let Some(journal) = journal else {
+        let (remote, _) = read_there(&opened, &link.remote_id).await?;
+        links::wait(pool, link.id, "remote_changed", 0, 0, &remote, None).await?;
+        return Err(Stop("remote_changed").into());
+    };
+    finish(pool, account, list, &link, &opened, journal, false).await
+}
+
+/// Store what is to be done, and do it.
+async fn carry_out(
+    pool: &PgPool,
+    account: Uuid,
+    list: Uuid,
+    state: Sides,
+    restore: bool,
+) -> anyhow::Result<()> {
+    if !restore {
+        keep(pool, account, &state).await?;
+    }
+    let journal = Journal::new(&state, restore);
+    sqlx::query("INSERT INTO service_writes (link_id,plan) VALUES($1,$2)")
+        .bind(state.link.id)
+        .bind(Json(&journal))
+        .execute(pool)
+        .await?;
+    finish(
         pool,
         account,
         list,
         &state.link,
-        &state.local,
-        &songs,
-        &items,
-        &remote,
-        "both",
+        &state.opened,
+        journal,
+        true,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn save(
+/// Do what is left of a plan, then save the list here and the agreed state.
+/// `fresh` says that nothing of it was asked for yet.
+async fn finish(
     pool: &PgPool,
     account: Uuid,
     list: Uuid,
     link: &Link,
-    local: &[Uuid],
-    songs: &[Uuid],
-    items: &[Item],
-    remote: &Playlist,
-    direction: &str,
+    opened: &connect::Opened,
+    journal: Journal,
+    fresh: bool,
 ) -> anyhow::Result<()> {
+    let server = &opened.server;
+    let remote_id = &link.remote_id;
+    let requests = Requests::new(&journal).ok_or(Stop("unreadable"))?;
+    let (mut remote, mut now) = read_there(opened, remote_id).await?;
+    let Some(mut done) = requests.done(&now) else {
+        // Someone changed the playlist. Nothing more is written.
+        if fresh {
+            sqlx::query("DELETE FROM service_writes WHERE link_id=$1")
+                .bind(link.id)
+                .execute(pool)
+                .await?;
+        } else {
+            links::wait(
+                pool,
+                link.id,
+                "remote_changed",
+                journal.added().len(),
+                journal.remove.len(),
+                &remote,
+                None,
+            )
+            .await?;
+        }
+        return Err(Stop("remote_changed").into());
+    };
+    if done < requests.arranged() {
+        for entry in journal.remove.iter().skip(done) {
+            server.remove(remote_id, entry).await?;
+        }
+        let added = journal.added();
+        server
+            .add(
+                remote_id,
+                &added[done.saturating_sub(journal.remove.len())..],
+            )
+            .await?;
+        (remote, now) = read_there(opened, remote_id).await?;
+        done = requests
+            .done(&now)
+            .filter(|&done| done >= requests.arranged())
+            .ok_or(Stop("remote_changed"))?;
+    }
+
+    // The number that each place of the plan has there. Places of one added
+    // title are one, and are given in their order.
+    let mut places: HashMap<Key, VecDeque<usize>> = HashMap::new();
+    let removed: HashSet<usize> = requests.removed.iter().flatten().copied().collect();
+    for (at, key) in requests.keys.iter().enumerate() {
+        if !removed.contains(&at) {
+            places.entry(key.clone()).or_default().push_back(at);
+        }
+    }
+    let before: HashSet<&str> = journal.before.iter().map(String::as_str).collect();
+    let mut numbers: Vec<Option<String>> = vec![None; requests.keys.len()];
+    for entry in &now {
+        let key = match &entry.entry {
+            Some(number) if before.contains(number.as_str()) => Key::Old(number.clone()),
+            _ => Key::New(entry.item.clone()),
+        };
+        let place = places
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front)
+            .ok_or(Stop("remote_changed"))?;
+        numbers[place] = Some(number(entry));
+    }
+    let left = &requests.moves[done - requests.arranged()..];
+    for &(place, after) in left {
+        let entry = numbers[place].as_deref().ok_or(Stop("remote_changed"))?;
+        let after = after.and_then(|after| numbers[after].as_deref());
+        server.move_entry(remote_id, entry, after).await?;
+    }
+    if !left.is_empty() {
+        (remote, now) = read_there(opened, remote_id).await?;
+        if requests.done(&now) != Some(requests.total()) {
+            return Err(Stop("remote_changed").into());
+        }
+    }
+
+    let current = links::members(&mut *pool.acquire().await?, list).await?;
+    let items: Vec<Item> = if journal.restore {
+        let mut items = matched(pool, account, opened.server_id, &now).await?;
+        // What the list here does not hold was removed here, and stays removed.
+        let held: HashSet<Uuid> = current.iter().copied().collect();
+        for item in &mut items {
+            if item.held().is_some_and(|song| !held.contains(&song)) {
+                item.state = State::RemovedHere;
+            }
+        }
+        items
+    } else {
+        // The playlist is in the order of the plan now.
+        debug_assert_eq!(requests.order.len(), now.len());
+        journal
+            .target
+            .iter()
+            .zip(&now)
+            .map(|(step, entry)| Item {
+                entry: entry.clone(),
+                entity: step.entity,
+                state: State::parse(&step.state),
+                proof: step.proof.as_deref().and_then(Proof::parse),
+            })
+            .collect()
+    };
+    let songs = if journal.restore {
+        current.clone()
+    } else {
+        meanwhile(&journal.local, &journal.songs, &current)
+    };
+
     let mut tx = pool.begin().await?;
     links::lock_account(&mut tx, account).await?;
-    // The list changed while the other side was written: nothing is agreed,
-    // and the next run compares again.
-    if links::members(&mut tx, list).await? != local {
+    // Changed right now: the plan stays and the next run finishes.
+    if links::members(&mut tx, list).await? != current {
         return Err(Stop("changed").into());
     }
-    links::write_songs(&mut tx, account, list, local, songs).await?;
-    links::save_items(&mut tx, link.id, items).await?;
+    links::write_songs(&mut tx, account, list, &current, &songs).await?;
+    links::save_items(&mut tx, link.id, &items).await?;
     sqlx::query(
         "UPDATE list_links SET direction=$2,remote_name=$3,remote_changed_at=$4,
             synced_at=clock_timestamp(),attempted_at=clock_timestamp(),error=NULL,
@@ -596,13 +963,82 @@ async fn save(
          WHERE id=$1",
     )
     .bind(link.id)
-    .bind(direction)
+    .bind(if journal.restore { "in" } else { "both" })
     .bind(&remote.name)
     .bind(remote.changed_at)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM service_writes WHERE link_id=$1")
+        .bind(link.id)
+        .execute(&mut *tx)
+        .await?;
+    if journal.restore {
+        sqlx::query(
+            "DELETE FROM service_originals WHERE account_id=$1 AND server_id=$2 AND remote_id=$3",
+        )
+        .bind(account)
+        .bind(opened.server_id)
+        .bind(&link.remote_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
+}
+
+/// The list here after a write, when its owner changed it while the write was
+/// under way: what the write was to bring here is applied to what it holds now.
+fn meanwhile(before: &[Uuid], after: &[Uuid], current: &[Uuid]) -> Vec<Uuid> {
+    if current == before {
+        return after.to_vec();
+    }
+    let mut had: HashMap<Uuid, usize> = HashMap::new();
+    for song in before {
+        *had.entry(*song).or_default() += 1;
+    }
+    // What the write brings here, and what it takes.
+    let mut gone = had.clone();
+    let new: Vec<Uuid> = after
+        .iter()
+        .copied()
+        .filter(|song| {
+            let known = gone.get_mut(song).filter(|left| **left > 0);
+            known.map(|left| *left -= 1).is_none()
+        })
+        .collect();
+    let mut songs: Vec<Uuid> = current
+        .iter()
+        .copied()
+        .filter(|song| {
+            let taken = gone.get_mut(song).filter(|left| **left > 0);
+            taken.map(|left| *left -= 1).is_none()
+        })
+        .collect();
+    songs.extend(new);
+    songs
+}
+
+/// Writes that are under way, for the server to wait for when it stops.
+static WRITES: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Default::default);
+
+/// Run work that writes to another service in a task of its own, so that it
+/// goes on when the request that asked for it is gone. A panic is
+/// `write_failed`.
+pub(crate) async fn detached<T: Send + 'static>(
+    work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> anyhow::Result<T> {
+    let running = WRITES.clone().read_owned().await;
+    tokio::spawn(async move {
+        let _running = running;
+        work.await
+    })
+    .await
+    .unwrap_or_else(|_| Err(Stop("write_failed").into()))
+}
+
+/// Wait until no write is under way.
+pub(crate) async fn settled() {
+    drop(WRITES.write().await);
 }
 
 /// One writer for a list at a time. The lock is held by a connection of its
@@ -632,7 +1068,17 @@ async fn release(mut lock: PgConnection, list: Uuid) {
     }
 }
 
+/// A preview shows nothing while a write is to be finished.
+async fn finished(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<()> {
+    let link = links::of_owner(pool, account, list).await?;
+    if links::unfinished(pool, link.id).await? {
+        return Err(Stop("write_unfinished").into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn preview(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<Preview> {
+    finished(pool, account, list).await?;
     Ok(look(pool, account, list, true).await?.preview())
 }
 
@@ -643,59 +1089,80 @@ pub(crate) async fn confirm(
     list: Uuid,
     token: &str,
 ) -> anyhow::Result<()> {
-    let lock = turn(pool, list).await?;
-    let result = async {
-        let state = look(pool, account, list, false).await?;
-        if state.token().to_string() != token {
-            return Err(Stop("changed").into());
+    let (pool, token) = (pool.clone(), token.to_owned());
+    detached(async move {
+        let lock = turn(&pool, list).await?;
+        let result = async {
+            recover(&pool, account, list).await?;
+            let state = look(&pool, account, list, false).await?;
+            if state.token().to_string() != token {
+                return Err(Stop("changed").into());
+            }
+            carry_out(&pool, account, list, state, false).await
         }
-        carry_out(pool, account, list, state).await
-    }
-    .await;
-    release(lock, list).await;
-    result
+        .await;
+        release(lock, list).await;
+        result
+    })
+    .await
 }
 
-/// A run of a list that is written. A large removal on either side waits,
-/// unless exactly this state was accepted. Says whether it was written.
+/// A run of a list that is written, or has a write to finish. A large removal
+/// on either side waits, unless exactly this state was accepted. Says whether
+/// it was written.
 pub(crate) async fn sync(
     pool: &PgPool,
     account: Uuid,
     list: Uuid,
     accepted: Option<Uuid>,
 ) -> anyhow::Result<bool> {
-    let lock = turn(pool, list).await?;
-    let result = async {
-        let state = look(pool, account, list, false).await?;
-        let (added, removed) = counts(&state);
-        let large = |removed: usize, held: usize| removed > 20 || removed * 4 > held;
-        let token = state.token();
-        if accepted != Some(token)
-            && (large(state.plan.delete.len(), state.entries.len())
-                || large(state.plan.here_removed, state.local.len()))
-        {
-            links::wait(
-                pool,
-                state.link.id,
-                "large_removal",
-                added,
-                removed,
-                &state.remote,
-                Some(token),
-            )
-            .await?;
-            return Ok(false);
-        }
-        carry_out(pool, account, list, state).await?;
-        Ok(true)
+    let pool = pool.clone();
+    detached(async move {
+        let lock = turn(&pool, list).await?;
+        let result = synced(&pool, account, list, accepted).await;
+        release(lock, list).await;
+        result
+    })
+    .await
+}
+
+async fn synced(
+    pool: &PgPool,
+    account: Uuid,
+    list: Uuid,
+    accepted: Option<Uuid>,
+) -> anyhow::Result<bool> {
+    recover(pool, account, list).await?;
+    // Finishing may have been putting back, after which writing is off.
+    if links::of_owner(pool, account, list).await?.direction != "both" {
+        return Ok(true);
     }
-    .await;
-    release(lock, list).await;
-    result
+    let state = look(pool, account, list, false).await?;
+    let (added, removed) = counts(&state);
+    let large = |removed: usize, held: usize| removed > 20 || removed * 4 > held;
+    let token = state.token();
+    if accepted != Some(token)
+        && (large(state.plan.delete.len(), state.entries.len())
+            || large(state.plan.here_removed, state.local.len()))
+    {
+        links::wait(
+            pool,
+            state.link.id,
+            "large_removal",
+            added,
+            removed,
+            &state.remote,
+            Some(token),
+        )
+        .await?;
+        return Ok(false);
+    }
+    carry_out(pool, account, list, state, false).await?;
+    Ok(true)
 }
 
 /// Entries that both sides get and lose.
-fn counts(state: &State_) -> (usize, usize) {
+fn counts(state: &Sides) -> (usize, usize) {
     let add = state.plan.slots.iter().filter(|slot| slot.add.is_some());
     (
         add.count() + state.plan.here_added,
@@ -724,19 +1191,31 @@ pub(crate) async fn decide(
     }
 }
 
-/// Stop writing. The list is followed as before.
+/// Stop writing. The list is followed as before. A write that was not finished
+/// is given up, and the next run then takes nothing out of the list here.
 pub(crate) async fn stop(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<()> {
     let link = links::of_owner(pool, account, list).await?;
     if link.service != connect::PLEX {
         return Err(Stop("unsupported").into());
     }
+    let mut tx = pool.begin().await?;
+    let unfinished = sqlx::query("DELETE FROM service_writes WHERE link_id=$1")
+        .bind(link.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    if unfinished {
+        links::save_items(&mut tx, link.id, &[]).await?;
+    }
     sqlx::query(
-        "UPDATE list_links SET direction='in',waiting=NULL,waiting_token=NULL,waiting_added=NULL,
-            waiting_removed=NULL WHERE id=$1",
+        "UPDATE list_links SET direction='in',error=NULL,waiting=NULL,waiting_token=NULL,
+            waiting_added=NULL,waiting_removed=NULL WHERE id=$1",
     )
     .bind(link.id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -751,11 +1230,7 @@ struct Original {
 }
 
 /// The entries there now, arranged as they were before the first write.
-async fn look_back(
-    pool: &PgPool,
-    account: Uuid,
-    list: Uuid,
-) -> anyhow::Result<(State_, Vec<Line>)> {
+async fn look_back(pool: &PgPool, account: Uuid, list: Uuid) -> anyhow::Result<(Sides, Vec<Line>)> {
     let (link, opened) = prepare(pool, account, list).await?;
     // Only the owner's own.
     let original: Original = sqlx::query_as(
@@ -803,7 +1278,7 @@ async fn look_back(
         .map(|(item, _)| item)
         .collect();
     Ok((
-        State_ {
+        Sides {
             link,
             opened,
             remote,
@@ -821,6 +1296,7 @@ pub(crate) async fn preview_back(
     account: Uuid,
     list: Uuid,
 ) -> anyhow::Result<Preview> {
+    finished(pool, account, list).await?;
     let (state, add) = look_back(pool, account, list).await?;
     Ok(Preview {
         add,
@@ -836,53 +1312,101 @@ pub(crate) async fn put_back(
     list: Uuid,
     token: &str,
 ) -> anyhow::Result<()> {
-    let lock = turn(pool, list).await?;
-    let result = restore(pool, account, list, token).await;
-    release(lock, list).await;
-    result
+    let (pool, token) = (pool.clone(), token.to_owned());
+    detached(async move {
+        let lock = turn(&pool, list).await?;
+        let result = async {
+            recover(&pool, account, list).await?;
+            let (state, _) = look_back(&pool, account, list).await?;
+            if state.token().to_string() != token {
+                return Err(Stop("changed").into());
+            }
+            carry_out(&pool, account, list, state, true).await
+        }
+        .await;
+        release(lock, list).await;
+        result
+    })
+    .await
 }
 
-async fn restore(pool: &PgPool, account: Uuid, list: Uuid, token: &str) -> anyhow::Result<()> {
-    let (state, _) = look_back(pool, account, list).await?;
-    if state.token().to_string() != token {
-        return Err(Stop("changed").into());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_in_a_write_is_an_answer_and_ends_it() {
+        let failed = detached::<()>(async { panic!("in a write") }).await;
+        assert_eq!(
+            super::super::code(&failed.unwrap_err()),
+            Some("write_failed")
+        );
+        settled().await;
     }
-    let (entries, remote) = arrange(
-        &state.opened,
-        &state.link.remote_id,
-        &state.entries,
-        &state.plan.delete,
-        &state.plan.slots,
-    )
-    .await?;
-    let entries: Vec<Entry> = entries.into_iter().flatten().collect();
-    let mut items = matched(pool, account, state.opened.server_id, &entries).await?;
-    // What the list here does not hold was removed here, and stays removed.
-    let held: HashSet<Uuid> = state.local.iter().copied().collect();
-    for item in &mut items {
-        if item.held().is_some_and(|song| !held.contains(&song)) {
-            item.state = State::RemovedHere;
-        }
+
+    #[test]
+    fn a_long_playlist_is_walked_quickly() {
+        let started = Instant::now();
+        let entry = |number: usize| Entry {
+            item: number.to_string(),
+            entry: Some(number.to_string()),
+            ..Entry::default()
+        };
+        let step = |entry: Option<usize>, add: Option<usize>| Step {
+            entry: entry.map(|n| n.to_string()),
+            add: add.map(|n| n.to_string()),
+            entity: None,
+            state: "found".into(),
+            proof: None,
+        };
+        // 5,000 entries turned round, then 500 more.
+        let journal = Journal {
+            version: PLAN_VERSION,
+            restore: false,
+            before: (0..5_000).map(|n| n.to_string()).collect(),
+            remove: Vec::new(),
+            target: (0..5_000)
+                .rev()
+                .map(|n| step(Some(n), None))
+                .chain((0..500).map(|n| step(None, Some(10_000 + n))))
+                .collect(),
+            local: Vec::new(),
+            songs: Vec::new(),
+        };
+        let requests = Requests::new(&journal).unwrap();
+        assert_eq!(requests.arranged(), 500);
+        let added = |n: usize| Entry {
+            entry: Some(format!("new{n}")),
+            ..entry(10_000 + n)
+        };
+        let there: Vec<Entry> = (0..5_000).map(entry).chain((0..500).map(added)).collect();
+        assert_eq!(requests.done(&there), Some(500));
+        let ended: Vec<Entry> = (0..5_000)
+            .rev()
+            .map(entry)
+            .chain((0..500).map(added))
+            .collect();
+        assert_eq!(requests.done(&ended), Some(requests.total()));
+        // Two entries of one's own swapped are no state of the plan.
+        let mut other = ended;
+        other.swap(10, 4_000);
+        assert_eq!(requests.done(&other), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
-    save(
-        pool,
-        account,
-        list,
-        &state.link,
-        &state.local,
-        &state.local,
-        &items,
-        &remote,
-        "in",
-    )
-    .await?;
-    sqlx::query(
-        "DELETE FROM service_originals WHERE account_id=$1 AND server_id=$2 AND remote_id=$3",
-    )
-    .bind(account)
-    .bind(state.opened.server_id)
-    .bind(&state.link.remote_id)
-    .execute(pool)
-    .await?;
-    Ok(())
+
+    #[test]
+    fn a_change_here_during_a_write_is_kept() {
+        let songs = |n: &[u128]| n.iter().copied().map(Uuid::from_u128).collect::<Vec<_>>();
+        // The write brings 4 here and takes 2; the owner added 5 meanwhile.
+        let merged = meanwhile(
+            &songs(&[1, 2, 3]),
+            &songs(&[1, 3, 4]),
+            &songs(&[5, 1, 2, 3]),
+        );
+        assert_eq!(merged, songs(&[5, 1, 3, 4]));
+    }
 }

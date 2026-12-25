@@ -112,8 +112,11 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(rooms::routes())
         .layer(middleware::from_fn(|request: Request, next: Next| {
             // Confirming held files asks the storage for each one, which takes
-            // longer than other changes on a slow share.
-            let slow = request.uri().path().ends_with("/missing/held");
+            // longer than other changes on a slow share. A link of a list talks
+            // to another service, one request at a time.
+            let path = request.uri().path();
+            let slow = path.ends_with("/missing/held")
+                || (path.starts_with("/v1/lists/") && path.contains("/link/"));
             let limit = Duration::from_secs(if slow { 55 } else { 10 });
             limit_changes(limit, request, next)
         }))

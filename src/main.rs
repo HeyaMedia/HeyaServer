@@ -269,6 +269,10 @@ async fn run(
             let joined = joined.unwrap_or_else(|error| Err(error.into()));
             result = std::mem::replace(&mut result, Ok(())).and(joined);
         }
+        // A short write to another service ends; a longer one is finished by
+        // the next run. It has no time of its own: the whole drain, this wait
+        // too, ends after the patience below, 10 or 12 seconds.
+        services::write::settled().await;
     };
     // Event streams and downloads stay open. Clients connect again.
     // With the 5 seconds for leftover tasks this ends before the 20 after which

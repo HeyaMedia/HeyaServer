@@ -77,7 +77,7 @@ type Followed = (
     Option<DateTime<Utc>>,
     bool,
     Option<DateTime<Utc>>,
-    String,
+    bool,
 );
 
 /// Read again the lists that changed there.
@@ -104,19 +104,21 @@ async fn follow(pool: &PgPool) -> anyhow::Result<()> {
         };
         connect::note(pool, opened.id, None).await?;
         let linked: Vec<Followed> = sqlx::query_as(
-            "SELECT list_id,remote_id,remote_changed_at,generated,synced_at,direction
+            "SELECT list_id,remote_id,remote_changed_at,generated,synced_at,
+                    direction='both'
+                        OR EXISTS (SELECT FROM service_writes w WHERE w.link_id=list_links.id)
                  FROM list_links
                  WHERE connection_id=$1",
         )
         .bind(opened.id)
         .fetch_all(pool)
         .await?;
-        for (list, remote_id, changed_at, generated, synced_at, direction) in linked {
+        for (list, remote_id, changed_at, generated, synced_at, written) in linked {
             let there = remote.iter().find(|list| list.id == remote_id);
             let stale = generated
                 && synced_at.is_none_or(|at| (Utc::now() - at).num_hours() >= GENERATED_HOURS);
-            // A list that is written may have changed here alone.
-            let written = direction == "both";
+            // A list that is written may have changed here alone, and a write
+            // that stopped halfway is finished.
             // A list that is gone there stays here, and its link says so.
             if there.is_none_or(|there| there.changed_at != changed_at || stale || written)
                 && links::run(pool, account, list, links::Consent::Ask)
