@@ -54,9 +54,9 @@ const SOON: Duration = Duration::from_secs(5);
 const LONGEST: Duration = Duration::from_secs(3_600);
 /// What one run may spend, so that the service has room for matching.
 const BUDGET: Duration = Duration::from_secs(10);
-/// What one run may spend on titles in another script, which looks through
-/// every album with a song that could move.
-const TITLES: Duration = Duration::from_secs(30);
+/// What one run may spend on each of the two passes that look through the whole
+/// library: shared recordings, and titles in another script.
+const WHOLE_LIBRARY: Duration = Duration::from_secs(30);
 /// Albums compared side by side.
 const ALBUMS: usize = 16;
 fn plain(text: &str) -> String {
@@ -1199,7 +1199,7 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
                 client,
                 &mut state.cache.fork(),
                 &mut state.shared,
-                Instant::now() + BUDGET,
+                Instant::now() + WHOLE_LIBRARY,
             )
             .await?;
             let titled = translated::pass(
@@ -1207,7 +1207,7 @@ pub(super) async fn run(pool: &PgPool, client: &Client) {
                 client,
                 &mut state.cache.fork(),
                 &mut state.titles,
-                Instant::now() + TITLES,
+                Instant::now() + WHOLE_LIBRARY,
             )
             .await?;
             Ok(done && titled && moved)
