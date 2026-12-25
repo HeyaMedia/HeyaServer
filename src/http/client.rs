@@ -842,18 +842,18 @@ pub(crate) use display::choose as choose_artwork;
 mod progress;
 pub(in crate::http) mod reading;
 
-/// The songs among these that the account may see, each with its album.
-pub(in crate::http) async fn seen_songs(
+/// The items among these that the account may see, read in one statement. None
+/// of their display facts, which playing a list does not need.
+pub(in crate::http) async fn seen_items(
     pool: &PgPool,
     account: Uuid,
     ids: &[Uuid],
-) -> sqlx::Result<Vec<(Uuid, Option<Uuid>)>> {
-    let rows: Vec<Item> = sqlx::query_as(visible!("AND i.id=ANY($2) AND i.kind='track'"))
+) -> sqlx::Result<Vec<Item>> {
+    sqlx::query_as(visible!("AND i.id=ANY($2)"))
         .bind(account)
         .bind(ids)
         .fetch_all(pool)
-        .await?;
-    Ok(rows.iter().map(|row| (row.id, row.parent_id)).collect())
+        .await
 }
 
 pub(in crate::http) async fn audio_item(

@@ -1,6 +1,9 @@
 //! What a client needs to keep songs on its own disk: the file that playback
 //! would choose, its version, size and levels. No playback session is made.
 use super::*;
+use crate::http::client::seen_items;
+use futures_util::stream::{self, StreamExt};
+use std::{collections::HashMap, time::Instant};
 
 const MAX: usize = 20;
 
@@ -81,14 +84,39 @@ pub(super) async fn prepare_downloads(
         return Err(ApiError::new(StatusCode::FORBIDDEN, "download_not_allowed"));
     }
     let quality = req.profile.take_music_quality();
+    let started = Instant::now();
+    // What the account may see is read once for the whole list.
+    let ids: Vec<_> = req.items.iter().map(|item| item.item_id).collect();
+    let mut seen = HashMap::new();
+    for item in seen_items(&pool, session.user, &ids).await? {
+        seen.insert(item.id, item);
+    }
+    let mut songs = Vec::with_capacity(req.items.len());
+    for (place, wanted) in req.items.iter().enumerate() {
+        let mut item = seen.remove(&wanted.item_id);
+        // A song that the list names twice.
+        if item.is_none() && ids[..place].contains(&wanted.item_id) {
+            item = seen_items(&pool, session.user, &[wanted.item_id])
+                .await?
+                .pop();
+        }
+        songs.push(plan_song(&pool, &session, item, wanted, &req.profile));
+    }
+    let seen_ms = started.elapsed().as_millis() as u64;
+    // Four at a time, so that a long list never crowds out playback.
+    let planned: Vec<_> = stream::iter(songs).buffered(4).collect().await;
+    let planned_ms = started.elapsed().as_millis() as u64;
     let mut items = Vec::with_capacity(req.items.len());
-    // One song at a time, so that a long list never crowds out playback.
-    for item in &req.items {
-        let found = download(&pool, &session, item, &req.profile, quality).await;
+    // Smaller copies are asked for in the order of the list.
+    for (wanted, planned) in req.items.iter().zip(planned) {
+        let found = match planned {
+            Ok(planned) => download(&pool, &session, wanted, planned, &req.profile, quality).await,
+            Err(error) => Err(error),
+        };
         items.push(found.unwrap_or_else(|error| {
             let (status, problem) = error.into_problem();
             PreparedSong {
-                item_id: item.item_id,
+                item_id: wanted.item_id,
                 status: if status == StatusCode::TOO_MANY_REQUESTS {
                     SongStatus::Preparing
                 } else {
@@ -99,28 +127,46 @@ pub(super) async fn prepare_downloads(
             }
         }));
     }
+    tracing::info!(
+        songs = items.len(),
+        seen_ms,
+        planned_ms,
+        total_ms = started.elapsed().as_millis() as u64,
+        "prepared songs to keep"
+    );
     Ok(Json(PreparedSongs { items }))
 }
 
-async fn download(
+/// What a song plays from, and what a player needs to know about it.
+struct Planned {
+    selection: Selection,
+    candidate: Candidate,
+    loudness: loudness::Loudness,
+    gapless: loudness::Gapless,
+    audible: Audible,
+}
+
+async fn plan_song(
     pool: &PgPool,
     session: &Session,
+    item: Option<Item>,
     wanted: &SongToPrepare,
     profile: &Profile,
-    quality: Option<u32>,
-) -> Result<PreparedSong> {
-    let order = AudioOrderRequest {
-        item: wanted.item_id,
-        member: None,
-        intent: AudioIntent::Start,
-        context: None,
-        repeat: Repeat::Off,
-    };
-    let mut selection = select(pool, session.user, &order).await?;
-    if selection.id != wanted.item_id || !selection.item.is_track() {
+) -> Result<Planned> {
+    let item = item.ok_or_else(hidden)?;
+    if !item.is_track() {
         return Err(bad("not_a_track"));
     }
-    selection.order.chosen = wanted.file_id;
+    let id = wanted.item_id;
+    let mut order = Sequence::new("track", id, vec![id], None)?;
+    order.chosen = wanted.file_id;
+    let selection = Selection {
+        id,
+        item,
+        order,
+        chapter: None,
+        only: None,
+    };
     // The music limit is applied below, to the copy that is kept.
     let mut planning = session.clone();
     planning.rights.limits.max_music_kbps = None;
@@ -131,8 +177,7 @@ async fn download(
     let file_id = candidate.file_id;
     let stamp = candidate.source.file.stamp.clone();
     let stream = candidate.stream();
-    let (mut loudness, mut gapless) =
-        loudness::describe(&candidate.source.probe, stream, wanted.album);
+    let (mut loudness, gapless) = loudness::describe(&candidate.source.probe, stream, wanted.album);
     // A list of songs never waits and never measures. The client names its
     // songs through `/v1/songs/analyze`, in playing order, and asks again.
     if profile.bit_perfect {
@@ -153,6 +198,34 @@ async fn download(
     } else {
         Audible::default()
     };
+    Ok(Planned {
+        selection,
+        candidate,
+        loudness,
+        gapless,
+        audible,
+    })
+}
+
+async fn download(
+    pool: &PgPool,
+    session: &Session,
+    wanted: &SongToPrepare,
+    planned: Planned,
+    profile: &Profile,
+    quality: Option<u32>,
+) -> Result<PreparedSong> {
+    let Planned {
+        selection,
+        candidate,
+        loudness,
+        mut gapless,
+        audible,
+    } = planned;
+    let file_id = candidate.file_id;
+    let stamp = candidate.source.file.stamp.clone();
+    let stream = candidate.stream();
+    let duration_ms = candidate.plan.duration_ms;
     let mut download = PreparedSong {
         item_id: wanted.item_id,
         file_id: Some(file_id),
@@ -190,7 +263,18 @@ async fn download(
             "/v1/files/{file_id}/audio.m4a?stream={stream}&kbps={kbps}"
         ));
     } else {
-        let size = files::open(pool, &candidate.source.file).await?.size();
+        // The size that the scan read. Fetching the file checks that it is
+        // still this version, so the folder is not asked here.
+        let size: Option<i64> = sqlx::query_scalar(
+            "SELECT size_bytes FROM library_files WHERE id=$1 AND content_stamp=$2",
+        )
+        .bind(file_id)
+        .bind(&stamp)
+        .fetch_optional(pool)
+        .await?;
+        let size = size
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "rescan_required"))?;
         download.kbps = plan::positive(&stream["bit_rate"]).map(|bits| bits / 1000);
         download.version = Some(files::version(file_id, &stamp));
         download.size_bytes = Some(size);

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     http::{
-        client::{audible_of, preferred_files, seen_songs, with_pick},
+        client::{audible_of, preferred_files, seen_items, with_pick},
         events,
     },
     sonic::now,
@@ -137,9 +137,12 @@ struct Stored {
 /// whole list. Only a pick and a file of a copy are looked up song by song.
 async fn read(pool: &PgPool, session: &Session, songs: &[Song]) -> Result<Vec<Found>> {
     let ids: Vec<_> = songs.iter().map(|song| song.id).collect();
-    let seen: HashMap<_, _> = seen_songs(pool, session.user, &ids)
+    // Each song with its album.
+    let seen: HashMap<_, _> = seen_items(pool, session.user, &ids)
         .await?
         .into_iter()
+        .filter(Item::is_track)
+        .map(|item| (item.id, item.parent()))
         .collect();
     let mut own = HashMap::<Uuid, Vec<Uuid>>::new();
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
