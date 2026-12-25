@@ -631,16 +631,19 @@ async fn people(
                 WHEN strpos(' '||heya_search_fold(name),' '||heya_search_fold($7))>0 THEN 1
                 ELSE 2 END AS fit
             FROM found),
+        -- Names sort as the titles of artists and songs do, by code point.
         page AS (
             SELECT * FROM ranked
-            ORDER BY fit,CASE WHEN $4 THEN tracks END DESC,lower(name),key LIMIT $5 OFFSET $6)
+            ORDER BY fit,CASE WHEN $4 THEN tracks END DESC,lower(name) COLLATE \"C\",key
+            LIMIT $5 OFFSET $6)
         SELECT count.total,page.key,page.name,page.mbid,a.id AS artist_id,page.tracks,page.albums
         FROM (SELECT count(*) AS total FROM found) count
         LEFT JOIN page ON true
         LEFT JOIN entities a ON a.id=page.artist_id AND a.available AND a.library_id IN (
             SELECT g.library_id FROM library_access g JOIN libraries l ON l.id=g.library_id
             WHERE g.account_id=$1 AND l.removed_at IS NULL)
-        ORDER BY page.fit,CASE WHEN $4 THEN page.tracks END DESC,lower(page.name),page.key",
+        ORDER BY page.fit,CASE WHEN $4 THEN page.tracks END DESC,
+            lower(page.name) COLLATE \"C\",page.key",
     )
     .bind(session.user)
     .bind(wanted)
