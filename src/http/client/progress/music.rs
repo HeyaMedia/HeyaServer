@@ -66,7 +66,9 @@ pub(super) async fn save(
         session.user,
         item,
         store::Observation {
-            position: Some(position),
+            // A song has no place to go on from. The play below keeps where
+            // this one play was.
+            position: Some(0),
             finished: input.finished,
             preferred_file: None,
             observed_at: at,

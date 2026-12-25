@@ -9,7 +9,7 @@ use crate::http::{
         Audible, Item, audible, audio_item, audio_label, copy_files, picked_file, preferred_file,
         reading::Chapter,
     },
-    profile::playback_queue,
+    profile::{playback_queue, queued_song},
 };
 use axum::http::HeaderMap;
 
@@ -197,13 +197,13 @@ impl Sequence {
         // Use the entire playable album, including discs outside the client's page.
         let (albums, hidden_tracks) =
             crate::http::client::album_copies(pool, user, req.item).await?;
-        let rows = sqlx::query_as::<_, (Uuid, Option<chrono::DateTime<chrono::Utc>>, bool)>(
-            "SELECT i.id,p.last_played_at,coalesce(p.finished,false)
+        // An album of music starts at its first song, also on a resume.
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            "SELECT i.id
              FROM entities root JOIN libraries l ON l.id=root.library_id AND l.removed_at IS NULL
              JOIN library_access a ON a.library_id=root.library_id
              JOIN entities i ON i.parent_id=root.id AND i.library_id=root.library_id
              JOIN music_tracks t ON t.id=i.id
-             LEFT JOIN entity_progress p ON p.account_id=a.account_id AND p.entity_id=i.id
              WHERE root.id=ANY($1) AND a.account_id=$2 AND root.kind='album' AND root.available
                AND i.id NOT IN (SELECT unnest($3::uuid[])) AND i.available AND i.kind='track' AND EXISTS (
                  SELECT FROM entity_files link JOIN library_files f ON f.id=link.file_id
@@ -216,23 +216,7 @@ impl Sequence {
         .bind(hidden_tracks)
         .fetch_all(pool)
         .await?;
-        let mut order = Self::new(
-            "album",
-            req.item,
-            rows.iter().map(|r| r.0).collect(),
-            req.member,
-        )?;
-        if req.member.is_none()
-            && req.intent == AudioIntent::Resume
-            && let Some((index, row)) = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.1.is_some())
-                .max_by_key(|(_, r)| r.1)
-        {
-            order.index = (index + usize::from(row.2)) % rows.len();
-        }
-        Ok(order)
+        Self::new("album", req.item, ids, req.member)
     }
 
     async fn queue(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Self> {
@@ -906,10 +890,17 @@ async fn issue(
         .as_ref()
         .and_then(|c| c.duration_ms)
         .unwrap_or_else(|| i64::try_from(prepared.plan.duration_ms).unwrap_or(i64::MAX));
-    let resume = chapter.as_ref().map_or_else(
-        || item.resume_position.unwrap_or_default(),
-        |c| c.resume_position,
-    );
+    // A chapter goes on from its place. A song only as the queue's waiting one.
+    let resume = match &chapter {
+        Some(chapter) => chapter.resume_position,
+        None if req.order.intent == AudioIntent::Resume && req.order.context.is_some() => {
+            queued_song(pool, session.user)
+                .await?
+                .filter(|(song, _)| *song == req.order.item)
+                .map_or(0, |(_, ms)| ms)
+        }
+        None => 0,
+    };
     let position_ms = if req.order.intent == AudioIntent::Resume
         && resume > 0
         && (duration == 0 || resume < duration)

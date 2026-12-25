@@ -157,8 +157,9 @@ pub(super) async fn ensure(conn: &mut PgConnection, user: Uuid, kind: &str) -> s
         .await
 }
 
+/// A queue's time says when its song was last chosen, which its writes are not.
 async fn touch(conn: &mut PgConnection, list: Uuid) -> sqlx::Result<()> {
-    sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE id=$1")
+    sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE id=$1 AND type<>'queue'")
         .bind(list)
         .execute(conn)
         .await?;

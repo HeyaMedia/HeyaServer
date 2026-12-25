@@ -704,7 +704,7 @@ macro_rules! visible {
     coalesce(tr.track_number,ep.episode_number,se.season_number) AS number,
     CASE WHEN i.kind IN ('artist','album','series','season') THEN
         (SELECT count(*) FROM entities child WHERE child.parent_id=i.id AND child.available) ELSE 0 END children,
-    p.position,
+    p.position*(i.kind<>'track')::int AS position,
     CASE WHEN p.reading_spine_item IS NOT NULL THEN 'chapter' ELSE p.position_unit END AS unit,
     coalesce(p.continue_hidden,false) AS continue_hidden, p.finished, ps.season_number AS season,
     p.updated_at AS progress_at,
@@ -718,10 +718,11 @@ macro_rules! visible {
             CASE WHEN p.reading_spine_item IS NOT NULL AND p.reading_progression IS NOT NULL
             THEN jsonb_build_object('href',p.reading_spine_item,'progression',p.reading_progression) END))
     END AS reading_state,
-    CASE WHEN p.finished OR p.position>0 OR p.reading_progression>0 THEN p.updated_at END AS viewed_at,
+    CASE WHEN p.finished OR (i.kind<>'track' AND p.position>0) OR p.reading_progression>0 THEN p.updated_at
+        WHEN i.kind='track' THEN p.last_played_at END AS viewed_at,
     CASE WHEN i.kind IN ('movie','series','episode','book','audiobook','track') THEN
       CASE WHEN p.finished THEN 'watched'
-           WHEN p.position>0 OR p.reading_progression>0 THEN 'in_progress'
+           WHEN (i.kind<>'track' AND p.position>0) OR p.reading_progression>0 THEN 'in_progress'
            ELSE 'unwatched' END
     END AS watch_state,
     parent.display_title AS parent_title, series.display_title AS series_title,
@@ -909,7 +910,7 @@ async fn items(
         AND ($4='' OR i.search_terms ILIKE $4 ESCAPE '!' OR i.display_title ILIKE $4 ESCAPE '!')
         AND ($5 IS NULL OR CASE WHEN i.kind='series'
             THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END=$5)
-        AND (NOT $6 OR ((p.position>0 OR p.reading_progression>0)
+        AND (NOT $6 OR ((p.position>0 OR p.reading_progression>0) AND i.kind<>'track'
             AND NOT p.finished AND NOT p.continue_hidden
             AND (i.kind NOT IN ('movie','episode') OR p.position>=1000)))
         ORDER BY CASE WHEN $6 THEN p.updated_at END DESC NULLS LAST,

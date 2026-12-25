@@ -381,6 +381,30 @@ async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> 
     Ok(tx)
 }
 
+/// The queue's current song and the place where it waits. A song starts at 0
+/// from everywhere. The one exception is the queue's own current song, when the
+/// newest play of all songs is of it, was not completed, and is newer than the
+/// last choice of a song in the queue (the queue row's `updated_at`). None when
+/// the queue has no current song.
+pub(super) async fn queued_song(
+    db: impl sqlx::PgExecutor<'_>,
+    user: Uuid,
+) -> sqlx::Result<Option<(Uuid, i64)>> {
+    sqlx::query_as(
+        "SELECT m.entity_id,coalesce((SELECT last.last_position_ms FROM (
+                SELECT e.entity_id,e.completed,e.last_at,e.last_position_ms
+                FROM play_events e JOIN entities i ON i.id=e.entity_id AND i.kind='track'
+                WHERE e.account_id=$1 ORDER BY e.last_at DESC LIMIT 1) last
+            WHERE last.entity_id=m.entity_id AND NOT last.completed AND last.last_at>q.updated_at),0)
+         FROM lists q JOIN list_items m ON m.id=q.current_item_id
+         JOIN entities song ON song.id=m.entity_id AND song.kind='track'
+         WHERE q.account_id=$1 AND q.type='queue'",
+    )
+    .bind(user)
+    .fetch_optional(db)
+    .await
+}
+
 /// The playback sequence uses the same grant-filtered order as queue operations.
 pub(super) async fn playback_queue(
     pool: &PgPool,
@@ -487,6 +511,16 @@ async fn page(
             rows
         }
     };
+    if section == Section::Queue {
+        let place = queued_song(&mut *conn, user).await?.map_or(0, |(_, ms)| ms);
+        for (_, key, value) in &mut rows {
+            if key == "active"
+                && let Some(queue) = value.as_object_mut()
+            {
+                queue.insert("position_ms".into(), place.into());
+            }
+        }
+    }
     rows.sort_unstable_by_key(|row| row.0);
     if let Some(after) = after {
         rows.retain(|(id, _, _)| *id > after);
@@ -586,6 +620,11 @@ async fn change(
             let media = Media::load(&mut tx, user, entry.references(), true, true).await?;
             queue::reject_podcasts(entry.references(), &media)?;
             entry.validate(&media)?;
+            // A queue written whole chooses its song anew: it starts at 0.
+            sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE account_id=$1 AND type='queue'")
+                .bind(session.user)
+                .execute(&mut *tx)
+                .await?;
         }
         changed |= lists::save(&mut tx, user, section, &key, entry).await?;
     }

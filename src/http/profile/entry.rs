@@ -183,6 +183,11 @@ impl Section {
                 Entry::AudioBookmark(mark)
             }
             Self::Queue => {
+                // The place that a read adds to the queue is not the writer's to set.
+                let mut value = value;
+                if let Some(queue) = value.as_object_mut() {
+                    queue.remove("position_ms");
+                }
                 let queue: Queue = decode(value)?;
                 if queue.index >= queue.items.len().max(1) {
                     return Err(invalid());

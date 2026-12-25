@@ -317,7 +317,7 @@ impl Filter {
         if self.resumable {
             sql.push(
                 " AND EXISTS (SELECT FROM entity_progress w WHERE w.entity_id=e.id
-                    AND w.account_id=viewer.id AND NOT w.finished AND w.position>0)",
+                    AND w.account_id=viewer.id AND NOT w.finished AND w.position>0) AND e.kind<>'track'",
             );
         }
         // Apps see the network of a show as its studio.

@@ -1267,6 +1267,13 @@ impl Store<'_> {
             return Ok(self.save("active", Entry::Queue(old)).await?);
         }
 
+        // Choosing a song, also the same one again, starts it at 0.
+        if matches!(action, Action::Replace { .. } | Action::Select { .. }) {
+            sqlx::query("UPDATE lists SET updated_at=clock_timestamp() WHERE account_id=$1 AND type='queue'")
+                .bind(self.user)
+                .execute(&mut *self.conn)
+                .await?;
+        }
         let mut members = visible.clone();
         let mut selected = current;
         let mut purpose = old.purpose;

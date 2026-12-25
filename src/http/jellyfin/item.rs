@@ -208,7 +208,8 @@ const ROWS: &str = concat!(
         e.release_date,e.duration_ms,e.audience_rating,e.critic_rating,e.added_at,e.changed_at,
         p.display_title AS parent_title,s.id AS series_id,s.display_title AS series_title,
         coalesce(se.season_number,ep.episode_number) AS number,ps.season_number AS parent_number,
-        tv.status,CASE WHEN g.position_unit='ms' AND NOT g.finished THEN g.position ELSE 0 END AS position,
+        tv.status,CASE WHEN g.position_unit='ms' AND NOT g.finished AND e.kind<>'track'
+            THEN g.position ELSE 0 END AS position,
         coalesce(g.finished,false) AS finished,coalesce(g.play_count,0) AS play_count,g.last_played_at,
         EXISTS (SELECT FROM list_items m JOIN lists own ON own.id=m.list_id
             WHERE m.entity_id=e.id AND own.account_id=$3 AND own.type='saved') AS saved,

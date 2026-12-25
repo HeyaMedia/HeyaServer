@@ -287,7 +287,7 @@ pub(super) async fn save(
             queue_music_seed_id=$7, queue_music_remaining=$8, queue_music_approximate=$9,
             queue_page_view=$10, queue_page_library_id=$11, queue_page_entity_id=$12, queue_page_list_id=$13,
             queue_page_sort=$14, queue_page_order=$15, queue_page_limit=$16, queue_page_offset=$17,
-            seed_key=$18, queue_dj=$19, updated_at=clock_timestamp() WHERE account_id=$1 AND id=$2 AND type='queue'",
+            seed_key=$18, queue_dj=$19 WHERE account_id=$1 AND id=$2 AND type='queue'",
     ).bind(user).bind(id).bind(rows.get(queue.index).filter(|r| !r.queue_removed).map(|r| r.id))
         .bind(queue.shuffle.is_some()).bind(queue.purpose.map(|_| "album_playback"))
         .bind(queue.shuffle.and_then(|shuffle| shuffle.seed).map(i64::from))

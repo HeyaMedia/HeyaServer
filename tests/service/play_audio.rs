@@ -348,12 +348,13 @@ async fn music(
         .collect();
     assert_eq!(kinds, ["album", "artist", "track"]);
     let resume = play(second, parent, "resume", json!({}), 201).await;
-    assert_eq!(resume["index"], 1);
-    assert_eq!(resume["position_ms"], 3456);
-    assert_eq!(resume["file_position_ms"], 3456);
+    // A song has no place, and an album of songs starts at its first.
+    assert_eq!(resume["index"], 0);
+    assert_eq!(resume["position_ms"], 0);
+    assert_eq!(resume["file_position_ms"], 0);
     assert_eq!(
         play(second, two, "resume", json!({}), 201).await["position_ms"],
-        3456
+        0
     );
     assert_eq!(
         start(second, parent, json!({"member":two})).await["position_ms"],
@@ -362,7 +363,7 @@ async fn music(
     observe(api, two, 6000, "ms", json!({"finished":true})).await;
     assert_eq!(
         play(second, parent, "resume", json!({}), 201).await["item"]["id"],
-        three
+        one
     );
     assert_eq!(
         start(api, parent, json!({"member":three,"repeat":"all"})).await["next_id"],
@@ -598,7 +599,7 @@ impl Reports<'_> {
     }
 }
 
-async fn age(db: &PgPool, playback: &Value) {
+pub(super) async fn age(db: &PgPool, playback: &Value) {
     sqlx::query("UPDATE playback_sessions SET created_at=now()-interval '10 seconds' WHERE id=$1")
         .bind(id(&playback["id"]))
         .execute(db)
@@ -654,7 +655,7 @@ async fn play_counts(clients: &Clients<'_>, db: &PgPool, [one, two, _]: [&str; 3
     assert_eq!(b["play_count"], 1);
     assert_eq!(
         reports.save(api, (3, 3500, 200), json!({}), 200).await["position"],
-        3200
+        0
     );
     assert_eq!(
         reports
@@ -686,7 +687,7 @@ async fn play_counts(clients: &Clients<'_>, db: &PgPool, [one, two, _]: [&str; 3
     };
     let late = reports.save(api, (7, 3300, 4500), json!({}), 200).await;
     assert_eq!(late["play_count"], 2);
-    assert_eq!(late["position"], 1400);
+    assert_eq!(late["position"], 0);
 }
 
 const FIRST_PRESSING: &str = "11111111-1111-4111-8111-111111111111";

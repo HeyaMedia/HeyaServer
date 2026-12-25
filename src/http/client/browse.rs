@@ -1931,8 +1931,8 @@ fn start_history(sql: &mut QueryBuilder<Postgres>, user: Uuid, libs: &[Uuid], ki
     let series = kinds.iter().any(|k| matches!(*k, "tv" | "anime"));
     sql.push("WITH viewer AS (SELECT ").push_bind(user).push("::uuid account_id),
         activity AS (SELECT p.entity_id AS item_id, b.parent_id,b.kind,b.library_id,
-        CASE WHEN p.finished THEN 'watched' ELSE 'in_progress' END state,
-        CASE WHEN p.finished THEN 1.0
+        CASE WHEN p.finished OR b.kind='track' THEN 'watched' ELSE 'in_progress' END state,
+        CASE WHEN p.finished OR b.kind='track' THEN 1.0
         WHEN p.position_unit='percent' THEN p.position::double precision/100
         WHEN p.position_unit='page' THEN (
             SELECT least(1.0,p.position::double precision/nullif(d.value::bigint,0))
@@ -1940,12 +1940,15 @@ fn start_history(sql: &mut QueryBuilder<Postgres>, user: Uuid, libs: &[Uuid], ki
             ORDER BY d.ordinal LIMIT 1)
         WHEN p.position_unit='ms' AND b.duration_ms>0 THEN
             least(1.0,p.position::double precision/b.duration_ms)
-        END progress, p.updated_at viewed
+        END progress, CASE WHEN b.kind='track' THEN coalesce(p.last_played_at,p.updated_at)
+            ELSE p.updated_at END viewed
         FROM entity_progress p JOIN entities b ON b.id=p.entity_id CROSS JOIN viewer v
         WHERE p.account_id=v.account_id AND b.available AND b.kind<>'series'")
         .push(crate::rights::age_open!("b", "v.account_id"))
         .push("
-        AND (p.finished OR p.position>0 OR p.reading_progression>0)
+        -- A song has no place; its history is that it was played.
+        AND (p.finished OR p.reading_progression>0
+            OR CASE WHEN b.kind='track' THEN p.play_count>0 ELSE p.position>0 END)
         AND b.library_id=ANY(")
         .push_bind(libs).push(")), ");
     if series {

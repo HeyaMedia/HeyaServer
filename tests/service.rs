@@ -88,6 +88,8 @@ mod search;
 #[cfg(target_os = "macos")]
 #[path = "service/share.rs"]
 mod share;
+#[path = "service/song_resume.rs"]
+mod song_resume;
 #[path = "service/sonic.rs"]
 mod sonic;
 #[path = "service/sonic_recommendations.rs"]
