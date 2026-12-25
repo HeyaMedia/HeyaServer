@@ -93,7 +93,8 @@ async fn due(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Target>> {
                 coalesce(season_item.parent_id, e.id) AS work,
                 coalesce(series.anime, false) AS anime,
                 coalesce(series.episode_order='thexem', false) AS tvdb_order,
-                season.season_number AS season, episode.episode_number AS episode,
+                tvdb.season,
+                tvdb.number AS episode,
                 (SELECT count(*) > 1 FROM entity_files other
                  JOIN entities o ON o.id=other.entity_id AND o.kind='episode'
                  WHERE other.file_id=f.id) AS shared
@@ -103,6 +104,7 @@ async fn due(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<Target>> {
          LEFT JOIN entities season_item ON season_item.id=e.parent_id AND e.kind='episode'
          LEFT JOIN tv_seasons season ON season.id=season_item.id
          LEFT JOIN tv_episodes episode ON episode.id=e.id
+         LEFT JOIN tvdb_episodes tvdb ON tvdb.id=e.id
          LEFT JOIN tv_series series ON series.id=season_item.parent_id
          WHERE f.id=$1 AND f.class='primary' AND f.duration_ms>0
            -- Times for a whole movie do not fit one part of it.

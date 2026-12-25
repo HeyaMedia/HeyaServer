@@ -19,6 +19,8 @@ use crate::support::eventually;
 
 #[path = "metadata_edits.rs"]
 mod metadata_edits;
+#[path = "show_order.rs"]
+mod show_order;
 
 type Index = Arc<Mutex<Catalogue>>;
 

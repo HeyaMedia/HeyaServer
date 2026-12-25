@@ -557,6 +557,13 @@ pub(super) async fn scope(
         // Both pages must describe the same series revision. Only the series
         // exposes source numbering across the boundaries of individual seasons.
         links.extend(reader.links(parent.entity_id, &["placement"]).await?);
+        // The seasons that TheXEM's order replaces, for a show without it.
+        if links
+            .iter()
+            .any(|link| link.relation == "season" && link.source.as_deref() == Some("thexem"))
+        {
+            links.extend(reader.links(parent.entity_id, &["source_season"]).await?);
+        }
     }
     Ok(links)
 }

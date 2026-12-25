@@ -350,7 +350,20 @@ pub(super) async fn entries(pool: &PgPool, user: Uuid, window: &Window) -> Resul
             kept.channel.clone_from(&broadcast.channel);
         }
     }
-    let mut episodes: Vec<_> = entries.into_values().collect();
+    let mut episodes: Vec<_> = entries
+        .into_iter()
+        .map(|((work, ..), mut entry)| {
+            // Everything above counts as the broadcast does.
+            if let Some(&series) = copies.get(&entry.series_id)
+                && series.episode_order.is_some()
+            {
+                let held = held.get(&work).map_or(&[][..], Vec::as_slice);
+                (entry.season, entry.number) = missing::place(entry.season, entry.number, held);
+                entry.milestone = milestone(series, None, entry.season, entry.number, None);
+            }
+            entry
+        })
+        .collect();
     episodes.sort_by_cached_key(|e| {
         (
             e.date,

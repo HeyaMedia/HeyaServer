@@ -45,8 +45,12 @@ pub(super) struct Series {
 #[derive(sqlx::FromRow)]
 pub(super) struct Owned {
     pub series: Uuid,
+    /// The numbers that a broadcast and a saved list count by.
     pub season: i32,
     pub number: i32,
+    /// The numbers that the server shows.
+    shown_season: i32,
+    shown_number: i32,
     pub id: Uuid,
     pub title: String,
     pub date: Option<NaiveDate>,
@@ -94,18 +98,45 @@ pub(super) async fn episodes(pool: &PgPool, series: &[Uuid]) -> sqlx::Result<Vec
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT season.parent_id AS series,s.season_number AS season,n.episode_number AS number,
+        "SELECT season.parent_id AS series,tvdb.season,tvdb.number,
+            s.season_number AS shown_season,n.episode_number AS shown_number,
             e.id,e.display_title AS title,e.release_date AS date,e.duration_ms,
-            m.document_key AS season_key,m.season_order IS NOT NULL AS ordered
+            CASE WHEN tvdb.season=s.season_number
+                THEN m.document_key END AS season_key,m.season_order IS NOT NULL AS ordered
          FROM entities season JOIN tv_seasons s ON s.id=season.id
          JOIN entities e ON e.parent_id=season.id AND e.kind='episode' AND e.available
          JOIN tv_episodes n ON n.id=e.id
+         JOIN tvdb_episodes tvdb ON tvdb.id=e.id
          LEFT JOIN entity_metadata m ON m.entity_id=season.id
          WHERE season.parent_id=ANY($1) AND season.kind='season' AND season.available",
     )
     .bind(series)
     .fetch_all(pool)
     .await
+}
+
+/// Where the server shows an episode of this broadcast number, or would show
+/// it: as far from its number as the nearest one that it has, of the same
+/// season or else of the last one before it.
+pub(super) fn place(season: i32, number: i32, owned: &[&Owned]) -> (i32, i32) {
+    let near = owned
+        .iter()
+        .filter(|e| e.season == season)
+        .min_by_key(|e| ((e.number - number).abs(), e.number));
+    if let Some(near) = near {
+        return (
+            near.shown_season,
+            (near.shown_number + number - near.number).max(0),
+        );
+    }
+    let before = owned
+        .iter()
+        .filter(|e| (1..season).contains(&e.season) && e.number == e.shown_number)
+        .max_by_key(|e| (e.season, e.number));
+    match before {
+        Some(before) => (before.shown_season + season - before.season, number),
+        None => (season, number),
+    }
 }
 
 /// Yesterday in UTC is still today in the west.
@@ -119,7 +150,6 @@ pub(super) fn aired(episode: &Broadcast, now: DateTime<Utc>) -> bool {
 /// Whether the seasons on the server and the broadcast count alike.
 pub(super) fn aligned(series: &Series, schedule: &Schedule, owned: &[&Owned]) -> bool {
     !series.anime
-        && series.episode_order.is_none()
         && !series.ordered
         && schedule.seasons.is_some_and(|seasons| {
             owned.iter().all(|e| {
@@ -231,6 +261,31 @@ pub(super) struct Report {
 }
 
 impl Report {
+    /// Give everything the numbers that the server shows.
+    fn show(&mut self, owned: &[&Owned]) {
+        for part in &mut self.parts {
+            (part.season, part.number) = place(part.season, part.number, owned);
+        }
+        let mut gaps = BTreeMap::<i32, BTreeSet<i32>>::new();
+        for gap in self.gaps.drain(..) {
+            for number in gap.numbers {
+                let (season, number) = place(gap.season, number, owned);
+                gaps.entry(season).or_default().insert(number);
+            }
+        }
+        self.gaps = gaps
+            .into_iter()
+            .map(|(season, numbers)| Gap {
+                season,
+                numbers: numbers.into_iter().collect(),
+            })
+            .collect();
+        for seasons in [&mut self.absent_seasons, &mut self.unavailable_seasons] {
+            let shown: BTreeSet<_> = seasons.iter().map(|&s| place(s, 1, owned).0).collect();
+            *seasons = shown.into_iter().collect();
+        }
+    }
+
     fn empty(&self) -> bool {
         self.parts.is_empty() && self.gaps.is_empty() && self.absent_seasons.is_empty()
     }
@@ -414,6 +469,9 @@ fn report(
         report.absent_seasons = (1..=last)
             .filter(|s| !seasons.contains_key(s) && !lists.contains_key(s))
             .collect();
+    }
+    if series.episode_order.is_some() {
+        report.show(owned);
     }
     report
 }

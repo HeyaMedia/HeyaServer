@@ -379,7 +379,7 @@ pub(super) async fn prepare(
     };
     let mut sources = BTreeSet::new();
     let mut listed = Vec::new();
-    let links =
+    let mut links =
         match read::scope(client, &parent, cache, &mut sources, &children, &mut listed).await {
             Ok(links) => links,
             Err(read::Error::Limit | read::Error::Invalid | read::Error::Pending) => {
@@ -388,6 +388,16 @@ pub(super) async fn prepare(
             Err(read::Error::Remote(err)) => return Err(err.into()),
             Err(read::Error::Changed) => bail!("metadata hierarchy revision changed"),
         };
+    if links.iter().any(|link| link.relation == "source_season")
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM tv_series WHERE id=$1 AND order_choice='files')",
+        )
+        .bind(scope)
+        .fetch_one(pool)
+        .await?
+    {
+        own_seasons(&mut links);
+    }
     // A season synthesized from TVDB placements must use the same evidence
     // check as its series, even when only the season gets refreshed.
     if matches!(
@@ -632,11 +642,7 @@ pub(super) async fn prepare(
         Detail::Tv(series) | Detail::Anime(series)
             if matches!(parent.kind.as_str(), "tv" | "anime")
                 && (!series.season_order.is_empty()
-                    || links.iter().any(|link| {
-                        link.relation == "placement"
-                            && (link.source.as_deref() == Some("thexem")
-                                || aired::identity(link).is_some())
-                    })) =>
+                    || links.iter().any(|link| link.relation == "placement")) =>
         {
             Some(SeriesOrder {
                 series: scope,
@@ -655,6 +661,23 @@ pub(super) async fn prepare(
         tracks_differ,
         seen: children.iter().map(|child| child.id).collect(),
     })
+}
+
+/// Give a series the seasons of its provider in place of TheXEM's.
+fn own_seasons(links: &mut Vec<Link>) {
+    let replaced: BTreeSet<_> = links
+        .iter()
+        .filter(|link| link.relation == "source_season")
+        .filter_map(|link| link.position)
+        .collect();
+    links.retain(|link| {
+        link.relation != "season"
+            || link.source.as_deref() != Some("thexem")
+            || link.position.is_none_or(|n| !replaced.contains(&n))
+    });
+    for link in links.iter_mut().filter(|l| l.relation == "source_season") {
+        link.relation = "season".into();
+    }
 }
 
 /// Editions of a release group that songs are compared with.
@@ -916,16 +939,7 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         ranges,
     }) = order
     {
-        let mapped = if !ranges.is_empty()
-            || links.iter().any(|link| {
-                link.relation == "placement"
-                    && (link.source.as_deref() == Some("thexem")
-                        || link.placements.iter().any(|p| p.scheme == "heya_absolute"))
-            }) {
-            crate::library::place_episodes(tx, series, &links, &ranges).await?
-        } else {
-            Vec::new()
-        };
+        let mapped = crate::library::place_episodes(tx, series, &links, &ranges).await?;
         // Resolve identity after TheXEM has placed files in their final slots.
         // A verified TVDB episode ID takes precedence over a positional stub.
         let aired::Stated {

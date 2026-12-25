@@ -163,9 +163,9 @@ pub(super) async fn extend(
             SELECT e.id,e.title,e.display_title AS shown,e.library_id,m.provider_entity_key AS current,
                    v.season,v.number,v.tvdb,v.target,root.anime FROM entities p
             JOIN tv_series root ON root.id=p.parent_id
-            JOIN tv_seasons sn ON sn.id=p.id JOIN entities e ON e.parent_id=p.id AND e.available
-            JOIN tv_episodes ep ON ep.id=e.id
-            JOIN slots v ON v.season=sn.season_number AND v.number=ep.episode_number
+            JOIN entities e ON e.parent_id=p.id AND e.available
+            JOIN tvdb_episodes ep ON ep.id=e.id
+            JOIN slots v ON v.season=ep.season AND v.number=ep.number
             LEFT JOIN entity_metadata pm ON pm.entity_id=p.id
             LEFT JOIN entity_metadata m ON m.entity_id=e.id
             WHERE p.parent_id=$1 AND p.available AND e.library_id=p.library_id

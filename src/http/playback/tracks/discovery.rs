@@ -167,17 +167,16 @@ async fn video(pool: &PgPool, session: &Session, scope: Scope) -> Result<Video> 
     };
     let video = sqlx::query_as(source_access!(
         "SELECT f.id AS file_id,f.library_path_id,f.path,f.content_stamp AS stamp,f.container,
-            i.id AS item_id,i.kind,se.season_number AS season,ep.episode_number AS episode,
+            i.id AS item_id,i.kind,tvdb.season,tvdb.number AS episode,
             (SELECT value FROM entities_details WHERE entity_id=owner.id AND key='tmdb' ORDER BY ordinal LIMIT 1) AS tmdb,
             (SELECT value FROM entities_details WHERE entity_id=owner.id AND key='imdb' ORDER BY ordinal LIMIT 1) AS imdb,
             (SELECT value FROM config WHERE account_id=a.id AND key='subtitles') AS preference",
         "AND i.id=$4 AND i.kind IN ('movie','episode')",
         "JOIN entity_files link ON link.file_id=f.id
          JOIN entities i ON i.id=link.entity_id AND i.library_id=l.id AND i.available
-         LEFT JOIN tv_episodes ep ON ep.id=i.id
          LEFT JOIN entities season ON i.kind='episode' AND season.id=i.parent_id AND season.kind='season'
               AND season.library_id=l.id AND season.available
-         LEFT JOIN tv_seasons se ON se.id=season.id
+         LEFT JOIN tvdb_episodes tvdb ON tvdb.id=i.id AND season.id IS NOT NULL
          LEFT JOIN entities owner ON owner.id=CASE WHEN i.kind='movie' THEN i.id ELSE season.parent_id END
               AND owner.library_id=l.id AND owner.available AND owner.kind IN ('movie','series')"
     ))
