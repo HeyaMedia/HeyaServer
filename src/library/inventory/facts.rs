@@ -256,9 +256,7 @@ impl Stream {
             bitrate_bps: nonnegative(&value["bit_rate"]),
             hdr: kind == "video"
                 && (matches!(transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
-                    || value["side_data_list"]
-                        .as_array()
-                        .is_some_and(|d| d.iter().any(|x| x.get("dv_profile").is_some()))),
+                    || crate::library::probe::dolby_vision(&value).is_some()),
             color_transfer: transfer,
             color_primaries: text(&value["color_primaries"]),
             is_default: value["disposition"]["default"] == 1,

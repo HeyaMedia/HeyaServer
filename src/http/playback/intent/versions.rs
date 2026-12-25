@@ -209,7 +209,8 @@ pub(super) async fn choose(
                 "not_playable"
             }));
         }
-        candidates.sort_by_key(|c| c.rank(profile, file, limits));
+        // Ranking decides how to play a file, so each is ranked once.
+        candidates.sort_by_cached_key(|c| c.rank(profile, file, limits));
         let active = &candidates[0];
         let duration_ms = active.duration_ms;
         parts.push(VideoPart {

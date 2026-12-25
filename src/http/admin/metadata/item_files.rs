@@ -334,7 +334,8 @@ fn describe(file: &mut ItemFile, streams: &[Stream], facts: &HashMap<(Uuid, i32,
         match stream.kind.as_str() {
             "video" if fact("probe_stream_attached_pic") != Some("true") => {
                 let dolby = fact("probe_stream_dv_profile").and_then(|p| p.parse().ok());
-                let tagged = matches!(fact("probe_stream_codec_tag_string"), Some("dvh1" | "dvhe"));
+                let tagged = fact("probe_stream_codec_tag_string")
+                    .is_some_and(crate::library::probe::dolby_vision_tag);
                 file.video.get_or_insert_with(|| FileVideo {
                     codec: stream.codec.clone(),
                     profile: text("probe_stream_profile"),

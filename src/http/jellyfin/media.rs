@@ -475,13 +475,11 @@ fn range(stream: &Value) -> (&'static str, &'static str) {
             .is_some_and(|list| list.iter().any(|data| data.get(key).is_some()))
     };
     let transfer = stream["color_transfer"].as_str().unwrap_or_default();
-    let vision = side("dv_profile") || stream.get("dv_profile").is_some();
+    let profile = crate::library::probe::dolby_vision(stream);
+    let vision = profile.is_some();
     let plus = side("hdr10plus") || stream["hdr10plus"] == true;
     // This one has no picture for other screens, whatever its transfer says.
-    let alone = stream["dv_profile"] == 5
-        || stream["side_data_list"]
-            .as_array()
-            .is_some_and(|list| list.iter().any(|data| data["dv_profile"] == 5));
+    let alone = profile == Some(5);
     match (vision, transfer) {
         _ if alone => ("HDR", "DOVI"),
         (true, "smpte2084") if plus => ("HDR", "DOVIWithHDR10Plus"),
@@ -665,6 +663,8 @@ mod tests {
             of(json!({"color_transfer": "smpte2084", "side_data_list": [{"dv_profile": 5}]})),
             "DOVI"
         );
+        // Marked by its codec tag only.
+        assert_eq!(of(json!({"codec_tag_string": "dva1"})), "DOVI");
     }
 
     #[test]

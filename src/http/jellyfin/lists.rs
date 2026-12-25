@@ -1406,14 +1406,20 @@ pub(super) async fn segments(
 ) -> Answer<Json<Value>> {
     let own = named(&names, "item")?;
     exists(&pool, &caller, own).await?;
+    // The times are those of one file: the one that an app plays when it names
+    // none.
+    let file = match super::media::best(&pool, &caller, own).await {
+        Ok(file) => Some(file),
+        Err(Refusal::Missing) => None,
+        Err(error) => return Err(error),
+    };
     let found: Vec<(Uuid, String, i64, i64)> = sqlx::query_as(
         "SELECT s.id,s.kind,s.start_ms,s.end_ms FROM file_segments s
          WHERE s.kind IN ('intro','credits','recap','preview') AND s.end_ms>s.start_ms
-           AND s.file_id=(SELECT m.file_id FROM entity_files m JOIN library_files f ON f.id=m.file_id
-               WHERE m.entity_id=$1 AND m.part_number=1 AND f.status='ok' ORDER BY f.id LIMIT 1)
+           AND s.file_id=$1
          ORDER BY s.start_ms",
     )
-    .bind(own)
+    .bind(file)
     .fetch_all(&pool)
     .await?;
     let items: Vec<Value> = found

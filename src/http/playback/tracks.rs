@@ -825,10 +825,7 @@ impl Summary {
         let hdr = video
             .and_then(|video| {
                 let side_data = video["side_data_list"].as_array().into_iter().flatten();
-                if side_data
-                    .clone()
-                    .any(|entry| entry["dv_profile"].is_number())
-                {
+                if crate::library::probe::dolby_vision(video).is_some() {
                     return Some("Dolby Vision");
                 }
                 match video["color_transfer"].as_str()? {

@@ -968,16 +968,7 @@ fn decide_quality(
     let pixel = text(&v["pix_fmt"]);
     let transfer = text(&v["color_transfer"]);
     let pq_or_hlg = matches!(transfer, "smpte2084" | "arib-std-b67");
-    let dolby = v["side_data_list"]
-        .as_array()
-        .and_then(|list| list.iter().find_map(|side| side["dv_profile"].as_u64()))
-        .or_else(|| {
-            matches!(
-                text(&v["codec_tag_string"]),
-                "dvh1" | "dvhe" | "dva1" | "dvav"
-            )
-            .then_some(0)
-        });
+    let dolby = crate::library::probe::dolby_vision(v);
     let hdr = pq_or_hlg || dolby.is_some();
     let source_dynamic_range = video.map(|_| match (dolby, transfer) {
         (Some(_), _) => DynamicRange::DolbyVision,

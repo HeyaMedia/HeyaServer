@@ -256,3 +256,49 @@ pub(crate) async fn read(file: &File) -> Result<Value> {
     }
     Ok(value)
 }
+
+/// The codec tags that mark Dolby Vision, also in a file that carries none of
+/// its data. A query names them with this.
+macro_rules! dolby_vision_tags {
+    () => {
+        "('dvh1','dvhe','dva1','dvav')"
+    };
+}
+pub(crate) use dolby_vision_tags;
+
+pub(crate) fn dolby_vision_tag(tag: &str) -> bool {
+    matches!(tag, "dvh1" | "dvhe" | "dva1" | "dvav")
+}
+
+/// The Dolby Vision profile of a video stream, or None for any other picture.
+/// A stream that only its codec tag marks has profile 0.
+pub(crate) fn dolby_vision(stream: &Value) -> Option<u64> {
+    stream["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|side| side["dv_profile"].as_u64()))
+        .or_else(|| stream["dv_profile"].as_u64())
+        .or_else(|| {
+            stream["codec_tag_string"]
+                .as_str()
+                .is_some_and(dolby_vision_tag)
+                .then_some(0)
+        })
+}
+
+#[cfg(test)]
+mod dolby_vision_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn data_or_a_codec_tag_marks_dolby_vision() {
+        let data = json!({"side_data_list": [{"dv_profile": 8}]});
+        assert_eq!(dolby_vision(&data), Some(8));
+        assert_eq!(dolby_vision(&json!({"dv_profile": 5})), Some(5));
+        for tag in ["dvh1", "dvhe", "dva1", "dvav"] {
+            assert_eq!(dolby_vision(&json!({"codec_tag_string": tag})), Some(0));
+            assert!(dolby_vision_tags!().contains(&format!("'{tag}'")));
+        }
+        assert_eq!(dolby_vision(&json!({"codec_tag_string": "hvc1"})), None);
+    }
+}

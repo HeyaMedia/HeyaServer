@@ -314,7 +314,7 @@ impl StateData {
         }
     }
 
-    fn replay_selected(self, _plan: &Plan) -> Request {
+    fn replay_selected(self) -> Request {
         let (audio, subtitle) = self.selected_tracks;
         let mut request = self.replay();
         request.audio_track = audio;
@@ -352,7 +352,7 @@ async fn renew(
     let mut pending = build(
         &pool,
         &session,
-        state.replay_selected(&current.plan),
+        state.replay_selected(),
         Some(input.part_position_ms),
         consecutive,
         None,
@@ -386,7 +386,7 @@ async fn switch_quality(
     let state = current.state;
     let requested = (state.audio_track, state.subtitle_track);
     let consecutive = state.consecutive;
-    let mut request = state.replay_selected(&current.plan);
+    let mut request = state.replay_selected();
     if current
         .plan
         .reasons

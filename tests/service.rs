@@ -55,6 +55,8 @@ mod lyrics;
 mod markers;
 #[path = "service/match_undo.rs"]
 mod match_undo;
+#[path = "service/media_marks.rs"]
+mod media_marks;
 #[path = "service/metadata_tree.rs"]
 mod metadata_tree;
 #[path = "service/missing_films.rs"]
@@ -114,6 +116,8 @@ mod search_start;
 #[cfg(target_os = "macos")]
 #[path = "service/share.rs"]
 mod share;
+#[path = "service/skip_times.rs"]
+mod skip_times;
 #[path = "service/song_join.rs"]
 mod song_join;
 #[path = "service/song_resume.rs"]

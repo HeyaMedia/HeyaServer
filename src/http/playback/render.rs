@@ -942,6 +942,12 @@ pub fn clear(id: Uuid) {
     cache.bytes = cache.entries.iter().map(|(_, c)| c.data.len()).sum();
 }
 
+fn cached(key: &SegmentKey) -> Option<Chunk> {
+    let cache = CACHE.lock().unwrap();
+    let found = cache.entries.iter().find(|(k, _)| k == key);
+    found.map(|(_, chunk)| chunk.clone())
+}
+
 pub async fn chunk(
     id: Uuid,
     index: usize,
@@ -952,15 +958,13 @@ pub async fn chunk(
 ) -> Result<Chunk> {
     let key = (id, index, variant);
     let stripe = ((id.as_u128() as usize) ^ index ^ (variant.unwrap_or(0) * 13)) % LOCKS.len();
+    // What is made is served at once, also while its stripe makes another.
+    if let Some(chunk) = cached(&key) {
+        return Ok(chunk);
+    }
     let _guard = LOCKS[stripe].lock().await;
-    if let Some((_, chunk)) = CACHE
-        .lock()
-        .unwrap()
-        .entries
-        .iter()
-        .find(|(k, _)| *k == key)
-    {
-        return Ok(chunk.clone());
+    if let Some(chunk) = cached(&key) {
+        return Ok(chunk);
     }
     let rendition = variant.map_or_else(|| plan.rendition(), |n| plan.renditions[n]);
     let transport = |bytes: &[u8]| {
@@ -1309,4 +1313,48 @@ pub async fn preview(path: &MediaInput, at: u64, video: u32, key: &str) -> Resul
     )
     .await?;
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_made_segment_does_not_wait_for_another() {
+        let id = Uuid::new_v4();
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "action": "remux", "reasons": [], "duration_ms": 8000,
+            "container": "mp4", "video_codec": "h264", "audio_codec": "aac",
+            "copy_audio": true, "height": 1080, "kbps": 1000, "channels": 2,
+            "tone_map": false, "deinterlace": false, "workload": "",
+        }))
+        .unwrap();
+        let made = Chunk {
+            data: Bytes::from_static(b"made"),
+            init: Bytes::new(),
+            decoder: String::new(),
+            encoder: String::new(),
+            retries: 0,
+        };
+        CACHE
+            .lock()
+            .unwrap()
+            .entries
+            .push_back(((id, 0, None), made));
+        // All stripes are busy.
+        let mut busy = Vec::new();
+        for lock in LOCKS.iter() {
+            busy.push(lock.lock().await);
+        }
+        let input = MediaInput::Path(PathBuf::from("/nowhere"));
+        let found = tokio::time::timeout(
+            Duration::from_secs(5),
+            chunk(id, 0, None, &input, &plan, &[0, 4000]),
+        )
+        .await
+        .expect("it waited for a stripe")
+        .unwrap();
+        assert_eq!(&found.data[..], b"made");
+        clear(id);
+    }
 }

@@ -318,6 +318,7 @@ pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
     super::settings::follow(pool);
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let Ok(slot) = SLOTS.try_acquire() else {
+        tracing::info!(file_id=%id, "playback indexes not queued: others are being queued");
         return;
     };
     let (pool, stamp) = (pool.clone(), stamp.to_owned());

@@ -1879,14 +1879,17 @@ macro_rules! container_bitrate {
 // the audio streams.
 fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], atmos_only: bool) {
     sql.push(
-        "media_evidence AS MATERIALIZED (
+        concat!(
+            "media_evidence AS MATERIALIZED (
             SELECT file_id,
                 CASE key WHEN 'probe_stream_hdr10plus' THEN 'hdr10_plus'
                          WHEN 'probe_stream_profile' THEN 'atmos'
                          ELSE 'dolby_vision' END AS flag
             FROM library_files_details
             WHERE (key='probe_stream_dv_profile'
-               OR (key='probe_stream_codec_tag_string' AND value IN ('dvh1','dvhe'))
+               OR (key='probe_stream_codec_tag_string' AND value IN ",
+            crate::library::probe::dolby_vision_tags!(),
+            ")
                OR (key='probe_stream_hdr10plus' AND value='true')
                OR (key IN ('probe_stream_profile','probe_stream_tag_title') AND value ILIKE '%atmos%'))
               AND key<>'probe_stream_tag_title'
@@ -1904,7 +1907,8 @@ fn media_flags(sql: &mut QueryBuilder<Postgres>, libs: &[Uuid], atmos_only: bool
             -- One file at a time: the planner expected many and read every link.
             CROSS JOIN LATERAL (SELECT m.entity_id FROM library_files f
                 JOIN entity_files m ON m.file_id=f.id
-                WHERE f.id=h.file_id AND f.status='ok' AND f.library_id=ANY(",
+                WHERE f.id=h.file_id AND f.status='ok' AND f.library_id=ANY("
+        ),
     )
     .push_bind(libs)
     .push(

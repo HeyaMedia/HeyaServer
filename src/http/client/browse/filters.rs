@@ -28,10 +28,14 @@ const HDR: &[(&str, &str)] = &[
     ("hlg", "HLG"),
     ("sdr", "SDR"),
 ];
-const DOLBY_VISION_STREAM: &str = "EXISTS(SELECT FROM library_files_details dv
+const DOLBY_VISION_STREAM: &str = concat!(
+    "EXISTS(SELECT FROM library_files_details dv
     WHERE dv.file_id=s.file_id AND dv.ordinal=s.stream_index
       AND (dv.key='probe_stream_dv_profile'
-        OR (dv.key='probe_stream_codec_tag_string' AND dv.value IN ('dvh1','dvhe'))))";
+        OR (dv.key='probe_stream_codec_tag_string' AND dv.value IN ",
+    crate::library::probe::dolby_vision_tags!(),
+    ")))"
+);
 const VIDEO_CODECS: &[(&str, &str)] = &[
     ("av1", "AV1"),
     ("h264", "H.264"),

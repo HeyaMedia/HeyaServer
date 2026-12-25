@@ -1033,8 +1033,7 @@ fn video_quality(item: &mut Item, probe: &Value) {
                 if resolution > previous {
                     item.resolution = Some(format!("{resolution}p"));
                 }
-                item.dolby_vision |=
-                    matches!(stream["codec_tag_string"].as_str(), Some("dvh1" | "dvhe"));
+                item.dolby_vision |= crate::library::probe::dolby_vision(stream).is_some();
                 for data in stream["side_data_list"].as_array().into_iter().flatten() {
                     let kind = data["side_data_type"].as_str().unwrap_or_default();
                     item.dolby_vision |= kind.contains("DOVI") || kind.contains("Dolby Vision");
@@ -1286,13 +1285,15 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
     .await?;
     // Dolby Vision, HDR10+ and Atmos are not columns of a stream. Few files
     // have one of them. The names of the streams are in the rows above.
-    let flags: Vec<(Uuid, i32, String)> = sqlx::query_as(
+    let flags: Vec<(Uuid, i32, String)> = sqlx::query_as(concat!(
         "SELECT file_id,ordinal::int,key FROM library_files_details
          WHERE file_id=ANY($1) AND (key='probe_stream_dv_profile'
-             OR (key='probe_stream_codec_tag_string' AND value IN ('dvh1','dvhe'))
+             OR (key='probe_stream_codec_tag_string' AND value IN ",
+        crate::library::probe::dolby_vision_tags!(),
+        ")
              OR (key='probe_stream_hdr10plus' AND value='true')
-             OR (key='probe_stream_profile' AND value ILIKE '%atmos%'))",
-    )
+             OR (key='probe_stream_profile' AND value ILIKE '%atmos%'))"
+    ))
     .bind(files)
     .fetch_all(pool)
     .await?;
