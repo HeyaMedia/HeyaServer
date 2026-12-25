@@ -48,28 +48,32 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<Stats> {
 }
 
 async fn library(pool: &PgPool) -> sqlx::Result<LibraryStats> {
-    let files = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+    // The files of each library are counted as they change (`library_sizes`),
+    // and the broken ones are few. Only the primary files are read in full.
+    let files = sqlx::query_as::<_, (i64, i64, i64, i64)>(
         "SELECT (SELECT count(*) FROM libraries WHERE removed_at IS NULL),
-                count(*),
-                count(*) FILTER (WHERE class='primary'),
-                count(*) FILTER (WHERE class IN ('primary','extra') AND status IN ('error','encrypted')),
+                (SELECT coalesce(sum(files),0)::bigint FROM library_sizes
+                 WHERE library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)),
+                count(*) FILTER (WHERE class IN ('primary','extra')),
                 count(*) FILTER (WHERE class='sidecar' AND status='error')
          FROM library_files
-         WHERE status<>'missing'
+         WHERE status IN ('error','encrypted')
            AND library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)",
     )
     .fetch_one(pool);
-    // Almost every file has its item, so only those without one are looked for.
-    let unknown = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT count(*),count(*) FILTER (WHERE NOT inspection_pending)
+    // One pass over the files for all three, with each linked file once.
+    let primaries = sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT count(*),
+                count(*) FILTER (WHERE x.file_id IS NULL),
+                count(*) FILTER (WHERE x.file_id IS NULL AND NOT f.inspection_pending)
          FROM library_files f
-         WHERE class='primary' AND status<>'missing'
-           AND library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)
-           AND NOT EXISTS (SELECT FROM entity_files x WHERE x.file_id=f.id)",
+         LEFT JOIN (SELECT file_id FROM entity_files GROUP BY file_id) x ON x.file_id=f.id
+         WHERE f.class='primary' AND f.status<>'missing'
+           AND f.library_id IN (SELECT id FROM libraries WHERE removed_at IS NULL)",
     )
     .fetch_one(pool);
-    let ((libraries, files, primary, invalid_media, invalid_sidecars), (unlinked, needs_review)) =
-        tokio::try_join!(files, unknown)?;
+    let ((libraries, files, invalid_media, invalid_sidecars), (primary, unlinked, needs_review)) =
+        tokio::try_join!(files, primaries)?;
     Ok(LibraryStats {
         libraries,
         files,

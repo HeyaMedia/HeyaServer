@@ -224,16 +224,31 @@ pub(super) async fn directory(pool: &PgPool, caller: &Caller, params: &Params) -
 
 pub(super) async fn genres(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Node> {
     let libraries = chosen(pool, caller, params).await?;
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT d.value,count(*) FILTER (WHERE e.kind='track'),count(*) FILTER (WHERE e.kind='album')
-         FROM entities_details d JOIN entities e ON e.id=d.entity_id
-         WHERE d.key='genre' AND octet_length(d.value)<=2500 AND e.library_id=ANY($1)
-           AND e.kind IN ('album','track') AND e.available
-         GROUP BY d.value ORDER BY d.value COLLATE \"C\"",
-    )
-    .bind(&libraries)
-    .fetch_all(pool)
-    .await?;
+    let age = caller.rights.age;
+    // The database keeps the numbers, because there are too many songs to look
+    // at each. Its numbers know nothing of an age limit.
+    let sql = if age.max_age.is_none() {
+        "SELECT genre,
+                coalesce(sum(items) FILTER (WHERE kind='track'),0)::bigint,
+                coalesce(sum(items) FILTER (WHERE kind='album'),0)::bigint
+         FROM genre_counts WHERE library_id=ANY($1) AND kind IN ('album','track')
+         GROUP BY genre HAVING sum(items)>0 ORDER BY genre COLLATE \"C\""
+            .to_owned()
+    } else {
+        format!(
+            "SELECT d.value,count(*) FILTER (WHERE e.kind='track'),
+                    count(*) FILTER (WHERE e.kind='album')
+             FROM entities_details d JOIN entities e ON e.id=d.entity_id
+             WHERE d.key='genre' AND octet_length(d.value)<=2500 AND e.library_id=ANY($1)
+               AND e.kind IN ('album','track') AND e.available{}
+             GROUP BY d.value ORDER BY d.value COLLATE \"C\"",
+            age.condition("e")
+        )
+    };
+    let rows: Vec<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&libraries)
+        .fetch_all(pool)
+        .await?;
     let entry = |(name, songs, albums): (String, i64, i64)| {
         Node::new()
             .set("songCount", songs)
