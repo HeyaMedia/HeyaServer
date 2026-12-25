@@ -64,13 +64,27 @@ async fn validate(headers: HeaderMap) -> Json<Value> {
 const HEARD: i64 = 1_600_000_000;
 
 async fn listen_count() -> Json<Value> {
-    Json(json!({"payload": {"count": 1}}))
+    Json(json!({"payload": {"count": 5}}))
 }
 
 async fn listens(Query(query): Query<HashMap<String, i64>>) -> Json<Value> {
     let listens = if query["max_ts"] > HEARD {
-        json!([{"listened_at": HEARD, "track_metadata":
-            {"artist_name": "Artist", "track_name": "First"}}])
+        let listen = |at: i64, artist: &str, title: &str| {
+            json!({"listened_at": at, "track_metadata": {"artist_name": artist,
+                "track_name": title, "release_name": "Elsewhere"}})
+        };
+        // "First" is here. The others are not: a title of 2,000 bytes, and two
+        // names of symbols only within one second.
+        json!([
+            listen(HEARD, "Artist", "First"),
+            listen(HEARD - 1000, "Other", &"ö".repeat(1000)),
+            listen(HEARD - 2000, "Other", "!!!"),
+            listen(HEARD - 2000, "Other", "??\u{0}?"),
+            // "First" again, with a length that no song here has, at the time
+            // of a play that Last.fm told of.
+            {"listened_at": HEARD - 2990, "track_metadata": {"artist_name": "Artist",
+                "track_name": "First", "additional_info": {"duration_ms": 600_000}}},
+        ])
     } else {
         json!([])
     };
@@ -287,6 +301,30 @@ async fn listenbrainz_scrobbling() {
     // An imported play names its service. It is not sent back to it, and a
     // second run adds nothing.
     let import = "/v1/account/scrobbling/listenbrainz/import";
+    // What an import from Last.fm would have left: a listen kept before
+    // "First" arrived, some seconds off, and a play of it.
+    let kept_first: Uuid = sqlx::query_scalar(
+        "INSERT INTO outside_listens(account_id,source,artist,title,artist_key,title_key,
+            started_at,played_ms)
+         SELECT account_id,'lastfm','Artist','First','artist','first',to_timestamp($1),0
+         FROM play_events LIMIT 1 RETURNING id",
+    )
+    .bind(HEARD + 7)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO play_events(account_id,entity_id,started_at,last_at,played_ms,
+            last_position_ms,completed,device_name,source,scrobbled_at,lastfm_sent_at)
+         SELECT account_id,entity_id,to_timestamp($1),to_timestamp($1),12000,12000,true,
+            'Last.fm','lastfm',now(),now()
+         FROM play_events e JOIN entities i ON i.id=e.entity_id
+         WHERE i.display_title='First' LIMIT 1",
+    )
+    .bind(HEARD - 3000)
+    .execute(&db)
+    .await
+    .unwrap();
     for _ in 0..2 {
         api.request(Method::POST, import, None, 202).await;
         eventually("history imported", async || {
@@ -303,8 +341,50 @@ async fn listenbrainz_scrobbling() {
     .fetch_all(&db)
     .await
     .unwrap();
-    assert_eq!(sources, [("heya".into(), 0), ("listenbrainz".into(), 1)]);
+    assert_eq!(
+        sources,
+        [
+            ("heya".into(), 0),
+            ("lastfm".into(), 1),
+            ("listenbrainz".into(), 1)
+        ]
+    );
+    // The listen of both services is one play, with the ID of the kept one.
+    let joined: Uuid = sqlx::query_scalar("SELECT id FROM play_events WHERE source='listenbrainz'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(joined, kept_first);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM outside_listens WHERE title='First'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
     assert_eq!(shared.lock().unwrap().requests.len(), 7);
+
+    // The songs that are not here are in the history, without anything to play.
+    let old = "/v1/profile/plays?source=listenbrainz&until=2021-01-01T00:00:00Z";
+    let history = api.get(old).await;
+    let entries = history["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{history}");
+    assert_eq!(entries[0]["title"], "First");
+    assert!(entries[0]["item_id"].is_string());
+    assert!(entries[1..].iter().all(|play| play["item_id"].is_null()));
+    assert_eq!(entries[1]["title"], "ö".repeat(1000));
+    assert_eq!(entries[1]["album_title"], "Elsewhere");
+    let found = api.get("/v1/profile/plays?q=%21%21%21").await;
+    assert_eq!(found["entries"].as_array().unwrap().len(), 1);
+    let months = api
+        .get("/v1/profile/plays/months?source=listenbrainz")
+        .await;
+    assert_eq!(months["months"], json!([{"month": "2020-09", "plays": 4}]));
+    assert_eq!(
+        months["sources"][2],
+        json!({"source": "listenbrainz", "plays": 4})
+    );
+    let kept = format!("/v1/profile/plays/{}", entries[1]["id"].as_str().unwrap());
+    api.request(Method::DELETE, &kept, None, 204).await;
+    api.request(Method::DELETE, &kept, None, 404).await;
 
     // Disconnecting drops what waits, also for a later connection.
     shared.lock().unwrap().next.push_back(401);

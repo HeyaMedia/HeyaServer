@@ -1,5 +1,5 @@
-//! The account's own play history: one row of `play_events` per play, newest
-//! first, and its removal.
+//! The account's own play history, newest first, and its removal: the plays,
+//! and the listens of songs that are not in the library (`outside_listens`).
 use super::*;
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::PgConnection;
@@ -16,6 +16,10 @@ struct PlaysQuery {
     q: Option<String>,
     /// The `next` value of the page before.
     before: Option<String>,
+    /// Only plays from here. Leave out for all.
+    source: Option<PlaySource>,
+    /// Only plays that started before this instant, to begin at a month.
+    until: Option<DateTime<Utc>>,
     /// From 1 to 100. The default is 50.
     limit: Option<i64>,
 }
@@ -39,6 +43,63 @@ impl PlayKind {
     }
 }
 
+/// Where a play came from.
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum PlaySource {
+    Heya,
+    ListenBrainz,
+    LastFm,
+    Plex,
+}
+
+impl PlaySource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Heya => "heya",
+            Self::ListenBrainz => "listenbrainz",
+            Self::LastFm => "lastfm",
+            Self::Plex => "plex",
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MonthsQuery {
+    kind: Option<PlayKind>,
+    /// Part of a title, series, artist or album, ignoring case.
+    q: Option<String>,
+    /// Counts the months of this source only. The sources are always all.
+    source: Option<PlaySource>,
+    /// Minutes the reader's clock is ahead of UTC. Months follow it.
+    #[serde(default)]
+    utc_offset: i32,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct PlayMonth {
+    /// As `2025-03`.
+    month: String,
+    plays: i64,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct PlaySourceCount {
+    #[schemars(extend("enum" = ["heya", "listenbrainz", "lastfm", "plex"]))]
+    source: String,
+    plays: i64,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "PlayMonths")]
+struct Months {
+    /// Newest first, only months with plays.
+    months: Vec<PlayMonth>,
+    /// Only sources with plays.
+    sources: Vec<PlaySourceCount>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ClearQuery {
@@ -49,7 +110,9 @@ struct ClearQuery {
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
 struct Play {
     id: Uuid,
-    item_id: Uuid,
+    /// Null for a listen of a song that is not in the library. It then has
+    /// text names only, and nothing to play.
+    item_id: Option<Uuid>,
     kind: String,
     title: String,
     /// The credited performers of a song or the authors of a book.
@@ -86,6 +149,8 @@ struct Play {
     /// The play counted: half a song or four minutes, or a title's end.
     completed: bool,
     device: Option<String>,
+    #[schemars(extend("enum" = ["heya", "listenbrainz", "lastfm", "plex"]))]
+    source: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -117,6 +182,17 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             }),
         )
         .api_route(
+            "/v1/profile/plays/months",
+            get_with(months, |op| {
+                protected(op)
+                    .id("listPlayMonths")
+                    .tag("Profile")
+                    .summary("Count the current account's plays by month and by source")
+                    .response::<200, Json<Months>>()
+                    .response::<400, Json<Problem>>()
+            }),
+        )
+        .api_route(
             "/v1/profile/plays/{id}",
             delete_with(remove, |op| {
                 protected(op)
@@ -131,20 +207,23 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
 }
 
 /// Plays of what the account can still see. $1 is the account, $2 and $3 the
-/// cursor or NULL, $4 the kinds, $5 the page size. `OFFSET 0` keeps the parent
+/// cursor or NULL, $4 the kinds, $5 the page size, $6 the source or NULL, $7
+/// the instant before which plays started or NULL. `OFFSET 0` keeps the parent
 /// names as lookups, because a join can read every entity.
 macro_rules! page {
-    ($with:literal, $filter:literal) => {
+    ($with:expr, $filter:literal) => {
         concat!(
             $with,
             // Choose the page first, so that names are read for its rows only.
             "page AS (
-             SELECT e.id,e.entity_id,e.started_at,e.played_ms,e.completed,e.device_name,
+             SELECT e.id,e.entity_id,e.started_at,e.played_ms,e.completed,e.device_name,e.source,
                 i.kind,i.display_title,i.parent_id
              FROM play_events e JOIN entities i ON i.id=e.entity_id AND i.available
              JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$1
              JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
-             WHERE e.account_id=$1 AND i.kind=ANY($4)",
+             WHERE e.account_id=$1 AND i.kind=ANY($4)
+               AND ($6::text IS NULL OR e.source=$6)
+               AND e.started_at<coalesce($7::timestamptz,'infinity')",
             crate::rights::age_open!("i", "$1"),
             "
                AND e.started_at<=coalesce($2::timestamptz,'infinity')
@@ -157,7 +236,7 @@ macro_rules! page {
                 tv.series_id,tv.series_title,tv.season_id,tv.season,
                 music.artist_id,music.artist_title,music.album_id,music.album_title,
                 coalesce(te.episode_number,tr.track_number) AS number,
-                e.started_at,e.played_ms,e.completed,e.device_name AS device
+                e.started_at,e.played_ms,e.completed,e.device_name AS device,e.source
              FROM page e
              LEFT JOIN LATERAL (
                 SELECT season.id AS season_id,ts.season_number AS season,
@@ -182,20 +261,142 @@ macro_rules! page {
 
 const PLAYS: &str = page!("WITH ", "");
 
-/// $6 is the pattern. Names are matched in the catalog first, so that the
-/// history is not read title by title.
+/// The titles that a pattern finds, as CTEs that end in `matched`. Names are
+/// matched in the catalog first, so that the history is not read title by title.
+macro_rules! matched {
+    ($pattern:literal) => {
+        concat!(
+            "named AS MATERIALIZED (
+                SELECT id,kind FROM entities WHERE available AND display_title ILIKE ",
+            $pattern,
+            " ESCAPE '!'
+             ), matched AS MATERIALIZED (
+                SELECT id FROM named WHERE kind IN ('movie','episode','track','audiobook','book')
+                UNION SELECT c.id FROM named n JOIN entities c ON c.parent_id=n.id WHERE n.kind='album'
+                UNION SELECT g.id FROM named n JOIN entities c ON c.parent_id=n.id
+                    JOIN entities g ON g.parent_id=c.id WHERE n.kind IN ('series','artist')
+                UNION SELECT c.entity_id FROM named n JOIN music_credits c ON c.artist_id=n.id
+             )"
+        )
+    };
+}
+
+/// $8 is the pattern.
 const SEARCH: &str = page!(
-    "WITH named AS MATERIALIZED (
-        SELECT id,kind FROM entities WHERE available AND display_title ILIKE $6 ESCAPE '!'
-     ), matched AS MATERIALIZED (
-        SELECT id FROM named WHERE kind IN ('movie','episode','track','audiobook','book')
-        UNION SELECT c.id FROM named n JOIN entities c ON c.parent_id=n.id WHERE n.kind='album'
-        UNION SELECT g.id FROM named n JOIN entities c ON c.parent_id=n.id
-            JOIN entities g ON g.parent_id=c.id WHERE n.kind IN ('series','artist')
-        UNION SELECT c.entity_id FROM named n JOIN music_credits c ON c.artist_id=n.id
-     ), ",
+    concat!("WITH ", matched!("$8"), ", "),
     "AND e.entity_id=ANY(ARRAY(SELECT id FROM matched))"
 );
+
+/// The listens without a song. They are songs, so only a list with music has
+/// them. $1 to $3 as above, $4 the source, $5 the end, $6 the pattern, $7 the
+/// page size.
+const OUTSIDE: &str = "SELECT id,NULL::uuid AS item_id,'track' AS kind,title,
+        NULL::uuid AS series_id,NULL::text AS series_title,NULL::uuid AS season_id,
+        NULL::int AS season,NULL::uuid AS artist_id,artist AS artist_title,
+        NULL::uuid AS album_id,album AS album_title,NULL::int AS number,
+        started_at,played_ms,true AS completed,NULL::text AS device,source
+     FROM outside_listens
+     WHERE account_id=$1 AND started_at<=coalesce($2::timestamptz,'infinity')
+       AND (started_at,id)<(coalesce($2::timestamptz,'infinity'),
+           coalesce($3::uuid,'ffffffff-ffff-ffff-ffff-ffffffffffff'))
+       AND ($4::text IS NULL OR source=$4)
+       AND started_at<coalesce($5::timestamptz,'infinity')
+       AND ($6::text IS NULL OR title ILIKE $6 ESCAPE '!' OR artist ILIKE $6 ESCAPE '!'
+           OR album ILIKE $6 ESCAPE '!')
+     ORDER BY started_at DESC,id DESC LIMIT $7";
+
+/// Plays per month of the reader's clock and per source. $1 is the account, $2
+/// the kinds, $3 whether songs are among them, $4 the reader's offset.
+macro_rules! months {
+    ($with:expr, $found:literal, $outside:literal) => {
+        concat!(
+            "WITH ",
+            $with,
+            "seen AS MATERIALIZED (
+                SELECT i.id FROM (SELECT DISTINCT entity_id FROM play_events WHERE account_id=$1) h
+                JOIN entities i ON i.id=h.entity_id AND i.available
+                JOIN library_access a ON a.library_id=i.library_id AND a.account_id=$1
+                JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
+                WHERE i.kind=ANY($2)",
+            crate::rights::age_open!("i", "$1"),
+            $found,
+            "), found AS (
+                SELECT e.started_at,e.source FROM play_events e JOIN seen s ON s.id=e.entity_id
+                WHERE e.account_id=$1
+                UNION ALL
+                SELECT started_at,source FROM outside_listens WHERE account_id=$1 AND $3",
+            $outside,
+            ") SELECT to_char(date_trunc('month',started_at AT TIME ZONE 'UTC'+$4*interval '1 minute'),
+                    'YYYY-MM') AS month,source,count(*) FROM found GROUP BY 1,2"
+        )
+    };
+}
+
+const MONTHS: &str = months!("", "", "");
+
+/// $5 is the pattern.
+const MONTHS_FOUND: &str = months!(
+    concat!(matched!("$5"), ", "),
+    " AND i.id=ANY(ARRAY(SELECT id FROM matched))",
+    " AND (title ILIKE $5 ESCAPE '!' OR artist ILIKE $5 ESCAPE '!' OR album ILIKE $5 ESCAPE '!')"
+);
+
+/// A search text as a pattern that means only itself.
+fn pattern(q: Option<&str>) -> Result<Option<String>, ApiError> {
+    let q = q.unwrap_or("").trim();
+    if q.len() > 256 {
+        return Err(invalid());
+    }
+    Ok((!q.is_empty()).then(|| {
+        format!(
+            "%{}%",
+            q.replace('!', "!!").replace('%', "!%").replace('_', "!_")
+        )
+    }))
+}
+
+async fn months(
+    session: Session,
+    State(pool): State<PgPool>,
+    Query(query): Query<MonthsQuery>,
+) -> Result<Json<Months>, ApiError> {
+    if !(-14 * 60..=14 * 60).contains(&query.utc_offset) {
+        return Err(invalid());
+    }
+    let pattern = pattern(query.q.as_deref())?;
+    let kinds = query.kind.unwrap_or_default().kinds();
+    let mut read = sqlx::query_as::<_, (String, String, i64)>(if pattern.is_some() {
+        MONTHS_FOUND
+    } else {
+        MONTHS
+    })
+    .bind(session.user)
+    .bind(kinds)
+    .bind(kinds.contains(&"track"))
+    .bind(query.utc_offset);
+    if let Some(pattern) = pattern {
+        read = read.bind(pattern);
+    }
+    let mut months = BTreeMap::<String, i64>::new();
+    let mut sources = BTreeMap::<String, i64>::new();
+    for (month, source, plays) in read.fetch_all(&pool).await? {
+        if query.source.is_none_or(|wanted| wanted.as_str() == source) {
+            *months.entry(month).or_default() += plays;
+        }
+        *sources.entry(source).or_default() += plays;
+    }
+    Ok(Json(Months {
+        months: months
+            .into_iter()
+            .rev()
+            .map(|(month, plays)| PlayMonth { month, plays })
+            .collect(),
+        sources: sources
+            .into_iter()
+            .map(|(source, plays)| PlaySourceCount { source, plays })
+            .collect(),
+    }))
+}
 
 fn cursor(value: &str) -> Result<(DateTime<Utc>, Uuid), ApiError> {
     let (time, id) = value.split_once('/').ok_or_else(invalid)?;
@@ -211,27 +412,42 @@ async fn list(
     Query(query): Query<PlaysQuery>,
 ) -> Result<Json<Plays>, ApiError> {
     let limit = query.limit.unwrap_or(PAGE);
-    let q = query.q.as_deref().unwrap_or("").trim();
-    if !(1..=MAX_PAGE).contains(&limit) || q.len() > 256 {
+    if !(1..=MAX_PAGE).contains(&limit) {
         return Err(invalid());
     }
     let before = query.before.as_deref().map(cursor).transpose()?;
-    let pattern = (!q.is_empty()).then(|| {
-        format!(
-            "%{}%",
-            q.replace('!', "!!").replace('%', "!%").replace('_', "!_")
-        )
-    });
+    let pattern = pattern(query.q.as_deref())?;
+    let kind = query.kind.unwrap_or_default();
+    let source = query.source.map(PlaySource::as_str);
     let mut read = sqlx::query_as::<_, Play>(if pattern.is_some() { SEARCH } else { PLAYS })
         .bind(session.user)
         .bind(before.map(|(at, _)| at))
         .bind(before.map(|(_, id)| id))
-        .bind(query.kind.unwrap_or_default().kinds())
-        .bind(limit + 1);
-    if let Some(pattern) = pattern {
+        .bind(kind.kinds())
+        .bind(limit + 1)
+        .bind(source)
+        .bind(query.until);
+    if let Some(pattern) = pattern.clone() {
         read = read.bind(pattern);
     }
     let mut entries = read.fetch_all(&pool).await?;
+    if kind.kinds().contains(&"track") {
+        let mut outside: Vec<Play> = sqlx::query_as(OUTSIDE)
+            .bind(session.user)
+            .bind(before.map(|(at, _)| at))
+            .bind(before.map(|(_, id)| id))
+            .bind(source)
+            .bind(query.until)
+            .bind(pattern)
+            .bind(limit + 1)
+            .fetch_all(&pool)
+            .await?;
+        for listen in &mut outside {
+            listen.creator.clone_from(&listen.artist_title);
+        }
+        entries.append(&mut outside);
+        entries.sort_by_key(|play| std::cmp::Reverse((play.started_at, play.id)));
+    }
     let next = (entries.len() > limit as usize).then(|| {
         entries.truncate(limit as usize);
         let last = &entries[entries.len() - 1];
@@ -254,7 +470,7 @@ async fn describe(pool: &PgPool, user: Uuid, entries: &mut [Play]) -> sqlx::Resu
     }
     let ids: HashSet<Uuid> = entries
         .iter()
-        .flat_map(|play| [Some(play.item_id), play.album_id, play.series_id])
+        .flat_map(|play| [play.item_id, play.album_id, play.series_id])
         .flatten()
         .collect();
     let mut items: Vec<Item> = sqlx::query_as(visible!("AND i.id=ANY($2)"))
@@ -273,7 +489,7 @@ async fn describe(pool: &PgPool, user: Uuid, entries: &mut [Play]) -> sqlx::Resu
     .await?;
     let items: BTreeMap<Uuid, Item> = items.into_iter().map(|item| (item.id, item)).collect();
     for play in entries {
-        if let Some(item) = items.get(&play.item_id) {
+        if let Some(item) = play.item_id.and_then(|id| items.get(&id)) {
             play.creator.clone_from(&item.creator);
             play.duration_ms = item.duration_ms;
             play.art = item.display.art();
@@ -357,9 +573,19 @@ async fn forget(
     .bind(before)
     .fetch_all(&mut *tx)
     .await?;
-    let plays = removed.iter().map(|row| row.plays).sum();
-    if plays > 0 {
+    let outside = sqlx::query(concat!("DELETE FROM outside_listens WHERE ", chosen!()))
+        .bind(user)
+        .bind(play)
+        .bind(before)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+    let counted: i64 = removed.iter().map(|row| row.plays).sum();
+    let plays = counted + outside;
+    if counted > 0 {
         uncount(&mut tx, user, &removed).await?;
+    }
+    if plays > 0 {
         crate::http::profile::history_changed(&mut tx, user).await?;
     }
     tx.commit().await?;

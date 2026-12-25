@@ -433,6 +433,7 @@ fn pair(
                     at: DateTime::<Utc>::default(),
                     artist: track.artist.clone(),
                     title: track.title.clone(),
+                    album: None,
                     recording: Some(track.recording),
                     duration_ms: track.duration_ms,
                 });

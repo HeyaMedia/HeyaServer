@@ -367,6 +367,7 @@ pub(super) async fn recent(pool: &PgPool, user: &str, before: i64) -> Result<Rec
                 at: DateTime::from_timestamp(at, 0)?,
                 artist: text(&track["artist"]["#text"])?,
                 title: text(&track["name"])?,
+                album: text(&track["album"]["#text"]),
                 recording: track["mbid"].as_str().and_then(tag_mbid),
                 duration_ms: None,
             })

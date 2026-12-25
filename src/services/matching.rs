@@ -431,6 +431,7 @@ async fn by_text(
                     at: DateTime::default(),
                     artist: entry.artist.clone(),
                     title: entry.title.clone(),
+                    album: None,
                     recording: None,
                     duration_ms: entry.duration_ms,
                 });
