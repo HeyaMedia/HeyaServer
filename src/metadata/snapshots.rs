@@ -610,8 +610,11 @@ pub(super) async fn fetch(
         }
         let response = if language == cache.batch_language.as_deref()
             && id == target
-            && let Some(item) = batched(cache, id)
-        {
+            // What is here already does not wait for a shop to be asked again.
+            && let Some(item) = match saved {
+                Value::Null => batched(cache, id),
+                _ => cache.batch.get(&id),
+            } {
             let etag = item.etag.clone();
             if tag == Some(&etag) {
                 Ok(Read::Unchanged { etag, fresh: false })

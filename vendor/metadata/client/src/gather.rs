@@ -40,8 +40,19 @@ static FOLDER: OnceLock<PathBuf> = OnceLock::new();
 /// Keep documents in this folder between restarts. Files that were not used
 /// for a month are removed here. Call it once, at the start.
 pub fn keep_documents_in(folder: PathBuf) {
-    if let Ok(files) = std::fs::read_dir(&folder) {
-        for file in files.flatten() {
+    let files = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten();
+    for entry in files(&folder) {
+        let path = entry.path();
+        if !path.is_dir() {
+            // They all lay in one folder once.
+            if let Some(part) = entry.file_name().to_str().and_then(part) {
+                let part = folder.join(part);
+                let _ = std::fs::create_dir_all(&part);
+                let _ = std::fs::rename(&path, part.join(entry.file_name()));
+            }
+            continue;
+        }
+        for file in files(&path) {
             let old = file
                 .metadata()
                 .and_then(|m| m.modified())
@@ -166,6 +177,28 @@ impl State {
             size -= old.size;
             self.placed.retain(|_, (held, _)| !Arc::ptr_eq(held, &old));
         }
+    }
+
+    /// Hold a record that came by itself, for the questions that follow.
+    fn refer(&mut self, keys: &[(Uuid, String)], bundle: CatalogBundle) -> Arc<Loaded> {
+        let id = bundle.edition.record.id;
+        let reference = Arc::new(Loaded {
+            address: DocumentAddress {
+                id,
+                language: bundle.edition.record.language.clone(),
+                version: String::new(),
+            },
+            size: 0,
+            items: HashMap::from([(id, bundle)]),
+        });
+        if self.references.len() >= 5_000 {
+            self.references.clear();
+        }
+        for key in keys {
+            self.references
+                .insert(key.clone(), (reference.clone(), Instant::now()));
+        }
+        reference
     }
 }
 
@@ -451,6 +484,13 @@ async fn find(
         if let Some(loaded) = client.desk.held(id, language) {
             return Ok(Found::In(loaded));
         }
+        // A record that was just read by itself needs no document.
+        if saved
+            && let Some((reference, at)) = client.desk.state().references.get(&key)
+            && at.elapsed() < REFERENCE_FOR
+        {
+            return Ok(Found::In(reference.clone()));
+        }
         if let Some(address) = located(client, id, language) {
             let loaded = load(client, address).await?;
             if loaded.items.contains_key(&id) {
@@ -458,12 +498,6 @@ async fn find(
             }
         }
         let state = client.desk.state();
-        if saved
-            && let Some((reference, at)) = state.references.get(&key)
-            && at.elapsed() < REFERENCE_FOR
-        {
-            return Ok(Found::In(reference.clone()));
-        }
         if saved
             && state
                 .missing
@@ -492,23 +526,7 @@ async fn find(
         state.missing.insert(key.clone(), Instant::now());
     }
     if let Some(bundle) = answer.reference {
-        let reference = Arc::new(Loaded {
-            address: DocumentAddress {
-                id,
-                language: bundle.edition.record.language.clone(),
-                version: String::new(),
-            },
-            size: 0,
-            items: HashMap::from([(id, *bundle)]),
-        });
-        let mut state = client.desk.state();
-        if state.references.len() >= 5_000 {
-            state.references.clear();
-        }
-        state
-            .references
-            .insert(key, (reference.clone(), Instant::now()));
-        return Ok(Found::In(reference));
+        return Ok(Found::In(client.desk.state().refer(&[key], *bundle)));
     }
     let Some(address) = answer.document.clone() else {
         return Ok(Found::Said(answer));
@@ -717,6 +735,15 @@ pub(crate) async fn directly(
     };
     for read in reads {
         let more = read.await.map_err(|_| Error::Protocol)??;
+        for item in &more.items {
+            let id = item.edition.record.id;
+            let mut keys = vec![(id, request.language.clone().unwrap_or_default())];
+            // Who names no language gets this one.
+            if heya_metadata_api::locale(None) == request.language.as_deref() {
+                keys.push((id, String::new()));
+            }
+            client.desk.state().refer(&keys, item.clone());
+        }
         page.items.extend(more.items);
         page.pending.extend(more.pending);
         page.busy.extend(more.busy);
@@ -806,12 +833,21 @@ fn file(address: &DocumentAddress) -> Option<PathBuf> {
     let plain =
         |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     (plain(&address.language) && plain(&address.version)).then_some(())?;
-    Some(FOLDER.get()?.join(format!(
+    let name = format!(
         "{}-{}-{}.json.gz",
         address.id.simple(),
         address.language,
         address.version
-    )))
+    );
+    Some(FOLDER.get()?.join(part(&name)?).join(name))
+}
+
+/// The folder of a document: the last two digits of its ID, which are random
+/// for every kind. One folder for all is slow to look through at each write.
+fn part(name: &str) -> Option<&str> {
+    let digits = name.get(30..32)?;
+    (name.as_bytes().get(32) == Some(&b'-') && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(digits)
 }
 
 async fn parse(address: DocumentAddress, body: Vec<u8>, zipped: bool) -> Result<Arc<Loaded>> {

@@ -334,9 +334,9 @@ pub(super) async fn found(pool: &PgPool, client: &Client, recording: Uuid) -> Re
 
 /// The recordings that several songs have, of which the titles or the albums
 /// do not all say the same about the version. Only those can hold a pair.
-async fn shared(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
+async fn shared(pool: &PgPool) -> sqlx::Result<Vec<Shared>> {
     let sql = format!(
-        "SELECT recording,title,album,version FROM (
+        "SELECT recording,title,album,version,id FROM (
              SELECT m.provider_entity_key AS recording,t.id,t.title,al.title AS album,
                     m.xmin::text AS version,
                     count(*) OVER (PARTITION BY m.provider_entity_key) AS songs
@@ -348,7 +348,7 @@ async fn shared(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
              WHERE l.kind='music') s
          WHERE songs>1 ORDER BY recording,id"
     );
-    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let rows: Vec<(Uuid, String, String, String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .fetch_all(pool)
         .await?;
     // Reading the words of so many titles takes seconds, in which a thread of
@@ -356,7 +356,8 @@ async fn shared(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
     let shared = tokio::task::spawn_blocking(move || {
         rows.chunk_by(|a, b| a.0 == b.0)
             .filter(|songs| {
-                let said = |song: &(Uuid, String, String, String)| (words(&song.1), words(&song.2));
+                let said =
+                    |song: &(Uuid, String, String, String, Uuid)| (words(&song.1), words(&song.2));
                 let first = said(&songs[0]);
                 songs[1..].iter().any(|song| {
                     (&song.1, &song.2) != (&songs[0].1, &songs[0].2) && said(song) != first
@@ -364,7 +365,11 @@ async fn shared(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
             })
             .map(|songs| {
                 let versions: Vec<&str> = songs.iter().map(|song| song.3.as_str()).collect();
-                (songs[0].0, versions.join(","))
+                Shared {
+                    recording: songs[0].0,
+                    first: songs[0].4,
+                    songs: versions.join(","),
+                }
             })
             .collect()
     });
@@ -373,8 +378,18 @@ async fn shared(pool: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
         .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))
 }
 
-/// Shared recordings to look through, each with the state of its songs.
-pub(crate) type Open = checks::Due<(Uuid, String)>;
+/// A recording that several songs have. The check of it is kept under its
+/// first song: a check's key must be an item of this server.
+struct Shared {
+    recording: Uuid,
+    first: Uuid,
+    /// The state of its songs.
+    songs: String,
+}
+
+/// Shared recordings to look through, each with its first song and the state of
+/// its songs.
+pub(crate) type Open = checks::Due<(Uuid, Uuid, String)>;
 
 /// Move the songs to their own version, each shared recording once until it
 /// changes. False when some are left for the next run.
@@ -387,14 +402,18 @@ pub(crate) async fn pass(
 ) -> Result<bool> {
     if open.stale() {
         let checked = checks::load(pool, JOB).await?;
-        open.fill(shared(pool).await?.into_iter().filter_map(|(id, songs)| {
-            let seen = checks::stamp(&songs).to_string();
-            (checked.get(&id).is_none_or(|(old, _)| *old != seen)).then_some((id, seen))
+        open.fill(shared(pool).await?.into_iter().filter_map(|one| {
+            let seen = checks::stamp((one.recording, &one.songs)).to_string();
+            (checked.get(&one.first).is_none_or(|(old, _)| *old != seen)).then_some((
+                one.recording,
+                one.first,
+                seen,
+            ))
         }));
     }
     while Instant::now() <= until {
         crate::http::give_way().await;
-        let Some((recording, seen)) = open.left.pop_front() else {
+        let Some((recording, first, seen)) = open.left.pop_front() else {
             break;
         };
         let apart = match found(pool, client, recording).await {
@@ -442,7 +461,7 @@ pub(crate) async fn pass(
             .await?;
             tracing::info!(song=%one.song, recording=%new, "moved a song to the version of its file");
         }
-        checks::save(pool, JOB, &[(recording, seen)], AGE).await?;
+        checks::save(pool, JOB, &[(first, seen)], AGE).await?;
     }
     Ok(open.left.is_empty())
 }

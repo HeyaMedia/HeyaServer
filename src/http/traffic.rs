@@ -193,10 +193,11 @@ impl Drop for Page {
 }
 
 /// How long after a page the next one of the same person is still expected.
-const QUIET: Duration = Duration::from_secs(1);
+const QUIET: Duration = Duration::from_millis(100);
 /// Background work goes on after this, so that an import moves while somebody
-/// pages the whole time.
-const LONGEST_WAIT: Duration = Duration::from_secs(2);
+/// pages the whole time. Each record waits, so a longer time adds up: with two
+/// seconds, reading thousands of changes took eight times as long.
+const LONGEST_WAIT: Duration = Duration::from_millis(250);
 
 /// Background work calls this before it takes its next piece: people go first.
 pub(crate) async fn give_way() {
@@ -210,7 +211,7 @@ pub(crate) async fn give_way() {
         if !busy || Instant::now() >= until {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
