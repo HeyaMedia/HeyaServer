@@ -176,7 +176,8 @@ pub(super) async fn stations(
              r.name AS title,r.stream_url,r.homepage,r.genres[1] AS genre,r.genres,
              r.country_name AS country,r.country AS country_code,r.place,
              r.languages[1] AS language,r.languages,r.codec,r.bitrate_kbps,r.votes,r.clicks,
-             r.image_url,(SELECT s.id FROM radio_stations s WHERE s.account_id=",
+             CASE WHEN r.homepage IS NULL THEN r.image_url ELSE 'station:'||r.id END AS image_url,
+             (SELECT s.id FROM radio_stations s WHERE s.account_id=",
     );
     sql.push_bind(session.user)
         .push(" AND s.stream_url IN (r.stream_url,r.listed_url) LIMIT 1) AS saved");

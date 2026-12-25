@@ -468,6 +468,12 @@ async fn forget(pool: &PgPool, seen: Vec<Uuid>) -> sqlx::Result<()> {
     sqlx::query("UPDATE radio_catalog SET working=false WHERE missed=2 AND working")
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "DELETE FROM radio_icons WHERE homepage NOT IN (
+             SELECT homepage FROM radio_catalog WHERE homepage IS NOT NULL)",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }
 

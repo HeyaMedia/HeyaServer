@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::Response,
 };
@@ -27,7 +27,7 @@ use super::{
     Original, Role, Session, cache, library::Place, preview_url, provider, respond, revision, snap,
     sources::Item,
 };
-use crate::http::ApiError;
+use crate::http::{ApiError, listen};
 
 const FOLDER: &str = "addresses";
 /// The owner of the pictures that belong to no item, such as a station's logo
@@ -196,7 +196,7 @@ fn shared(role: Role, source: &str) -> Option<String> {
     if source.starts_with("/v1/") {
         return Some(source.to_owned());
     }
-    if !provider::reads(source) && !crate::http::listen::picture_host(source) {
+    if !provider::reads(source) && !listen::picture_host(source) {
         return None;
     }
     let pick = remember(SHARED, role, source)?;
@@ -278,6 +278,7 @@ pub(super) struct SharedQuery {
 
 pub(super) async fn read_shared(
     _: Session,
+    State(pool): State<PgPool>,
     Path(SharedPath { role }): Path<SharedPath>,
     Query(query): Query<SharedQuery>,
     headers: HeaderMap,
@@ -288,17 +289,34 @@ pub(super) async fn read_shared(
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
     let place = Place::loose(Uuid::from_bytes(id));
-    let bytes = sized(&place, &source, role, width)
-        .await
-        .ok_or_else(missing)?;
+    let bytes = if let Some(station) = listen::logo_of(&source) {
+        let render = || logo(&pool, station, role, width);
+        cache::get_or_render(&place, &source, role, width, render).await
+    } else {
+        sized(&place, &source, role, width).await
+    };
+    let bytes = bytes.ok_or_else(missing)?;
     respond(bytes, &source, role, query.v.as_deref(), &headers)
+}
+
+/// The listed picture of a radio station, or the icon of its home page.
+async fn logo(pool: &PgPool, station: Uuid, role: Role, width: u32) -> Option<Original> {
+    let (listed, homepage) = listen::logo_addresses(pool, station).await?;
+    if let Some(listed) = listed
+        && let Some(data) = listen::picture(&listed).await
+        && let Some(picture) = Original::new(data, role, width, false).await
+    {
+        return Some(picture);
+    }
+    let data = listen::home_icon(pool, &homepage?).await?;
+    Original::new(data, role, width, false).await
 }
 
 /// Only resized copies are kept, within the size budget.
 async fn sized(place: &Place, source: &str, role: Role, width: u32) -> Option<Bytes> {
     let render = || async {
         if !provider::reads(source) {
-            let data = crate::http::listen::picture(source).await?;
+            let data = listen::picture(source).await?;
             return Original::new(data, role, width, false).await;
         }
         let original = provider::sized(source, role, width).await?;

@@ -311,20 +311,69 @@ async fn travel(
     Err(Error::Unreachable)
 }
 
-/// Whether the text is an address that a picture can be read from.
+/// Whether the text says where a picture can be read from.
 pub(in crate::http) fn picture_host(source: &str) -> bool {
-    url(source).is_ok()
+    url(source).is_ok() || super::icons::station(source).is_some()
 }
 
 /// Read a picture that a feed or a station directory named. Every address on
 /// the way is checked.
 pub(in crate::http) async fn picture(source: &str) -> Option<Vec<u8>> {
+    read_picture(url(source).ok()?, true).await
+}
+
+/// The same for the icon of a home page, which may have no HTTPS.
+pub(super) async fn icon(source: &str) -> Option<Vec<u8>> {
+    read_picture(stream(source).ok()?, false).await
+}
+
+/// The first part of a station's home page, which holds its links, and where
+/// the page was in the end.
+pub(super) async fn page(homepage: &str) -> Result<(Url, Vec<u8>), Error> {
+    const MAX: usize = 512 * 1024;
+    let mut target = Url::parse(homepage).map_err(|_| Error::Url)?;
+    target.set_fragment(None);
+    let target = stream(target.as_str())?;
+    let headers = [
+        (header::ACCEPT, "text/html"),
+        (header::ACCEPT_ENCODING, "identity"),
+    ];
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let (base, mut response) = travel(target, &headers, false, TIMEOUT).await?;
+        let status = response.status();
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(Error::Refused);
+        }
+        // Some stations list a stream or a playlist as their home page.
+        let html = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|kind| kind.to_str().ok())
+            .is_some_and(|kind| kind.to_ascii_lowercase().contains("html"));
+        // A site's page for a wrong address names the same icon.
+        if !matches!(status, StatusCode::OK | StatusCode::NOT_FOUND) || !html {
+            return Err(Error::Url);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unreachable)? {
+            let room = MAX - bytes.len();
+            bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if bytes.len() == MAX {
+                break;
+            }
+        }
+        Ok((base, bytes))
+    })
+    .await
+    .map_err(|_| Error::Unreachable)?
+}
+
+async fn read_picture(target: Url, secure: bool) -> Option<Vec<u8>> {
     const MAX: usize = 12 * 1024 * 1024;
-    let target = url(source).ok()?;
     let _slot = PICTURES.acquire().await.ok()?;
     tokio::time::timeout(Duration::from_secs(5), async {
         let headers = [(header::ACCEPT_ENCODING, "identity")];
-        let (_, mut response) = open(target, &headers).await.ok()?;
+        let (_, mut response) = travel(target, &headers, secure, TIMEOUT).await.ok()?;
         if response.status() != StatusCode::OK
             || response.content_length().is_some_and(|n| n > MAX as u64)
         {

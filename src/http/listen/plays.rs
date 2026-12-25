@@ -86,7 +86,8 @@ pub(super) async fn recent(
     }
     let plays = sqlx::query_as(
         "SELECT coalesce(s.id,p.station_id) AS station_id,p.station_uuid,p.name AS title,
-                p.stream_url,p.image_url,p.played_at
+                p.stream_url,coalesce(p.image_url,(SELECT 'station:'||r.id FROM radio_catalog r
+                    WHERE r.id=p.station_uuid AND r.homepage IS NOT NULL)) AS image_url,p.played_at
          FROM radio_plays p
          LEFT JOIN radio_stations s ON s.account_id=p.account_id AND s.stream_url=p.stream_url
          WHERE p.account_id=$1 ORDER BY p.played_at DESC LIMIT $2",

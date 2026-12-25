@@ -171,6 +171,23 @@ async fn directory(api: &Api<'_>, db: &PgPool) {
     assert_eq!(rest["next_offset"], Value::Null);
     let jazz = api.get(&format!("{route}?tag=jazz")).await;
     assert_eq!(titles(&jazz), ["Kanran"]);
+    // A home page may name a logo, which is read when a client asks for it.
+    assert_eq!(jazz["items"][0]["image_url"], Value::Null);
+    sqlx::query("UPDATE radio_catalog SET homepage='https://8.8.8.8/' WHERE name='Kanran'")
+        .execute(db)
+        .await
+        .unwrap();
+    let jazz = api.get(&format!("{route}?tag=jazz")).await;
+    let logo = jazz["items"][0]["image_url"].as_str().unwrap();
+    assert!(logo.starts_with("/v1/pictures/artwork/cover?"));
+    sqlx::query(
+        "INSERT INTO radio_icons(homepage,due_at)
+         VALUES ('https://8.8.8.8/',now()+interval '1 day')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    api.request(Method::GET, logo, None, 404).await;
     let countries = api.get(&format!("{route}/countries")).await;
     assert_eq!(
         countries[0],

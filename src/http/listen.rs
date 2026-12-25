@@ -4,6 +4,7 @@ mod directory;
 mod feed;
 mod feeds;
 mod files;
+mod icons;
 mod kept;
 mod net;
 mod nowplaying;
@@ -35,6 +36,7 @@ use super::{
 };
 pub(crate) use catalog::follow as keep_stations;
 pub(crate) use feeds::follow as keep_podcasts;
+pub(super) use icons::{addresses as logo_addresses, icon as home_icon, station as logo_of};
 pub(super) use net::{picture, picture_host};
 use radio::Station;
 pub(super) use store::{Arrival, EpisodeRef, arrival, episode_id, episode_ref, podcast_id};
@@ -517,6 +519,9 @@ fn picture_url(value: Option<String>) -> Result<Option<String>> {
                 Some(source) => source.ok_or_else(invalid_source)?,
                 None => value,
             };
+            if icons::station(&value).is_some() {
+                return Ok(value);
+            }
             source_url(&value).map(String::from)
         })
         .transpose()
