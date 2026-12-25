@@ -458,36 +458,91 @@ impl Page {
             self.shelves
                 .extend(home::newest(pool, libs, &kinds, copies.hidden(), 0, 16).await?);
         }
-        if wants("shell") {
-            self.home_shell(pool, user, libs, copies).await?;
+        // The parts do not build on each other, so they are read together: the
+        // page then takes about as long as its slowest part. Each fills a page
+        // of its own, which is added to this one.
+        let history = home::HISTORY.split_at(4);
+        let ((), picks, early, late, activity) = tokio::try_join!(
+            async {
+                if wants("shell") {
+                    self.home_shell(pool, user, libs, copies).await?;
+                }
+                Ok::<_, ApiError>(())
+            },
+            Self::home_suggested(pool, user, libs, copies, part),
+            Self::home_history(pool, user, libs, copies, part, history.0),
+            Self::home_history(pool, user, libs, copies, part, history.1),
+            Self::home_activity(pool, user, libs, copies, part),
+        )?;
+        for page in [picks, early, late, activity] {
+            self.shelves.extend(page.shelves);
+            self.totals.extend(page.totals);
+            self.headings.extend(page.headings);
         }
-        self.home_picks(pool, user, libs, copies, part).await?;
-        if wants("top-rated") {
+        Ok(())
+    }
+
+    /// Home's suggestions and the best rated titles.
+    async fn home_suggested(
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+        part: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let mut page = Self::default();
+        page.home_picks(pool, user, libs, copies, part).await?;
+        if part.is_none_or(|part| part == "top-rated") {
             let (rated, top) = home::top_rated(pool, libs, copies.hidden(), 0, 16).await?;
-            self.totals.insert("top".into(), rated);
-            self.put("top", top);
+            page.totals.insert("top".into(), rated);
+            page.put("top", top);
         }
-        for (id, shelf) in home::HISTORY {
-            if wants(id)
+        Ok(page)
+    }
+
+    /// Some of Home's album shelves from listening history.
+    async fn home_history(
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+        part: Option<&str>,
+        shelves: &[(&str, media::MusicAlbumShelf)],
+    ) -> Result<Self, ApiError> {
+        let mut page = Self::default();
+        for (id, shelf) in shelves {
+            if part.is_none_or(|part| part == *id)
                 && let Some((title, ids, total)) =
                     shelf.preview(pool, user, libs, copies, 16).await?
             {
                 let (key, _) = shelf.label();
-                self.headings.insert(key, title);
-                self.totals.insert(key.into(), total);
-                self.put(key, ids);
+                page.headings.insert(key, title);
+                page.totals.insert(key.into(), total);
+                page.put(key, ids);
             }
         }
-        if wants("watching") {
-            self.home_continuing(pool, user, libs).await?;
+        Ok(page)
+    }
+
+    /// What the account was watching, and what the banner can play.
+    async fn home_activity(
+        pool: &PgPool,
+        user: Uuid,
+        libs: &[Uuid],
+        copies: &copies::Copies,
+        part: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let mut page = Self::default();
+        if part.is_none_or(|part| part == "watching") {
+            page.home_continuing(pool, user, libs).await?;
         }
         if part.is_none() {
-            self.home_playable(pool, libs, copies).await?;
+            page.home_playable(pool, libs, copies).await?;
             if let Some(choice) = home::banner_choice(pool, user).await? {
-                self.banner_picks(pool, user, libs, copies, &choice).await?;
+                page.banner_picks(pool, user, libs, copies, &choice).await?;
             }
         }
-        Ok(())
+        Ok(page)
     }
 
     async fn home_continuing(
