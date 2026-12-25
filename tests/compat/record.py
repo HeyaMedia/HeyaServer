@@ -10,8 +10,10 @@ or as many as you name. The server and its database are removed afterwards.
 import os
 import pathlib
 import secrets
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import urllib.parse
@@ -37,6 +39,9 @@ def record(out, minutes):
         print(f"\n  Address   {own_address()}\n  Port      {PORT}\n  User      {os.environ['JELLYFIN_USER']}"
               f"\n  Password  {os.environ['JELLYFIN_PASSWORD']}\n\nRecording to {out}."
               f"\nPress Control-C when you are done. It ends by itself after {minutes} minutes.", flush=True)
+        if caffeinate := shutil.which("caffeinate"):
+            # A Mac that sleeps would end the film. This ends with the recording.
+            subprocess.Popen([caffeinate, "-i", "-w", str(os.getpid())])
         clock = threading.Timer(minutes * 60, proxy.shutdown)
         clock.daemon = True
         clock.start()
