@@ -4,6 +4,7 @@
 mod audio;
 pub(crate) mod auto;
 mod cache;
+pub(crate) use cache::sweep_cache;
 pub(crate) mod movie;
 pub(crate) mod online;
 mod segments;

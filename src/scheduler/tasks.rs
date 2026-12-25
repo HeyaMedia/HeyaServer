@@ -195,6 +195,10 @@ async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
             if reports > 0 {
                 tracing::info!(reports, "removed old reports of held files");
             }
+            let slots = crate::library::markers::sweep_cache(pool).await?;
+            if slots > 0 {
+                tracing::info!(slots, "removed marker fingerprints of files that left");
+            }
             let uploads = crate::http::sweep_uploads(pool).await?;
             if uploads > 0 {
                 tracing::info!(uploads, "removed unused upload folders");
