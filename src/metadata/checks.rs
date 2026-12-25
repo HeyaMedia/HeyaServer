@@ -42,14 +42,14 @@ impl<T> Due<T> {
 }
 
 /// Changes when the facts that a check reads change.
-pub(super) fn stamp(facts: impl Hash) -> u64 {
+pub(crate) fn stamp(facts: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     facts.hash(&mut hasher);
     hasher.finish()
 }
 
 /// The items that are not due yet, with their state and the time left.
-pub(super) async fn load(
+pub(crate) async fn load(
     pool: &PgPool,
     job: &str,
 ) -> sqlx::Result<HashMap<Uuid, (String, Duration)>> {

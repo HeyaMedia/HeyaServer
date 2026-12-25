@@ -20,8 +20,8 @@ pub(crate) use scan::{
 };
 pub(crate) mod short_songs;
 pub(crate) use catalog::{
-    Credited, absolute_only, alike, arrange, artist_key, is_joint, join_artist_entries, pieces,
-    place_episodes, retry_aired, tidy_credit_names, tidy_credits,
+    Credited, absolute_only, alike, arrange, artist_key, is_joint, join_artist_entries, join_songs,
+    pieces, place_episodes, retry_aired, tidy_credit_names, tidy_credits,
 };
 mod joint_split;
 pub(crate) use joint_split::{republish_albums, republish_artist, split_joint_artist};

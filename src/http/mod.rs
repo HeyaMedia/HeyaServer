@@ -13,6 +13,8 @@ pub(crate) use listen::{keep_podcasts, keep_stations};
 pub(crate) use sonic::keep_mixes;
 pub(crate) use upcoming::warm as read_schedules;
 mod collections;
+mod current_ids;
+pub(crate) use current_ids::{follow_joined_songs, songs_joined};
 mod error;
 mod events;
 mod files;

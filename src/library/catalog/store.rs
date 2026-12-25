@@ -397,6 +397,7 @@ pub(super) async fn replace_links(
     files: &[Uuid],
     plan: &Plan,
     ids: &HashMap<String, Uuid>,
+    joined: &[super::song_join::Placed],
 ) -> Result<bool> {
     let mut items = Vec::new();
     let mut sources = Vec::new();
@@ -409,6 +410,12 @@ pub(super) async fn replace_links(
             parts.push(link.part);
             editions.push(link.edition.clone());
         }
+    }
+    for (item, file, part, edition) in joined {
+        items.push(*item);
+        sources.push(*file);
+        parts.push(*part);
+        editions.push(edition.clone());
     }
     Ok(sqlx::query_scalar(
         "WITH incoming AS MATERIALIZED (

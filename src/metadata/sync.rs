@@ -441,6 +441,9 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         guarded("artist entries", || crate::library::join_artist_entries(
             pool, &client
         )),
+        guarded("songs of one recording", || crate::library::join_songs(
+            pool, &client
+        )),
         guarded("artist names", || artist_names::run(pool, &client)),
         guarded("age ratings", || ratings::run(pool)),
         guarded("album editions", || album_editions::run(pool, &client)),

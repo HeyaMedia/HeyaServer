@@ -9,6 +9,7 @@ mod namesakes;
 mod order;
 mod plan;
 mod project;
+mod song_join;
 mod spellings;
 mod store;
 
@@ -18,6 +19,7 @@ pub(crate) use credit_names::{run as tidy_credit_names, tidy as tidy_credits};
 pub(crate) use joint::{Credited, alike, arrange, is_joint, pieces};
 pub(crate) use order::{absolute_only, place_episodes};
 pub(crate) use plan::{artist_key, namesake_key};
+pub(crate) use song_join::run as join_songs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -297,6 +299,13 @@ async fn apply_batch(
         Vec::new()
     };
 
+    // A file of a song that was joined to another goes to the one that stayed.
+    let joined = if matches!(kind, Kind::Music) {
+        song_join::placed(conn, library_id, &mut plan).await?
+    } else {
+        Vec::new()
+    };
+
     let previous: Vec<Previous> = sqlx::query_as(
         "WITH RECURSIVE lineage(file_id,id,parent_id,kind) AS (
              SELECT ef.file_id,e.id,e.parent_id,e.kind FROM entity_files ef
@@ -327,6 +336,7 @@ async fn apply_batch(
         .iter()
         .map(|row| row.id)
         .chain(ids.values().copied())
+        .chain(joined.iter().map(|link| link.0))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -362,7 +372,8 @@ async fn apply_batch(
         }
     }
     let entities_changed = store::publish(conn, library_id, &plan, &ids).await?;
-    let links_changed = store::replace_links(conn, library_id, &files, &plan, &ids).await?;
+    let links_changed =
+        store::replace_links(conn, library_id, &files, &plan, &ids, &joined).await?;
     if matches!(kind, Kind::Music) {
         // Refresh alongside the artist links, even on a tag-only reprobe.
         sqlx::query(include_str!("catalog/music_tags.sql"))

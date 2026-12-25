@@ -165,7 +165,10 @@ async fn run(
         jobs::settings::follow(pool);
         tokio::spawn(http::measure_folders());
         tokio::spawn(http::read_schedules(pool.clone()));
-        let app = http::router(db::connect_for_pages().await?, web);
+        let app = http::follow_joined_songs(
+            pool.clone(),
+            http::router(db::connect_for_pages().await?, web),
+        );
         let announcement =
             http::announce_on_network(pool.clone(), socket.local_addr()?, stop.clone());
         tasks.spawn(async move {

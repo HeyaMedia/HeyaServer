@@ -18,7 +18,7 @@ fn text(value: &Value) -> &str {
 fn id(value: &Value) -> Uuid {
     Uuid::parse_str(text(value)).unwrap()
 }
-fn native() -> Value {
+pub(super) fn native() -> Value {
     json!({"preset":"native","max_channels":32,"max_opus_channels":2,"hls":false,"exclusive":true})
 }
 
