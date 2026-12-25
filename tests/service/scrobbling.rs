@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs,
     sync::{Arc, Mutex},
     time::Duration,
@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -60,6 +60,23 @@ async fn validate(headers: HeaderMap) -> Json<Value> {
     })
 }
 
+/// Before the tests began: an old listen of the song "First".
+const HEARD: i64 = 1_600_000_000;
+
+async fn listen_count() -> Json<Value> {
+    Json(json!({"payload": {"count": 1}}))
+}
+
+async fn listens(Query(query): Query<HashMap<String, i64>>) -> Json<Value> {
+    let listens = if query["max_ts"] > HEARD {
+        json!([{"listened_at": HEARD, "track_metadata":
+            {"artist_name": "Artist", "track_name": "First"}}])
+    } else {
+        json!([])
+    };
+    Json(json!({"payload": {"listens": listens}}))
+}
+
 async fn submit(
     State(shared): State<Shared>,
     headers: HeaderMap,
@@ -92,6 +109,8 @@ async fn listenbrainz_scrobbling() {
     let router = Router::new()
         .route("/1/validate-token", get(validate))
         .route("/1/submit-listens", post(submit))
+        .route("/1/user/{name}/listen-count", get(listen_count))
+        .route("/1/user/{name}/listens", get(listens))
         .with_state(shared.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
@@ -172,7 +191,7 @@ async fn listenbrainz_scrobbling() {
 
     // History from before the connection stays here.
     play(&api, &db, "First").await;
-    assert_eq!(api.get(SCROBBLING).await, json!({"listenbrainz": null}));
+    assert_eq!(api.get(SCROBBLING).await["listenbrainz"], Value::Null);
     let wrong = json!({"token":"wrong"});
     let refused = api
         .request(Method::PUT, LISTENBRAINZ, Some(&wrong), 400)
@@ -183,7 +202,7 @@ async fn listenbrainz_scrobbling() {
     assert_eq!(connected["waiting"], 0);
     assert_eq!(connected["refused"], false);
     assert_eq!(connected["last_sent_at"], Value::Null);
-    assert_eq!(other.get(SCROBBLING).await, json!({"listenbrainz": null}));
+    assert_eq!(other.get(SCROBBLING).await["listenbrainz"], Value::Null);
 
     // A completed song is sent once. Another account's song is not.
     play(&other, &db, "First").await;
@@ -265,12 +284,34 @@ async fn listenbrainz_scrobbling() {
     let preferences = api.get("/v1/profile/preferences").await.to_string();
     assert!(!preferences.contains("listenbrainz") && !preferences.contains("good-"));
 
+    // An imported play names its service. It is not sent back to it, and a
+    // second run adds nothing.
+    let import = "/v1/account/scrobbling/listenbrainz/import";
+    for _ in 0..2 {
+        api.request(Method::POST, import, None, 202).await;
+        eventually("history imported", async || {
+            (api.get(import).await["import"]["state"] == "done").then_some(())
+        })
+        .await;
+    }
+    let sources: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT source,count(*) FROM play_events WHERE started_at<=to_timestamp($1) GROUP BY 1
+         UNION ALL SELECT DISTINCT source,0 FROM play_events WHERE playback_id IS NOT NULL
+         ORDER BY 1",
+    )
+    .bind(HEARD)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(sources, [("heya".into(), 0), ("listenbrainz".into(), 1)]);
+    assert_eq!(shared.lock().unwrap().requests.len(), 7);
+
     // Disconnecting drops what waits, also for a later connection.
     shared.lock().unwrap().next.push_back(401);
     play(&api, &db, "Second").await;
     refused_token(&api).await;
     api.request(Method::DELETE, LISTENBRAINZ, None, 204).await;
-    assert_eq!(api.get(SCROBBLING).await, json!({"listenbrainz": null}));
+    assert_eq!(api.get(SCROBBLING).await["listenbrainz"], Value::Null);
     let left: i64 =
         sqlx::query_scalar("SELECT count(*) FROM config WHERE key LIKE 'listenbrainz%'")
             .fetch_one(&db)

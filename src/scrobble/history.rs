@@ -1,6 +1,6 @@
-//! Import of the account's past listens from ListenBrainz. An imported play has
-//! no playback ticket and the device name `ListenBrainz`, and it counts as
-//! already sent. Running the import again adds only what is new.
+//! Import of the account's past listens from ListenBrainz and Last.fm. An
+//! imported play names the service in `source`, has no playback ticket, and
+//! counts as already sent. Running the import again adds only what is new.
 use super::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -436,6 +436,11 @@ async fn store(
     listens: Vec<Heard>,
 ) -> Result<()> {
     let (account, device) = key;
+    let source = if device == LASTFM {
+        "lastfm"
+    } else {
+        "listenbrainz"
+    };
     let (mut number, mut song, mut at, mut length, mut chosen) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut times = HashSet::new();
@@ -469,13 +474,13 @@ async fn store(
                     ON p.entity_id=c.song AND p.account_id=$1
                     AND p.started_at BETWEEN c.at-(c.length+60000)*interval '1 millisecond'
                         AND c.at+(c.length+60000)*interval '1 millisecond'
-                  WHERE c.n=i.n AND (p.playback_id IS NOT NULL OR p.device_name IS DISTINCT FROM $7))
+                  WHERE c.n=i.n AND (p.playback_id IS NOT NULL OR p.source<>$8))
               AND NOT EXISTS (SELECT FROM play_events p WHERE p.account_id=$1
-                    AND p.started_at=i.at AND p.playback_id IS NULL AND p.device_name=$7)
+                    AND p.started_at=i.at AND p.source=$8)
          ), inserted AS (
             INSERT INTO play_events(account_id,entity_id,started_at,last_at,played_ms,
-                last_position_ms,completed,device_name,scrobbled_at,lastfm_sent_at)
-            SELECT $1,song,at,at+length*interval '1 millisecond',length,length,true,$7,
+                last_position_ms,completed,device_name,source,scrobbled_at,lastfm_sent_at)
+            SELECT $1,song,at,at+length*interval '1 millisecond',length,length,true,$7,$8,
                 clock_timestamp(),clock_timestamp() FROM fresh
             RETURNING entity_id,started_at
          ), counted AS (
@@ -494,6 +499,7 @@ async fn store(
     .bind(length)
     .bind(chosen)
     .bind(device)
+    .bind(source)
     .fetch_one(pool)
     .await?;
     update(key, |import| {
