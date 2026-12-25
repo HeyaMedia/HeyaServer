@@ -443,15 +443,8 @@ impl Page {
             (Some((_, kind)), _) => vec![kind],
             (None, Some("shell")) => vec!["artist"],
             (None, Some(_)) => vec![],
-            (None, None) => vec![
-                "movie",
-                "tv",
-                "anime",
-                "artist",
-                "album",
-                "book",
-                "audiobook",
-            ],
+            // The shows of the whole page are ranked with the sidebar's.
+            (None, None) => vec!["movie", "artist", "album", "book", "audiobook"],
         };
         if !kinds.is_empty() {
             // Independent limits keep even a library of hundreds of thousands of songs bounded.
@@ -465,7 +458,8 @@ impl Page {
         let ((), picks, early, late, activity) = tokio::try_join!(
             async {
                 if wants("shell") {
-                    self.home_shell(pool, user, libs, copies).await?;
+                    self.home_shell(pool, user, libs, copies, part.is_none())
+                        .await?;
                 }
                 Ok::<_, ApiError>(())
             },
@@ -604,6 +598,7 @@ impl Page {
         user: Uuid,
         libs: &[Uuid],
         copies: &copies::Copies,
+        newest_shows: bool,
     ) -> Result<(), ApiError> {
         let counts: Vec<(String, i64)> = sqlx::query_as(concat!(
             "SELECT 'saved_'||CASE WHEN b.kind IN ('series','season','episode') THEN 'tv' ELSE b.kind END,count(DISTINCT b.id)
@@ -617,7 +612,8 @@ impl Page {
         .fetch_all(pool)
         .await?;
         self.totals.extend(counts);
-        self.home_shows(pool, libs, copies.hidden()).await?;
+        self.home_shows(pool, libs, copies.hidden(), newest_shows)
+            .await?;
         let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT l.id::text,ARRAY(SELECT id FROM entities b WHERE b.available AND b.library_id=l.id{}
              AND b.kind=CASE l.kind WHEN 'movies' THEN 'movie' ELSE 'book' END

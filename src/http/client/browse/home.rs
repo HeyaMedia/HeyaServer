@@ -603,13 +603,18 @@ impl Page {
     }
 
     /// The newest shows: all of them and each TV library's own shelf.
+    /// With `newest`, also the TV and anime rows of new arrivals: every show
+    /// is ranked by its newest episode once for all of them.
     pub(super) async fn home_shows(
         &mut self,
         pool: &PgPool,
         libs: &[Uuid],
         hidden: &[Uuid],
+        newest: bool,
     ) -> sqlx::Result<()> {
+        let kinds: &[&str] = if newest { &["tv", "anime"] } else { &[] };
         let keys: Vec<String> = std::iter::once("shows".into())
+            .chain(kinds.iter().map(|kind| kind.to_string()))
             .chain(
                 self.libraries
                     .iter()
@@ -620,8 +625,11 @@ impl Page {
             .collect();
         let rows: Vec<(String, Vec<Uuid>)> = sqlx::query_as(concat!(
             ranked_shows!(),
-            "SELECT k,ARRAY(SELECT id FROM ranked r WHERE k='shows' OR r.library_id::text=k
-                ORDER BY at DESC,id DESC LIMIT CASE k WHEN 'shows' THEN 16 ELSE 12 END)
+            "SELECT k,ARRAY(SELECT id FROM ranked r WHERE CASE k WHEN 'shows' THEN true
+                    WHEN 'tv' THEN NOT r.anime WHEN 'anime' THEN r.anime
+                    ELSE r.library_id::text=k END
+                ORDER BY at DESC,id DESC
+                LIMIT CASE WHEN k IN ('shows','tv','anime') THEN 16 ELSE 12 END)
              FROM unnest($3::text[]) k"
         ))
         .bind(libs)
