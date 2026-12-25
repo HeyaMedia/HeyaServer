@@ -6,10 +6,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use heya_metadata_client::api::subtitles::{
-    SubtitleAccount, SubtitleIdentity, SubtitleReply as Reply,
-};
 use reqwest::{Client, RequestBuilder, StatusCode, Url, header};
+use schemars::JsonSchema;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
@@ -50,6 +49,60 @@ static CLIENT: LazyLock<Option<Client>> = LazyLock::new(|| {
         .build()
         .ok()
 });
+
+/// The film or episode, by its number at TMDB or IMDb.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Title {
+    Movie {
+        tmdb: u64,
+    },
+    Episode {
+        series: u64,
+        season: u32,
+        episode: u32,
+    },
+    ImdbMovie {
+        imdb: u64,
+    },
+    ImdbEpisode {
+        series: u64,
+        season: u32,
+        episode: u32,
+    },
+}
+
+/// Why there is no answer.
+pub(super) enum Refusal {
+    CredentialsRejected,
+    /// Nobody offered this, or too long ago.
+    Expired,
+    /// Too many requests, or one is under way.
+    Limited {
+        retry_seconds: u64,
+    },
+    /// The allowance of the account is used up.
+    Quota {
+        retry_seconds: u64,
+    },
+    InvalidSubtitle,
+    Unavailable,
+}
+
+/// The state of the OpenSubtitles sign-in. It never has a user name, an account
+/// ID or a token.
+#[derive(Clone, Default, Serialize, JsonSchema)]
+pub(in crate::http) struct SubtitleAccount {
+    /// An account is stored.
+    pub(in crate::http) configured: bool,
+    /// OpenSubtitles accepted the sign-in and answered.
+    working: bool,
+    /// Null when unknown.
+    downloads_left: Option<u32>,
+    /// Seconds until the download count starts again. Null when unknown.
+    reset_seconds: Option<u64>,
+    /// `credentials_rejected`, `limited` or `unavailable`. Null without an error.
+    error: Option<String>,
+}
 
 /// Part of an account. It is never shown, logged or part of an address.
 pub(in crate::http) struct Secret(Zeroizing<String>);
@@ -204,7 +257,7 @@ pub(super) struct Found {
 }
 
 pub(super) struct Search<'a> {
-    pub(super) identity: &'a SubtitleIdentity,
+    pub(super) identity: &'a Title,
     pub(super) moviehash: Option<&'a str>,
     /// Two letters.
     pub(super) language: &'a str,
@@ -238,10 +291,10 @@ static PROVIDER: LazyLock<Mutex<Provider>> = LazyLock::new(Mutex::default);
 
 /// The provider for this account. What was learnt of another one is forgotten,
 /// so that a refusal of the old account does not stop the new one.
-fn provider(account: &Account) -> Result<tokio::sync::MutexGuard<'static, Provider>, Reply> {
+fn provider(account: &Account) -> Result<tokio::sync::MutexGuard<'static, Provider>, Refusal> {
     let mut provider = PROVIDER
         .try_lock()
-        .map_err(|_| Reply::Limited { retry_seconds: 2 })?;
+        .map_err(|_| Refusal::Limited { retry_seconds: 2 })?;
     let digest = account.digest();
     if provider.of != digest {
         *provider = Provider {
@@ -260,15 +313,15 @@ pub(in crate::http) fn wake() {
 }
 
 /// Whether a search could work now. Nobody is asked.
-pub(super) fn ready(account: &Account) -> Result<(), Reply> {
+pub(super) fn ready(account: &Account) -> Result<(), Refusal> {
     provider(account)?.usable()
 }
 
-pub(super) async fn search(account: &Account, search: &Search<'_>) -> Result<Vec<Found>, Reply> {
+pub(super) async fn search(account: &Account, search: &Search<'_>) -> Result<Vec<Found>, Refusal> {
     let mut provider = provider(account)?;
     tokio::time::timeout(PATIENCE, provider.search(account, search))
         .await
-        .unwrap_or(Err(Reply::Unavailable))
+        .unwrap_or(Err(Refusal::Unavailable))
 }
 
 /// The text of a subtitle and how many downloads are left. `spent` tells
@@ -277,11 +330,11 @@ pub(super) async fn fetch(
     account: &Account,
     file: i64,
     spent: &mut bool,
-) -> Result<(String, Option<u32>), Reply> {
+) -> Result<(String, Option<u32>), Refusal> {
     let mut provider = provider(account)?;
     tokio::time::timeout(PATIENCE, provider.fetch(account, file, spent))
         .await
-        .unwrap_or(Err(Reply::Unavailable))
+        .unwrap_or(Err(Refusal::Unavailable))
 }
 
 /// Whether the sign-in works, and what is left of the allowance.
@@ -365,28 +418,28 @@ fn reset_in(answer: &Value) -> u64 {
     }
 }
 
-async fn body(mut response: reqwest::Response, most: usize) -> Result<Vec<u8>, Reply> {
+async fn body(mut response: reqwest::Response, most: usize) -> Result<Vec<u8>, Refusal> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Reply::Unavailable)? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| Refusal::Unavailable)? {
         if body.len() + chunk.len() > most {
-            return Err(Reply::InvalidSubtitle);
+            return Err(Refusal::InvalidSubtitle);
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
 
-fn post(url: &str, body: &Value) -> Result<RequestBuilder, Reply> {
-    let client = CLIENT.as_ref().ok_or(Reply::Unavailable)?;
+fn post(url: &str, body: &Value) -> Result<RequestBuilder, Refusal> {
+    let client = CLIENT.as_ref().ok_or(Refusal::Unavailable)?;
     Ok(client
         .post(url)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string()))
 }
 
-fn with_key(request: RequestBuilder, account: &Account) -> Result<RequestBuilder, Reply> {
+fn with_key(request: RequestBuilder, account: &Account) -> Result<RequestBuilder, Refusal> {
     let mut value =
-        header::HeaderValue::from_str(&account.key.0).map_err(|_| Reply::CredentialsRejected)?;
+        header::HeaderValue::from_str(&account.key.0).map_err(|_| Refusal::CredentialsRejected)?;
     value.set_sensitive(true);
     Ok(request.header("Api-Key", value))
 }
@@ -403,19 +456,19 @@ fn refused(status: StatusCode, login: bool) -> Option<Duration> {
 }
 
 impl Provider {
-    fn usable(&self) -> Result<(), Reply> {
+    fn usable(&self) -> Result<(), Refusal> {
         if delay(self.rejected).is_some() {
-            return Err(Reply::CredentialsRejected);
+            return Err(Refusal::CredentialsRejected);
         }
         match delay(self.quota) {
-            Some(retry_seconds) => Err(Reply::Quota { retry_seconds }),
+            Some(retry_seconds) => Err(Refusal::Quota { retry_seconds }),
             None => Ok(()),
         }
     }
 
-    fn rested(&self) -> Result<(), Reply> {
+    fn rested(&self) -> Result<(), Refusal> {
         match delay(self.next) {
-            Some(retry_seconds) => Err(Reply::Limited { retry_seconds }),
+            Some(retry_seconds) => Err(Refusal::Limited { retry_seconds }),
             None => Ok(()),
         }
     }
@@ -426,11 +479,11 @@ impl Provider {
         request: RequestBuilder,
         login: bool,
         spent: &mut bool,
-    ) -> Result<Value, Reply> {
+    ) -> Result<Value, Refusal> {
         self.next = Some(Instant::now() + Duration::from_secs(1));
         let response = request.send().await.map_err(|error| {
             *spent &= !error.is_connect();
-            Reply::Unavailable
+            Refusal::Unavailable
         })?;
         let status = response.status();
         *spent &= !status.is_client_error();
@@ -443,32 +496,32 @@ impl Provider {
                 .unwrap_or(60)
                 .clamp(1, 86_400);
             self.next = Some(Instant::now() + Duration::from_secs(retry_seconds));
-            return Err(Reply::Limited { retry_seconds });
+            return Err(Refusal::Limited { retry_seconds });
         }
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             self.login = None;
             let Some(wait) = refused(status, login) else {
-                return Err(Reply::Unavailable);
+                return Err(Refusal::Unavailable);
             };
             self.rejected = Some(Instant::now() + wait);
-            return Err(Reply::CredentialsRejected);
+            return Err(Refusal::CredentialsRejected);
         }
         let data = body(response, MAX_ANSWER)
             .await
-            .map_err(|_| Reply::Unavailable)?;
+            .map_err(|_| Refusal::Unavailable)?;
         if status == StatusCode::NOT_ACCEPTABLE {
             let retry_seconds = reset_in(&serde_json::from_slice(&data).unwrap_or_default());
             self.quota = Some(Instant::now() + Duration::from_secs(retry_seconds));
-            return Err(Reply::Quota { retry_seconds });
+            return Err(Refusal::Quota { retry_seconds });
         }
         if !status.is_success() {
-            return Err(Reply::Unavailable);
+            return Err(Refusal::Unavailable);
         }
-        serde_json::from_slice(&data).map_err(|_| Reply::Unavailable)
+        serde_json::from_slice(&data).map_err(|_| Refusal::Unavailable)
     }
 
     /// Signs in, unless the kept sign-in still holds.
-    async fn login(&mut self, account: &Account) -> Result<(), Reply> {
+    async fn login(&mut self, account: &Account) -> Result<(), Refusal> {
         if self
             .login
             .as_ref()
@@ -483,11 +536,11 @@ impl Provider {
         let answer = self
             .call(with_key(request, account)?, true, &mut false)
             .await?;
-        let host = named_host(&answer).ok_or(Reply::Unavailable)?;
+        let host = named_host(&answer).ok_or(Refusal::Unavailable)?;
         let token = answer["token"]
             .as_str()
             .filter(|token| !token.is_empty())
-            .ok_or(Reply::Unavailable)?;
+            .ok_or(Refusal::Unavailable)?;
         self.login = Some(Login {
             base: base(host),
             token: Zeroizing::new(token.to_owned()),
@@ -500,9 +553,9 @@ impl Provider {
     fn signed(
         &self,
         account: &Account,
-        make: impl FnOnce(&str) -> Result<RequestBuilder, Reply>,
-    ) -> Result<RequestBuilder, Reply> {
-        let login = self.login.as_ref().ok_or(Reply::Unavailable)?;
+        make: impl FnOnce(&str) -> Result<RequestBuilder, Refusal>,
+    ) -> Result<RequestBuilder, Refusal> {
+        let login = self.login.as_ref().ok_or(Refusal::Unavailable)?;
         Ok(with_key(make(&login.base)?, account)?.bearer_auth(&*login.token))
     }
 
@@ -522,8 +575,8 @@ impl Provider {
                         ..SubtitleAccount::default()
                     },
                     // Our own pacing is not an answer to keep.
-                    Err(Reply::Limited { .. }) => return failed("limited"),
-                    Err(Reply::CredentialsRejected) => failed("credentials_rejected"),
+                    Err(Refusal::Limited { .. }) => return failed("limited"),
+                    Err(Refusal::CredentialsRejected) => failed("credentials_rejected"),
                     Err(_) => failed("unavailable"),
                 };
                 self.checked = Some((Instant::now(), answer.clone()));
@@ -537,11 +590,11 @@ impl Provider {
         answer
     }
 
-    async fn left(&mut self, account: &Account) -> Result<Option<u32>, Reply> {
+    async fn left(&mut self, account: &Account) -> Result<Option<u32>, Refusal> {
         self.rested()?;
         self.login(account).await?;
         let request = self.signed(account, |base| {
-            let client = CLIENT.as_ref().ok_or(Reply::Unavailable)?;
+            let client = CLIENT.as_ref().ok_or(Refusal::Unavailable)?;
             Ok(client.get(format!("{base}/infos/user")))
         })?;
         let answer = self.call(request, false, &mut false).await?;
@@ -558,19 +611,19 @@ impl Provider {
         &mut self,
         account: &Account,
         search: &Search<'_>,
-    ) -> Result<Vec<Found>, Reply> {
+    ) -> Result<Vec<Found>, Refusal> {
         self.usable()?;
         self.rested()?;
         self.login(account).await?;
-        let query = query(search).ok_or(Reply::Unavailable)?;
+        let query = query(search).ok_or(Refusal::Unavailable)?;
         let request = self.signed(account, |base| {
-            let client = CLIENT.as_ref().ok_or(Reply::Unavailable)?;
+            let client = CLIENT.as_ref().ok_or(Refusal::Unavailable)?;
             let url = Url::parse_with_params(&format!("{base}/subtitles"), &query)
-                .map_err(|_| Reply::Unavailable)?;
+                .map_err(|_| Refusal::Unavailable)?;
             Ok(client.get(url))
         })?;
         let answer = self.call(request, false, &mut false).await?;
-        found(&answer, search).ok_or(Reply::Unavailable)
+        found(&answer, search).ok_or(Refusal::Unavailable)
     }
 
     async fn fetch(
@@ -578,7 +631,7 @@ impl Provider {
         account: &Account,
         file: i64,
         spent: &mut bool,
-    ) -> Result<(String, Option<u32>), Reply> {
+    ) -> Result<(String, Option<u32>), Refusal> {
         self.usable()?;
         self.rested()?;
         self.login(account).await?;
@@ -603,27 +656,27 @@ impl Provider {
         let url = answer["link"]
             .as_str()
             .and_then(link)
-            .ok_or(Reply::InvalidSubtitle)?;
-        let text = String::from_utf8(read(url).await?).map_err(|_| Reply::InvalidSubtitle)?;
+            .ok_or(Refusal::InvalidSubtitle)?;
+        let text = String::from_utf8(read(url).await?).map_err(|_| Refusal::InvalidSubtitle)?;
         if text.contains('\0') || !text.contains(" --> ") || text.starts_with("PK") {
-            return Err(Reply::InvalidSubtitle);
+            return Err(Refusal::InvalidSubtitle);
         }
         Ok((text, remaining))
     }
 }
 
 /// The link works by itself, so it gets neither the key nor the sign-in.
-async fn read(url: Url) -> Result<Vec<u8>, Reply> {
+async fn read(url: Url) -> Result<Vec<u8>, Refusal> {
     if url.scheme() == "https" {
         return listen::direct(&url, MAX_SUBTITLE)
             .await
-            .ok_or(Reply::Unavailable);
+            .ok_or(Refusal::Unavailable);
     }
-    let client = CLIENT.as_ref().ok_or(Reply::Unavailable)?;
+    let client = CLIENT.as_ref().ok_or(Refusal::Unavailable)?;
     let response = client.get(url).send().await;
-    let response = response.map_err(|_| Reply::Unavailable)?;
+    let response = response.map_err(|_| Refusal::Unavailable)?;
     if !response.status().is_success() {
-        return Err(Reply::Unavailable);
+        return Err(Refusal::Unavailable);
     }
     body(response, MAX_SUBTITLE).await
 }
@@ -642,11 +695,11 @@ fn small(value: &Value) -> Option<u32> {
 }
 
 /// The film or episode as a question and as each answer has to name it.
-fn title(identity: &SubtitleIdentity) -> Option<(&'static str, Vec<(&'static str, u64)>)> {
+fn title(identity: &Title) -> Option<(&'static str, Vec<(&'static str, u64)>)> {
     let (kind, fields) = match *identity {
-        SubtitleIdentity::Movie { tmdb } => ("Movie", vec![("tmdb_id", tmdb)]),
-        SubtitleIdentity::ImdbMovie { imdb } => ("Movie", vec![("imdb_id", imdb)]),
-        SubtitleIdentity::Episode {
+        Title::Movie { tmdb } => ("Movie", vec![("tmdb_id", tmdb)]),
+        Title::ImdbMovie { imdb } => ("Movie", vec![("imdb_id", imdb)]),
+        Title::Episode {
             series,
             season,
             episode,
@@ -658,7 +711,7 @@ fn title(identity: &SubtitleIdentity) -> Option<(&'static str, Vec<(&'static str
                 ("episode_number", episode.into()),
             ],
         ),
-        SubtitleIdentity::ImdbEpisode {
+        Title::ImdbEpisode {
             series,
             season,
             episode,
@@ -774,7 +827,7 @@ mod tests {
         let (old, new) = (account("old"), account("new"));
         let hour = Duration::from_secs(3_600);
         provider(&old).ok().unwrap().rejected = Some(Instant::now() + hour);
-        assert!(matches!(ready(&old), Err(Reply::CredentialsRejected)));
+        assert!(matches!(ready(&old), Err(Refusal::CredentialsRejected)));
         assert!(ready(&new).is_ok());
         // Going back is a new chance too, and a refusal ends by itself.
         assert!(ready(&old).is_ok());
@@ -788,7 +841,7 @@ mod tests {
 
     #[test]
     fn only_offers_for_the_very_title_count() {
-        let identity = SubtitleIdentity::Episode {
+        let identity = Title::Episode {
             series: 5,
             season: 0,
             episode: 3,
@@ -821,7 +874,7 @@ mod tests {
         assert!(found(&json!({}), &search).is_none());
         let query = query(&search).unwrap();
         assert!(query.contains(&("season_number", "0".into())));
-        let nothing = SubtitleIdentity::Movie { tmdb: 0 };
+        let nothing = Title::Movie { tmdb: 0 };
         assert!(title(&nothing).is_none());
     }
 

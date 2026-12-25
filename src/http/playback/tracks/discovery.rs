@@ -1,5 +1,4 @@
-//! File-bound subtitle offers. The account of this server is asked, else that of
-//! the metadata service.
+//! File-bound subtitle offers from OpenSubtitles.
 use std::{
     collections::VecDeque,
     io::SeekFrom,
@@ -12,10 +11,6 @@ use axum::{
     Json,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
-};
-use heya_metadata_client::{
-    Client,
-    api::subtitles::{SubtitleCandidate, SubtitleIdentity, SubtitleReply, SubtitleRequest},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,7 +27,7 @@ use super::super::{
 };
 use super::{
     LANGUAGES, Language, clean_tag, downloads, external_track_id, language, normalize,
-    opensubtitles::{self, Account, Search},
+    opensubtitles::{self, Account, Refusal, Search, Title},
 };
 
 pub(in crate::http::playback) fn routes() -> ApiRouter<PgPool> {
@@ -120,7 +115,7 @@ struct Video {
 }
 
 impl Video {
-    fn identity(&self) -> Option<SubtitleIdentity> {
+    fn identity(&self) -> Option<Title> {
         let positive = |s: &str| s.parse::<u64>().ok().filter(|v| *v > 0);
         let tmdb = self.tmdb.as_deref().and_then(positive);
         let imdb = self
@@ -129,19 +124,19 @@ impl Video {
             .and_then(|s| positive(s.strip_prefix("tt").unwrap_or(s)));
         match self.kind.as_str() {
             "movie" => Some(match tmdb {
-                Some(tmdb) => SubtitleIdentity::Movie { tmdb },
-                None => SubtitleIdentity::ImdbMovie { imdb: imdb? },
+                Some(tmdb) => Title::Movie { tmdb },
+                None => Title::ImdbMovie { imdb: imdb? },
             }),
             "episode" if self.episode? > 0 => {
                 let season = self.season?.try_into().ok()?;
                 let episode = self.episode?.try_into().ok()?;
                 Some(match tmdb {
-                    Some(series) => SubtitleIdentity::Episode {
+                    Some(series) => Title::Episode {
                         series,
                         season,
                         episode,
                     },
-                    None => SubtitleIdentity::ImdbEpisode {
+                    None => Title::ImdbEpisode {
                         series: imdb?,
                         season,
                         episode,
@@ -229,7 +224,7 @@ struct Binding {
     file: Uuid,
     stamp: String,
     item: Uuid,
-    identity: SubtitleIdentity,
+    identity: Title,
     hash: Option<String>,
 }
 
@@ -247,8 +242,8 @@ pub(super) enum Scope {
 struct Offer {
     scope: Scope,
     choice: Uuid,
-    /// The file at OpenSubtitles. `None` when the metadata service knows it.
-    remote: Option<i64>,
+    /// The file at OpenSubtitles.
+    remote: i64,
     binding: Binding,
     language: String,
     forced: bool,
@@ -261,130 +256,26 @@ static OFFERS: LazyLock<Mutex<VecDeque<Offer>>> = LazyLock::new(|| Mutex::new(Ve
 static ACQUIRE: Mutex<()> = Mutex::const_new(());
 static SLOTS: Semaphore = Semaphore::const_new(4);
 
-/// Who is asked.
-enum Way {
-    Own(Account),
-    Metadata(Client),
-}
-
-impl Way {
-    async fn find(pool: &PgPool) -> Result<Option<Self>> {
-        let own = Account::read(pool).await?.map(Self::Own);
-        Ok(own.or_else(|| metadata().map(Self::Metadata)))
-    }
-
-    async fn status(&self) -> SubtitleReply {
-        match self {
-            Self::Own(account) => match opensubtitles::ready(account) {
-                Ok(()) => SubtitleReply::Ready,
-                Err(reply) => reply,
-            },
-            Self::Metadata(client) => client
-                .subtitles(&SubtitleRequest::Status)
-                .await
-                .unwrap_or(SubtitleReply::Unavailable),
-        }
-    }
-
-    /// The offers, each with its file when this server asked.
-    async fn search(
-        &self,
-        search: Search<'_>,
-    ) -> std::result::Result<Vec<(SubtitleCandidate, Option<i64>)>, SubtitleReply> {
-        match self {
-            Self::Own(account) => {
-                let found = opensubtitles::search(account, &search).await?;
-                let offer = |one: opensubtitles::Found| {
-                    let candidate = SubtitleCandidate {
-                        choice: Uuid::new_v4(),
-                        release: one.release,
-                        fingerprint: one.fingerprint,
-                        trusted: one.trusted,
-                        downloads: one.downloads,
-                    };
-                    (candidate, Some(one.file))
-                };
-                Ok(found.into_iter().map(offer).collect())
-            }
-            Self::Metadata(client) => {
-                let request = SubtitleRequest::Search {
-                    identity: search.identity.clone(),
-                    moviehash: search.moviehash.map(str::to_owned),
-                    language: search.language.into(),
-                    hearing_impaired: search.hearing_impaired,
-                    forced: search.forced,
-                };
-                match client.subtitles(&request).await {
-                    Ok(SubtitleReply::Matches { candidates }) => {
-                        Ok(candidates.into_iter().map(|one| (one, None)).collect())
-                    }
-                    reply => Err(reply.unwrap_or(SubtitleReply::Unavailable)),
-                }
-            }
-        }
-    }
-
-    /// The text of an offer. `spent` tells whether it may have been counted.
-    async fn fetch(
-        &self,
-        offer: &Offer,
-        spent: &mut bool,
-    ) -> std::result::Result<(String, Option<u32>), SubtitleReply> {
-        match (self, offer.remote) {
-            (Self::Own(account), Some(file)) => opensubtitles::fetch(account, file, spent).await,
-            (Self::Metadata(client), None) => {
-                let choice = offer.choice;
-                let reply = client
-                    .subtitles(&SubtitleRequest::Acquire { choice })
-                    .await
-                    .unwrap_or(SubtitleReply::Unavailable);
-                *spent = matches!(
-                    reply,
-                    SubtitleReply::Downloaded { .. }
-                        | SubtitleReply::InvalidSubtitle
-                        | SubtitleReply::Unavailable
-                );
-                match reply {
-                    SubtitleReply::Downloaded { srt, remaining } => Ok((srt, remaining)),
-                    reply => Err(reply),
-                }
-            }
-            // The account came or went since the search.
-            _ => Err(SubtitleReply::Expired),
-        }
-    }
-}
-
-fn metadata() -> Option<Client> {
-    let token = std::env::var("HEYA_METADATA_TOKEN").ok()?;
-    let base =
-        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
-    Client::new(&base, &token).ok()
-}
-
-fn failure(reply: SubtitleReply) -> Discovery {
-    match reply {
-        SubtitleReply::Disabled => Discovery::Disabled {
-            reason: "not_configured",
-        },
-        SubtitleReply::CredentialsRejected => Discovery::Disabled {
+fn failure(refusal: Refusal) -> Discovery {
+    match refusal {
+        Refusal::CredentialsRejected => Discovery::Disabled {
             reason: "credentials_rejected",
         },
-        SubtitleReply::Expired => Discovery::Failed { reason: "expired" },
-        SubtitleReply::InvalidSubtitle => Discovery::Failed {
+        Refusal::Expired => Discovery::Failed { reason: "expired" },
+        Refusal::InvalidSubtitle => Discovery::Failed {
             reason: "invalid_subtitle",
         },
-        SubtitleReply::Limited { retry_seconds } => Discovery::Limited {
+        Refusal::Limited { retry_seconds } => Discovery::Limited {
             quota: false,
             share: false,
             retry_seconds,
         },
-        SubtitleReply::Quota { retry_seconds } => Discovery::Limited {
+        Refusal::Quota { retry_seconds } => Discovery::Limited {
             quota: true,
             share: false,
             retry_seconds,
         },
-        _ => Discovery::Failed {
+        Refusal::Unavailable => Discovery::Failed {
             reason: "unavailable",
         },
     }
@@ -415,8 +306,10 @@ pub(super) async fn respond(
             reason: "not_allowed",
         }));
     }
-    let Some(way) = Way::find(pool).await? else {
-        return Ok(Json(failure(SubtitleReply::Disabled)));
+    let Some(account) = Account::read(pool).await? else {
+        return Ok(Json(Discovery::Disabled {
+            reason: "not_configured",
+        }));
     };
     let Some(identity) = current.identity() else {
         return Ok(Json(Discovery::Disabled {
@@ -424,9 +317,8 @@ pub(super) async fn respond(
         }));
     };
     if matches!(request, DiscoveryRequest::Status) {
-        let status = way.status().await;
-        if !matches!(status, SubtitleReply::Ready) {
-            return Ok(Json(failure(status)));
+        if let Err(refusal) = opensubtitles::ready(&account) {
+            return Ok(Json(failure(refusal)));
         }
         let preferred = normalize(
             current
@@ -474,42 +366,41 @@ pub(super) async fn respond(
                 hearing_impaired,
                 forced,
             };
-            let candidates = match way.search(search).await {
-                Ok(candidates) => candidates,
-                Err(reply) => return Ok(Json(failure(reply))),
+            let found = match opensubtitles::search(&account, &search).await {
+                Ok(found) => found,
+                Err(refusal) => return Ok(Json(failure(refusal))),
             };
             check(pool, session, scope, &binding).await?;
             let mut offers = OFFERS.lock().await;
             offers.retain(|entry| entry.until > Instant::now() && entry.scope != scope);
             let mut matches = Vec::new();
-            for (candidate, remote) in candidates.into_iter().take(12) {
+            for one in found {
+                let choice = Uuid::new_v4();
                 if offers.len() >= 512 {
                     offers.pop_front();
                 }
                 offers.push_back(Offer {
                     scope,
-                    choice: candidate.choice,
-                    remote,
+                    choice,
+                    remote: one.file,
                     binding: binding.clone(),
                     language: language.clone(),
                     forced,
                     hearing_impaired,
-                    release: candidate.release.clone(),
+                    release: one.release.clone(),
                     until: Instant::now() + Duration::from_secs(285),
                 });
-                let confidence = match (&binding.identity, candidate.fingerprint) {
+                let confidence = match (&binding.identity, one.fingerprint) {
                     (_, true) => "file",
-                    (SubtitleIdentity::Movie { .. } | SubtitleIdentity::ImdbMovie { .. }, _) => {
-                        "movie"
-                    }
+                    (Title::Movie { .. } | Title::ImdbMovie { .. }, _) => "movie",
                     _ => "episode",
                 };
                 matches.push(Match {
-                    choice: candidate.choice,
-                    release: candidate.release,
+                    choice,
+                    release: one.release,
                     confidence,
-                    trusted: candidate.trusted,
-                    downloads: candidate.downloads,
+                    trusted: one.trusted,
+                    downloads: one.downloads,
                 });
             }
             Ok(Json(Discovery::Matches {
@@ -528,15 +419,13 @@ pub(super) async fn respond(
                 index.and_then(|i| offers.remove(i))
             };
             let Some(offer) = offer else {
-                return Ok(Json(failure(SubtitleReply::Expired)));
+                return Ok(Json(failure(Refusal::Expired)));
             };
             let _acquire = ACQUIRE
                 .try_lock()
                 .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
             // Somebody took the same one for this file before. It costs nothing.
-            if let Some(remote) = offer.remote
-                && let Some(subtitle) = downloads::kept(pool, binding.file, remote).await?
-            {
+            if let Some(subtitle) = downloads::kept(pool, binding.file, offer.remote).await? {
                 return Ok(Json(Discovery::Acquired {
                     track: external_track_id(subtitle),
                     subtitle,
@@ -556,16 +445,16 @@ pub(super) async fn respond(
                 }));
             };
             let mut spent = false;
-            let fetched = way.fetch(&offer, &mut spent).await;
+            let fetched = opensubtitles::fetch(&account, offer.remote, &mut spent).await;
             if !spent {
                 opensubtitles::give_back(pool, session.user, day).await?;
             }
             let (srt, remaining) = match fetched {
                 Ok(fetched) => fetched,
-                Err(reply) => return Ok(Json(failure(reply))),
+                Err(refusal) => return Ok(Json(failure(refusal))),
             };
             if srt.len() > 524_288 || srt.contains('\0') || !srt.contains(" --> ") {
-                return Ok(Json(failure(SubtitleReply::InvalidSubtitle)));
+                return Ok(Json(failure(Refusal::InvalidSubtitle)));
             }
             let vtt = match render::sidecar_subtitle(srt.as_bytes(), "subrip").await {
                 Ok(data)
@@ -574,7 +463,7 @@ pub(super) async fn respond(
                 {
                     data
                 }
-                _ => return Ok(Json(failure(SubtitleReply::InvalidSubtitle))),
+                _ => return Ok(Json(failure(Refusal::InvalidSubtitle))),
             };
             check(pool, session, scope, &binding).await?;
             let release = Some(clean_tag(&offer.release)).filter(|name| !name.is_empty());

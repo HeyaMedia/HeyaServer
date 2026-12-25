@@ -1,10 +1,9 @@
 //! The OpenSubtitles account of the server and how much each account may use.
 use super::*;
 use crate::{
-    http::playback::opensubtitles::{self, Account, Secret},
+    http::playback::opensubtitles::{self, Account, Secret, SubtitleAccount},
     jobs::settings,
 };
-use heya_metadata_client::api::subtitles::SubtitleAccount;
 
 /// More than any plan allows.
 const MOST: i32 = 10_000;
@@ -144,18 +143,11 @@ async fn share(
     shown(&pool).await
 }
 
-/// The answer is kept for five minutes, so repeated checks do not reach
-/// OpenSubtitles. Without an account here, the metadata service may have one.
+/// The answer is kept for some minutes, so repeated checks do not reach
+/// OpenSubtitles.
 async fn check(_: Admin, State(pool): State<PgPool>) -> Result<Json<SubtitleAccount>> {
-    if let Some(account) = Account::read(&pool).await? {
-        return Ok(Json(opensubtitles::status(&account).await));
-    }
-    let Ok(client) = crate::metadata::review_client() else {
-        return Ok(Json(SubtitleAccount::default()));
-    };
-    let account = client
-        .subtitle_account()
-        .await
-        .map_err(|error| ApiError::unavailable(anyhow::Error::from(error)))?;
-    Ok(Json(account))
+    Ok(Json(match Account::read(&pool).await? {
+        Some(account) => opensubtitles::status(&account).await,
+        None => SubtitleAccount::default(),
+    }))
 }

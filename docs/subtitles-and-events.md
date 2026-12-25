@@ -178,8 +178,6 @@ A download counts before the request. It is given back when OpenSubtitles surely
 A subtitle that the media file already has is not downloaded again and costs nothing. With a share of 0, nobody can look up subtitles.
 When OpenSubtitles refuses the account, the server waits an hour, or six hours after a refused sign-in. A newly stored account is tried at once.
 
-Without a stored account, the server asks Heya Metadata as before, if that service has an account in `HEYA_OPENSUBTITLES_*`. This way will be removed.
-
 The server sends one request at a time to OpenSubtitles and waits nine seconds at most. It allows four concurrent discovery requests.
 Choices expire after 285 seconds or a new search on that playback. Each choice can be used once.
 The provider charges the shared account when it issues a download link. A later transfer or conversion failure can still consume quota.
