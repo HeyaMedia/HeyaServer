@@ -64,6 +64,8 @@ struct Plex {
     /// The lists answer as made by rules, or as closed to the account.
     smart: bool,
     read_only: bool,
+    /// How often the playlists were listed, as a follow run does first.
+    listed: usize,
 }
 
 type Shared = Arc<Mutex<Plex>>;
@@ -147,10 +149,11 @@ async fn playlists(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let plex = shared.lock().unwrap();
+    let mut plex = shared.lock().unwrap();
     if let Some(refused) = refusal(&plex, &headers) {
         return refused;
     }
+    plex.listed += 1;
     let rows: Vec<Value> = plex
         .lists
         .iter()
@@ -1270,7 +1273,10 @@ async fn plex_playlist_write() {
     assert_eq!(link["direction"], "in");
     assert_eq!(writes(&shared), count);
 
-    // Back to what it was before the first write.
+    // Back to what it was before the first write. The owner has another order
+    // here by then.
+    arrange(&db, road, &["Song 3", "Song 5", "Song 1"]).await;
+    let count = writes(&shared);
     let back = format!("{link_path}/original");
     owner
         .request(Method::POST, &format!("{back}/preview"), None, 404)
@@ -1293,6 +1299,24 @@ async fn plex_playlist_write() {
     assert_eq!(link["direction"], "in");
     assert_eq!(link["original_at"], Value::Null);
     assert_eq!(originals().await, 0);
+
+    // The hourly follow finds Plex as it was put back, and leaves the list
+    // here as it is.
+    let count = writes(&shared);
+    let listed = shared.lock().unwrap().listed;
+    let worker = service.start("worker").await;
+    eventually("followed", async || {
+        (shared.lock().unwrap().listed > listed).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    worker.stop().await;
+    assert_eq!(here(&db, road).await, ["Song 3", "Song 5", "Song 1"]);
+    // A sync by hand, as after a change in Plex, takes the order from Plex.
+    // What was removed here stays removed.
+    run_now().await;
+    assert_eq!(here(&db, road).await, ["Song 1", "Song 3", "Song 5"]);
+    assert_eq!(writes(&shared), count);
 
     assert_eq!(most.load(SeqCst), 1);
     assert!(!shared.lock().unwrap().leaked);
