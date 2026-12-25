@@ -173,7 +173,10 @@ macro_rules! numbers {
         FROM p WHERE now AND NOT outside GROUP BY 1,2
      ), titled AS MATERIALIZED (
         SELECT o.entity_id AS id,o.plays,o.ms,i.kind,i.parent_id
-        FROM one o JOIN entities i ON i.id=o.entity_id
+        -- Looked up title by title: the planner would otherwise read every
+        -- entity of every library.
+        FROM one o CROSS JOIN LATERAL (
+            SELECT kind,parent_id FROM entities WHERE id=o.entity_id OFFSET 0) i
      ), upper AS MATERIALIZED (
         SELECT id,parent_id FROM entities
         WHERE id=ANY(ARRAY(SELECT DISTINCT parent_id FROM titled WHERE parent_id IS NOT NULL))
@@ -185,11 +188,7 @@ macro_rules! numbers {
         FROM away WHERE ($3::timestamptz IS NULL OR started_at>=$3)
             AND ($6::timestamptz IS NULL OR started_at<$6)
         GROUP BY artist_key,title_key,album
-     ), ranked AS (
-        SELECT kind,id,title,artist_title,plays,played_ms,
-            row_number() OVER (PARTITION BY kind
-                ORDER BY plays DESC,played_ms DESC,coalesce(id::text,key)) AS place
-        FROM (
+     ), counted AS MATERIALIZED (
             SELECT kind,id,key,min(title) AS title,min(artist_title) AS artist_title,
                 sum(plays)::bigint AS plays,sum(ms)::bigint AS played_ms
             FROM (
@@ -215,7 +214,16 @@ macro_rules! numbers {
                 ) t(kind,id,key,title,artist_title)
                 WHERE t.kind IS NOT NULL
             ) parts GROUP BY kind,id,key
-        ) counted WHERE plays>0 OR played_ms>=60000
+     ), ranked AS (
+        -- The first of each kind: sorting all of them to keep $8 takes longer
+        -- than everything else here.
+        SELECT r.* FROM (SELECT DISTINCT kind FROM counted) k CROSS JOIN LATERAL (
+            SELECT kind,id,title,artist_title,plays,played_ms,row_number() OVER (
+                    ORDER BY plays DESC,played_ms DESC,coalesce(id::text,key)) AS place
+            FROM counted c
+            WHERE c.kind=k.kind AND (plays>0 OR played_ms>=60000)
+            ORDER BY plays DESC,played_ms DESC,coalesce(id::text,key) LIMIT $8
+        ) r
      )
      SELECT
         least((SELECT min(started_at) FROM play_events WHERE account_id=$1),
@@ -240,7 +248,7 @@ macro_rules! numbers {
                 sum(played_ms)::bigint AS played_ms
             FROM p WHERE now GROUP BY 1,2) t) AS hours,
         (SELECT coalesce(json_agg(t ORDER BY t.kind,t.place),'[]') FROM
-            (SELECT * FROM ranked WHERE place<=$8) t) AS top,
+            (SELECT * FROM ranked) t) AS top,
         (SELECT coalesce(json_agg(t ORDER BY t.year DESC),'[]') FROM (
             SELECT extract(year FROM local)::int AS year,
                 count(*) FILTER (WHERE completed) AS plays,
