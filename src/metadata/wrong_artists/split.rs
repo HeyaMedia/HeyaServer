@@ -11,6 +11,7 @@
 //! Albums with several main artists and unmatched albums stay.
 
 use super::{Check, Credit, Fill, PATIENCE, PAUSE, RETRY, fold, stamp};
+use crate::Timestamp;
 use crate::metadata::{
     PROVIDER_ORDINAL, hierarchy,
     kept::{self, Kept},
@@ -19,6 +20,7 @@ use crate::metadata::{
     work::{self, ACTIVE_LIBRARIES},
 };
 use anyhow::Result;
+use futures_util::future::join_all;
 use heya_metadata_client::{Client, Error, Read, Uuid, api::Search};
 use sqlx::PgPool;
 use std::{
@@ -33,6 +35,13 @@ const AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Albums without a MusicBrainz ID needed to name their artist.
 const PROOF: usize = 2;
 const HITS: i64 = 50;
+/// Entries whose artists and names are asked for together, ahead of their turn.
+const AHEAD: usize = 25;
+/// An entry after the first one of a pass starts with this much time left, so
+/// that few are cut off halfway.
+const ROOM: Duration = Duration::from_secs(2);
+/// Moves are only logged until the list of them has been read.
+const HELD_BACK: bool = true;
 
 /// An artist record.
 pub(in crate::metadata) struct Profile {
@@ -199,7 +208,12 @@ impl Profile {
 /// Read an artist record, by its ID here or at MusicBrainz. None means that
 /// the service has no answer yet. An unknown ID gives a record without names.
 pub(in crate::metadata) async fn profile(client: &Client, id: Uuid) -> Option<Profile> {
-    let read = tokio::time::timeout(PATIENCE, client.record(id, None, None));
+    let read = tokio::time::timeout(PATIENCE, async {
+        match client.record(id, None, None).await {
+            Ok(Read::Redirect(to)) => client.record(to, None, None).await,
+            found => found,
+        }
+    });
     Some(match read.await {
         Ok(Ok(Read::Found { value, .. })) => {
             let record = value.record;
@@ -299,6 +313,80 @@ fn holds(releases: &[Release], titles: &BTreeSet<String>) -> usize {
         .count()
 }
 
+/// The MusicBrainz artists that a search for this name finds.
+async fn search(client: &Client, name: &str) -> Option<Vec<(String, Uuid)>> {
+    let query = Search {
+        q: name.to_owned(),
+        kind: Some("artist".into()),
+        limit: Some(HITS),
+        saved: Some(true),
+        ..Default::default()
+    };
+    let read = tokio::time::timeout(PATIENCE, client.search(&query));
+    let hits = read.await.ok()?.ok()?;
+    Some(
+        hits.into_iter()
+            .filter_map(|hit| Some((fold(&hit.title), hit.musicbrainz?)))
+            .collect(),
+    )
+}
+
+/// Ask for the artists and names of the next entries at once. The service
+/// takes them in one request, where each alone waits for others to join it.
+async fn read_ahead(
+    client: &Client,
+    seen: &mut Seen,
+    credits: &HashMap<Uuid, Vec<Credit>>,
+    entries: &[&[Held]],
+) {
+    let now = Instant::now();
+    let (mut records, mut names) = (BTreeSet::new(), BTreeSet::new());
+    for entry in entries {
+        let Some(mbid) = tag_mbid(&entry[0].bound) else {
+            continue;
+        };
+        let other = others(credits, entry, mbid);
+        records.insert(entry[0].bound_record);
+        records.extend(other.iter().map(|(_, record, ..)| *record));
+        if other.iter().any(|(.., printed)| printed.is_none()) {
+            names.insert(fold(&entry[0].name));
+        }
+    }
+    records.retain(|id| seen.profiles.get(id).is_none_or(|(until, _)| *until <= now));
+    names.retain(|name| {
+        seen.namesakes
+            .get(name)
+            .is_none_or(|(until, _)| *until <= now)
+    });
+    let profiles = join_all(
+        records
+            .into_iter()
+            .map(async |id| (id, profile(client, id).await)),
+    );
+    let searches = join_all(names.into_iter().map(async |name| {
+        let found = search(client, &name).await;
+        (name, found)
+    }));
+    let (profiles, searches) = tokio::join!(profiles, searches);
+    let until = Instant::now() + AGE;
+    for (id, found) in profiles {
+        if let Some(found) = found {
+            seen.profiles.insert(id, (until, Arc::new(found)));
+        }
+    }
+    for (name, found) in searches {
+        if let Some(found) = found {
+            seen.namesakes.insert(name, (until, found));
+        }
+    }
+}
+
+/// The longest untried entry first. An entry that is new to the queue, or whose
+/// records changed, has no time and goes before all others.
+fn in_turn(entries: &mut [&[Held]], tried: &HashMap<Uuid, Timestamp>) {
+    entries.sort_by_key(|entry| (tried.get(&entry[0].artist).copied(), entry[0].artist));
+}
+
 /// Reads of the service. `None` means that it has no answer yet, so the caller
 /// decides nothing now.
 struct Reader<'a> {
@@ -393,21 +481,7 @@ impl Reader<'_> {
         if self.late() {
             return None;
         }
-        let query = Search {
-            q: name.to_owned(),
-            kind: Some("artist".into()),
-            limit: Some(HITS),
-            saved: Some(true),
-            ..Default::default()
-        };
-        let read = tokio::time::timeout(PATIENCE, self.client.search(&query));
-        let found: Vec<(String, Uuid)> = read
-            .await
-            .ok()?
-            .ok()?
-            .into_iter()
-            .filter_map(|hit| Some((fold(&hit.title), hit.musicbrainz?)))
-            .collect();
+        let found = search(self.client, name).await?;
         self.seen
             .namesakes
             .insert(name.to_owned(), (Instant::now() + AGE, found.clone()));
@@ -700,7 +774,6 @@ async fn albums(
     }
     let started = Instant::now();
     let mut entries: Vec<_> = held.chunk_by(|a, b| a.artist == b.artist).collect();
-    entries.sort_by_key(|entry| state.tried.get(&entry[0].artist).copied());
     // Most entries have no album of another artist. That needs no read, so say
     // so for all of them before the time goes to the others.
     let clear: Vec<(Uuid, u64)> = entries
@@ -716,7 +789,22 @@ async fn albums(
     }
     let clear: HashSet<Uuid> = clear.into_iter().map(|(artist, _)| artist).collect();
     entries.retain(|entry| !clear.contains(&entry[0].artist));
-    for entry in entries {
+    // Kept in the database: a restart goes on where it was.
+    let tried: HashMap<Uuid, Timestamp> =
+        sqlx::query_as("SELECT entity_id,due_at FROM background_checks WHERE job='kept_split'")
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+    entries.retain(|entry| {
+        state
+            .tried
+            .get(&entry[0].artist)
+            .is_none_or(|at| *at <= started)
+    });
+    in_turn(&mut entries, &tried);
+    let mut read = 0;
+    for (turn, entry) in entries.iter().copied().enumerate() {
         let artist = &entry[0];
         let Some(mbid) = tag_mbid(&artist.bound) else {
             continue;
@@ -725,24 +813,34 @@ async fn albums(
             continue;
         }
         let seen = entry_stamp(entry);
-        if state
-            .tried
-            .get(&artist.artist)
-            .is_some_and(|at| *at > started)
-        {
-            continue;
+        if turn > 0 && Instant::now() + ROOM > until {
+            state.next = Some(Instant::now() + SOON);
+            break;
+        }
+        if turn == read {
+            read = (turn + AHEAD).min(entries.len());
+            read_ahead(
+                client,
+                &mut state.seen,
+                &state.credits,
+                &entries[turn..read],
+            )
+            .await;
         }
         let other = others(&state.credits, entry, mbid);
         if other.is_empty() {
             state.settle(Check::Albums, artist.artist, seen);
             continue;
         }
-        if Instant::now() > until {
-            state.next = Some(Instant::now() + SOON);
-            break;
-        }
         // An entry without an answer yet does not hold up the others.
         state.tried.insert(artist.artist, Instant::now() + PAUSE);
+        // Last in line, whether it ends with an answer or without one.
+        sqlx::query(
+            "UPDATE background_checks SET due_at=now() WHERE job='kept_split' AND entity_id=$1",
+        )
+        .bind(artist.artist)
+        .execute(pool)
+        .await?;
         let mut reader = Reader {
             client,
             seen: &mut state.seen,
@@ -757,6 +855,8 @@ async fn albums(
         }
         let mut owners: BTreeMap<Uuid, (Arc<Profile>, Vec<&Held>)> = BTreeMap::new();
         let mut asked: HashMap<Uuid, Option<Arc<Profile>>> = HashMap::new();
+        // Albums whose own record credits the artist by its MusicBrainz ID.
+        let mut credited_by_id = HashSet::new();
         for (album, record, printed, printed_id) in other {
             let Some(credited) = reader.profile(record).await else {
                 continue;
@@ -788,6 +888,9 @@ async fn albums(
             };
             let names = BTreeSet::from([title(&album.title), title(&album.shown)]);
             if holds(&own, &names) == 0 {
+                if printed_id.is_some() {
+                    credited_by_id.insert(album.album);
+                }
                 owners
                     .entry(owner.record)
                     .or_insert_with(|| (owner, Vec::new()))
@@ -811,6 +914,26 @@ async fn albums(
                 .bind(artist.artist)
                 .fetch_one(pool)
                 .await?;
+        if HELD_BACK {
+            for (owner, moving) in owners.values() {
+                let titles: Vec<String> = moving
+                    .iter()
+                    .map(|album| {
+                        let proof = if credited_by_id.contains(&album.album) {
+                            "its record credits the ID"
+                        } else {
+                            "two or more titles in that artist's list"
+                        };
+                        format!("{} ({proof})", album.title)
+                    })
+                    .collect();
+                tracing::info!(artist=%artist.name, entry=%artist.artist, to=?owner.mbid,
+                    to_names=?owner.names,
+                    whole = owners.len() == 1 && moving.len() as i64 == total, ?titles,
+                    "would move albums of another artist of this name");
+            }
+            continue;
+        }
         // All of it is by one other artist: the entry itself is wrong.
         if owners.len() == 1
             && let Some((owner, moving)) = owners.values().next()
@@ -865,4 +988,34 @@ pub(super) async fn pass(
     until: Instant,
 ) -> Result<()> {
     albums(pool, client, state, cache, until).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_untried_entry_is_next() {
+        let held = |artist| Held {
+            library: Uuid::nil(),
+            artist,
+            name: String::new(),
+            bound: String::new(),
+            bound_record: Uuid::nil(),
+            album: Uuid::nil(),
+            title: String::new(),
+            shown: String::new(),
+            record: Uuid::nil(),
+            chosen: false,
+        };
+        let id = |n| Uuid::from_u128(n);
+        let rows = [held(id(1)), held(id(2)), held(id(3)), held(id(4))];
+        let at = |seconds| Timestamp::from_timestamp(seconds, 0).unwrap();
+        // The first was just tried, the third long ago, the fourth is new.
+        let tried = HashMap::from([(id(1), at(200)), (id(2), at(0)), (id(3), at(100))]);
+        let mut entries: Vec<&[Held]> = rows.chunks(1).collect();
+        in_turn(&mut entries, &tried);
+        let order: Vec<Uuid> = entries.iter().map(|entry| entry[0].artist).collect();
+        assert_eq!(order, [id(4), id(2), id(3), id(1)]);
+    }
 }

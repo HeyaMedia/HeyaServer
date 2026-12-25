@@ -138,6 +138,11 @@ async fn unsettle(conn: &mut PgConnection, record: Uuid) -> sqlx::Result<()> {
          ), touched AS (
              UPDATE entities SET changed_at=now() WHERE id IN (SELECT id FROM artists)
          )
+         , queued AS (
+             -- Something new is known: first in line again.
+             UPDATE background_checks SET due_at='epoch'
+             WHERE job='kept_split' AND entity_id IN (SELECT id FROM artists)
+         )
          DELETE FROM background_checks
          WHERE job=ANY($2) AND entity_id IN (SELECT id FROM artists)",
     )

@@ -110,7 +110,7 @@ impl<T: Clone> Kept<T> {
     }
 
     /// Save the mark of this round and the groups that still wait, which a
-    /// start reads again.
+    /// start reads again. A group that did not wait before is due at once.
     pub(super) async fn keep(&self, pool: &PgPool, job: &str, open: &[Uuid]) -> sqlx::Result<()> {
         let mut tx = pool.begin().await?;
         sqlx::query(
@@ -123,7 +123,7 @@ impl<T: Clone> Kept<T> {
         .await?;
         sqlx::query(
             "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-             SELECT $1,e.id,'',now(),0 FROM entities e
+             SELECT $1,e.id,'','epoch',0 FROM entities e
              WHERE e.id IN (SELECT unnest($2::uuid[]))
              ON CONFLICT(job,entity_id) DO NOTHING",
         )
