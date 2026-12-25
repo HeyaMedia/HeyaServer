@@ -1102,6 +1102,10 @@ pub(super) async fn pass(
             "albums moved to other artists of their name in a day"
         );
     }
+    // Held until linked artists are kept together.
+    if std::env::var_os("HEYA_SPLIT_ARTISTS").is_none() {
+        return Ok(());
+    }
     albums(pool, client, state, cache, until).await
 }
 
