@@ -34,7 +34,6 @@ pub(in crate::http) fn resume_floor_ms(duration: Option<i64>) -> i64 {
 
 mod artwork;
 use artwork::extra_pictures;
-pub(crate) use artwork::sweep_uploads;
 pub(in crate::http) use artwork::{PictureQuery, credit_portraits, portrait};
 pub(in crate::http) use artwork::{
     PreviewQuery, cover_url, preview_url, prune_uploads, remote_poster, remote_poster_query,
@@ -43,6 +42,7 @@ pub(in crate::http) use artwork::{
 pub(crate) use artwork::{
     in_use, item_pictures, person_portrait, sweep as sweep_artwork, warm as warm_artwork,
 };
+pub(crate) use artwork::{judge_covers, rejudge_covers, sweep_uploads};
 mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;

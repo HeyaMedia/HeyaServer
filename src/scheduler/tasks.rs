@@ -195,6 +195,10 @@ async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
             if uploads > 0 {
                 tracing::info!(uploads, "removed unused upload folders");
             }
+            let covers = crate::http::rejudge_covers(pool).await?;
+            if covers > 0 {
+                tracing::info!(covers, "judged chosen covers against new provider covers");
+            }
             let folders = crate::http::sweep_artwork(pool).await?;
             if folders > 0 {
                 tracing::info!(folders, "removed or renamed artwork folders");

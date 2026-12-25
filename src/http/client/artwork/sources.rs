@@ -65,6 +65,16 @@ impl Source {
         format!("file:{}:{}:{version}", self.id, self.size_bytes)
     }
 
+    /// Whether this is a picture file beside the music.
+    pub(super) fn beside(&self) -> bool {
+        self.asset.is_some()
+    }
+
+    /// The library path and the file within it.
+    pub(super) fn place(&self) -> (Uuid, String) {
+        (self.file.library_path_id, self.file.path.clone())
+    }
+
     /// Read a sidecar in place, or extract an embedded cover to keep as the original.
     pub(super) async fn original(&self, pool: &PgPool, role: Role, width: u32) -> Option<Original> {
         let file = files::open(pool, &self.file).await.ok()?;

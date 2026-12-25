@@ -50,7 +50,7 @@ async fn palette(
     let item = sources::Item::get(&pool, id, session.user)
         .await?
         .ok_or_else(hidden)?;
-    let (bytes, _) = image_for(&pool, &item, id, role, SAMPLE_WIDTH)
+    let (bytes, _) = image_for(&pool, &item, id, role, SAMPLE_WIDTH, &mut false)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
     let colors = colors(&bytes)

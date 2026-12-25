@@ -276,7 +276,7 @@ async fn download(client: &Client, url: Url) -> Option<Vec<u8>> {
 
 async fn fetch(url: Url) -> Option<Vec<u8>> {
     #[cfg(debug_assertions)]
-    if url.host_str() == Some("image.tmdb.org")
+    if matches!(url.host_str(), Some("image.tmdb.org" | "i.discogs.com"))
         && let Some((client, origin)) = FIXTURE.as_ref()
     {
         let mut fixture = origin.clone();

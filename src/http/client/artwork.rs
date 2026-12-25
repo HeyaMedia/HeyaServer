@@ -1,6 +1,7 @@
 //! Serve authenticated artwork from the file inventory and catalog details.
 mod backdrops;
 mod cache;
+mod covers;
 mod embedded;
 mod extras;
 #[macro_use]
@@ -48,6 +49,7 @@ pub(in crate::http) async fn upload_preview(
 
 pub(crate) use library::sweep;
 
+pub(crate) use covers::{rejudge as rejudge_covers, run as judge_covers};
 use std::{io::Cursor, sync::LazyLock};
 
 use aide::axum::{ApiRouter, routing::get_with};
@@ -327,6 +329,7 @@ async fn preview(
     let item = sources::Item::get(&pool, id, session.user)
         .await?
         .ok_or_else(hidden)?;
+    let mut stale = false;
     let found = match query.extra {
         None if let Some(pick) = &query.pick => {
             match pictures::read(&item, id, role, pick, width).await {
@@ -337,7 +340,7 @@ async fn preview(
                 None => None,
             }
         }
-        None => image_for(&pool, &item, id, role, width).await?,
+        None => image_for(&pool, &item, id, role, width, &mut stale).await?,
         Some(extra) if matches!(role, Role::Still) => {
             let series = match item.kind.as_str() {
                 "movie" => false,
@@ -355,7 +358,15 @@ async fn preview(
     };
     let (bytes, identity) =
         found.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
-    respond(bytes, &identity, role, query.v.as_deref(), &headers)
+    let mut response = respond(bytes, &identity, role, query.v.as_deref(), &headers)?;
+    if stale {
+        // The chosen picture should be asked for again soon.
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("private, max-age=60"),
+        );
+    }
+    Ok(response)
 }
 
 async fn image_for(
@@ -364,6 +375,8 @@ async fn image_for(
     id: Uuid,
     role: Role,
     width: u32,
+    // Set when another picture stands in for one that cannot be read now.
+    stale: &mut bool,
 ) -> sqlx::Result<Option<(Bytes, String)>> {
     let Some(place) = item.place(role) else {
         return Ok(None);
@@ -371,6 +384,14 @@ async fn image_for(
     // A choice made in Heya comes first. For movies and series, the files
     // beside the media come next, and downloaded artwork follows them.
     let stored = item.provider(role);
+    // Then the picture that was judged better than the provider's.
+    if let Some((_, false)) = &stored {
+        match judged(pool, item, id, role, width, &place).await? {
+            Judged::Picture(bytes, identity) => return Ok(Some((bytes, identity))),
+            Judged::Unreadable => *stale = true,
+            Judged::None => {}
+        }
+    }
     let after_sidecars =
         item.sidecars_first() && stored.as_ref().is_some_and(|(_, chosen)| !chosen);
     let download = || async {
@@ -399,6 +420,55 @@ async fn image_for(
         return Ok(download().await);
     }
     Ok(None)
+}
+
+enum Judged {
+    None,
+    Unreadable,
+    Picture(Bytes, String),
+}
+
+/// The cover that `heya library covers` chose instead of the current one.
+async fn judged(
+    pool: &PgPool,
+    item: &sources::Item,
+    id: Uuid,
+    role: Role,
+    width: u32,
+    place: &library::Place,
+) -> sqlx::Result<Judged> {
+    if !matches!(role, Role::Cover) || item.kind != "album" {
+        return Ok(Judged::None);
+    }
+    let choice: Option<(Option<Uuid>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT library_path_id,path,url FROM music_cover_choices
+         WHERE entity_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let (identity, source) = match choice {
+        Some((_, _, Some(url))) => (url, None),
+        Some((Some(root), Some(path), None)) => {
+            let mut sources = item.local_sources(pool, id, role).await?.into_iter();
+            let Some(source) = sources.find(|s| s.place() == (root, path.clone())) else {
+                return Ok(Judged::Unreadable);
+            };
+            (source.identity(), Some(source))
+        }
+        _ => return Ok(Judged::None),
+    };
+    let render = || async {
+        match &source {
+            Some(source) => source.original(pool, role, width).await,
+            None => provider::original(&identity, role, width).await,
+        }
+    };
+    let bytes = cache::get_or_render(place, &identity, role, width, render).await;
+    Ok(match bytes {
+        Some(bytes) => Judged::Picture(bytes, identity),
+        None => Judged::Unreadable,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -478,10 +548,12 @@ pub(in crate::http) async fn picture(
         return Ok(None);
     };
     let width = snap(width.unwrap_or_else(|| role.default_width()));
-    Ok(match image_for(pool, &item, id, role, width).await? {
-        Some((data, _)) => Picture::new(data, format).await,
-        None => None,
-    })
+    Ok(
+        match image_for(pool, &item, id, role, width, &mut false).await? {
+            Some((data, _)) => Picture::new(data, format).await,
+            None => None,
+        },
+    )
 }
 
 /// Use the same source preference, provider allowlist, download limits and
@@ -522,7 +594,10 @@ pub(crate) async fn warm(pool: &PgPool, library: Uuid, id: Uuid) -> anyhow::Resu
     let mut count = 0;
     let mut failed = false;
     for &(role, width) in sizes {
-        if image_for(pool, &item, id, role, width).await?.is_some() {
+        if image_for(pool, &item, id, role, width, &mut false)
+            .await?
+            .is_some()
+        {
             count += 1;
         } else if item.provider(role).is_some() {
             // A known source failed and no local fallback was available. Finish

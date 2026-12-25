@@ -2,7 +2,7 @@ mod admin;
 mod apps;
 pub(crate) use admin::{accept_sure, measure_folders, remember_rule, sort_reviews};
 pub(crate) use admin::{latest_scans, queue_states};
-pub(crate) use client::{artwork_address, list_credits};
+pub(crate) use client::{artwork_address, judge_covers, list_credits, rejudge_covers};
 mod bulk;
 mod client;
 mod discovery;

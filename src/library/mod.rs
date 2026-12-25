@@ -209,6 +209,18 @@ pub enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Replace Discogs covers where a picture that looks like them is better.
+    Covers {
+        /// Write the changes. Without it, only list them.
+        #[arg(long)]
+        apply: bool,
+        /// Known Cover Art Archive fronts, as `album<tab>address` lines.
+        #[arg(long)]
+        fronts: Option<PathBuf>,
+        /// Judge only these albums, one ID a line.
+        #[arg(long)]
+        only: Option<std::path::PathBuf>,
+    },
     /// List the paths in a library.
     Paths { name: String },
     /// Add a local or SMB path to a library.
@@ -428,6 +440,21 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
 
     match action {
         Command::CreditNames { apply } => tidy_credit_names(pool, apply).await,
+        Command::Covers {
+            apply,
+            fronts,
+            only,
+        } => {
+            let only = only.map(std::fs::read_to_string).transpose()?;
+            let fronts = fronts.map(std::fs::read_to_string).transpose()?;
+            crate::http::judge_covers(
+                pool,
+                apply,
+                fronts.as_deref().unwrap_or_default(),
+                only.as_deref(),
+            )
+            .await
+        }
         Command::Add {
             name,
             kind,

@@ -197,6 +197,9 @@ async fn photos(
         )
             .into_response();
     }
+    if path.ends_with("/square.jpg") {
+        return ([(header::CONTENT_TYPE, "image/png")], png(600, 600)).into_response();
+    }
     assert!(
         path.ends_with("/photo.jpg") || path.ends_with("/backdrop.jpg"),
         "{path}"
@@ -423,10 +426,6 @@ async fn setup(service: &Service, db: &PgPool, directory: &Path) -> Items {
             "artwork_backdrop",
             "https://image.tmdb.org/t/p/w1280/backdrop.jpg",
         ),
-        (
-            "artwork_still",
-            "https://image.tmdb.org/t/p/w780/redirect.jpg",
-        ),
     ] {
         sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,$2,$3)")
             .bind(movie)
@@ -436,6 +435,13 @@ async fn setup(service: &Service, db: &PgPool, directory: &Path) -> Items {
             .await
             .unwrap();
     }
+    // This movie has no still of its own, so the provider is asked for one.
+    sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,'artwork_still',$2)")
+        .bind(text)
+        .bind("https://image.tmdb.org/t/p/w780/redirect.jpg")
+        .execute(db)
+        .await
+        .unwrap();
     let alice = service.account("artwork", "films").await;
     service.cli(&["user", "grant", "artwork", "books"]).await;
     service.cli(&["user", "grant", "artwork", "songs"]).await;
@@ -660,11 +666,16 @@ async fn verify(
         let data = http.get(&format!("{path}{role}"), 200, token, None).await.0;
         assert_eq!(webp(&data), (width, height, true, b"VP8L".as_slice()));
     }
+    // A file beside the movie comes before the provider.
+    assert_eq!(fixture.downloads("/redirect.jpg"), 0);
+    let still = format!("/v1/items/{}/artwork/still", ids.text);
+    http.get(&still, 404, token, None).await;
     for size in ["original", "w1280", "w780"] {
         assert_eq!(fixture.count(&format!("/t/p/{size}/redirect.jpg")), 1);
     }
     assert_eq!(fixture.count("/hidden"), 0);
-    http.get(&format!("{path}still"), 200, token, None).await;
+    // The failure is remembered.
+    http.get(&still, 404, token, None).await;
     assert_eq!(fixture.downloads("/redirect.jpg"), 3);
     let cover = http
         .get(
@@ -866,6 +877,85 @@ async fn eviction(
     server.stop().await;
 }
 
+/// A cover that was judged better stands while the provider gives the picture it
+/// was judged against, and a file that is away is asked for again soon.
+async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &Items) {
+    let server = service.start("serve").await;
+    let alice = Api::login(service, &server, &ids.alice).await;
+    let http = Http::new(server.url(""));
+    let album = media_id(db, "SELECT id FROM entities WHERE kind='album'").await;
+    let file = directory.join("Music/Fixture Band/Shared Cover/folder.png");
+    fs::write(&file, png(900, 900)).unwrap();
+    service.cli(&["library", "scan", "songs"]).await;
+    let judged_against = "https://image.tmdb.org/t/p/w500/photo.jpg";
+    sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND key='artwork_cover'")
+        .bind(album)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,'artwork_cover',$2)")
+        .bind(album)
+        .bind(judged_against)
+        .execute(db)
+        .await
+        .unwrap();
+    let address = |body: Vec<u8>| {
+        let item: Value = serde_json::from_slice(&body).unwrap();
+        item["artwork"]["cover"].as_str().unwrap().to_owned()
+    };
+    let item = format!("/v1/items/{album}");
+    let token = Some(alice.session_token());
+    let plain = address(http.get(&item, 200, token, None).await.0);
+    sqlx::query(
+        "INSERT INTO music_cover_choices(entity_id,library_path_id,path,instead_of)
+         SELECT $1,library_path_id,path,$2 FROM files WHERE path LIKE '%/folder.png'",
+    )
+    .bind(album)
+    .bind(judged_against)
+    .execute(db)
+    .await
+    .unwrap();
+    let chosen = address(http.get(&item, 200, token, None).await.0);
+    assert_ne!(chosen, plain);
+
+    // Away: the provider picture stands in, for a minute.
+    let away = directory.join("folder.away");
+    fs::rename(&file, &away).unwrap();
+    let (stand_in, headers) = http.get(&chosen, 200, token, None).await;
+    assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=60");
+    // Back, with the new time that a copy gives it.
+    fs::rename(&away, &file).unwrap();
+    fs::write(&file, png(901, 901)).unwrap();
+    service.cli(&["library", "scan", "songs"]).await;
+    let (own, headers) = http.get(&chosen, 200, token, None).await;
+    assert_ne!(headers[header::CACHE_CONTROL], "private, max-age=60");
+    assert_ne!(own, stand_in);
+
+    // A new provider cover is not shown before it has been judged. One that
+    // cannot be fetched leaves the choice.
+    for newer in [
+        "https://example.invalid/cover.jpg",
+        "https://image.tmdb.org/t/p/w500/square.jpg",
+    ] {
+        sqlx::query(
+            "UPDATE entities_details SET value=$2 WHERE entity_id=$1 AND key='artwork_cover'",
+        )
+        .bind(album)
+        .bind(newer)
+        .execute(db)
+        .await
+        .unwrap();
+        let shown = address(http.get(&item, 200, token, None).await.0);
+        assert_eq!(http.get(&shown, 200, token, None).await.0, own);
+        service.cli(&["library", "covers", "--apply"]).await;
+    }
+    // The good picture of another source has won.
+    let after = address(http.get(&item, 200, token, None).await.0);
+    assert!(after != chosen && after != plain);
+    assert_ne!(http.get(&after, 200, token, None).await.0, own);
+    server.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and OpenSSL"]
 async fn artwork_delivery_originals_and_eviction() {
@@ -882,6 +972,7 @@ async fn artwork_delivery_originals_and_eviction() {
     let ids = setup(&service, &db, temp.path()).await;
     let art = data.join("artwork");
     let images = verify(&service, &db, &art, &ids, &fixture).await;
+    judged_cover(&service, &db, temp.path(), &ids).await;
     cleanup(&service, &db, &art, ids.movie).await;
     eviction(
         service,

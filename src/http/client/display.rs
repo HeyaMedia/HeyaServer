@@ -1557,6 +1557,23 @@ pub(super) async fn decorate_selection(
             item.display.quality = Some(audio_label(best.codec, best.depth, best.hz, best.bps));
         }
     }
+    // The address of an album's cover changes with the judged choice.
+    let albums: Vec<Uuid> = index
+        .values()
+        .filter(|item| item.kind == "album")
+        .map(|item| item.id)
+        .collect();
+    let mut judged: HashMap<Uuid, String> = HashMap::new();
+    if !albums.is_empty() {
+        judged = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT entity_id,coalesce(url,path) FROM music_cover_choices WHERE entity_id=ANY($1)",
+        )
+        .bind(&albums)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+    }
     for item in index.values_mut() {
         let poster = match item.kind.as_str() {
             "artist" => "portrait",
@@ -1583,10 +1600,13 @@ pub(super) async fn decorate_selection(
             ("logo", 640, display.logo.as_ref()),
         ] {
             if let Some(key) = source {
-                let identity = identities.get(key).unwrap_or(key);
+                let mut identity = identities.get(key).unwrap_or(key).clone();
+                if let Some(choice) = judged.get(&item.id).filter(|_| slot == "cover") {
+                    identity = format!("{identity}\n{choice}");
+                }
                 display.artwork.insert(
                     slot.into(),
-                    super::artwork::preview_url(item.id, slot, width, identity),
+                    super::artwork::preview_url(item.id, slot, width, &identity),
                 );
             }
         }

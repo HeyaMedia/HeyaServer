@@ -52,6 +52,14 @@ The server reads at most 12 MiB in five seconds. It draws an SVG picture of at m
 A drawing can use no file, address or font, and only raster pictures written into it, up to 16 million pixels together.
 `POST /v1/radio` accepts one of these addresses as `image_url` and saves the source behind it.
 
+## Album covers
+
+An album that shows a Discogs picture can take a better picture of the same artwork. `heya library covers` lists the changes; `--apply` writes them.
+
+The candidates are the picture that most songs carry, the folder picture and a known Cover Art Archive front. A candidate must look like the present cover. It must not be smaller, and it must be clearly sharper.
+
+A cover chosen by hand never changes. When the provider gives a new cover, the choice stays until the daily cleanup has judged the two. A new picture that is good and not from Discogs wins. A Discogs picture wins unless the chosen one is clearly better. A picture that cannot be fetched is judged another time. To undo a change, delete the album's row in `music_cover_choices`. While a chosen file cannot be read, the provider picture stands in and clients keep it for one minute.
+
 ## Local extras
 
 Each entry in the `extras` of a movie, series or season has a `picture` path, or `null` while the server has no picture. The path is the `still` route of the movie or series with `extra={file_id}`. Access follows the library grant of that item.
