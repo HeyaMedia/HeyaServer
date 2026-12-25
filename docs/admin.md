@@ -383,7 +383,7 @@ Sending `library_ids` turns it off.
 
 #### Permissions
 
-`permissions` replaces all five. An administrator has all of them, and `may_download` cannot be turned off for one.
+`permissions` replaces all six. An administrator has all of them, and `may_download` cannot be turned off for one.
 
 | Field | Default | What it allows |
 | --- | --- | --- |
@@ -392,6 +392,9 @@ Sending `library_ids` turns it off.
 | `may_see_activity` | Off | See what plays now from those libraries, and pick from titles that nobody has started |
 | `may_translate` | On | Have lyrics translated. See [translated lyrics](client.md#translated-lyrics) |
 | `may_fetch_subtitles` | On | Download [subtitles from online](subtitles-and-events.md#subtitle-lookup) |
+| `may_share_playing` | On without an age limit | Show others outside this server what it plays, as in Discord. A new age limit turns it off until an administrator turns it on. Left out of `permissions`, it stays as it is |
+
+The server has no connection to Discord. It reports `may_share_playing`, and the client keeps to it.
 
 | Error | Meaning |
 | --- | --- |

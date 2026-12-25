@@ -74,6 +74,7 @@ async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<U
         (is_admin OR may_see_activity) AS may_see_activity,
         (is_admin OR may_translate) AS may_translate,
         (is_admin OR may_fetch_subtitles) AS may_fetch_subtitles,
+        (is_admin OR coalesce(may_share_playing,max_age IS NULL)) AS may_share_playing,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
         (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
         (SELECT coalesce(sum(played_ms),0)::bigint FROM play_events WHERE account_id=a.id AND started_at>now()-interval '30 days') played_ms_30d,
@@ -144,9 +145,9 @@ struct Change {
     /// Replace all streaming limits. Omit to keep them. A stricter limit ends
     /// the account's running streams. An administrator cannot have any.
     streaming: Option<crate::rights::Streaming>,
-    /// Replace all three permissions. Omit to keep them. An administrator has
+    /// Replace all permissions. Omit to keep them. An administrator has
     /// them all.
-    permissions: Option<crate::rights::Permissions>,
+    permissions: Option<crate::rights::SetPermissions>,
     /// Replace the age limit. Omit to keep it. A stricter one ends the
     /// account's running streams. An administrator cannot have one, and an
     /// account with one cannot edit metadata.
@@ -223,6 +224,9 @@ async fn change(
                 StatusCode::BAD_REQUEST,
                 "age_excludes_editing",
             ));
+        }
+        if let Some(share) = input.permissions.and_then(|may| may.may_share_playing) {
+            crate::rights::choose_sharing(&mut tx, id, share, limited).await?;
         }
     }
     if admin_after && !current && crate::rights::has_limits(&mut tx, id).await? {

@@ -114,6 +114,7 @@ macro_rules! columns {
          (a.is_admin OR a.may_see_activity) AS may_see_activity,
          (a.is_admin OR a.may_translate) AS may_translate,
          (a.is_admin OR a.may_fetch_subtitles) AS may_fetch_subtitles,
+         (a.is_admin OR coalesce(a.may_share_playing,a.max_age IS NULL)) AS may_share_playing,
          ARRAY(SELECT g.library_id FROM library_access g
                JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
                WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries"
@@ -392,10 +393,7 @@ async fn is_book(conn: &mut PgConnection, file: Uuid) -> sqlx::Result<bool> {
 }
 
 /// What an account may do besides playing. An administrator may do all of it.
-#[derive(
-    Clone, Copy, Debug, sqlx::FromRow, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, sqlx::FromRow, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct Permissions {
     /// Download files and keep songs on a device.
     pub may_download: bool,
@@ -407,12 +405,28 @@ pub(crate) struct Permissions {
     pub may_translate: bool,
     /// Download subtitles from OpenSubtitles.
     pub may_fetch_subtitles: bool,
+    /// Show others outside this server what it plays, as in Discord. Off for an
+    /// account with an age limit until an administrator turns it on.
+    pub may_share_playing: bool,
+}
+
+/// What an administrator sets of [`Permissions`].
+#[derive(Clone, Copy, Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetPermissions {
+    pub may_download: bool,
+    pub may_edit_metadata: bool,
+    pub may_see_activity: bool,
+    pub may_translate: bool,
+    pub may_fetch_subtitles: bool,
+    /// Left out, it stays as it is.
+    pub may_share_playing: Option<bool>,
 }
 
 pub(crate) async fn set_permissions(
     conn: &mut PgConnection,
     account: Uuid,
-    permissions: Permissions,
+    permissions: SetPermissions,
 ) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE accounts SET may_download=$2,may_edit_metadata=$3,may_see_activity=$4,
@@ -424,6 +438,28 @@ pub(crate) async fn set_permissions(
     .bind(permissions.may_see_activity)
     .bind(permissions.may_translate)
     .bind(permissions.may_fetch_subtitles)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Save the choice whether an account may share what it plays. Call it before
+/// the age limit changes; `limited` is whether there is one afterwards. Clients
+/// send all permissions back, so a value as it was is no choice, and a new
+/// limit then turns sharing off.
+pub(crate) async fn choose_sharing(
+    conn: &mut PgConnection,
+    account: Uuid,
+    share: bool,
+    limited: bool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE accounts SET may_share_playing=nullif($2,NOT $3)
+         WHERE id=$1 AND coalesce(may_share_playing,max_age IS NULL)<>$2",
+    )
+    .bind(account)
+    .bind(share)
+    .bind(limited)
     .execute(conn)
     .await?;
     Ok(())

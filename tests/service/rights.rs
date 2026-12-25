@@ -334,3 +334,96 @@ async fn one_administrator_stays() {
         .await;
     server.stop().await;
 }
+
+/// An account without an age limit may share what it plays. A limit turns that
+/// off, unless an administrator chose otherwise.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn sharing_what_plays_needs_a_word_with_an_age_limit() {
+    let pg = Postgres::start().await;
+    let (url, _) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    let me = "/v1/sessions/current";
+    let account = text(&viewer.get(me).await["id"]).to_owned();
+    let user = format!("/v1/admin/users/{account}");
+    // The open session and the list of accounts say the same at once.
+    let may = async || {
+        let own = viewer.get(me).await["permissions"]["may_share_playing"].clone();
+        let users = owner.get("/v1/admin/users").await;
+        let row = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == account.as_str());
+        assert_eq!(row.unwrap()["permissions"]["may_share_playing"], own);
+        own == true
+    };
+    // Clients send all permissions as they got them, and what was changed.
+    let save = async |share: Option<bool>, age: Option<Value>| {
+        let mut permissions = viewer.get(me).await["permissions"].clone();
+        if let Some(share) = share {
+            permissions["may_share_playing"] = json!(share);
+        }
+        let mut body = json!({"permissions":permissions});
+        if let Some(max_age) = age {
+            body["age"] = json!({"max_age":max_age,"show_unrated":true});
+        }
+        owner.request(Method::PATCH, &user, Some(&body), 204).await;
+    };
+    let current = owner.get(me).await;
+    assert_eq!(current["permissions"]["may_share_playing"], true);
+    assert!(may().await);
+
+    // A new limit turns it off, also when the old value comes with it.
+    save(None, Some(json!(12))).await;
+    assert!(!may().await);
+    save(None, None).await;
+    assert!(!may().await);
+    // Lifting the limit gives it back, for nobody chose against it.
+    save(None, Some(Value::Null)).await;
+    assert!(may().await);
+    // Off and on again is no choice for the time with a limit.
+    save(Some(false), None).await;
+    assert!(!may().await);
+    save(Some(true), None).await;
+    owner
+        .request(
+            Method::PATCH,
+            &user,
+            Some(&json!({"age":{"max_age":12}})),
+            204,
+        )
+        .await;
+    assert!(!may().await);
+
+    // An account cannot turn it on for itself.
+    let own = json!({"permissions":viewer.get(me).await["permissions"]});
+    viewer.request(Method::PATCH, &user, Some(&own), 403).await;
+    assert!(!may().await);
+    // Left out, it stays as it is.
+    let mut five = viewer.get(me).await["permissions"].clone();
+    five.as_object_mut().unwrap().remove("may_share_playing");
+    let five = json!({"permissions":five});
+    owner.request(Method::PATCH, &user, Some(&five), 204).await;
+    assert!(!may().await);
+    // An administrator can, and a changed limit leaves it on.
+    save(Some(true), None).await;
+    assert!(may().await);
+    save(None, Some(json!(16))).await;
+    assert!(may().await);
+    save(Some(false), None).await;
+    assert!(!may().await);
+
+    // Turned off by choice, it stays off without a limit.
+    save(None, Some(Value::Null)).await;
+    save(Some(false), None).await;
+    save(None, None).await;
+    assert!(!may().await);
+    server.stop().await;
+}
