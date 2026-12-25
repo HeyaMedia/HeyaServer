@@ -28,11 +28,6 @@ const TEMPOS: &[(i32, i32, &str)] = &[
     (140, 159, "140–159 BPM"),
     (160, FASTEST, "160 BPM and over"),
 ];
-/// The whole BPM in a file's tags. The tempo that analysis estimates is often
-/// half or two thirds of the real one, so it takes no part.
-const BPM: &str =
-    "round(CASE WHEN d.value ~ '^ *[0-9]{1,3}([.][0-9]+)? *$' THEN d.value::numeric END)";
-
 pub(super) fn is_mood(id: &str) -> bool {
     MOODS.iter().any(|(mood, _)| *mood == id)
 }
@@ -69,13 +64,13 @@ pub(super) fn tempo_condition(
     from: Option<i32>,
     to: Option<i32>,
 ) {
+    // `file_tempo` is the whole BPM of the file's tags. The tempo that analysis
+    // estimates is often half or two thirds of the real one, so it takes no part.
     sql.push(
         "EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id AND f.status='ok'
-            JOIN library_files_details d ON d.file_id=f.id AND d.key='probe_music_tag_bpm' AND d.ordinal=0
-            WHERE s.entity_id=b.id AND ",
+            JOIN file_tempo t ON t.file_id=s.file_id
+            WHERE s.entity_id=b.id AND t.bpm BETWEEN ",
     )
-    .push(BPM)
-    .push(" BETWEEN ")
     .push_bind(from.unwrap_or(SLOWEST).max(SLOWEST))
     .push(" AND ")
     .push_bind(to.unwrap_or(FASTEST).min(FASTEST))
@@ -120,11 +115,9 @@ pub(super) async fn facets(
     let mut sql = QueryBuilder::new(
         "WITH files AS MATERIALIZED (SELECT coalesce(c.shown,s.entity_id) AS id,",
     );
-    // A tag is read once and carried along. The index on it holds the value.
+    // The files with a tempo are few among all, and the count starts from them.
     sql.push(if tempo {
-        "d.value FROM entity_files s
-            JOIN library_files_details d ON d.file_id=s.file_id AND d.key='probe_music_tag_bpm'
-                AND d.ordinal=0 AND octet_length(d.value)<=64"
+        "t.bpm FROM file_tempo t JOIN entity_files s ON s.file_id=t.file_id"
     } else {
         "s.file_id FROM entity_files s"
     })
@@ -158,9 +151,7 @@ pub(super) async fn facets(
     .push("::uuid[])) unwanted WHERE entity_id IS NOT NULL)), found AS MATERIALIZED (");
     let mut values = Vec::new();
     if tempo {
-        sql.push("SELECT d.id,")
-            .push(BPM)
-            .push(" AS value FROM files d");
+        sql.push("SELECT d.id,d.bpm AS value FROM files d");
         let (mut from, mut to) = (Vec::new(), Vec::new());
         for &(low, high, label) in TEMPOS {
             values.push((format!("{low}-{high}"), label));

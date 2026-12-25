@@ -48,6 +48,50 @@ async fn assets(db: &PgPool, library: Uuid, count: i32) {
     .unwrap();
 }
 
+/// Tempo bands follow the tags of each file of a song as they change.
+async fn tempo_counts(api: &Api<'_>, db: &PgPool) {
+    let bands = async || {
+        let found = page(api, "?view=facets&group=songs&field=tempo").await;
+        rows(&found["values"])
+            .iter()
+            .map(|value| {
+                (
+                    text(&value["id"]).to_owned(),
+                    value["count"].as_i64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let run = async |sql: &'static str| {
+        sqlx::raw_sql(sql).execute(db).await.unwrap();
+    };
+    let band = |id: &str| (id.to_owned(), 1);
+    run(
+        "INSERT INTO library_files_details(file_id,key,ordinal,value)
+        VALUES(md5('3')::uuid,'probe_music_tag_bpm',0,'120.4')",
+    )
+    .await;
+    assert_eq!(bands().await, [band("120-139")]);
+    run("UPDATE library_files_details SET value='0' WHERE key='probe_music_tag_bpm'").await;
+    assert_eq!(bands().await, []);
+    run("UPDATE library_files_details SET value='150' WHERE key='probe_music_tag_bpm'").await;
+    assert_eq!(bands().await, [band("140-159")]);
+    // A second file of the same song, with another tempo.
+    run("INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,status,inspection_pending,library_id)
+          SELECT md5('3b')::uuid,library_path_id,'3b.flac',class,size_bytes,modified_at,'3b','ok',false,library_id
+          FROM library_files WHERE id=md5('3')::uuid;
+        INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
+          SELECT entity_id,md5('3b')::uuid,part_number,library_id FROM entity_files WHERE file_id=md5('3')::uuid;
+        INSERT INTO library_files_details(file_id,key,ordinal,value)
+          VALUES(md5('3b')::uuid,'probe_music_tag_bpm',0,'90')")
+    .await;
+    assert_eq!(bands().await, [band("30-99"), band("140-159")]);
+    run("DELETE FROM library_files WHERE id=md5('3b')::uuid").await;
+    assert_eq!(bands().await, [band("140-159")]);
+    run("DELETE FROM library_files_details WHERE key='probe_music_tag_bpm'").await;
+    assert_eq!(bands().await, []);
+}
+
 /// Genres by their number of songs, and by name.
 async fn genre_counts(api: &Api<'_>, db: &PgPool, count: i32) {
     // Every song is "Zouk", the first two are also "Ambient".
@@ -506,6 +550,7 @@ async fn explore(count: i32, storage: &str) {
     // The worker names new genres.
     let worker = service.start("worker").await;
     genre_counts(&api, &db, count).await;
+    tempo_counts(&api, &db).await;
     worker.stop().await;
     let (film, person) = credits_and_progress(&service, &api, &db, root, &artist).await;
     for lib in ["songs", "films"] {
