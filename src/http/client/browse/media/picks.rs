@@ -107,6 +107,11 @@ pub(super) async fn more_by(
     }))
 }
 
+/// Up to this many albums and artists under a genre, its albums are found from
+/// those entries. Each costs some ten blocks, while asking the albums in turn
+/// costs a few thousand for a common genre and all of them for a rare one.
+const RARE_GENRE: i64 = 400;
+
 /// One of the account's five favorite genres. An album has the genres on itself
 /// and on its artist.
 pub(super) async fn more_in_genre(
@@ -136,9 +141,31 @@ pub(super) async fn more_in_genre(
     .fetch_all(pool)
     .await?;
     for genre in genres.drain(..) {
-        // The albums in the day's order, asked one by one until the shelf is
-        // full. A favorite genre is on many, so few are asked.
-        let ids: Vec<Uuid> = sqlx::query_scalar(
+        let tagged: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (SELECT FROM entities_details
+             WHERE key='genre' AND octet_length(value)<=2500 AND value=$1 LIMIT $2) x",
+        )
+        .bind(&genre)
+        .bind(RARE_GENRE + 1)
+        .fetch_one(pool)
+        .await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(if tagged <= RARE_GENRE {
+            // From the genre's own entries to their albums.
+            "WITH g AS MATERIALIZED (
+                SELECT entity_id FROM entities_details
+                WHERE key='genre' AND octet_length(value)<=2500 AND value=$1
+             )
+             SELECT a.id FROM entities a
+             WHERE a.id IN (
+                    SELECT entity_id FROM g
+                    UNION ALL
+                    SELECT b.id FROM g JOIN entities b
+                        ON b.parent_id=g.entity_id AND b.kind='album')
+                AND a.kind='album' AND a.available AND a.library_id=ANY($2)
+             ORDER BY hashtextextended(a.id::text,$3) LIMIT $4"
+        } else {
+            // The albums in the day's order, asked one by one until the shelf
+            // is full. A genre that much is filed under is soon found.
             "SELECT x.id FROM (
                 SELECT a.id,a.parent_id FROM entities a
                 WHERE a.kind='album' AND a.available AND a.library_id=ANY($2)
@@ -148,8 +175,8 @@ pub(super) async fn more_in_genre(
                 WHERE d.entity_id IN (x.id,x.parent_id) AND d.key='genre'
                     AND octet_length(d.value)<=2500 AND d.value=$1
                 LIMIT 1
-             ) tagged LIMIT $4",
-        )
+             ) tagged LIMIT $4"
+        })
         .bind(&genre)
         .bind(libs)
         .bind(today() as i64)

@@ -58,7 +58,7 @@ mod music_lookup;
 mod waveform;
 pub(in crate::http) use music_detail::{preferred_file, preferred_files};
 pub(in crate::http) use music_files::{copy_files, picked_file, same_recording, with_pick};
-pub(in crate::http) use waveform::{Audible, Shape, audible, audible_of};
+pub(in crate::http) use waveform::{Audible, audible, audible_of};
 mod music_people;
 pub(crate) use music_people::lists::{edited as credits_edited, follow as list_credits};
 mod recording;

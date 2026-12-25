@@ -1797,7 +1797,6 @@ macro_rules! title_of {
         )
     };
 }
-use title_of;
 
 /// The catalog kinds behind the kinds of a browse request.
 fn entity_kinds(kinds: &[&str]) -> Vec<String> {

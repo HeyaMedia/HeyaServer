@@ -299,7 +299,7 @@ async fn complete(pool: &PgPool, user: Uuid, renew: bool) -> Result<(), ApiError
 
 /// Draw every mix anew, outside the request. The answer is the set as it was.
 pub(super) async fn refresh(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiError> {
-    let mut slot = Refreshing::take(user)?;
+    let slot = Refreshing::take(user)?;
     let libraries = granted(pool, user).await?;
     // The ranked lists are drawn anew when they are next opened.
     sqlx::query(
@@ -314,6 +314,9 @@ pub(super) async fn refresh(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiE
     let drawing = Drawing::start(user, false);
     let owned = pool.clone();
     tokio::spawn(async move {
+        // The whole guard moves in. A copy of its flag alone would free the
+        // slot as soon as the answer left.
+        let mut slot = slot;
         match complete(&owned, user, true).await {
             Ok(()) => slot.1 = true,
             Err(_) => tracing::warn!(account = %user, "could not renew the account's mixes"),
