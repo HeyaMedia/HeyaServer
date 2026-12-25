@@ -147,34 +147,42 @@ fn rows<'a>(
     found
 }
 
-/// The recording of each track and the release of the album. A matched ID,
-/// which has the higher ordinal, comes before a tagged one.
-async fn identities(pool: &PgPool, album: Uuid) -> Result<(BTreeMap<Uuid, Uuid>, Option<Uuid>)> {
-    let found: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT e.id,e.kind,d.value FROM entities e
+/// The recording of each track of an album, and the album's release.
+type Identities = (BTreeMap<Uuid, Uuid>, Option<Uuid>);
+
+/// The identities of several albums, in one statement. A matched ID, which has
+/// the higher ordinal, comes before a tagged one.
+async fn identities(pool: &PgPool, albums: &[Uuid]) -> Result<HashMap<Uuid, Identities>> {
+    let found: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
+        "SELECT i.album,e.id,e.kind,d.value FROM (
+             SELECT a.id,a.id AS album FROM unnest($1::uuid[]) a(id)
+             UNION ALL
+             SELECT t.id,t.parent_id FROM entities t
+             WHERE t.parent_id=ANY($1) AND t.kind='track' AND t.available
+         ) i
+         JOIN entities e ON e.id=i.id
          CROSS JOIN LATERAL (
              SELECT value FROM entities_details
              WHERE entity_id=e.id
                AND key=CASE e.kind WHEN 'album' THEN 'musicbrainz_release' ELSE 'musicbrainz' END
              ORDER BY ordinal DESC LIMIT 1
-         ) d
-         WHERE e.id=$1 OR (e.parent_id=$1 AND e.kind='track' AND e.available)",
+         ) d",
     )
-    .bind(album)
+    .bind(albums)
     .fetch_all(pool)
     .await?;
-    let mut tracks = BTreeMap::new();
-    let mut release = None;
-    for (id, kind, value) in found {
+    let mut all: HashMap<Uuid, Identities> = HashMap::new();
+    for (album, id, kind, value) in found {
+        let (tracks, release) = all.entry(album).or_default();
         match super::tag_mbid(&value) {
             Some(mbid) if kind == "track" => {
                 tracks.insert(id, mbid);
             }
-            mbid if kind == "album" => release = mbid,
+            mbid if kind == "album" => *release = mbid,
             _ => {}
         }
     }
-    Ok((tracks, release))
+    Ok(all)
 }
 
 /// Replace the provider rows of one album where they differ.
@@ -377,8 +385,10 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
     let mut all = CreditRequest::default();
     let mut asked = Vec::new();
     let mut after = state.after;
+    let ids: Vec<Uuid> = albums.iter().map(|album| album.id).collect();
+    let mut found = identities(pool, &ids).await?;
     for album in &albums {
-        let (tracks, release) = identities(pool, album.id).await?;
+        let (tracks, release) = found.remove(&album.id).unwrap_or_default();
         let mut recordings: Vec<Uuid> = tracks.values().copied().collect();
         recordings.sort_unstable();
         recordings.dedup();
