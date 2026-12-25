@@ -4,6 +4,7 @@ mod cache;
 mod kept;
 mod local;
 mod loopback;
+mod mirror;
 mod mount;
 pub(crate) mod paths;
 mod share;
@@ -30,6 +31,7 @@ use uuid::Uuid;
 
 pub(crate) use crate::smb::Purpose;
 pub(crate) use local::{Local, Walked};
+pub(crate) use mirror::{Proof, last_proof};
 pub(crate) use mount::{portable_key, portable_stamp};
 
 /// Where a library keeps its files.
@@ -51,12 +53,14 @@ pub(crate) struct Root {
     pub(crate) root_path: String,
     /// A second local directory that file links under this path may point into.
     pub(crate) link_root: Option<String>,
+    /// Where this computer also reaches a folder of a share.
+    pub(crate) local_path: Option<String>,
 }
 
 macro_rules! root_query {
     ($filter:literal) => {
         concat!(
-            "SELECT p.id,p.library_id,p.path AS root_path,
+            "SELECT p.id,p.library_id,p.path AS root_path,p.local_path,
             CASE c.value WHEN 'file' THEN 'local' ELSE c.value END AS storage,
             (SELECT k.value FROM libraries_config k WHERE k.library_id=p.library_id
                 AND k.library_path_id=p.id AND k.key='link_root') AS link_root
@@ -258,6 +262,156 @@ pub(crate) trait Handle: Send + Sync {
 static REMOTE: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("HEYA_LIBRARY_TEST_REMOTE").is_some_and(|v| v == "1"));
 
+fn database(error: sqlx::Error) -> Error {
+    Error::Io(io::Error::other(error))
+}
+
+/// The local side of a folder of a share, when it proves to be the scanned
+/// folder. `None` means that the share is read, as without one.
+async fn mirror(
+    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
+    root: &Root,
+    purpose: Purpose,
+    scanning: bool,
+) -> Result<Option<mirror::Mirror>, Error> {
+    let Some(folder) = root.local_path.as_deref().map(Path::new) else {
+        return Ok(None);
+    };
+    let mut witnessed = None;
+    match mirror::kept(root.id, folder).filter(|_| !scanning) {
+        Some(proof) if proof.result.is_err() => return Ok(None),
+        Some(_) => {}
+        None => {
+            let saved = Arc::new(witnesses(conn, root.id).await.map_err(database)?);
+            if mirror::check(root.id, folder, saved.clone(), mirror::limit(scanning))
+                .await
+                .is_err()
+            {
+                return Ok(None);
+            }
+            witnessed = Some(saved);
+        }
+    }
+    let mut share = share::Share::unasked(conn, root, purpose).await?;
+    let (share, scan): (Arc<dyn Remote>, _) = match witnessed.filter(|_| scanning) {
+        Some(witnesses) => {
+            share.reconcile_device(conn, root).await?;
+            let paths: Vec<String> = sqlx::query_scalar(
+                "SELECT path FROM library_files WHERE library_path_id=$1 AND status<>'missing'",
+            )
+            .bind(root.id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(database)?;
+            let scan = mirror::Scan {
+                witnesses,
+                names: Arc::new(mirror::names(paths.iter().map(String::as_str))),
+            };
+            (Arc::new(share), Some(scan))
+        }
+        // Playing a known local file asks the share nothing.
+        None => {
+            let ready = Ready {
+                share: share.clone(),
+                pool: pool.clone(),
+                root: root.clone(),
+            };
+            let late = mirror::Late::new(Arc::new(share), Arc::new(ready));
+            (Arc::new(late), None)
+        }
+    };
+    let book = Arc::new(Saved {
+        pool: pool.clone(),
+        path_id: root.id,
+    });
+    Ok(mirror::Mirror::new(root.id, share, book, folder.to_owned(), scan).await)
+}
+
+/// Learns the server's own numbers before the share is first asked.
+struct Ready {
+    share: share::Share,
+    pool: sqlx::PgPool,
+    root: Root,
+}
+
+impl mirror::Prepare for Ready {
+    fn ready(&self) -> BoxFuture<'_, Result<Arc<dyn Remote>, Error>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await.map_err(database)?;
+            let mut share = self.share.clone();
+            share.reconcile_device(&mut conn, &self.root).await?;
+            Ok(Arc::new(share) as Arc<dyn Remote>)
+        })
+    }
+}
+
+/// The saved versions of the files of one folder.
+struct Saved {
+    pool: sqlx::PgPool,
+    path_id: Uuid,
+}
+
+impl mirror::Book for Saved {
+    fn rows(&self, paths: Vec<String>) -> BoxFuture<'_, Result<Vec<mirror::Witness>, Error>> {
+        Box::pin(async move {
+            sqlx::query_as(
+                "SELECT f.path,f.content_stamp,d.value AS object_key
+                 FROM library_files f JOIN library_files_details d
+                     ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
+                 WHERE f.library_path_id=$1 AND f.path=ANY($2) AND f.status<>'missing'",
+            )
+            .bind(self.path_id)
+            .bind(paths)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database)
+        })
+    }
+}
+
+/// Saved files spread over the folder. The IDs are in the order of time, so
+/// points between the first and the last are looked up in the index, and no
+/// row is counted.
+async fn witnesses(
+    conn: &mut sqlx::PgConnection,
+    path_id: Uuid,
+) -> sqlx::Result<Vec<mirror::Witness>> {
+    macro_rules! settled {
+        () => {
+            "library_path_id=$1 AND class='primary' AND status='ok' AND NOT inspection_pending
+             AND NOT rescan_needed AND NOT verification_needed"
+        };
+    }
+    sqlx::query_as(concat!(
+        "WITH ends AS (SELECT
+             ('x'||substr(replace(low::text,'-',''),1,12))::bit(48)::bigint AS low,
+             ('x'||substr(replace(high::text,'-',''),1,12))::bit(48)::bigint AS high
+           FROM (SELECT
+             (SELECT id FROM library_files WHERE ",
+        settled!(),
+        " ORDER BY id LIMIT 1) AS low,
+             (SELECT id FROM library_files WHERE ",
+        settled!(),
+        " ORDER BY id DESC LIMIT 1) AS high) ids)
+         SELECT path,content_stamp,object_key FROM (
+             SELECT DISTINCT ON (f.id) f.id,f.path,f.content_stamp,d.value AS object_key
+             FROM ends CROSS JOIN generate_series(0,$2*2-1) n
+             CROSS JOIN LATERAL (SELECT id,path,content_stamp FROM library_files WHERE ",
+        settled!(),
+        " AND id>=(lpad(to_hex(ends.low+(ends.high-ends.low)*n/($2*2-1)),12,'0')
+                     ||'00000000000000000000')::uuid ORDER BY id LIMIT 1) f
+             JOIN library_files_details d
+                 ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
+             ORDER BY f.id) found
+         LIMIT $2"
+    ))
+    .bind(path_id)
+    .bind(mirror::SAMPLE as i64)
+    .fetch_all(conn)
+    .await
+}
+
 /// An opened library root. Paths are relative to it.
 #[derive(Clone)]
 pub(crate) enum Volume {
@@ -303,11 +457,42 @@ impl Volume {
         root: &Root,
         purpose: Purpose,
     ) -> Result<Self, Error> {
+        match db.into() {
+            Access::Pool(pool) if root.local_path.is_some() && root.storage == Storage::Smb => {
+                let mut conn = pool.acquire().await.map_err(database)?;
+                if let Some(mirror) = mirror(pool, &mut conn, root, purpose, false).await? {
+                    return Ok(Self::Remote(Arc::new(mirror)));
+                }
+                Self::direct(Access::Connection(&mut conn), root, purpose).await
+            }
+            // Without a pool nothing can be looked up later, so the share is
+            // read.
+            db => Self::direct(db, root, purpose).await,
+        }
+    }
+
+    /// For a scan of the whole folder. It proves a local side anew, keeps to
+    /// one side, and knows what the last scan saved there.
+    pub(crate) async fn open_for_scan(
+        pool: &sqlx::PgPool,
+        conn: &mut sqlx::PgConnection,
+        root: &Root,
+    ) -> Result<Self, Error> {
+        if root.local_path.is_some()
+            && root.storage == Storage::Smb
+            && let Some(mirror) = mirror(pool, conn, root, Purpose::Scan, true).await?
+        {
+            return Ok(Self::Remote(Arc::new(mirror)));
+        }
+        Self::direct(Access::Connection(conn), root, Purpose::Scan).await
+    }
+
+    async fn direct(db: Access<'_>, root: &Root, purpose: Purpose) -> Result<Self, Error> {
         match root.storage {
             Storage::Local => Ok(Self::local(&root.root_path, root.link_root.as_deref())),
             Storage::Smb => {
                 let mut borrowed;
-                let conn = match db.into() {
+                let conn = match db {
                     Access::Connection(conn) => conn,
                     Access::Pool(pool) => {
                         borrowed = pool.acquire().await.map_err(io::Error::other)?;
@@ -1003,6 +1188,7 @@ mod tests {
             storage: Storage::Local,
             root_path: "/srv/media".into(),
             link_root: None,
+            local_path: None,
         };
         assert!(Volume::open(&pool, &root, Purpose::Scan).await.is_ok());
     }

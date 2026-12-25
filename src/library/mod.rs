@@ -177,6 +177,7 @@ impl PathArguments {
                     username,
                     password,
                     guest: self.guest,
+                    local_path: None,
                 }
             }
             None => {

@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{Entry, Error, Handle, Identity, Kind, Opened, Remote, Root, Stat};
 use crate::smb::{self, Client, Purpose};
 
+#[derive(Clone)]
 pub(super) struct Share {
     path_id: Uuid,
     client: Arc<Client>,
@@ -61,20 +62,29 @@ impl Share {
         root: &Root,
         purpose: Purpose,
     ) -> Result<Self, Error> {
+        let mut share = Self::unasked(conn, root, purpose).await?;
+        share.reconcile_device(conn, root).await?;
+        Ok(share)
+    }
+
+    /// The same without a question to the server.
+    pub(super) async fn unasked(
+        conn: &mut PgConnection,
+        root: &Root,
+        purpose: Purpose,
+    ) -> Result<Self, Error> {
         let server = smb::load_path(&mut *conn, root.library_id, root.id, &root.root_path)
             .await
             .map_err(io::Error::other)?
             .ok_or_else(|| Error::NotFound(io::ErrorKind::NotFound.into()))?;
-        let mut share = Self {
+        Ok(Self {
             path_id: root.id,
             client: smb::client(&server, purpose),
             url: server.location(&root.root_path).url(),
             share_url: server.location("").url(),
             root: root.root_path.clone(),
             device: None,
-        };
-        share.reconcile_device(conn, root).await?;
-        Ok(share)
+        })
     }
 
     fn observed(&self, entry: &smb::Entry) -> Stat {
@@ -90,7 +100,7 @@ impl Share {
     // Some Samba exports encode a volatile mount device number in the high
     // word. Require the exact saved root proof and three distinct witnesses
     // before mapping that word. Never replace the saved identity on mismatch.
-    async fn reconcile_device(
+    pub(super) async fn reconcile_device(
         &mut self,
         conn: &mut PgConnection,
         root: &Root,

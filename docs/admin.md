@@ -229,6 +229,10 @@ Starting points carry a `source`: `home`, `filesystem`, `volume`, `library` or `
 When `HEYA_LIBRARY_ROOTS` is set, local listings stay within those folders.
 Symbolic links to folders are listed. Links within SMB shares are not.
 
+### A local path for a share
+
+A folder on a share can also have a local path, where this computer reaches the same files, for example through a mount. The share address stays the identity of the folder. Heya lists and reads the local path only when it finds saved files there unchanged, at the same place and with the same file number, size and time. Otherwise it reads the share and says why in the folder's settings. It checks again at the start and end of a scan and every five minutes. A file that is new, changed or missing there is asked at the share, and only the share marks a file as missing. Heya only reads the local path. Empty the field to read the share again. With `HEYA_LIBRARY_ROOTS` set, the local path must be inside those folders too.
+
 A local listing stops after 15 seconds and a starting point check after three.
 A call to a sleeping network mount can stay blocked after the response. Heya allows 16 such calls at a time.
 

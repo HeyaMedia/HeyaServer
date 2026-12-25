@@ -546,7 +546,10 @@ async fn step(
             delay: None,
         });
     }
-    let volume = Volume::open(&mut *conn, root, volume::Purpose::Scan).await?;
+    let volume = match scope.worker_pool {
+        Some(pool) => Volume::open(pool, root, volume::Purpose::Scan).await?,
+        None => Volume::open(&mut *conn, root, volume::Purpose::Scan).await?,
+    };
     let identity = volume
         .identity()
         .await

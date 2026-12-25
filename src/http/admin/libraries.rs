@@ -347,6 +347,22 @@ async fn prepare(input: paths::Input) -> Result<paths::Prepared> {
             return Err(forbidden());
         }
     }
+    // The local path of a share is under the same limit. It need not be there
+    // yet, so its name alone is checked.
+    if let paths::Input::Smb {
+        local_path: Some(local),
+        ..
+    } = &input
+        && !local.is_empty()
+    {
+        let local = std::path::Path::new(local);
+        let plain = local
+            .components()
+            .all(|part| !matches!(part, std::path::Component::ParentDir));
+        if !plain || !inside(local) {
+            return Err(forbidden());
+        }
+    }
     let path = input.prepare().await.map_err(|_| invalid())?;
     if let paths::Prepared::Local { path } = &path {
         if !inside(std::path::Path::new(path)) {
@@ -555,7 +571,11 @@ async fn list_paths(
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Vec<paths::Registered>>> {
     live(&pool, id).await?;
-    Ok(Json(paths::list(&pool, id).await.map_err(mutation_error)?))
+    let mut paths = paths::list(&pool, id).await.map_err(mutation_error)?;
+    for path in &mut paths {
+        local_side(&pool, path).await;
+    }
+    Ok(Json(paths))
 }
 
 async fn get_path(
@@ -563,13 +583,35 @@ async fn get_path(
     State(pool): State<PgPool>,
     Path(PathIdentity { id, path_id }): Path<PathIdentity>,
 ) -> Result<Json<paths::Registered>> {
-    let path = paths::list(&pool, id)
+    let mut path = paths::list(&pool, id)
         .await
         .map_err(mutation_error)?
         .into_iter()
         .find(|p| p.id == path_id)
         .ok_or(sqlx::Error::RowNotFound)?;
+    local_side(&pool, &mut path).await;
     Ok(Json(path))
+}
+
+/// Say which side of a folder is read now. Opening it proves the local folder,
+/// or takes the proof of the last minutes, and asks nothing of the share.
+async fn local_side(pool: &PgPool, path: &mut paths::Registered) {
+    if path.local_path.is_none() || path.storage != "smb" {
+        return;
+    }
+    let opened = volume::Volume::for_path(pool, path.id, volume::Purpose::Playback);
+    if tokio::time::timeout(std::time::Duration::from_secs(10), opened)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    path.local = volume::last_proof(path.id).map(|proof| paths::LocalSide {
+        in_use: proof.result.is_ok(),
+        checked_at: proof.checked,
+        files: proof.result.as_ref().ok().copied(),
+        reason: proof.result.err(),
+    });
 }
 
 async fn add_path(

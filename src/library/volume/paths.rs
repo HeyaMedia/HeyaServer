@@ -33,6 +33,10 @@ pub(crate) enum Input {
         /// Clear a stored credential and connect as guest.
         #[serde(default)]
         guest: bool,
+        /// Where this computer also reaches the folder. Files are read there
+        /// when it proves to be the same folder. Omit to keep the saved one,
+        /// give an empty string to read the share again.
+        local_path: Option<String>,
     },
 }
 
@@ -43,6 +47,8 @@ pub(crate) enum Prepared {
     Smb {
         location: Location,
         credentials: Credentials,
+        /// `None` keeps the saved one and an empty string removes it.
+        local_path: Option<String>,
     },
 }
 
@@ -82,6 +88,7 @@ impl Input {
                 username,
                 password,
                 guest,
+                local_path,
             } => {
                 let location = Location::new(&host, port.unwrap_or(445), &share, &path)?;
                 let credentials = match (username, password, guest) {
@@ -97,9 +104,17 @@ impl Input {
                     }
                     _ => anyhow::bail!("provide both SMB username and password, or select guest"),
                 };
+                // A folder that is not mounted now is allowed: it is proven
+                // whenever it is used.
+                ensure!(
+                    local_path.as_deref().is_none_or(|path| path.is_empty()
+                        || path.len() <= 4096 && std::path::Path::new(path).is_absolute()),
+                    "give the local folder as an absolute path"
+                );
                 Ok(Prepared::Smb {
                     location,
                     credentials,
+                    local_path,
                 })
             }
         }
@@ -118,6 +133,22 @@ pub(crate) struct Registered {
     pub(crate) port: Option<u16>,
     pub(crate) share: Option<String>,
     pub(crate) has_credentials: bool,
+    /// Where this computer also reaches a folder of a share.
+    pub(crate) local_path: Option<String>,
+    /// Whether that local folder is read, and why. Null without one.
+    pub(crate) local: Option<LocalSide>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "LibraryPathLocal")]
+pub(crate) struct LocalSide {
+    /// Files are read from the local folder. Otherwise from the share.
+    pub(crate) in_use: bool,
+    pub(crate) checked_at: crate::Timestamp,
+    /// The saved files that agreed, when it is in use.
+    pub(crate) files: Option<u64>,
+    /// Why it is not the same folder.
+    pub(crate) reason: Option<String>,
 }
 
 // PostgreSQL has no unsigned 16-bit integer. Decode the port as int4 then
@@ -131,11 +162,12 @@ struct Row {
     port: Option<i32>,
     share: Option<String>,
     has_credentials: bool,
+    local_path: Option<String>,
 }
 
 pub(crate) async fn list(db: impl PgExecutor<'_>, library_id: Uuid) -> Result<Vec<Registered>> {
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT p.id,p.path,
+        "SELECT p.id,p.path,p.local_path,
                 CASE max(c.value) FILTER (WHERE c.key='share_type') WHEN 'file' THEN 'local' ELSE 'smb' END storage,
                 max(c.value) FILTER (WHERE c.key='smb_host') host,
                 (max(c.value) FILTER (WHERE c.key='smb_port'))::int port,
@@ -155,6 +187,8 @@ pub(crate) async fn list(db: impl PgExecutor<'_>, library_id: Uuid) -> Result<Ve
                 port: row.port.map(u16::try_from).transpose()?,
                 share: row.share,
                 has_credentials: row.has_credentials,
+                local_path: row.local_path,
+                local: None,
             })
         })
         .collect()
@@ -197,6 +231,7 @@ impl Prepared {
         let Self::Smb {
             location,
             credentials,
+            ..
         } = self
         else {
             return Ok(());
@@ -338,6 +373,21 @@ pub(crate) async fn delete(conn: &mut PgConnection, library_id: Uuid, id: Uuid) 
     Ok(())
 }
 
+pub(crate) async fn set_local(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    id: Uuid,
+    path: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE library_paths SET local_path=nullif($3,'') WHERE library_id=$1 AND id=$2")
+        .bind(library_id)
+        .bind(id)
+        .bind(path)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn set(
     conn: &mut PgConnection,
     library_id: Uuid,
@@ -375,6 +425,7 @@ async fn save(
 ) -> Result<()> {
     match path {
         Prepared::Local { .. } => {
+            set_local(conn, library_id, id, "").await?;
             sqlx::query("DELETE FROM libraries_config WHERE library_id=$1 AND library_path_id=$2 AND key IN ('smb_host','smb_port','smb_share','smb_credential','smb_credential_scheme')")
                 .bind(library_id).bind(id).execute(&mut *conn).await?;
             set(conn, library_id, Some(id), "share_type", "file").await?;
@@ -382,7 +433,11 @@ async fn save(
         Prepared::Smb {
             location,
             credentials,
+            local_path,
         } => {
+            if let Some(path) = local_path {
+                set_local(conn, library_id, id, &path).await?;
+            }
             let port = location.port.to_string();
             for (name, value) in [
                 ("share_type", "smb"),

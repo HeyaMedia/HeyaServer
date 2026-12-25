@@ -296,7 +296,7 @@ async fn inventory(
     for root in &roots {
         ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
         let result = async {
-            let volume = Volume::open(&mut *conn, root, volume::Purpose::Scan).await?;
+            let volume = Volume::open_for_scan(pool, &mut *conn, root).await?;
             let options = volume.native().is_none().then(|| {
                 run.bootstrap.as_ref().map_or(
                     bootstrap::Options {
