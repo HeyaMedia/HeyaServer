@@ -237,6 +237,29 @@ async fn schedules(keys: Vec<String>) -> HashMap<String, Schedule> {
     found
 }
 
+/// Read every series' document once after start, so that the first view of the
+/// air dates does not open them all while someone waits.
+pub(crate) async fn warm(pool: PgPool) {
+    let keys: Vec<String> = match sqlx::query_scalar(
+        "SELECT DISTINCT m.document_key FROM entities e
+         JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE e.kind='series' AND e.available AND m.document_key IS NOT NULL",
+    )
+    .fetch_all(&pool)
+    .await
+    {
+        Ok(keys) => keys,
+        Err(error) => {
+            tracing::warn!(%error, "could not list the series schedules");
+            return;
+        }
+    };
+    for some in keys.chunks(READERS) {
+        crate::http::give_way().await;
+        documents(some.to_vec()).await;
+    }
+}
+
 /// What the documents say, without regard to the day.
 async fn documents(keys: Vec<String>) -> HashMap<String, Schedule> {
     let known = |keys: &[String]| {

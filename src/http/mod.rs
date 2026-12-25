@@ -11,6 +11,7 @@ mod first_admin;
 pub(crate) use first_admin::announce as announce_setup;
 pub(crate) use listen::{keep_podcasts, keep_stations};
 pub(crate) use sonic::keep_mixes;
+pub(crate) use upcoming::warm as read_schedules;
 mod collections;
 mod error;
 mod events;

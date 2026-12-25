@@ -164,6 +164,7 @@ async fn run(
         // A process without a worker still needs the stored engine settings.
         jobs::settings::follow(pool);
         tokio::spawn(http::measure_folders());
+        tokio::spawn(http::read_schedules(pool.clone()));
         let app = http::router(db::connect_for_pages().await?, web);
         let announcement =
             http::announce_on_network(pool.clone(), socket.local_addr()?, stop.clone());

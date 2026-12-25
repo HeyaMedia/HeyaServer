@@ -109,8 +109,15 @@ async fn upcoming_episodes_follow_grants_and_files() {
     .await
     .unwrap();
     let server = service.start("serve").await;
+    // The schedules are read once at the start: with the documents gone, even
+    // the first answer has them.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    fs::rename(
+        data.path().join("metadata"),
+        data.path().join("metadata-away"),
+    )
+    .unwrap();
     let api = Api::login(&service, &server, &viewer).await;
-    // The second answer comes from the schedules read for the first.
     for _ in 0..2 {
         let answer = api.get("/v1/upcoming").await;
         let titles = |list: &str| {
