@@ -240,6 +240,7 @@ async fn dashboards_respect_grants_and_history() {
             .unwrap()
             .contains(&collection["cover_item_id"])
     );
+    collections_in_order(&api, &db, collection["id"].as_str().unwrap()).await;
     let more = read(&api, collection["more"].clone(), 200).await;
     let members = more["shelves"]["results"]
         .as_array()
@@ -444,4 +445,64 @@ async fn music_album_shelves_keep_order_and_scope_across_pages() {
     )
     .await;
     server.stop().await;
+}
+
+/// The page of all collections by size, title, newest title and first year. A
+/// title of a library without a grant changes nothing. The two collections
+/// that the test adds are gone afterwards.
+async fn collections_in_order(api: &Api<'_>, db: &PgPool, one: &str) {
+    sqlx::raw_sql(
+        "UPDATE entities SET year=1990,added_at=now()-interval '3 days' WHERE entity_key='more';
+         UPDATE entities SET year=1995,added_at=now()-interval '3 days' WHERE entity_key='film1';
+         UPDATE entities SET year=1980,added_at=now()-interval '9 days' WHERE entity_key='film2';
+         UPDATE entities SET year=2020,added_at=now()-interval '1 day' WHERE entity_key='film3';
+         UPDATE entities SET year=1900,added_at=now() WHERE entity_key='private';
+         INSERT INTO lists(id,type,collection_key,name) VALUES
+            (md5('set-2')::uuid,'collection','set-2','another set'),
+            (md5('set-3')::uuid,'collection','set-3','Third set');
+         INSERT INTO list_items(list_id,entity_id,position) VALUES
+            (md5('set-2')::uuid,md5('film2')::uuid,0),
+            (md5('set-2')::uuid,md5('private')::uuid,1),
+            (md5('set-3')::uuid,md5('film3')::uuid,0);",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let page = json!({"view":"dashboard","group":"movies","section":"collections"});
+    for (sort, order, wanted) in [
+        (None, None, [one, "set-2", "set-3"]),
+        (Some("count"), Some("asc"), ["set-2", "set-3", one]),
+        (Some("title"), None, ["set-2", one, "set-3"]),
+        (Some("title"), Some("desc"), ["set-3", one, "set-2"]),
+        (Some("added"), None, ["set-3", one, "set-2"]),
+        (Some("year"), None, ["set-2", one, "set-3"]),
+        (Some("year"), Some("desc"), ["set-3", one, "set-2"]),
+    ] {
+        let mut query = page.clone();
+        if let Some(sort) = sort {
+            query["sort"] = json!(sort);
+        }
+        if let Some(order) = order {
+            query["order"] = json!(order);
+        }
+        let answer = read(api, query, 200).await;
+        let shown: Vec<&str> = answer["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, wanted, "{sort:?} {order:?}");
+    }
+    let mut unknown = page;
+    unknown["sort"] = json!("colour");
+    read(api, unknown, 400).await;
+    sqlx::raw_sql(
+        "DELETE FROM lists WHERE collection_key IN ('set-2','set-3');
+         UPDATE entities SET year=NULL,added_at=now()
+         WHERE entity_key IN ('more','film1','film2','film3','private');",
+    )
+    .execute(db)
+    .await
+    .unwrap();
 }

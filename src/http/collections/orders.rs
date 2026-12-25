@@ -58,6 +58,8 @@ struct Entry {
     /// Movies or episodes of this entry in the libraries, and the finished ones.
     parts: i64,
     watched: i64,
+    /// Their length together. Null when no library has one.
+    duration_ms: Option<i64>,
 }
 
 pub(super) async fn orders(
@@ -104,17 +106,19 @@ pub(super) async fn orders(
             JOIN libraries l ON l.id=e.library_id AND l.removed_at IS NULL
             JOIN library_access a ON a.library_id=l.id AND a.account_id=$1
             CROSS JOIN LATERAL (
-                SELECT count(*) AS parts,count(*) FILTER (WHERE x.finished) AS watched,
+                SELECT count(*) AS parts,sum(x.duration_ms)::bigint AS duration_ms,count(*) FILTER (WHERE x.finished) AS watched,
                        coalesce((array_agg(x.id ORDER BY x.season,x.episode,x.id)
                                    FILTER (WHERE NOT x.finished))[1],
                                 (array_agg(x.id ORDER BY x.season,x.episode,x.id))[1]) AS play_id
                 FROM (
-                    SELECT e.id,0 AS season,0 AS episode,coalesce(s.finished,false) AS finished
+                    SELECT e.id,0 AS season,0 AS episode,coalesce(s.finished,false) AS finished,
+                           e.duration_ms
                     FROM (SELECT) one
                     LEFT JOIN entity_progress s ON s.account_id=$1 AND s.entity_id=e.id
                     WHERE e.kind='movie'
                     UNION ALL
-                    SELECT v.id,n.season_number,t.episode_number,coalesce(s.finished,false)
+                    SELECT v.id,n.season_number,t.episode_number,coalesce(s.finished,false),
+                           v.duration_ms
                     FROM entities c JOIN tv_seasons n ON n.id=c.id
                     JOIN entities v ON v.parent_id=c.id AND v.kind='episode' AND v.available
                     JOIN tv_episodes t ON t.id=v.id
@@ -136,7 +140,8 @@ pub(super) async fn orders(
                 CASE WHEN i.kind='season' THEN (SELECT d.value FROM entities_details d
                     WHERE d.entity_id=b.id AND d.key='artwork_poster'
                     ORDER BY d.ordinal DESC LIMIT 1) END AS poster,
-                coalesce(b.parts,0) AS parts,coalesce(b.watched,0) AS watched
+                coalesce(b.parts,0) AS parts,coalesce(b.watched,0) AS watched,
+                b.duration_ms
          FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
          LEFT JOIN best b ON b.order_id=i.order_id AND b.position=i.position
          WHERE o.list_id=$2

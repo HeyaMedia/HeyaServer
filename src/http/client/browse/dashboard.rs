@@ -242,27 +242,41 @@ async fn library_shelves(
     .await
 }
 
-/// The largest collections first, and how many there are.
+/// The order of the collections: the largest first, by title, the one with the
+/// newest title first, or by the year of their first title.
+fn collection_order(sort: Option<&str>, order: Option<Direction>) -> Result<String, ApiError> {
+    let (column, usual) = match sort.unwrap_or("count") {
+        "count" => ("count(DISTINCT b.id)", Direction::Desc),
+        "title" => ("lower(l.name)", Direction::Asc),
+        "added" => ("max(b.added_at)", Direction::Desc),
+        "year" => ("min(b.year)", Direction::Asc),
+        _ => return Err(invalid()),
+    };
+    let way = order.unwrap_or(usual).sql();
+    Ok(format!("{column}{way} NULLS LAST,lower(l.name),l.id"))
+}
+
+/// The collections in this order, and how many there are.
 async fn collection_shelf(
     pool: &PgPool,
     libs: &[Uuid],
     roots: &[&str],
     offset: i64,
     limit: i64,
+    order: &str,
     copies: &copies::Copies,
 ) -> sqlx::Result<(i64, Vec<CollectionRow>)> {
     let age = copies.age_condition("b");
     // The length of a viewing order counts titles that the limit may close.
     let ordered = !copies.age_limited();
     let rows=sqlx::query_as::<_,(String,String,i64,Uuid,i64)>(sqlx::AssertSqlSafe(format!(
-        "{}{ordered}{}{age}{}",
+        "{}{ordered}{}{age} GROUP BY l.id ORDER BY {order} LIMIT $3 OFFSET $4",
         "SELECT coalesce(l.collection_key,l.id::text),l.name,coalesce((SELECT nullif(count(*),0) FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
              WHERE o.list_id=l.id AND o.position=0 AND ",
         concat!("),count(DISTINCT b.id)),
          (array_agg(b.id ORDER BY ", "b.year", " NULLS LAST,b.id))[1],count(*) OVER ()
          FROM lists l JOIN list_items m ON m.list_id=l.id JOIN entities b ON b.id=m.entity_id
-         WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)", not_covered!()),
-        " GROUP BY l.id ORDER BY count(DISTINCT b.id) DESC,l.name,l.id LIMIT $3 OFFSET $4"
+         WHERE l.type='collection' AND l.name IS NOT NULL AND b.available AND b.library_id=ANY($1) AND b.kind=ANY($2)", not_covered!())
     )))
     .bind(libs).bind(roots).bind(limit).bind(offset).fetch_all(pool).await?;
     let total = rows.first().map_or(0, |r| r.4);
@@ -467,8 +481,10 @@ impl Dashboard {
         pool: &PgPool,
         libs: &[Uuid],
         copies: &copies::Copies,
-    ) -> sqlx::Result<()> {
-        let (total, rows) = collection_shelf(pool, libs, self.group.roots(), 0, 16, copies).await?;
+    ) -> Result<(), ApiError> {
+        let order = collection_order(None, None)?;
+        let (total, rows) =
+            collection_shelf(pool, libs, self.group.roots(), 0, 16, &order, copies).await?;
         for row in rows {
             self.collections
                 .push(DashboardCollection::new(self.group, self.library_id, row));
@@ -716,7 +732,10 @@ impl Page {
                     recent_shelf(pool, libs, roots, f.copies.hidden(), offset, take).await?,
                 ),
                 "collections" => {
-                    let (total, rows) = collection_shelf(pool, libs, roots, offset, take, &f.copies).await?;
+                    let order = collection_order(f.sort.as_deref(), f.order)?;
+                    let (total, rows) =
+                        collection_shelf(pool, libs, roots, offset, take, &order, &f.copies)
+                            .await?;
                     let collections: Vec<_> = rows
                         .into_iter()
                         .map(|row| DashboardCollection::new(group, f.library_id, row))

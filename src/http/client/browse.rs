@@ -233,6 +233,7 @@ struct Browse {
     row_type: Option<String>,
     /// Song lists support title, artist, album, year, duration and added.
     /// view=facets takes name (the default) or count, the largest first.
+    /// The collections section takes count (the default), title, added or year.
     sort: Option<String>,
     order: Option<Direction>,
     seed: Option<i64>,

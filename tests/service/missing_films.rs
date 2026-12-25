@@ -63,7 +63,10 @@ async fn record(State(stub): State<Shared>, Path(id): Path<Uuid>) -> Response {
         Json(json!({"revision":1,"record":{
             "id":id,"title":"Spy Collection","overview":"Every mission.","language":"en-US",
             "detail":{"kind":"collection"},"ids":{},"aliases":[],"genres":[],"ratings":[],
-            "artwork":[],"counts":{},"evidence":{},"policy":1
+            "artwork":[
+                {"id":"1","source":"tmdb","category":"poster","path":"/own-poster.jpg"},
+                {"id":"2","source":"tmdb","category":"backdrop","path":"/own-backdrop.jpg"}
+            ],"counts":{},"evidence":{},"policy":1
         }})),
     )
         .into_response()
@@ -287,7 +290,7 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
     // Without the provider's films: the one film that the catalog lists and
     // the account can open, and nothing missing.
     let none = |state: &str, held: &str| {
-        json!({"state":state,"overview":null,"total":0,"owned":1,"watched":0,
+        json!({"state":state,"overview":null,"poster":null,"backdrop":null,"total":0,"owned":1,"watched":0,
             "next":next(held, Value::Null, Value::Null),"parts":[]})
     };
     // Nothing reaches the service for these.
@@ -323,6 +326,14 @@ async fn missing_collection_films_follow_grants_and_the_metadata_service() {
         let image = part.as_object_mut().unwrap().remove("image").unwrap();
         let own = format!("{}/{}/poster?", path(645), part["tmdb_id"]);
         assert!(image.as_str().unwrap().starts_with(&own), "{image}");
+    }
+    // Its own pictures, by an address of this server.
+    for role in ["poster", "backdrop"] {
+        let path = answer.as_object_mut().unwrap().remove(role).unwrap();
+        let path = path.as_str().unwrap().to_owned();
+        let own = format!("/v1/pictures/artwork/{role}?");
+        assert!(path.starts_with(&own), "{path}");
+        assert!(!path.contains("own-"), "{path}");
     }
     let part = |tmdb: u64, date: Value, year: Value, released: bool| {
         json!({"title":format!("Film {tmdb}"),"date":date,"year":year,

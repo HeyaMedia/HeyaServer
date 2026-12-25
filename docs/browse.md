@@ -397,6 +397,7 @@ The server returns `404` when the account can see no film of the collection. A f
 | --- | --- |
 | `state` | `ready`, `pending` or `unavailable` |
 | `overview` | Collection description, or `null` |
+| `poster`, `backdrop` | Paths of the collection's own pictures, or `null`. An account whose age limit keeps back one of the films gets none |
 | `total` | Number of films in the collection, including the films in the library |
 | `parts` | Missing films by release date, with undated films last |
 
@@ -721,6 +722,7 @@ For a dashboard, keep its `group` and `library_id`. For Music, use the shelf key
 | `GET /v1/browse?view=home&section=movies&offset=16` | Recently added movies after Home's first 16 |
 | `GET /v1/browse?view=dashboard&group=tv&section=recent&offset=16` | Recently added TV after the dashboard's first 16 |
 | `GET /v1/browse?view=dashboard&group=movies&section=library-UUID&offset=12` | One library's row after its first 12 |
+| `GET /v1/browse?view=dashboard&group=movies&section=collections&sort=title` | All collections by title. `sort` takes `count` (the default), `title`, `added` for the newest title in it, or `year` for its first title. `order` takes `asc` or `desc` |
 | `GET /v1/browse?view=music&section=latest_releases&offset=16` | Latest releases after Music's first 16 |
 | `GET /v1/browse?view=music&section=recently_played&offset=16` | Recently played albums after Music's first 16 |
 | `GET /v1/browse?view=music&section=artists&offset=16` | More of Music's artist shelf after its first 16 |

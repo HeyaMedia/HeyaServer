@@ -644,6 +644,30 @@ async fn an_age_limit_holds_while_playing() {
             .await
     };
 
+    // An entry has the length of all its films or episodes, and a closed one
+    // is not there.
+    sqlx::query(
+        "UPDATE entities SET duration_ms=CASE kind WHEN 'episode' THEN 1300000 ELSE 5400000 END
+         WHERE kind IN ('movie','episode')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let lengths = async || -> Vec<Value> {
+        let answer = viewer
+            .get(&format!("/v1/collections/{collection}/orders"))
+            .await;
+        let items = answer["orders"][0]["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|item| item["duration_ms"].clone())
+            .collect()
+    };
+    assert_eq!(
+        lengths().await,
+        [5_400_000, 5_400_000, 2_600_000, 5_400_000]
+    );
+
     // Without a limit the closed film comes next.
     let first = start(&viewer, young, in_order.clone()).await;
     assert_eq!(first["up_next"]["item"]["id"], json!(grown));
@@ -662,6 +686,7 @@ async fn an_age_limit_holds_while_playing() {
         .into_iter()
         .chain(episodes.iter().copied())
         .collect();
+    assert_eq!(lengths().await, [5_400_000, 5_400_000]);
     let none = |answer: &Value| {
         let answer = answer.to_string();
         for id in &closed {
@@ -1030,7 +1055,10 @@ async fn collection_service() -> String {
             Json(json!({"revision":1,"record":{
                 "id":id,"title":"Set","overview":"A set.","language":"en-US",
                 "detail":{"kind":"collection"},"ids":{},"aliases":[],"genres":[],"ratings":[],
-                "artwork":[],"counts":{},"evidence":{},"policy":1
+                "artwork":[
+                    {"id":"1","source":"tmdb","category":"poster","path":"/own.jpg"},
+                    {"id":"2","source":"tmdb","category":"backdrop","path":"/wide.jpg"}
+                ],"counts":{},"evidence":{},"policy":1
             }})),
         )
     }
@@ -1287,6 +1315,9 @@ async fn an_age_limit_holds_for_provider_titles() {
         (&missing, "Film ", &["3", "4"][..]),
         (&orders, "Order ", &["Grown", "Far", "Gone"][..]),
     ];
+    for role in ["poster", "backdrop"] {
+        assert!(free.get(&missing).await[role].is_string());
+    }
     let mut wrong = Vec::new();
     let check = async |api: &Api<'_>, who: &str, shown: &[&str]| {
         let mut wrong = Vec::new();
@@ -1324,6 +1355,12 @@ async fn an_age_limit_holds_for_provider_titles() {
             )
             .await;
         let who = format!("limit, show_unrated {unrated}");
+        // The pictures of the collection can show the film that is closed.
+        let set = limited.get(&missing).await;
+        assert_eq!(
+            (&set["poster"], &set["backdrop"]),
+            (&Value::Null, &Value::Null)
+        );
         wrong.extend(check(&limited, &who, shown).await);
         // Their posters, against a title that the page does not have.
         for base in [

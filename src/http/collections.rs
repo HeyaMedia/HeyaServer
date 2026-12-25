@@ -26,12 +26,13 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    ApiError, Problem,
+    ApiError, Problem, choose_artwork,
     client::{
         PreviewQuery, Session, hidden, protected, remote_poster, remote_poster_query,
         remote_poster_source,
     },
     openapi::{media_types, request_header, response_header},
+    slot_address,
 };
 use crate::rights::Named;
 
@@ -116,6 +117,10 @@ enum Availability {
 struct Missing {
     state: Availability,
     overview: Option<String>,
+    /// Paths of the collection's own pictures. Null without one, and for an
+    /// account whose age limit keeps back a film of the collection.
+    poster: Option<String>,
+    backdrop: Option<String>,
     /// All films of the collection, including those in the library. Zero while
     /// the state is not `ready`.
     total: usize,
@@ -155,6 +160,9 @@ struct Part {
 /// What the metadata service knows. It is the same for every account.
 struct Collection {
     overview: Option<String>,
+    /// Where the provider keeps the pictures. Clients never see it.
+    poster: Option<String>,
+    backdrop: Option<String>,
     films: Vec<Film>,
 }
 
@@ -292,7 +300,12 @@ async fn missing(
             .await?
             .into_iter();
         answer.parts.retain(|_| back.next() != Some(true));
-        answer.total = answer.total.saturating_sub(all - answer.parts.len());
+        let kept_back = all - answer.parts.len();
+        answer.total = answer.total.saturating_sub(kept_back);
+        if kept_back > 0 {
+            answer.poster = None;
+            answer.backdrop = None;
+        }
     }
     Ok(Json(answer))
 }
@@ -428,7 +441,10 @@ async fn fetch(
             break;
         }
     }
+    let pictures = serde_json::to_value(&edition.record.artwork).unwrap_or_default();
     Ok(Fetched::Ready(Collection {
+        poster: choose_artwork(&pictures, "poster"),
+        backdrop: choose_artwork(&pictures, "backdrop"),
         overview: edition.record.overview,
         films: films_of(links),
     }))
@@ -603,6 +619,8 @@ async fn answer(
     Ok(Missing {
         state,
         overview: collection.and_then(|c| c.overview.clone()),
+        poster: collection.and_then(|c| slot_address("poster", c.poster.as_deref()?)),
+        backdrop: collection.and_then(|c| slot_address("backdrop", c.backdrop.as_deref()?)),
         total: films.len(),
         owned: count,
         watched,
