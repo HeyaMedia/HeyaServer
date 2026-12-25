@@ -220,6 +220,15 @@ pub fn track(path: &Path) -> Option<Entry> {
     if disc.is_some() || name(parent).eq_ignore_ascii_case("bonus disc") {
         parent = parent.parent()?;
     }
+    // A folder that names artist, year and title is an album by itself. What
+    // lies in a folder below it belongs to it, whatever that one is called.
+    let album_folder = |folder: &str| ALBUM.is_match(folder) || SCENE.is_match(folder);
+    if !album_folder(name(parent))
+        && let Some(above) = parent.parent()
+        && album_folder(name(above))
+    {
+        parent = above;
+    }
     let folder = name(parent);
     let artist_dir = name(parent.parent().unwrap_or(Path::new("")));
     let mut creator = artist_dir.split(" (").next()?.to_owned();
@@ -303,6 +312,22 @@ pub fn track(path: &Path) -> Option<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn any_folder_inside_an_album_folder_belongs_to_the_album() {
+        let album = "/m/Daft Punk/Daft Punk - Album - 2001 - Discovery";
+        for inner in ["alternative quality", "Scans and more", "CD2"] {
+            let path = format!("{album}/{inner}/01 - One More Time.flac");
+            let read = track(Path::new(&path)).unwrap();
+            assert_eq!(read.creator.as_deref(), Some("Daft Punk"), "{inner}");
+            assert_eq!(read.album.as_deref(), Some("Discovery"), "{inner}");
+            assert_eq!(read.year, Some(2001), "{inner}");
+        }
+        // An album folder inside another one is its own album.
+        let path = format!("{album}/Daft Punk - Single - 2000 - One More Time/01 - A.flac");
+        let read = track(Path::new(&path)).unwrap();
+        assert_eq!(read.album.as_deref(), Some("One More Time"));
+    }
+
     #[test]
     fn extended_tags_complete_identities_without_changing_the_credit() {
         let first = "11111111-1111-4111-8111-111111111111";

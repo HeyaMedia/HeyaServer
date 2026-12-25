@@ -322,6 +322,7 @@ Heya reads some naming habits that many libraries share.
 - A public download tool writes Deezer numbers in the form of MusicBrainz IDs. Heya reads the number. Title and length must still agree with the record.
 - Release groups end a title with a source mark, such as `WEB` or `CDM`. Heya also tries the title without it, and the songs must prove it.
 - Download managers name a folder `Artist - Album - 2020 - Title`, and release groups use their own form. Heya reads them only when tags do not name the song.
+- A folder below one of those, whatever its name, is part of that album unless it is named as an album itself. In a box set this joins subfolders such as `CD 2 - Live` to the box. An album name in the tags still comes first.
 
 #### Choose the artist when you assign
 
