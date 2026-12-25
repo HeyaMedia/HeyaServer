@@ -55,6 +55,34 @@ enum Refusal {
     Again,
 }
 
+/// Whether every title of a record names another remixer than the file's.
+fn another_remixer<'a>(
+    file: &str,
+    mut titles: impl Iterator<Item = &'a String>,
+    album: &str,
+) -> bool {
+    titles.all(|title| heya_metadata_client::api::versions::other_names(file, title, album))
+}
+
+#[cfg(test)]
+mod remixer_tests {
+    use super::another_remixer;
+
+    #[test]
+    fn a_record_of_another_remixer_is_not_taken() {
+        let refused = |file, titles: &[&str]| {
+            let titles: Vec<String> = titles.iter().map(|title| (*title).into()).collect();
+            another_remixer(file, titles.iter(), "")
+        };
+        assert!(refused("Song (Ian Carey remix)", &["Song (Nebbra remix)"]));
+        assert!(!refused(
+            "Song (Ian Carey remix)",
+            &["Song (Nebbra remix)", "Song (Ian Carey Mix)"]
+        ));
+        assert!(!refused("Song (Ian Carey remix)", &["Song"]));
+    }
+}
+
 fn letters_apart(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -168,7 +196,8 @@ async fn refusal(
     .bind(mbid)
     .fetch_one(pool)
     .await?;
-    if edited || (!again && tag.is_none()) {
+    let new = job.document_key.is_none();
+    if edited || (!again && tag.is_none() && !new) {
         return Ok(None);
     }
     // Nor does a file that an administrator placed.
@@ -177,6 +206,14 @@ async fn refusal(
     };
     if again {
         return Ok(Some(Refusal::Again));
+    }
+    // A new match only: those that songs show already change in one reviewed
+    // run over the library.
+    let named = std::iter::once(&record.title)
+        .chain(record.original_title.iter())
+        .chain(&record.aliases);
+    if new && another_remixer(&song.title, named, &song.album_title) {
+        return Ok(Some(Refusal::Contradicted(mbid.clone())));
     }
     let Some(tag) = tag.filter(|tag| {
         // A merged recording answers the old ID under its new one.

@@ -392,6 +392,97 @@ pub fn same_names(a: &str, b: &str, album: &str) -> bool {
         && !names(b).iter().any(|name| lacks(name, &words_a))
 }
 
+/// Whether both titles name who made or remixed their version, and name
+/// different ones. A name on one side only says nothing, and neither does a
+/// name that is written another way, shortened to its initials or in another
+/// script. A word of the album's title names nobody.
+#[must_use]
+pub fn other_names(a: &str, b: &str, album: &str) -> bool {
+    let album = spelled(album);
+    let named = |text: &str| -> Vec<String> {
+        let held = names(text);
+        spelled_parts(text)
+            .skip(1)
+            .filter(|note| of_a_mix(note))
+            .flatten()
+            .filter(|one| held.contains(one) && !album.contains(one))
+            // A name in another script cannot be compared.
+            .filter(|one| one.chars().all(|c| c.is_ascii() || !c.is_alphabetic()))
+            .filter(|one| one.chars().any(|c| c.is_ascii_alphanumeric()))
+            .collect()
+    };
+    let (ours, theirs) = (named(a), named(b));
+    if ours.is_empty() || theirs.is_empty() {
+        return false;
+    }
+    let (words_a, words_b) = (spelled(a), spelled(b));
+    // "Dream Dance Alliance" and "DDA". Words that name nobody count here, as
+    // the "A" of "A Tribe Called Red".
+    let shortened = |long: &str, short: &[String]| {
+        spelled_parts(long).skip(1).any(|note| {
+            let initials: Vec<char> = note.iter().filter_map(|one| one.chars().next()).collect();
+            short.iter().any(|one| {
+                let one: Vec<char> = one.chars().collect();
+                one.len() > 1 && initials.windows(one.len()).any(|run| run == one)
+            })
+        })
+    };
+    !(ours.iter().any(|one| words_b.contains(one))
+        || theirs.iter().any(|one| words_a.contains(one))
+        || ours.concat() == theirs.concat()
+        || ours
+            .iter()
+            .any(|one| theirs.iter().any(|other| nearly(one, other)))
+        || shortened(a, &theirs)
+        || shortened(b, &ours))
+}
+
+/// Whether a note tells of a mix. One of a concert or a demo names places.
+fn of_a_mix(note: &[String]) -> bool {
+    let words: Vec<Word> = note.iter().filter_map(|one| word(one)).collect();
+    let mixed = words.iter().any(|word| {
+        use Word::{Bootleg, Club, Dub, Edit, Extended, Flip, Mix, Radio, Refix, Rework, Vip};
+        matches!(
+            word,
+            Bootleg | Club | Dub | Edit | Extended | Flip | Mix | Radio | Refix | Rework | Vip
+        )
+    });
+    mixed
+        && !words.iter().any(|word| {
+            matches!(
+                word,
+                Word::Live | Word::Demo | Word::Session | Word::Rehearsal
+            )
+        })
+}
+
+/// One letter apart, or two in a long word, as a slip of the pen is.
+fn nearly(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let short = a.len().min(b.len());
+    let allowed = match short {
+        0..=2 => return false,
+        3..=6 => 1,
+        _ => 2,
+    };
+    if a.len().abs_diff(b.len()) > allowed {
+        return false;
+    }
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let here = (before + usize::from(x != y))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            before = row[j + 1];
+            row[j + 1] = here;
+        }
+    }
+    row[b.len()] <= allowed
+}
+
 /// What the words of two titles say about each other.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Agreement {
@@ -440,8 +531,8 @@ pub fn agreement(ours: &BTreeSet<Word>, theirs: &BTreeSet<Word>) -> Agreement {
 #[cfg(test)]
 mod tests {
     use super::{
-        Agreement, Word, agreement, listed_length, only_edit_differs, only_fit, same_names,
-        spelled, words,
+        Agreement, Word, agreement, listed_length, only_edit_differs, only_fit, other_names,
+        same_names, spelled, words,
     };
 
     fn compare(a: &str, b: &str) -> Agreement {
@@ -494,6 +585,48 @@ mod tests {
             spelled("Center (Color Mix)"),
             spelled("Centre (Colour Mix)")
         );
+    }
+
+    #[test]
+    fn two_different_names_are_a_conflict() {
+        for (a, b) in [
+            (
+                "Night Is Young (Manhattan Clique Remix)",
+                "Night Is Young (Burns vocal remix)",
+            ),
+            (
+                "Fever (Ian Carey Remix)",
+                "Fever (Zac McCrack bootleg radio edit)",
+            ),
+            ("Blame (Champagne Drip remix)", "Blame (Nebbra remix)"),
+            ("Alive (Hardwell Remix)", "Alive (Moore remix)"),
+        ] {
+            assert!(other_names(a, b, ""), "{a} / {b}");
+        }
+        for (a, b) in [
+            ("Song (Extended Mix)", "Song"),
+            ("Song (live at Woodstock 1994)", "Song (live, Winston Farm)"),
+            ("Song (4 track demo)", "Song (demo, 47 Cypress Ave.)"),
+            ("Song (Club 69 Future mix)", "Song (Club 69 Phunk mix)"),
+            ("Song (X Remix)", "Song"),
+            (
+                "Song (Sound of Arrows remix)",
+                "Song (Sounds of Arrow remix)",
+            ),
+            ("Song (VIMALAVONG Remix)", "Song (Vimalavong remix)"),
+            (
+                "Song (Mowgli And Bagheera Remix)",
+                "Song (Mowgli & Bagheera remix)",
+            ),
+            ("Song (Mann & Meer remix)", "Song (Man & Sea remix)"),
+            ("Song (Dream Dance Alliance Remix Edit)", "Song (DDA remix)"),
+            ("Song (A Tribe Called Red remix)", "Song (ATCR Remix)"),
+            ("Song (PvD Club Mix)", "Song (Paul van Dyk club mix)"),
+            ("Song (Marasy Remix)", "Song (まらしぃ Remix)"),
+            ("Song [GIGAP REMIX]", "Song (ギガP REMIX)"),
+        ] {
+            assert!(!other_names(a, b, ""), "{a} / {b}");
+        }
     }
 
     #[test]
