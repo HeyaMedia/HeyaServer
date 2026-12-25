@@ -215,11 +215,11 @@ async fn dashboards_respect_grants_and_history() {
         read(&api, spin.clone(), 200).await["shelves"]["results"],
         json!([])
     );
+    // What nobody has started tells what others have, so it needs the right.
+    let drawn_from = spin["filter"].clone();
     spin["filter"] = json!("unwatched_everyone");
-    assert_eq!(
-        read(&api, spin.clone(), 200).await["shelves"]["results"],
-        json!([])
-    );
+    read(&api, spin.clone(), 403).await;
+    spin["filter"] = drawn_from;
     spin["limit"] = json!(31);
     read(&api, spin, 400).await;
     assert!(

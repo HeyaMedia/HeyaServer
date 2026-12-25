@@ -16,6 +16,7 @@ use super::play_tracks::ffmpeg;
 use super::reading_fixtures::{make_pdf, png};
 use super::support::{Api, Postgres, Service, command_output, eventually};
 
+#[track_caller]
 fn text(value: &Value) -> &str {
     value.as_str().unwrap()
 }
@@ -135,13 +136,23 @@ async fn sessions_file_identity_and_authenticated_media_delivery() {
             .any(|stream| stream["codec_name"] == "h264")
     );
     let file = id(&file["id"]);
-    let artwork = text(&item["poster"]);
-    assert!(artwork.starts_with("/v1/files/") && artwork.contains("/artwork?v="));
-    guest.request(Method::GET, artwork, None, 401).await;
-    bob.request(Method::GET, artwork, None, 404).await;
-    let image = alice.exchange(Method::GET, artwork, None, None, 200).await;
-    assert_eq!(image.headers()[header::CONTENT_TYPE], "image/jpeg");
-    assert_eq!(&image.bytes().await.unwrap()[..], poster);
+    let artwork = text(&item["artwork"]["poster"]);
+    assert!(artwork.starts_with("/v1/items/") && artwork.contains("/artwork/poster?w="));
+    // A sized picture may be kept by the client, unlike the other answers.
+    let fetch = async |api: &Api<'_>| {
+        let request = reqwest::Client::new().get(api.url(artwork));
+        let request = match api.session_token() {
+            "" => request,
+            token => request.bearer_auth(token),
+        };
+        request.send().await.unwrap()
+    };
+    assert_eq!(fetch(&guest).await.status(), 401);
+    assert_eq!(fetch(&bob).await.status(), 404);
+    let image = fetch(&alice).await;
+    assert_eq!(image.status(), 200);
+    assert_eq!(image.headers()[header::CONTENT_TYPE], "image/webp");
+    assert!(!image.bytes().await.unwrap().is_empty());
     alice
         .request(Method::GET, &format!("/v1/files/{file}/artwork"), None, 404)
         .await;
@@ -150,7 +161,7 @@ async fn sessions_file_identity_and_authenticated_media_delivery() {
         .iter()
         .find(|row| row["id"] == item["id"])
         .unwrap();
-    assert_eq!(card["poster"], artwork);
+    assert_eq!(card["artwork"]["poster"], artwork);
     assert_eq!(card["files"][0]["id"], json!(file));
     assert!(card["files"][0].get("path").is_none());
     assert!(!flat.to_string().contains(root));
