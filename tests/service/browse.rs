@@ -615,6 +615,70 @@ async fn explore(count: i32, storage: &str) {
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_picks_of_the_day_follow_the_taste_of_today() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let data = tempfile::tempdir().unwrap();
+    let folder = data.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    let mut service = Service::new(url);
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    service
+        .json(&["library", "add", "Music", "music", folder.to_str().unwrap()])
+        .await;
+    // Ten artists of each time, because a shelf takes one of the first ten.
+    // Each has four albums with a song and one of the time's five genres.
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE made AS
+         SELECT t||' '||a AS artist,t||' genre '||a%5 AS genre
+         FROM unnest(ARRAY['Old','New']) t,generate_series(1,10) a;
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+         SELECT md5(artist)::uuid,l.id,artist,artist,artist,artist,'artist'
+         FROM made,libraries l;
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+         SELECT md5(k.name)::uuid,l.id,k.name,k.name,k.name,k.name,'album',md5(artist)::uuid
+         FROM made,libraries l,generate_series(1,4) n,LATERAL (SELECT artist||' album '||n) k(name);
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+         SELECT md5(k.name||' song')::uuid,l.id,k.name||' song','Song','song','Song','track',
+             md5(k.name)::uuid
+         FROM made,libraries l,generate_series(1,4) n,LATERAL (SELECT artist||' album '||n) k(name);
+         INSERT INTO entities_details(entity_id,key,ordinal,value)
+         SELECT md5(artist)::uuid,'genre',0,genre FROM made",
+    )
+    .execute(&mut *db.acquire().await.unwrap())
+    .await
+    .unwrap();
+    let viewer = service.account("viewer", "Music").await;
+    sqlx::query(
+        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,last_played_at,
+             finished)
+         SELECT a.id,e.id,'ms',CASE WHEN e.entity_key LIKE 'Old%' THEN 50 ELSE 5 END,
+             now()-CASE WHEN e.entity_key LIKE 'Old%' THEN interval '3 years'
+                 ELSE interval '2 days' END,true
+         FROM accounts a,entities e WHERE a.username='viewer' AND e.kind='track'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &viewer).await;
+    let home = page(&api, "").await;
+    let titles: Vec<&str> = rows(&home["home"]["sections"])
+        .iter()
+        .map(|section| text(&section["title"]))
+        .filter(|title| title.starts_with("More "))
+        .collect();
+    assert!(titles.len() >= 2, "{titles:?}");
+    assert!(
+        titles.iter().all(|title| title.contains("New ")),
+        "{titles:?}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
 async fn bounded_music_browse_and_private_catalog() {
     explore(600, "256m").await;
 }
