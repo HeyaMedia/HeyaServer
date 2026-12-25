@@ -19,6 +19,8 @@ mod client;
 
 #[path = "service/command_line.rs"]
 mod command_line;
+#[path = "service/credit_names.rs"]
+mod credit_names;
 #[path = "service/dashboard.rs"]
 mod dashboard;
 

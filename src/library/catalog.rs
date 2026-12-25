@@ -3,6 +3,7 @@
 mod aired;
 mod albums;
 mod artist_join;
+mod credit_names;
 mod joint;
 mod namesakes;
 mod order;
@@ -13,6 +14,7 @@ mod store;
 
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
 pub(crate) use artist_join::run as join_artist_entries;
+pub(crate) use credit_names::{run as tidy_credit_names, tidy as tidy_credits};
 pub(crate) use joint::{Credited, alike, arrange, is_joint, pieces};
 pub(crate) use order::{absolute_only, place_episodes};
 pub(crate) use plan::{artist_key, namesake_key};
@@ -187,6 +189,8 @@ async fn publish(
         let incoming = entries.iter().map(|(id, _)| *id).collect();
         namesakes = namesakes::load(conn, library_id, &names, &incoming, &mut joined).await?;
     }
+    // Read once, when a batch has a credit to split.
+    let mut names = None;
     let mut pending: BTreeMap<Uuid, Option<&Entry>> = entries.iter().copied().collect();
     for (id, entry) in &joined.siblings {
         pending.insert(*id, Some(entry));
@@ -211,7 +215,7 @@ async fn publish(
     batches.extend(rest.chunks(BATCH_SIZE).map(<[_]>::to_vec));
     for batch in batches.iter().filter(|batch| !batch.is_empty()) {
         let known = (&joined.shared, &namesakes);
-        apply_batch(conn, library_id, kind, batch, known, enrich).await?;
+        apply_batch(conn, library_id, kind, batch, known, enrich, &mut names).await?;
     }
     Ok(())
 }
@@ -226,6 +230,7 @@ async fn apply_batch(
         &HashMap<Uuid, namesakes::Namesake>,
     ),
     enrich: Enrich,
+    names: &mut Option<credit_names::Known>,
 ) -> Result<()> {
     let files: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
     let paths: HashMap<_, _> = sqlx::query_as::<_, (Uuid, String, bool, bool)>(
@@ -366,6 +371,7 @@ async fn apply_batch(
             .await?;
         joint::finish(conn, &plan, &ids, &combined).await?;
         namesakes::follow(conn, library_id, &ids, &left).await?;
+        credit_names::tidy(conn, &affected, names).await?;
     }
     project::refresh(conn, library_id, Some(&affected)).await?;
     let mut after = visible(conn, library_id, &affected).await?;

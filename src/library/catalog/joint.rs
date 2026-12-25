@@ -18,7 +18,7 @@ const ALBUM: &str = "joint_album_artist";
 const TRACK: &str = "joint_artist";
 
 /// Text that can stand between two artists. "AC/DC" and "W&W" have no spaces.
-const SEPARATORS: [&str; 11] = [
+pub(super) const SEPARATORS: [&str; 11] = [
     " & ",
     " / ",
     ", ",

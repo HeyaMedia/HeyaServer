@@ -21,7 +21,7 @@ pub(crate) use scan::{
 pub(crate) mod short_songs;
 pub(crate) use catalog::{
     Credited, absolute_only, alike, arrange, artist_key, is_joint, join_artist_entries, pieces,
-    place_episodes, retry_aired,
+    place_episodes, retry_aired, tidy_credit_names, tidy_credits,
 };
 mod joint_split;
 pub(crate) use joint_split::{republish_albums, republish_artist, split_joint_artist};
@@ -202,6 +202,12 @@ pub enum Command {
         /// Allow file symlinks to targets under this additional directory.
         #[arg(long)]
         link_root: Option<PathBuf>,
+    },
+    /// Split the credits that name several people, and give a name its person.
+    CreditNames {
+        /// Write the changes. Without it, only count them.
+        #[arg(long)]
+        apply: bool,
     },
     /// List the paths in a library.
     Paths { name: String },
@@ -421,6 +427,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
     use volume::paths;
 
     match action {
+        Command::CreditNames { apply } => tidy_credit_names(pool, apply).await,
         Command::Add {
             name,
             kind,

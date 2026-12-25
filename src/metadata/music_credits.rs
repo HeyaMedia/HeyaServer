@@ -289,6 +289,8 @@ async fn save(
             save_works(&mut tx, entity, recording).await?;
         }
     }
+    // A name from a tag may now stand beside its person.
+    crate::library::tidy_credits(&mut tx, &entities, &mut None).await?;
     tx.commit().await?;
     Ok(())
 }
