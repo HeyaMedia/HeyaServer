@@ -13,6 +13,18 @@ use crate::{library::parse::Entry, metadata::name_key};
 /// By a lowercased name: the key and the name of the artist it stands for.
 pub(super) type Spellings = HashMap<String, (String, String)>;
 
+/// The artists whose name is equal after the fold. An index holds the folded
+/// name, so this expression and that of the migration are one.
+const SAME_KEY: &str = "SELECT e.entity_key,e.title,m.provider_entity_key::text,
+             (SELECT lower(d.value) FROM entities_details d
+                 WHERE d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal=0),
+             (SELECT count(*) FROM entities a JOIN entities t ON t.parent_id=a.id
+                 WHERE a.parent_id=e.id AND t.available)
+         FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id
+         WHERE e.library_id=$1 AND e.kind='artist' AND e.available
+           AND octet_length(e.title)<=2000
+           AND regexp_replace(lower(normalize(e.title,NFKC)),'[^[:alnum:]]','','g')=ANY($2)";
+
 struct Existing {
     key: String,
     title: String,
@@ -72,20 +84,11 @@ pub(super) async fn load(
     }
     let folds: Vec<&str> = new.iter().map(|(_, _, fold)| fold.as_str()).collect();
     type Row = (String, String, Option<String>, Option<String>, i64);
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT e.entity_key,e.title,m.provider_entity_key::text,
-             (SELECT lower(d.value) FROM entities_details d
-                 WHERE d.entity_id=e.id AND d.key='musicbrainz' AND d.ordinal=0),
-             (SELECT count(*) FROM entities a JOIN entities t ON t.parent_id=a.id
-                 WHERE a.parent_id=e.id AND t.available)
-         FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id
-         WHERE e.library_id=$1 AND e.kind='artist' AND e.available
-           AND regexp_replace(lower(normalize(e.title,NFKC)),'[^[:alnum:]]','','g')=ANY($2)",
-    )
-    .bind(library_id)
-    .bind(&folds)
-    .fetch_all(&mut *conn)
-    .await?;
+    let rows: Vec<Row> = sqlx::query_as(SAME_KEY)
+        .bind(library_id)
+        .bind(&folds)
+        .fetch_all(&mut *conn)
+        .await?;
     let mut existing = HashMap::<String, Vec<Existing>>::new();
     for (key, title, record, mbid, songs) in rows {
         existing
@@ -126,4 +129,95 @@ pub(super) async fn load(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn an_index_finds_artists_by_their_folded_name() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("spellings_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let library = Uuid::now_v7();
+        sqlx::query("INSERT INTO libraries (id,name,kind) VALUES($1,'Names','music')")
+            .bind(library)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO entities (library_id,entity_key,kind,title,sort_title,display_title)
+             SELECT $1,'artist '||n,'artist','Some-Band '||n,'band '||n,'Some-Band '||n
+             FROM generate_series(1,5000) n",
+        )
+        .bind(library)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("ANALYZE entities").execute(&mut *conn).await?;
+        let asked = [name_key("some band 7")];
+        let plan: Vec<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {SAME_KEY}")))
+                .bind(library)
+                .bind(&asked[..])
+                .fetch_all(&mut *conn)
+                .await?;
+        let plan = plan.join("\n");
+        assert!(plan.contains("entities_artist_name_key"), "{plan}");
+        let found: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT title FROM ({SAME_KEY}) same"
+        )))
+        .bind(library)
+        .bind(&asked[..])
+        .fetch_all(&mut *conn)
+        .await?;
+        assert_eq!(found, [("Some-Band 7".to_owned(),)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_very_long_name_is_saved_and_not_compared() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("long_name_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let library = Uuid::now_v7();
+        sqlx::query("INSERT INTO libraries (id,name,kind) VALUES($1,'Names','music')")
+            .bind(library)
+            .execute(&mut *conn)
+            .await?;
+        // 5,120 signs that PostgreSQL cannot compress away.
+        let long: String = (0..80_u32)
+            .map(|n| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(n.to_le_bytes())))
+            .collect();
+        let insert =
+            "INSERT INTO entities (library_id,entity_key,kind,title,sort_title,display_title)
+             VALUES ($1,$2,'artist',$3,$2,$2)";
+        sqlx::query(insert)
+            .bind(library)
+            .bind("scanned")
+            .bind(super::super::plan::bounded(&long))
+            .execute(&mut *conn)
+            .await?;
+        // A name saved another way, longer than the fold compares.
+        let other: String = long.chars().rev().take(2_400).collect();
+        sqlx::query(insert)
+            .bind(library)
+            .bind("other")
+            .bind(&other)
+            .execute(&mut *conn)
+            .await?;
+        let asked = [name_key(&other)];
+        let found: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT title FROM ({SAME_KEY}) same"
+        )))
+        .bind(library)
+        .bind(&asked[..])
+        .fetch_all(&mut *conn)
+        .await?;
+        assert_eq!(found, []);
+        Ok(())
+    }
 }

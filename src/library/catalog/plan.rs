@@ -115,6 +115,14 @@ pub(super) fn sort_title(title: &str) -> String {
     lower
 }
 
+/// A title no longer than the indexes on it can hold. One of their entries
+/// takes about 2,700 bytes, so a longer name, from a broken tag, would fail
+/// every insert of its scan.
+pub(super) fn bounded(title: &str) -> &str {
+    let title = title.trim();
+    title[..title.floor_char_boundary(2_000)].trim_end()
+}
+
 fn key(kind: Layout, parent: Option<&str>, fields: &[&str]) -> String {
     let mut digest = Sha256::new();
     for value in [kind.kind(), parent.unwrap_or_default()]
@@ -382,7 +390,7 @@ impl Item {
         Self {
             layout,
             parent,
-            title: title.trim().to_owned(),
+            title: bounded(title).to_owned(),
             year: None,
             context: String::new(),
             authors: Vec::new(),

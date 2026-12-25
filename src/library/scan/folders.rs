@@ -552,29 +552,65 @@ async fn look(volume: &Volume, path: &str) -> Result<Option<volume::Stat>> {
     Ok(found)
 }
 
-/// Whether a candidate, a file whose exact name no listing had, is gone. A
-/// share that does not tell capitals apart answers its name with the other
-/// file of a pair such as "In The Room" and "in the Room". So it is gone too if
-/// what answers is not the version saved of it, and is the version saved of a
-/// file whose path differs only in capitals. A file that merely changed, and
-/// one of a pair that only cannot be opened, are not.
-async fn gone(conn: &mut PgConnection, volume: &Volume, id: Uuid, path: &str) -> Result<bool> {
-    let Some(stat) = look(volume, path).await? else {
-        return Ok(true);
-    };
-    let twins: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT f.content_stamp,t.path,t.content_stamp FROM library_files f
-         JOIN library_files t ON t.library_path_id=f.library_path_id AND t.id<>f.id
-             AND lower(t.path)=lower(f.path)
-         WHERE f.id=$1",
-    )
-    .bind(id)
-    .fetch_all(conn)
-    .await?;
-    Ok(twins.iter().any(|(own, twin, saved)| {
-        volume.stamp(Path::new(path), &stat) != *own
-            && volume.stamp(Path::new(twin), &stat) == *saved
-    }))
+/// Which of these candidates, files whose exact name no listing had, are gone:
+/// those, and those that are still there, each in the order given. `stopped`
+/// ends the looking.
+///
+/// A share that does not tell capitals apart answers the name of a candidate
+/// with the other file of a pair such as "In The Room" and "in the Room". So it
+/// is gone too if what answers is not the version saved of it, and is the
+/// version saved of a file whose path differs only in capitals. A file that
+/// merely changed, and one of a pair that only cannot be opened, are not.
+async fn gone(
+    conn: &mut PgConnection,
+    volume: &Volume,
+    candidates: Vec<(Uuid, String)>,
+    stopped: impl Fn() -> bool,
+) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+    let mut looked = Vec::with_capacity(candidates.len());
+    for (id, path) in candidates {
+        ensure!(!stopped(), "library scan cancelled");
+        let stat = look(volume, &path).await?;
+        looked.push((id, path, stat));
+    }
+    // One search for all that answered: it reads every path of the root once.
+    let answered: Vec<Uuid> = looked
+        .iter()
+        .filter(|(_, _, stat)| stat.is_some())
+        .map(|(id, _, _)| *id)
+        .collect();
+    let mut twins = HashMap::<Uuid, Vec<(String, String, String)>>::new();
+    if !answered.is_empty() {
+        let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+            "SELECT f.id,f.content_stamp,t.path,t.content_stamp FROM library_files f
+             JOIN library_files t ON t.library_path_id=f.library_path_id AND t.id<>f.id
+                 AND lower(t.path)=lower(f.path)
+             WHERE f.id=ANY($1)",
+        )
+        .bind(&answered)
+        .fetch_all(conn)
+        .await?;
+        for (id, own, twin, saved) in rows {
+            twins.entry(id).or_default().push((own, twin, saved));
+        }
+    }
+    let (mut gone, mut found) = (Vec::new(), Vec::new());
+    for (id, path, stat) in looked {
+        let other = stat.is_none_or(|stat| {
+            twins.get(&id).is_some_and(|twins| {
+                twins.iter().any(|(own, twin, saved)| {
+                    volume.stamp(Path::new(&path), &stat) != *own
+                        && volume.stamp(Path::new(twin), &stat) == *saved
+                })
+            })
+        });
+        if other {
+            gone.push(id);
+        } else {
+            found.push(id);
+        }
+    }
+    Ok((gone, found))
 }
 
 // What a test does to the storage right after the next look at it.
@@ -656,13 +692,7 @@ async fn mark_absent(
         same_root(conn, root.id, volume).await?;
     }
     // Ask the storage once more about each.
-    let mut gone = Vec::new();
-    for (id, path) in rows {
-        ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
-        if self::gone(conn, volume, id, &path).await? {
-            gone.push(id);
-        }
-    }
+    let (gone, _) = self::gone(conn, volume, rows, || run.cancelled.is_cancelled()).await?;
     if gone.is_empty() {
         return Ok(());
     }
@@ -899,14 +929,7 @@ pub(crate) async fn confirm(
         let looked = async {
             let volume = Volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
             same_root(&mut *conn, root.id, &volume).await?;
-            let (mut gone, mut found) = (Vec::new(), Vec::new());
-            for (id, path) in rows {
-                if self::gone(&mut *conn, &volume, id, &path).await? {
-                    gone.push(id);
-                } else {
-                    found.push(id);
-                }
-            }
+            let (gone, found) = self::gone(&mut *conn, &volume, rows, || false).await?;
             // After the looks above, and before the library is locked.
             let identity = root_identity(&volume).await?;
             anyhow::Ok((gone, found, identity))
@@ -1137,7 +1160,7 @@ mod tests {
             ("Band/01 - Loud in the Room.flac", 22),
             ("Band/02 - Changed.flac", 31),
         ])));
-        let mut gone = Vec::new();
+        let mut asked = Vec::new();
         for (path, saved) in [
             ("Band/01 - Loud In The Room.flac", "4"),
             ("Band/01 - Loud in the Room.flac", "22"),
@@ -1157,13 +1180,13 @@ mod tests {
             .bind(saved)
             .execute(&mut *conn)
             .await?;
-            gone.push((id, path));
+            asked.push((id, path.to_owned()));
         }
-        let mut answers = Vec::new();
-        for (id, path) in gone {
-            answers.push(super::gone(&mut conn, &volume, id, path).await?);
-        }
-        assert_eq!(answers, [true, false, false, true]);
+        let ids: Vec<Uuid> = asked.iter().map(|(id, _)| *id).collect();
+        // All at once: each is judged against its own pair only.
+        let (gone, found) = super::gone(&mut conn, &volume, asked, || false).await?;
+        assert_eq!(gone, [ids[0], ids[3]]);
+        assert_eq!(found, [ids[1], ids[2]]);
         Ok(())
     }
 
