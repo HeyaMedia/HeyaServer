@@ -228,7 +228,9 @@ pub(super) async fn more_from_label(
 /// album belongs to a label that one of its files names.
 async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Result<Option<Pick>> {
     let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
-        // Only the labels the account played, not the label of every album.
+        // Only the labels the account played, not the label of every album. The
+        // tags are read from the index `library_files_labels`, whose three
+        // conditions the query repeats.
         "WITH played AS MATERIALIZED (
             SELECT track.parent_id AS id,sum(p.play_count) AS n FROM entity_progress p
             JOIN entities track ON track.id=p.entity_id AND track.kind='track'
@@ -242,6 +244,7 @@ async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Resu
                 JOIN entity_files s ON s.entity_id=t.id
                 JOIN library_files_details d ON d.file_id=s.file_id AND d.ordinal=0
                     AND d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
+                    AND octet_length(d.value)<=1000
                 WHERE t.parent_id=album.id AND t.kind='track' AND t.available
                 ORDER BY d.key,t.id LIMIT 1
             ) tag
@@ -249,7 +252,8 @@ async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Resu
             GROUP BY tag.label ORDER BY n DESC,tag.label LIMIT 40
          ), sized AS MATERIALIZED (
             -- Whether a label has enough albums shows in its first files. The
-            -- albums themselves are read for the one that is picked.
+            -- albums themselves are read for the one that is picked. The labels
+            -- come in order, so the test ends with the tenth that passes.
             SELECT wanted.n,wanted.label FROM wanted
             WHERE (SELECT count(DISTINCT head.album) FROM (
                 SELECT t.parent_id AS album FROM library_files_details d
@@ -259,8 +263,9 @@ async fn label(pool: &PgPool, user: Uuid, libs: &[Uuid], day: u64) -> sqlx::Resu
                 WHERE d.key IN ('probe_music_tag_label','probe_music_tag_publisher')
                     AND d.ordinal=0 AND octet_length(d.value)<=1000
                     AND lower(btrim(d.value))=wanted.label LIMIT 1000) head)>=$4
+            LIMIT 10
          ), picked AS MATERIALIZED (
-            SELECT label FROM (SELECT * FROM sized ORDER BY n DESC,label LIMIT 10) top
+            SELECT label FROM sized
             ORDER BY hashtextextended(label,$3) LIMIT 1
          ) SELECT min(own.name),(array_agg(own.id ORDER BY own.year DESC NULLS LAST,own.id))[1:$5]
          FROM (
