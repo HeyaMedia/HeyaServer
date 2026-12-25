@@ -18,6 +18,7 @@ mod saved;
 mod search;
 mod smart;
 mod sound;
+mod start;
 mod stats;
 use super::*;
 use crate::http::bulk;
@@ -68,6 +69,16 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .summary("Summarize what the current account played")
                     .response::<200, Json<stats::Stats>>()
                     .response::<400, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/search/start",
+            get_with(start::read, |op| {
+                protected(op)
+                    .id("searchStart")
+                    .tag("Library")
+                    .summary("Read what the empty search page shows")
+                    .response::<200, Json<start::Start>>()
             }),
         )
         .api_route(

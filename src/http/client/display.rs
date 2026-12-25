@@ -59,6 +59,11 @@ pub(super) struct Display {
 }
 
 impl Display {
+    /// The address of the picture of a role.
+    pub(super) fn picture(&self, role: &str) -> Option<&String> {
+        self.artwork.get(role)
+    }
+
     /// The addresses of its pictures, by role.
     pub(super) fn into_artwork(self) -> BTreeMap<String, String> {
         self.artwork

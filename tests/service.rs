@@ -89,6 +89,8 @@ mod scheduler;
 mod scrobbling;
 #[path = "service/search.rs"]
 mod search;
+#[path = "service/search_start.rs"]
+mod search_start;
 #[cfg(target_os = "macos")]
 #[path = "service/share.rs"]
 mod share;
