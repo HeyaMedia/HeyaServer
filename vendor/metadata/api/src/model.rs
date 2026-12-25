@@ -400,6 +400,9 @@ pub struct Medium {
 }
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Release {
+    /// What the release is: album, single or EP, as its store or its group says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_type: Option<String>,
     pub barcode: Option<String>,
     pub country: Option<String>,
     pub script: Option<String>,

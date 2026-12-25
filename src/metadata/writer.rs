@@ -310,6 +310,16 @@ pub(super) async fn apply(
             .execute(&mut **tx)
             .await?;
         }
+        // A kind set by hand or taken from a release group stays.
+        Detail::Release(release) => {
+            sqlx::query(
+                "UPDATE music_albums SET release_type=coalesce(release_type,$2) WHERE id=$1",
+            )
+            .bind(id)
+            .bind(&release.primary_type)
+            .execute(&mut **tx)
+            .await?;
+        }
         // Compared with the length of the song's file.
         Detail::Recording(song) => {
             values.extend(
