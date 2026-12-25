@@ -299,6 +299,20 @@ pub(super) fn sole(credits: &[Credit]) -> Option<(Uuid, &Credit)> {
     found
 }
 
+/// The main artist of this name among several, as on a release of two artists.
+fn namesake<'a>(credits: &'a [Credit], name: &str) -> Option<(Uuid, &'a Credit)> {
+    let name = fold(name);
+    let mut found: Option<(Uuid, &Credit)> = None;
+    for credit in credits.iter().filter(|c| !c.featured && c.name == name) {
+        let record = credit.record?;
+        if found.is_some_and(|(other, _)| other != record) {
+            return None;
+        }
+        found = Some((record, credit));
+    }
+    found
+}
+
 /// The two records name one person.
 fn share(a: &Profile, b: &Profile) -> bool {
     a.record == b.record || a.ids.iter().any(|(key, id)| b.ids.get(key) == Some(id))
@@ -938,7 +952,7 @@ fn others<'a>(
             {
                 return None;
             }
-            let (record, credit) = sole(credits)?;
+            let (record, credit) = sole(credits).or_else(|| namesake(credits, &album.name))?;
             Some((album, record, credit.name.clone(), credit.mbid))
         })
         .collect()
@@ -1366,6 +1380,27 @@ mod tests {
             &[song("Arcade", 337), song("Me and You", 200)],
             (None, None)
         ));
+    }
+
+    #[test]
+    fn a_release_of_several_artists_names_the_one_of_this_name() {
+        let credit = |name: &str, record: u128, featured: bool| Credit {
+            name: name.into(),
+            mbid: Some(Uuid::from_u128(record)),
+            record: Some(Uuid::from_u128(record)),
+            featured,
+        };
+        let pair = [credit("anyma", 1, false), credit("lisa", 2, false)];
+        assert!(sole(&pair).is_none());
+        assert_eq!(
+            namesake(&pair, "LiSA").map(|found| found.0),
+            Some(Uuid::from_u128(2))
+        );
+        assert!(namesake(&pair, "other").is_none());
+        // Two of that name, or only a guest of it.
+        let two = [credit("lisa", 1, false), credit("lisa", 2, false)];
+        assert!(namesake(&two, "lisa").is_none());
+        assert!(namesake(&[credit("lisa", 1, true)], "lisa").is_none());
     }
 
     #[test]
