@@ -14,7 +14,7 @@ use super::{
 async fn private_radio_and_podcasts() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
-    let mut service = Service::new(url);
+    let service = Service::new(url);
     service.cli(&["migrate"]).await;
     let alice = service.create_account("alice", false).await;
     let bob = service.create_account("bob", false).await;

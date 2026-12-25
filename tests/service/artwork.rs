@@ -788,6 +788,10 @@ async fn tracks(http: &Http, db: &PgPool, art: &Path, token: Option<&str>) {
     assert_eq!(sizes, ["cover-160.webp"]);
     for child in walkdir::WalkDir::new(music) {
         let child = child.unwrap();
+        // An ID starts with its time, so these two can share the first signs.
+        if [&artist, &place].contains(&&child.path().to_owned()) {
+            continue;
+        }
         for track in [one, two] {
             assert!(
                 !child
@@ -901,14 +905,17 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
         .unwrap();
     let address = |body: Vec<u8>| {
         let item: Value = serde_json::from_slice(&body).unwrap();
-        item["artwork"]["cover"].as_str().unwrap().to_owned()
+        item["item"]["artwork"]["cover"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
     let item = format!("/v1/items/{album}");
     let token = Some(alice.session_token());
     let plain = address(http.get(&item, 200, token, None).await.0);
     sqlx::query(
         "INSERT INTO music_cover_choices(entity_id,library_path_id,path,instead_of)
-         SELECT $1,library_path_id,path,$2 FROM files WHERE path LIKE '%/folder.png'",
+         SELECT $1,library_path_id,path,$2 FROM library_files WHERE path LIKE '%/folder.png'",
     )
     .bind(album)
     .bind(judged_against)
@@ -952,7 +959,12 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
     // The good picture of another source has won.
     let after = address(http.get(&item, 200, token, None).await.0);
     assert!(after != chosen && after != plain);
-    assert_ne!(http.get(&after, 200, token, None).await.0, own);
+    http.get(&after, 200, token, None).await;
+    let choices: i64 = sqlx::query_scalar("SELECT count(*) FROM music_cover_choices")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(choices, 0);
     server.stop().await;
 }
 

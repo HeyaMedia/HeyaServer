@@ -37,7 +37,11 @@ async fn app_skip_times_are_those_of_the_version_that_plays() {
     let film = folder.path().join("Clip (2000)");
     fs::create_dir(&film).unwrap();
     for name in ["first", "second"] {
-        video(&film.join(format!("Clip (2000) - {name}.mp4")), "320x240").await;
+        video(
+            &film.join(format!("Clip (2000) {{edition-{name}}}.mp4")),
+            "320x240",
+        )
+        .await;
     }
     let root = folder.path().to_str().unwrap();
     service
@@ -60,8 +64,8 @@ async fn app_skip_times_are_those_of_the_version_that_plays() {
     service.cli(&["library", "scan", "films"]).await;
     for (file, start) in [(lower, 1_000_i64), (higher, 3_000)] {
         sqlx::query(
-            "INSERT INTO file_segments(file_id,kind,title,start_ms,end_ms)
-             VALUES($1,'intro','Intro',$2,$2+1000)",
+            "INSERT INTO file_segments(file_id,kind,title,start_ms,end_ms,detection_signature)
+             VALUES($1,'intro','Intro',$2,$2+1000,'test')",
         )
         .bind(file)
         .bind(start)
@@ -69,11 +73,10 @@ async fn app_skip_times_are_those_of_the_version_that_plays() {
         .await
         .unwrap();
     }
-    let turned_on = sqlx::query("UPDATE config SET value='true' WHERE key='jellyfin_api'")
+    sqlx::query("INSERT INTO config(key,value) VALUES ('jellyfin_api','true')")
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(turned_on.rows_affected(), 1);
     let account = service.account("viewer", "films").await;
     let server = service.start("serve").await;
     let http = reqwest::Client::new();

@@ -120,6 +120,8 @@ async fn a_video_is_prepared_once_and_only_its_own_fault_is_kept() {
     attempt(&workers, &admin, &db, &queue, "discarded").await;
     assert_eq!(noted(&db).await, Vec::<String>::new());
     fs::rename(&away, &film).unwrap();
+    // The moves gave the file a new change time, so it counts as another one.
+    service.cli(&["library", "scan", "films"]).await;
 
     // Data that cannot be decoded is the file's own fault.
     broken_tools(tools.path(), "Invalid data found when processing input");

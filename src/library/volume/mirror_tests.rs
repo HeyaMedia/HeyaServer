@@ -219,7 +219,10 @@ fn only_the_scanned_folder_is_proven() {
 
     let empty = tempfile::tempdir().unwrap();
     let reason = prove(empty.path(), &rows).unwrap_err();
-    assert!(reason.starts_with("Only 0 of 4"), "{reason}");
+    assert!(
+        reason.starts_with("Of 4 saved files 0 are there"),
+        "{reason}"
+    );
     assert!(prove(&empty.path().join("gone"), &rows).is_err());
 
     // Some files replaced or retagged leave the folder the same one.

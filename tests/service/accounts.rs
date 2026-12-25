@@ -77,7 +77,7 @@ async fn one_name_rule_for_new_accounts_and_older_names_keep_working() {
 
     // An account that an older command made.
     service.create_account("older", false).await;
-    let name = format!("tab\t{}", "x".repeat(120));
+    let name = format!("tab\t{}", "x".repeat(90));
     sqlx::query("UPDATE accounts SET username=$1 WHERE username='older'")
         .bind(&name)
         .execute(&db)

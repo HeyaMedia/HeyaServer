@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 pub(crate) use crate::smb::Purpose;
 pub(crate) use local::{Local, Walked};
-pub(crate) use mirror::{Proof, last_proof};
+pub(crate) use mirror::last_proof;
 pub(crate) use mount::{portable_key, portable_stamp};
 
 /// Where a library keeps its files.

@@ -721,7 +721,8 @@ async fn step(
                     result
                 }
             };
-            stats.selected += 1;
+            // A file that is tried again is still one file.
+            stats.selected += usize::from(candidate.attempts == 0);
             results.push(result);
         }
     }
