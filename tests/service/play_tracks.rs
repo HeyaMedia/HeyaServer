@@ -226,26 +226,43 @@ fn string(value: &Value) -> &str {
 }
 
 async fn segment(guest: &Api<'_>, playback: &Value) -> Vec<Value> {
-    let path = string(&playback["url"]);
-    let playlist = String::from_utf8(guest.media(path).await).unwrap();
+    let next = |from: &str, line: &str| {
+        let url = Url::parse("http://127.0.0.1")
+            .unwrap()
+            .join(from)
+            .unwrap()
+            .join(line)
+            .unwrap();
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        url.query().map_or_else(
+            || url.path().to_owned(),
+            |query| format!("{}?{query}", url.path()),
+        )
+    };
+    let read = async |path: &str| String::from_utf8(guest.media(path).await).unwrap();
+    let mut path = string(&playback["url"]).to_owned();
+    let mut playlist = read(&path).await;
+    // Copied video has a playlist before the one of its segments.
+    if let Some(line) = playlist.lines().find(|line| line.starts_with("index.m3u8")) {
+        path = next(&path, line);
+        playlist = read(&path).await;
+    }
+    let mut data = Vec::new();
+    // Segments in MP4 need the part that describes them.
+    if let Some(init) = playlist
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\"")?.strip_suffix('"'))
+    {
+        data = guest.media(&next(&path, init)).await;
+    }
     let line = playlist
         .lines()
         .find(|line| line.starts_with("segments/"))
         .unwrap();
-    let url = Url::parse("http://127.0.0.1")
-        .unwrap()
-        .join(path)
-        .unwrap()
-        .join(line)
-        .unwrap();
-    assert_eq!(url.host_str(), Some("127.0.0.1"));
-    let segment = url.query().map_or_else(
-        || url.path().to_owned(),
-        |query| format!("{}?{query}", url.path()),
-    );
+    data.extend(guest.media(&next(&path, line)).await);
     let scratch = tempfile::tempdir().unwrap();
     let file = scratch.path().join("segment.ts");
-    fs::write(&file, guest.media(&segment).await).unwrap();
+    fs::write(&file, data).unwrap();
     let mut probe = Command::new("ffprobe");
     probe
         .args(["-v", "error", "-show_streams", "-of", "json", "-i"])
@@ -331,16 +348,25 @@ async fn playback_track_preferences_and_delivery() {
     ] {
         api.request(Method::PUT, &rule, Some(&change), status).await;
     }
-    api.request(
-        Method::PUT,
-        &format!("/v1/languages/rules/{}", string(multi)),
-        Some(&json!({"audio":"eng"})),
-        404,
-    )
-    .await;
+    // A film has its own rule, which comes before the one of its library.
+    let film = format!("/v1/languages/rules/{}", string(multi));
+    let danish = json!({"audio":"dan"});
+    api.request(Method::PUT, &film, Some(&danish), 204).await;
+    let own = start(&api, multi, native.clone(), json!({})).await;
+    assert_eq!(selected(&own, "audio_tracks").unwrap()["language"], "dan");
+    api.request(Method::PUT, &film, Some(&json!({})), 204).await;
+    // Neither an unknown ID nor a film that the account cannot see takes one.
+    let unknown = format!("/v1/languages/rules/{}", uuid::Uuid::new_v4());
+    api.request(Method::PUT, &unknown, Some(&danish), 404).await;
+    let stranger = service.create_account("tracks-stranger", false).await;
+    let stranger = Api::login(&service, &server, &stranger).await;
+    stranger
+        .request(Method::PUT, &film, Some(&danish), 404)
+        .await;
     assert_eq!(
         api.get("/v1/languages/rules").await,
-        json!([{"id":library,"kind":"library","title":"track-fixture","audio":"eng","subtitles":"dan"}])
+        json!([{"id":library,"kind":"library","title":"track-fixture","audio":"eng","subtitles":"dan",
+            "subtitles_foreign_only":null,"commentary":null}])
     );
     let own = start(&api, multi, native.clone(), json!({})).await;
     assert_eq!(selected(&own, "audio_tracks").unwrap()["language"], "eng");
@@ -434,7 +460,8 @@ async fn playback_track_preferences_and_delivery() {
         &api,
         multi,
         web.clone(),
-        json!({"subtitle_track":eng["id"]}),
+        // The film remembers the track of the start before, so this one asks.
+        json!({"audio_track":audio["id"],"subtitle_track":eng["id"]}),
     )
     .await["playback"]
         .take();
