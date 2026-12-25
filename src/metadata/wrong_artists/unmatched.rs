@@ -228,6 +228,10 @@ pub(super) async fn pass(
                         .insert(artist.artist, Instant::now() + super::PAUSE);
                     continue;
                 };
+                if !proven {
+                    tracing::info!(artist=%artist.name, record=%known,
+                        "no album bears out the MusicBrainz artist of this name");
+                }
                 proven.then_some(known)
             }
         };
