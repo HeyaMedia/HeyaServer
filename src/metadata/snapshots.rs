@@ -544,13 +544,14 @@ pub(super) async fn refresh_one(
 }
 
 /// What a batch read gave of a record, where that can stand for the record. A
-/// release that is only a name from a list is read by itself, which asks its
-/// shop. Other kinds are not: songs and people are mostly such names, and a
-/// shop request for each would gain nothing that was not saved before.
+/// release or artist that is only a name from a list is read by itself, which
+/// asks its shop: it has a page here. Other kinds are not: songs and people are
+/// mostly such names, and a shop request for each would gain nothing that was
+/// not saved before.
 fn batched(cache: &hierarchy::EditionCache, id: Uuid) -> Option<&CatalogBundle> {
     cache.batch.get(&id).filter(|item| {
         let record = &item.edition.record;
-        !(record.listed && matches!(record.detail, Detail::Release(_)))
+        !(record.listed && matches!(record.detail, Detail::Release(_) | Detail::Artist(_)))
     })
 }
 
