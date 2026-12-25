@@ -2,7 +2,9 @@
 //! A song with neither can get lyrics from online. A source that is gone,
 //! changed or not text gives way to the next one; storage that does not answer
 //! does not.
+mod dictionary;
 mod online;
+mod romaji;
 mod sheet;
 mod sources;
 mod timed;
@@ -88,6 +90,20 @@ pub(super) struct LyricLine {
     pub(super) singer: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) background: Option<Background>,
+    /// The line in Latin letters, when it was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) romanized: Option<Romanized>,
+}
+
+/// A line in Latin letters.
+#[derive(Serialize, JsonSchema, Debug, PartialEq)]
+#[schemars(rename = "LyricRomanized")]
+pub(super) struct Romanized {
+    pub(super) text: String,
+    /// One for each word of the line, with the same time. The text can be empty
+    /// when the word before it has the reading of both.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) words: Vec<LyricWord>,
 }
 
 #[derive(Serialize, JsonSchema, Debug, PartialEq)]
@@ -106,6 +122,8 @@ pub(super) struct LyricWord {
 pub(super) struct Background {
     pub(super) text: String,
     pub(super) words: Vec<LyricWord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) romanized: Option<Romanized>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -133,7 +151,8 @@ pub(super) async fn lines(
     account: Uuid,
     id: Uuid,
 ) -> Result<(&'static str, Vec<LyricLine>), ApiError> {
-    let sheet = sheet::find(pool, account, id, false).await?;
+    let mut sheet = sheet::find(pool, account, id, false).await?;
+    sheet::forget_romanized(&mut sheet.lines);
     Ok(match sheet.timing {
         sources::Timing::Instrumental => (
             sheet.origin,

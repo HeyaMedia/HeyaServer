@@ -108,6 +108,7 @@ An administrator chooses the services, their order and whether rule 2 applies at
 
 Read the lyrics at `GET /v1/items/{id}/lyrics/sheet`. Add `?others=true` to ask the services even if the song has its own lyrics.
 Change the choice at `PUT /v1/items/{id}/lyrics/choice` with `show`, `hide`, `shift_ms` or `reset`.
+Add `?romanize=true` to either route for Japanese lines in Latin letters.
 Show the `credit` with its links below the last line. The licence of Unison requires it.
 Show the text as plain text, never as markup.
 
@@ -122,6 +123,21 @@ Its `lyrics-source` header is `sidecar`, `embedded`, `catalog`, `unison`, `lrcli
 | 503 `lyrics_unavailable` | A service did not answer, and nothing else is there. |
 
 Lyrics that were found are checked again after 30 days.
+
+### Japanese lyrics in Latin letters
+
+`language` on the sheet is `ja` when the lyrics have kana, and `ko` when they have Korean letters.
+With `?romanize=true`, Japanese lines and the voices behind them have `romanized`:
+
+| Field | Content |
+| --- | --- |
+| `text` | The line in Latin letters, such as `ugokenaku natte` |
+| `words` | One entry for each entry in `words` of the line, with the same times. An entry can be empty when the one before it has the reading of both. |
+
+If the lyrics bring their own spelling, that one is used. Otherwise the server makes it with a dictionary. Nothing is sent to a service.
+The first use downloads the dictionary (11 MB) from GitHub into `models/lyrics` in the data directory. Until it is there, `pending` is `true` and `romanized` is missing.
+If the download fails, the server tries again after ten minutes.
+Readings in songs are often special, so some words are wrong.
 `has_lyrics` is also `true` for a track that the server can still look up.
 
 `artwork` maps each role of an item, such as `poster` or `backdrop`, to a sized address on your Heya server.

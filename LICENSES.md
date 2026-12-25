@@ -15,5 +15,9 @@ Heya Server has the [MIT license](LICENSE). This file lists what the images add 
 jellyfin-ffmpeg runs as a separate program. Its source for this version is at the
 [v8.1.3-2 tag](https://github.com/jellyfin/jellyfin-ffmpeg/tree/v8.1.3-2).
 
+For Japanese lyrics in Latin letters, the server downloads the dictionary mecab-ipadic 2.7.0 in the form of [Lindera](https://github.com/lindera/lindera) 7.4.3.
+It is not in the images. The Nara Institute of Science and Technology holds its copyright and gives it without any warranty.
+Its [license and notice](https://github.com/lindera/lindera/blob/v7.4.3/lindera-ipadic/NOTICE.txt) lie beside it in the data directory as `NOTICE.txt`.
+
 The images carry the license files of the Debian, NVIDIA and OpenVINO packages.
 The browser client has [its own list](https://github.com/HeyaMedia/HeyaClient/blob/main/LICENSES.md).

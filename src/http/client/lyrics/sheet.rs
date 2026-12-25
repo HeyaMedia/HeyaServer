@@ -2,7 +2,9 @@
 //! choice between them.
 
 use super::{
+    dictionary::{self, Dictionary},
     online::{self, Kept},
+    romaji,
     sources::{self, Source, Timing},
     *,
 };
@@ -45,6 +47,9 @@ pub(in crate::http::client) struct Sheet {
     source: Option<Origin>,
     /// `word`, `line`, `plain`, `instrumental` or `missing`.
     timing: &'static str,
+    /// The language of the lyrics as far as their letters tell: `ja` or `ko`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<&'static str>,
     /// Add this to every time. The account chose it for this song.
     shift_ms: i32,
     lines: Vec<LyricLine>,
@@ -54,7 +59,8 @@ pub(in crate::http::client) struct Sheet {
     others: Vec<Other>,
     /// How many the account hid for this song.
     hidden: usize,
-    /// The services are still being asked. Better lyrics can be there soon.
+    /// The services are still being asked, or the dictionary for Latin letters
+    /// is on its way. More can be there soon.
     pending: bool,
 }
 
@@ -82,6 +88,9 @@ pub(in crate::http::client) struct Wish {
     /// Ask the services too when the song has lyrics of its own.
     #[serde(default)]
     others: bool,
+    /// Give Japanese lines in Latin letters too.
+    #[serde(default)]
+    romanize: bool,
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -295,6 +304,77 @@ pub(super) async fn find(
     Ok(result)
 }
 
+/// Lines without what was not asked for.
+pub(super) fn forget_romanized(lines: &mut [LyricLine]) {
+    for line in lines {
+        line.romanized = None;
+    }
+}
+
+fn language(lines: &[LyricLine]) -> Option<&'static str> {
+    let hangul = |c: char| matches!(c, '\u{ac00}'..='\u{d7a3}');
+    if lines.iter().any(|line| romaji::is_japanese(&line.text)) {
+        return Some("ja");
+    }
+    let korean = lines.iter().any(|line| line.text.contains(hangul));
+    korean.then_some("ko")
+}
+
+fn romanized(reader: &romaji::Reader, text: &str, words: &[LyricWord]) -> Option<Romanized> {
+    if words.is_empty() {
+        let text = reader.parts(&[text])?.remove(0);
+        return Some(Romanized {
+            text,
+            words: Vec::new(),
+        });
+    }
+    let parts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    let parts = reader.parts(&parts)?;
+    Some(Romanized {
+        text: parts.concat().trim().to_owned(),
+        words: words
+            .iter()
+            .zip(parts)
+            .map(|(word, text)| LyricWord {
+                at_ms: word.at_ms,
+                end_ms: word.end_ms,
+                text,
+            })
+            .collect(),
+    })
+}
+
+/// The sheet as it was asked for.
+async fn dressed(shown: Shown, wish: &Wish) -> Result<Json<Sheet>, ApiError> {
+    let mut sheet = Sheet::from(shown);
+    if !wish.romanize || sheet.language != Some("ja") {
+        forget_romanized(&mut sheet.lines);
+        return Ok(Json(sheet));
+    }
+    match dictionary::get() {
+        Dictionary::Ready(reader) => {
+            let mut lines = std::mem::take(&mut sheet.lines);
+            sheet.lines = tokio::task::spawn_blocking(move || {
+                for line in &mut lines {
+                    // What came with the lyrics is better than a dictionary.
+                    if line.romanized.is_none() {
+                        line.romanized = romanized(&reader, &line.text, &line.words);
+                    }
+                    if let Some(behind) = &mut line.background {
+                        behind.romanized = romanized(&reader, &behind.text, &behind.words);
+                    }
+                }
+                lines
+            })
+            .await
+            .map_err(ApiError::unavailable)?;
+        }
+        Dictionary::Coming => sheet.pending = true,
+        Dictionary::Away => {}
+    }
+    Ok(Json(sheet))
+}
+
 impl From<Shown> for Sheet {
     fn from(shown: Shown) -> Self {
         Self {
@@ -303,6 +383,7 @@ impl From<Shown> for Sheet {
                 name: name(shown.origin),
             }),
             timing: shown.timing.name(),
+            language: language(&shown.lines),
             shift_ms: shown.choice.shift_ms,
             lines: shown.lines,
             credit: shown.credit,
@@ -319,9 +400,7 @@ pub(in crate::http::client) async fn read(
     Path(Identity { id }): Path<Identity>,
     Query(wish): Query<Wish>,
 ) -> Result<Json<Sheet>, ApiError> {
-    Ok(Json(
-        find(&pool, session.user, id, wish.others).await?.into(),
-    ))
+    dressed(find(&pool, session.user, id, wish.others).await?, &wish).await
 }
 
 /// Store what a person wants for one song, and answer with what they see now.
@@ -329,6 +408,7 @@ pub(in crate::http::client) async fn choose(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
+    Query(wish): Query<Wish>,
     Json(change): Json<Change>,
 ) -> Result<Json<Sheet>, ApiError> {
     let account = session.user;
@@ -376,5 +456,5 @@ pub(in crate::http::client) async fn choose(
         .await?;
     }
     tx.commit().await?;
-    Ok(Json(find(&pool, account, id, false).await?.into()))
+    dressed(find(&pool, account, id, false).await?, &wish).await
 }

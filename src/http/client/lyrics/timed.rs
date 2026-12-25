@@ -1,11 +1,11 @@
 //! Read lyrics that say when each word is sung: TTML, LRC with words, and the
 //! form in which LRCLIB keeps them.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use roxmltree::{Document, Node};
 
-use super::{Background, LyricLine, LyricWord, MAX_LINES, timestamp};
+use super::{Background, LyricLine, LyricWord, MAX_LINES, Romanized, timestamp};
 
 const TTM: &str = "http://www.w3.org/ns/ttml#metadata";
 /// The singers that a song can name.
@@ -154,6 +154,61 @@ fn shallow(data: &str) -> bool {
     depth == 0 && tag.is_none()
 }
 
+/// Japanese lines in Latin letters by the key of their line, if the file has
+/// them. Spellings of other languages are for their pronunciation only.
+fn latin<'a>(document: &'a Document) -> Option<HashMap<&'a str, Vec<LyricWord>>> {
+    let mut found = HashMap::new();
+    for line in document
+        .descendants()
+        .filter(|node| node.tag_name().name() == "transliteration")
+        .filter(|node| {
+            attribute(node, "lang")
+                .is_some_and(|lang| lang.starts_with("ja") && lang.contains("Latn"))
+        })
+        .flat_map(|node| node.children())
+        .filter(|node| node.tag_name().name() == "text")
+        .take(MAX_LINES)
+    {
+        let mut words = Vec::new();
+        spans(line, &mut words, &mut Vec::new(), false, MAX_DEPTH)?;
+        if words.is_empty() {
+            let mut text = String::new();
+            plain(line, &mut text, MAX_DEPTH)?;
+            words.push(LyricWord {
+                at_ms: -1,
+                end_ms: None,
+                text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+            });
+        }
+        if let Some(key) = attribute(&line, "for")
+            && words.len() <= MAX_WORDS
+        {
+            found.insert(key, words);
+        }
+    }
+    Some(found)
+}
+
+/// The spelling of the file. When the line has words, it must have the same.
+fn romanized(spelled: &[LyricWord], words: &[LyricWord]) -> Option<Romanized> {
+    let text = joined(spelled);
+    let fits = words.is_empty()
+        || spelled.len() == words.len()
+            && spelled.iter().zip(words).all(|(a, b)| a.at_ms == b.at_ms);
+    (fits && !text.is_empty()).then(|| Romanized {
+        text,
+        words: words
+            .iter()
+            .zip(spelled)
+            .map(|(word, spelled)| LyricWord {
+                at_ms: word.at_ms,
+                end_ms: word.end_ms,
+                text: spelled.text.clone(),
+            })
+            .collect(),
+    })
+}
+
 pub(super) fn ttml(data: &str) -> Option<Vec<LyricLine>> {
     if !shallow(data) {
         return None;
@@ -169,6 +224,7 @@ pub(super) fn ttml(data: &str) -> Option<Vec<LyricLine>> {
         .filter(|node| node.tag_name().name() == "agent")
         .filter_map(|node| attribute(&node, "id"))
         .collect();
+    let latin = latin(&document)?;
     let mut lines = Vec::new();
     for line in body
         .descendants()
@@ -200,6 +256,9 @@ pub(super) fn ttml(data: &str) -> Option<Vec<LyricLine>> {
                 })
             })
             .filter(|number| *number < MAX_SINGERS);
+        let romanized = attribute(&line, "key")
+            .and_then(|key| latin.get(key))
+            .and_then(|spelled| romanized(spelled, &words));
         lines.push(LyricLine {
             at_ms: attribute(&line, "begin")
                 .and_then(clock)
@@ -210,7 +269,9 @@ pub(super) fn ttml(data: &str) -> Option<Vec<LyricLine>> {
             background: (!behind.is_empty()).then(|| Background {
                 text: joined(&behind),
                 words: behind,
+                romanized: None,
             }),
+            romanized,
             singer: singer.map(|number| number as u8 + 1),
         });
         if lines.len() > MAX_LINES {
@@ -235,6 +296,9 @@ pub(super) fn finish(mut lines: Vec<LyricLine>) -> Option<Vec<LyricLine>> {
             (line.at_ms, line.end_ms) = (None, None);
             line.words.clear();
             line.background = None;
+            if let Some(romanized) = &mut line.romanized {
+                romanized.words.clear();
+            }
         }
     } else {
         lines.sort_by_key(|line| line.at_ms);
@@ -414,6 +478,26 @@ mod tests {
         assert!(lines[0].words.is_empty() && lines[0].singer.is_none());
         let lines = read(r#"<p begin="0:04">One</p><p>Two</p>"#).unwrap();
         assert!(lines.iter().all(|line| line.at_ms.is_none()));
+    }
+
+    #[test]
+    fn japanese_in_latin_letters_comes_from_the_file() {
+        let read = |lang: &str, second: &str| {
+            ttml(&format!(
+                r#"{HEAD}<head><transliterations><transliteration xml:lang="{lang}"><text for="L1"><span begin="1" end="2">boku</span> <span begin="{second}" end="3">wa</span></text></transliteration></transliterations></head><body><p begin="1" key="L1"><span begin="1" end="2">僕</span><span begin="2" end="3">は</span></p></body></tt>"#
+            ))
+            .unwrap()
+            .remove(0)
+            .romanized
+        };
+        let found = read("ja-Latn", "2").unwrap();
+        assert_eq!(found.text, "boku wa");
+        assert_eq!(
+            said(&found.words),
+            [(1000, Some(2000), "boku "), (2000, Some(3000), "wa")]
+        );
+        // Other times or another language are not used.
+        assert!(read("ja-Latn", "2.5").is_none() && read("en-Latn", "2").is_none());
     }
 
     #[test]

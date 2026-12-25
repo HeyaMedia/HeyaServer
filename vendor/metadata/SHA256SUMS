@@ -1,4 +1,4 @@
-13f877f7f86bbb60769e07b65c25a26e2bb1dd91cacfb4cc0398f6e67a30c5e8  Cargo.lock
+822b1064a04bba19ee711ed6c01d22cbc894d6d42b473cd00d21419fb5cb3a41  Cargo.lock
 d20577ba0f17fda8700c4faead44feed93b9e1e91ff354eb10e1468a867054ee  vendor/metadata/api/Cargo.toml
 6a36b07d99980f7d8f3296ec24b4b40f7ee560721f1d64ac411ec5259f41359d  vendor/metadata/api/src/books.rs
 90ad34b764047d6504c7d19070bb31efe2e6e657f91a39b9fe8fde04c97be5c7  vendor/metadata/api/src/lib.rs
