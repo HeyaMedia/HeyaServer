@@ -480,35 +480,3 @@ pub struct ArtistRole {
     /// The MusicBrainz artist ID.
     pub artist: Uuid,
 }
-
-/// One song whose lyrics a caller wants.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct LyricsRequest {
-    pub artist: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub album: Option<String>,
-    pub duration_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum LyricsReply {
-    /// An instrumental has no words. Otherwise at least one text is present.
-    Found {
-        source: String,
-        id: String,
-        instrumental: bool,
-        /// LRC lines with time tags.
-        synced: Option<String>,
-        plain: Option<String>,
-    },
-    /// No record has this artist, title, album and length.
-    Missing,
-    Busy {
-        retry_seconds: u64,
-    },
-    /// The service does not use a lyrics provider.
-    Disabled,
-    Unavailable,
-}

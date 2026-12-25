@@ -549,10 +549,6 @@ impl Client {
         )
         .await
     }
-    /// Lyrics of one song. The service asks its provider when called.
-    pub async fn lyrics(&self, request: &LyricsRequest) -> Result<LyricsReply> {
-        get(self, self.http.post(self.url("lyrics")).json(request)).await
-    }
     pub async fn batch(&self, batch: &Batch) -> Result<Vec<BatchStatus>> {
         get(self, self.http.post(self.url("batch")).json(batch)).await
     }
