@@ -41,6 +41,8 @@ mod folder_albums;
 mod hardware;
 #[path = "service/hierarchy.rs"]
 mod hierarchy;
+#[path = "service/history_resume.rs"]
+mod history_resume;
 #[path = "service/inventory_scale.rs"]
 mod inventory_scale;
 #[path = "service/item_files.rs"]

@@ -101,6 +101,20 @@ struct Overview {
     queues: Vec<operations::Queue>,
     metadata: Synchronization,
     activity: Vec<Event>,
+    /// Imports of listening history that run now.
+    imports: Vec<RunningImport>,
+}
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct RunningImport {
+    username: String,
+    #[schemars(extend("enum" = ["listenbrainz","lastfm","plex_lists","plex_plays"]))]
+    source: String,
+    /// Listens the service reports. Null until it answers.
+    total: Option<i64>,
+    read: i64,
+    added: i64,
+    started_at: crate::Timestamp,
 }
 
 async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>> {
@@ -186,7 +200,17 @@ async fn overview(_: Admin, State(pool): State<PgPool>) -> Result<Json<Overview>
         crate::stats::read(&pool),
     )?;
     metadata.fingerprints = fingerprints;
+    let imports = sqlx::query_as(
+        "SELECT a.username,i.source,(i.counts->>'total')::bigint AS total,
+                coalesce((i.counts->>'read')::bigint,0) AS read,
+                coalesce((i.counts->>'added')::bigint,0) AS added,i.started_at
+         FROM account_imports i JOIN accounts a ON a.id=i.account_id
+         WHERE i.state='running' ORDER BY i.started_at",
+    )
+    .fetch_all(&pool)
+    .await?;
     Ok(Json(Overview {
+        imports,
         observed_at,
         traffic: crate::http::traffic::snapshot(),
         stats,

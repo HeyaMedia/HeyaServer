@@ -110,10 +110,13 @@ pub(super) struct HistoryImport {
     import: Option<history::Import>,
 }
 
-pub(super) async fn import_status(SignedIn(session): SignedIn) -> Json<HistoryImport> {
-    Json(HistoryImport {
-        import: history::progress(session.user),
-    })
+pub(super) async fn import_status(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+) -> Result<Json<HistoryImport>, ApiError> {
+    Ok(Json(HistoryImport {
+        import: history::progress(&pool, session.user).await?,
+    }))
 }
 
 fn started(
@@ -215,10 +218,13 @@ async fn disconnect_lastfm(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn lastfm_import_status(SignedIn(session): SignedIn) -> Json<HistoryImport> {
-    Json(HistoryImport {
-        import: history::lastfm_progress(session.user),
-    })
+async fn lastfm_import_status(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+) -> Result<Json<HistoryImport>, ApiError> {
+    Ok(Json(HistoryImport {
+        import: history::lastfm_progress(&pool, session.user).await?,
+    }))
 }
 
 async fn start_lastfm_import(

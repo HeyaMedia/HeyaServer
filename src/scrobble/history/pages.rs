@@ -3,6 +3,7 @@
 //! one listen become one.
 use super::{Heard, kept_name, key_of};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -24,7 +25,7 @@ pub(crate) struct Entry {
 }
 
 /// What two reports must share to be of one listen.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum Song {
     Here(Uuid),
     Outside(String, String),
@@ -36,6 +37,7 @@ impl Song {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct Report {
     at: i64,
     song: Song,
@@ -54,6 +56,7 @@ pub(super) struct Taken {
     pub(super) listens: Vec<Heard>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct Pages {
     /// The service is asked for listens before this second.
     pub(super) before: i64,

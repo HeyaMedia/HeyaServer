@@ -176,6 +176,11 @@ async fn run(
             announcement.await;
             Ok(())
         });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            scrobble::history::resume(&own, end).await;
+            Ok(())
+        });
         let done = stop.clone().cancelled_owned();
         let (own, end) = (pool.clone(), stop.clone());
         tasks.spawn(async move {

@@ -8,8 +8,9 @@ use std::{
 };
 
 mod pages;
+mod runs;
 pub(super) use pages::Entry;
-use pages::{Pages, Song as Told, Taken};
+use pages::{Pages, Song as Told};
 
 /// How an imported play names its source in `play_events`.
 pub(super) const LISTENBRAINZ: &str = "ListenBrainz";
@@ -30,7 +31,7 @@ pub(crate) enum State {
     Failed,
 }
 
-/// Counts of the last import since the server started.
+/// Counts of the last import. A restart of the server goes on with it.
 #[derive(Clone, Default, Serialize, JsonSchema)]
 #[schemars(rename = "ListenBrainzImport")]
 pub(crate) struct Import {
@@ -50,118 +51,38 @@ pub(crate) struct Import {
     repeated: u64,
     /// Listens without an artist, a title or a time that can be read.
     unreadable: u64,
-    /// `token_refused`, `not_connected` or `service_unavailable`.
+    /// `token_refused`, `not_connected`, `account_disabled`, `interrupted` or
+    /// `service_unavailable`.
     error: Option<&'static str>,
 }
 
-/// One import per account and source.
-type Key = (Uuid, &'static str);
-
-static IMPORTS: LazyLock<Mutex<HashMap<Key, Import>>> = LazyLock::new(Default::default);
-
-fn update(key: Key, change: impl FnOnce(&mut Import)) {
-    change(
-        IMPORTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key)
-            .or_default(),
-    );
+pub(crate) async fn progress(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<Import>> {
+    runs::read(pool, account, LISTENBRAINZ).await
 }
 
-fn read_progress(key: Key) -> Option<Import> {
-    IMPORTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
+pub(crate) async fn lastfm_progress(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<Import>> {
+    runs::read(pool, account, LASTFM).await
 }
 
-pub(crate) fn progress(account: Uuid) -> Option<Import> {
-    read_progress((account, LISTENBRAINZ))
-}
-
-pub(crate) fn lastfm_progress(account: Uuid) -> Option<Import> {
-    read_progress((account, LASTFM))
+/// Go on with the imports that a stopped server left.
+pub(crate) async fn resume(pool: &PgPool, stop: tokio_util::sync::CancellationToken) {
+    runs::resume(pool, stop).await
 }
 
 /// Start an import, or report the one that runs. `None` without a connection.
 pub(crate) async fn start(pool: &PgPool, account: Uuid) -> Result<Option<Import>> {
-    let Some((token, user)) = connection(pool, account).await? else {
+    if connection(pool, account).await?.is_none() {
         return Ok(None);
-    };
-    let pool = pool.clone();
-    Ok(Some(spawn((account, LISTENBRAINZ), async move {
-        run(&pool, account, &token, &user).await
-    })))
+    }
+    Ok(Some(runs::begin(pool, account, LISTENBRAINZ).await?))
 }
 
 /// Start the Last.fm import, or report the one that runs.
 pub(crate) async fn start_lastfm(pool: &PgPool, account: Uuid) -> Result<Option<Import>> {
-    let Some(user) = lastfm::user(pool, account).await? else {
+    if lastfm::user(pool, account).await?.is_none() {
         return Ok(None);
-    };
-    let pool = pool.clone();
-    Ok(Some(spawn((account, LASTFM), async move {
-        run_lastfm(&pool, account, &user).await
-    })))
-}
-
-fn spawn(key: Key, work: impl Future<Output = Result<()>> + Send + 'static) -> Import {
-    {
-        let mut imports = IMPORTS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(import) = imports.get(&key)
-            && matches!(import.state, State::Running)
-        {
-            return import.clone();
-        }
-        imports.insert(key, Import::default());
     }
-    tokio::spawn(async move {
-        // A task of its own, so that a panic still ends the import.
-        let run = tokio::spawn(work);
-        let error = match run.await {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, source = key.1, "history import stopped");
-                Some(match error.downcast_ref::<Stop>() {
-                    Some(stop) => stop.0,
-                    None => "service_unavailable",
-                })
-            }
-            Err(_) => Some("service_unavailable"),
-        };
-        update(key, |import| {
-            import.state = if error.is_some() {
-                State::Failed
-            } else {
-                State::Done
-            };
-            import.error = error;
-        });
-    });
-    read_progress(key).unwrap_or_default()
-}
-
-async fn run_lastfm(pool: &PgPool, account: Uuid, user: &str) -> Result<()> {
-    let catalog = Catalog::read(pool, account).await?;
-    let mut pages = Pages::new();
-    loop {
-        if lastfm::user(pool, account).await?.is_none() {
-            return Err(Stop("not_connected").into());
-        }
-        let page = lastfm::recent(pool, user, pages.before).await?;
-        update((account, LASTFM), |import| {
-            if import.total.is_none() {
-                import.total = page.total;
-            }
-        });
-        let (taken, more) = pages.take(page.listens, |listen| catalog.told(listen));
-        store(pool, (account, LASTFM), &catalog, taken).await?;
-        if !more {
-            return Ok(());
-        }
-    }
+    Ok(Some(runs::begin(pool, account, LASTFM).await?))
 }
 
 /// Why an import ended early, as the client reads it.
@@ -325,7 +246,12 @@ impl Outside {
     /// Keep them. A listen that another service already told of is left out, as
     /// is one that is kept from an earlier run, and one that a play of a song
     /// with these names already stands for. Says how many a play stands for.
-    async fn store(self, pool: &PgPool, account: Uuid, source: &str) -> sqlx::Result<u64> {
+    async fn store(
+        self,
+        conn: &mut sqlx::PgConnection,
+        account: Uuid,
+        source: &str,
+    ) -> sqlx::Result<u64> {
         if self.at.is_empty() {
             return Ok(0);
         }
@@ -369,7 +295,7 @@ impl Outside {
         .bind(USUAL_MS)
         .bind(self.named.0)
         .bind(self.named.1)
-        .fetch_one(pool)
+        .fetch_one(conn)
         .await?;
         Ok(played as u64)
     }
@@ -504,6 +430,7 @@ impl Catalog {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Heard {
     pub(crate) at: DateTime<Utc>,
     pub(crate) artist: String,
@@ -536,7 +463,13 @@ fn heard(listen: &Value) -> Option<Heard> {
     })
 }
 
-async fn run(pool: &PgPool, account: Uuid, token: &Token, user: &str) -> Result<()> {
+/// The listens before this time, and how many the user has.
+async fn listenbrainz_page(
+    token: &Token,
+    user: &str,
+    before: i64,
+    total: Option<u64>,
+) -> Result<(Vec<Entry>, Option<u64>)> {
     let mut address = reqwest::Url::parse(&BASE)?;
     address
         .path_segments_mut()
@@ -547,53 +480,27 @@ async fn run(pool: &PgPool, account: Uuid, token: &Token, user: &str) -> Result<
         .trim_end_matches('/')
         .len()..]
         .to_owned();
-    let count = get(token, &format!("{base}/listen-count")).await?;
-    update((account, LISTENBRAINZ), |import| {
-        import.total = count["payload"]["count"].as_u64();
-    });
-    let catalog = Catalog::read(pool, account).await?;
-    let mut pages = Pages::new();
-    loop {
-        if connection(pool, account).await?.is_none() {
-            return Err(Stop("not_connected").into());
-        }
-        let page = get(
-            token,
-            &format!("{base}/listens?count={PAGE}&max_ts={}", pages.before),
-        )
-        .await?;
-        let listens = page["payload"]["listens"]
-            .as_array()
-            .context("no listens in the answer")?;
-        let entries = listens
-            .iter()
-            .map(|listen| Entry {
-                at: listen["listened_at"].as_i64(),
-                key: listen.to_string(),
-                heard: heard(listen),
-            })
-            .collect();
-        let (taken, more) = pages.take(entries, |listen| catalog.told(listen));
-        store(pool, (account, LISTENBRAINZ), &catalog, taken).await?;
-        if !more {
-            return Ok(());
-        }
-    }
-}
-
-/// Add the plays of one page and count what happened to each listen.
-async fn store(pool: &PgPool, key: Key, catalog: &Catalog, taken: Taken) -> Result<()> {
-    let (account, device) = key;
-    let counts = add(pool, account, device, catalog, taken.listens).await?;
-    update(key, |import| {
-        import.read += taken.read as u64;
-        import.repeated += taken.repeated;
-        import.unreadable += taken.unreadable;
-        import.added += counts.added;
-        import.already_here += counts.matched.saturating_sub(counts.added);
-        import.unmatched += counts.unmatched;
-    });
-    Ok(())
+    let total = match total {
+        Some(total) => Some(total),
+        None => get(token, &format!("{base}/listen-count")).await?["payload"]["count"].as_u64(),
+    };
+    let page = get(
+        token,
+        &format!("{base}/listens?count={PAGE}&max_ts={before}"),
+    )
+    .await?;
+    let listens = page["payload"]["listens"]
+        .as_array()
+        .context("no listens in the answer")?;
+    let entries = listens
+        .iter()
+        .map(|listen| Entry {
+            at: listen["listened_at"].as_i64(),
+            key: listen.to_string(),
+            heard: heard(listen),
+        })
+        .collect();
+    Ok((entries, total))
 }
 
 struct Counts {
@@ -610,7 +517,7 @@ const SERVICES: [(&str, &str); 3] = [
 ];
 
 async fn add(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     account: Uuid,
     device: &str,
     catalog: &Catalog,
@@ -636,7 +543,7 @@ async fn add(
     .bind(account)
     .bind(source)
     .bind(times)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     for (at, song, title) in plays {
         there.entry(at).or_default().push((song, key_of(&title)));
@@ -674,7 +581,7 @@ async fn add(
         }
     }
     // A song here with another length: the play is there, so it is not unmatched.
-    let played = outside.store(pool, account, source).await?;
+    let played = outside.store(conn, account, source).await?;
     matched += played;
     unmatched -= played;
     // A play of this server within a song's length of the listen is that listen.
@@ -736,7 +643,7 @@ async fn add(
     .bind(artists)
     .bind(titles)
     .bind(had)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(Counts {
         added: added as u64,
@@ -847,7 +754,7 @@ async fn arrived(pool: &PgPool, account: Uuid, catalog: &Catalog) -> sqlx::Resul
             if page.is_empty() {
                 break;
             }
-            add(pool, account, device, catalog, page).await?;
+            add(&mut *pool.acquire().await?, account, device, catalog, page).await?;
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
