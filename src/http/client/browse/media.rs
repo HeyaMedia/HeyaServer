@@ -80,21 +80,28 @@ async fn top_genre(
     libs: &[Uuid],
     hidden: &[Uuid],
 ) -> sqlx::Result<Option<(String, i64)>> {
-    sqlx::query_as(
-        // From each artist to its genres. Read by itself, the list of genres
-        // is mostly that of songs.
-        "SELECT g.value,count(*) n FROM entities b CROSS JOIN LATERAL (
-            SELECT d.value FROM entities_details d WHERE d.entity_id=b.id AND d.key='genre'
-               AND octet_length(d.value)<=2500 OFFSET 0) g
-         WHERE b.available AND b.library_id=ANY($1) AND b.kind='artist'
-            AND b.id NOT IN (SELECT unnest($2::uuid[]))
-         GROUP BY g.value ORDER BY n DESC,g.value LIMIT 1",
-    )
-    .bind(libs)
-    .bind(hidden)
-    .fetch_optional(pool)
-    .await
+    sqlx::query_as(TOP_GENRE)
+        .bind(libs)
+        .bind(hidden)
+        .fetch_optional(pool)
+        .await
 }
+
+/// The kept counts of artist genres, without the artists that another stands for.
+const TOP_GENRE: &str = "WITH hidden AS (
+         SELECT d.value,count(*) AS n FROM unnest($2::uuid[]) AS h(id)
+         JOIN entities b ON b.id=h.id AND b.available AND b.kind='artist'
+             AND b.library_id=ANY($1)
+         JOIN entities_details d ON d.entity_id=b.id AND d.key='genre'
+             AND octet_length(d.value)<=2500
+         GROUP BY d.value
+     ), kept AS (
+         SELECT genre,sum(items) AS n FROM genre_counts
+         WHERE library_id=ANY($1) AND kind='artist' GROUP BY genre
+     )
+     SELECT kept.genre,(kept.n-coalesce(hidden.n,0))::bigint AS n FROM kept
+     LEFT JOIN hidden ON hidden.value=kept.genre
+     WHERE kept.n>coalesce(hidden.n,0) ORDER BY n DESC,kept.genre LIMIT 1";
 
 const MUSIC_SHELVES: [MusicAlbumShelf; 9] = [
     MusicAlbumShelf::LatestReleases,
@@ -566,7 +573,7 @@ impl Page {
         let radio_seed = sqlx::query_scalar(
             "SELECT t.id FROM entity_progress p JOIN entities t ON t.id=p.entity_id
              WHERE p.account_id=$1 AND t.available AND t.kind='track' AND t.library_id=ANY($2)
-               AND p.play_count>0 AND p.last_played_at IS NOT NULL
+               AND p.play_count>0 AND p.position_unit='ms' AND p.last_played_at IS NOT NULL
                AND EXISTS(SELECT FROM entity_files s JOIN library_files file ON file.id=s.file_id
                    WHERE s.entity_id=t.id AND file.status='ok')
              ORDER BY p.last_played_at DESC,t.id LIMIT 1",
@@ -682,6 +689,42 @@ impl Page {
             restart: false,
             sections,
         });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod top_genre_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn the_top_genre_leaves_hidden_artists_out() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("top_genre_test").await;
+        crate::db::migrate(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','music');
+             INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+               SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,'artist'
+               FROM unnest(ARRAY['one','two','three','copy']) k;
+             INSERT INTO entities_details(entity_id,key,ordinal,value)
+               SELECT md5(k)::uuid,'genre',0,genre FROM (VALUES
+                 ('one','Jazz'),('two','Rock'),('three','Rock'),('copy','Rock')) AS s(k,genre);",
+        )
+        .execute(&pool)
+        .await?;
+        let library: Uuid = sqlx::query_scalar("SELECT md5('l')::uuid")
+            .fetch_one(&pool)
+            .await?;
+        let copy: Uuid = sqlx::query_scalar("SELECT md5('copy')::uuid")
+            .fetch_one(&pool)
+            .await?;
+        let libs = [library];
+        let all = top_genre(&pool, &libs, &[]).await?;
+        assert_eq!(all, Some(("Rock".to_owned(), 3)));
+        let without = top_genre(&pool, &libs, &[copy]).await?;
+        assert_eq!(without, Some(("Rock".to_owned(), 2)));
         Ok(())
     }
 }

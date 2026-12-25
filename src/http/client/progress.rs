@@ -164,7 +164,7 @@ pub(super) async fn continuing(
     // its libraries, which the planner else reads one by one.
     let sql = concat!("WITH viewer AS (SELECT $1::uuid account_id),
         mine AS MATERIALIZED (
-          SELECT * FROM entity_progress WHERE account_id=$1
+          SELECT * FROM entity_progress WHERE account_id=$1 AND NOT of_song
             AND (finished OR position>0 OR reading_progression>0)
         ), activity AS (
           SELECT i.id,i.kind,i.parent_id,i.library_id,p.updated_at,
@@ -337,4 +337,45 @@ pub(super) async fn save(
     }
     music::save(&pool, &session, id, &p).await?;
     response(&pool, session.user, id, query, None).await
+}
+
+#[cfg(test)]
+mod of_song_tests {
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn progress_knows_whether_it_belongs_to_a_song() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("of_song_test").await;
+        crate::db::migrate(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO accounts(id,username,password_hash) VALUES (md5('me')::uuid,'me','x');
+             INSERT INTO libraries(id,name,kind) VALUES (md5('l')::uuid,'l','music');
+             INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+               SELECT md5(k)::uuid,md5('l')::uuid,k,k,k,k,kind,md5(parent)::uuid FROM (VALUES
+                 ('artist','artist',NULL),('album','album','artist'),('song','track','album'),
+                 ('film','movie',NULL)) AS s(k,kind,parent);
+             INSERT INTO entity_progress(account_id,entity_id,position,position_unit)
+               SELECT md5('me')::uuid,md5(k)::uuid,1,'ms' FROM (VALUES ('song'),('film')) AS s(k);",
+        )
+        .execute(&pool)
+        .await?;
+        let songs: Vec<bool> = sqlx::query_scalar(
+            "SELECT of_song FROM entity_progress ORDER BY entity_id<>md5('song')::uuid",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(songs, [true, false]);
+        // A join moves progress to another item.
+        sqlx::raw_sql(
+            "DELETE FROM entity_progress WHERE entity_id=md5('song')::uuid;
+             UPDATE entity_progress SET entity_id=md5('song')::uuid;",
+        )
+        .execute(&pool)
+        .await?;
+        let song: bool = sqlx::query_scalar("SELECT of_song FROM entity_progress")
+            .fetch_one(&pool)
+            .await?;
+        assert!(song);
+        Ok(())
+    }
 }

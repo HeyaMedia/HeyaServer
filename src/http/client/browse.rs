@@ -630,7 +630,9 @@ impl Page {
         let recent: Vec<Uuid> = sqlx::query_scalar(
             "SELECT b.id FROM entity_progress p JOIN entities b ON b.id=p.entity_id
              WHERE p.account_id=$1 AND b.available AND b.library_id=ANY($2) AND b.kind='track'
-               AND p.last_played_at IS NOT NULL ORDER BY p.last_played_at DESC,b.id LIMIT 24",
+               -- Songs count in time, which lets `entity_progress_listened` answer.
+               AND p.position_unit='ms' AND p.last_played_at IS NOT NULL
+             ORDER BY p.last_played_at DESC,b.id LIMIT 24",
         )
         .bind(user)
         .bind(libs)
