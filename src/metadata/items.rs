@@ -475,10 +475,9 @@ pub async fn cached(pool: &PgPool, item: &str) -> Result<Value> {
         None => Value::Null,
     };
     let refresh = row.match_state == "ready";
-    let wire_state = match (row.match_state.as_str(), row.last_error.as_deref()) {
-        ("needs_review", _) => "needs_selection",
-        ("no_match", Some("deleted")) => "deleted",
-        (state, _) => state,
+    let wire_state = match row.match_state.as_str() {
+        "needs_review" => "needs_selection",
+        state => state,
     };
     Ok(
         json!({"local_id":id,"intent":row.review_choice_key,"state":wire_state,"request_id":row.lookup_request_key,

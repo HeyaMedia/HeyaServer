@@ -309,7 +309,6 @@ const CATALOG: &str = r#"
                     THEN 'anime' ELSE 'tv' END ELSE e.kind END AS kind,
                coalesce(cfg.value = 'true', false) AS enabled,
                CASE WHEN m.match_state = 'needs_review' THEN 'needs_selection'
-                    WHEN m.match_state = 'no_match' AND m.last_error = 'deleted' THEN 'deleted'
                     WHEN m.match_state = 'no_match' AND m.language IS NULL AND m.last_error IS NULL
                          AND m.provider_entity_key IS NULL AND m.evidence_fingerprint IS NULL
                          AND m.lookup_request_key IS NULL THEN NULL
@@ -379,7 +378,7 @@ const REVIEW_QUEUE: &str = r#",
             WHEN r.issue IS NOT NULL OR r.state IN ('needs_selection', 'queued', 'pending') THEN 'pending'
             WHEN NOT r.enabled AND r.state IS DISTINCT FROM 'ready' THEN 'blocked'
             WHEN NOT r.has_lookup OR r.error_code = 'parent_required' THEN 'blocked'
-            WHEN r.state IN ('failed', 'deleted', 'no_match') OR r.refresh_error IS NOT NULL THEN 'retryable'
+            WHEN r.state IN ('failed', 'no_match') OR r.refresh_error IS NOT NULL THEN 'retryable'
             ELSE 'matched' END AS status
     FROM review_facts r
     )"#;
@@ -461,7 +460,7 @@ async fn review_page(
         "retryable" => "q.status='retryable'",
         "blocked" => "q.status='blocked'",
         "ambiguous" => "q.state='needs_selection'",
-        "missing" => "q.state IS NULL OR q.state IN ('no_match','deleted')",
+        "missing" => "q.state IS NULL OR q.state='no_match'",
         "expired" => "q.last_error LIKE '%expired%' OR q.error_code='candidate_not_found'",
         "conflicts" => "q.issue IS NOT NULL OR q.last_error LIKE '%conflict%'",
         "duplicates" => "EXISTS (SELECT FROM duplicate_keys d
@@ -982,7 +981,7 @@ struct Lookup {
     kind: String,
     title: String,
     enabled: bool,
-    #[schemars(extend("enum" = ["queued","pending","ready","no_match","needs_selection","failed","deleted"]))]
+    #[schemars(extend("enum" = ["queued","pending","ready","no_match","needs_selection","failed"]))]
     state: String,
     attempts: i32,
     request_id: Option<Uuid>,
@@ -1268,8 +1267,7 @@ async fn retry(
              LEFT JOIN tv_seasons s ON s.id = e.id
              WHERE e.id = $1 AND pm.entity_id = p.id AND pm.match_state = 'ready' AND pm.next_retry_at IS NULL
                AND (m.entity_id IS NULL OR (m.match_state = 'no_match' AND m.provider_entity_key IS NULL
-                    AND m.dismissed_fingerprint IS NULL AND m.review_choice_key IS NULL
-                    AND m.last_error IS DISTINCT FROM 'deleted'))
+                    AND m.dismissed_fingerprint IS NULL AND m.review_choice_key IS NULL))
                AND CASE e.kind
                    WHEN 'track' THEN t.track_number IS NOT NULL
                    WHEN 'episode' THEN ep.episode_number IS NOT NULL

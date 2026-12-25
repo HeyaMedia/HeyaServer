@@ -276,7 +276,7 @@ pub(super) async fn prepare(
          WHERE p.id=$1 AND e.available AND (m.entity_id IS NULL OR ((m.match_state='no_match'
              OR (m.match_state='needs_review' AND m.lookup_request_key=m.acoustid_receipt))
            AND m.provider_entity_key IS NULL AND m.dismissed_fingerprint IS NULL
-           AND m.review_choice_key IS NULL AND m.last_error IS DISTINCT FROM 'deleted'))
+           AND m.review_choice_key IS NULL))
          ORDER BY e.id",
     ).bind(scope).bind(absolute).fetch_all(pool).await?;
     // An album may match before its artist. Use the independent tag and the
@@ -1033,7 +1033,7 @@ pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
         WHERE (m.match_state='no_match'
             OR (m.match_state='needs_review' AND m.lookup_request_key=m.acoustid_receipt))
           AND m.provider_entity_key IS NULL AND m.dismissed_fingerprint IS NULL
-          AND m.review_choice_key IS NULL AND m.last_error IS DISTINCT FROM 'deleted'
+          AND m.review_choice_key IS NULL
         RETURNING entity_id")
         .bind(locals).bind(titles).bind(providers).bind(languages).fetch_all(&mut **tx).await?;
     // Only the rows actually bound in this transaction can receive a preview.

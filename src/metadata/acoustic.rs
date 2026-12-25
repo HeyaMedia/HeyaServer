@@ -55,8 +55,7 @@ const WANTED: &str = "WITH unmatched AS MATERIALIZED (
         WHERE l.removed_at IS NULL))
       AND (m.entity_id IS NULL OR (m.match_state IN ('no_match','needs_review')
         AND m.provider_entity_key IS NULL AND m.document_key IS NULL AND m.next_retry_at IS NULL
-        AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-        AND m.last_error IS DISTINCT FROM 'deleted'))
+        AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL))
       AND (pm.entity_id IS NOT NULL OR gm.entity_id IS NOT NULL)
       AND (pm.entity_id IS NULL OR (pm.match_state NOT IN ('queued','pending') AND pm.next_retry_at IS NULL))
       AND (gm.entity_id IS NULL OR (gm.match_state NOT IN ('queued','pending') AND gm.next_retry_at IS NULL))

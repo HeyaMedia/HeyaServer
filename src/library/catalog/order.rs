@@ -352,7 +352,7 @@ pub(crate) async fn place_episodes(
                 WHERE ef.entity_id=e.id) ELSE '{}' END AS stated,
             (sm.season_order IS NOT NULL OR sm.review_choice_key IS NOT NULL OR sm.dismissed_fingerprint IS NOT NULL
              OR m.review_choice_key IS NOT NULL OR m.dismissed_fingerprint IS NOT NULL
-             OR coalesce(m.match_state NOT IN ('ready','no_match'),false) OR coalesce(m.last_error='deleted',false)) AS protected
+             OR coalesce(m.match_state NOT IN ('ready','no_match'),false)) AS protected
          FROM entities p JOIN tv_seasons s ON s.id=p.id JOIN entities e ON e.parent_id=p.id
          JOIN tv_episodes t ON t.id=e.id LEFT JOIN entity_metadata sm ON sm.entity_id=p.id
          LEFT JOIN entity_metadata m ON m.entity_id=e.id

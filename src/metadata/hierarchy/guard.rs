@@ -339,7 +339,7 @@ impl Guard {
                     last_error=NULL,attempts=0
                  WHERE m.match_state='no_match' AND m.provider_entity_key IS NULL
                    AND m.dismissed_fingerprint IS NULL AND m.review_choice_key IS NULL
-                   AND m.season_order IS NULL AND m.last_error IS DISTINCT FROM 'deleted'",
+                   AND m.season_order IS NULL",
             )
             .bind(season)
             .bind(provider)

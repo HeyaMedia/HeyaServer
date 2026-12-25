@@ -1098,7 +1098,6 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
          JOIN entity_metadata m ON m.entity_id=t.id
            AND m.match_state IN ('needs_review','no_match') AND m.provider_entity_key IS NULL
            AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-           AND m.last_error IS DISTINCT FROM 'deleted'
          JOIN entity_metadata am ON am.entity_id=t.parent_id AND am.match_state='ready'
            AND am.document_key IS NOT NULL
          WHERE l.kind='music'

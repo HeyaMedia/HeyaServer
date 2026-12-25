@@ -122,7 +122,6 @@ pub(crate) fn reason_text(code: &str) -> &'static str {
             "Several records could fit, or the only one is not certain. Pick one."
         }
         "no_match" => "The metadata service found nothing for this.",
-        "deleted" => "The metadata record was deleted.",
         "request_expired" => "The suggestions expired. Search again.",
         "candidate_not_found" => "The picked suggestion is no longer offered.",
         "identity_conflict" | "binding_conflict" => {

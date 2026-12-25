@@ -208,7 +208,8 @@ impl Job {
         series: Uuid,
         published: &[Uuid],
     ) -> sqlx::Result<Vec<Self>> {
-        let sql = format!("SELECT {} FROM entity_metadata m {ACTIVE}
+        let sql = format!(
+            "SELECT {} FROM entity_metadata m {ACTIVE}
             WHERE e.available AND e.parent_id=$1 AND e.kind='season'
               AND m.provider_entity_key IS NOT NULL AND m.match_state='ready'
               AND (m.provider_entity_key=ANY($2) OR (m.document_key IS NOT NULL AND EXISTS (
@@ -216,11 +217,13 @@ impl Job {
                   WHERE ep.parent_id=e.id AND ep.available AND ep.kind='episode'
                     AND (em.entity_id IS NULL OR (em.match_state='no_match'
                       AND em.provider_entity_key IS NULL AND em.dismissed_fingerprint IS NULL
-                      AND em.review_choice_key IS NULL AND em.last_error IS DISTINCT FROM 'deleted'))
+                      AND em.review_choice_key IS NULL))
               )))
               AND m.refresh_request_key IS NULL AND m.dismissed_fingerprint IS NULL
               AND m.last_error IS NULL AND (m.next_retry_at IS NULL OR m.next_retry_at<=now())
-            ORDER BY e.id LIMIT 96", Self::FIELDS);
+            ORDER BY e.id LIMIT 96",
+            Self::FIELDS
+        );
         sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(series)
             .bind(published)
