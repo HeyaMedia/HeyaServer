@@ -55,30 +55,58 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    fn new(rows: impl IntoIterator<Item = (String, bool, bool)>) -> Self {
+    /// One row for each name, whether an artist entry has it, and a
+    /// MusicBrainz ID that stands beside it.
+    fn new(rows: impl IntoIterator<Item = (String, bool, Option<Uuid>)>) -> Self {
+        let mut names: HashMap<String, (bool, HashSet<Uuid>)> = HashMap::new();
+        for (name, artist, id) in rows {
+            let entry = names.entry(name).or_default();
+            entry.0 |= artist;
+            entry.1.extend(id);
+        }
         let mut known = Self::default();
-        for (name, artist, identified) in rows {
-            if artist {
+        for (name, (artist, ids)) in &names {
+            // A name that names others is one only as an artist of its own:
+            // with an ID that none of its parts has.
+            let parts: Vec<String> = cut(name)
+                .0
+                .iter()
+                .map(|part| fold(part))
+                .filter(|part| !part.is_empty() && !suffix(part))
+                .collect();
+            if parts.len() > 1 {
+                let of_a_part = |id: &Uuid| {
+                    parts
+                        .iter()
+                        .any(|part| names.get(part).is_some_and(|(_, ids)| ids.contains(id)))
+                };
+                if ids.iter().all(of_a_part) {
+                    continue;
+                }
+            }
+            if *artist {
                 known.artists.insert(name.clone());
             }
-            if identified && known.identified.insert(name.clone()) {
+            if !ids.is_empty() {
+                known.identified.insert(name.clone());
                 let mut words = name.split_whitespace();
                 if let (Some(first), Some(_)) = (words.next(), words.next()) {
                     *known.first.entry(first.to_owned()).or_default() += 1;
                 }
             }
-            known.whole.insert(name);
+            known.whole.insert(name.clone());
         }
         known
     }
 
     pub(crate) async fn load(conn: &mut PgConnection) -> Result<Self> {
-        let rows: Vec<(String, bool, bool)> = sqlx::query_as(
-            "SELECT lower(btrim(name)),false,musicbrainz_key IS NOT NULL
+        let rows: Vec<(String, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT lower(btrim(name)),false,musicbrainz_key
              FROM music_contributors
              WHERE musicbrainz_key IS NOT NULL OR artist_id IS NOT NULL
              UNION
-             SELECT lower(btrim(e.title)),true,m.provider_entity_key IS NOT NULL
+             SELECT lower(btrim(e.title)),true,
+                 m.provider_entity_key
              FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id
              WHERE e.kind='artist' AND e.available",
         )
@@ -86,6 +114,10 @@ impl Known {
         .await?;
         Ok(Self::new(rows))
     }
+}
+
+fn suffix(name: &str) -> bool {
+    SUFFIXES.contains(&fold(name).trim_end_matches('.'))
 }
 
 /// The names between the separators, and what stands between each two.
@@ -116,8 +148,9 @@ struct Piece {
     /// What must be known for the entry to be cut: the name, or the halves of
     /// a pair that stays one.
     halves: Vec<String>,
-    /// What stands before it, without spaces.
+    /// What stands before it, without spaces, and as it is written.
     before: String,
+    written: String,
 }
 
 /// The people that one entry names, if it names others than itself.
@@ -140,32 +173,39 @@ pub(crate) fn people(entry: &str, known: &Known) -> Option<Vec<String>> {
                 run.push_str(between[k]);
                 run.push_str(texts[k + 1]);
             }
-            if j == i + 1 || known.whole.contains(&fold(&run)) {
+            // A name whose parts the entry also gives alone is a list.
+            let listed = |part: &str| {
+                texts
+                    .iter()
+                    .enumerate()
+                    .any(|(at, text)| (at < i || at >= j) && fold(text) == fold(part))
+            };
+            let listed = || cut(&run).0.iter().all(|part| listed(part));
+            if j == i + 1 || known.whole.contains(&fold(&run)) && !listed() {
                 break run.trim().to_owned();
             }
             j -= 1;
         };
-        let before = if i == 0 {
-            String::new()
-        } else {
-            between[i - 1].trim().to_lowercase()
-        };
+        let written = if i == 0 { "" } else { between[i - 1] }.to_owned();
+        let before = written.trim().to_lowercase();
         i = j;
         if name.is_empty() {
             continue;
         }
-        let suffix = SUFFIXES.contains(&fold(&name).trim_end_matches('.'));
         match pieces.last_mut() {
-            Some(last) if suffix => {
-                last.name = format!("{}, {name}", last.name);
+            Some(last) if suffix(&name) => {
+                last.name = format!("{}{written}{name}", last.name);
             }
             _ => pieces.push(Piece {
                 halves: vec![name.clone()],
                 name,
                 before,
+                written,
             }),
         }
     }
+    // With two commas or more, "&" ends the list.
+    let list = pieces.iter().filter(|p| p.before == ",").count() > 1;
     // Bands and duos stay one, unless the entry also names a half alone.
     let mut n = 1;
     while n < pieces.len() {
@@ -183,13 +223,21 @@ pub(crate) fn people(entry: &str, known: &Known) -> Option<Vec<String>> {
                 .any(|w| right.starts_with(w))
             && !alone(&right);
         let word = |name: &str| !name.contains(' ');
-        let pair = matches!(sign.as_str(), "&" | "x")
+        // Three or more with these signs are a list, not a duo.
+        let joins = |at: usize| {
+            pieces
+                .get(at)
+                .is_some_and(|p| matches!(p.before.as_str(), "&" | "x"))
+        };
+        let pair = joins(n)
+            && !(list && sign == "&")
+            && !joins(n - 1)
+            && !joins(n + 1)
             && (left == right || word(&left) && word(&right) && !alone(&left) && !alone(&right));
         if band || pair {
             let next = pieces.remove(n);
             let last = &mut pieces[n - 1];
-            let printed = if sign == "&" { "&" } else { "x" };
-            last.name = format!("{} {printed} {}", last.name, next.name);
+            last.name = format!("{}{}{}", last.name, next.written, next.name);
             last.halves.extend(next.halves);
         } else {
             n += 1;
@@ -502,6 +550,7 @@ mod tests {
             "york",
             "dan",
             "kyle",
+            "devin",
             "miles davis",
             "miles",
             "davis",
@@ -513,19 +562,45 @@ mod tests {
             "alex",
             "steve lacy",
             "fousheé",
+            "nosferatu",
+            "endymion",
+            "cosmic gate",
+            "arnej",
+            "nghtmre",
+            "dillon francis",
+            "marshmello",
+            "halsey",
+            "jacques lu cont",
+            "jack antonoff",
+            "frank dukes",
+            "malay",
+            "lorde",
+            "kurt hugo schneider",
+            "the chain gang of 1974",
         ];
         let artists = [
             "tyler, the creator",
             "pharrell williams",
             "earth, wind & fire",
             "rebelion",
+            "endymion & nosferatu",
+            "cosmic gate & arnej",
+            "nghtmre & dillon francis",
+            "sultan & ned shepard",
         ];
-        Known::new(
-            identified
-                .iter()
-                .map(|n| (n.to_string(), false, true))
-                .chain(artists.iter().map(|n| (n.to_string(), true, true))),
-        )
+        let id = |n: usize| Uuid::from_u128(n as u128 + 1);
+        let mut rows: Vec<_> = identified
+            .iter()
+            .chain(&artists)
+            .enumerate()
+            .map(|(n, name)| (name.to_string(), n >= identified.len(), Some(id(n))))
+            .collect();
+        // A tag text that was given the ID of one of its people, and an entry
+        // of the library without an ID.
+        let marshmello = identified.iter().position(|n| *n == "marshmello").unwrap();
+        rows.push(("marshmello, halsey".into(), false, Some(id(marshmello))));
+        rows.push(("marshmello, halsey".into(), true, None));
+        Known::new(rows)
     }
 
     fn split(entry: &str) -> Option<Vec<String>> {
@@ -552,6 +627,43 @@ mod tests {
             ["Harry Connick, Jr.", "Don Schlitz"]
         );
         assert_eq!(split("Rebelion, RebelióN").unwrap(), ["Rebelion"]);
+        assert_eq!(split("York & Dan & Kyle").unwrap(), ["York", "Dan", "Kyle"]);
+        for (entry, names) in [
+            (
+                "Nosferatu, Endymion, Endymion & Nosferatu",
+                &["Nosferatu", "Endymion"][..],
+            ),
+            (
+                "Cosmic Gate, Cosmic Gate & Arnej, Arnej",
+                &["Cosmic Gate", "Arnej"],
+            ),
+            (
+                "NGHTMRE & Dillon Francis, NGHTMRE, Dillon Francis",
+                &["NGHTMRE", "Dillon Francis"],
+            ),
+            (
+                "Marshmello, Halsey, Jacques Lu Cont",
+                &["Marshmello", "Halsey", "Jacques Lu Cont"],
+            ),
+            (
+                "Jack Antonoff, Frank Dukes, Malay & Lorde",
+                &["Jack Antonoff", "Frank Dukes", "Malay", "Lorde"],
+            ),
+            (
+                "Dillon Francis, Sultan & Ned Shepard, The Chain Gang Of 1974",
+                &[
+                    "Dillon Francis",
+                    "Sultan & Ned Shepard",
+                    "The Chain Gang Of 1974",
+                ],
+            ),
+        ] {
+            assert_eq!(split(entry).unwrap(), names, "{entry}");
+        }
+        assert_eq!(
+            split("Don Schlitz, Kyle X Alex").unwrap(),
+            ["Don Schlitz", "Kyle X Alex"]
+        );
     }
 
     #[test]
@@ -560,8 +672,10 @@ mod tests {
             "Cliff Richard & The Shadows",
             "Bing Crosby & His Orchestra",
             "Pulse & Sphere",
+            "Kyle & Devin",
+            "Kurt Hugo Schneider & Malay, Kyle & Nobody",
             "York & Dan",
-            "Kyle x Alex",
+            "Kyle X Alex",
             "Alex & Alex",
             "Davis, Miles",
             "Harry Connick, Jr.",
