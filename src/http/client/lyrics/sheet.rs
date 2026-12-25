@@ -12,6 +12,7 @@ const FILE: &str = "file";
 const MAX_HIDDEN: usize = 50;
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "LyricsOrigin")]
 pub(super) struct Origin {
     /// `file` for the song's own lyrics, else a service and its ID.
     key: String,
@@ -19,12 +20,14 @@ pub(super) struct Origin {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "LyricsCredit")]
 pub(super) struct Credit {
     text: String,
     url: String,
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "LyricsOther")]
 struct Other {
     key: String,
     name: &'static str,
@@ -37,6 +40,7 @@ struct Other {
 
 /// The lyrics of a song as this account sees them.
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "LyricsSheet")]
 pub(in crate::http::client) struct Sheet {
     source: Option<Origin>,
     /// `word`, `line`, `plain`, `instrumental` or `missing`.
@@ -73,6 +77,7 @@ struct Choice {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "LyricsWish")]
 pub(in crate::http::client) struct Wish {
     /// Ask the services too when the song has lyrics of its own.
     #[serde(default)]
@@ -80,6 +85,7 @@ pub(in crate::http::client) struct Wish {
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
+#[schemars(rename = "LyricsChange")]
 #[serde(deny_unknown_fields, default)]
 pub(in crate::http::client) struct Change {
     /// The key of the lyrics to show.

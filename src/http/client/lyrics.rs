@@ -102,6 +102,7 @@ pub(super) struct LyricWord {
 
 /// Voices behind a line.
 #[derive(Serialize, JsonSchema, Debug, PartialEq)]
+#[schemars(rename = "LyricBackground")]
 pub(super) struct Background {
     pub(super) text: String,
     pub(super) words: Vec<LyricWord>,

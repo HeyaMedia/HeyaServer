@@ -237,6 +237,7 @@ async fn set_markers(
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "LyricsSettings")]
 struct Lyrics {
     /// The services to ask, the preferred one first: `unison` and `lrclib`.
     /// Those that are left out are not asked, and what they gave stays hidden.
