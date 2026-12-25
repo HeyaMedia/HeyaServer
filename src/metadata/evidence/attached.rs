@@ -91,12 +91,7 @@ pub(super) async fn series(
         || stylized == key
         || name
             .split_once(':')
-            .is_some_and(|(short, _)| clean(short) == key)
-        || ["Star Wars ", "Marvel's ", "DC's "].iter().any(|prefix| {
-            local
-                .strip_prefix(prefix)
-                .is_some_and(|rest| comparable(rest) == stylized)
-        });
+            .is_some_and(|(short, _)| clean(short) == key);
     if key.len() < 4
         || clean(alias) != stylized
         || (!title_year && (clean(dir) != key || !related || first.abs_diff(year) > 1))

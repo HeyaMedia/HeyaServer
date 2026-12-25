@@ -547,7 +547,19 @@ pub(super) fn same_title(wanted: &Discovery, candidates: &[Hit]) -> Option<Uuid>
             return same.next().is_none().then_some(hit.id).flatten();
         }
     }
-    None
+    // A hit carries the main title only. The lookup can know a film or series
+    // by an alias, which the record of its only candidate then has to show.
+    match candidates {
+        [hit]
+            if !album
+                && hit.kind == wanted.kind
+                && hit.candidate.is_none()
+                && year(hit.date.as_deref()) == Some(released) =>
+        {
+            hit.id
+        }
+        _ => None,
+    }
 }
 
 /// What the local item would be searched with.
@@ -805,7 +817,31 @@ pub(super) async fn load_with(
 
 #[cfg(test)]
 mod tests {
-    use super::{after_number, isrc};
+    use super::{Discovery, Hit, Uuid, after_number, isrc, same_title};
+
+    #[test]
+    fn a_lone_series_of_the_year_is_left_for_its_record_to_name() {
+        let wanted = Discovery {
+            kind: "tv".into(),
+            query: Some("Long Name Show".into()),
+            year: Some(2022),
+            ..Default::default()
+        };
+        let hit = Hit {
+            id: Some(Uuid::from_u128(1)),
+            kind: "tv".into(),
+            title: "Show".into(),
+            date: Some("2022-09-21".into()),
+            ..Default::default()
+        };
+        assert_eq!(same_title(&wanted, &[hit.clone()]), hit.id);
+        assert_eq!(same_title(&wanted, &[hit.clone(), hit.clone()]), None);
+        let other = Hit {
+            date: Some("2021".into()),
+            ..hit
+        };
+        assert_eq!(same_title(&wanted, &[other]), None);
+    }
 
     #[test]
     fn a_catalog_number_is_read_over_only_before_the_albums_artist() {

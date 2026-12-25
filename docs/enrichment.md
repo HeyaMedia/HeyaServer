@@ -12,6 +12,7 @@ It checks sidecar (NFO) claims against independent names, years, and provider id
 Conflicting claims stay out of the lookup.
 
 Movies, series, and artists can use a title search when no identifier is available.
+A film or series can also match by an alias. The search must offer one record only, from the same year.
 The year and artist help rank results. They do not prove identity.
 For music, the scanner distinguishes MusicBrainz recording identifiers from release-track identifiers.
 A release group identifies the album. A release identifies a specific edition.
