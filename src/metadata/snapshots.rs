@@ -688,7 +688,10 @@ pub(super) async fn fetch(
                 defer(pool, job, Some(receipt.id), receipt.retry_after).await?;
                 return Ok(());
             }
-            Err(Error::Service { status: 410, .. }) if job.match_state == "ready" => {
+            // A record that a person chose just now is reported to them instead.
+            Err(Error::Service { status: 410, .. })
+                if job.match_state == "ready" || job.review_choice_key.is_none() =>
+            {
                 return clear(pool, job).await;
             }
             Err(error) => {
@@ -1393,15 +1396,52 @@ pub(crate) async fn clear_projection(tx: &mut Tx<'_>, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// The record of an item is gone. The item is looked for again like a new one:
+/// a season or an episode through its parent, any other by itself.
 async fn clear(pool: &PgPool, job: &Job) -> Result<()> {
+    // One that went before it was ever read may be found once more, so the
+    // next search waits.
+    let read = job.document_key.is_some();
     let mut tx = pool.begin().await?;
+    // The parent is locked first, as its publication does.
+    let parent: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT parent_id FROM entities WHERE id=$1 AND kind IN ('season','episode')",
+    )
+    .bind(job.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(parent) = parent {
+        sqlx::query("SELECT FROM entity_metadata WHERE entity_id=$1 FOR NO KEY UPDATE")
+            .bind(parent)
+            .execute(&mut *tx)
+            .await?;
+    }
     if !job.lock(&mut tx).await? {
         return Ok(());
     }
     clear_projection(&mut tx, job.id).await?;
-    sqlx::query("UPDATE entity_metadata SET provider_entity_key=NULL,document_key=NULL,
-        match_state='no_match',last_error='deleted',refreshed_at=now(),next_retry_at=NULL,attempts=0,
-        lookup_request_key=NULL,refresh_request_key=NULL,review_choice_key=NULL
-        WHERE entity_id=$1").bind(job.id).execute(&mut *tx).await?;
+    // What a person dismissed or took back is not searched for by itself.
+    sqlx::query(
+        "UPDATE entity_metadata SET provider_entity_key=NULL,document_key=NULL,
+            match_state=CASE WHEN x.waits THEN 'no_match' ELSE 'queued' END,
+            next_retry_at=CASE WHEN NOT x.waits THEN
+                now()+make_interval(hours=>CASE WHEN $3 THEN 0 ELSE 6 END) END,
+            last_error=NULL,refreshed_at=NULL,attempts=0,lookup_retry_key=$4,
+            lookup_request_key=NULL,refresh_request_key=NULL,review_choice_key=NULL
+         FROM (SELECT $2 OR dismissed_fingerprint IS NOT NULL AS waits
+               FROM entity_metadata WHERE entity_id=$1) x
+         WHERE entity_id=$1",
+    )
+    .bind(job.id)
+    .bind(parent.is_some())
+    .bind(read)
+    .bind(Uuid::now_v7())
+    .execute(&mut *tx)
+    .await?;
+    if let Some(parent) = parent.flatten()
+        && read
+    {
+        hierarchy::queue(&mut tx, vec![parent]).await?;
+    }
     tx.commit().await.context("remove deleted metadata edition")
 }

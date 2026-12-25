@@ -31,6 +31,7 @@ struct Catalogue {
     submissions: Vec<Value>,
     rejected: BTreeSet<String>,
     throttled: BTreeSet<Uuid>,
+    gone: BTreeSet<Uuid>,
     pending: BTreeMap<Uuid, Uuid>,
     receipts: BTreeMap<Uuid, String>,
     discographies: BTreeMap<Uuid, Value>,
@@ -154,6 +155,9 @@ async fn lookup(State(index): State<Index>, Json(payload): Json<Value>) -> Json<
 async fn record(State(index): State<Index>, Path(id): Path<Uuid>, request: HeaderMap) -> Response {
     let mut index = index.lock().unwrap();
     *index.requests.entry((id, "record".to_owned())).or_default() += 1;
+    if index.gone.contains(&id) {
+        return (StatusCode::GONE, Json(json!({"code":"deleted"}))).into_response();
+    }
     if index.throttled.contains(&id) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -742,4 +746,124 @@ async fn identity_conflict_backoff_and_rescan_stability() {
     let claims = &conflicts[0]["evidence"]["ids"];
     assert_eq!(claims["tvdb"], "9762");
     assert_eq!(claims["tvmaze"], "8762");
+}
+
+/// A record that is removed frees its item for the one that takes its place.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_item_whose_record_is_gone_is_looked_for_again() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let roots = tempfile::tempdir().unwrap();
+    let mut index = Catalogue::default();
+    let film = index.root("movie", "The Long Tide", json!({}));
+    let tv = index.root("tv", "Blue Harbor", json!({}));
+    let season = index.edition("season", "Season 1", json!({"series_id":"100","number":1}));
+    index.link(tv, "season", season, json!({"position":1}));
+    let episode = |index: &mut Catalogue, title: &str| {
+        let id = index.edition(
+            "episode",
+            title,
+            json!({"series_id":"100","season":1,"episode":1}),
+        );
+        index.links.remove(&(season, "episode".to_owned()));
+        index.link(season, "episode", id, json!({"position":1}));
+        id
+    };
+    let wrong = episode(&mut index, "Trailer");
+    let metadata = Metadata::start(index).await;
+    metadata.configure(&mut service, cache.path());
+    for (name, kind, file) in [
+        ("films", "movies", "The Long Tide (2020).mkv"),
+        ("shows", "tv", "Blue Harbor - S01E01.mkv"),
+    ] {
+        let folder = roots.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        File::create(folder.join(file)).unwrap();
+        let folder = folder.to_str().unwrap();
+        service.cli(&["library", "add", name, kind, folder]).await;
+        service
+            .cli(&["library", "configure", name, "--enrich", "true"])
+            .await;
+        scan(&service, name).await;
+    }
+    let bound = async |kind: &str, record: Uuid| {
+        eventually("the item has its record", async || {
+            service.cli(&["metadata", "sync"]).await;
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM entity_metadata m JOIN entities e ON e.id=m.entity_id
+                 WHERE e.kind=$1 AND m.provider_entity_key=$2 AND m.match_state='ready'
+                   AND m.document_key IS NOT NULL)",
+            )
+            .bind(kind)
+            .bind(record)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            held.then_some(())
+        })
+        .await;
+    };
+    bound("movie", film).await;
+    bound("episode", wrong).await;
+    let mine: Uuid = sqlx::query_scalar("SELECT id FROM entities WHERE kind='movie'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let edit = r#"{"title":"My title"}"#;
+    service
+        .cli(&["metadata", "edit", &mine.to_string(), edit])
+        .await;
+
+    // Both records are removed, and others stand in their places.
+    let (again, right) = {
+        let mut index = metadata.index.lock().unwrap();
+        index.gone.extend([film, wrong]);
+        let again = index.edition("movie", "The Long Tide", json!({}));
+        index.roots.insert("movie".to_owned(), again);
+        (again, episode(&mut index, "The Crossing"))
+    };
+    let due = async |record: Uuid| {
+        sqlx::query("UPDATE entity_metadata SET next_retry_at=now() WHERE provider_entity_key=$1")
+            .bind(record)
+            .execute(&db)
+            .await
+            .unwrap()
+    };
+    due(film).await;
+    due(wrong).await;
+    bound("movie", again).await;
+    bound("episode", right).await;
+    let title: String = sqlx::query_scalar("SELECT display_title FROM entities WHERE id=$1")
+        .bind(mine)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(title, "My title");
+
+    // A search that still finds a removed record does not go round.
+    let last = {
+        let mut index = metadata.index.lock().unwrap();
+        let last = index.edition("movie", "The Long Tide", json!({}));
+        index.roots.insert("movie".to_owned(), last);
+        index.gone.extend([again, last]);
+        last
+    };
+    due(again).await;
+    for _ in 0..4 {
+        service.cli(&["metadata", "sync"]).await;
+    }
+    assert_eq!(metadata.calls(last, "record"), 1);
+    let waits: bool = sqlx::query_scalar(
+        "SELECT match_state='queued' AND next_retry_at>now()+interval '5 hours'
+         FROM entity_metadata WHERE entity_id=$1",
+    )
+    .bind(mine)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(waits);
 }
