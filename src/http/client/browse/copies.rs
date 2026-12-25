@@ -295,9 +295,28 @@ pub(in crate::http) async fn left_out(
     const KINDS: [&str; 7] = [
         "artist", "album", "track", "movie", "series", "season", "episode",
     ];
+    left_out_of(pool, libraries, age, &KINDS).await
+}
+
+/// The same for the titles at the top of a library alone, which are all that a
+/// count of titles takes away. Songs and episodes are most of the copies.
+pub(in crate::http) async fn left_out_titles(
+    pool: &PgPool,
+    libraries: &[Uuid],
+    age: crate::rights::Age,
+) -> Result<Vec<Uuid>, ApiError> {
+    left_out_of(pool, libraries, age, &["artist", "movie", "series"]).await
+}
+
+async fn left_out_of(
+    pool: &PgPool,
+    libraries: &[Uuid],
+    age: crate::rights::Age,
+    kinds: &[&str],
+) -> Result<Vec<Uuid>, ApiError> {
     let mut left_out = Vec::new();
     for library in libraries {
-        let mut copies = Copies::read(pool, &[*library], &KINDS).await?;
+        let mut copies = Copies::read(pool, &[*library], kinds).await?;
         copies.limit(pool, &[*library], age).await?;
         left_out.extend(copies.hidden);
     }

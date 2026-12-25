@@ -4,7 +4,7 @@
 // Few items have an edited year. Asking for the edit of each item would cost
 // more than the rest of a list of every song.
 mod copies;
-pub(in crate::http) use copies::left_out;
+pub(in crate::http) use copies::{left_out, left_out_titles};
 mod dashboard;
 mod detail;
 mod filters;
@@ -1090,7 +1090,14 @@ async fn browse(
         page.libraries.iter().map(|l| l.id).collect()
     } else if matches!(f.view, View::Home) {
         page.revision = Some(fingerprint(&pool, user).await?);
-        page.libraries = libraries(session, State(pool.clone())).await?.0;
+        // Only the outline and the whole page show how many titles a library
+        // has. The other parts are asked many at once and need their names.
+        let counted = f.section.is_none() && f.part.as_deref().is_none_or(|p| p == "outline");
+        page.libraries = if counted {
+            libraries(session, State(pool.clone())).await?.0
+        } else {
+            named_libraries(&pool, user).await?
+        };
         page.libraries.iter().map(|l| l.id).collect()
     } else {
         sqlx::query_scalar(
@@ -1265,6 +1272,18 @@ async fn browse(
         check_grants(&pool, user, &libraries).await?;
     }
     Ok(Json(BrowseResponse::Library(Box::new(page))))
+}
+
+/// The account's libraries in the order of `libraries`, without their counts.
+async fn named_libraries(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<Library>> {
+    sqlx::query_as(
+        "SELECT l.id,l.name,l.kind,0::bigint AS roots FROM library_access g
+         JOIN libraries l ON l.id=g.library_id
+         WHERE g.account_id=$1 AND l.removed_at IS NULL ORDER BY l.name",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await
 }
 
 async fn check_grants(pool: &PgPool, user: Uuid, libs: &[Uuid]) -> Result<(), ApiError> {

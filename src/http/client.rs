@@ -516,7 +516,7 @@ async fn libraries(
     .fetch_all(&pool)
     .await
     .map_err(ApiError::unavailable)?;
-    let copies = left_out(&pool, &libraries, session.rights.age).await?;
+    let copies = browse::left_out_titles(&pool, &libraries, session.rights.age).await?;
     sqlx::query_as(
         // The kept counts know nothing of ages.
         concat!(
