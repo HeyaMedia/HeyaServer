@@ -167,7 +167,7 @@ pub(super) async fn video_versions(
                     .remove(&source.id)
                     .map(|f| f.probe)
                     .unwrap_or_default();
-                item.display.files.push(source.compact());
+                item.display.files.push(source.compact(false));
             }
         }
     }
@@ -774,6 +774,20 @@ pub(super) async fn detail_credits(pool: &PgPool, item: &mut Item) -> sqlx::Resu
     Ok(())
 }
 
+/// Removes what says nothing: null, an empty object and "no attached picture".
+fn leave_out_empty(value: &mut Value) {
+    match value {
+        Value::Object(fields) => fields.retain(|key, value| {
+            leave_out_empty(value);
+            !(value.is_null()
+                || value.as_object().is_some_and(|object| object.is_empty())
+                || key == "attached_pic" && *value == 0)
+        }),
+        Value::Array(values) => values.iter_mut().for_each(leave_out_empty),
+        _ => {}
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Source {
     item_id: Uuid,
@@ -797,7 +811,9 @@ impl Source {
         format!("file:{}:{}:{}", self.id, self.size_bytes, self.version())
     }
 
-    fn compact(&self) -> Value {
+    /// A `card` names only what is there: a list holds many files, and their
+    /// streams have mostly empty fields.
+    fn compact(&self, card: bool) -> Value {
         let streams:Vec<_>=self.probe["streams"].as_array().into_iter().flatten().filter_map(|s|{
             if !matches!(s["codec_type"].as_str(),Some("video"|"audio"|"subtitle")) {return None;}
             Some(json!({"codec_type":s["codec_type"],"codec_name":s["codec_name"],"width":s["width"],"height":s["height"],
@@ -809,8 +825,13 @@ impl Source {
             .rsplit_once('.')
             .map(|(_, e)| e.to_lowercase())
             .unwrap_or_default();
+        let mut probe =
+            json!({"format":{"duration":self.probe["format"]["duration"]},"streams":streams});
+        if card {
+            leave_out_empty(&mut probe);
+        }
         json!({"id":self.id,"position":self.position,"extension":extension,"size_bytes":self.size_bytes,
-               "available":self.available,"markers":[],"probe":{"format":{"duration":self.probe["format"]["duration"]},"streams":streams}})
+               "available":self.available,"markers":[],"probe":probe})
     }
 }
 
@@ -1256,8 +1277,9 @@ async fn card_facts(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<HashMap<Uuid,
     let rows: Vec<StreamRow> = sqlx::query_as(
         "SELECT s.file_id,f.duration_ms::bigint AS duration_ms,s.kind,s.codec,s.width,s.height,
                 s.channels,s.language,s.title,s.hdr,s.stream_index
-         FROM file_streams s JOIN library_files f ON f.id=s.file_id
-         WHERE s.file_id=ANY($1) AND s.source='embedded' ORDER BY s.file_id,s.stream_index",
+         FROM library_files f JOIN file_streams s ON s.file_id=f.id
+         WHERE f.id=ANY($1) AND s.source='embedded' AND s.kind<>'subtitle'
+         ORDER BY s.file_id,s.stream_index",
     )
     .bind(files)
     .fetch_all(pool)
@@ -1510,8 +1532,10 @@ pub(super) async fn decorate_selection(
                 && matches!(i.kind.as_str(), "movie" | "episode" | "audiobook" | "book")
                 && !(i.kind == "audiobook" && !selection.parents.is_empty())
             {
+                // The item that was asked for keeps every field.
                 src.probe = probe.clone();
-                i.display.files.push(src.compact());
+                let card = !wanted.wanted(i);
+                i.display.files.push(src.compact(card));
             }
         }
     }
@@ -1631,5 +1655,37 @@ mod tests {
         ] {
             assert_eq!(image_url(&json!({"path":bad}), "poster"), None);
         }
+    }
+
+    #[test]
+    fn a_card_file_names_only_what_is_there() {
+        let source = Source {
+            item_id: Uuid::nil(),
+            id: Uuid::nil(),
+            library_path_id: Uuid::nil(),
+            kind: "movie".into(),
+            position: 0,
+            path: "a.mkv".into(),
+            size_bytes: 0,
+            modified_at: chrono::Utc::now(),
+            available: false,
+            probe: json!({"streams": [{"codec_type": "video", "codec_name": "hevc", "width": 3840,
+                "disposition": {"attached_pic": 0}}]}),
+        };
+        let card = source.compact(true);
+        assert_eq!(
+            card["probe"],
+            json!({"streams": [{"codec_type": "video", "codec_name": "hevc", "width": 3840}]})
+        );
+        assert_eq!(
+            (&card["available"], &card["size_bytes"], &card["markers"]),
+            (&json!(false), &json!(0), &json!([]))
+        );
+        let whole = source.compact(false);
+        assert!(whole["probe"]["streams"][0]["height"].is_null());
+        assert_eq!(
+            whole["probe"]["streams"][0]["disposition"]["attached_pic"],
+            0
+        );
     }
 }
