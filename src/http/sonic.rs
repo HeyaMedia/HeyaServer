@@ -363,6 +363,7 @@ async fn listed(
     let mut tx = snapshot(pool).await?;
     let mut options = mixes::options(&mut tx, user).await?;
     options.extend(mixes::made_options(&mut tx, user, made).await?);
+    mixes::pictured(&mut tx, user, &mut options).await?;
     tx.commit().await?;
     Ok(Json(options))
 }

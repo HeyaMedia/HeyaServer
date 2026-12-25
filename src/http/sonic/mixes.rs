@@ -59,6 +59,28 @@ pub(super) struct MixOption {
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Up to four distinct album covers, ordered by strength of the mix's seed evidence.
     covers: Vec<MixCover>,
+    /// An artist of the mix with a picture: the strongest seed, or for a mix
+    /// about no one artist, the one with most of its songs. Within one answer
+    /// an artist is named twice only when no other is left.
+    artist: Option<MixArtist>,
+    /// The albums behind the mix, the strongest first, one entry for each song.
+    #[serde(skip)]
+    seeds: Vec<Uuid>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct MixArtist {
+    item_id: Uuid,
+    title: String,
+    /// The picture to ask the item for.
+    role: ArtistRole,
+}
+
+#[derive(Serialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum ArtistRole {
+    Portrait,
+    Backdrop,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -277,6 +299,18 @@ async fn taste_center(
     ))
 }
 
+/// Seed tracks in the order in which they speak for a mix.
+fn strongest_first(mut source: Vec<&Track>, mix: Mix) -> Vec<&Track> {
+    let score = |track: &Track| match mix {
+        Mix::Rediscover => {
+            track.feedback() + (track.age.unwrap_or_default() / REDISCOVER_DAYS).min(4.0)
+        }
+        _ => track.taste(),
+    };
+    source.sort_by(|a, b| score(b).total_cmp(&score(a)).then(a.id.cmp(&b.id)));
+    source
+}
+
 pub(super) async fn options(
     conn: &mut PgConnection,
     user: Uuid,
@@ -285,15 +319,15 @@ pub(super) async fn options(
     let favorites = signals.iter().any(Track::positive);
     let rediscover = evidence(conn, user, Mix::Rediscover).await?;
     let artwork = albums_with_covers(conn, signals.iter().chain(&rediscover)).await?;
+    let source = |id| -> Vec<&Track> {
+        match id {
+            Mix::Favorites => signals.iter().filter(|track| track.positive()).collect(),
+            Mix::Rediscover => rediscover.iter().collect(),
+            _ => signals.iter().collect(),
+        }
+    };
     let covers = |source: Vec<&Track>, id| {
-        let mut source = source;
-        let score = |track: &Track| match id {
-            Mix::Rediscover => {
-                track.feedback() + (track.age.unwrap_or_default() / REDISCOVER_DAYS).min(4.0)
-            }
-            _ => track.taste(),
-        };
-        source.sort_by(|a, b| score(b).total_cmp(&score(a)).then(a.id.cmp(&b.id)));
+        let source = strongest_first(source, id);
         let mut seen = HashSet::new();
         source
             .into_iter()
@@ -357,12 +391,16 @@ pub(super) async fn options(
         songs: None,
         expires_at: None,
         covers: if available {
-            let source = match id {
-                Mix::Favorites => signals.iter().filter(|track| track.positive()).collect(),
-                Mix::Rediscover => rediscover.iter().collect(),
-                _ => signals.iter().collect(),
-            };
-            covers(source, id)
+            covers(source(id), id)
+        } else {
+            Vec::new()
+        },
+        artist: None,
+        seeds: if available {
+            strongest_first(source(id), id)
+                .iter()
+                .map(|track| track.album)
+                .collect()
         } else {
             Vec::new()
         },
@@ -432,9 +470,91 @@ pub(super) async fn made_options(
                 songs: Some(songs.len()),
                 expires_at: Some(mix.expires_at),
                 covers,
+                artist: None,
+                seeds: songs.iter().map(|track| track.album).collect(),
             })
         })
         .collect())
+}
+
+/// Name an artist with a picture for each mix, all from one statement.
+pub(super) async fn pictured(
+    conn: &mut PgConnection,
+    user: Uuid,
+    options: &mut [MixOption],
+) -> Result<(), ApiError> {
+    let albums: Vec<Uuid> = options
+        .iter()
+        .flat_map(|option| option.seeds.iter().copied())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let artists: HashMap<Uuid, (Uuid, String, bool)> =
+        sqlx::query_as::<_, (Uuid, Uuid, String, bool)>(concat!(
+            "SELECT al.id,r.id,r.display_title,picture.portrait
+             FROM unnest($2::uuid[]) x(id)
+             JOIN entities al ON al.id=x.id AND al.kind='album' AND al.available
+             JOIN entities r ON r.id=al.parent_id AND r.kind='artist' AND r.available
+             JOIN library_access g ON g.library_id=r.library_id AND g.account_id=$1
+             JOIN libraries l ON l.id=r.library_id AND l.removed_at IS NULL
+             CROSS JOIN LATERAL (
+                 SELECT bool_or(d.key<>'artwork_backdrop') AS portrait FROM entities_details d
+                 WHERE d.entity_id=r.id AND d.value<>'' AND d.key IN
+                     ('artwork_portrait','artwork_poster','artwork_cover','artwork_backdrop')
+             ) picture
+             WHERE picture.portrait IS NOT NULL",
+            crate::rights::age_open!("r", "$1")
+        ))
+        .bind(user)
+        .bind(albums)
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|(album, id, title, portrait)| (album, (id, title, portrait)))
+        .collect();
+    let mut named = HashSet::new();
+    for option in options {
+        // Each artist once, with the number of the mix's songs, strongest first.
+        let mut found: Vec<(&(Uuid, String, bool), usize)> = Vec::new();
+        let mut at = HashMap::new();
+        for artist in option.seeds.iter().filter_map(|album| artists.get(album)) {
+            let place = *at.entry(artist.0).or_insert_with(|| {
+                found.push((artist, 0));
+                found.len() - 1
+            });
+            found[place].1 += 1;
+        }
+        if matches!(
+            option.kind,
+            MixKind::Daily
+                | MixKind::Discovery
+                | MixKind::Genre
+                | MixKind::Mood
+                | MixKind::Decade
+                | MixKind::Artist
+        ) {
+            // A stable sort: of equals the stronger seed stays first.
+            found.sort_by_key(|(_, songs)| std::cmp::Reverse(*songs));
+        }
+        // Copies of an artist in two libraries are one artist here.
+        let chosen = found
+            .iter()
+            .find(|(artist, _)| !named.contains(&artist.1.to_lowercase()))
+            .or(found.first());
+        option.artist = chosen.map(|((id, title, portrait), _)| {
+            named.insert(title.to_lowercase());
+            MixArtist {
+                item_id: *id,
+                title: title.clone(),
+                role: if *portrait {
+                    ArtistRole::Portrait
+                } else {
+                    ArtistRole::Backdrop
+                },
+            }
+        });
+    }
+    Ok(())
 }
 
 /// The songs of one made mix, in its order.

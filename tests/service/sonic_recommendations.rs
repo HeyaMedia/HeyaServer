@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::support::{Api, Postgres, Service};
+use super::support::{Api, Postgres, RunningService, Service};
 
 #[path = "../../src/sonic/projection.rs"]
 mod projection;
@@ -197,6 +197,67 @@ async fn mixes(api: &Api<'_>) -> BTreeMap<String, bool> {
         .collect()
 }
 
+/// The artist that each mix names for its cover.
+async fn mix_artists(
+    db: &PgPool,
+    service: &Service,
+    server: &RunningService,
+    tracks: &BTreeMap<&'static str, Track>,
+) {
+    // A has a portrait, E a backdrop alone, B no picture. Secret has one, in a
+    // library that this account may not see.
+    let [a, b, e, secret] = ["seed", "nearest", "old", "secret"].map(|name| &tracks[name]);
+    for (artist, key) in [
+        (a.artist, "artwork_portrait"),
+        (e.artist, "artwork_backdrop"),
+        (secret.artist, "artwork_portrait"),
+    ] {
+        sqlx::query("INSERT INTO entities_details(entity_id,key,value) VALUES($1,$2,'/a.jpg')")
+            .bind(artist)
+            .bind(key)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let credentials = service.account("pictures", "music").await;
+    for (track, plays) in [(a, 3), (b, 9), (e, 2), (secret, 9)] {
+        sqlx::query(
+            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,play_count,
+                                         last_played_at)
+             SELECT id,$1,0,'ms',$2,now()-interval '40 days' FROM accounts
+             WHERE username='pictures'",
+        )
+        .bind(track.item)
+        .bind(plays)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    let api = Api::login(service, server, &credentials).await;
+    let answer = api.get("/v1/music/mixes").await;
+    let artist = |mix: &str| {
+        let rows = answer.as_array().unwrap().iter();
+        rows.filter(|row| row["id"] == mix)
+            .map(|row| row["artist"].clone())
+            .next()
+            .unwrap()
+    };
+    let (daily, rediscover) = (artist("daily"), artist("rediscover"));
+    let pictured = |found: &Value| {
+        let id: Uuid = found["item_id"].as_str().unwrap().parse().unwrap();
+        assert!(id == a.artist || id == e.artist, "{answer}");
+        let role = if id == a.artist {
+            "portrait"
+        } else {
+            "backdrop"
+        };
+        assert_eq!(found["role"], role, "{answer}");
+        id
+    };
+    assert_ne!(pictured(&daily), pictured(&rediscover), "{answer}");
+    assert!(artist("favorites").is_null(), "{answer}");
+}
+
 async fn patch(api: &Api<'_>, section: &str, set: Value) {
     let path = format!("/v1/profile/{section}");
     let prior = api.get(&path).await;
@@ -368,6 +429,7 @@ async fn run(storage: &str, count: i64) {
     assert!(similar(&outsider, secret).await.is_empty());
     guest_djs(&db, &viewer, &outsider, &tracks).await;
     mixes_and_feedback(&db, &viewer, &cold, &tracks).await;
+    mix_artists(&db, &service, &server, &tracks).await;
     sqlx::query("UPDATE entity_progress SET last_played_at=now(),play_count=1 WHERE entity_id=$1")
         .bind(seed.item)
         .execute(&db)
