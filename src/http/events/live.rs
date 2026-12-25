@@ -156,6 +156,11 @@ enum Event<'a> {
     },
     /// The account's queue has a new revision.
     Queue {},
+    /// A preview or an import of lists moved on.
+    Import {
+        #[serde(flatten)]
+        progress: crate::services::runs::Event,
+    },
     /// Another client or an administrator controls this session's player.
     Command {
         #[serde(flatten)]
@@ -332,6 +337,7 @@ async fn serve(
 ) {
     let mut state = StreamState::new();
     let mut signals = players::subscribe();
+    let mut imports = crate::services::runs::events();
     let players = || Event::Players {
         view: players::view(session.user, session.id),
     };
@@ -353,6 +359,14 @@ async fn serve(
                         send(socket, Event::Queue {}).await,
                     Err(broadcast::error::RecvError::Lagged(_)) =>
                         send(socket, players()).await && send(socket, Event::Queue {}).await,
+                    _ => true,
+                };
+                if !sent { break; }
+            }
+            progress = imports.recv(), if state.scope.is_some() => {
+                let sent = match progress {
+                    Ok(progress) if progress.account == session.user =>
+                        send(socket, Event::Import { progress }).await,
                     _ => true,
                 };
                 if !sent { break; }

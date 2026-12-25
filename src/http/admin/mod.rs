@@ -90,7 +90,7 @@ impl Editor {
 
 /// An administrator with a password sign-in. Every account and session route
 /// takes this, so that an API token cannot manage accounts.
-struct AccountAdmin(Admin);
+pub(super) struct AccountAdmin(pub(super) Admin);
 
 impl OperationInput for AccountAdmin {}
 impl FromRequestParts<PgPool> for AccountAdmin {
@@ -133,8 +133,15 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
         op,
         match id {
             "adminAddLibrary" | "adminConfigureLibrary" => &["admin_required", "root_not_allowed"],
-            "adminUsers" | "adminCreateUser" | "adminChangeUser" | "adminDeleteUser"
-            | "adminSessions" | "adminRevokeSession" => &["admin_required", "sign_in_required"],
+            "adminUsers"
+            | "adminCreateUser"
+            | "adminChangeUser"
+            | "adminDeleteUser"
+            | "adminSessions"
+            | "adminRevokeSession"
+            | "adminAddServiceServer"
+            | "adminChangeServiceServer"
+            | "adminRemoveServiceServer" => &["admin_required", "sign_in_required"],
             _ => &["admin_required"],
         },
     );

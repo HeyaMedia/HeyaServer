@@ -1,0 +1,628 @@
+//! Plex: plex.tv for the sign-in, a server at home for playlists. This file is
+//! the only place where a Plex token leaves the server.
+//!
+//! The token of the plex.tv account lives in memory during a sign-in only. The
+//! token of one server is kept, sealed, and goes to that server alone, as a
+//! header, after the server has given its machine ID.
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+
+use chrono::{DateTime, Utc};
+use reqwest::{
+    Client, Method, RequestBuilder, Response, Url,
+    header::{ACCEPT, HeaderValue, RETRY_AFTER},
+};
+use serde_json::Value;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::Stop;
+use crate::addresses::private_ip;
+
+/// The longest playlist that is read.
+pub(crate) const MAX_ENTRIES: usize = 10_000;
+const PAGE: usize = 200;
+/// Playlists of one account.
+const MAX_LISTS: usize = 2_000;
+const MAX_BODY: usize = 16 << 20;
+/// How long one answer may take.
+const TIMEOUT: Duration = Duration::from_secs(30);
+const PRODUCT: &str = "Heya";
+
+const PLEX_TV: &str = "https://plex.tv";
+const SIGN_IN_PAGE: &str = "https://app.plex.tv/auth";
+
+/// plex.tv, or an imitation of it on this computer for the tests.
+static ACCOUNT_SERVICE: LazyLock<String> = LazyLock::new(|| {
+    std::env::var("HEYA_PLEX_TV_URL")
+        .ok()
+        .filter(|value| loopback(value))
+        .map_or_else(
+            || PLEX_TV.to_owned(),
+            |value| value.trim_end_matches('/').to_owned(),
+        )
+});
+
+fn loopback(address: &str) -> bool {
+    Url::parse(address).is_ok_and(|url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+    })
+}
+
+fn builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .timeout(TIMEOUT)
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent("heya")
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+static ONLINE: LazyLock<Option<Client>> = LazyLock::new(|| builder().build().ok());
+/// A server at home is asked directly, never through a proxy.
+static HOME: LazyLock<Option<Client>> = LazyLock::new(|| builder().no_proxy().build().ok());
+
+/// One request at a time for each server.
+static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// A token. Never serialized, logged or shown by `Debug`, and wiped on drop.
+pub(crate) struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub(crate) fn new(value: &str) -> Option<Self> {
+        (!value.is_empty() && value.len() <= 4096 && value.bytes().all(|b| b.is_ascii_graphic()))
+            .then(|| Self(Zeroizing::new(value.to_owned())))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    fn header(&self) -> Result<HeaderValue, Stop> {
+        let mut header =
+            HeaderValue::from_bytes(self.0.as_bytes()).map_err(|_| Stop("token_refused"))?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(redacted)")
+    }
+}
+
+/// An address that an administrator may enter: http or https, a host and a
+/// port, nothing else.
+pub(crate) fn address(text: &str) -> Option<String> {
+    let url = Url::parse(text.trim()).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path() == "/"
+        && url.as_str().len() <= 2048)
+        .then(|| url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// The status, or how long the service asks to wait.
+async fn send(call: RequestBuilder, unreachable: &'static str) -> Result<Response, Stop> {
+    for _ in 0..4 {
+        let again = call.try_clone().ok_or(Stop("service_unavailable"))?;
+        // The error names the address, so it is dropped.
+        let response = again.send().await.map_err(|_| Stop(unreachable))?;
+        match response.status().as_u16() {
+            200 | 201 => return Ok(response),
+            401 | 498 => return Err(Stop("token_refused")),
+            403 => return Err(Stop("no_access")),
+            404 => return Err(Stop("remote_missing")),
+            429 | 503 => {
+                let pause = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(5);
+                tokio::time::sleep(Duration::from_secs(pause).min(Duration::from_secs(30))).await;
+            }
+            _ => return Err(Stop("service_unavailable")),
+        }
+    }
+    Err(Stop("service_unavailable"))
+}
+
+async fn json(mut response: Response) -> Result<Value, Stop> {
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| Stop("service_unavailable"))?
+    {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err(Stop("unreadable"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| Stop("unreadable"))
+}
+
+/// A number or a text that names something.
+fn id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.is_empty() && text.len() <= 160 => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn text(value: &Value) -> String {
+    value
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(500)
+        .collect()
+}
+
+// The account service.
+
+fn account_call(
+    method: Method,
+    path: &str,
+    client_id: &str,
+    token: Option<&Secret>,
+) -> Result<RequestBuilder, Stop> {
+    let client = ONLINE.as_ref().ok_or(Stop("service_unavailable"))?;
+    let mut call = client
+        .request(method, format!("{}{path}", *ACCOUNT_SERVICE))
+        .header(ACCEPT, "application/json")
+        .header("X-Plex-Product", PRODUCT)
+        .header("X-Plex-Client-Identifier", client_id);
+    if let Some(token) = token {
+        call = call.header("X-Plex-Token", token.header()?);
+    }
+    Ok(call)
+}
+
+pub(crate) struct Pin {
+    pub(crate) id: String,
+    pub(crate) code: String,
+    /// The page where the person allows Heya.
+    pub(crate) url: String,
+}
+
+pub(crate) async fn pin(client_id: &str) -> Result<Pin, Stop> {
+    let call = account_call(Method::POST, "/api/v2/pins?strong=true", client_id, None)?;
+    let answer = json(send(call, "service_unavailable").await?).await?;
+    let id = id(&answer["id"])
+        .filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or(Stop("service_unavailable"))?;
+    let code = answer["code"]
+        .as_str()
+        .filter(|code| !code.is_empty() && code.len() <= 128)
+        .filter(|code| code.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or(Stop("service_unavailable"))?
+        .to_owned();
+    // The page reads its parameters after the `#`.
+    let url = format!(
+        "{SIGN_IN_PAGE}#?clientID={client_id}&code={code}&context%5Bdevice%5D%5Bproduct%5D={PRODUCT}"
+    );
+    Ok(Pin { id, code, url })
+}
+
+/// The account token, once the person has allowed Heya.
+pub(crate) async fn pin_token(client_id: &str, pin: &str) -> Result<Option<Secret>, Stop> {
+    let call = account_call(Method::GET, &format!("/api/v2/pins/{pin}"), client_id, None)?;
+    let mut answer = json(send(call, "service_unavailable").await?).await?;
+    let token = match answer["authToken"].take() {
+        Value::String(token) => {
+            let token = Zeroizing::new(token);
+            Secret::new(&token)
+        }
+        _ => None,
+    };
+    Ok(token)
+}
+
+pub(crate) struct User {
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
+pub(crate) async fn user(client_id: &str, token: &Secret) -> Result<User, Stop> {
+    let call = account_call(Method::GET, "/api/v2/user", client_id, Some(token))?;
+    let answer = json(send(call, "service_unavailable").await?).await?;
+    Ok(User {
+        id: id(&answer["id"]).ok_or(Stop("service_unavailable"))?,
+        name: Some(text(&answer["username"]))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| text(&answer["title"])),
+    })
+}
+
+/// The token of one server for this account. `no_access` when the account has
+/// none there.
+pub(crate) async fn server_token(
+    client_id: &str,
+    token: &Secret,
+    machine_id: &str,
+) -> Result<Secret, Stop> {
+    let call = account_call(
+        Method::GET,
+        "/api/v2/resources?includeHttps=1",
+        client_id,
+        Some(token),
+    )?;
+    let mut answer = json(send(call, "service_unavailable").await?).await?;
+    let mut found = None;
+    for resource in answer.as_array_mut().ok_or(Stop("service_unavailable"))? {
+        if let Value::String(value) = resource["accessToken"].take() {
+            let value = Zeroizing::new(value);
+            if resource["clientIdentifier"].as_str() == Some(machine_id) {
+                found = Secret::new(&value);
+            }
+        }
+    }
+    found.ok_or(Stop("no_access"))
+}
+
+// A server at home.
+
+/// The client for a server at `url`. Plain HTTP carries the token readably, so
+/// it is for addresses at home only, and the client goes to the addresses that
+/// were checked. HTTPS may go anywhere.
+async fn reach(url: &str) -> Result<Client, Stop> {
+    let unreachable = || Stop("server_unreachable");
+    let parsed = Url::parse(url).map_err(|_| unreachable())?;
+    if parsed.scheme() == "https" {
+        return HOME.clone().ok_or_else(unreachable);
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(unreachable)?
+        .trim_matches(['[', ']']);
+    let port = parsed.port_or_known_default().ok_or_else(unreachable)?;
+    let found: Vec<SocketAddr> = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| unreachable())?
+    .map_err(|_| unreachable())?
+    .collect();
+    if found.is_empty() {
+        return Err(unreachable());
+    }
+    if !found.iter().all(|address| private_ip(address.ip())) {
+        return Err(Stop("needs_https"));
+    }
+    builder()
+        .no_proxy()
+        .resolve_to_addrs(host, &found)
+        .build()
+        .map_err(|_| unreachable())
+}
+
+/// The machine ID that the server at `url` gives. No token is sent.
+pub(crate) async fn identity(url: &str) -> Result<String, Stop> {
+    ask_identity(&reach(url).await?, url).await
+}
+
+async fn ask_identity(client: &Client, url: &str) -> Result<String, Stop> {
+    let call = client
+        .get(format!("{url}/identity"))
+        .header(ACCEPT, "application/json");
+    // A server that is starting or busy does not answer either.
+    let not_plex = |stop: Stop| match stop.0 {
+        "server_unreachable" | "service_unavailable" => Stop("server_unreachable"),
+        _ => Stop("not_plex"),
+    };
+    let answer = json(send(call, "server_unreachable").await.map_err(not_plex)?)
+        .await
+        .map_err(not_plex)?;
+    answer["MediaContainer"]["machineIdentifier"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 160)
+        .map(str::to_owned)
+        .ok_or(Stop("not_plex"))
+}
+
+/// A server that has just given the expected machine ID.
+pub(crate) struct Server {
+    client: Client,
+    url: String,
+    client_id: String,
+    token: Secret,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub(crate) struct Playlist {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// `audio` or `video`.
+    pub(crate) kind: &'static str,
+    pub(crate) smart: bool,
+    /// Plex also counts entries whose file is gone.
+    pub(crate) count: usize,
+    pub(crate) changed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Entry {
+    /// The title there.
+    pub(crate) item: String,
+    /// The place in the list there. A smart list has none.
+    pub(crate) entry: Option<String>,
+    /// `track`, `movie` or `episode`.
+    pub(crate) kind: &'static str,
+    pub(crate) title: String,
+    /// The artist of a song, the show of an episode.
+    pub(crate) artist: String,
+    /// The album of a song, the season of an episode.
+    pub(crate) album: String,
+    pub(crate) season_number: Option<i32>,
+    pub(crate) episode_number: Option<i32>,
+    pub(crate) duration_ms: Option<i64>,
+    pub(crate) path: Option<String>,
+    pub(crate) size_bytes: Option<i64>,
+    pub(crate) mbid: Option<Uuid>,
+    pub(crate) imdb: Option<String>,
+    pub(crate) tmdb: Option<String>,
+    pub(crate) tvdb: Option<String>,
+}
+
+fn playlist(value: &Value) -> Option<Playlist> {
+    let kind = match value["playlistType"].as_str()? {
+        "audio" => "audio",
+        "video" => "video",
+        _ => return None,
+    };
+    Some(Playlist {
+        id: id(&value["ratingKey"]).filter(|id| id.bytes().all(|b| b.is_ascii_digit()))?,
+        name: text(&value["title"]),
+        kind,
+        smart: value["smart"] == Value::Bool(true) || value["smart"] == 1 || value["smart"] == "1",
+        count: value["leafCount"].as_u64().unwrap_or(0) as usize,
+        changed_at: value["updatedAt"]
+            .as_i64()
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
+    })
+}
+
+fn entry(value: &Value) -> Result<Entry, Stop> {
+    let kind = match value["type"].as_str() {
+        Some("track") => "track",
+        Some("episode") => "episode",
+        // Clips and home videos are matched as films are.
+        Some("movie" | "clip") => "movie",
+        _ => return Err(Stop("unreadable")),
+    };
+    let number = |key: &str| value[key].as_i64().and_then(|n| i32::try_from(n).ok());
+    let part = &value["Media"][0]["Part"][0];
+    let mut entry = Entry {
+        item: id(&value["ratingKey"]).ok_or(Stop("unreadable"))?,
+        entry: id(&value["playlistItemID"]),
+        kind,
+        title: text(&value["title"]),
+        duration_ms: value["duration"].as_i64().filter(|&ms| ms >= 0),
+        path: part["file"]
+            .as_str()
+            .filter(|path| !path.is_empty() && path.len() <= 4096 && !path.contains('\0'))
+            .map(str::to_owned),
+        size_bytes: part["size"].as_i64().filter(|&size| size >= 0),
+        ..Entry::default()
+    };
+    match kind {
+        "track" => {
+            entry.artist = Some(text(&value["originalTitle"]))
+                .filter(|artist| !artist.is_empty())
+                .unwrap_or_else(|| text(&value["grandparentTitle"]));
+            entry.album = text(&value["parentTitle"]);
+        }
+        "episode" => {
+            entry.artist = text(&value["grandparentTitle"]);
+            entry.album = text(&value["parentTitle"]);
+            entry.season_number = number("parentIndex");
+            entry.episode_number = number("index");
+        }
+        _ => {}
+    }
+    for guid in value["Guid"].as_array().into_iter().flatten() {
+        let Some((scheme, rest)) = guid["id"].as_str().and_then(|id| id.split_once("://")) else {
+            continue;
+        };
+        let rest = rest.trim_matches('/');
+        if rest.is_empty() || rest.len() > 80 {
+            continue;
+        }
+        match scheme {
+            "mbid" => entry.mbid = rest.parse().ok(),
+            "imdb" => entry.imdb = Some(rest.to_owned()),
+            "tmdb" => entry.tmdb = Some(rest.to_owned()),
+            "tvdb" => entry.tvdb = Some(rest.to_owned()),
+            _ => {}
+        }
+    }
+    Ok(entry)
+}
+
+impl Server {
+    /// Check that `url` still is the machine that was added, then hold its token.
+    pub(crate) async fn open(
+        url: &str,
+        machine_id: &str,
+        client_id: &str,
+        token: Secret,
+    ) -> Result<Self, Stop> {
+        let client = reach(url).await?;
+        if ask_identity(&client, url).await? != machine_id {
+            return Err(Stop("not_this_server"));
+        }
+        let turn = TURNS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(url.to_owned())
+            .or_default()
+            .clone();
+        Ok(Self {
+            client,
+            url: url.to_owned(),
+            client_id: client_id.to_owned(),
+            token,
+            turn,
+        })
+    }
+
+    /// `path` is built here from digits alone.
+    async fn get(&self, path: &str) -> Result<Value, Stop> {
+        let call = self
+            .client
+            .get(format!("{}{path}", self.url))
+            .header(ACCEPT, "application/json")
+            .header("X-Plex-Product", PRODUCT)
+            .header("X-Plex-Client-Identifier", &self.client_id)
+            .header("X-Plex-Token", self.token.header()?);
+        let _turn = self.turn.lock().await;
+        let mut answer = json(send(call, "server_unreachable").await?).await?;
+        match answer["MediaContainer"].take() {
+            Value::Object(container) => Ok(Value::Object(container)),
+            _ => Err(Stop("unreadable")),
+        }
+    }
+
+    /// Every entry of one paged answer. The service may ignore the paging, so
+    /// what came is counted.
+    async fn all(&self, path: &str, limit: usize) -> Result<Vec<Value>, Stop> {
+        let mut rows: Vec<Value> = Vec::new();
+        let mut total = None;
+        let join = if path.contains('?') { '&' } else { '?' };
+        loop {
+            let mut page = self
+                .get(&format!(
+                    "{path}{join}X-Plex-Container-Start={}&X-Plex-Container-Size={PAGE}",
+                    rows.len()
+                ))
+                .await?;
+            let size = page["size"].as_u64().map(|n| n as usize);
+            // An answer without paging holds everything and says no total.
+            let now = page["totalSize"]
+                .as_u64()
+                .map(|n| n as usize)
+                .or(size.filter(|_| rows.is_empty()))
+                .ok_or(Stop("incomplete"))?;
+            if total.is_some_and(|before| before != now) {
+                return Err(Stop("remote_changed"));
+            }
+            total = Some(now);
+            if now > limit {
+                return Err(Stop("too_long"));
+            }
+            if page["offset"]
+                .as_u64()
+                .is_some_and(|offset| offset as usize != rows.len())
+            {
+                return Err(Stop("incomplete"));
+            }
+            let found = match page["Metadata"].take() {
+                Value::Array(found) => found,
+                Value::Null => Vec::new(),
+                _ => return Err(Stop("unreadable")),
+            };
+            let empty = found.is_empty();
+            rows.extend(found);
+            if rows.len() == now {
+                return Ok(rows);
+            }
+            if empty || rows.len() > now {
+                return Err(Stop("incomplete"));
+            }
+        }
+    }
+
+    /// The audio and video playlists of the account.
+    pub(crate) async fn playlists(&self) -> Result<Vec<Playlist>, Stop> {
+        let rows = self.all("/playlists?type=15", MAX_LISTS).await?;
+        Ok(rows.iter().filter_map(playlist).collect())
+    }
+
+    async fn playlist(&self, list: &str) -> Result<Playlist, Stop> {
+        let mut answer = self.get(&format!("/playlists/{list}")).await?;
+        answer["Metadata"]
+            .take()
+            .get(0)
+            .and_then(playlist)
+            .ok_or(Stop("remote_missing"))
+    }
+
+    /// The whole playlist, or an error. `progress` hears how much was read.
+    pub(crate) async fn read(
+        &self,
+        list: &str,
+        progress: &(dyn Fn(usize, usize) -> Result<(), Stop> + Send + Sync),
+    ) -> Result<(Playlist, Vec<Entry>), Stop> {
+        if list.is_empty() || !list.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Stop("remote_missing"));
+        }
+        let before = self.playlist(list).await?;
+        let mut entries = Vec::new();
+        let mut total = None;
+        loop {
+            let mut page = self
+                .get(&format!(
+                    "/playlists/{list}/items?includeGuids=1&X-Plex-Container-Start={}&X-Plex-Container-Size={PAGE}",
+                    entries.len()
+                ))
+                .await?;
+            let size = page["size"].as_u64().map(|n| n as usize);
+            let now = page["totalSize"]
+                .as_u64()
+                .map(|n| n as usize)
+                .or(size.filter(|_| entries.is_empty()))
+                .ok_or(Stop("incomplete"))?;
+            if total.is_some_and(|before| before != now) {
+                return Err(Stop("remote_changed"));
+            }
+            total = Some(now);
+            if now > MAX_ENTRIES {
+                return Err(Stop("too_long"));
+            }
+            if page["offset"]
+                .as_u64()
+                .is_some_and(|offset| offset as usize != entries.len())
+            {
+                return Err(Stop("incomplete"));
+            }
+            let found = match page["Metadata"].take() {
+                Value::Array(found) => found,
+                Value::Null => Vec::new(),
+                _ => return Err(Stop("unreadable")),
+            };
+            let empty = found.is_empty();
+            for row in &found {
+                entries.push(entry(row)?);
+            }
+            progress(entries.len(), now)?;
+            if entries.len() == now {
+                break;
+            }
+            if empty || entries.len() > now {
+                return Err(Stop("incomplete"));
+            }
+        }
+        let after = self.playlist(list).await?;
+        if after.changed_at != before.changed_at || after.count != before.count {
+            return Err(Stop("remote_changed"));
+        }
+        Ok((after, entries))
+    }
+}

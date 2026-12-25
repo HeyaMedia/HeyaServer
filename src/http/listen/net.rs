@@ -1,4 +1,5 @@
 //! Keep untrusted feed URLs out of the server's private network.
+use crate::addresses::public_ip;
 use reqwest::{
     Client, Response, StatusCode, Url,
     dns::{Addrs, Name, Resolve, Resolving},
@@ -6,7 +7,7 @@ use reqwest::{
 };
 use std::{
     io,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::{SocketAddr, ToSocketAddrs},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -123,33 +124,6 @@ fn public_host(host: &str) -> bool {
         )
         && host != "home.arpa"
         && !host.ends_with(".home.arpa")
-}
-
-// Exclude local, special-use, and transition networks before opening a socket.
-// The IPv6 allowlist starts with assigned global unicast space.
-fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => !matches!(
-            ip.octets(),
-            [0 | 10 | 127 | 224..=255, ..]
-                | [100, 64..=127, ..]
-                | [169, 254, ..]
-                | [172, 16..=31, ..]
-                | [192, 0, 0 | 2, _]
-                | [192, 88, 99, _]
-                | [192, 168, ..]
-                | [198, 18 | 19, ..]
-                | [198, 51, 100, _]
-                | [203, 0, 113, _]
-        ),
-        IpAddr::V6(ip) => {
-            let [a, b, ..] = ip.segments();
-            a & 0xe000 == 0x2000
-                && a != 0x2002
-                && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
-                && !(a == 0x3fff && b < 0x1000)
-        }
-    }
 }
 
 fn checked_addresses(

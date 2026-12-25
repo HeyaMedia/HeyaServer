@@ -298,6 +298,12 @@ struct Page {
     libraries: Vec<Library>,
     genres: Vec<String>,
     next_offset: Option<u32>,
+    /// How many entries of a linked playlist have no song here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing_count: Option<usize>,
+    /// Those of them that fall between the songs of this page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<crate::services::links::MissingRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3233,6 +3239,30 @@ impl Page {
             if rows.len() > limit as usize {
                 rows.pop();
                 self.next_offset = (!shuffle || f.seed.is_some()).then_some(f.offset + limit);
+            }
+            if let Some(list) = list_id
+                && crate::services::links::is_linked(pool, user, list).await?
+            {
+                let mut all = QueryBuilder::new("SELECT DISTINCT b.id");
+                members(&mut all);
+                let shown: Vec<Uuid> = all.build_query_scalar().fetch_all(pool).await?;
+                let missing = crate::services::links::missing_rows(
+                    pool,
+                    user,
+                    list,
+                    &shown.into_iter().collect(),
+                )
+                .await
+                .map_err(ApiError::unavailable)?;
+                self.missing_count = Some(missing.len());
+                // They have a place in the order of the playlist alone.
+                if !shuffle && f.q.trim().is_empty() {
+                    let first = f.offset == 0;
+                    self.missing = missing
+                        .into_iter()
+                        .filter(|row| row.after_item_id.map_or(first, |song| rows.contains(&song)))
+                        .collect();
+                }
             }
             self.put("results", rows);
             return Ok(());

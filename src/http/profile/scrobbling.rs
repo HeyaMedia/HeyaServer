@@ -545,6 +545,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     &[
                         "not_connected",
                         "smart_playlist",
+                        "linked_elsewhere",
                         "remote_forbidden",
                         "busy",
                     ],

@@ -176,13 +176,141 @@ pub(crate) struct Missing {
     artist: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
+/// The name, description and songs as of the last successful sync.
+#[derive(Default)]
 struct State {
     name: String,
     description: String,
     slots: Vec<Slot>,
-    missing: Vec<Missing>,
+}
+
+/// The links of this service.
+macro_rules! links {
+    () => {
+        "list_links k JOIN service_connections c ON c.id=k.connection_id AND c.service='listenbrainz'"
+    };
+}
+
+/// The connection row of the account, which its links belong to.
+async fn connected(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<Uuid> {
+    sqlx::query_scalar(
+        "INSERT INTO service_connections(account_id,service,remote_user,remote_name)
+         SELECT $1,'listenbrainz',u.value,u.value
+         FROM (SELECT (SELECT value FROM config WHERE account_id=$1 AND key=$2) AS value) u
+         ON CONFLICT(account_id,service) DO UPDATE SET remote_user=excluded.remote_user,
+            remote_name=excluded.remote_name
+         RETURNING id",
+    )
+    .bind(account)
+    .bind(USER)
+    .fetch_one(conn)
+    .await
+}
+
+/// A stored song: its ID there, the song here, title, artist and state.
+type SongRow = (Option<String>, Option<Uuid>, String, String, String);
+/// A link: its ID, the playlist there, whether it is followed, the last sync
+/// and why the last one stopped.
+type StatusRow = (Uuid, Uuid, bool, Option<DateTime<Utc>>, Option<String>);
+
+/// The stored songs of a link, and those of them that the library lacks.
+async fn stored(conn: &mut PgConnection, link: Uuid) -> sqlx::Result<(Vec<Slot>, Vec<Missing>)> {
+    let rows: Vec<SongRow> = sqlx::query_as(
+        "SELECT remote_item,entity_id,title,artist,state FROM list_link_items
+         WHERE link_id=$1 ORDER BY position",
+    )
+    .bind(link)
+    .fetch_all(conn)
+    .await?;
+    let mut slots = Vec::new();
+    let mut missing = Vec::new();
+    for (remote, id, title, artist, state) in rows {
+        // A song that only existed here and was deleted is gone.
+        let Some(key) = remote
+            .clone()
+            .or_else(|| id.map(|id| format!("local:{id}")))
+        else {
+            continue;
+        };
+        if let Some(recording_mbid) = remote
+            && id.is_none()
+            && !title.is_empty()
+        {
+            missing.push(Missing {
+                recording_mbid,
+                title,
+                artist,
+            });
+        }
+        slots.push(Slot {
+            key,
+            id,
+            added: state == "added_here",
+        });
+    }
+    Ok((slots, missing))
+}
+
+/// Replace the stored songs of a link. `titles` names them as the service does.
+async fn store(
+    conn: &mut PgConnection,
+    link: Uuid,
+    slots: &[Slot],
+    titles: &HashMap<String, &Track>,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM list_link_items WHERE link_id=$1")
+        .bind(link)
+        .execute(&mut *conn)
+        .await?;
+    let remote: Vec<Option<&str>> = slots
+        .iter()
+        .map(|slot| slot.pushable().then_some(slot.key.as_str()))
+        .collect();
+    let ids: Vec<Option<Uuid>> = slots.iter().map(|slot| slot.id).collect();
+    let names: Vec<&str> = slots
+        .iter()
+        .map(|slot| {
+            titles
+                .get(&slot.key)
+                .map_or("", |track| track.title.as_str())
+        })
+        .collect();
+    let artists: Vec<&str> = slots
+        .iter()
+        .map(|slot| {
+            titles
+                .get(&slot.key)
+                .map_or("", |track| track.artist.as_str())
+        })
+        .collect();
+    let states: Vec<&str> = slots
+        .iter()
+        .map(|slot| match slot.id {
+            None => "missing",
+            Some(_) if slot.added => "added_here",
+            Some(_) => "found",
+        })
+        .collect();
+    // A title that was deleted during the sync is stored as missing.
+    sqlx::query(
+        "INSERT INTO list_link_items
+            (link_id,position,remote_item,entity_id,kind,title,artist,mbid,state,proof)
+         SELECT $1,w.n-1,w.remote,e.id,'track',w.title,w.artist,w.remote::uuid,
+            CASE WHEN e.id IS NULL THEN 'missing' ELSE w.state END,
+            CASE WHEN e.id IS NOT NULL AND w.remote IS NOT NULL THEN 'id' END
+         FROM unnest($2::text[],$3::uuid[],$4::text[],$5::text[],$6::text[])
+            WITH ORDINALITY AS w(remote,song,title,artist,state,n)
+         LEFT JOIN entities e ON e.id=w.song",
+    )
+    .bind(link)
+    .bind(remote)
+    .bind(ids)
+    .bind(names)
+    .bind(artists)
+    .bind(states)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Insert each wanted song of `from` after the song that precedes it there.
@@ -422,10 +550,12 @@ async fn bump(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
 
 #[derive(sqlx::FromRow)]
 struct Link {
+    id: Uuid,
     remote_id: Uuid,
     follow: bool,
     series: Option<String>,
-    state: sqlx::types::Json<State>,
+    name: String,
+    description: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -454,9 +584,12 @@ async fn sync(pool: &PgPool, account: Uuid, list: Uuid, catalogs: &mut Catalogs)
         let code = error
             .downcast_ref::<Stop>()
             .map_or("sync_failed", |stop| stop.0);
-        sqlx::query(
-            "UPDATE playlist_links SET attempted_at=clock_timestamp(),error=$2 WHERE list_id=$1",
-        )
+        sqlx::query(concat!(
+            "UPDATE list_links SET attempted_at=clock_timestamp(),error=$2
+             WHERE id IN (SELECT k.id FROM ",
+            links!(),
+            " WHERE k.list_id=$1)"
+        ))
         .bind(list)
         .bind(code)
         .execute(pool)
@@ -473,12 +606,16 @@ async fn reconcile(
     catalogs: &mut Catalogs,
 ) -> Result<()> {
     let (token, user) = connection(pool, account).await?;
-    let mut link: Link =
-        sqlx::query_as("SELECT remote_id,follow,series,state FROM playlist_links WHERE list_id=$1")
-            .bind(list)
-            .fetch_optional(pool)
-            .await?
-            .ok_or(Stop("not_linked"))?;
+    let mut link: Link = sqlx::query_as(concat!(
+        "SELECT k.id,k.remote_id::uuid AS remote_id,k.direction='in' AS follow,k.series,
+            k.agreed_name AS name,k.agreed_description AS description FROM ",
+        links!(),
+        " WHERE k.list_id=$1"
+    ))
+    .bind(list)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(Stop("not_linked"))?;
     // A generated playlist is replaced by its next edition.
     if link.follow
         && let Some(series) = &link.series
@@ -505,7 +642,11 @@ async fn reconcile(
     }
     let songs = members(&mut *pool.acquire().await?, list).await?;
     let remote = fetch(&token, &user, link.remote_id).await?;
-    let base = &link.state.0;
+    let base = State {
+        name: link.name.clone(),
+        description: link.description.clone(),
+        slots: stored(&mut *pool.acquire().await?, link.id).await?.0,
+    };
     // An empty answer for a list that had songs is not taken as a removal.
     if remote.tracks.is_empty() && base.slots.iter().any(|s| s.pushable() && !s.added) {
         return Err(Stop("remote_emptied").into());
@@ -576,18 +717,6 @@ async fn reconcile(
         .iter()
         .map(|track| (track.recording.to_string(), track))
         .collect();
-    let missing = slots
-        .iter()
-        .filter(|slot| slot.id.is_none())
-        .filter_map(|slot| {
-            let track = titles.get(&slot.key)?;
-            Some(Missing {
-                recording_mbid: slot.key.clone(),
-                title: track.title.clone(),
-                artist: track.artist.clone(),
-            })
-        })
-        .collect();
     let wanted: Vec<Uuid> = slots.iter().filter_map(|slot| slot.id).collect();
     let changed = !songs.iter().map(|m| m.entity_id).eq(wanted.iter().copied())
         || name != local.name
@@ -641,18 +770,20 @@ async fn reconcile(
         },
         description: new_description,
         slots,
-        missing,
     };
     sqlx::query(
-        "UPDATE playlist_links SET remote_id=$2,state=$3,synced_at=$4,attempted_at=clock_timestamp(),error=NULL
-         WHERE list_id=$1",
+        "UPDATE list_links SET remote_id=$2,agreed_name=$3,agreed_description=$4,remote_name=$5,
+            synced_at=$6,attempted_at=clock_timestamp(),error=NULL WHERE id=$1",
     )
-    .bind(list)
-    .bind(link.remote_id)
-    .bind(sqlx::types::Json(state))
+    .bind(link.id)
+    .bind(link.remote_id.to_string())
+    .bind(&state.name)
+    .bind(&state.description)
+    .bind(&remote.name)
     .bind(synced_at)
     .execute(&mut *tx)
     .await?;
+    store(&mut tx, link.id, &state.slots, &titles).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -660,13 +791,14 @@ async fn reconcile(
 /// Sync the links that changed here or were not read for a while.
 pub(super) async fn sync_due(pool: &PgPool) -> Result<()> {
     let due: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT l.account_id,l.id FROM playlist_links k
+        "SELECT l.account_id,l.id FROM list_links k
+         JOIN service_connections c ON c.id=k.connection_id AND c.service='listenbrainz'
          JOIN lists l ON l.id=k.list_id
          JOIN accounts a ON a.id=l.account_id AND NOT a.disabled
          WHERE EXISTS (SELECT FROM config WHERE account_id=l.account_id AND key=$1)
            AND (k.attempted_at IS NULL
              OR k.attempted_at<now()-make_interval(mins=>$2)
-             OR (NOT k.follow AND l.updated_at>k.synced_at AND l.updated_at>k.attempted_at))
+             OR (k.direction='both' AND l.updated_at>k.synced_at AND l.updated_at>k.attempted_at))
          ORDER BY k.attempted_at NULLS FIRST LIMIT 50",
     )
     .bind(TOKEN)
@@ -716,35 +848,29 @@ async fn owned(pool: &PgPool, account: Uuid, list: Uuid) -> Result<(String, bool
 
 pub(crate) async fn status(pool: &PgPool, account: Uuid, list: Uuid) -> Result<Option<Status>> {
     owned(pool, account, list).await?;
-    let link: Option<(
-        Uuid,
-        bool,
-        sqlx::types::Json<State>,
-        Option<DateTime<Utc>>,
-        Option<String>,
-    )> = sqlx::query_as(
-        "SELECT remote_id,follow,state,synced_at,error FROM playlist_links WHERE list_id=$1",
-    )
+    let link: Option<StatusRow> = sqlx::query_as(concat!(
+        "SELECT k.id,k.remote_id::uuid,k.direction='in',k.synced_at,k.error FROM ",
+        links!(),
+        " WHERE k.list_id=$1"
+    ))
     .bind(list)
     .fetch_optional(pool)
     .await?;
-    Ok(
-        link.map(|(remote_id, follow, state, synced_at, error)| Status {
-            service: "listenbrainz",
-            mode: if follow { "follow" } else { "sync" },
-            remote_id,
-            url: format!("{PLAYLIST}{remote_id}"),
-            synced_at,
-            error,
-            songs: state.slots.iter().filter(|s| s.id.is_some()).count(),
-            not_sent: state
-                .slots
-                .iter()
-                .filter(|s| !s.pushable() && !follow)
-                .count(),
-            missing: state.0.missing,
-        }),
-    )
+    let Some((link, remote_id, follow, synced_at, error)) = link else {
+        return Ok(None);
+    };
+    let (slots, missing) = stored(&mut *pool.acquire().await?, link).await?;
+    Ok(Some(Status {
+        service: "listenbrainz",
+        mode: if follow { "follow" } else { "sync" },
+        remote_id,
+        url: format!("{PLAYLIST}{remote_id}"),
+        synced_at,
+        error,
+        songs: slots.iter().filter(|s| s.id.is_some()).count(),
+        not_sent: slots.iter().filter(|s| !s.pushable() && !follow).count(),
+        missing,
+    }))
 }
 
 /// Sync now. The status keeps the reason when the service stops it.
@@ -764,25 +890,41 @@ pub(crate) async fn run(pool: &PgPool, account: Uuid, list: Uuid) -> Result<Opti
 
 async fn save_link(
     pool: &PgPool,
+    account: Uuid,
     list: Uuid,
     remote_id: Uuid,
     follow: bool,
     series: Option<&str>,
     state: State,
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO playlist_links(list_id,service,remote_id,follow,series,state)
-         VALUES($1,'listenbrainz',$2,$3,$4,$5)
-         ON CONFLICT(list_id) DO UPDATE SET remote_id=excluded.remote_id,follow=excluded.follow,
-           series=excluded.series,state=excluded.state,synced_at=NULL,attempted_at=NULL,error=NULL",
+    let mut tx = pool.begin().await?;
+    let connection = connected(&mut tx, account).await?;
+    // A list follows one service.
+    let link: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO list_links(list_id,connection_id,remote_id,direction,generated,series,
+            remote_name,agreed_name,agreed_description)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8)
+         ON CONFLICT(list_id) DO UPDATE SET remote_id=excluded.remote_id,
+            direction=excluded.direction,generated=excluded.generated,series=excluded.series,
+            remote_name=excluded.remote_name,agreed_name=excluded.agreed_name,
+            agreed_description=excluded.agreed_description,synced_at=NULL,attempted_at=NULL,
+            error=NULL
+         WHERE list_links.connection_id=excluded.connection_id
+         RETURNING id",
     )
     .bind(list)
-    .bind(remote_id)
-    .bind(follow)
+    .bind(connection)
+    .bind(remote_id.to_string())
+    .bind(if follow { "in" } else { "both" })
+    .bind(follow && series.is_some())
     .bind(series)
-    .bind(sqlx::types::Json(state))
-    .execute(pool)
+    .bind(&state.name)
+    .bind(&state.description)
+    .fetch_optional(&mut *tx)
     .await?;
+    let link = link.ok_or(Stop("linked_elsewhere"))?;
+    store(&mut tx, link, &state.slots, &HashMap::new()).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -799,13 +941,32 @@ pub(crate) async fn link(
         return Err(Stop("smart_playlist").into());
     }
     let (token, user) = connection(pool, account).await?;
-    let current: Option<Uuid> =
-        sqlx::query_scalar("SELECT remote_id FROM playlist_links WHERE list_id=$1 AND NOT follow")
-            .bind(list)
-            .fetch_optional(pool)
-            .await?;
+    let current: Option<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT k.remote_id::uuid FROM ",
+        links!(),
+        " WHERE k.list_id=$1 AND k.direction='both'"
+    ))
+    .bind(list)
+    .fetch_optional(pool)
+    .await?;
     if current.is_some() && (remote_id.is_none() || remote_id == current) {
         return run(pool, account, list).await;
+    }
+    // A list follows one service, and a playlist there belongs to one list.
+    // Checked here so that nothing is made there for a refused link.
+    let elsewhere: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM list_links k
+         JOIN service_connections c ON c.id=k.connection_id
+         WHERE c.account_id=$1 AND (k.list_id=$2 AND c.service<>'listenbrainz'
+            OR k.list_id<>$2 AND c.service='listenbrainz' AND k.remote_id=$3))",
+    )
+    .bind(account)
+    .bind(list)
+    .bind(remote_id.map(|id| id.to_string()))
+    .fetch_one(pool)
+    .await?;
+    if elsewhere {
+        return Err(Stop("linked_elsewhere").into());
     }
     let (remote_id, state) = match remote_id {
         Some(id) => {
@@ -838,27 +999,29 @@ pub(crate) async fn link(
             (id, state)
         }
     };
-    save_link(pool, list, remote_id, false, None, state).await?;
+    save_link(pool, account, list, remote_id, false, None, state).await?;
     run(pool, account, list).await
 }
 
 /// Stop syncing. Both playlists stay as they are.
 pub(crate) async fn unlink(pool: &PgPool, account: Uuid, list: Uuid) -> Result<()> {
     owned(pool, account, list).await?;
-    sqlx::query("DELETE FROM playlist_links WHERE list_id=$1")
-        .bind(list)
-        .execute(pool)
-        .await?;
+    sqlx::query(concat!(
+        "DELETE FROM list_links WHERE id IN (SELECT k.id FROM ",
+        links!(),
+        " WHERE k.list_id=$1)"
+    ))
+    .bind(list)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
 pub(super) async fn unlink_all(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
-        "DELETE FROM playlist_links k USING lists l WHERE l.id=k.list_id AND l.account_id=$1",
-    )
-    .bind(account)
-    .execute(conn)
-    .await?;
+    sqlx::query("DELETE FROM service_connections WHERE account_id=$1 AND service='listenbrainz'")
+        .bind(account)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -926,8 +1089,9 @@ pub(crate) async fn available(pool: &PgPool, account: Uuid) -> Result<Available>
     let mut made = generated(&token, &user).await?;
     made.sort_by(|a, b| b.date.cmp(&a.date));
     let links: Vec<(Uuid, Option<String>, Uuid)> = sqlx::query_as(
-        "SELECT k.remote_id,k.series,l.id FROM playlist_links k JOIN lists l ON l.id=k.list_id
-         WHERE l.account_id=$1",
+        "SELECT k.remote_id::uuid,k.series,k.list_id FROM list_links k
+         JOIN service_connections c ON c.id=k.connection_id AND c.service='listenbrainz'
+         WHERE c.account_id=$1",
     )
     .bind(account)
     .fetch_all(pool)
@@ -957,8 +1121,9 @@ pub(crate) async fn import(
 ) -> Result<Uuid> {
     let (token, user) = connection(pool, account).await?;
     let linked: Option<Uuid> = sqlx::query_scalar(
-        "SELECT l.id FROM playlist_links k JOIN lists l ON l.id=k.list_id
-         WHERE l.account_id=$1 AND (k.remote_id=$2 OR l.id=$3) LIMIT 1",
+        "SELECT k.list_id FROM list_links k
+         JOIN service_connections c ON c.id=k.connection_id AND c.service='listenbrainz'
+         WHERE c.account_id=$1 AND (k.remote_id=$2::text OR k.list_id=$3) LIMIT 1",
     )
     .bind(account)
     .bind(remote_id)
@@ -1016,7 +1181,16 @@ pub(crate) async fn import(
         description: remote.description.clone(),
         ..State::default()
     };
-    save_link(pool, op_id, remote_id, follow, series.as_deref(), state).await?;
+    save_link(
+        pool,
+        account,
+        op_id,
+        remote_id,
+        follow,
+        series.as_deref(),
+        state,
+    )
+    .await?;
     run(pool, account, op_id).await?;
     Ok(op_id)
 }

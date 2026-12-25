@@ -228,7 +228,7 @@ async fn get(token: &Token, path: &str) -> Result<Value> {
 }
 
 /// A name as it is compared: letters and digits only, without a guest credit.
-fn plain(name: &str) -> String {
+pub(crate) fn plain(name: &str) -> String {
     let lower = name.to_lowercase();
     let end = [
         " feat. ",
@@ -264,13 +264,13 @@ struct Song {
 
 /// The songs of the account's libraries, ready to look up.
 #[derive(Default)]
-pub(super) struct Catalog {
+pub(crate) struct Catalog {
     recordings: HashMap<Uuid, Vec<(Uuid, Option<i64>)>>,
     names: HashMap<(String, String), Vec<(Uuid, Option<i64>)>>,
 }
 
 impl Catalog {
-    pub(super) async fn read(pool: &PgPool, account: Uuid) -> sqlx::Result<Self> {
+    pub(crate) async fn read(pool: &PgPool, account: Uuid) -> sqlx::Result<Self> {
         let mut catalog = Self::default();
         let mut after = Uuid::nil();
         loop {
@@ -319,7 +319,7 @@ impl Catalog {
     }
 
     /// Every copy of the listened song, the closest in length first.
-    pub(super) fn find(&self, listen: &Heard) -> Vec<(Uuid, Option<i64>)> {
+    pub(crate) fn find(&self, listen: &Heard) -> Vec<(Uuid, Option<i64>)> {
         let mut found = listen
             .recording
             .and_then(|id| self.recordings.get(&id))
@@ -350,12 +350,12 @@ impl Catalog {
     }
 }
 
-pub(super) struct Heard {
-    pub(super) at: DateTime<Utc>,
-    pub(super) artist: String,
-    pub(super) title: String,
-    pub(super) recording: Option<Uuid>,
-    pub(super) duration_ms: Option<i64>,
+pub(crate) struct Heard {
+    pub(crate) at: DateTime<Utc>,
+    pub(crate) artist: String,
+    pub(crate) title: String,
+    pub(crate) recording: Option<Uuid>,
+    pub(crate) duration_ms: Option<i64>,
 }
 
 fn heard(listen: &Value) -> Option<Heard> {

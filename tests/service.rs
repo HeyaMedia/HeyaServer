@@ -67,6 +67,10 @@ mod play_tracks;
 mod playback;
 #[path = "service/playback_control.rs"]
 mod playback_control;
+#[path = "service/playlist_sync.rs"]
+mod playlist_sync;
+#[path = "service/plex_import.rs"]
+mod plex_import;
 #[path = "service/profile.rs"]
 mod profile;
 #[path = "service/profile_events.rs"]

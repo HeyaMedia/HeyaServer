@@ -94,6 +94,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         result = guarded("library markers auto maintain", || crate::library::markers::auto::maintain(&pool)) => result,
         result = guarded("library deferred maintain", || crate::library::deferred::maintain(&pool)) => result,
         result = guarded("scrobble maintain", || crate::scrobble::maintain(&pool)) => result,
+        result = guarded("services maintain", || crate::services::maintain(&pool)) => result,
         _ = stop.cancelled() => Ok(()),
     };
     run.stop().await?;

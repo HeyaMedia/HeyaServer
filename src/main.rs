@@ -1,5 +1,6 @@
 mod accelerator;
 mod account;
+mod addresses;
 mod cli;
 mod db;
 mod diagnostics;
@@ -16,6 +17,7 @@ mod rounds;
 mod runtime;
 mod scheduler;
 mod scrobble;
+mod services;
 mod smb;
 mod sonic;
 mod stats;

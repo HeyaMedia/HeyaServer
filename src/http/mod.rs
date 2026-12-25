@@ -23,6 +23,7 @@ mod people;
 mod playback;
 mod players;
 mod profile;
+mod services;
 mod sign_in;
 mod sonic;
 mod subsonic;
@@ -101,6 +102,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(events::routes())
         .merge(listen::routes())
         .merge(admin::routes())
+        .merge(services::routes())
         .merge(sonic::routes())
         .merge(upcoming::routes())
         .merge(collections::routes())
