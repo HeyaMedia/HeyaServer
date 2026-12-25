@@ -9,6 +9,7 @@ WITH activity AS (
     LEFT JOIN entities season ON b.kind='episode' AND season.id=b.parent_id
         AND season.available AND season.kind='season'
     WHERE ($1::uuid IS NULL OR p.account_id=$1) AND b.library_id=ANY($2)
+      AND NOT p.of_song
       AND (p.finished OR p.position>0 OR p.reading_progression>0)
       AND b.kind IN ('movie','episode','book')
     GROUP BY 1
