@@ -707,7 +707,7 @@ fn titled(
 /// Whether the files of an album bear out the record that it is matched to:
 /// their tags name it or its barcode, or they are the songs of one of its
 /// editions. `None` means that the service has no answer yet.
-async fn borne_out(
+pub(super) async fn borne_out(
     pool: &PgPool,
     client: &Client,
     album: Uuid,

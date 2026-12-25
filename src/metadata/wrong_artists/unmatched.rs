@@ -1,11 +1,13 @@
 //! Bind an artist without a match to the artist record that its albums and
 //! songs credit. Of all credits of the matched ones, exactly one record must be
 //! under our name. When none is, every matched album must credit the same
-//! single main artist. The record's title or alias must be our name, but for
+//! single main artist. A record that only a shop knows does not stand against the one
+//! MusicBrainz artist of the name, when an album credited to that artist is
+//! borne out by its files. The record's title or alias must be our name, but for
 //! accents, punctuation and a "the" in front, so two
 //! records, a joint credit or another name leave the artist for review.
 
-use super::{Check, Fill, RETRY, forget, split, stamp};
+use super::{Check, Credit, Fill, RETRY, forget, split, stamp};
 use crate::metadata::{
     hierarchy,
     kept::{self, Kept},
@@ -27,6 +29,8 @@ pub(super) type Rows = Kept<Album>;
 pub(super) struct Album {
     artist: Uuid,
     name: String,
+    /// The album or song.
+    item: Uuid,
     /// False for a song.
     album: bool,
     /// None without a match.
@@ -45,7 +49,7 @@ const BOUND: usize = 48;
 async fn unbound(pool: &PgPool, only: Option<&[Uuid]>) -> sqlx::Result<Vec<Album>> {
     let narrow = only.map_or("", |_| " AND e.id=ANY($1)");
     let sql = format!(
-        "SELECT e.id AS artist,e.title AS name,i.album,
+        "SELECT e.id AS artist,e.title AS name,i.id AS item,i.album,
                 CASE WHEN am.match_state='ready' THEN am.provider_entity_key END AS record,
                 coalesce(am.match_state IN ('queued','pending'),i.album) AS waiting
          FROM {ACTIVE_LIBRARIES}
@@ -85,6 +89,20 @@ fn entry_stamp(entry: &[Album]) -> u64 {
             .map(|item| (item.album, item.record, item.waiting))
             .collect::<Vec<_>>(),
     ))
+}
+
+/// The one MusicBrainz artist among the credits under a name. Records that
+/// only a shop knows are not counted.
+fn only_known<'a>(
+    credits: impl Iterator<Item = &'a Credit>,
+    under: impl Fn(&&Credit) -> bool,
+) -> Option<Uuid> {
+    let known: BTreeSet<Uuid> = credits
+        .filter(under)
+        .filter(|credit| credit.mbid.is_some())
+        .filter_map(|credit| credit.record)
+        .collect();
+    known.first().copied().filter(|_| known.len() == 1)
 }
 
 pub(super) async fn pass(
@@ -157,10 +175,11 @@ pub(super) async fn pass(
             continue;
         }
         let name = split::plain(&artist.name);
+        let under = |credit: &&Credit| !name.is_empty() && split::plain(&credit.name) == name;
         let named: BTreeSet<Uuid> = records
             .iter()
             .flat_map(|record| &state.credits[record])
-            .filter(|credit| !name.is_empty() && split::plain(&credit.name) == name)
+            .filter(under)
             .filter_map(|credit| credit.record)
             .collect();
         let target = match named.len() {
@@ -176,7 +195,41 @@ pub(super) async fn pass(
             // A song that is still being matched can name a second one.
             1 if entry.iter().any(|item| item.waiting) => continue,
             1 => named.first().copied(),
-            _ => None,
+            _ => {
+                let Some(known) = only_known(records.iter().flat_map(|r| &state.credits[r]), under)
+                else {
+                    state.settle(Check::Unmatched, artist.artist, seen);
+                    continue;
+                };
+                if entry.iter().any(|item| item.waiting) {
+                    continue;
+                }
+                let mut proven = Some(false);
+                for item in entry.iter().filter(|item| item.album) {
+                    let Some(record) = item.record else { continue };
+                    if !state.credits[&record]
+                        .iter()
+                        .any(|credit| under(&credit) && credit.record == Some(known))
+                    {
+                        continue;
+                    }
+                    match split::borne_out(pool, client, item.item, record).await? {
+                        Some(true) => {
+                            proven = Some(true);
+                            break;
+                        }
+                        Some(false) => {}
+                        None => proven = None,
+                    }
+                }
+                let Some(proven) = proven else {
+                    state
+                        .tried
+                        .insert(artist.artist, Instant::now() + super::PAUSE);
+                    continue;
+                };
+                proven.then_some(known)
+            }
         };
         let Some(target) = target else {
             state.settle(Check::Unmatched, artist.artist, seen);
@@ -253,4 +306,28 @@ pub(super) async fn pass(
         state.next = Some(Instant::now() + split::SOON);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shop_record_does_not_stand_against_the_musicbrainz_one() {
+        let credit = |name: &str, mbid: Option<u128>, record: u128| Credit {
+            name: name.into(),
+            mbid: mbid.map(Uuid::from_u128),
+            record: Some(Uuid::from_u128(record)),
+            featured: false,
+        };
+        let under = |credit: &&Credit| credit.name == "Example";
+        let mixed = [
+            credit("Example", Some(1), 1),
+            credit("Example", None, 2),
+            credit("Guest", Some(3), 3),
+        ];
+        assert_eq!(only_known(mixed.iter(), under), Some(Uuid::from_u128(1)));
+        let two = [credit("Example", Some(1), 1), credit("Example", Some(4), 4)];
+        assert_eq!(only_known(two.iter(), under), None);
+    }
 }
