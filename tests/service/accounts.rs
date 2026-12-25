@@ -10,7 +10,7 @@ use super::support::{Api, Postgres, Service};
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn a_wrong_current_password_counts_like_a_wrong_sign_in() {
     let pg = Postgres::start().await;
-    let (url, _db) = pg.database("backend").await;
+    let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;
     let credentials = service.create_account("viewer", false).await;
@@ -45,6 +45,18 @@ async fn a_wrong_current_password_counts_like_a_wrong_sign_in() {
         .await;
     assert_eq!(refused["code"], "too_many_attempts");
     viewer.get("/v1/sessions/current").await;
+
+    // Each wrong password that was tried stays on record. A refusal for too
+    // many attempts tried none.
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log l JOIN accounts a ON a.id=l.account_id
+         WHERE l.action='account.password_refused' AND a.username='viewer'
+           AND l.object_key=a.id::text",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(recorded, 15);
 }
 
 #[tokio::test]

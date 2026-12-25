@@ -486,6 +486,11 @@ async fn change_password(
         attempt.refused(false);
         drop(slot);
         attempt.note(Some(session.username), false);
+        // The list of attempts is in memory. This line stays after a restart,
+        // so a stolen session leaves a trace.
+        let mut conn = pool.acquire().await?;
+        let user = session.user;
+        crate::db::audit(&mut conn, Some(user), "account.password_refused", user).await?;
         return Err(ApiError::new(StatusCode::FORBIDDEN, "wrong_password"));
     }
     attempt.forget_failures();
