@@ -355,7 +355,7 @@ Named lists accept the same title types as `saved`. Each list keeps its own orde
 
 | Preference names | Accepted values |
 | --- | --- |
-| `ambient`, `bannerTrailer`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros`, `skipPreviews`, `subtitlesForeignOnly` | Boolean |
+| `ambient`, `bannerTrailer`, `compactGrid`, `autoplay`, `radioStreams`, `normalize`, `skipIntros`, `skipPreviews`, `subtitlesForeignOnly`, `lyricsRomaji`, `lyricsTranslation` | Boolean |
 | `ambientStrength` | `soft`, `normal`, `strong`. `normal` when unset. |
 | `bannerHeight` | `low`, `normal`, `tall`. `normal` when unset. |
 | `accent` | `violet`, `blue`, `teal`, `green`, `amber`, `rose`, `red`, or a color such as `#5fb0e8` |

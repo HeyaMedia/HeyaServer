@@ -640,6 +640,9 @@ fn preference(key: &str) -> Option<Preference> {
         | "crossfeed"
         | "reduceTransparency"
         | "skipIntros"
+        | "skipPreviews"
+        | "lyricsRomaji"
+        | "lyricsTranslation"
         | "subtitlesForeignOnly" => Boolean,
         "accent" => Accent,
         "homeBanner" => Choice(&["mixed", "new", "for-you", "tonight", "music", "off"]),
@@ -699,6 +702,20 @@ impl Preference {
             Self::Equalizer => decode::<Equalizer>(value.clone()).is_ok_and(|eq| {
                 text(&eq.preset, 40) && eq.gains.iter().all(|n| (-12. ..=12.).contains(n))
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::{Key, Scope};
+
+    #[test]
+    fn every_stored_preference_can_be_set() {
+        for (wire, stored) in crate::http::profile::preferences::SCALARS {
+            assert!(preference(wire).is_some(), "{wire} is refused");
+            assert!(Key::lookup(Scope::Account, stored).is_ok(), "{stored}");
         }
     }
 }

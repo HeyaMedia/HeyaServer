@@ -8,7 +8,7 @@ use crate::keys::{Key, ParsedValue, Scope};
 
 use super::{ApiError, invalid};
 
-const SCALARS: &[(&str, &str)] = &[
+pub(super) const SCALARS: &[(&str, &str)] = &[
     ("accent", "accent"),
     ("ambient", "ambient"),
     ("ambientStrength", "ambient_strength"),
@@ -27,6 +27,8 @@ const SCALARS: &[(&str, &str)] = &[
     ("leading", "leading"),
     ("loudnessMode", "loudness_mode"),
     ("loudnessTarget", "loudness_target"),
+    ("lyricsRomaji", "lyrics_romaji"),
+    ("lyricsTranslation", "lyrics_translation"),
     ("motion", "motion"),
     ("normalize", "normalize"),
     ("paperName", "paper_name"),

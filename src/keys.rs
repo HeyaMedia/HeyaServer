@@ -235,6 +235,8 @@ fn account_kind(name: &str) -> Option<ValueKind> {
         | "normalize"
         | "skip_intros"
         | "skip_previews"
+        | "lyrics_romaji"
+        | "lyrics_translation"
         | "audio_commentary"
         | "subtitles_foreign_only"
         | "reduce_transparency"
