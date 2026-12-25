@@ -52,12 +52,9 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const REFETCH: Duration = Duration::from_secs(20);
 /// The waits before the first questions after a person who is being fetched.
 /// Most are there within a second or two. Later ones take the service's time.
-const SOON: [Duration; 4] = [
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(1),
-];
+const SOON: [Duration; 12] = [Duration::from_millis(250); 12];
+/// The wait while the service does not answer, as when it starts again.
+const AWAY: Duration = Duration::from_secs(1);
 const READERS: usize = 8;
 const ALIASES: usize = 6;
 
@@ -433,7 +430,15 @@ async fn read(
     let mut soon = SOON.into_iter();
     // A redirect and a few polls of a record that the service is fetching.
     loop {
-        match client.record(*id, Some(language), None).await? {
+        let answer = match client.record(*id, Some(language), None).await {
+            // The caller's patience ends this.
+            Err(Error::Transport(error)) if error.is_connect() => {
+                tokio::time::sleep(AWAY).await;
+                continue;
+            }
+            answer => answer?,
+        };
+        match answer {
             Read::Found { value, fresh, .. } => {
                 // The service answers with what it saved, however old. Ask it
                 // to fetch an expired record again and give that a moment.
