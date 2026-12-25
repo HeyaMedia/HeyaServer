@@ -7,7 +7,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use heya_metadata_client::{
     Client, Error, Read,
-    api::{Change, Detail, Discovery, Edition},
+    api::{CatalogBundle, Change, Detail, Discovery, Edition},
 };
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -543,6 +543,23 @@ pub(super) async fn refresh_one(
     Box::pin(fetch(pool, client, job, target, discovery.as_ref(), cache)).await
 }
 
+/// What a batch read gave of a record, where that can stand for the record. A
+/// release that no shop was asked about comes as a preview: a title and a list
+/// cover. Read by itself it is asked for, so a preview never takes the place of
+/// a release.
+fn batched<'a>(
+    cache: &'a hierarchy::EditionCache,
+    client: &Client,
+    id: Uuid,
+    language: Option<&str>,
+) -> Option<&'a CatalogBundle> {
+    let language = heya_metadata_client::api::locale(language);
+    cache.batch.get(&id).filter(|item| {
+        !(matches!(item.edition.record.detail, Detail::Release(_))
+            && client.previewed(id, language))
+    })
+}
+
 pub(super) async fn fetch(
     pool: &PgPool,
     client: &Client,
@@ -554,7 +571,7 @@ pub(super) async fn fetch(
     // A verified first edition can arrive before its private receipt is
     // polled. A refresh of a previously saved edition still needs the receipt.
     let published = job.document_key.is_none()
-        && cache.batch.contains_key(&target)
+        && batched(cache, client, target, job.language.as_deref()).is_some()
         && heya_metadata_client::api::locale(job.language.as_deref())
             == cache.batch_language.as_deref();
     if let Some(receipt) = job.refresh_request_key.filter(|_| !published) {
@@ -591,7 +608,7 @@ pub(super) async fn fetch(
         }
         let response = if language == cache.batch_language.as_deref()
             && id == target
-            && let Some(item) = cache.batch.get(&id)
+            && let Some(item) = batched(cache, client, id, job.language.as_deref())
         {
             let etag = item.etag.clone();
             if tag == Some(&etag) {

@@ -360,6 +360,15 @@ fn located(client: &Client, id: Uuid, language: Option<&str>) -> Option<Document
     (at.elapsed() < PLACED_FOR).then(|| address.clone())
 }
 
+pub(crate) fn previewed(client: &Client, id: Uuid, language: Option<&str>) -> bool {
+    let key = (id, language.unwrap_or_default().to_owned());
+    let state = client.desk.state();
+    state
+        .references
+        .get(&key)
+        .is_some_and(|(_, at)| at.elapsed() < REFERENCE_FOR)
+}
+
 pub(crate) async fn preload(
     client: &Client,
     ids: &[Uuid],

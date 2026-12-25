@@ -145,6 +145,13 @@ impl Client {
         self
     }
 
+    /// Whether what a batch read gave of this record is only a preview: a
+    /// name with links, which the service has not asked any provider about.
+    /// [`Client::record`] asks for the record itself.
+    pub fn previewed(&self, id: Uuid, language: Option<&str>) -> bool {
+        gather::previewed(self, id, language)
+    }
+
     /// Find the documents of these records and start to read them. Later reads
     /// of the records and of what belongs to them wait for that, or find it
     /// done. `newest` is for records that changed.
