@@ -20,6 +20,8 @@ mod artwork;
 mod browse;
 #[path = "service/client.rs"]
 mod client;
+#[path = "service/item_pages.rs"]
+mod item_pages;
 
 #[path = "service/command_line.rs"]
 mod command_line;
