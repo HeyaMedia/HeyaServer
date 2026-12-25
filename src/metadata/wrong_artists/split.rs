@@ -1281,6 +1281,7 @@ async fn albums(
         if owners.len() == 1
             && let Some((owner, moving)) = owners.values().next()
             && moving.len() as i64 == total
+            && !holds_albums(pool, artist.artist).await?
         {
             let albums: Vec<Uuid> = moving.iter().map(|album| album.album).collect();
             let Some(to) = owner.mbid else {
@@ -1347,6 +1348,21 @@ async fn taken_back(pool: &PgPool) -> sqlx::Result<HashSet<(Uuid, String)>> {
             .fetch_all(pool)
             .await?;
     Ok(rows.into_iter().collect())
+}
+
+/// Whether an album of the entry is held in `UNDO`, whatever its row says. Then
+/// no check changes the entry itself, its name or its record: at most single
+/// albums of it move.
+pub(super) async fn holds_albums(pool: &PgPool, artist: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM entities a
+             JOIN background_checks c ON c.job=$2 AND c.entity_id=a.id
+             WHERE a.parent_id=$1 AND a.kind='album')",
+    )
+    .bind(artist)
+    .bind(UNDO)
+    .fetch_one(pool)
+    .await
 }
 
 /// Name the artist that moved albums belong to.

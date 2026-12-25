@@ -254,3 +254,103 @@ async fn a_whole_entry_moves_on_proof_and_can_be_taken_back() {
             .unwrap();
     assert_eq!(settled, 1, "{log}");
 }
+
+/// Three held albums and a new one, all credited to the other artist. Without
+/// the holds the entry would move whole.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_entry_with_held_albums_stays_and_only_its_other_album_moves() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    for n in 1..=4 {
+        let folder = root.path().join(format!("Same Name/201{n} - Album {n}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join(format!("01 - Song {n}.flac")),
+            format!("song {n}"),
+        )
+        .unwrap();
+    }
+    let path = root.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "music", "music", path])
+        .await;
+    service.cli(&["library", "scan", "music"]).await;
+    service
+        .cli(&["library", "configure", "music", "--enrich", "true"])
+        .await;
+
+    let mut facts = format!(
+        "INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state,language,refreshed_at)
+             SELECT id,'{BOUND}','ready','en-US',now() FROM entities WHERE kind='artist'
+             ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
+                 match_state='ready',refreshed_at=now();
+         INSERT INTO entities_details(entity_id,key,ordinal,value)
+             SELECT id,'musicbrainz',10000,'{BOUND}' FROM entities WHERE kind='artist';"
+    );
+    for n in 1..=4u128 {
+        let record = Uuid::from_u128(ALBUM.as_u128() + n);
+        facts += &format!(
+            "INSERT INTO entity_metadata(entity_id,provider_entity_key,match_state,language,refreshed_at)
+                 SELECT id,'{record}','ready','en-US',now() FROM entities
+                 WHERE kind='album' AND title LIKE '%Album {n}'
+                 ON CONFLICT(entity_id) DO UPDATE SET provider_entity_key=excluded.provider_entity_key,
+                     match_state='ready',refreshed_at=now();
+             INSERT INTO library_files_details(file_id,key,value)
+                 SELECT id,'probe_music_tag_musicbrainz_albumid','{record}' FROM library_files
+                 WHERE path LIKE '%Album {n}/%';
+             INSERT INTO artist_credit_reads SELECT '{record}',id FROM entities
+                 WHERE kind='album' AND title LIKE '%Album {n}';
+             INSERT INTO artist_credits(record,position,artist_record,name,mbid,featured)
+                 VALUES('{record}',0,'{OTHER}','Same Name','{OTHER}',false);"
+        );
+    }
+    facts += "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
+        SELECT 'namesake_undo:1',a.id,m.provider_entity_key::text,now()+interval '1 day',1
+        FROM entities a JOIN entity_metadata m ON m.entity_id=a.id
+        WHERE a.kind='album' AND a.title NOT LIKE '%Album 4';";
+    sqlx::raw_sql(sqlx::AssertSqlSafe(facts))
+        .execute(&db)
+        .await
+        .unwrap();
+    let entry: Uuid = sqlx::query_scalar("SELECT id FROM entities WHERE kind='artist'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+    service.setting(
+        "HEYA_METADATA_URL",
+        metadata(Arc::new(AtomicBool::new(true))).await,
+    );
+    service.setting("HEYA_METADATA_TOKEN", "namesake-fixture");
+    service.setting("HEYA_DATA_DIR", cache.path().to_str().unwrap());
+    let log = service.cli_log(&["metadata", "sync"]).await;
+
+    let bound: (Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT provider_entity_key FROM entity_metadata WHERE entity_id=$1),
+            (SELECT string_agg(value,',') FROM entities_details
+             WHERE entity_id=$1 AND key='musicbrainz' AND ordinal>=10000)",
+    )
+    .bind(entry)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(bound, (Some(BOUND), Some(BOUND.to_string())), "{log}");
+    let marked: Vec<(String, String)> = sqlx::query_as(
+        "SELECT right(a.title,7),d.key||'='||d.value FROM entities_details d
+         JOIN entities a ON a.id=d.entity_id AND a.kind='album'
+         WHERE d.key LIKE 'namesake%' ORDER BY 1,2",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        marked,
+        [("Album 4".to_owned(), format!("namesake_artist={OTHER}"))],
+        "{log}"
+    );
+}

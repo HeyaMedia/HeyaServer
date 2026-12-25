@@ -239,6 +239,12 @@ pub(super) async fn pass(
             state.settle(Check::Unmatched, artist.artist, seen);
             continue;
         };
+        if split::holds_albums(pool, artist.artist).await? {
+            tracing::info!(artist=%artist.name, entry=%artist.artist,
+                "the entry stays: it has held albums");
+            state.settle(Check::Unmatched, artist.artist, seen);
+            continue;
+        }
         let current = unbound(pool, Some(&[artist.artist])).await?;
         if entry_stamp(&current) != seen {
             state.unmatched.replace(artist.artist, current);

@@ -729,6 +729,12 @@ async fn whole(
             state.settle(Check::Whole, artist.artist, seen);
             continue;
         };
+        if split::holds_albums(pool, artist.artist).await? {
+            tracing::info!(artist=%artist.title, entry=%artist.artist,
+                "the entry stays: it has held albums");
+            state.settle(Check::Whole, artist.artist, seen);
+            continue;
+        }
         let current = credited_albums(pool, Some(&[artist.artist])).await?;
         if entry_stamp(&current) != seen {
             state.whole.replace(artist.artist, current);

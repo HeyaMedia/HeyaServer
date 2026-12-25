@@ -360,6 +360,12 @@ pub(super) async fn pass(
                 None => continue,
             }
         }
+        if split::holds_albums(pool, entry.artist).await? {
+            tracing::info!(artist=%entry.name, entry=%entry.artist,
+                "the entry stays: it has held albums");
+            state.settle(Check::Foreign, entry.artist, seen);
+            continue;
+        }
         let right = right(pool, client, &entry, wrong).await?;
         let moving: Vec<Uuid> = match right {
             Some(right) if held(pool, &entry, right).await? => {
