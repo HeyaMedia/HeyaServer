@@ -27,6 +27,13 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             get_with(search, |op| {
                 admin(op, "adminMetadataSearch")
                     .summary("Find items of a library by name or state")
+                    .description(
+                        "With `q` the best fit comes first: the whole name, its beginning, \
+                         the beginning of a word, then the rest; series, film and artist \
+                         before season and album before episode and song. Without `q` the \
+                         items come by kind and name. `total` is left out when counting \
+                         takes more than 200 ms: show no count then.",
+                    )
                     .response::<200, Json<FoundPage>>()
                     .response::<400, Json<Problem>>()
                     .response::<404, Json<Problem>>()
@@ -361,7 +368,6 @@ async fn search(
     if !(named || filtered) || query.q.as_ref().is_some_and(|q| q.len() > 256) {
         return Err(invalid());
     }
-    let after: Option<(String, String, Uuid)> = cursor(query.after.as_deref())?;
     let limit = query.limit.unwrap_or(PAGE).clamp(1, MOST);
     let known: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM libraries WHERE id=$1 AND removed_at IS NULL)",
@@ -372,27 +378,10 @@ async fn search(
     if !known {
         return Err(missing());
     }
-    let mut sql = QueryBuilder::new("SELECT e.id,e.kind,e.sort_title");
-    passing(&mut sql, library, &query);
-    if let Some((kind, title, id)) = &after {
-        sql.push(" AND (e.kind,e.sort_title,e.id)>(")
-            .push_bind(kind.clone())
-            .push(",")
-            .push_bind(title.clone())
-            .push(",")
-            .push_bind(*id)
-            .push(")");
-    }
-    sql.push(" ORDER BY e.kind,e.sort_title,e.id LIMIT ")
-        .push_bind(limit as i64 + 1);
-    let mut found: Vec<(Uuid, String, String)> = sql.build_query_as().fetch_all(&pool).await?;
-    let more = found.len() > limit;
-    found.truncate(limit);
-    let next = found
-        .last()
-        .filter(|_| more)
-        .and_then(|last| encode(&(&last.1, &last.2, last.0)));
-    let ids: Vec<Uuid> = found.iter().map(|row| row.0).collect();
+    let (ids, next) = match query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => by_name(&pool, library, &query, q, limit).await?,
+        None => by_kind(&pool, library, &query, limit).await?,
+    };
     let rows: Vec<TreeRow> = sqlx::query_as(ROWS).bind(&ids).fetch_all(&pool).await?;
     let mut under = above(&pool, &ids).await?;
     let rows = rows
@@ -411,6 +400,86 @@ async fn search(
         total = sql.build_query_scalar().fetch_one(&mut *tx).await.ok();
     }
     Ok(Json(FoundPage { rows, next, total }))
+}
+
+/// How well a name fits what is typed: the whole name, its beginning, the
+/// beginning of a word, the rest. Then the level of the item: series, film and
+/// artist before season and album before episode and song.
+const FIT: &str = "SELECT e.id,
+        CASE WHEN e.search_title=t.q THEN 0 WHEN starts_with(e.search_title,t.q) THEN 1
+             WHEN position(' '||t.q in e.search_title)>0 THEN 2 ELSE 3 END AS fit,
+        CASE e.kind WHEN 'season' THEN 1 WHEN 'album' THEN 1 WHEN 'episode' THEN 2
+             WHEN 'track' THEN 2 ELSE 0 END AS level,
+        e.sort_title";
+
+/// One page of a search by name, the best fit first, and where it ends.
+async fn by_name(
+    pool: &PgPool,
+    library: Uuid,
+    query: &SearchQuery,
+    q: &str,
+    limit: usize,
+) -> Result<(Vec<Uuid>, Option<String>)> {
+    let after: Option<(i32, i32, String, Uuid)> = cursor(query.after.as_deref())?;
+    let mut sql = QueryBuilder::new("SELECT id,fit,level,sort_title FROM (");
+    sql.push(FIT);
+    sql.push(" FROM (SELECT heya_search_title(")
+        .push_bind(q.to_owned())
+        .push(") AS q) t CROSS JOIN LATERAL (SELECT e.*");
+    passing(&mut sql, library, query);
+    sql.push(" OFFSET 0) e) f");
+    if let Some((fit, level, title, id)) = &after {
+        sql.push(" WHERE (fit,level,sort_title,id)>(")
+            .push_bind(*fit)
+            .push(",")
+            .push_bind(*level)
+            .push(",")
+            .push_bind(title.clone())
+            .push(",")
+            .push_bind(*id)
+            .push(")");
+    }
+    sql.push(" ORDER BY fit,level,sort_title,id LIMIT ")
+        .push_bind(limit as i64 + 1);
+    let mut found: Vec<(Uuid, i32, i32, String)> = sql.build_query_as().fetch_all(pool).await?;
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let next = found
+        .last()
+        .filter(|_| more)
+        .and_then(|last| encode(&(last.1, last.2, &last.3, last.0)));
+    Ok((found.into_iter().map(|row| row.0).collect(), next))
+}
+
+/// One page of a filter alone, by kind and name, and where it ends.
+async fn by_kind(
+    pool: &PgPool,
+    library: Uuid,
+    query: &SearchQuery,
+    limit: usize,
+) -> Result<(Vec<Uuid>, Option<String>)> {
+    let after: Option<(String, String, Uuid)> = cursor(query.after.as_deref())?;
+    let mut sql = QueryBuilder::new("SELECT e.id,e.kind,e.sort_title");
+    passing(&mut sql, library, query);
+    if let Some((kind, title, id)) = &after {
+        sql.push(" AND (e.kind,e.sort_title,e.id)>(")
+            .push_bind(kind.clone())
+            .push(",")
+            .push_bind(title.clone())
+            .push(",")
+            .push_bind(*id)
+            .push(")");
+    }
+    sql.push(" ORDER BY e.kind,e.sort_title,e.id LIMIT ")
+        .push_bind(limit as i64 + 1);
+    let mut found: Vec<(Uuid, String, String)> = sql.build_query_as().fetch_all(pool).await?;
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let next = found
+        .last()
+        .filter(|_| more)
+        .and_then(|last| encode(&(&last.1, &last.2, last.0)));
+    Ok((found.into_iter().map(|row| row.0).collect(), next))
 }
 
 /// For each item of `ids`, the items above it, the top first. A parent that is

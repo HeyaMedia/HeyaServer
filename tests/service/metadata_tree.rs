@@ -160,6 +160,23 @@ async fn the_editor_walks_a_series_level_by_level() {
         .await
         .unwrap();
     assert_eq!(names(&found("edited=true").await), ["Atoll"]);
+
+    // The whole name first, then its beginning, then the beginning of a word,
+    // then the rest; a series before its seasons and they before the episodes.
+    let reef = item("series", None, "Reef").await;
+    let shore = item("season", Some(reef), "The Reef").await;
+    for name in ["Barreef", "Into the Reef", "Reef at Night"] {
+        item("episode", Some(shore), name).await;
+    }
+    let first = found("q=reef&limit=2").await;
+    assert_eq!(names(&first), ["Reef", "Reef at Night"]);
+    let next = first["next"].as_str().unwrap();
+    let second = found(&format!("q=reef&limit=2&after={next}")).await;
+    assert_eq!(names(&second), ["The Reef", "Into the Reef"]);
+    let next = second["next"].as_str().unwrap();
+    let last = found(&format!("q=reef&limit=2&after={next}")).await;
+    assert_eq!(names(&last), ["Barreef"]);
+    assert!(last["next"].is_null(), "{last}");
     api.request(Method::GET, &search, None, 400).await;
 
     // An edit of an older reading is refused.
