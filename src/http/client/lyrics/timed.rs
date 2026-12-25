@@ -10,6 +10,7 @@ use super::{Background, LyricLine, LyricWord, MAX_LINES, Romanized, timestamp};
 const TTM: &str = "http://www.w3.org/ns/ttml#metadata";
 /// The singers that a song can name.
 const MAX_SINGERS: usize = 32;
+const MAX_LANGUAGES: usize = 16;
 const MAX_DEPTH: usize = 24;
 /// All words of a song, sung in front and behind.
 const MAX_WORDS: usize = 20_000;
@@ -172,12 +173,10 @@ fn latin<'a>(document: &'a Document) -> Option<HashMap<&'a str, Vec<LyricWord>>>
         let mut words = Vec::new();
         spans(line, &mut words, &mut Vec::new(), false, MAX_DEPTH)?;
         if words.is_empty() {
-            let mut text = String::new();
-            plain(line, &mut text, MAX_DEPTH)?;
             words.push(LyricWord {
                 at_ms: -1,
                 end_ms: None,
-                text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+                text: tidy(line)?,
             });
         }
         if let Some(key) = attribute(&line, "for")
@@ -187,6 +186,41 @@ fn latin<'a>(document: &'a Document) -> Option<HashMap<&'a str, Vec<LyricWord>>>
         }
     }
     Some(found)
+}
+
+/// Translations by the key of their line, each after its language.
+fn translations<'a>(document: &'a Document) -> Option<HashMap<&'a str, Vec<(String, String)>>> {
+    let mut found: HashMap<&str, Vec<(String, String)>> = HashMap::new();
+    for (node, language) in document
+        .descendants()
+        .filter(|node| node.tag_name().name() == "translation")
+        .filter_map(|node| Some((node, attribute(&node, "lang")?)))
+        .take(MAX_LANGUAGES)
+    {
+        for line in node
+            .children()
+            .filter(|node| node.tag_name().name() == "text")
+            .take(MAX_LINES)
+        {
+            let text = tidy(line)?;
+            if let Some(key) = attribute(&line, "for")
+                && !text.is_empty()
+            {
+                found
+                    .entry(key)
+                    .or_default()
+                    .push((language.to_owned(), text));
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The text of an element with single spaces.
+fn tidy(node: Node) -> Option<String> {
+    let mut text = String::new();
+    plain(node, &mut text, MAX_DEPTH)?;
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// The spelling of the file. When the line has words, it must have the same.
@@ -225,6 +259,7 @@ pub(super) fn ttml(data: &str) -> Option<Vec<LyricLine>> {
         .filter_map(|node| attribute(&node, "id"))
         .collect();
     let latin = latin(&document)?;
+    let translations = translations(&document)?;
     let mut lines = Vec::new();
     for line in body
         .descendants()
@@ -234,9 +269,7 @@ pub(super) fn ttml(data: &str) -> Option<Vec<LyricLine>> {
         spans(line, &mut words, &mut behind, false, MAX_DEPTH)?;
         let mut text = joined(&words);
         if words.is_empty() {
-            let mut all = String::new();
-            plain(line, &mut all, MAX_DEPTH)?;
-            text = all.split_whitespace().collect::<Vec<_>>().join(" ");
+            text = tidy(line)?;
         }
         // A line with voices behind only is theirs.
         if text.is_empty() && !behind.is_empty() {
@@ -259,6 +292,22 @@ pub(super) fn ttml(data: &str) -> Option<Vec<LyricLine>> {
         let romanized = attribute(&line, "key")
             .and_then(|key| latin.get(key))
             .and_then(|spelled| romanized(spelled, &words));
+        let mut given = attribute(&line, "key")
+            .and_then(|key| translations.get(key))
+            .cloned()
+            .unwrap_or_default();
+        for span in line
+            .children()
+            .filter(|node| node.attribute((TTM, "role")) == Some("x-translation"))
+            .take(MAX_LANGUAGES)
+        {
+            let text = tidy(span)?;
+            if let Some(language) = attribute(&span, "lang")
+                && !text.is_empty()
+            {
+                given.push((language.to_owned(), text));
+            }
+        }
         lines.push(LyricLine {
             at_ms: attribute(&line, "begin")
                 .and_then(clock)
@@ -270,8 +319,11 @@ pub(super) fn ttml(data: &str) -> Option<Vec<LyricLine>> {
                 text: joined(&behind),
                 words: behind,
                 romanized: None,
+                translation: None,
             }),
             romanized,
+            translation: None,
+            given,
             singer: singer.map(|number| number as u8 + 1),
         });
         if lines.len() > MAX_LINES {
@@ -498,6 +550,19 @@ mod tests {
         );
         // Other times or another language are not used.
         assert!(read("ja-Latn", "2.5").is_none() && read("en-Latn", "2").is_none());
+    }
+
+    #[test]
+    fn translations_come_from_the_file() {
+        let lines = ttml(&format!(
+            r#"{HEAD}<head><translations><translation xml:lang="en-US"><text for="L1">I <span>love</span>
+              you</text><text for="L9">Nobody</text></translation><translation><text for="L1">x</text></translation></translations></head><body><p begin="1" key="L1">Ich liebe dich</p><p begin="2" key="L2">Ja<span ttm:role="x-translation" xml:lang="en">Yes</span></p><p begin="3">Nein</p></body></tt>"#
+        ))
+        .unwrap();
+        assert_eq!(lines[0].given, [("en-US".into(), "I love you".into())]);
+        assert_eq!(lines[1].text, "Ja");
+        assert_eq!(lines[1].given, [("en".into(), "Yes".into())]);
+        assert!(lines[2].given.is_empty());
     }
 
     #[test]

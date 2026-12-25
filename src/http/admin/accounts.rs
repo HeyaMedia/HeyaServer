@@ -72,6 +72,7 @@ async fn users(_: AccountAdmin, State(pool): State<PgPool>) -> Result<Json<Vec<U
         max_video_height,max_video_kbps,max_music_kbps,may_convert_video,max_streams,
         may_download,max_age,show_unrated,(is_admin OR may_edit_metadata) AS may_edit_metadata,
         (is_admin OR may_see_activity) AS may_see_activity,
+        (is_admin OR may_translate) AS may_translate,
         ARRAY(SELECT library_id FROM library_access WHERE account_id=a.id ORDER BY library_id) library_ids,
         (SELECT count(*) FROM account_sessions WHERE account_id=a.id AND NOT api_token AND revoked_at IS NULL AND expires_at>now()) sessions,
         (SELECT coalesce(sum(played_ms),0)::bigint FROM play_events WHERE account_id=a.id AND started_at>now()-interval '30 days') played_ms_30d,

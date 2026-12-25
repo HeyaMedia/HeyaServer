@@ -8,6 +8,7 @@ mod romaji;
 mod sheet;
 mod sources;
 mod timed;
+pub(in crate::http) mod translation;
 
 use super::*;
 use crate::{
@@ -93,6 +94,12 @@ pub(super) struct LyricLine {
     /// The line in Latin letters, when it was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) romanized: Option<Romanized>,
+    /// The line in the language that was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) translation: Option<String>,
+    /// Translations that came with the lyrics, each after its language.
+    #[serde(skip)]
+    pub(super) given: Vec<(String, String)>,
 }
 
 /// A line in Latin letters.
@@ -124,6 +131,8 @@ pub(super) struct Background {
     pub(super) words: Vec<LyricWord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) romanized: Option<Romanized>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) translation: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]

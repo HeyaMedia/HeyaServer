@@ -383,13 +383,14 @@ Sending `library_ids` turns it off.
 
 #### Permissions
 
-`permissions` replaces all three. An administrator has all of them, and `may_download` cannot be turned off for one.
+`permissions` replaces all four. An administrator has all of them, and `may_download` cannot be turned off for one.
 
 | Field | Default | What it allows |
 | --- | --- | --- |
 | `may_download` | On | Download files and keep songs on a device. Reading a book is not a download |
 | `may_edit_metadata` | Off | Correct the fields and pictures of items in libraries that the account can open |
 | `may_see_activity` | Off | See what plays now from those libraries, and pick from titles that nobody has started |
+| `may_translate` | On | Have lyrics translated. See [translated lyrics](client.md#translated-lyrics) |
 
 | Error | Meaning |
 | --- | --- |

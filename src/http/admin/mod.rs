@@ -18,6 +18,7 @@ pub(crate) use operations::queue_states;
 mod short_songs;
 mod support;
 mod system;
+mod translation;
 
 use aide::{
     OperationInput,
@@ -306,6 +307,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(support::routes())
         .merge(metadata::routes())
         .merge(system::routes())
+        .merge(translation::routes())
 }
 
 async fn hardware(_: Admin) -> Json<crate::accelerator::Diagnostics> {

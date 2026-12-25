@@ -184,11 +184,12 @@ fn pieces(words: &[Word]) -> Vec<Piece> {
     while at < words.len() {
         let Some(first) = &words[at].reading else {
             let text = foreign(words[at].surface);
-            if words[at]
-                .surface
-                .chars()
-                .any(|c| !c.is_ascii() && c.is_alphanumeric())
-            {
+            let other = |c: char| !c.is_ascii() && c.is_alphanumeric();
+            // Latin letters and numbers right behind a Japanese word.
+            let after = at > 0
+                && words[at - 1].reading.is_some()
+                && text.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '(' | '['));
+            if after || words[at].surface.contains(other) {
                 space(&mut out);
             }
             if !(text.trim().is_empty() && out.last().is_none_or(|p| p.text.ends_with(' '))) {
@@ -493,5 +494,35 @@ mod tests {
             ]),
             "One up boku wa,"
         );
+    }
+
+    #[test]
+    fn a_space_stands_where_japanese_meets_latin_letters() {
+        let latin = |text| word(text, "名詞", "固有名詞", "");
+        let me = || word("僕", "名詞", "代名詞", "ボク");
+        for (words, text) in [
+            (
+                vec![me(), latin("I"), latin(" "), latin("love")],
+                "boku I love",
+            ),
+            (vec![latin("My"), me()], "My boku"),
+            (
+                vec![me(), latin(" "), latin("My"), latin(" "), me()],
+                "boku My boku",
+            ),
+            (vec![me(), latin("\u{3000}"), latin("Ｍｙ")], "boku My"),
+            (vec![me(), latin("2")], "boku 2"),
+            (vec![me(), latin("(yeah)")], "boku (yeah)"),
+            (vec![me(), latin("!"), latin("Hey")], "boku!Hey"),
+            (vec![me(), latin("...")], "boku..."),
+            (vec![latin("100"), latin("%")], "100%"),
+        ] {
+            assert_eq!(said(words), text);
+        }
+        // The word before it carries the space, as everywhere.
+        let mut words = vec![me(), latin("I")];
+        words[1].at = "僕".len();
+        let pieces: Vec<String> = pieces(&words).into_iter().map(|piece| piece.text).collect();
+        assert_eq!(pieces, ["bo", "ku ", "I"]);
     }
 }

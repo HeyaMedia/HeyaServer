@@ -112,6 +112,7 @@ macro_rules! columns {
          a.may_convert_video,a.max_streams,a.may_download,a.max_age,a.show_unrated,
          (a.is_admin OR a.may_edit_metadata) AS may_edit_metadata,
          (a.is_admin OR a.may_see_activity) AS may_see_activity,
+         (a.is_admin OR a.may_translate) AS may_translate,
          ARRAY(SELECT g.library_id FROM library_access g
                JOIN libraries l ON l.id=g.library_id AND l.removed_at IS NULL
                WHERE g.account_id=a.id ORDER BY g.library_id) AS libraries"
@@ -401,6 +402,8 @@ pub(crate) struct Permissions {
     pub may_edit_metadata: bool,
     /// See what others play and have started.
     pub may_see_activity: bool,
+    /// Have lyrics translated by the services that the server is set up for.
+    pub may_translate: bool,
 }
 
 pub(crate) async fn set_permissions(
@@ -409,12 +412,14 @@ pub(crate) async fn set_permissions(
     permissions: Permissions,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE accounts SET may_download=$2,may_edit_metadata=$3,may_see_activity=$4 WHERE id=$1",
+        "UPDATE accounts SET may_download=$2,may_edit_metadata=$3,may_see_activity=$4,
+             may_translate=$5 WHERE id=$1",
     )
     .bind(account)
     .bind(permissions.may_download)
     .bind(permissions.may_edit_metadata)
     .bind(permissions.may_see_activity)
+    .bind(permissions.may_translate)
     .execute(conn)
     .await?;
     Ok(())

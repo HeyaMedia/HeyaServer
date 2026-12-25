@@ -65,18 +65,28 @@ pub(super) fn get() -> Dictionary {
     held.coming = true;
     drop(held);
     tokio::spawn(async {
-        let found = open().await;
-        if keep(found) {
+        let coming = Coming;
+        let here = keep(open().await);
+        drop(coming);
+        if here {
             let_go().await;
         }
     });
     Dictionary::Coming
 }
 
+/// While this lives, the dictionary is on its way. A panic ends it too.
+struct Coming;
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        held().coming = false;
+    }
+}
+
 /// Whether there is a dictionary now.
 fn keep(found: anyhow::Result<Reader>) -> bool {
     let mut held = held();
-    held.coming = false;
     match found {
         Ok(reader) => {
             held.reader = Some(Arc::new(reader));
@@ -106,25 +116,40 @@ async fn let_go() {
 async fn open() -> anyhow::Result<Reader> {
     let folder = crate::storage::dir("models/lyrics");
     let place = folder.join(format!("{NAME}-7.4.3"));
-    if !tokio::fs::try_exists(&place).await? {
-        tokio::fs::create_dir_all(&folder).await?;
-        // What is left behind here goes with this folder.
-        let temp = tempfile::tempdir_in(&folder)?;
-        let zip = temp.path().join("dictionary.zip");
-        crate::pinned::fetch(&crate::pinned::client()?, URL, MOST, SHA256, &zip).await?;
-        let place = place.clone();
-        tokio::task::spawn_blocking(move || {
-            let opened = unpack(&zip, temp.path())?;
-            // Another process may have been faster.
-            std::fs::rename(opened, &place).or_else(|error| match place.exists() {
-                true => Ok(()),
-                false => Err(error),
-            })?;
-            anyhow::Ok(())
-        })
-        .await??;
+    if tokio::fs::try_exists(&place).await? {
+        let here = place.clone();
+        match tokio::task::spawn_blocking(move || Reader::open(&here)).await? {
+            Ok(reader) => return Ok(reader),
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "damaged dictionary, fetching it again"
+                );
+                tokio::fs::remove_dir_all(&place).await?;
+            }
+        }
     }
+    download(&folder, &place).await?;
     tokio::task::spawn_blocking(move || Reader::open(&place)).await?
+}
+
+async fn download(folder: &Path, place: &Path) -> anyhow::Result<()> {
+    tokio::fs::create_dir_all(folder).await?;
+    // What is left behind here goes with this folder.
+    let temp = tempfile::tempdir_in(folder)?;
+    let zip = temp.path().join("dictionary.zip");
+    crate::pinned::fetch(&crate::pinned::client()?, URL, MOST, SHA256, &zip).await?;
+    let place = place.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let opened = unpack(&zip, temp.path())?;
+        // Another process may have been faster.
+        std::fs::rename(opened, &place).or_else(|error| match place.exists() {
+            true => Ok(()),
+            false => Err(error),
+        })?;
+        Ok(())
+    })
+    .await?
 }
 
 /// The files of the dictionary, which all lie in one folder of the archive.

@@ -6,6 +6,7 @@ use super::{
     online::{self, Kept},
     romaji,
     sources::{self, Source, Timing},
+    translation::{self, Outcome, Settings},
     *,
 };
 
@@ -40,6 +41,17 @@ struct Other {
     duration_ms: Option<i64>,
 }
 
+/// Where the translated lines come from.
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "LyricsTranslation")]
+struct Translation {
+    language: String,
+    /// `source` when they came with the lyrics, else `deepl` or `google`.
+    maker: String,
+    /// Name it where the translated lines are shown.
+    name: &'static str,
+}
+
 /// The lyrics of a song as this account sees them.
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "LyricsSheet")]
@@ -59,8 +71,18 @@ pub(in crate::http::client) struct Sheet {
     others: Vec<Other>,
     /// How many the account hid for this song.
     hidden: usize,
-    /// The services are still being asked, or the dictionary for Latin letters
-    /// is on its way. More can be there soon.
+    /// Present when lines have a translation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation: Option<Translation>,
+    /// Why there is no translation although it was asked for: `same_language`,
+    /// `limit` when the characters of the account or the month are used up,
+    /// `not_allowed` or `unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    untranslated: Option<&'static str>,
+    /// The translators that this account can use here, the preferred one first.
+    translators: Vec<&'static str>,
+    /// The services are still being asked, the dictionary for Latin letters is
+    /// on its way, or a translation is being made. More can be there soon.
     pending: bool,
 }
 
@@ -91,6 +113,18 @@ pub(in crate::http::client) struct Wish {
     /// Give Japanese lines in Latin letters too.
     #[serde(default)]
     romanize: bool,
+    /// Give each line in this language too, such as `en`. What is not there yet
+    /// is asked from a translator, which gets the lines and nothing else.
+    translate: Option<String>,
+}
+
+impl Wish {
+    fn check(&self) -> Result<(), ApiError> {
+        match self.translate.as_deref() {
+            Some(language) if !translation::language_code(language) => Err(invalid()),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -345,11 +379,129 @@ fn romanized(reader: &romaji::Reader, text: &str, words: &[LyricWord]) -> Option
 }
 
 /// The sheet as it was asked for.
-async fn dressed(shown: Shown, wish: &Wish) -> Result<Json<Sheet>, ApiError> {
+async fn dressed(
+    pool: &PgPool,
+    session: &Session,
+    shown: Shown,
+    wish: &Wish,
+) -> Result<Json<Sheet>, ApiError> {
     let mut sheet = Sheet::from(shown);
+    spell(&mut sheet, wish).await?;
+    translate(pool, session, &mut sheet, wish.translate.as_deref()).await?;
+    Ok(Json(sheet))
+}
+
+async fn translate(
+    pool: &PgPool,
+    session: &Session,
+    sheet: &mut Sheet,
+    language: Option<&str>,
+) -> Result<(), ApiError> {
+    let settings = Settings::read(pool).await?;
+    let allowed = session.rights.permissions.may_translate;
+    if allowed {
+        sheet.translators = settings.ready().into_iter().map(|m| m.name()).collect();
+    }
+    let Some(language) = language.filter(|_| !sheet.lines.is_empty()) else {
+        return Ok(());
+    };
+    // What came with the lyrics is by somebody who knows the song.
+    let mut given = false;
+    for line in &mut sheet.lines {
+        let own = |(known, _): &&(String, String)| known == language;
+        let near = |(known, _): &&(String, String)| translation::same_language(known, language);
+        let found = line.given.iter().find(own).or(line.given.iter().find(near));
+        line.translation = found.map(|(_, text)| text.clone());
+        given |= line.translation.is_some();
+    }
+    if given {
+        sheet.translation = Some(Translation {
+            language: language.to_owned(),
+            maker: "source".into(),
+            name: sheet
+                .source
+                .as_ref()
+                .map_or("Library", |source| source.name),
+        });
+        return Ok(());
+    }
+    if !allowed {
+        sheet.untranslated = Some("not_allowed");
+        return Ok(());
+    }
+    // The lines, and behind them the voices behind.
+    let behind = sheet
+        .lines
+        .iter()
+        .filter_map(|line| line.background.as_ref());
+    let texts: Vec<String> = sheet
+        .lines
+        .iter()
+        .map(|line| line.text.clone())
+        .chain(behind.map(|behind| behind.text.clone()))
+        .collect();
+    let from = translation::spoken(&texts);
+    if from.is_some_and(|from| translation::same_language(from, language)) {
+        sheet.untranslated = Some("same_language");
+        return Ok(());
+    }
+    let account = session.user;
+    let outcome = translation::read(
+        pool,
+        settings,
+        account,
+        texts.clone(),
+        from,
+        language.to_owned(),
+    )
+    .await?;
+    let made = match outcome {
+        Outcome::Here(made) if made.needless(language) => {
+            sheet.untranslated = Some("same_language");
+            return Ok(());
+        }
+        Outcome::Here(made) => made,
+        Outcome::Pending => {
+            sheet.pending = true;
+            return Ok(());
+        }
+        Outcome::Limit => {
+            sheet.untranslated = Some("limit");
+            return Ok(());
+        }
+        Outcome::Unavailable => {
+            sheet.untranslated = Some("unavailable");
+            return Ok(());
+        }
+    };
+    sheet.translation = made.maker().map(|maker| Translation {
+        language: language.to_owned(),
+        maker: maker.name().into(),
+        name: maker.label(),
+    });
+    // A line that is the same in both languages needs no second one.
+    let mut made = made
+        .lines
+        .into_iter()
+        .zip(texts)
+        .map(|(line, text)| Some(line).filter(|line| !line.is_empty() && *line != text));
+    for line in &mut sheet.lines {
+        line.translation = made.next().flatten();
+    }
+    for behind in sheet
+        .lines
+        .iter_mut()
+        .filter_map(|line| line.background.as_mut())
+    {
+        behind.translation = made.next().flatten();
+    }
+    Ok(())
+}
+
+async fn spell(sheet: &mut Sheet, wish: &Wish) -> Result<(), ApiError> {
     if !wish.romanize || sheet.language != Some("ja") {
         forget_romanized(&mut sheet.lines);
-        return Ok(Json(sheet));
+        return Ok(());
     }
     match dictionary::get() {
         Dictionary::Ready(reader) => {
@@ -372,7 +524,7 @@ async fn dressed(shown: Shown, wish: &Wish) -> Result<Json<Sheet>, ApiError> {
         Dictionary::Coming => sheet.pending = true,
         Dictionary::Away => {}
     }
-    Ok(Json(sheet))
+    Ok(())
 }
 
 impl From<Shown> for Sheet {
@@ -389,6 +541,9 @@ impl From<Shown> for Sheet {
             credit: shown.credit,
             others: shown.others,
             hidden: shown.choice.hidden.len(),
+            translation: None,
+            untranslated: None,
+            translators: Vec::new(),
             pending: shown.pending,
         }
     }
@@ -400,7 +555,9 @@ pub(in crate::http::client) async fn read(
     Path(Identity { id }): Path<Identity>,
     Query(wish): Query<Wish>,
 ) -> Result<Json<Sheet>, ApiError> {
-    dressed(find(&pool, session.user, id, wish.others).await?, &wish).await
+    wish.check()?;
+    let shown = find(&pool, session.user, id, wish.others).await?;
+    dressed(&pool, &session, shown, &wish).await
 }
 
 /// Store what a person wants for one song, and answer with what they see now.
@@ -412,6 +569,7 @@ pub(in crate::http::client) async fn choose(
     Json(change): Json<Change>,
 ) -> Result<Json<Sheet>, ApiError> {
     let account = session.user;
+    wish.check()?;
     if change.shift_ms.is_some_and(|ms| ms.unsigned_abs() > 10_000) {
         return Err(invalid());
     }
@@ -456,5 +614,6 @@ pub(in crate::http::client) async fn choose(
         .await?;
     }
     tx.commit().await?;
-    dressed(find(&pool, account, id, false).await?, &wish).await
+    let shown = find(&pool, account, id, false).await?;
+    dressed(&pool, &session, shown, &wish).await
 }

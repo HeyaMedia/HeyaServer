@@ -140,6 +140,27 @@ If the download fails, the server tries again after ten minutes.
 Readings in songs are often special, so some words are wrong.
 `has_lyrics` is also `true` for a track that the server can still look up.
 
+### Translated lyrics
+
+With `?translate=en`, each line of the sheet has `translation` in that language. Use a code such as `en`, `da` or `pt-BR`.
+
+1. A translation that comes with the lyrics is used first.
+2. Otherwise the server uses one that it made before.
+3. Otherwise it asks a translator, DeepL or Google. The translator gets the lines of the song, but no title, account or server name.
+
+A line has no `translation` if it has no words or is the same in both languages.
+
+| Field | Meaning |
+| --- | --- |
+| `translation` | Who made it, in `maker` and `name`. Show the name with the lines |
+| `translators` | The translators that this account can use now |
+| `untranslated` | Why there is none: `same_language`, `limit`, `not_allowed` or `unavailable` |
+| `pending` | `true` while the translator works. Ask again after two seconds |
+
+An administrator stores the keys and limits at `/v1/admin/translation`. Without a key, nothing is sent.
+Each translator gets at most 450,000 characters in a month, and each account can use 20,000 in a day. Both can be changed.
+The keys are stored encrypted. The server never returns them.
+
 `artwork` maps each role of an item, such as `poster` or `backdrop`, to a sized address on your Heya server.
 An answer never names a provider's address. A role without a picture is absent.
 Send your session header with the address. See [artwork previews](artwork.md) for widths and caching.

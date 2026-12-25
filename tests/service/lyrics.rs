@@ -9,7 +9,7 @@ use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -331,5 +331,286 @@ async fn lyrics_from_services_and_what_a_person_chooses() {
     .await;
     assert_eq!(api.get(&sheet).await["source"]["key"], "lrclib:5");
     running.stop().await;
+    services.abort();
+}
+
+/// What the invented translators got, and whether the first one takes the key.
+#[derive(Default)]
+struct Told {
+    deepl: Vec<(String, Value)>,
+    google: Vec<(String, Value)>,
+    refuse: bool,
+}
+type Translators = Arc<Mutex<Told>>;
+
+fn header(headers: &HeaderMap, name: &str) -> String {
+    headers[name].to_str().unwrap().to_owned()
+}
+
+async fn deepl(
+    State(told): State<Translators>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut told = told.lock().unwrap();
+    let texts = body["text"].as_array().unwrap().clone();
+    let unknown = body["target_lang"] == "XX";
+    told.deepl.push((header(&headers, "authorization"), body));
+    if unknown {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if told.refuse {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let rows: Vec<Value> = texts
+        .iter()
+        .map(|text| json!({"detected_source_language": "JA", "text": format!("D {}", text.as_str().unwrap())}))
+        .collect();
+    Json(json!({ "translations": rows })).into_response()
+}
+
+async fn google(
+    State(told): State<Translators>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let texts = body["q"].as_array().unwrap().clone();
+    let key = header(&headers, "x-goog-api-key");
+    told.lock().unwrap().google.push((key, body));
+    let rows: Vec<Value> = texts
+        .iter()
+        .map(|text| json!({"translatedText": format!("G {}", text.as_str().unwrap())}))
+        .collect();
+    Json(json!({"data": {"translations": rows}}))
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn lyrics_in_another_language() {
+    const KEY: &str = "0123456789abcdef-secret:fx";
+    let told = Translators::default();
+    let app = Router::new()
+        .route("/deepl", post(deepl))
+        .route("/google", post(google))
+        .with_state(told.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let services = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_TEST_TRANSLATORS_URL", base);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    let song = root.path().join("01 - Secret Title.flac");
+    let done = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=3"])
+        .args([
+            "-metadata",
+            "title=Secret Title",
+            "-metadata",
+            "artist=Singer",
+        ])
+        .arg(&song)
+        .status()
+        .await
+        .unwrap();
+    assert!(done.success());
+    fs::write(
+        song.with_extension("lrc"),
+        "[00:00.50]この部屋から\n[00:01.00]動けなくなって\n[00:01.50]♪\n[00:02.00]この部屋から\n",
+    )
+    .unwrap();
+    let path = root.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "music", "music", path])
+        .await;
+    service.cli(&["library", "scan", "music"]).await;
+    let owner = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "music"]).await;
+    let other = service.account("other", "music").await;
+    let running = service.start("serve").await;
+    let owner = Api::login(&service, &running, &owner).await;
+    let viewer = Api::login(&service, &running, &other).await;
+    let id: String = sqlx::query_scalar("SELECT id::text FROM entities WHERE kind='track'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let sheet = |language: &str| format!("/v1/items/{id}/lyrics/sheet?translate={language}");
+    let settings = "/v1/admin/translation";
+    let key = |maker: &str| format!("{settings}/{maker}/key");
+    let used = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT coalesce(sum(characters),0)::bigint FROM translation_use WHERE maker='deepl'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let asked = || {
+        let told = told.lock().unwrap();
+        (told.deepl.len(), told.google.len())
+    };
+
+    // Without a key nobody is asked.
+    let shown = viewer.get(&sheet("en")).await;
+    assert_eq!(
+        (&shown["untranslated"], &shown["translators"]),
+        (&json!("unavailable"), &json!([]))
+    );
+    viewer
+        .request(Method::GET, &sheet("english"), None, 400)
+        .await;
+    let secret = json!({ "key": KEY });
+    viewer
+        .request(Method::PUT, &key("deepl"), Some(&secret), 403)
+        .await;
+    let short = json!({"key": "short"});
+    owner
+        .request(Method::PUT, &key("deepl"), Some(&short), 400)
+        .await;
+    owner
+        .request(Method::PUT, &key("other"), Some(&secret), 404)
+        .await;
+    let stored = owner
+        .request(Method::PUT, &key("deepl"), Some(&secret), 200)
+        .await;
+    assert_eq!(stored["translators"][0]["state"], "ready");
+    assert_eq!(stored["translators"][1]["state"], "no_key");
+    assert!(!stored.to_string().contains("0123456789"));
+    let kept: String = sqlx::query_scalar("SELECT value FROM config WHERE key='deepl_key'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!kept.contains("0123456789"));
+
+    // The same language costs nothing.
+    let shown = viewer.get(&sheet("ja")).await;
+    assert_eq!(shown["untranslated"], "same_language");
+    assert_eq!(asked(), (0, 0));
+    let shown = viewer.get(&sheet("en")).await;
+    let lines: Vec<&Value> = shown["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| &line["translation"])
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            &json!("D この部屋から"),
+            &json!("D 動けなくなって"),
+            &Value::Null,
+            &json!("D この部屋から")
+        ],
+        "{shown}"
+    );
+    assert_eq!(
+        shown["translation"],
+        json!({"language": "en", "maker": "deepl", "name": "DeepL"})
+    );
+    // Two different lines went out, with the key of the server and no title.
+    {
+        let told = told.lock().unwrap();
+        let (header, body) = &told.deepl[0];
+        assert_eq!(*header, format!("DeepL-Auth-Key {KEY}"));
+        assert_eq!(body["text"], json!(["この部屋から", "動けなくなって"]));
+        assert_eq!(
+            (&body["target_lang"], &body["source_lang"]),
+            (&json!("EN-US"), &json!("JA"))
+        );
+        assert!(!body.to_string().contains("Secret") && !body.to_string().contains("Singer"));
+    }
+    assert_eq!(used().await, 13);
+    // Kept for everyone who may open the song.
+    owner.get(&sheet("en")).await;
+    assert_eq!((asked(), used().await), ((1, 0), 13));
+
+    // A language that it does not have is asked for once, and costs nothing.
+    for _ in 0..2 {
+        let shown = viewer.get(&sheet("xx")).await;
+        assert_eq!(shown["untranslated"], "unavailable");
+        assert_eq!((asked(), used().await), ((2, 0), 13));
+    }
+    told.lock().unwrap().deepl.pop();
+
+    // The share of an account. The owner has one of their own.
+    let change = |order: Value, day: i64| {
+        json!({"order": order, "characters_per_month": 1000,
+            "characters_per_account_and_day": day})
+    };
+    let both = json!(["deepl", "google"]);
+    owner
+        .request(Method::PUT, settings, Some(&change(both.clone(), 20)), 200)
+        .await;
+    let shown = viewer.get(&sheet("de")).await;
+    assert_eq!(shown["untranslated"], "limit");
+    assert_eq!((asked(), used().await), ((1, 0), 13));
+    owner.get(&sheet("de")).await;
+    assert_eq!((asked(), used().await), ((2, 0), 26));
+    owner
+        .request(
+            Method::PUT,
+            settings,
+            Some(&change(both.clone(), 1000)),
+            200,
+        )
+        .await;
+    for wrong in [json!(["deepl", "deepl"]), json!(["x"])] {
+        owner
+            .request(Method::PUT, settings, Some(&change(wrong, 1)), 400)
+            .await;
+    }
+
+    // A refused key is not tried again, its characters come back, and the
+    // next translator is asked.
+    let google_key = json!({"key": "abcdefghijklmnop-other"});
+    owner
+        .request(Method::PUT, &key("google"), Some(&google_key), 200)
+        .await;
+    told.lock().unwrap().refuse = true;
+    let shown = viewer.get(&sheet("fr")).await;
+    assert_eq!(shown["translation"]["name"], "Google Translate", "{shown}");
+    assert_eq!((asked(), used().await), ((3, 1), 26));
+    assert_eq!(told.lock().unwrap().google[0].0, "abcdefghijklmnop-other");
+    let state = owner.get(settings).await;
+    assert_eq!(state["translators"][0]["state"], "key_refused");
+    viewer.get(&sheet("it")).await;
+    assert_eq!(asked(), (3, 2));
+
+    // An administrator can take the right away, also while somebody is signed in.
+    let account: String =
+        sqlx::query_scalar("SELECT id::text FROM accounts WHERE username='other'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let may = json!({"permissions": {"may_download": true, "may_edit_metadata": false,
+        "may_see_activity": false, "may_translate": false}});
+    owner
+        .request(
+            Method::PATCH,
+            &format!("/v1/admin/users/{account}"),
+            Some(&may),
+            204,
+        )
+        .await;
+    let shown = viewer.get(&sheet("en")).await;
+    assert_eq!(
+        (&shown["untranslated"], &shown["translators"]),
+        (&json!("not_allowed"), &json!([]))
+    );
+    assert!(shown["lines"][0].get("translation").is_none());
+    owner
+        .request(Method::DELETE, &key("deepl"), None, 204)
+        .await;
+    let state = owner.get(settings).await;
+    assert_eq!(state["translators"][0]["state"], "no_key");
+    let told_to_log: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log a WHERE a::text LIKE '%0123456789%'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(told_to_log, 0);
     services.abort();
 }

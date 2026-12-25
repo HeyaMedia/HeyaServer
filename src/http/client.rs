@@ -30,7 +30,8 @@ pub(in crate::http) use display::audio_label;
 mod lyrics;
 pub(in crate::http) use lyrics::{
     SERVICES as LYRICS_SERVICES, SETTING as LYRICS_SETTING, WORDS_FIRST as LYRICS_WORDS_FIRST,
-    service_names as lyrics_services, words_first as lyrics_words_first,
+    service_names as lyrics_services, translation as lyrics_translation,
+    words_first as lyrics_words_first,
 };
 mod music_artist;
 mod music_detail;
