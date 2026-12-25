@@ -484,6 +484,15 @@ impl Client {
         )
         .await
     }
+    /// Whether an album record is this artist's, among several of one name.
+    pub async fn move_proof(&self, artist: Uuid, record: Uuid) -> Result<MoveProof> {
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("artists/{artist}/move-proof?record={record}"))),
+        )
+        .await
+    }
     /// Official videos of one artist, from the mirror.
     pub async fn videos(&self, artist: Uuid) -> Result<ArtistVideos> {
         get(

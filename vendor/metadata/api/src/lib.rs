@@ -705,6 +705,27 @@ pub struct MusicVideo {
     pub featured: bool,
 }
 
+/// What says that an album record is the artist's, among several of one name.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct MoveProof {
+    pub artist_id: Uuid,
+    /// The record is MusicBrainz's own and credits this artist.
+    pub credited: bool,
+    /// An album of the artist's shop pages is a release that MusicBrainz credits
+    /// to the artist: by its ID, barcode, or title and number of songs.
+    pub page_proven: bool,
+    /// One is a release that MusicBrainz credits to another of the name.
+    pub page_disputed: bool,
+}
+
+impl MoveProof {
+    /// MusicBrainz credits the record so, or its releases prove the artist's
+    /// shop pages and none speaks against them.
+    pub fn holds(&self) -> bool {
+        self.credited || self.page_proven && !self.page_disputed
+    }
+}
+
 /// Who is or was in a band, and which groups a person belongs to.
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct ArtistMemberships {

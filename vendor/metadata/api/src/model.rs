@@ -57,6 +57,34 @@ pub struct RecommendationSource {
     pub score: Option<f64>,
 }
 
+/// What a shop says of a song's words. No value: no shop says.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Explicit {
+    NotExplicit,
+    /// An edition with the explicit words taken out.
+    Clean,
+    Explicit,
+}
+
+impl Explicit {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NotExplicit => "not_explicit",
+            Self::Clean => "clean",
+            Self::Explicit => "explicit",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        [Self::NotExplicit, Self::Clean, Self::Explicit]
+            .into_iter()
+            .find(|mark| mark.name() == name)
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Link {
@@ -101,6 +129,9 @@ pub struct Link {
     pub image_likes: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overview: Option<String>,
+    /// Of a song: this release's track where its list says, else the recording.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<Explicit>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -422,6 +453,8 @@ pub struct Recording {
     pub video: Option<bool>,
     pub isrcs: Vec<String>,
     pub disambiguation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<Explicit>,
 }
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Work {
