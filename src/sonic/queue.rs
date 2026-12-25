@@ -207,7 +207,7 @@ async fn fill(
         "WITH eligible AS NOT MATERIALIZED (", eligible_files!("$5"), ")
          SELECT f.file_id,f.content_stamp FROM eligible f
          LEFT JOIN sonic_analysis p ON p.file_id=f.file_id AND p.model_version=$2 AND p.file_id >= $5
-             AND p.clap_version = $6 AND p.clap_embedding IS NOT NULL
+             AND (NOT $7 OR (p.clap_version = $6 AND p.clap_embedding IS NOT NULL))
          LEFT JOIN LATERAL (
              SELECT id,state FROM river_job WHERE queue='sonic' AND kind='sonic_analysis'
                AND args->>'id'=$1::uuid::text AND args->>'version'=$2
@@ -224,6 +224,7 @@ async fn fill(
     );
     // Active jobs are only a seek hint. Wrap before declaring the library
     // drained so new files, replacements and older retry candidates are seen.
+    let described = super::models::audio_ready().await?;
     let mut lower = last
         .and_then(|key| Uuid::parse_str(&key).ok())
         .unwrap_or_default();
@@ -235,6 +236,7 @@ async fn fill(
             .bind(room + 1)
             .bind(lower)
             .bind(CLAP_VERSION)
+            .bind(described)
             .fetch_all(&mut **tx)
             .await?;
         if lower.is_nil() || files.len() as i64 > room {
@@ -454,8 +456,8 @@ async fn store(
     .bind(cosine)
     .bind(errors)
     .bind(bands)
-    .bind(profile.clap)
-    .bind(CLAP_VERSION)
+    .bind(profile.clap.as_ref())
+    .bind(profile.clap.as_ref().map(|_| CLAP_VERSION))
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -555,7 +557,7 @@ async fn now(pool: &PgPool, library_id: Uuid, file_id: Uuid, stamp: &str) -> Res
     if super::inventory()
         .await?
         .iter()
-        .any(|model| !model.installed)
+        .any(|model| !model.installed && model.obtainable)
     {
         let mut tx = pool.begin().await?;
         request_models(pool, &mut tx).await?;
@@ -683,7 +685,7 @@ async fn process(
     // Only decode the missing features. Do not refresh its analysis timestamp.
     let (mut profile, mut clap, mut mix) = (None, None, None);
     if let Some((duration, missing_clap, missing_mix)) = existing {
-        if missing_clap {
+        if missing_clap && super::models::audio_ready().await? {
             let dir = if inference::audio_loaded() {
                 super::models::directory()?
             } else {

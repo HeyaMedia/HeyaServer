@@ -775,7 +775,7 @@ async fn download_models(
         .await
         .map_err(ApiError::unavailable)?
         .iter()
-        .filter(|model| !model.installed)
+        .filter(|model| !model.installed && model.obtainable)
         .count();
     let mut job_id = None;
     if missing > 0 {

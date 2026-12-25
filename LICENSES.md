@@ -19,5 +19,10 @@ For Japanese lyrics in Latin letters, the server downloads the dictionary mecab-
 It is not in the images. The Nara Institute of Science and Technology holds its copyright and gives it without any warranty.
 Its [license and notice](https://github.com/lindera/lindera/blob/v7.4.3/lindera-ipadic/NOTICE.txt) lie beside it in the data directory as `NOTICE.txt`.
 
+For search by description, the server uses [CLAP2 small](https://huggingface.co/laion/clap2-small-audioxl-s1B) by LAION,
+at revision `c36ea6e8`, under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+The two model files are changed from the original: `scripts/clap2/export.py` converts them to ONNX with half-precision weights.
+They are not in the images.
+
 The images carry the license files of the Debian, NVIDIA and OpenVINO packages.
 The browser client has [its own list](https://github.com/HeyaMedia/HeyaClient/blob/main/LICENSES.md).

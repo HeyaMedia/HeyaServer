@@ -239,9 +239,11 @@ It reads missing vectors in batches of 1,024 and caches up to 100,000 vectors by
 The cache holds about 195 MiB of vector data at that limit. The server releases the encoder and cache after two idle minutes.
 The search keeps at most 512 matches for queue selection or playlist rules.
 
-A semantic match needs a cosine of at least 0.22 and must fall within 0.09 of the best eligible score.
-The limits were set on 538 songs and 18 genre words.
-They keep the same share of song and word pairs as 0.18 and 0.08 did with the older, smaller model.
+A semantic match needs a cosine of at least 0.13 and must fall within 0.02 of the best eligible score.
+The limits were set on 200 songs and 18 genre words, and keep about as many songs for a word as the first model did.
+The floor is where the same share of song and word pairs lies above it as above 0.18 with that model.
+The window is its 0.08, scaled by how far the scores of the two models spread.
+Only vectors of the current model are compared. A song with a value of an older model gets a new one when it is about to play.
 No measurement shows that they reject unrelated prompts.
 
 When the encoder is unavailable, the server matches words against the analyzed style labels.
@@ -322,8 +324,8 @@ If the measurement fails or the source is silent, `mix` is null.
 Use `sonic queue NAME --retry` to retry missing results.
 
 CLAP uses ten-second mono windows centered at 20%, 50% and 80% of the track.
-The worker decodes each distinct window at 48 kHz and computes 64 mel bands from 50 to 14,000 Hz.
-Short tracks repeat as many whole times as fit. The worker pads the remainder with silence.
+The worker decodes each distinct window at 32 kHz and computes 128 mel bands from 50 to 16,000 Hz.
+It cuts them into 504 patches of 16 bands by 16 frames. A short track is repeated up to ten seconds.
 It normalizes each window vector, averages the vectors and normalizes the result.
 The `clap_embedding` column stores the 512 values separately from Discogs. The CLI prints them under the same name.
 
@@ -353,15 +355,19 @@ FFmpeg runs at a lower priority for songs that are not playing.
 Provider availability depends on the runtime, drivers, and device access.
 A provider can assign some operations to the CPU.
 The small classifier heads use CPU.
+On Apple silicon the CLAP2 audio encoder also uses CPU. Core ML needs more than a minute to build it at each start.
 
 The worker keeps the models in `models/sonic/v1` under `HEYA_DATA_DIR`, `.data` in the working directory by default.
 When the server and worker use separate storage, run `sonic models` on the server too.
 The HTTP process reads verified files from disk. It never downloads models during search.
-The [CLAP model](https://huggingface.co/Xenova/larger_clap_music_and_speech/tree/e9fd5ac1dbf3280936a7fc3ec8a020453ff184db), larger CLAP music and speech, uses full-precision audio and text encoders and a RoBERTa tokenizer.
+The CLAP model is [CLAP2 small](https://huggingface.co/laion/clap2-small-audioxl-s1B) from LAION, converted to half precision.
+The server downloads its tokenizer. The two model files have no download address yet.
+Make them with `scripts/clap2/export.py`, and put them into `models/sonic/v1/clap2`.
+Without them, a song gets every other measurement, search by description finds no new songs, and the model list of the admin page says so.
 Each vector is stored with the name of its model in `clap_version`.
 Search by words reads only vectors of the present model, and a song with an older one counts as not analyzed.
 The next run then makes its CLAP vector again, and nothing else.
-The tokenizer adds special tokens. The encoder reads the first 77 tokens.
+The tokenizer adds special tokens. The encoder reads up to 256 tokens.
 The worker checks SHA-256 digests before loading the versioned model set.
 The manifest pins the downloaded files.
 Review the [Essentia models](https://essentia.upf.edu/models.html) and their license terms before distributing weights.

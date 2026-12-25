@@ -69,6 +69,7 @@ async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Resul
         .filter(|w| w.playing)
         .map(|w| w.file_id)
         .collect();
+    let described = super::models::audio_ready().await?;
     let mut tx = pool.begin().await?;
     // Not the dispatch lock: filling the background queue can read a whole
     // library, and a song that starts must not wait for that.
@@ -80,7 +81,7 @@ async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Resul
              p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL AS loudness,
              p.analyzed_ms IS NULL AS levels,
              p.model_version IS DISTINCT FROM $2 OR p.embedding IS NULL
-                 OR p.clap_version IS DISTINCT FROM $3 AS models,
+                 OR $6 AND p.clap_version IS DISTINCT FROM $3 AS models,
              EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $4
                  AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')
                  AND j.args @> jsonb_build_object('target',
@@ -117,6 +118,7 @@ async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Resul
     .bind(CLAP_VERSION)
     .bind(LEVELS)
     .bind(MODELS)
+    .bind(described)
     .fetch_all(&mut *tx)
     .await?;
     // A song that starts now moves to the front, in one statement.

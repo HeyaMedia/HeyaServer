@@ -1,7 +1,4 @@
 {
-  "clap/audio_model": "3ecc72d27740e2a09ced20cf22fd6244122e5e506008763a0f368b3b4ff6eac8",
-  "clap/text_model": "96c0f248bfaabe5d467958245beb0243e387ed628251e3b407b856848379e89c",
-  "clap/text_words.json": "dc239041d98de27ffc3975473a1a23e3db4c937b23c138c38bbc66588bd247e5",
   "danceability": "9ce9b8c44f1dd5df5ffc124e5d41d67acf254232c1b90c7e057e079ab7cead73",
   "discogs-effnet-bsdynamic-1": "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c",
   "mood_acoustic": "56b02abf772b9c1cf528e4d6521d6e09515cedccce47895ee5de8de33fbdf848",
@@ -11,5 +8,8 @@
   "mood_party": "c50ac2106ec2f209dd04ad48756582df0e3f3512235310d1a4a3fcc453745f04",
   "mood_relaxed": "8ba6515a1e5943a72b3b475e3a25fc7a2ff04142c3eaa6aa0716fca371efdfff",
   "mood_sad": "1a50d11c23181bdfdeabc7d6032a2dad829dfc19c3776d2ee57ef1724cb08805",
-  "voice_instrumental": "20155e4c439714b0c45c08644b73c8e12d9dccb173bd4ab9934bf1e5aee837ca"
+  "voice_instrumental": "20155e4c439714b0c45c08644b73c8e12d9dccb173bd4ab9934bf1e5aee837ca",
+  "clap2/audio": "61d445347d5d299ff52f958276f54aad0f7cb285093e3ff1d72e79511a79ad0c",
+  "clap2/text": "2b164ff667ed3d95c3d9e2497b168a671692977f269618686bef5233e79be193",
+  "clap2/text_words.json": "ea41bbe8b758ffe23143019ea39cfa21b3c92223fa28b04055932f60266ff5f8"
 }

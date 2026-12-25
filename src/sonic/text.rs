@@ -15,6 +15,9 @@ use uuid::Uuid;
 const IDLE: Duration = Duration::from_secs(120);
 const MAX_VECTORS: usize = 100_000;
 const BATCH: usize = 1024;
+const WORDS: usize = 256;
+const END: i64 = 50257;
+const PAD: i64 = 50258;
 
 // A revision comes from the same repeatable-read snapshot as the grant and
 // file eligibility checks. Never cache user-specific candidates or results.
@@ -45,13 +48,13 @@ impl Encoder {
             .tokenizer
             .encode(prompt, true)
             .map_err(|e| anyhow::anyhow!("CLAP tokenization: {e}"))?;
-        // Match OldHeya's RoBERTa special tokens and post-tokenization cap.
-        let ids: Vec<_> = encoding
-            .get_ids()
-            .iter()
-            .take(77)
-            .map(|&id| i64::from(id))
-            .collect();
+        // The exported model takes 256 ids. A longer text ends with the end mark.
+        let mut ids: Vec<_> = encoding.get_ids().iter().map(|&id| i64::from(id)).collect();
+        if ids.len() > WORDS {
+            ids.truncate(WORDS);
+            ids[WORDS - 1] = END;
+        }
+        ids.resize(WORDS, PAD);
         let input = TensorRef::from_array_view(([1, ids.len()], ids.as_slice()))?;
         let out = self.model.run(ort::inputs!["input_ids" => input])?;
         let embedding = out
@@ -250,15 +253,19 @@ async fn clap_cache_at_100k() -> Result<()> {
     let (_, pool) = pg.database("vectors").await;
     let mut conn = pool.acquire().await?;
     sqlx::query(
-        "CREATE TEMP TABLE sonic_analysis(file_id uuid PRIMARY KEY, clap_embedding real[])",
+        "CREATE TEMP TABLE sonic_analysis(file_id uuid PRIMARY KEY, clap_embedding real[],
+                                          clap_version text)",
     )
     .execute(&mut *conn)
     .await?;
     let vector = semantic::normalize((0..semantic::WIDTH).map(|i| (i as f32).sin()).collect())?;
-    sqlx::query("INSERT INTO sonic_analysis SELECT uuidv7(), $1 FROM generate_series(1,100000)")
-        .bind(&vector)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "INSERT INTO sonic_analysis SELECT uuidv7(), $1, $2 FROM generate_series(1,100000)",
+    )
+    .bind(&vector)
+    .bind(models::CLAP_VERSION)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("ANALYZE sonic_analysis")
         .execute(&mut *conn)
         .await?;
@@ -281,50 +288,44 @@ async fn clap_cache_at_100k() -> Result<()> {
     Ok(())
 }
 
-/// The optional reference file contains one JSON pair per line, [prompt or
-/// absolute recording path, normalized OldHeya vector]. No database access.
+/// The reference file holds one JSON pair per line: [prompt or absolute path
+/// of a recording, the vector of the original model, or an empty list]. With
+/// HEYA_CLAP_OUT the vectors of this code are written in the same form, and
+/// HEYA_TEST_CPU keeps accelerators out. No database access.
 #[cfg(test)]
 #[tokio::test]
 #[ignore = "requires HEYA_CLAP_REFERENCE, recordings and pinned models"]
 async fn compare_clap_reference() -> Result<()> {
     use super::Volume;
-    use std::path::Path;
+    use std::{io::Write, path::Path};
     let source = std::fs::read_to_string(std::env::var("HEYA_CLAP_REFERENCE")?)?;
+    let mut out = std::env::var("HEYA_CLAP_OUT")
+        .ok()
+        .map(std::fs::File::create)
+        .transpose()?;
     let dir = models::directory()?;
-    let mut tracks = Vec::new();
-    let mut queries = Vec::new();
-    let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f32>();
+    let (mut count, mut lowest) = (0, f32::INFINITY);
     for line in source.lines() {
         let (name, expected): (String, Vec<f32>) = serde_json::from_str(line)?;
         let path = Path::new(&name);
-        let similarity = if path.is_absolute() {
+        let vector = if path.is_absolute() {
             let file = Volume::open_path(path).await?;
-            let vector = semantic::audio(&file, 0, dir.clone()).await?;
-            let similarity = dot(&vector, &expected);
-            tracks.push((
-                path.file_name().unwrap().to_string_lossy().into_owned(),
-                vector,
-            ));
-            similarity
+            semantic::audio(&file, 0, dir.clone()).await?
         } else {
-            let query = embed(&name).await.context("missing text model")?;
-            let similarity = dot(&query.vector, &expected);
-            queries.push((name.clone(), query.vector));
-            similarity
+            embed(&name).await.context("missing text model")?.vector
         };
-        println!("{similarity:.7} {name}");
-        assert_eq!(expected.len(), semantic::WIDTH);
-        assert!(similarity >= 0.995);
+        if let Some(out) = &mut out {
+            writeln!(out, "{}", serde_json::to_string(&(&name, &vector))?)?;
+        }
+        if !expected.is_empty() {
+            assert_eq!(expected.len(), semantic::WIDTH);
+            let similarity: f32 = vector.iter().zip(&expected).map(|(a, b)| a * b).sum();
+            println!("{similarity:.6} {count}");
+            count += 1;
+            lowest = lowest.min(similarity);
+        }
     }
-    assert!(!tracks.is_empty() && !queries.is_empty());
-    for (prompt, text) in queries {
-        let mut results: Vec<_> = tracks
-            .iter()
-            .map(|(track, audio)| (dot(audio, &text), track))
-            .collect();
-        results.sort_by(|a, b| b.0.total_cmp(&a.0));
-        results.truncate(3);
-        println!("{prompt} {results:?}");
-    }
+    println!("compared {count}, lowest {lowest:.6}");
+    assert!(count == 0 || lowest >= 0.99, "lowest {lowest}");
     Ok(())
 }

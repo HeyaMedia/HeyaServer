@@ -1,4 +1,4 @@
-//! Only pinned Essentia and CLAP files are loaded. Model files stay out of the repository.
+//! Only pinned Essentia and CLAP2 files are loaded. Model files stay out of the repository.
 use anyhow::Result;
 use std::{
     collections::BTreeMap,
@@ -7,13 +7,17 @@ use std::{
 
 pub const BASE: &str = "discogs-effnet-bsdynamic-1";
 pub const VERSION: &str = "discogs-1-mel96-v1";
-pub const AUDIO: &str = "clap/audio_model";
-pub const TEXT: &str = "clap/text_model";
-pub const TOKENIZER: &str = "clap/text_words.json";
+pub const AUDIO: &str = "clap2/audio";
+pub const TEXT: &str = "clap2/text";
+pub const TOKENIZER: &str = "clap2/text_words.json";
 /// Stored with each CLAP vector. A new model gets a new name, and then only
 /// the CLAP vectors are made again.
-pub const CLAP_VERSION: &str = "larger-clap-music-speech-v1";
-const CLAP: &str = "https://huggingface.co/Xenova/larger_clap_music_and_speech/resolve/e9fd5ac1dbf3280936a7fc3ec8a020453ff184db";
+pub const CLAP_VERSION: &str = "clap2-small-audioxl-v1";
+const WORDS: &str = "https://huggingface.co/laion/clap2-small-audioxl-s1B/resolve/c36ea6e8f98edc0e2ae847c6cf534f72655337d0";
+/// Where the two converted model files can be downloaded. `scripts/clap2`
+/// makes them. Until an address is stated, they are put into the model folder
+/// by hand.
+const CONVERTED: Option<&str> = None;
 
 pub fn manifest() -> BTreeMap<String, String> {
     serde_json::from_str(include_str!("manifest.json")).expect("model manifest")
@@ -29,18 +33,24 @@ pub fn path(dir: &Path, name: &str) -> PathBuf {
     }
 }
 
-fn source(name: &str) -> (String, usize) {
+/// Where a file comes from, if anywhere, and its most bytes.
+fn source(name: &str) -> (Option<String>, usize) {
     let essentia = "https://essentia.upf.edu/models";
+    let converted = |file| CONVERTED.map(|base| format!("{base}/{file}"));
     match name {
-        AUDIO => (format!("{CLAP}/onnx/audio_model.onnx"), 281_749_092),
-        TEXT => (format!("{CLAP}/onnx/text_model.onnx"), 501_513_769),
-        TOKENIZER => (format!("{CLAP}/tokenizer.json"), 2_108_774),
+        AUDIO => (converted("audio.onnx"), 85_122_070),
+        TEXT => (converted("text.onnx"), 124_377_570),
+        TOKENIZER => (Some(format!("{WORDS}/tokenizer.json")), 3_559_421),
         BASE => (
-            format!("{essentia}/feature-extractors/discogs-effnet/{name}.onnx"),
+            Some(format!(
+                "{essentia}/feature-extractors/discogs-effnet/{name}.onnx"
+            )),
             24 << 20,
         ),
         _ => (
-            format!("{essentia}/classification-heads/{name}/{name}-discogs-effnet-1.onnx"),
+            Some(format!(
+                "{essentia}/classification-heads/{name}/{name}-discogs-effnet-1.onnx"
+            )),
             1 << 20,
         ),
     }
@@ -64,6 +74,9 @@ pub struct Model {
     size_bytes: u64,
     /// False when `size_bytes` is only an upper bound for the download.
     size_exact: bool,
+    /// Installed, or there is an address to download it from.
+    #[serde(skip)]
+    pub obtainable: bool,
 }
 
 fn purpose(name: &str) -> &'static str {
@@ -83,6 +96,26 @@ fn purpose(name: &str) -> &'static str {
         "mood_sad" => "Scores a sad mood",
         _ => "Scores a track feature",
     }
+}
+
+const MISSING: &str = "Not in the model folder, and there is no address to download it from yet";
+
+/// Whether songs can get a CLAP vector. Says once in the log when they cannot.
+pub async fn audio_ready() -> Result<bool> {
+    // Asked at every play, so it looks at the one file. That file is hashed
+    // once for each size and modification time.
+    let ready = source(AUDIO).0.is_some() || {
+        let dir = directory()?;
+        tokio::task::spawn_blocking(move || installed(&dir, AUDIO).is_some()).await?
+    };
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ready && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            path = %path(&directory()?, AUDIO).display(),
+            "CLAP model not available, so search by description finds no new songs"
+        );
+    }
+    Ok(ready)
 }
 
 /// Hash a file once for each size and modification time.
@@ -113,11 +146,13 @@ fn list(dir: &Path) -> Vec<Model> {
         .into_keys()
         .map(|name| {
             let found = installed(dir, &name);
+            let obtainable = found.is_some() || source(&name).0.is_some();
             Model {
-                purpose: purpose(&name),
+                purpose: if obtainable { purpose(&name) } else { MISSING },
+                obtainable,
                 installed: found.is_some(),
                 size_bytes: found.unwrap_or(source(&name).1 as u64),
-                size_exact: found.is_some() || name.starts_with("clap/"),
+                size_exact: found.is_some() || name.starts_with("clap"),
                 name,
             }
         })
@@ -137,13 +172,15 @@ pub async fn prepare_for(discogs: bool) -> Result<PathBuf> {
     static FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = FETCH.lock().await;
     let dir = directory()?;
-    tokio::fs::create_dir_all(dir.join("clap")).await?;
+    tokio::fs::create_dir_all(dir.join("clap2")).await?;
     let client = crate::pinned::client()?;
     for (name, expected) in manifest() {
-        if !discogs && !name.starts_with("clap/") {
+        if !discogs && !name.starts_with("clap") {
             continue;
         }
-        let (url, most) = source(&name);
+        let (Some(url), most) = source(&name) else {
+            continue;
+        };
         crate::pinned::fetch(&client, &url, most, &expected, &path(&dir, &name)).await?;
     }
     Ok(dir)
@@ -166,6 +203,8 @@ mod tests {
                 .all(|model| model.purpose != "Scores a track feature")
         );
         let text = found.iter().find(|model| model.name == TEXT).unwrap();
-        assert_eq!((text.size_bytes, text.size_exact), (501_513_769, true));
+        assert_eq!((text.size_bytes, text.size_exact), (124_377_570, true));
+        // A file without an address cannot be had, and the list says so.
+        assert!(!text.obtainable && text.purpose == MISSING);
     }
 }

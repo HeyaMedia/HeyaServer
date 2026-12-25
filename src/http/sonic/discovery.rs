@@ -270,10 +270,11 @@ async fn scores(
 fn keep_matches(ranked: &mut Vec<(Uuid, f32)>) {
     // Text-to-audio cosines have a different range from Discogs neighbors.
     // See docs/sonic.md for the calibration set and its limitations.
-    // Set for larger CLAP music and speech: the same share of 538 test songs
-    // for 18 genre words as the older model kept at 0.18 and 0.08.
+    // Set for CLAP2 small on 200 test songs and 18 genre words: the share of
+    // song and word pairs above 0.18 for the first model gives the floor, and
+    // its 0.08 scaled by how far the scores spread gives the window.
     if let Some(&(_, best)) = ranked.first() {
-        let floor = 0.22_f32.max(best - 0.09);
+        let floor = 0.13_f32.max(best - 0.02);
         ranked.retain(|&(_, score)| score >= floor);
     }
 }
@@ -296,9 +297,9 @@ fn description_filters_and_similarity_floor() {
             .is_empty()
     );
     for (scores, count) in [
-        (vec![0.21, 0.1], 0),
-        (vec![0.243, 0.23, 0.21], 2),
-        (vec![0.66, 0.62, 0.45], 2),
+        (vec![0.12, 0.1], 0),
+        (vec![0.163, 0.15, 0.14], 2),
+        (vec![0.66, 0.65, 0.62], 2),
     ] {
         let mut rows: Vec<_> = scores
             .into_iter()

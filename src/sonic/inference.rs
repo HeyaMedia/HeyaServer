@@ -14,6 +14,11 @@ type Output = (Vec<f32>, Vec<f32>);
 
 fn providers() -> Vec<(String, ep::ExecutionProviderDispatch)> {
     let mut list = Vec::new();
+    // To compare the vectors of an accelerator with those of the processor.
+    #[cfg(test)]
+    if std::env::var_os("HEYA_TEST_CPU").is_some() {
+        return list;
+    }
     #[cfg(target_os = "macos")]
     {
         use ep::coreml::{ComputeUnits, ModelFormat};
@@ -229,7 +234,14 @@ impl Engine {
         let mut selected = "cpu".to_owned();
         let mut timings = json!({"cpu":{"us":best,"verified":true}});
         let mut winner = None;
-        for (name, provider) in providers() {
+        // Core ML needs minutes to build the CLAP2 audio encoder, at every
+        // start, to save half a second a window. The processor serves it.
+        let accelerators = if cfg!(target_os = "macos") && model == models::AUDIO {
+            Vec::new()
+        } else {
+            providers()
+        };
+        for (name, provider) in accelerators {
             let Ok(mut candidate) = session(env, &path, Some(provider)) else {
                 timings[&name] = json!({"verified":false,"error":"provider_unavailable"});
                 continue;
@@ -259,7 +271,7 @@ impl Engine {
         let mut heads = Vec::new();
         for name in models::manifest()
             .into_keys()
-            .filter(|s| model == models::BASE && s != models::BASE && !s.starts_with("clap/"))
+            .filter(|s| model == models::BASE && s != models::BASE && !s.starts_with("clap"))
         {
             heads.push((name.clone(), session(env, &models::path(dir, &name), None)?));
         }
@@ -368,8 +380,9 @@ pub fn unload() {
 }
 
 fn predict_audio(session: &mut Session, input: &[f32]) -> Result<Output> {
-    let tensor = TensorRef::from_array_view(([1, 1, 1001, 64], input))?;
-    let out = session.run(ort::inputs!["input_features" => tensor])?;
+    let shape = [1, super::semantic::PATCHES, super::semantic::PATCH];
+    let tensor = TensorRef::from_array_view((shape, input))?;
+    let out = session.run(ort::inputs!["patches" => tensor])?;
     let embedding = out
         .get("audio_embeds")
         .context("missing CLAP audio embedding")?

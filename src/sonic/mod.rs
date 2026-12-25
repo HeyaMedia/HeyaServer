@@ -109,7 +109,7 @@ pub async fn command(action: Command) -> Result<()> {
 struct Profile {
     details: Value,
     vector: Vec<f32>,
-    clap: Vec<f32>,
+    clap: Option<Vec<f32>>,
     fingerprint: Vec<u8>,
     meter: Option<mix::Meter>,
 }
@@ -221,7 +221,6 @@ impl Lap {
     }
 }
 
-/// `metered` skips the full-mix loudness pass when the song already has one.
 tokio::task_local! {
     /// Whether this job is for a song that nobody is playing.
     static LOW: bool;
@@ -238,6 +237,7 @@ fn ffmpeg() -> Process {
     }
 }
 
+/// `metered` skips the full-mix loudness pass when the song already has one.
 async fn analyze(
     file: &File,
     metered: bool,
@@ -248,7 +248,8 @@ async fn analyze(
     let mut lap = Lap::new();
     let (bytes, recovered) = decoded(file, &input).await?;
     let decode_ms = lap.ms();
-    let dir = if inference::loaded() && inference::audio_loaded() {
+    let described = models::audio_ready().await?;
+    let dir = if inference::loaded() && (inference::audio_loaded() || !described) {
         models::directory()?
     } else {
         models::prepare().await.context("model_setup_failed")?
@@ -277,12 +278,12 @@ async fn analyze(
     })
     .await??;
     let mut lap = Lap::new();
-    let clap = semantic::audio(
-        file,
-        details["analyzed_ms"].as_u64().unwrap_or_default(),
-        dir,
-    )
-    .await?;
+    let length = details["analyzed_ms"].as_u64().unwrap_or_default();
+    let clap = if described {
+        Some(semantic::audio(file, length, dir).await?)
+    } else {
+        None
+    };
     let clap_ms = lap.ms();
     let meter = if metered {
         None

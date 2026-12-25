@@ -1,0 +1,13 @@
+# Python 3.14. These versions made the files whose checksums are in
+# src/sonic/manifest.json.
+torch==2.16.0
+open_clip_torch==4.3.0
+timm==1.0.32
+onnx==1.24.0
+onnxruntime==1.32.0
+onnxscript==0.7.2
+numpy==2.5.5
+safetensors==0.8.0
+tiktoken==0.14.0
+regex==2026.12.23
+huggingface_hub==2.8.0

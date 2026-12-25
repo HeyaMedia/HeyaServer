@@ -105,7 +105,7 @@ async fn run(real: bool) {
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     if real {
         let models = data.path().join("models/sonic/v1");
-        fs::create_dir_all(models.join("clap")).unwrap();
+        fs::create_dir_all(models.join("clap2")).unwrap();
         if let Some(cache) = std::env::var_os("HEYA_TEST_MODELS_SOURCE")
             .map(PathBuf::from)
             .filter(|path| path.is_dir())
@@ -124,6 +124,10 @@ async fn run(real: bool) {
                 }
             }
         }
+        assert!(
+            models.join("clap2/audio.onnx").is_file() && models.join("clap2/text.onnx").is_file(),
+            "the CLAP2 files have no download yet: set HEYA_TEST_MODELS_SOURCE to a models directory with them"
+        );
         service
             .cli_timeout(&["sonic", "models"], true, Duration::from_secs(300))
             .await;
@@ -269,7 +273,8 @@ async fn analysis_controls(check: &Check<'_>) {
     assert_eq!(check.admin.get(path).await["tracks_at_once"], 3);
     let models = format!("{path}/models");
     let first = check.admin.request(Method::POST, &models, None, 202).await;
-    assert_eq!(first["missing"], 13);
+    // The two converted CLAP files have no download yet.
+    assert_eq!(first["missing"], 11);
     let second = check.admin.request(Method::POST, &models, None, 202).await;
     assert_eq!(first["job_id"], second["job_id"]);
     // The download must not count as analysis work, and it leaves the queue here.
@@ -423,12 +428,12 @@ async fn descriptions(check: &Check<'_>) {
     let prompt = "rainy night drive";
     let mut positive = vec![0_f32; 512];
     for i in [
-        17, 88, 431, 186, 480, 470, 126, 392, 482, 498, 2, 351, 300, 191, 270, 314,
+        163, 245, 67, 78, 51, 74, 170, 47, 159, 173, 208, 362, 389, 418, 133, 198,
     ] {
         positive[i] = 0.25;
     }
     let mut weaker = positive.clone();
-    weaker[314] = 0.;
+    weaker[198] = 0.;
     let negative: Vec<_> = positive.iter().map(|v| -v).collect();
     sqlx::query("UPDATE sonic_analysis s SET clap_embedding=CASE t.title
         WHEN 'Copy' THEN $1::real[] WHEN 'Noise' THEN $2::real[] ELSE $3::real[] END,
