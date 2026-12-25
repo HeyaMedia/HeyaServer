@@ -155,31 +155,49 @@ pub(super) async fn extend(
                 || episode_title(&claim.shown) != episode_title(&claim.title)
         })
         .collect();
-    // Who holds these episodes now. A holder gives way only if the match was
-    // automatic, its file holds one episode and states another ID.
-    let holders: Vec<(Uuid, Uuid, bool, Vec<String>)> = sqlx::query_as(
-        "SELECT e.id,m.provider_entity_key,
-                m.match_state='ready' AND m.review_choice_key IS NULL
-                  AND m.dismissed_fingerprint IS NULL AND m.refresh_request_key IS NULL AND m.season_order IS NULL
-                  AND NOT EXISTS (SELECT FROM entity_files a JOIN entity_files b
-                      ON b.file_id=a.file_id AND b.entity_id<>a.entity_id WHERE a.entity_id=e.id),
+    // Who holds the episodes that a file is to move to. A holder gives way only
+    // if the match was automatic, its file holds one episode and states another
+    // ID. The records lead: a library has far more episodes than there are
+    // records to look for.
+    let wanted: Vec<Uuid> = claims
+        .iter()
+        .filter(|claim| claim.current != Some(claim.target))
+        .map(|claim| claim.target)
+        .collect();
+    let holders: Vec<(Uuid, Uuid, bool, Vec<String>)> = if wanted.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "WITH held AS MATERIALIZED (
+            SELECT m.entity_id,m.provider_entity_key,
+                   m.match_state='ready' AND m.review_choice_key IS NULL
+                     AND m.dismissed_fingerprint IS NULL AND m.refresh_request_key IS NULL
+                     AND m.season_order IS NULL AS automatic
+            FROM entity_metadata m WHERE m.provider_entity_key=ANY($2)
+         )
+         SELECT h.entity_id,h.provider_entity_key,
+                h.automatic AND NOT EXISTS (SELECT FROM entity_files a JOIN entity_files b
+                    ON b.file_id=a.file_id AND b.entity_id<>a.entity_id
+                    WHERE a.entity_id=h.entity_id),
                 ARRAY(SELECT d.value FROM entity_files a
                     JOIN library_files n ON n.primary_file_id=a.file_id AND n.class='sidecar'
                     JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0 AND d.key='nfo_tvdb'
-                    WHERE a.entity_id=e.id)
-         FROM entities s JOIN entities e ON e.library_id=s.library_id AND e.available
-         JOIN entity_metadata m ON m.entity_id=e.id
-         WHERE s.id=$1 AND m.provider_entity_key=ANY($2)",
-    )
-    .bind(series)
-    .bind(claims.iter().map(|claim| claim.target).collect::<Vec<_>>())
-    .fetch_all(&mut **tx)
-    .await?;
+                    WHERE a.entity_id=h.entity_id)
+         FROM held h CROSS JOIN LATERAL (
+            SELECT FROM entities e WHERE e.id=h.entity_id AND e.available
+              AND e.library_id=(SELECT library_id FROM entities WHERE id=$1) OFFSET 0
+         ) e",
+        )
+        .bind(series)
+        .bind(wanted)
+        .fetch_all(&mut **tx)
+        .await?
+    };
     let mut stated = Stated::default();
     for claim in claims {
-        let mut others = holders
-            .iter()
-            .filter(|(id, held, ..)| *held == claim.target && *id != claim.id);
+        let mut others = holders.iter().filter(|(id, held, ..)| {
+            claim.current != Some(claim.target) && *held == claim.target && *id != claim.id
+        });
         if others
             .clone()
             .any(|(.., gives_way, ids)| !gives_way || ids.is_empty() || ids.contains(&claim.tvdb))
