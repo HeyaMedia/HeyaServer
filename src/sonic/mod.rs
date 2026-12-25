@@ -206,16 +206,34 @@ async fn levels(file: &File) -> Result<Value> {
     Ok(found.0)
 }
 
+/// The time since the last reading, for the log.
+struct Lap(std::time::Instant);
+
+impl Lap {
+    fn new() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    fn ms(&mut self) -> u64 {
+        let now = std::time::Instant::now();
+        now.duration_since(std::mem::replace(&mut self.0, now))
+            .as_millis() as u64
+    }
+}
+
 /// `metered` skips the full-mix loudness pass when the song already has one.
 async fn analyze(file: &File, metered: bool) -> Result<Profile> {
     let input = file.input().await?;
+    let mut lap = Lap::new();
     let (bytes, recovered) = decoded(file, &input).await?;
+    let decode_ms = lap.ms();
     let dir = if inference::loaded() && inference::audio_loaded() {
         models::directory()?
     } else {
         models::prepare().await.context("model_setup_failed")?
     };
     let discogs = dir.clone();
+    lap.ms();
     let (mut details, vector, fingerprint) = tokio::task::spawn_blocking(move || -> Result<_> {
         let samples = samples(&bytes);
         drop(bytes);
@@ -224,18 +242,22 @@ async fn analyze(file: &File, metered: bool) -> Result<Profile> {
             details["recovered_audio"] = json!(true);
         }
         let patches = dsp::patches(&samples);
+        let dsp_ms = lap.ms();
         let (vector, predicted) = inference::analyze(&discogs, &patches)?;
+        tracing::info!(dsp_ms, effnet_ms = lap.ms(), "analysis parts");
         details["model"] = json!(models::VERSION);
         details["inference"] = predicted;
         Ok((details, vector, fingerprint))
     })
     .await??;
+    let mut lap = Lap::new();
     let clap = semantic::audio(
         file,
         details["analyzed_ms"].as_u64().unwrap_or_default(),
         dir,
     )
     .await?;
+    let clap_ms = lap.ms();
     let meter = if metered {
         None
     } else {
@@ -243,6 +265,7 @@ async fn analyze(file: &File, metered: bool) -> Result<Profile> {
         mix::measure(&input, recovered, ms, None).await
     };
     input.reached()?;
+    tracing::info!(decode_ms, clap_ms, meter_ms = lap.ms(), "analysis parts");
     details["mix"] = json!(meter.as_ref().map(|meter| meter.mix));
     Ok(Profile {
         details,

@@ -460,7 +460,6 @@ async fn store(
 }
 
 async fn loudness(pool: &PgPool, file_id: Uuid, stamp: &str) -> Result<WorkOutcome> {
-    let started = Instant::now();
     super::basics::prepare(pool, file_id, stamp, super::basics::Task::Loudness).await?;
     let done: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM sonic_analysis WHERE file_id=$1 AND analyzed_ms IS NOT NULL)",
@@ -469,7 +468,6 @@ async fn loudness(pool: &PgPool, file_id: Uuid, stamp: &str) -> Result<WorkOutco
     .fetch_one(pool)
     .await?;
     crate::http::notify_measured(pool, file_id, done).await?;
-    tracing::info!(%file_id, ms = started.elapsed().as_millis() as u64, "measured loudness");
     Ok(WorkOutcome::Complete)
 }
 
@@ -480,7 +478,6 @@ async fn levels(
     file_id: Uuid,
     stamp: &str,
 ) -> Result<WorkOutcome> {
-    let started = Instant::now();
     let source = {
         let mut conn = pool.acquire().await?;
         let known: bool = sqlx::query_scalar(
@@ -501,7 +498,6 @@ async fn levels(
             .await
             .context("source_unavailable")?;
         let found = super::levels(&file).await?;
-        tracing::info!(%file_id, ms = started.elapsed().as_millis() as u64, "measured levels");
         let data: Levels = serde_json::from_value(found)?;
         let mut tx = pool.begin().await?;
         let current: Option<String> =
@@ -554,10 +550,7 @@ async fn now(pool: &PgPool, library_id: Uuid, file_id: Uuid, stamp: &str) -> Res
         tx.commit().await?;
         return Ok(WorkOutcome::Complete);
     }
-    let started = Instant::now();
-    let outcome = process(pool, library_id, file_id, stamp).await;
-    tracing::info!(%file_id, ms = started.elapsed().as_millis() as u64, "ran the models");
-    outcome
+    process(pool, library_id, file_id, stamp).await
 }
 
 #[derive(Deserialize)]
@@ -731,6 +724,30 @@ async fn process(
     Ok(WorkOutcome::Complete)
 }
 
+/// What a step of a waited-for song took: the time in the queue, the time of
+/// the step and the size of the file that it reads.
+async fn log_step(pool: &PgPool, job: &Job<Analyze>, started: Instant, done: bool) {
+    let (step, file_id) = match &job.args.target {
+        Target::Loudness { file_id, .. } => ("loudness", file_id),
+        Target::Levels { file_id, .. } => ("levels", file_id),
+        Target::Now { file_id, .. } => ("models", file_id),
+        _ => return,
+    };
+    let ran_ms = started.elapsed().as_millis() as i64;
+    let waited_ms = job.row.attempted_at.map_or(0, |at| {
+        at.as_millisecond() - job.row.created_at.as_millisecond()
+    });
+    let bytes: i64 = sqlx::query_scalar("SELECT size_bytes FROM library_files WHERE id=$1")
+        .bind(file_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    tracing::info!(%file_id, step, done, waited_ms, ran_ms, file_mb = bytes / 1_000_000,
+        "analysis step");
+}
+
 impl Worker<Analyze> for Analyzer {
     type Error = anyhow::Error;
 
@@ -769,6 +786,7 @@ impl Worker<Analyze> for Analyzer {
             job.args.target,
             Target::Now { .. } | Target::Loudness { .. } | Target::Levels { .. }
         );
+        let started = Instant::now();
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => {
                 return Ok(if waited_for {
@@ -779,6 +797,7 @@ impl Worker<Analyze> for Analyzer {
             }
             result = run => result,
         };
+        log_step(&self.0, &job, started, result.is_ok()).await;
         match result {
             Ok(outcome) => Ok(outcome),
             Err(err) if err.to_string() == "no audible signal" => Ok(WorkOutcome::Discard),
