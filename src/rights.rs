@@ -338,14 +338,17 @@ pub(crate) async fn set_age(conn: &mut PgConnection, account: Uuid, new: Age) ->
 /// The rights of an account that did not come through [`bearer`]. None when it
 /// is disabled or gone.
 #[allow(dead_code)]
-pub(crate) async fn of(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<Rights>> {
+pub(crate) async fn of(
+    conn: impl sqlx::PgExecutor<'_>,
+    account: Uuid,
+) -> sqlx::Result<Option<Rights>> {
     sqlx::query_as(concat!(
         "SELECT ",
         columns!(),
         " FROM accounts a WHERE a.id=$1 AND NOT a.disabled"
     ))
     .bind(account)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await
 }
 

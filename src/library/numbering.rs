@@ -649,6 +649,7 @@ pub(crate) async fn apply(
     let all: Vec<(Uuid, Uuid)> = sends.iter().map(|(a, b)| (*a, *b)).collect();
     let plays = repoint(&mut tx, "play_events", &all, &[]).await?;
     let items = repoint(&mut tx, "list_items", &all, &named).await?;
+    repoint(&mut tx, "room_items", &all, &[]).await?;
     carried.plays = plays.len();
     carried.list_items = items.len();
     for record in &mut joined {
@@ -879,6 +880,8 @@ pub(crate) async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Out
         .collect();
     carried.plays = repoint(&mut tx, "play_events", &back, &plays).await?.len();
     carried.list_items = repoint(&mut tx, "list_items", &back, &items).await?.len();
+    // What a room queued since stays on an episode that two were joined to.
+    repoint(&mut tx, "room_items", &back, &[]).await?;
 
     let mut new_edits = old_edits.clone();
     for (source, _) in &back {

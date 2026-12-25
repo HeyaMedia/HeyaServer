@@ -712,7 +712,7 @@ pub(in crate::http) struct Item {
     locator: Option<reading::Locator>,
     #[serde(skip)]
     reading_state: Option<sqlx::types::Json<reading::ReadingState>>,
-    id: Uuid,
+    pub(in crate::http) id: Uuid,
     library_id: Uuid,
     parent_id: Option<Uuid>,
     kind: String,

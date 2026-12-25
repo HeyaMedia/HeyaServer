@@ -85,6 +85,7 @@ Run `make backend-acceptance` from the Heya project root to check all three role
 - [Server-owned browsing and search](docs/browse.md)
 - [Artwork previews and cache limits](docs/artwork.md)
 - [User preferences and playback across devices](docs/profile.md)
+- [Rooms: playing together](docs/rooms.md)
 - [Internet radio and podcasts](docs/listen.md)
 - [Library storage and resumable network inventory](docs/library.md#storage)
 - [SMB libraries](docs/smb.md)

@@ -171,6 +171,10 @@ async fn run(
             Ok(())
         });
         let done = stop.clone().cancelled_owned();
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("rooms", || http::keep_rooms(own.clone(), end.clone())).await
+        });
         let load = http::record_load(pool.clone(), stop.clone());
         tasks.spawn(async move {
             load.await;

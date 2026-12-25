@@ -1,0 +1,45 @@
+# Rooms
+
+A room lets accounts of one server play the same titles at the same time. The app calls it a party. The routes start with `/v1/rooms`.
+
+## Time
+
+The server holds the queue, the place and the clock. A state says which place holds at which time, in the server's time. That time can lie ahead, so that all start together. An app measures its clock against `GET /v1/time`.
+
+- Songs follow each other without a gap. The next one starts when the one before ends.
+- A film waits up to 15 seconds until everybody who can play it has it loaded. It waits up to 20 seconds when an app stalls.
+- After two such waits for one member within five minutes, the film goes on without them for five minutes.
+- A title whose length is not known cannot be queued, as the server could not tell when it ends.
+- When nobody is left, the room stops. It ends ten minutes later. After a restart of the server, the ten minutes count anew.
+
+## Rights
+
+Each member plays with their own account. Every answer and event is made for the member who gets it, by the rights that hold then.
+
+| `locked` | Meaning | What the member sees |
+| --- | --- | --- |
+| `rights` | The account may not open the title | Only that there is an entry |
+| `edition` | The account has another cut only | The title and the name of the edition |
+| `streams` | The account's limit of streams is reached | The title |
+| `unavailable` | The file cannot be read now | The title, if it still has a file |
+
+An entry fixes the edition of its title. A member plays any file with the same label whose length differs by at most three seconds. A copy of the title in another library counts too.
+
+## People
+
+Everybody in a room may control what plays, change the queue and invite others. Only the host may remove people, make a link and end the room. After two minutes without the host, the member who joined first may do so.
+
+A room does not exist for an account that is not in it, administrators included. Messages are deleted with the room.
+
+## Code
+
+All parts are in `src/http/rooms/`.
+
+| File | Holds |
+| --- | --- |
+| `state.rs` | The clock of a room, without a database |
+| `change.rs` | The lock around each change, and saving it |
+| `view.rs` | What one member sees |
+| `clock.rs` | What the server does by itself |
+| `live.rs` | Presence, readiness and paces, in memory |
+| `entries.rs`, `members.rs`, `chat.rs` | The routes |

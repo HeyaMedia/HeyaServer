@@ -29,7 +29,7 @@ use super::{
     catalog::{self, Bus, DELTA_LIMIT, Notice},
     unauthorized, watch,
 };
-use crate::http::{listen, players};
+use crate::http::{listen, players, rooms};
 
 const PROTOCOL: &str = "heya.events.v1";
 const CREDENTIAL_PREFIX: &str = "heya.bearer.";
@@ -41,7 +41,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/events/ws", get_with(open, |op| {
             op.id("liveEvents").tag("Library").security_requirement("session")
                 .summary("Open the read-only authenticated WebSocket event stream")
-                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, players, command or admin-only activity). Refresh authorized resources on connect and resync.")
+                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended or admin-only activity). Refresh authorized resources on connect and resync.")
                 .response::<101, ()>()
                 .response::<401, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -102,6 +102,7 @@ async fn open(
         .max_frame_size(1024)
         .on_upgrade(move |mut socket| async move {
             let _slot = slot;
+            let _arrival = rooms::Arrival::new(&pool, session.user);
             serve(&mut socket, &pool, &session, incoming).await;
             players::leave(session.user, session.id);
         }))
@@ -337,6 +338,7 @@ async fn serve(
 ) {
     let mut state = StreamState::new();
     let mut signals = players::subscribe();
+    let mut parties = rooms::subscribe();
     let mut imports = crate::services::runs::events();
     let players = || Event::Players {
         view: players::view(session.user, session.id),
@@ -360,6 +362,26 @@ async fn serve(
                     Err(broadcast::error::RecvError::Lagged(_)) =>
                         send(socket, players()).await && send(socket, Event::Queue {}).await,
                     _ => true,
+                };
+                if !sent { break; }
+            }
+            signal = parties.recv(), if state.scope.is_some() => {
+                let sent = match signal {
+                    Ok(signal) => match timeout(
+                        IO_TIMEOUT,
+                        rooms::event(pool, session.user, session.id, signal),
+                    ).await {
+                        Ok(Ok(Some(event))) => match serde_json::to_string(&event) {
+                            Ok(data) => send_message(socket, Message::Text(data.into())).await,
+                            Err(_) => false,
+                        },
+                        Ok(Ok(None)) => true,
+                        // The client reads the room again when it connects.
+                        _ => false,
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) =>
+                        send(socket, Event::Resync { reason: "gap" }).await,
+                    Err(_) => true,
                 };
                 if !sent { break; }
             }

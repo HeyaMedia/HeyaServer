@@ -89,6 +89,8 @@ mod reading_fixtures;
 mod remove_missing;
 #[path = "service/rights.rs"]
 mod rights;
+#[path = "service/rooms.rs"]
+mod rooms;
 #[path = "service/scanner.rs"]
 mod scanner;
 #[path = "service/scheduler.rs"]
