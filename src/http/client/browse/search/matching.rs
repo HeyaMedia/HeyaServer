@@ -140,10 +140,12 @@ impl Terms {
     /// find the rows.
     pub(super) fn starting(&self, sql: &mut QueryBuilder<Postgres>, kinds: &[&str]) {
         // `IN` hashes the ids. `=ANY(ARRAY(...))` compares each row with every one.
-        sql.push(" AND b.id IN (SELECT e.id FROM entities e WHERE e.available AND e.kind=ANY(")
+        // The inner rows are `b` too, so that `key` names the stored title, which
+        // the indexes hold.
+        sql.push(" AND b.id IN (SELECT b.id FROM entities b WHERE b.available AND b.kind=ANY(")
             .push_bind(kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>())
             .push(") AND heya_search_squashed(");
-        self.key(sql, "e.display_title");
+        self.key(sql, "b.display_title");
         sql.push(") LIKE ")
             .push_bind(format!("{}%", escape(&self.start())))
             .push(")");
@@ -649,6 +651,32 @@ mod tests {
 
     fn near(word: &str, other: &str) -> Option<i32> {
         distance(&word.chars().collect::<Vec<_>>(), other, 2)
+    }
+
+    #[test]
+    fn starting_titles_are_looked_up_as_the_indexes_hold_them() {
+        for (word, expression) in [
+            ("gamma", "heya_search_squashed(b.search_title)"),
+            (
+                "g",
+                "heya_search_squashed(replace(lower(b.display_title),'.',''))",
+            ),
+        ] {
+            let terms = Terms {
+                words: vec![Word {
+                    text: word.into(),
+                    literal: false,
+                }],
+                phrase: word.into(),
+            };
+            let mut sql = QueryBuilder::new("");
+            terms.starting(&mut sql, &["track"]);
+            assert!(
+                sql.sql().as_str().contains(expression),
+                "{}",
+                sql.sql().as_str()
+            );
+        }
     }
 
     #[test]
