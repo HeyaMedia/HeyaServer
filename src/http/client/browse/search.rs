@@ -76,7 +76,7 @@ const ALBUMS: Group = group(
 );
 const SONGS: Group = group(
     "songs",
-    "Tracks",
+    "Songs",
     SearchLayout::Tracks,
     &["track"],
     &["music"],
