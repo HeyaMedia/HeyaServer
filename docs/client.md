@@ -51,6 +51,7 @@ Keep passwords and tokens out of command arguments and logs.
 | `PUT /v1/items/{id}/progress` | Stores `position`, `unit`, and `finished` for the current user. |
 | `POST /v1/play` | Start a video from a catalog item and the player's capabilities. |
 | `POST /v1/play/audio` | Start or preload a track or audiobook chapter. Send `preload: true` for a song that starts later: the server then waits up to 5 seconds for its volume instead of 0.3. |
+| `POST /v1/songs/analyze` | Send up to 20 songs that are about to play, as `{items: [{id, file_id?}]}` in playing order. The answer gives `loudness` and `audible` as they are known, and `pending` for songs with more to come. The event `song_measured` on `/v1/events/ws` names `item_id` and `file_id`. A new loudness applies from the next start of a song. |
 | `POST /v1/play/audio/order` | Read the current member and neighbors without a ticket. |
 | `GET /v1/languages` | List audio and subtitle preference choices. |
 | `POST /v1/play/{id}/next` | Open the next part or episode in the current playback session. |

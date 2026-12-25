@@ -25,8 +25,23 @@ const WINDOW: i64 = 64;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 enum Target {
-    Dispatch { retry: bool },
-    File { file_id: Uuid, stamp: String },
+    Dispatch {
+        retry: bool,
+    },
+    File {
+        file_id: Uuid,
+        stamp: String,
+    },
+    /// As `File`, for a song that somebody plays or is about to play.
+    Now {
+        file_id: Uuid,
+        stamp: String,
+    },
+    /// The part of the analysis that needs no model.
+    Levels {
+        file_id: Uuid,
+        stamp: String,
+    },
     Models,
 }
 
@@ -36,6 +51,24 @@ pub struct Analyze {
     id: Uuid,
     version: String,
     target: Target,
+}
+
+impl Analyze {
+    pub(super) fn now(id: Uuid, file_id: Uuid, stamp: String) -> Self {
+        Self {
+            id,
+            version: VERSION.into(),
+            target: Target::Now { file_id, stamp },
+        }
+    }
+
+    pub(super) fn levels(id: Uuid, file_id: Uuid, stamp: String) -> Self {
+        Self {
+            id,
+            version: VERSION.into(),
+            target: Target::Levels { file_id, stamp },
+        }
+    }
 }
 
 pub struct Analyzer(pub PgPool);
@@ -50,7 +83,7 @@ async fn lock_library(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<bo
     Ok(found.is_some())
 }
 
-async fn lock_dispatch(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+pub(super) async fn lock_dispatch(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('heya.sonic.dispatch'))")
         .execute(&mut **tx)
         .await?;
@@ -413,6 +446,124 @@ async fn store(
     Ok(())
 }
 
+/// Loudness first, because a song that is about to start needs it. Then the
+/// audible part, tempo, key and the shape, which one short decode gives.
+async fn levels(
+    pool: &PgPool,
+    library_id: Uuid,
+    file_id: Uuid,
+    stamp: &str,
+) -> Result<WorkOutcome> {
+    super::basics::prepare(pool, file_id, stamp, super::basics::Task::Loudness).await?;
+    crate::http::notify_measured(pool, file_id, false).await?;
+    let source = {
+        let mut conn = pool.acquire().await?;
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM sonic_analysis WHERE file_id=$1 AND analyzed_ms IS NOT NULL)",
+        )
+        .bind(file_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if known || !eligible(&mut conn, library_id, file_id, stamp).await? {
+            None
+        } else {
+            Source::load(&mut conn, file_id).await?
+        }
+    };
+    if let Some(source) = source.filter(|source| source.stamp == stamp) {
+        let file = source
+            .checked(pool, Purpose::Playback)
+            .await
+            .context("source_unavailable")?;
+        let found = super::levels(&file).await?;
+        let data: Levels = serde_json::from_value(found)?;
+        let mut tx = pool.begin().await?;
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT content_stamp FROM library_files WHERE id = $1 FOR UPDATE")
+                .bind(file_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current.as_deref() == Some(stamp) {
+            // A row without a model keeps the version of the measurements, so
+            // that the whole analysis still finds the file.
+            sqlx::query(
+                "INSERT INTO sonic_analysis AS s (file_id, model_version, tempo_bpm, musical_key,
+                     waveform_summary, analyzed_ms, active_start_ms, active_end_ms, mono_lufs,
+                     mono_true_peak)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (file_id) DO UPDATE SET
+                     tempo_bpm=excluded.tempo_bpm, musical_key=excluded.musical_key,
+                     waveform_summary=excluded.waveform_summary, analyzed_ms=excluded.analyzed_ms,
+                     active_start_ms=excluded.active_start_ms, active_end_ms=excluded.active_end_ms,
+                     mono_lufs=excluded.mono_lufs, mono_true_peak=excluded.mono_true_peak
+                 WHERE s.analyzed_ms IS NULL",
+            )
+            .bind(file_id)
+            .bind(super::basics::VERSION)
+            .bind(data.bpm)
+            .bind(data.key)
+            .bind(data.waveform)
+            .bind(data.analyzed_ms)
+            .bind(data.active_start_ms)
+            .bind(data.active_end_ms)
+            .bind(data.mono_lufs)
+            .bind(data.mono_true_peak)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+    }
+    crate::http::notify_measured(pool, file_id, true).await?;
+    Ok(WorkOutcome::Complete)
+}
+
+/// A song somebody waits for does not wait for a model download.
+async fn now(pool: &PgPool, library_id: Uuid, file_id: Uuid, stamp: &str) -> Result<WorkOutcome> {
+    if super::inventory()
+        .await?
+        .iter()
+        .any(|model| !model.installed)
+    {
+        let mut tx = pool.begin().await?;
+        request_models(pool, &mut tx).await?;
+        tx.commit().await?;
+        return Ok(WorkOutcome::Complete);
+    }
+    process(pool, library_id, file_id, stamp).await
+}
+
+#[derive(Deserialize)]
+struct Levels {
+    analyzed_ms: i64,
+    active_start_ms: i64,
+    active_end_ms: i64,
+    mono_lufs: Option<f32>,
+    mono_true_peak: f32,
+    waveform: Vec<f32>,
+    bpm: Option<f32>,
+    key: Option<String>,
+}
+
+/// For the jobs of a song that somebody plays. An unmounted local folder gives
+/// "not found", which would spend the attempts of every song asked for.
+async fn folder_is_away(pool: &PgPool, target: &Target) -> bool {
+    let (Target::Now { file_id, .. } | Target::Levels { file_id, .. }) = target else {
+        return false;
+    };
+    let folder: sqlx::Result<Option<String>> = sqlx::query_scalar(
+        "SELECT p.path FROM library_files f JOIN library_paths p ON p.id = f.library_path_id
+         JOIN libraries_config c ON c.library_id = p.library_id AND c.library_path_id = p.id
+             AND c.key = 'share_type'
+         WHERE f.id = $1 AND c.value IN ('file', 'local')",
+    )
+    .bind(file_id)
+    .fetch_optional(pool)
+    .await;
+    match folder {
+        Ok(Some(folder)) => matches!(tokio::fs::try_exists(folder).await, Ok(false)),
+        _ => false,
+    }
+}
+
 async fn eligible(
     conn: &mut PgConnection,
     library_id: Uuid,
@@ -569,6 +720,10 @@ impl Worker<Analyze> for Analyzer {
                 Target::File { file_id, stamp } => {
                     process(&self.0, job.args.id, *file_id, stamp).await
                 }
+                Target::Now { file_id, stamp } => now(&self.0, job.args.id, *file_id, stamp).await,
+                Target::Levels { file_id, stamp } => {
+                    levels(&self.0, job.args.id, *file_id, stamp).await
+                }
                 Target::Models => super::models::prepare()
                     .await
                     .map(|_| WorkOutcome::Complete)
@@ -584,6 +739,9 @@ impl Worker<Analyze> for Analyzer {
             Err(err) if err.to_string() == "no audible signal" => Ok(WorkOutcome::Discard),
             // Storage that went away is no failed attempt.
             Err(err) if crate::library::volume::unreachable(&err) => {
+                Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
+            }
+            Err(_) if folder_is_away(&self.0, &job.args.target).await => {
                 Ok(WorkOutcome::Snooze(Duration::from_secs(60)))
             }
             Err(err) => {

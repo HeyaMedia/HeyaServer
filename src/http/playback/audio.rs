@@ -1,5 +1,6 @@
 //! Start one track or chapter. Reading a sequence and issuing a ticket does
 //! not select the queue entry. Both decks can stay live during a transition.
+mod analyze;
 mod offline;
 
 use super::encoded;
@@ -36,6 +37,17 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Playback")
                     .summary("Describe up to 20 songs to keep on the client's disk")
                     .response::<200, Json<offline::PreparedSongs>>()
+                    .response::<422, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/songs/analyze",
+            post_with(analyze::analyze_songs, |op| {
+                protected(op)
+                    .id("analyzeSongs")
+                    .tag("Playback")
+                    .summary("Measure up to 20 songs that are about to play, and say what is known")
+                    .response::<200, Json<analyze::AnalyzedSongs>>()
                     .response::<422, Json<Problem>>()
             }),
         )
@@ -870,6 +882,7 @@ async fn issue(
             kbps,
         );
     }
+    let song = selection.id;
     let Selection {
         item,
         order,
@@ -882,6 +895,17 @@ async fn issue(
         candidate.stream(),
         order.context.purpose.is_some() && chapter.is_none(),
     );
+    if chapter.is_none() {
+        analyze::feed(
+            pool,
+            session.user,
+            song,
+            candidate.file_id,
+            candidate.source.file.stamp.clone(),
+            !req.preload,
+            loudness.known(),
+        );
+    }
     if req.profile.bit_perfect {
         loudness.unity();
     } else if chapter.is_none() {

@@ -45,6 +45,8 @@ const SERVER_SETTINGS: &[&str] = &[
     "workers_audio_preparation",
     "workers_video_preparation",
     "workers_artwork",
+    "workers_sonic_levels",
+    "workers_sonic_now",
     "workers_maintenance",
 ];
 

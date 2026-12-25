@@ -458,6 +458,8 @@ async fn check_contract(
             "library",
             "library_processing",
             "sonic",
+            "sonic_levels",
+            "sonic_now",
             "markers",
             "artwork",
             "audio_preparation",

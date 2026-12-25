@@ -33,6 +33,27 @@ pub(super) struct Loudness {
 }
 
 impl Loudness {
+    pub(super) fn known(&self) -> bool {
+        self.gain_db.is_some()
+    }
+
+    /// As `fallback`, with what is stored. Nothing is measured.
+    pub(super) async fn stored(
+        &mut self,
+        pool: &sqlx::PgPool,
+        file_id: uuid::Uuid,
+        stamp: &str,
+        probe: &Value,
+    ) -> sqlx::Result<()> {
+        if !one_mix(probe) {
+            return Ok(());
+        }
+        let measured = crate::sonic::mix_for_file(pool, file_id, stamp).await?;
+        let album = crate::sonic::album::level_for_file(pool, file_id).await?;
+        self.apply(measured, album);
+        Ok(())
+    }
+
     pub(super) fn unity(&mut self) {
         self.gain_db = None;
         self.peak_limited = false;
@@ -52,12 +73,7 @@ impl Loudness {
     ) -> sqlx::Result<()> {
         // The meter measures the first audio stream. Never transfer its
         // gain to another mix.
-        if !probe["streams"].as_array().is_some_and(|s| {
-            s.iter()
-                .filter(|stream| stream["codec_type"] == "audio")
-                .count()
-                == 1
-        }) {
+        if !one_mix(probe) {
             return Ok(());
         }
         let mut measured = crate::sonic::mix_for_file(pool, file_id, stamp).await?;
@@ -110,6 +126,13 @@ impl Loudness {
         });
         self.mode = mode;
     }
+}
+
+fn one_mix(probe: &Value) -> bool {
+    probe["streams"].as_array().is_some_and(|streams| {
+        let audio = streams.iter().filter(|s| s["codec_type"] == "audio");
+        audio.count() == 1
+    })
 }
 
 #[derive(Serialize, JsonSchema)]

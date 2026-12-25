@@ -157,6 +157,11 @@ enum Event<'a> {
     },
     /// The account's queue has a new revision.
     Queue {},
+    /// Loudness or the audible part of a song that the account asked for.
+    SongMeasured {
+        item_id: Uuid,
+        file_id: Uuid,
+    },
     /// A preview or an import of lists moved on.
     Import {
         #[serde(flatten)]
@@ -206,6 +211,8 @@ struct Sample {
     catalog: catalog::Changes,
     watch: watch::Changes,
     podcasts: Vec<listen::Arrival>,
+    /// Item and file of each measured song that the account asked for.
+    measured: Vec<(Uuid, Uuid)>,
     activity: Option<activity::Snapshot>,
 }
 
@@ -305,6 +312,13 @@ async fn sample(
         catalog = catalog::Changes::default();
     }
     // A gap may have hidden others, but these are known.
+    let mut measured = Vec::new();
+    for notice in &notices {
+        if let Notice::Measured { file_id, to, .. } = notice.as_ref() {
+            let mine = to.iter().filter(|(account, _)| *account == session.user);
+            measured.extend(mine.map(|&(_, item)| (item, *file_id)));
+        }
+    }
     let mut podcasts = Vec::new();
     for notice in &notices {
         if let Notice::Podcast { feed_key, found_at } = notice.as_ref() {
@@ -326,6 +340,7 @@ async fn sample(
         catalog,
         watch,
         podcasts,
+        measured,
         activity,
     }))
 }
@@ -408,6 +423,11 @@ async fn serve(
                 if (!sample.watch.rows.is_empty() || !sample.watch.up_next.is_empty()) && !send(socket,
                     Event::Watch { changes: sample.watch.rows, up_next: sample.watch.up_next },
                 ).await { break; }
+                let mut open = true;
+                for (item_id, file_id) in sample.measured {
+                    open = open && send(socket, Event::SongMeasured { item_id, file_id }).await;
+                }
+                if !open { break; }
                 if !sample.podcasts.is_empty()
                     && !send(socket, Event::Podcasts { shows: sample.podcasts }).await
                 { break; }

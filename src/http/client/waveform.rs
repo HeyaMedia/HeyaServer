@@ -109,6 +109,12 @@ pub(in crate::http) struct Audible {
     end_ms: Option<i64>,
 }
 
+impl Audible {
+    pub(in crate::http) fn known(&self) -> bool {
+        self.start_ms.is_some()
+    }
+}
+
 /// The most silence or fade a player may leave out at either end.
 const TRIM: i64 = 15_000;
 /// A song has ended when it stays this far under its loudest part, -34 dB.

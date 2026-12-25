@@ -1,7 +1,7 @@
 //! Transactional catalog deltas shared by the library worker and HTTP processes.
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -44,7 +44,58 @@ pub(super) enum Notice {
         feed_key: String,
         found_at: DateTime<Utc>,
     },
+    /// Loudness or the audible part of a song is now known.
+    Measured {
+        file_id: Uuid,
+        /// Nothing more comes for this file.
+        done: bool,
+        /// Who asked, as account and item. The listening server fills it in.
+        #[serde(default)]
+        to: Vec<(Uuid, Uuid)>,
+    },
     Gap,
+}
+
+/// Who asked for which file. Only this server process knows it; a client that
+/// gets no event after a restart asks again.
+static ASKED: LazyLock<Mutex<HashMap<Uuid, Vec<(Uuid, Uuid)>>>> = LazyLock::new(Default::default);
+
+pub(in crate::http) fn ask(account: Uuid, file: Uuid, item: Uuid) {
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let askers = asked.entry(file).or_default();
+    if !askers.contains(&(account, item)) {
+        askers.push((account, item));
+    }
+}
+
+/// The files that this account waits for.
+pub(in crate::http) fn asked(account: Uuid) -> Vec<Uuid> {
+    ASKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|(_, askers)| askers.iter().any(|(a, _)| *a == account))
+        .map(|(file, _)| *file)
+        .collect()
+}
+
+pub(in crate::http) fn forget(account: Uuid, files: &[Uuid]) {
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    for file in files {
+        if let Some(askers) = asked.get_mut(file) {
+            askers.retain(|(a, _)| *a != account);
+        }
+    }
+    asked.retain(|_, askers| !askers.is_empty());
+}
+
+pub(crate) async fn notify_measured(pool: &PgPool, file_id: Uuid, done: bool) -> sqlx::Result<()> {
+    let notice = Notice::Measured {
+        file_id,
+        done,
+        to: Vec::new(),
+    };
+    notify(&mut *pool.acquire().await?, &notice).await
 }
 
 async fn notify(conn: &mut PgConnection, notice: &Notice) -> sqlx::Result<()> {
@@ -155,7 +206,15 @@ async fn listen(pool: PgPool, send: broadcast::Sender<Arc<Notice>>) {
                     progress::record(message.payload());
                     continue;
                 }
-                let notice = serde_json::from_str(message.payload()).unwrap_or(Notice::Gap);
+                let mut notice = serde_json::from_str(message.payload()).unwrap_or(Notice::Gap);
+                if let Notice::Measured { file_id, done, to } = &mut notice {
+                    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+                    *to = if *done {
+                        asked.remove(file_id).unwrap_or_default()
+                    } else {
+                        asked.get(file_id).cloned().unwrap_or_default()
+                    };
+                }
                 let _ = send.send(Arc::new(notice));
             }
         }

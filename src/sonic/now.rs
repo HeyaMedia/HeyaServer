@@ -1,0 +1,170 @@
+//! Analysis of the songs that somebody plays or is about to play. Two queues
+//! of their own, so that the loudness of a song never waits for a model.
+use super::{CLAP_VERSION, VERSION, queue::Analyze};
+use anyhow::Result;
+use riverqueue::{Client, InsertOpts, jiff::Timestamp};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Loudness, the audible part, tempo, key and the seek bar's shape.
+pub(crate) const LEVELS: &str = "sonic_levels";
+/// EffNet, moods, styles and CLAP.
+pub(crate) const MODELS: &str = "sonic_now";
+
+pub(crate) struct Wanted {
+    pub file_id: Uuid,
+    pub stamp: String,
+    /// The song that plays now goes first.
+    pub playing: bool,
+    /// A song with a loudness tag can wait behind those with nothing.
+    pub tagged: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct Lacks {
+    file_id: Uuid,
+    stamp: String,
+    library_id: Uuid,
+    levels: bool,
+    /// A job ended without them: this file cannot be measured.
+    hopeless: bool,
+    models: bool,
+    levels_queued: bool,
+    models_queued: bool,
+}
+
+/// River takes the lowest priority first, and then the earliest time. A time
+/// that moves back as the clock moves on puts the newest request first, with no
+/// change to a waiting job.
+fn newest_first(place: usize) -> Timestamp {
+    const MIDDLE: i64 = 1_577_836_800_000;
+    let now = Timestamp::now();
+    let millis = 2 * MIDDLE - now.as_millisecond() + place as i64;
+    Timestamp::from_millisecond(millis).unwrap_or(now)
+}
+
+/// Queue what the files lack, in their order. A file that is queued already
+/// is not queued again. Returns the files that now wait for levels.
+pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> {
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let files: Vec<_> = wanted.iter().map(|w| w.file_id).collect();
+    let playing: Vec<_> = wanted
+        .iter()
+        .filter(|w| w.playing)
+        .map(|w| w.file_id)
+        .collect();
+    let mut tx = pool.begin().await?;
+    super::queue::lock_dispatch(&mut tx).await?;
+    let found: Vec<Lacks> = sqlx::query_as(
+        "SELECT f.id AS file_id, f.content_stamp AS stamp, f.library_id,
+             p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL OR p.analyzed_ms IS NULL AS levels,
+             p.model_version IS DISTINCT FROM $2 OR p.embedding IS NULL
+                 OR p.clap_version IS DISTINCT FROM $3 AS models,
+             EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $4
+                 AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')
+                 AND j.args @> jsonb_build_object('target', jsonb_build_object('file_id', f.id))
+                 AND j.args#>>'{target,stamp}' = f.content_stamp) AS levels_queued,
+             EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $4
+                 AND j.state IN ('completed', 'discarded')
+                 AND j.args @> jsonb_build_object('target', jsonb_build_object('file_id', f.id))
+                 AND j.args#>>'{target,stamp}' = f.content_stamp) AS hopeless,
+             EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $5
+                 AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending',
+                     'discarded')
+                 AND j.args @> jsonb_build_object('target', jsonb_build_object('file_id', f.id))
+                 AND j.args#>>'{target,stamp}' = f.content_stamp) AS models_queued
+         FROM library_files f JOIN libraries l ON l.id = f.library_id
+         LEFT JOIN sonic_analysis p ON p.file_id = f.id
+         WHERE f.id = ANY($1) AND l.kind = 'music' AND l.removed_at IS NULL
+           AND f.class = 'primary' AND f.status = 'ok' AND NOT f.rescan_needed
+           AND f.probed_at IS NOT NULL",
+    )
+    .bind(&files)
+    .bind(VERSION)
+    .bind(CLAP_VERSION)
+    .bind(LEVELS)
+    .bind(MODELS)
+    .fetch_all(&mut *tx)
+    .await?;
+    // A song that starts now moves to the front, in one statement.
+    if !playing.is_empty() {
+        sqlx::query(
+            "UPDATE river_job SET priority = CASE queue WHEN $2 THEN 1 ELSE 3 END
+             WHERE kind = 'sonic_analysis' AND queue IN ($2, $3)
+               AND state IN ('available', 'scheduled', 'retryable', 'pending')
+               AND args#>>'{target,file_id}' = ANY($1::uuid[]::text[])
+               AND priority > CASE queue WHEN $2 THEN 1 ELSE 3 END",
+        )
+        .bind(&playing)
+        .bind(LEVELS)
+        .bind(MODELS)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let client = Client::builder(pool.clone()).build()?;
+    let mut waiting = Vec::new();
+    for (place, wanted) in wanted.iter().enumerate() {
+        let Some(found) = found
+            .iter()
+            .find(|f| f.file_id == wanted.file_id && f.stamp == wanted.stamp)
+        else {
+            continue;
+        };
+        let needs_levels = found.levels && !found.hopeless;
+        if needs_levels {
+            waiting.push(found.file_id);
+        }
+        let levels = match (wanted.playing, wanted.tagged) {
+            (true, false) => 1,
+            (true, true) | (false, false) => 2,
+            (false, true) => 3,
+        };
+        let jobs = [
+            (
+                needs_levels && !found.levels_queued,
+                LEVELS,
+                levels,
+                Analyze::levels(found.library_id, found.file_id, found.stamp.clone()),
+            ),
+            (
+                found.models && !found.models_queued,
+                MODELS,
+                if wanted.playing { 3 } else { 4 },
+                Analyze::now(found.library_id, found.file_id, found.stamp.clone()),
+            ),
+        ];
+        for (needed, queue, priority, job) in jobs {
+            if needed {
+                client
+                    .insert(job)
+                    .opts(
+                        InsertOpts::default()
+                            .with_queue(queue)
+                            .with_priority(priority)
+                            .with_scheduled_at(newest_first(place))
+                            .with_max_attempts(3),
+                    )
+                    .tx(&mut tx)
+                    .await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(waiting)
+}
+
+/// The files among these that still have a job for their levels.
+pub(crate) async fn still_waiting(pool: &PgPool, files: &[Uuid]) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT x.id FROM unnest($1::uuid[]) x(id) WHERE EXISTS (
+             SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $2
+                 AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')
+                 AND j.args @> jsonb_build_object('target', jsonb_build_object('file_id', x.id)))",
+    )
+    .bind(files)
+    .bind(LEVELS)
+    .fetch_all(pool)
+    .await
+}

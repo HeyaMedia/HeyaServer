@@ -162,7 +162,7 @@ pub(super) async fn queues(pool: &PgPool) -> Result<Vec<Queue>> {
         count(*) FILTER(WHERE j.state='discarded') discarded,count(*) FILTER(WHERE j.state='cancelled') cancelled,
         floor(extract(epoch FROM now()-min(j.scheduled_at) FILTER(WHERE j.state IN ('available','retryable','scheduled')
             AND j.scheduled_at<now())))::bigint oldest_wait_seconds
-        FROM (VALUES ('default'),('library'),('library_processing'),('audio_preparation'),('video_preparation'),('artwork'),('maintenance'),('sonic'),('markers')) n(name)
+        FROM (VALUES ('default'),('library'),('library_processing'),('audio_preparation'),('video_preparation'),('artwork'),('maintenance'),('sonic'),('sonic_levels'),('sonic_now'),('markers')) n(name)
         LEFT JOIN river_queue q USING(name) LEFT JOIN river_job j ON j.queue=n.name
         GROUP BY n.name,q.name,q.paused_at ORDER BY n.name").fetch_all(pool).await?;
     let mut paused = work::paused(pool).await?;
@@ -192,12 +192,14 @@ struct Pause {
     paused: bool,
 }
 
-const QUEUES: [&str; 9] = [
+const QUEUES: [&str; 11] = [
     "default",
     "library",
     "library_processing",
     "maintenance",
     "sonic",
+    "sonic_levels",
+    "sonic_now",
     "markers",
     "audio_preparation",
     "video_preparation",

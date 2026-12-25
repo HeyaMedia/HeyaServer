@@ -5,6 +5,7 @@ mod inference;
 mod mix;
 pub(crate) use mix::Mix;
 mod models;
+pub(crate) mod now;
 pub(crate) mod projection;
 mod semantic;
 pub(crate) mod text;
@@ -158,10 +159,10 @@ fn complete_audio(duration: f64, bytes: usize) -> bool {
     duration.is_finite() && reached(bytes as f64 / 32_000.0, duration.min(600.0))
 }
 
-/// `metered` skips the full-mix loudness pass when the song already has one.
-async fn analyze(file: &File, metered: bool) -> Result<Profile> {
-    let input = file.input().await?;
-    let (bytes, recovered) = match decode(&input, false).await? {
+/// The first ten minutes as 16 kHz mono, and the length if damaged packets
+/// were skipped.
+async fn decoded(file: &File, input: &MediaInput) -> Result<(Vec<u8>, Option<f64>)> {
+    let found = match decode(input, false).await? {
         Some(bytes) => (bytes, None),
         None => {
             // Many files have a few damaged packets. Require both a low
@@ -171,14 +172,44 @@ async fn analyze(file: &File, metered: bool) -> Result<Profile> {
                 .as_str()
                 .and_then(|v| v.parse::<f64>().ok())
                 .context("audio decode failed")?;
-            let bytes = decode(&input, true)
+            let bytes = decode(input, true)
                 .await?
                 .filter(|data| complete_audio(duration, data.len()))
                 .context("audio decode failed")?;
             (bytes, Some(duration))
         }
     };
-    ensure!(bytes.len() >= 16000, "need at least half a second of audio");
+    ensure!(
+        found.0.len() >= 16000,
+        "need at least half a second of audio"
+    );
+    Ok(found)
+}
+
+fn samples(bytes: &[u8]) -> Vec<i16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
+        .collect()
+}
+
+/// What the analysis finds without a model: the audible part, tempo, key and
+/// the shape.
+async fn levels(file: &File) -> Result<Value> {
+    let input = file.input().await?;
+    let (bytes, _) = decoded(file, &input).await?;
+    let found = tokio::task::spawn_blocking(move || dsp::features(&samples(&bytes))).await??;
+    input.reached()?;
+    Ok(found.0)
+}
+
+/// `metered` skips the full-mix loudness pass when the song already has one.
+async fn analyze(file: &File, metered: bool) -> Result<Profile> {
+    let input = file.input().await?;
+    let (bytes, recovered) = decoded(file, &input).await?;
     let dir = if inference::loaded() && inference::audio_loaded() {
         models::directory()?
     } else {
@@ -186,13 +217,7 @@ async fn analyze(file: &File, metered: bool) -> Result<Profile> {
     };
     let discogs = dir.clone();
     let (mut details, vector, fingerprint) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let samples: Vec<_> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes)
-            .collect();
+        let samples = samples(&bytes);
         drop(bytes);
         let (mut details, fingerprint) = dsp::features(&samples)?;
         if recovered.is_some() {

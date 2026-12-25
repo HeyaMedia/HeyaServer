@@ -4,8 +4,9 @@ mod catalog;
 mod live;
 mod watch;
 
+pub(crate) use catalog::notify_measured;
 pub(crate) use catalog::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
-pub(super) use catalog::{notify_podcast, notify_watch};
+pub(super) use catalog::{ask, asked, forget, notify_podcast, notify_watch};
 
 use std::{
     collections::{BTreeMap, HashMap},

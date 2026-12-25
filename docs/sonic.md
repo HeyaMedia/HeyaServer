@@ -249,6 +249,14 @@ Files without CLAP vectors can still match by label during backfill.
 Run `make cli ARGS='sonic queue music'` to update an existing library named `music`.
 The worker fills the missing vector without recomputing Discogs, tempo, key or fingerprints.
 
+### Songs that are played
+
+A played or loaded-ahead song, and each song sent to `POST /v1/songs/analyze`, gets what it lacks without waiting for the background run.
+The queue `sonic_levels` measures loudness, then the audible part, tempo, key and the shape. It needs no model.
+The queue `sonic_now` then runs EffNet and CLAP. Each queue has one worker, which a setting raises to two, and each can be paused like any queue.
+The song that plays now goes first, then the newest request. An account has at most 60 songs waiting for their levels.
+Playback never waits for these queues. If a model is missing, it is downloaded once in the background.
+
 ### Indexed search
 
 The server scores all eligible files when the account can play up to 512 analyzed files.

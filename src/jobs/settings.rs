@@ -44,7 +44,7 @@ macro_rules! queues {
 
 /// Every queue but music analysis, which has `sonic_tracks`. Scans, removals
 /// and preparation read whole files, so their limits are low.
-pub(crate) const QUEUES: [Queue; 8] = queues![
+pub(crate) const QUEUES: [Queue; 10] = queues![
     "default": 4 of 16,
     "markers": 1 of 4,
     "library": 1 of 4,
@@ -52,6 +52,8 @@ pub(crate) const QUEUES: [Queue; 8] = queues![
     "audio_preparation": 1 of 8,
     "video_preparation": 1 of 4,
     "artwork": 1 of 4,
+    "sonic_levels": 1 of 2,
+    "sonic_now": 1 of 2,
     "maintenance": 1 of 4,
 ];
 
@@ -259,7 +261,7 @@ mod tests {
                 video_engine: "auto".into(),
                 prepare_all: false,
                 sonic_tracks: 1,
-                workers: [4, 1, 1, 2, 1, 1, 1, 1],
+                workers: [4, 1, 1, 2, 1, 1, 1, 1, 1, 1],
             }
         );
         assert!(Settings::from_rows(Vec::new(), Some("all")).prepare_all);
