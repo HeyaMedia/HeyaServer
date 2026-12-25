@@ -324,6 +324,25 @@ struct Resolve {
     ids: Vec<Uuid>,
 }
 
+/// These songs as a playlist page gives them, in this order, and their length.
+pub(in crate::http) async fn listed_songs(
+    pool: &PgPool,
+    user: Uuid,
+    ids: Vec<Uuid>,
+) -> Result<(Vec<Item>, i64), ApiError> {
+    let mut page = Page::default();
+    page.shelves.insert("results".into(), ids.clone());
+    page.hydrate(pool, user, true, None, &copies::Copies::default())
+        .await?;
+    let mut found: std::collections::HashMap<Uuid, Item> = std::mem::take(&mut page.items)
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect();
+    let items: Vec<Item> = ids.iter().filter_map(|id| found.remove(id)).collect();
+    let duration = items.iter().filter_map(|item| item.duration_ms).sum();
+    Ok((items, duration))
+}
+
 async fn resolve(
     session: Session,
     State(pool): State<PgPool>,

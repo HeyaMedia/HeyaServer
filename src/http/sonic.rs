@@ -2,6 +2,7 @@
 pub(in crate::http) mod taste;
 mod discovery;
 mod dj;
+mod lists;
 mod made;
 mod mixes;
 mod search;
@@ -71,6 +72,16 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Music")
                     .summary("Find similar tracks, albums or artists in granted libraries")
                     .response::<200, Json<Vec<SimilarItem>>>()
+            }),
+        )
+        .api_route(
+            "/v1/music/mixes/{id}",
+            get_with(lists::page, |op| {
+                protected(op)
+                    .id("musicMix")
+                    .tag("Music")
+                    .summary("Read one mix with the songs that its queue plays")
+                    .response::<200, Json<lists::MixPage>>()
             }),
         )
         .api_route(
@@ -410,13 +421,13 @@ async fn mix_queue(
     {
         return Err(invalid());
     }
-    if let Some(id) = input.mix_id {
-        let made = made::current(&pool, session.user).await?;
-        let mix = made.iter().find(|mix| mix.id == id).ok_or_else(hidden)?;
-        let mut tx = snapshot(&pool).await?;
-        let queue = mixes::made_queue(&mut tx, session.user, mix, limit).await?;
-        tx.commit().await?;
-        return Ok(Json(queue));
+    // A mix of the list plays exactly its page, whatever the limit is.
+    let listed = input
+        .mix_id
+        .clone()
+        .or_else(|| (input.mix != Mix::Radio && !seeded).then(|| input.mix.id().to_string()));
+    if let Some(id) = listed {
+        return Ok(Json(lists::queue(&pool, session.user, &id).await?));
     }
     let _slot = search_slot()?;
     let mut tx = snapshot(&pool).await?;

@@ -197,6 +197,90 @@ async fn mixes(api: &Api<'_>) -> BTreeMap<String, bool> {
         .collect()
 }
 
+/// The IDs of the songs on a mix page.
+fn page_songs(page: &Value) -> Vec<Uuid> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// A mix's page shows what its queue plays, the same until it is renewed.
+async fn mix_pages(
+    db: &PgPool,
+    viewer: &Api<'_>,
+    cold: &Api<'_>,
+    tracks: &BTreeMap<&'static str, Track>,
+) {
+    let page = viewer.get("/v1/music/mixes/daily").await;
+    assert_eq!(
+        (&page["id"], &page["mix"]),
+        (&json!("daily"), &json!("daily"))
+    );
+    assert_eq!(page["revision"], 1, "{page}");
+    assert_eq!(page_songs(&page), queue(viewer, "daily", None).await);
+    assert_eq!(page["total"], json!(page_songs(&page).len()));
+    assert_eq!(
+        viewer.get("/v1/music/mixes/daily").await["made_at"],
+        page["made_at"]
+    );
+    // The whole list plays, whatever limit is asked for.
+    assert_eq!(
+        queue_response(viewer, "daily", None, Some(1), 200).await,
+        json!(page_songs(&page))
+    );
+    for path in ["/v1/music/mixes/daily", "/v1/music/mixes/nothing"] {
+        cold.request(Method::GET, path, None, 404).await;
+    }
+
+    // A made mix, with a song of a library that the account may not see.
+    let songs = ["seed", "secret", "nearest"].map(|name| tracks[name].item);
+    sqlx::query(
+        "INSERT INTO music_mix_lists(account_id,mix,kind,title,description,made_at,expires_at,
+                                     renew_at,libraries)
+         SELECT g.account_id,'genre-test','genre','Test','Made for the test',now(),
+                now()+interval '1 day',now()+interval '1 day',array_agg(g.library_id ORDER BY g.library_id)
+         FROM library_access g JOIN accounts a ON a.id=g.account_id
+         WHERE a.username='viewer' GROUP BY g.account_id",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO music_mix_songs(account_id,mix,position,song_id)
+         SELECT a.id,'genre-test',u.position,u.id FROM accounts a,
+                unnest($1::uuid[]) WITH ORDINALITY u(id,position)
+         WHERE a.username='viewer'",
+    )
+    .bind(songs.to_vec())
+    .execute(db)
+    .await
+    .unwrap();
+    let made = viewer.get("/v1/music/mixes/genre-test").await;
+    assert_eq!(page_songs(&made), [songs[0], songs[2]], "{made}");
+    assert_eq!(made["mix"], "made");
+    assert_eq!(
+        viewer
+            .get("/v1/music/queue?mix=made&mix_id=genre-test")
+            .await,
+        json!([songs[0], songs[2]])
+    );
+    cold.request(Method::GET, "/v1/music/mixes/genre-test", None, 404)
+        .await;
+
+    // New mixes drop the old made ones and draw the ranked ones anew.
+    viewer
+        .request(Method::POST, "/v1/music/mixes/refresh", None, 200)
+        .await;
+    viewer
+        .request(Method::GET, "/v1/music/mixes/genre-test", None, 404)
+        .await;
+    let renewed = viewer.get("/v1/music/mixes/daily").await;
+    assert_eq!(renewed["revision"], 2, "{renewed}");
+}
+
 /// The artist that each mix names for its cover.
 async fn mix_artists(
     db: &PgPool,
@@ -219,6 +303,15 @@ async fn mix_artists(
             .await
             .unwrap();
     }
+    // B is played most, but its portrait is a thumbnail.
+    sqlx::query(
+        "INSERT INTO entities_details(entity_id,key,value)
+         VALUES($1,'artwork_portrait','https://i.discogs.com/a/rs:fit/h:150/w:150/a.jpeg')",
+    )
+    .bind(b.artist)
+    .execute(db)
+    .await
+    .unwrap();
     let credentials = service.account("pictures", "music").await;
     for (track, plays) in [(a, 3), (b, 9), (e, 2), (secret, 9)] {
         sqlx::query(
@@ -429,6 +522,8 @@ async fn run(storage: &str, count: i64) {
     assert!(similar(&outsider, secret).await.is_empty());
     guest_djs(&db, &viewer, &outsider, &tracks).await;
     mixes_and_feedback(&db, &viewer, &cold, &tracks).await;
+    mix_pages(&db, &viewer, &cold, &tracks).await;
+    let shown = viewer.get("/v1/music/mixes/daily").await;
     mix_artists(&db, &service, &server, &tracks).await;
     sqlx::query("UPDATE entity_progress SET last_played_at=now(),play_count=1 WHERE entity_id=$1")
         .bind(seed.item)
@@ -443,6 +538,14 @@ async fn run(storage: &str, count: i64) {
     assert_eq!(similar(&viewer, seed.item).await[0], nearest.item);
     assert_eq!(similar(&viewer, seed.artist).await[0], nearest.artist);
     assert!(!radio.contains(&secret));
+    server.stop().await;
+
+    // After a restart, and with new songs in the library, the list is the same.
+    let server = service.start("serve").await;
+    let viewer = Api::login(&service, &server, &credentials).await;
+    let later = viewer.get("/v1/music/mixes/daily").await;
+    assert_eq!(later["made_at"], shown["made_at"]);
+    assert_eq!(page_songs(&later), page_songs(&shown));
     server.stop().await;
 }
 

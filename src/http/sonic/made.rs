@@ -2,12 +2,11 @@
 //! artists and groups of similar sound.
 //!
 //! A mix lasts a day or a week in UTC. Its songs are chosen once and kept in
-//! the data folder, so a reload or a restart shows the same mix. The choice
+//! the database, so a reload or a restart shows the same mix. The choice
 //! is seeded by account, mix and period. Each read checks grants, files and
 //! thumbs down again, so a mix never offers a song the account may not play.
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -20,7 +19,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::{ApiError, VERSION, mixes, search, snapshot};
+use super::{ApiError, VERSION, lists, mixes, search, snapshot};
 
 /// Songs in a full mix.
 const SIZE: usize = 50;
@@ -35,8 +34,6 @@ const PER_ARTIST: usize = 5;
 const POOL: usize = 160;
 /// Songs whose sound describes the listener, or a sample of the library.
 const TASTE_SONGS: usize = 240;
-/// Raise it to discard stored mixes after a change to how they are made.
-const FORMAT: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -64,7 +61,7 @@ impl MixKind {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub(super) struct Made {
     pub(super) id: String,
     pub(super) kind: MixKind,
@@ -74,25 +71,22 @@ pub(super) struct Made {
     pub(super) songs: Vec<Uuid>,
 }
 
-#[derive(Serialize, Deserialize)]
 struct Stored {
-    format: u32,
-    /// The granted music libraries. A change discards every mix.
-    libraries: Vec<Uuid>,
     /// When the next mix ends and the set is completed again.
     until: DateTime<Utc>,
     /// How often the account asked for a new set. It changes every draw.
-    #[serde(default)]
     turn: u32,
     mixes: Vec<Made>,
-}
-
-fn file(user: Uuid) -> PathBuf {
-    crate::storage::dir("mixes").join(format!("{user}.json"))
+    made_at: HashMap<String, DateTime<Utc>>,
 }
 
 fn midnight(date: chrono::NaiveDate) -> DateTime<Utc> {
     date.and_time(chrono::NaiveTime::MIN).and_utc()
+}
+
+/// The end of the current day.
+pub(super) fn day_end(now: DateTime<Utc>) -> DateTime<Utc> {
+    ends(now).0
 }
 
 /// The end of the current day, and of the current week on Monday.
@@ -148,7 +142,7 @@ impl Drop for Refreshing {
     }
 }
 
-async fn granted(pool: &PgPool, user: Uuid) -> Result<Vec<Uuid>, ApiError> {
+pub(super) async fn granted(pool: &PgPool, user: Uuid) -> Result<Vec<Uuid>, ApiError> {
     Ok(sqlx::query_scalar(
         "SELECT l.id FROM library_access g JOIN libraries l ON l.id = g.library_id
          WHERE g.account_id = $1 AND l.kind = 'music' AND l.removed_at IS NULL ORDER BY l.id",
@@ -158,37 +152,70 @@ async fn granted(pool: &PgPool, user: Uuid) -> Result<Vec<Uuid>, ApiError> {
     .await?)
 }
 
-async fn stored(user: Uuid, libraries: &[Uuid]) -> Option<Stored> {
-    let bytes = tokio::fs::read(file(user)).await.ok()?;
-    serde_json::from_slice::<Stored>(&bytes)
-        .ok()
-        .filter(|stored| stored.format == FORMAT && stored.libraries == libraries)
+/// The kept set, unless there is none or the granted libraries changed.
+async fn stored(pool: &PgPool, user: Uuid, libraries: &[Uuid]) -> sqlx::Result<Option<Stored>> {
+    let rows = lists::made(pool, user).await?;
+    if rows.is_empty() || rows.iter().any(|row| row.libraries != libraries) {
+        return Ok(None);
+    }
+    let until = rows
+        .iter()
+        .map(|row| row.renew_at)
+        .min()
+        .unwrap_or_default();
+    let turn = rows.iter().map(|row| row.turn).max().unwrap_or_default() as u32;
+    let made_at = rows
+        .iter()
+        .map(|row| (row.mix.clone(), row.made_at))
+        .collect();
+    let mixes = rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(Made {
+                kind: serde_json::from_value(row.kind.into()).ok()?,
+                id: row.mix,
+                title: row.title,
+                description: row.description,
+                expires_at: row.expires_at,
+                songs: row.songs,
+            })
+        })
+        .collect();
+    Ok(Some(Stored {
+        until,
+        turn,
+        mixes,
+        made_at,
+    }))
 }
 
 /// This account's mixes, made now if the stored ones have ended.
 pub(super) async fn current(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiError> {
     let libraries = granted(pool, user).await?;
     let now = Utc::now();
-    if let Some(stored) = stored(user, &libraries).await
+    if let Some(stored) = stored(pool, user, &libraries).await?
         && stored.until > now
     {
         return Ok(stored.mixes);
     }
     let _building = BUILDING.lock().await;
-    let old = stored(user, &libraries).await;
+    let old = stored(pool, user, &libraries).await?;
     if let Some(old) = &old
         && old.until > now
     {
         return Ok(old.mixes.clone());
     }
     let turn = old.as_ref().map_or(0, |old| old.turn);
-    let kept: Vec<Made> = old
-        .map(|old| old.mixes)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|mix| mix.kind.weekly() && mix.expires_at > now)
-        .collect();
-    make(pool, user, libraries, kept, turn, now).await
+    let (kept, made_at): (Vec<Made>, HashMap<String, DateTime<Utc>>) =
+        old.map_or_else(Default::default, |old| {
+            let kept = old
+                .mixes
+                .into_iter()
+                .filter(|mix| mix.kind.weekly() && mix.expires_at > now)
+                .collect();
+            (kept, old.made_at)
+        });
+    make(pool, user, libraries, kept, made_at, turn, now).await
 }
 
 /// Replace every made mix with a new draw, the weekly ones too.
@@ -196,11 +223,29 @@ pub(super) async fn refresh(pool: &PgPool, user: Uuid) -> Result<Vec<Made>, ApiE
     let mut slot = Refreshing::take(user)?;
     let libraries = granted(pool, user).await?;
     let _building = BUILDING.lock().await;
-    let turn = stored(user, &libraries)
-        .await
+    let turn = stored(pool, user, &libraries)
+        .await?
         .map_or(0, |old| old.turn)
         .wrapping_add(1);
-    let made = make(pool, user, libraries, Vec::new(), turn, Utc::now()).await?;
+    let made = make(
+        pool,
+        user,
+        libraries,
+        Vec::new(),
+        HashMap::new(),
+        turn,
+        Utc::now(),
+    )
+    .await?;
+    // The ranked lists are drawn anew when they are next opened.
+    sqlx::query(
+        "UPDATE music_mix_lists SET renew_at=now()
+         WHERE account_id=$1 AND mix IN (SELECT unnest($2::text[]))",
+    )
+    .bind(user)
+    .bind(lists::ranked_ids())
+    .execute(pool)
+    .await?;
     slot.1 = true;
     Ok(made)
 }
@@ -211,9 +256,11 @@ async fn make(
     user: Uuid,
     libraries: Vec<Uuid>,
     kept: Vec<Made>,
+    made_at: HashMap<String, DateTime<Utc>>,
     turn: u32,
     now: DateTime<Utc>,
 ) -> Result<Vec<Made>, ApiError> {
+    let unchanged: HashSet<String> = kept.iter().map(|mix| mix.id.clone()).collect();
     let started = Instant::now();
     let mut tx = snapshot(pool).await?;
     let made = build(&mut tx, user, &libraries, kept, turn, now).await?;
@@ -223,34 +270,59 @@ async fn make(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "made the account's mixes"
     );
-    // An empty set is tried again, so a first scan shows up at once.
-    if !made.is_empty() {
-        let stored = Stored {
-            format: FORMAT,
-            libraries,
-            until: made
-                .iter()
-                .map(|mix| mix.expires_at)
-                .min()
-                .unwrap_or(now)
-                .min(ends(now).0),
-            turn,
-            mixes: made.clone(),
-        };
-        if let Err(error) = write(&file(user), &stored).await {
-            tracing::warn!(%error, "could not keep the account's mixes");
+    // An empty set is not kept, so a first scan shows up at once.
+    let until = made
+        .iter()
+        .map(|mix| mix.expires_at)
+        .min()
+        .unwrap_or(now)
+        .min(ends(now).0);
+    let ids: Vec<String> = made.iter().map(|mix| mix.id.clone()).collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM music_mix_lists WHERE account_id=$1
+         AND mix NOT IN (SELECT unnest($2::text[]))",
+    )
+    .bind(user)
+    .bind([ids, lists::ranked_ids()].concat())
+    .execute(&mut *tx)
+    .await?;
+    for (place, mix) in (0..).zip(&made) {
+        // A weekly mix that stays keeps its date and its revision.
+        if unchanged.contains(&mix.id) && made_at.contains_key(&mix.id) {
+            sqlx::query(
+                "UPDATE music_mix_lists SET renew_at=$3,turn=$4,libraries=$5,place=$6
+                 WHERE account_id=$1 AND mix=$2",
+            )
+            .bind(user)
+            .bind(&mix.id)
+            .bind(until)
+            .bind(turn as i32)
+            .bind(&libraries)
+            .bind(place)
+            .execute(&mut *tx)
+            .await?;
+            continue;
         }
+        let kind =
+            serde_json::to_value(mix.kind).map_err(|error| sqlx::Error::Encode(error.into()))?;
+        let list = lists::List {
+            mix: mix.id.clone(),
+            kind: kind.as_str().unwrap_or_default().to_string(),
+            title: mix.title.clone(),
+            description: mix.description.clone(),
+            made_at: now,
+            expires_at: mix.expires_at,
+            renew_at: until,
+            revision: 1,
+            turn: turn as i32,
+            libraries: libraries.clone(),
+            songs: mix.songs.clone(),
+        };
+        lists::save(&mut tx, user, &list, place).await?;
     }
+    tx.commit().await?;
     Ok(made)
-}
-
-async fn write(path: &std::path::Path, stored: &Stored) -> anyhow::Result<()> {
-    let dir = path.parent().unwrap_or(path);
-    tokio::fs::create_dir_all(dir).await?;
-    let part = path.with_extension(format!("{}.part", Uuid::new_v4()));
-    tokio::fs::write(&part, serde_json::to_vec(stored)?).await?;
-    tokio::fs::rename(&part, path).await?;
-    Ok(())
 }
 
 #[derive(sqlx::FromRow)]

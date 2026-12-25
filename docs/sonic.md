@@ -33,6 +33,7 @@ Install FFmpeg on the worker.
 | `GET /v1/items/{id}/sonic` | Return the current track's waveform, estimated features, and tags |
 | `GET /v1/items/{id}/similar` | Return up to 20 similar tracks, albums, or artists of the same kind |
 | `GET /v1/music/mixes` | Return the fixed and made-for-you mixes, their availability, and album cover references |
+| `GET /v1/music/mixes/{id}` | Return one mix with its songs, in the order in which they play |
 | `GET /v1/music/queue` | Return an ordered array of track identifiers |
 | `GET /v1/music/stations/queue` | Start a station from granted music libraries |
 | `POST /v1/music/mix` | Build a queue from a catalog item, a label, or two tracks for a Sonic journey |
@@ -62,6 +63,8 @@ Availability indicates that the account has eligible input for a mix.
 Each reference has an `id` and `role` set to `cover` for `GET /v1/items/{id}/artwork/{role}`.
 The server looks for catalog artwork, embedded cover flags, and common cover files beside the seed tracks.
 Use a placeholder when no cover is listed or the artwork request fails.
+
+`GET /v1/music/mixes/{id}` returns `id`, `mix`, `kind`, `title`, `description`, `artist`, `made_at`, `total`, `duration_ms`, `revision`, and `items`, the songs as a playlist page gives them. The four fixed mixes are drawn when first opened or played. A list stays until the day ends or the account asks for new mixes, and `revision` grows each time it is drawn anew. `GET /v1/music/queue` for a listed mix returns exactly the songs of its page, whatever `limit` says. Songs that the account may no longer see are left out. An unknown ID returns HTTP 404.
 
 | `mix` | Queue content |
 | --- | --- |
@@ -118,7 +121,7 @@ Sound and mood mixes need [analyzed tracks](#contract).
 
 `POST /v1/music/mixes/refresh` draws a new set now, the weekly mixes too, and returns the same list as `GET /v1/music/mixes`. One request runs at a time per account, and at most one a minute. The other requests return HTTP 429 with `busy` or `too_soon`.
 
-The server keeps each account's selection in `mixes/<account>.json` under `HEYA_DATA_DIR`.
+The server keeps each account's lists in the database.
 A reload or restart shows the same songs. Every read checks grants, files and thumbs down again.
 A mix with fewer than ten songs left is hidden. A change to the granted libraries makes new mixes.
 The first request of a day builds the set. With 50,000 tracks a debug build took about 2.5 seconds, and later requests 0.2 seconds.

@@ -30,7 +30,7 @@ pub(super) enum Mix {
 }
 
 impl Mix {
-    fn id(self) -> &'static str {
+    pub(super) fn id(self) -> &'static str {
         match self {
             Self::Daily => "daily",
             Self::Favorites => "favorites",
@@ -69,7 +69,7 @@ pub(super) struct MixOption {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct MixArtist {
+pub(super) struct MixArtist {
     item_id: Uuid,
     title: String,
     /// The picture to ask the item for.
@@ -477,6 +477,10 @@ pub(super) async fn made_options(
         .collect())
 }
 
+/// An artist with a picture: ID, name, whether to ask for the portrait, and
+/// whether the picture is large enough to fill a cover.
+type Pictured = (Uuid, String, bool, bool);
+
 /// Name an artist with a picture for each mix, all from one statement.
 pub(super) async fn pictured(
     conn: &mut PgConnection,
@@ -489,20 +493,30 @@ pub(super) async fn pictured(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let artists: HashMap<Uuid, (Uuid, String, bool)> =
-        sqlx::query_as::<_, (Uuid, Uuid, String, bool)>(concat!(
-            "SELECT al.id,r.id,r.display_title,picture.portrait
+    let artists: HashMap<Uuid, Pictured> =
+        sqlx::query_as::<_, (Uuid, Uuid, String, bool, bool)>(concat!(
+            // A picture whose address names a size under 500 pixels looks
+            // empty on a cover, so it counts as the last resort.
+            "SELECT al.id,r.id,r.display_title,
+                    picture.portrait OR NOT picture.backdrop,
+                    picture.portrait OR picture.backdrop
              FROM unnest($2::uuid[]) x(id)
              JOIN entities al ON al.id=x.id AND al.kind='album' AND al.available
              JOIN entities r ON r.id=al.parent_id AND r.kind='artist' AND r.available
              JOIN library_access g ON g.library_id=r.library_id AND g.account_id=$1
              JOIN libraries l ON l.id=r.library_id AND l.removed_at IS NULL
              CROSS JOIN LATERAL (
-                 SELECT bool_or(d.key<>'artwork_backdrop') AS portrait FROM entities_details d
+                 SELECT coalesce(bool_or(d.key<>'artwork_backdrop'
+                            AND d.value !~ '/[hw]:([1-9][0-9]?|[1-4][0-9]{2})/'
+                            AND d.value !~ '/([1-9][0-9]?|[1-4][0-9]{2})x([1-9][0-9]?|[1-4][0-9]{2})[./_-]'),false)
+                            AS portrait,
+                        coalesce(bool_or(d.key='artwork_backdrop'),false) AS backdrop,
+                        count(*) AS stored
+                 FROM entities_details d
                  WHERE d.entity_id=r.id AND d.value<>'' AND d.key IN
                      ('artwork_portrait','artwork_poster','artwork_cover','artwork_backdrop')
              ) picture
-             WHERE picture.portrait IS NOT NULL",
+             WHERE picture.stored>0",
             crate::rights::age_open!("r", "$1")
         ))
         .bind(user)
@@ -510,12 +524,12 @@ pub(super) async fn pictured(
         .fetch_all(conn)
         .await?
         .into_iter()
-        .map(|(album, id, title, portrait)| (album, (id, title, portrait)))
+        .map(|(album, id, title, portrait, large)| (album, (id, title, portrait, large)))
         .collect();
     let mut named = HashSet::new();
     for option in options {
         // Each artist once, with the number of the mix's songs, strongest first.
-        let mut found: Vec<(&(Uuid, String, bool), usize)> = Vec::new();
+        let mut found: Vec<(&Pictured, usize)> = Vec::new();
         let mut at = HashMap::new();
         for artist in option.seeds.iter().filter_map(|album| artists.get(album)) {
             let place = *at.entry(artist.0).or_insert_with(|| {
@@ -537,11 +551,12 @@ pub(super) async fn pictured(
             found.sort_by_key(|(_, songs)| std::cmp::Reverse(*songs));
         }
         // Copies of an artist in two libraries are one artist here.
+        // A large picture before a small one, and then a new artist before one
+        // that another mix shows.
         let chosen = found
             .iter()
-            .find(|(artist, _)| !named.contains(&artist.1.to_lowercase()))
-            .or(found.first());
-        option.artist = chosen.map(|((id, title, portrait), _)| {
+            .min_by_key(|(artist, _)| (!artist.3, named.contains(&artist.1.to_lowercase())));
+        option.artist = chosen.map(|((id, title, portrait, _), _)| {
             named.insert(title.to_lowercase());
             MixArtist {
                 item_id: *id,
@@ -557,21 +572,51 @@ pub(super) async fn pictured(
     Ok(())
 }
 
-/// The songs of one made mix, in its order.
-pub(super) async fn made_queue(
+/// The kind, title and description of a ranked mix, if it has songs to offer.
+pub(super) async fn named(
     conn: &mut PgConnection,
     user: Uuid,
-    mix: &Made,
-    limit: usize,
-) -> Result<Vec<Uuid>, ApiError> {
-    let playable = made::playable(conn, user, std::slice::from_ref(mix)).await?;
-    Ok(mix
-        .songs
-        .iter()
-        .filter(|id| playable.contains_key(id))
-        .take(limit)
-        .copied()
-        .collect())
+    mix: Mix,
+) -> Result<Option<(String, String, String)>, ApiError> {
+    let options = options(conn, user).await?;
+    let Some(option) = options
+        .into_iter()
+        .find(|option| option.id == mix.id() && option.available)
+    else {
+        return Ok(None);
+    };
+    let kind =
+        serde_json::to_value(option.kind).map_err(|error| sqlx::Error::Encode(error.into()))?;
+    Ok(Some((
+        kind.as_str().unwrap_or_default().to_string(),
+        option.title,
+        option.description,
+    )))
+}
+
+/// The artist pictured for one mix, from the albums of its songs.
+pub(super) async fn artist_of(
+    conn: &mut PgConnection,
+    user: Uuid,
+    kind: MixKind,
+    seeds: Vec<Uuid>,
+) -> Result<Option<MixArtist>, ApiError> {
+    let mut option = [MixOption {
+        id: String::new(),
+        mix: Mix::Made,
+        kind,
+        title: String::new(),
+        description: String::new(),
+        available: true,
+        songs: None,
+        expires_at: None,
+        covers: Vec::new(),
+        artist: None,
+        seeds,
+    }];
+    pictured(conn, user, &mut option).await?;
+    let [option] = option;
+    Ok(option.artist)
 }
 
 pub(super) async fn queue(

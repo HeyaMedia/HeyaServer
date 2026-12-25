@@ -800,8 +800,8 @@ mod compat;
 pub(super) use artwork::{
     address_source, cover_address, poster_address, slot_address, still_address, still_text_address,
 };
-pub(in crate::http) use browse::left_out;
 pub(super) use browse::{SmartRules, SongPage, album_copies, queue_page};
+pub(in crate::http) use browse::{left_out, listed_songs};
 pub(super) use compat::{
     Picture, PictureFormat, artwork_of, next_episodes, picture, portrait_picture,
 };
