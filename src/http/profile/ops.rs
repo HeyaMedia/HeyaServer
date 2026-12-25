@@ -96,7 +96,13 @@ enum Action {
     },
     Remove {
         id: Option<String>,
-        item: String,
+        /// One member. Leave it out to send `items`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<String>,
+        /// Several members, in place of `item`. Those that are not in the list
+        /// are passed over. Not for the queue.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        items: Vec<String>,
     },
     Move {
         id: Option<String>,
@@ -202,6 +208,12 @@ impl Action {
     }
 
     fn accepts(&self, section: Section) -> bool {
+        if let Self::Remove { item, items, .. } = self
+            && (item.is_some() != items.is_empty()
+                || section == Section::Queue && !items.is_empty())
+        {
+            return false;
+        }
         match section {
             Section::Lists | Section::Playlists => match self {
                 Self::Create {
@@ -271,6 +283,7 @@ impl Action {
             | Self::Add { items, .. }
             | Self::InsertNext { items, .. }
             | Self::Append { items, .. }
+            | Self::Remove { items, .. }
             | Self::Replace { items, .. } => items.as_slice(),
             _ => &[],
         };
@@ -278,9 +291,8 @@ impl Action {
             return Err(invalid());
         }
         let item = match self {
-            Self::Remove { item, .. } | Self::Move { item, .. } | Self::Select { item } => {
-                Some(item)
-            }
+            Self::Remove { item, .. } => item.as_ref(),
+            Self::Move { item, .. } | Self::Select { item } => Some(item),
             _ => None,
         };
         let before = match self {
@@ -470,7 +482,11 @@ pub(in crate::http) async fn set_loved(
             before: None,
         }
     } else {
-        Action::Remove { id: None, item }
+        Action::Remove {
+            id: None,
+            item: Some(item),
+            items: Vec::new(),
+        }
     };
     perform(pool, user, section, action).await?;
     Ok(())
@@ -875,9 +891,8 @@ impl Store<'_> {
                 members.splice(at..at, new);
             }
             Action::Remove { .. } => {
-                if let Some(target) = media.canonical(&refs[0], role) {
-                    members.retain(|id| *id != target);
-                }
+                let gone = named(&refs, &media, role);
+                members.retain(|id| !gone.contains(id));
             }
             Action::Move { before, .. } => {
                 move_member(&mut members, &refs[0], before.as_deref(), &media, role, 0)?
@@ -1047,10 +1062,11 @@ impl Store<'_> {
                 (ids, true)
             }
             Action::Remove { .. } => {
-                let Some(id) = media.canonical(&refs[0], role) else {
+                let ids = named(&refs, &media, role);
+                if ids.is_empty() {
                     return Ok(false);
-                };
-                (vec![id], false)
+                }
+                (ids.into_iter().collect(), false)
             }
             _ => return Err(invalid().into()),
         };
@@ -1604,6 +1620,14 @@ fn collection_entry(
             tags: Vec::new(),
         })
     }
+}
+
+/// The members to take out. One that this account cannot see is passed over.
+fn named(items: &[Reference], media: &Media, role: Role) -> HashSet<Uuid> {
+    items
+        .iter()
+        .filter_map(|item| media.canonical(item, role))
+        .collect()
 }
 
 fn resolved(items: &[Reference], media: &Media, role: Role) -> Result<Vec<Uuid>, ApiError> {

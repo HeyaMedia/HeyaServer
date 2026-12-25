@@ -377,6 +377,8 @@ pub(super) async fn flags(
     }) else {
         return Ok(false);
     };
+    // Only what left the list is told to the listening services.
+    let mut gone = Vec::new();
     let changed = if add {
         let position = next_position(conn, list).await?;
         let old = sqlx::query_scalar::<_, Uuid>(
@@ -397,18 +399,20 @@ pub(super) async fn flags(
         insert(conn, list, &rows).await?;
         !rows.is_empty()
     } else {
-        sqlx::query("DELETE FROM list_items WHERE list_id=$1 AND entity_id=ANY($2)")
-            .bind(list)
-            .bind(ids)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected()
-            != 0
+        gone = sqlx::query_scalar(
+            "DELETE FROM list_items WHERE list_id=$1 AND entity_id=ANY($2) RETURNING entity_id",
+        )
+        .bind(list)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        !gone.is_empty()
     };
     if changed {
         touch(conn, list).await?;
         if kind == "loved" {
-            crate::scrobble::love(conn, user, ids, add).await?;
+            let songs = if add { ids } else { &gone };
+            crate::scrobble::love(conn, user, songs, add).await?;
         }
     }
     Ok(changed)

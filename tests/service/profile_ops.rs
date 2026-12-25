@@ -186,7 +186,7 @@ async fn lists(
     );
     assert_eq!(changed["sections"]["lists"]["revision"], "3");
     let removed = device
-        .operation("lists", "remove", json!({"id":key,"item":series}), 200)
+        .operation("lists", "remove", json!({"id":key,"items":[series]}), 200)
         .await;
     assert_eq!(removed["unchanged"], false);
     assert_eq!(
@@ -374,6 +374,29 @@ async fn playlists(alice: &Profile<'_>, device: &Profile<'_>, ids: &Media) -> St
             .await["state"]["count"],
         2
     );
+    // Several at once. One that is not in the list is passed over.
+    let absent = Uuid::now_v7();
+    let loved = alice
+        .operation("loved", "remove", json!({"items":[track,absent]}), 200)
+        .await;
+    assert_eq!(loved["state"]["entries"], json!({outside.to_string():true}));
+    assert_eq!(
+        alice
+            .operation("loved", "remove", json!({"items":[track,absent]}), 200)
+            .await["unchanged"],
+        true
+    );
+    for (section, fields) in [
+        ("loved", json!({})),
+        ("loved", json!({"items":[]})),
+        ("loved", json!({"item":track,"items":[track]})),
+        ("queue", json!({"items":[track]})),
+    ] {
+        alice.operation(section, "remove", fields, 400).await;
+    }
+    alice
+        .operation("loved", "add", json!({"items":[track,song]}), 200)
+        .await;
     key
 }
 
