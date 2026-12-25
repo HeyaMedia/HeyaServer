@@ -125,6 +125,31 @@ impl Terms {
         }
     }
 
+    /// The query as [`Self::starting`] looks for it.
+    fn start(&self) -> String {
+        self.phrase.replace(' ', "")
+    }
+
+    pub(super) fn has_start(&self) -> bool {
+        !self.start().is_empty()
+    }
+
+    /// Keep the rows whose title, without "the" and spaces, starts with the
+    /// query: the ones `title_rank` puts in ranks 0 to 2. The expression is
+    /// that of the rank and of the indexes `entities_search_start*`, which
+    /// find the rows.
+    pub(super) fn starting(&self, sql: &mut QueryBuilder<Postgres>, kinds: &[&str]) {
+        sql.push(
+            " AND b.id=ANY(ARRAY(SELECT e.id FROM entities e WHERE e.available AND e.kind=ANY(",
+        )
+        .push_bind(kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>())
+        .push(") AND heya_search_squashed(");
+        self.key(sql, "e.display_title");
+        sql.push(") LIKE ")
+            .push_bind(format!("{}%", escape(&self.start())))
+            .push("))");
+    }
+
     /// True when the row `b` holds every word.
     pub(super) fn matches(&self, sql: &mut QueryBuilder<Postgres>) {
         sql.push("(");
@@ -241,11 +266,11 @@ impl Terms {
         // Against the title with a space before it, so one or two letters start a word.
         let parts: Vec<String> = self.words.iter().map(Word::in_name).collect();
         let squashed = self.phrase.replace(' ', "");
-        sql.push("(SELECT CASE WHEN replace(k.t,' ','')=")
+        sql.push("(SELECT CASE WHEN k.s=")
             .push_bind(squashed.clone())
             .push(" THEN 0 WHEN starts_with(k.t||' ',")
             .push_bind(format!("{} ", self.phrase))
-            .push(") THEN 1 WHEN starts_with(replace(k.t,' ',''),")
+            .push(") THEN 1 WHEN starts_with(k.s,")
             .push_bind(squashed)
             .push(") THEN 2 WHEN (' '||k.t||' ') LIKE ALL(")
             .push_bind(whole)
@@ -254,7 +279,8 @@ impl Terms {
             .push(") THEN 4 ELSE ");
         rest(sql);
         sql.push(
-            " END FROM (SELECT CASE WHEN starts_with(x.t,'the ') THEN substr(x.t,5) ELSE x.t END AS t
+            " END FROM (SELECT CASE WHEN starts_with(x.t,'the ') THEN substr(x.t,5) ELSE x.t END AS t,
+                heya_search_squashed(x.t) AS s
                 FROM (SELECT ",
         );
         self.key(sql, expression);

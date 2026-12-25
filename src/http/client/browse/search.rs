@@ -154,6 +154,9 @@ const TV: Group = group(
 pub(super) struct Search {
     group: String,
     total: i64,
+    /// A section stopped counting: there are at least `total` results.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    total_capped: bool,
     sections: Vec<SearchSection>,
     filters: Vec<SearchFilter>,
     /// Nothing holds the words as typed: every result is a close spelling.
@@ -226,6 +229,10 @@ struct SearchSection {
     layout: SearchLayout,
     shelf: Option<&'static str>,
     total: i64,
+    /// The section has more than `total` hits, which were not all counted.
+    /// Show `total` as "500+". Later pages count them all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    total_capped: bool,
     more: Option<SearchDestination>,
     /// How well the best name of the group fits the question; more is better.
     /// A group without it has hits through other text only.
@@ -264,11 +271,23 @@ struct Query<'a> {
 }
 
 enum Found {
-    /// The last are the well known titles whose names may fit, for `top`.
-    Media(i64, Vec<Uuid>, Vec<Uuid>),
+    Media(Hits),
     People(i64, Vec<PersonHit>),
     Collections(i64, Vec<CollectionHit>),
 }
+
+/// The first hits of a group of titles.
+struct Hits {
+    total: i64,
+    /// More hits than [`TOTAL_CAP`]: they were not all counted.
+    capped: bool,
+    ids: Vec<Uuid>,
+    /// Well known titles whose names may fit, for `top`.
+    famous: Vec<Uuid>,
+}
+
+/// How far a group counts its hits when its page did not need them all.
+const TOTAL_CAP: i64 = 500;
 
 impl Query<'_> {
     fn match_terms(&self, sql: &mut QueryBuilder<Postgres>) {
@@ -348,71 +367,90 @@ impl Query<'_> {
                 // known title, so films, shows and artists name those too.
                 let famous = ranked_groups
                     && matches!(group.layout, SearchLayout::Posters | SearchLayout::Artists);
-                let (total, ids, famous) = self.media(pool, group, famous).await?;
-                Found::Media(total, ids, famous)
+                Found::Media(self.media(pool, group, famous).await?)
             }
         }))
     }
 
-    async fn media(
-        &self,
-        pool: &PgPool,
-        group: &Group,
-        famous: bool,
-    ) -> Result<(i64, Vec<Uuid>, Vec<Uuid>), ApiError> {
-        let artists = group.layout == SearchLayout::Artists;
-        let merge_hits = !self.request.copies.hidden().is_empty();
+    /// Whether a first page can come from the titles that start with the query.
+    /// These are ranks 0 to 2, so when they alone fill the page it is the page
+    /// that ranking every hit would give. Films, shows and artists name well
+    /// known titles for `top` and need every hit for that.
+    fn starts_fill(&self, group: &Group, famous: bool) -> bool {
+        self.ranked
+            && !famous
+            && self.request.offset == 0
+            && self.request.after.is_none()
+            && self.close.ids.is_empty()
+            && self.terms.has_start()
+            && matches!(
+                group.layout,
+                SearchLayout::Albums | SearchLayout::Tracks | SearchLayout::Episodes
+            )
+    }
+
+    async fn media(&self, pool: &PgPool, group: &Group, famous: bool) -> Result<Hits, ApiError> {
+        if self.starts_fill(group, famous)
+            && let Some(hits) = self.starting(pool, group).await?
+        {
+            return Ok(hits);
+        }
         let mut sql = QueryBuilder::new("WITH ");
-        if artists {
-            // Look up artists and albums together, then rank each visible
-            // artist once even if several of its albums matched the query.
+        self.hits(&mut sql, group, famous, false);
+        self.page(pool, sql, famous).await
+    }
+
+    /// The first page from the titles that start with the query, and the hits
+    /// counted up to the cap. `None` when those titles do not fill the page.
+    async fn starting(&self, pool: &PgPool, group: &Group) -> Result<Option<Hits>, ApiError> {
+        let mut sql = QueryBuilder::new("WITH ");
+        self.hits(&mut sql, group, false, true);
+        let mut hits = self.page(pool, sql, false).await?;
+        if hits.ids.len() <= self.limit as usize {
+            return Ok(None);
+        }
+        // Copies count once. So read far enough past the cap for them.
+        let merge = !self.request.copies.hidden().is_empty();
+        let rows = if merge { 2 * TOTAL_CAP } else { TOTAL_CAP + 1 };
+        let mut sql = QueryBuilder::new("WITH raw_matches AS (SELECT b.id FROM entities b");
+        self.filters(&mut sql, group, false);
+        sql.push(" LIMIT ").push_bind(rows).push(")");
+        if merge {
+            let (copies, shown) = self.request.copies.pairs();
             sql.push(
-                "matching_artists AS (SELECT DISTINCT CASE WHEN b.kind='album'
-                THEN b.parent_id ELSE b.id END AS artist_id FROM entities b",
-            );
-            scope(
-                &mut sql,
-                self.libraries,
-                &["artist", "album"],
-                &self.request.copies,
-            );
-            self.match_terms(&mut sql);
-            sql.push("), ");
-        }
-        sql.push(if merge_hits {
-            "raw_matches AS (SELECT b.id,"
-        } else if artists || famous {
-            "hits AS MATERIALIZED (SELECT b.id,"
+                " SELECT count(DISTINCT coalesce(a.winner,r.id)),count(*) FROM raw_matches r
+                    LEFT JOIN unnest(",
+            )
+            .push_bind(copies)
+            .push("::uuid[],")
+            .push_bind(shown)
+            .push("::uuid[]) AS a(id,winner) ON a.id=r.id");
         } else {
-            "hits AS NOT MATERIALIZED (SELECT b.id,"
-        });
-        if self.year_tie {
-            sql.push(YEAR).push(" AS year,");
+            sql.push(" SELECT count(*),count(*) FROM raw_matches");
         }
-        sql.push(self.sort_key).push(" AS sort_key,");
-        Self::rank(
-            &mut sql,
-            "b.id",
-            &self.close.ids,
-            &self.close.ranks,
-            |sql| self.terms.matches(sql),
-            |sql| {
-                if self.ranked {
-                    self.terms.media_rank(sql);
-                } else {
-                    sql.push("CASE WHEN ");
-                    self.terms.exact(sql, "b.display_title");
-                    sql.push(" THEN 0 ELSE 1 END");
-                }
-            },
-        );
-        sql.push(" AS rank FROM entities b");
-        scope(&mut sql, self.libraries, group.kinds, &self.request.copies);
-        restrict(&mut sql, self.request);
-        if artists {
+        let mut tx = matching::planned(pool).await?;
+        let (total, read): (i64, i64) = sql.build_query_as().fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        let cut = read == rows;
+        if cut && total < TOTAL_CAP {
+            return Ok(None);
+        }
+        hits.capped = total > TOTAL_CAP || cut;
+        hits.total = total.min(TOTAL_CAP);
+        Ok(Some(hits))
+    }
+
+    /// The rows of the group that hold the query and may be shown.
+    fn filters(&self, sql: &mut QueryBuilder<Postgres>, group: &Group, starts: bool) {
+        scope(sql, self.libraries, group.kinds, &self.request.copies);
+        restrict(sql, self.request);
+        if starts {
+            self.terms.starting(sql, group.kinds);
+        }
+        if group.layout == SearchLayout::Artists {
             sql.push(" AND b.id IN (SELECT artist_id FROM matching_artists)");
         } else {
-            self.match_terms(&mut sql);
+            self.match_terms(sql);
         }
         // Hits must be navigable. Avoid matching children of an unavailable parent.
         // Hardly any parent is unavailable, so leave out those few instead of
@@ -439,13 +477,73 @@ impl Query<'_> {
             }
             _ => {}
         }
+    }
+
+    /// The ranked hits of the group as `hits`, after what stands in `sql`.
+    fn hits(&self, sql: &mut QueryBuilder<Postgres>, group: &Group, famous: bool, starts: bool) {
+        let artists = group.layout == SearchLayout::Artists;
+        let merge_hits = !self.request.copies.hidden().is_empty();
+        if artists {
+            // Look up artists and albums together, then rank each visible
+            // artist once even if several of its albums matched the query.
+            sql.push(
+                "matching_artists AS (SELECT DISTINCT CASE WHEN b.kind='album'
+                THEN b.parent_id ELSE b.id END AS artist_id FROM entities b",
+            );
+            scope(
+                sql,
+                self.libraries,
+                &["artist", "album"],
+                &self.request.copies,
+            );
+            self.match_terms(sql);
+            sql.push("), ");
+        }
+        sql.push(if merge_hits {
+            "raw_matches AS (SELECT b.id,"
+        } else if artists || famous {
+            "hits AS MATERIALIZED (SELECT b.id,"
+        } else {
+            "hits AS NOT MATERIALIZED (SELECT b.id,"
+        });
+        if self.year_tie {
+            sql.push(YEAR).push(" AS year,");
+        }
+        sql.push(self.sort_key).push(" AS sort_key,");
+        Self::rank(
+            sql,
+            "b.id",
+            &self.close.ids,
+            &self.close.ranks,
+            |sql| self.terms.matches(sql),
+            |sql| {
+                if self.ranked {
+                    self.terms.media_rank(sql);
+                } else {
+                    sql.push("CASE WHEN ");
+                    self.terms.exact(sql, "b.display_title");
+                    sql.push(" THEN 0 ELSE 1 END");
+                }
+            },
+        );
+        sql.push(" AS rank FROM entities b");
+        self.filters(sql, group, starts);
         // Keep count and page in one snapshot, including offsets past the end.
         sql.push(")");
         if merge_hits {
             self.request
                 .copies
-                .group_matches(&mut sql, true, self.year_tie, false);
+                .group_matches(sql, true, self.year_tie, false);
         }
+    }
+
+    /// One page of `hits` with their count.
+    async fn page(
+        &self,
+        pool: &PgPool,
+        mut sql: QueryBuilder<Postgres>,
+        famous: bool,
+    ) -> Result<Hits, ApiError> {
         let after = self.request.after;
         if let Some(after) = after {
             sql.push(", anchor AS (SELECT * FROM hits WHERE id=")
@@ -501,7 +599,12 @@ impl Query<'_> {
         if !anchor_found {
             return Err(invalid());
         }
-        Ok((total, ids, famous))
+        Ok(Hits {
+            total,
+            capped: false,
+            ids,
+            famous,
+        })
     }
 
     async fn collections(
@@ -798,6 +901,7 @@ impl Page {
         let mut search = Search {
             group: selected.to_string(),
             total: 0,
+            total_capped: false,
             sections: Vec::new(),
             collections: Vec::new(),
             playlists: None,
@@ -860,6 +964,7 @@ impl Page {
                 let Some(found) = found else {
                     continue;
                 };
+                let mut capped = false;
                 let (total, size, shelf) = match found {
                     Found::Collections(total, hits) => {
                         matched_collections = total;
@@ -874,7 +979,13 @@ impl Page {
                         self.people = people;
                         (total, self.people.len(), None)
                     }
-                    Found::Media(total, mut ids, famous) => {
+                    Found::Media(Hits {
+                        total,
+                        capped: more_hits,
+                        mut ids,
+                        famous,
+                    }) => {
+                        capped = more_hits;
                         if ids.len() > limit as usize {
                             ids.truncate(limit as usize);
                             if !all {
@@ -904,6 +1015,7 @@ impl Page {
                     }
                 };
                 search.total += total;
+                search.total_capped |= capped;
                 if size == 0 {
                     continue;
                 }
@@ -929,6 +1041,7 @@ impl Page {
                     layout: group.layout,
                     shelf,
                     total,
+                    total_capped: capped,
                     more,
                     score: None,
                 });

@@ -314,3 +314,102 @@ async fn narrowing(api: &Api<'_>, service: &Service, music: Uuid) {
     );
     assert!(rows(&empty["items"]).is_empty() && rows(&empty["people"]).is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_full_page_of_starting_titles_counts_up_to_a_cap() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let (viewer, _) = seed(&service, &db, folder.path()).await;
+    let other = service.account("movies_only", "movies").await;
+    sqlx::raw_sql(
+        r#"INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind,parent_id)
+          SELECT md5(t.name||n)::uuid,a.library_id,t.name||n,t.name||' '||n,lower(t.name)||' '||n,
+                 t.name||' '||n,lower(t.name)||' '||n,'track',a.id
+            FROM entities a CROSS JOIN (VALUES ('The Gamma Ray',600),('Cold Gamma',30),('Zebra',5),
+                ('Night Zebra',20)) t(name,total) CROSS JOIN LATERAL generate_series(1,t.total) n
+            WHERE a.entity_key='album1';
+        INSERT INTO music_tracks(id,track_number) SELECT id,row_number() OVER ()+100 FROM entities e
+            WHERE kind='track' AND NOT EXISTS (SELECT FROM music_tracks m WHERE m.id=e.id);"#,
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    // The starting titles are found by the index, not by reading every title.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql("ANALYZE entities; SET LOCAL enable_seqscan=off;")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (key, index) in [
+        ("e.search_title", "entities_search_start "),
+        (
+            "replace(lower(e.display_title),'.','')",
+            "entities_search_start_short ",
+        ),
+    ] {
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (COSTS OFF) SELECT e.id FROM entities e WHERE e.available
+             AND e.kind=ANY($1) AND heya_search_squashed({key}) LIKE $2"
+        )))
+        .bind(vec!["track"])
+        .bind("gamma%")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        println!("{}", plan.join("\n"));
+        assert!(plan.join(" ").contains(index.trim()), "{plan:?}");
+    }
+    tx.rollback().await.unwrap();
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &viewer).await;
+    let songs = async |query: Value| {
+        let page = read(&api, query, 200).await;
+        let section = page["search"]["sections"][0].clone();
+        let titles: Vec<String> = hits(&page, &section)
+            .iter()
+            .map(|id| {
+                rows(&page["items"])
+                    .iter()
+                    .find(|item| item["id"] == *id)
+                    .map(|item| string(&item["title"]).to_owned())
+                    .unwrap()
+            })
+            .collect();
+        (page, section, titles)
+    };
+    // The starting titles fill the page: "gamma" is a later word of others.
+    let (page, section, titles) = songs(json!({"group":"songs","q":"gamma"})).await;
+    assert_eq!(section["total"], 500);
+    assert_eq!(section["total_capped"], true);
+    assert_eq!(page["search"]["total_capped"], true);
+    assert!(
+        titles.iter().all(|t| t.starts_with("The Gamma Ray")),
+        "{titles:?}"
+    );
+    // Later pages count every hit.
+    let (_, section, _) = songs(json!({"group":"songs","q":"gamma","offset":12})).await;
+    assert_eq!(section["total"], 630);
+    assert_ne!(section["total_capped"], true);
+    // A count below the cap is exact.
+    let (_, section, _) = songs(json!({"group":"songs","q":"avalanche"})).await;
+    assert_eq!(section["total"], 61);
+    assert_ne!(section["total_capped"], true);
+    // Too few starting titles: the page is filled the full way.
+    let (_, section, titles) = songs(json!({"group":"songs","q":"zebra"})).await;
+    assert_eq!(section["total"], 25);
+    assert_ne!(section["total_capped"], true);
+    assert!(
+        titles[..5].iter().all(|t| t.starts_with("Zebra")),
+        "{titles:?}"
+    );
+    assert!(titles[5].starts_with("Night Zebra"), "{titles:?}");
+    // The short way shows nothing of a library the account has not been given.
+    let api = Api::login(&service, &server, &other).await;
+    let page = read(&api, json!({"q":"gamma"}), 200).await;
+    assert_eq!(page["search"]["total"], 0);
+    server.stop().await;
+}
