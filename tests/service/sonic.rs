@@ -359,7 +359,10 @@ async fn queue_capacity(check: &Check<'_>, first: &Path) {
     sqlx::query("INSERT INTO sonic_analysis(file_id,model_version,styles,style_scores,clap_embedding,clap_version)
         SELECT file_id,'discogs-1-mel96-v1',ARRAY['Jazz'],ARRAY[0.9]::real[],array_fill(1::real,ARRAY[512]),
             'larger-clap-music-speech-v1'
-        FROM entity_files WHERE entity_id=$1").bind(id).execute(check.db).await.unwrap();
+        FROM entity_files WHERE entity_id=$1
+        -- The loudness of the song may be there already, in the same row.
+        ON CONFLICT(file_id) DO UPDATE SET model_version=excluded.model_version,styles=excluded.styles,
+            style_scores=excluded.style_scores,clap_embedding=excluded.clap_embedding,clap_version=excluded.clap_version").bind(id).execute(check.db).await.unwrap();
     let response = check
         .viewer
         .request(

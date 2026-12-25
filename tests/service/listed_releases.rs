@@ -158,8 +158,8 @@ async fn a_name_from_a_list_keeps_the_saved_release() {
     let full = saved().await;
     assert!(full.is_some(), "the full release was not saved");
 
-    // The service has only the name left, and the shop no longer has the album:
-    // the record is asked for by itself, and what was saved stays.
+    // The service has only the name left. What was saved stays, and no shop is
+    // asked again for it.
     {
         let mut stub = stub.lock().unwrap();
         stub.listed = true;
@@ -167,10 +167,7 @@ async fn a_name_from_a_list_keeps_the_saved_release() {
     }
     due().await;
     service.cli(&["metadata", "sync"]).await;
-    assert!(
-        stub.lock().unwrap().alone > 0,
-        "the release was not asked for"
-    );
+    assert_eq!(stub.lock().unwrap().alone, 0, "a shop was asked again");
     assert_eq!(saved().await, full);
 
     // The shop cannot answer.
@@ -181,10 +178,7 @@ async fn a_name_from_a_list_keeps_the_saved_release() {
     }
     due().await;
     service.cli(&["metadata", "sync"]).await;
-    assert!(
-        stub.lock().unwrap().alone > 0,
-        "the release was not asked for"
-    );
+    assert_eq!(stub.lock().unwrap().alone, 0, "a shop was asked again");
     assert_eq!(saved().await, full);
     upstream.abort();
 }

@@ -53,8 +53,8 @@ async fn work_windows() {
 
     // A held job waits until a tick inside the window.
     let job: i64 = sqlx::query_scalar(
-        "INSERT INTO river_job(state,queue,kind,max_attempts,scheduled_at,metadata)
-         VALUES('scheduled','artwork','artwork_warm',3,now()+interval '1 day','{\"window\":true}')
+        "INSERT INTO river_job(state,queue,kind,args,max_attempts,scheduled_at,metadata)
+         VALUES('scheduled','artwork','artwork_warm','{}',3,now()+interval '1 day','{\"window\":true}')
          RETURNING id",
     )
     .fetch_one(&db)

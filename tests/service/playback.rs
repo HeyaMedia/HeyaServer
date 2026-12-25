@@ -676,6 +676,7 @@ async fn engine_controls_for_cache_conversions_and_previews() {
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
     let media = tempfile::tempdir().unwrap();
+    let songs = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
     service.setting("HEYA_VIDEO_CACHE_BYTES", "134217728");
@@ -698,13 +699,9 @@ async fn engine_controls_for_cache_conversions_and_previews() {
     }
     service.cli(&["migrate"]).await;
     for (name, kind) in [("films", "movies"), ("songs", "music")] {
-        let root = media
-            .path()
-            .join(if kind == "movies" { "" } else { "empty" });
-        fs::create_dir_all(&root).unwrap();
-        service
-            .cli(&["library", "add", name, kind, root.to_str().unwrap()])
-            .await;
+        let root = if kind == "movies" { &media } else { &songs };
+        let root = root.path().to_str().unwrap();
+        service.cli(&["library", "add", name, kind, root]).await;
     }
     service.cli(&["library", "scan", "films"]).await;
     let owner = service.create_account("owner", true).await;

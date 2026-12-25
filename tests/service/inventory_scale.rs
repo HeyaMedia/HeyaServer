@@ -61,7 +61,7 @@ async fn inventory_and_processing_scale() {
         &db,
         "Incremental",
         count,
-        &[("added", 1), ("moved", 1), ("updated", 1), ("missing", 1)],
+        &[("added", 1), ("moved", 1), ("updated", 1), ("held", 1)],
     )
     .await;
     worker.stop().await;
@@ -116,19 +116,25 @@ async fn inventory(
         .fetch_one(db)
         .await
         .unwrap();
-    assert_eq!(
-        summary,
-        format!("{count} files observed, {count} awaiting processing")
-    );
     let expected = |key| {
         changes
             .iter()
             .find(|(name, _)| *name == key)
             .map_or(0, |(_, value)| *value as i64)
     };
+    // A file that is gone waits for an administrator and is not marked missing.
+    let held = expected("held") as u64;
+    let mut wanted = format!(
+        "{count} files observed, {} awaiting processing",
+        count + held
+    );
+    if held > 0 {
+        wanted += &format!(", {held} files not found and not marked");
+    }
+    assert_eq!(summary, wanted);
     assert_eq!(added, expected("added"));
     assert_eq!(changed, expected("updated") + expected("moved"));
-    assert_eq!(missing, expected("missing"));
+    assert_eq!(missing, 0);
     let (active, probed): (i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER(WHERE status='ok'),count(*) FILTER(WHERE probed_at IS NOT NULL)
          FROM library_files WHERE library_id=$1",
@@ -137,7 +143,7 @@ async fn inventory(
     .fetch_one(db)
     .await
     .unwrap();
-    assert_eq!(active as u64, count);
+    assert_eq!(active as u64, count + held);
     assert_eq!(probed, 0);
     let queued: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM river_job WHERE kind='library_process' AND state='available'",

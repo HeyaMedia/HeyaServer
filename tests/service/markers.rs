@@ -227,7 +227,7 @@ async fn chapter_and_fingerprint_markers() {
     let again = api.request(Method::POST, &route, None, 202).await["job_id"].take();
     assert_eq!(completed(&api, &again).await["marker_reused"], 3);
     fs::remove_file(second).unwrap();
-    service.cli(&["library", "scan", "shows"]).await;
+    service.confirm_missing("shows", 1).await;
     let first = source(&api, &episodes, 1).await;
     let origins = first["markers"]
         .as_array()

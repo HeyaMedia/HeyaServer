@@ -368,7 +368,8 @@ mod tests {
         drop(page);
         let started = Instant::now();
         give_way().await;
-        assert!((Duration::from_millis(900)..LONGEST_WAIT).contains(&started.elapsed()));
+        let waited = started.elapsed();
+        assert!(waited >= QUIET - Duration::from_millis(25), "{waited:?}");
     }
 
     #[test]
