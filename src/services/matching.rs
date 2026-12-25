@@ -418,6 +418,7 @@ async fn by_text(
     let songs = open(matches, "track");
     if !songs.is_empty() {
         if catalog.is_none() {
+            tracing::info!("reading the songs to match by name");
             *catalog = Some(Catalog::read(pool, account).await?);
         }
         let Some(catalog) = catalog.as_ref() else {
@@ -523,11 +524,23 @@ pub(crate) async fn find(
     entries: &[Entry],
     roots: &[Root],
 ) -> sqlx::Result<(Vec<Match>, Vec<Seen>)> {
+    find_with(pool, account, entries, roots, &mut None).await
+}
+
+/// As `find`, with the songs of the account read once for several calls. They
+/// are read at the first entry that only its names can place.
+pub(crate) async fn find_with(
+    pool: &PgPool,
+    account: Uuid,
+    entries: &[Entry],
+    roots: &[Root],
+    catalog: &mut Option<Catalog>,
+) -> sqlx::Result<(Vec<Match>, Vec<Seen>)> {
     let mut matches = vec![Match::Missing; entries.len()];
     let mut seen = Vec::new();
     by_path(pool, account, entries, roots, &mut matches, &mut seen).await?;
     by_id(pool, account, entries, &mut matches).await?;
-    by_text(pool, account, entries, &mut matches, &mut None).await?;
+    by_text(pool, account, entries, &mut matches, catalog).await?;
     Ok((matches, seen))
 }
 

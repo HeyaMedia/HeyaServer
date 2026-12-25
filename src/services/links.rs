@@ -1,5 +1,8 @@
 //! Links of lists here to lists of another service: the last agreed state,
 //! what a run writes, and the choices of a person.
+use std::time::Duration;
+
+use crate::scrobble::history::Catalog;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -745,15 +748,11 @@ async fn read_matched(
     account: Uuid,
     opened: &connect::Opened,
     remote_id: &str,
+    catalog: &mut Option<Catalog>,
 ) -> anyhow::Result<(Playlist, Vec<Item>)> {
     let (remote, entries) = opened.server.read(remote_id, &|_, _| Ok(())).await?;
-    let (matches, seen) = matching::find(
-        pool,
-        account,
-        &entries,
-        &roots(pool, opened.server_id).await?,
-    )
-    .await?;
+    let roots = roots(pool, opened.server_id).await?;
+    let (matches, seen) = matching::find_with(pool, account, &entries, &roots, catalog).await?;
     save_roots(pool, opened.server_id, &seen).await?;
     let items = entries
         .into_iter()
@@ -769,6 +768,17 @@ pub(crate) async fn run(
     account: Uuid,
     list: Uuid,
     consent: Consent,
+) -> anyhow::Result<()> {
+    run_with(pool, account, list, consent, &mut None).await
+}
+
+/// As `run`, one of several lists of the account in a round.
+pub(crate) async fn run_with(
+    pool: &PgPool,
+    account: Uuid,
+    list: Uuid,
+    consent: Consent,
+    catalog: &mut Option<Catalog>,
 ) -> anyhow::Result<()> {
     let link = {
         let mut conn = pool.acquire().await?;
@@ -787,7 +797,8 @@ pub(crate) async fn run(
         if opened.id != link.connection_id {
             return Err(Stop("not_linked").into());
         }
-        let (remote, items) = read_matched(pool, account, &opened, &link.remote_id).await?;
+        let (remote, items) =
+            read_matched(pool, account, &opened, &link.remote_id, catalog).await?;
         connect::note(pool, opened.id, None).await?;
         apply(pool, account, opened.id, &remote, items, None, consent).await?;
         Ok(())
@@ -852,7 +863,7 @@ pub(crate) async fn decide(
         return Ok(());
     }
     let opened = connect::open(pool, account).await?;
-    let (remote, items) = read_matched(pool, account, &opened, &link.remote_id).await?;
+    let (remote, items) = read_matched(pool, account, &opened, &link.remote_id, &mut None).await?;
     let base: Vec<Item> = load_items(&mut *pool.acquire().await?, link.id)
         .await?
         .into_iter()
@@ -997,6 +1008,7 @@ async fn candidates(
     account: Uuid,
     link: &Link,
     items: &[(usize, Item)],
+    catalog: &mut Option<Catalog>,
 ) -> anyhow::Result<Vec<Match>> {
     let entries: Vec<Entry> = items.iter().map(|(_, item)| item.entry.clone()).collect();
     let server: Option<Uuid> =
@@ -1008,7 +1020,11 @@ async fn candidates(
         Some(server) => roots(pool, server).await?,
         None => Vec::new(),
     };
-    Ok(matching::find(pool, account, &entries, &roots).await?.0)
+    Ok(
+        matching::find_with(pool, account, &entries, &roots, catalog)
+            .await?
+            .0,
+    )
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1047,7 +1063,7 @@ pub(crate) async fn read_rows(
     if !unsure.is_empty() {
         for ((position, _), matched) in unsure
             .iter()
-            .zip(candidates(pool, account, &link, &unsure).await?)
+            .zip(candidates(pool, account, &link, &unsure, &mut None).await?)
         {
             if let Match::Unsure(ids) = matched {
                 found.insert(*position, ids);
@@ -1090,10 +1106,12 @@ pub(crate) async fn choose_stored(
         .cloned()
         .ok_or(Stop("not_found"))?;
     let found = match choice {
-        Choice::Automatic {} => candidates(pool, account, &link, &[(position, item.clone())])
-            .await?
-            .pop()
-            .unwrap_or_default(),
+        Choice::Automatic {} => {
+            candidates(pool, account, &link, &[(position, item.clone())], &mut None)
+                .await?
+                .pop()
+                .unwrap_or_default()
+        }
         _ => Match::Missing,
     };
     let old = item.held();
@@ -1160,11 +1178,19 @@ pub(crate) async fn fill_missing(pool: &PgPool) -> anyhow::Result<()> {
     ))
     .fetch_all(pool)
     .await?;
+    // The songs that are new since the last look, read once for each account.
+    let mut looks: HashMap<Uuid, (Option<Catalog>, Look)> = HashMap::new();
     for link in links {
         let account: Uuid = sqlx::query_scalar("SELECT account_id FROM lists WHERE id=$1")
             .bind(link.list_id)
             .fetch_one(pool)
             .await?;
+        let catalog = match looks.entry(account) {
+            std::collections::hash_map::Entry::Occupied(look) => &mut look.into_mut().0,
+            std::collections::hash_map::Entry::Vacant(look) => {
+                &mut look.insert(new_songs(pool, account).await?).0
+            }
+        };
         let items = load_items(&mut *pool.acquire().await?, link.id).await?;
         let lost: Vec<(usize, Item)> = items
             .iter()
@@ -1173,7 +1199,7 @@ pub(crate) async fn fill_missing(pool: &PgPool) -> anyhow::Result<()> {
             })
             .cloned()
             .collect();
-        let matched = candidates(pool, account, &link, &lost).await?;
+        let matched = candidates(pool, account, &link, &lost, catalog).await?;
         let new: HashMap<usize, (Uuid, Proof)> = lost
             .iter()
             .zip(&matched)
@@ -1212,5 +1238,72 @@ pub(crate) async fn fill_missing(pool: &PgPool) -> anyhow::Result<()> {
         write_songs(&mut tx, account, link.list_id, &local, &songs).await?;
         tx.commit().await?;
     }
+    for (account, (_, look)) in looks {
+        sqlx::query(
+            "INSERT INTO config(account_id,key,value) VALUES($1,$2,$3)
+             ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value",
+        )
+        .bind(account)
+        .bind(LOOKED)
+        .bind(format!("{}|{}|{}", look.upto, look.open, look.all_at))
+        .execute(pool)
+        .await?;
+    }
     Ok(())
+}
+
+/// The account's `config` key: up to which song missing entries were looked for,
+/// what was open to the account then, and when all songs were last looked at.
+const LOOKED: &str = "playlist_songs_looked";
+/// A song may get its names this long after it was made.
+const NAMED_WITHIN: i64 = 24 * 60 * 60;
+/// All songs are looked through again after this long, for one that got its
+/// right names late or came back under its old ID.
+const ALL_AGAIN: i64 = 7 * 24 * 60 * 60;
+
+struct Look {
+    upto: Uuid,
+    open: String,
+    /// In milliseconds since 1970.
+    all_at: i64,
+}
+
+/// The songs to look through. A part of them is enough: a missing entry was
+/// compared with every song there was at the last look, so only those added
+/// since can answer it. All of them the first time, when what is open to the
+/// account has changed, and once a week.
+async fn new_songs(pool: &PgPool, account: Uuid) -> anyhow::Result<(Option<Catalog>, Look)> {
+    // An ID of a song begins with the time it was made.
+    let at = |time: i64| Uuid::from_u128((time.max(0) as u128) << 80);
+    let now = Utc::now().timestamp_millis();
+    let (open, stored): (String, Option<String>) = sqlx::query_as(
+        "SELECT md5(concat_ws('|',(SELECT string_agg(l.id::text,',' ORDER BY l.id)
+                FROM library_access g JOIN libraries l ON l.id=g.library_id
+                    AND l.removed_at IS NULL
+                WHERE g.account_id=a.id),a.max_age,a.show_unrated)),
+            (SELECT value FROM config WHERE account_id=a.id AND key=$2)
+         FROM accounts a WHERE a.id=$1",
+    )
+    .bind(account)
+    .bind(LOOKED)
+    .fetch_one(pool)
+    .await?;
+    let last = stored.as_deref().and_then(|stored| {
+        let mut parts = stored.split('|');
+        let upto: Uuid = parts.next()?.parse().ok()?;
+        let was = parts.next()?;
+        let all_at: i64 = parts.next()?.parse().ok()?;
+        (was == open && now - all_at < ALL_AGAIN * 1000).then_some((upto, all_at))
+    });
+    let (after, all_at) = last.map_or((Uuid::nil(), now), |(upto, all_at)| {
+        let upto = (upto.as_u128() >> 80) as i64;
+        (at(upto - NAMED_WITHIN * 1000), all_at)
+    });
+    let catalog = Catalog::read_between(pool, account, after, Uuid::max(), Duration::ZERO).await?;
+    let look = Look {
+        upto: at(now),
+        open,
+        all_at,
+    };
+    Ok((Some(catalog), look))
 }

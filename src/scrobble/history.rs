@@ -402,7 +402,7 @@ impl Catalog {
     /// The songs with an ID in the range. A song that the account's age limit
     /// hides is not one of them: a play of it would show that it is there.
     /// `pause` is a wait between pages, for a read that nobody waits for.
-    async fn read_between(
+    pub(crate) async fn read_between(
         pool: &PgPool,
         account: Uuid,
         mut after: Uuid,

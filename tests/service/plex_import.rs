@@ -1734,3 +1734,169 @@ async fn plex_sign_in() {
     let log = server.log();
     assert!(!log.contains(ACCOUNT_TOKEN) && !log.contains(SERVER_TOKEN));
 }
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn plex_reads_the_songs_once_for_a_run() {
+    let shared = Shared::default();
+    let (plex_url, _) = stand_in(shared.clone()).await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_PLEX_TV_URL", plex_url.clone());
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner_login = service.create_account("owner", true).await;
+    let listener_login = service.create_account("listener", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_login).await;
+    let api = Api::login(&service, &server, &listener_login).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let music = temp.path().canonicalize().unwrap().join("Music");
+    for number in 1..=5 {
+        song(&music, number).await;
+    }
+    let library = owner
+        .request(
+            Method::POST,
+            "/v1/admin/libraries",
+            Some(&json!({"name":"music","kind":"music",
+                "paths":[{"storage":"local","path":music}]})),
+            201,
+        )
+        .await["id"]
+        .take();
+    let library = library.as_str().unwrap();
+    service.cli(&["user", "grant", "listener", "music"]).await;
+    let worker = service.start("worker").await;
+    owner
+        .request(
+            Method::POST,
+            &format!("/v1/admin/libraries/{library}/scans"),
+            Some(&json!({})),
+            202,
+        )
+        .await;
+    visible_tracks(&db, 5).await;
+    worker.stop().await;
+
+    owner
+        .request(
+            Method::POST,
+            "/v1/admin/service-servers",
+            Some(&json!({"service":"plex","name":"Home","url":plex_url})),
+            201,
+        )
+        .await;
+    shared.lock().unwrap().allowed = true;
+    let sign_in = api
+        .request(
+            Method::POST,
+            "/v1/services/plex/sign-in",
+            Some(&json!({})),
+            200,
+        )
+        .await;
+    let path = format!(
+        "/v1/services/plex/sign-in/{}",
+        sign_in["id"].as_str().unwrap()
+    );
+    choose(&api, &path, MACHINE).await;
+    eventually("signed in", async || {
+        (api.get(&path).await["state"] == "done").then_some(())
+    })
+    .await;
+
+    // Twenty lists whose entries have no path, so that only names place them.
+    for list in 1..=20 {
+        let entries = (1..=5).map(|number| entry(number, number as u8, None, 0));
+        set_list(&shared, list, &format!("List {list}"), entries.collect());
+    }
+    let reads = || {
+        server
+            .log()
+            .matches("reading the songs to match by name")
+            .count()
+    };
+    assert_eq!(reads(), 0);
+    let lists: Vec<Value> = (1..=20)
+        .map(|list| json!({"remote_id": list.to_string()}))
+        .collect();
+    let began = std::time::Instant::now();
+    let done = run(&api, json!({"preview": true, "lists": lists})).await;
+    println!(
+        "20 lists in {} ms, songs read {} times",
+        began.elapsed().as_millis(),
+        reads()
+    );
+    assert_eq!(done["state"], "done");
+    for list in done["lists"].as_array().unwrap() {
+        assert_eq!(list["found"], 5);
+    }
+    assert_eq!(reads(), 1);
+
+    // A song that gets its right title long after it was added: the looks
+    // through new songs pass it by, the weekly look through all finds it.
+    let wanted = vec![entry(1, 9, None, 0)];
+    set_list(&shared, 30, "Late", wanted);
+    let late = Uuid::new_v4();
+    run(
+        &api,
+        json!({"preview": false, "lists": [new_list(30, late)]}),
+    )
+    .await;
+    assert_eq!(here(&db, late).await, Vec::<String>::new());
+    let _worker = service.start("worker").await;
+    let looked = async || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT value FROM config WHERE key='playlist_songs_looked'",
+        )
+        .fetch_optional(&db)
+        .await
+        .unwrap()
+    };
+    let first = eventually("looked through all songs", &looked).await;
+    let open = first.split('|').nth(1).unwrap().to_owned();
+    // As if the last look was after every song here was added.
+    let ahead = (chrono::Utc::now() + chrono::TimeDelta::days(2)).timestamp_millis();
+    let part = format!(
+        "{}|{open}|{}",
+        Uuid::from_u128((ahead as u128) << 80),
+        chrono::Utc::now().timestamp_millis()
+    );
+    let remember = async |value: &str| {
+        sqlx::query("UPDATE config SET value=$1 WHERE key='playlist_songs_looked'")
+            .bind(value)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE task_runs SET finished_at=clock_timestamp() WHERE added_count>0")
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+    sqlx::query("UPDATE entities SET display_title='Song 9' WHERE display_title='Song 5'")
+        .execute(&db)
+        .await
+        .unwrap();
+    remember(&part).await;
+    crate::support::eventually_within(
+        std::time::Duration::from_secs(90),
+        std::time::Duration::from_millis(250),
+        "looked through the new songs",
+        async || looked().await.filter(|now| *now != part),
+    )
+    .await;
+    assert_eq!(here(&db, late).await, Vec::<String>::new());
+    let week_old = format!("{}|{open}|0", Uuid::from_u128((ahead as u128) << 80));
+    remember(&week_old).await;
+    crate::support::eventually_within(
+        std::time::Duration::from_secs(90),
+        std::time::Duration::from_millis(250),
+        "the song is in the list",
+        async || (here(&db, late).await == ["Song 9"]).then_some(()),
+    )
+    .await;
+}

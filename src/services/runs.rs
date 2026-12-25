@@ -388,6 +388,8 @@ async fn work(
         }
     };
     let roots = links::roots(pool, opened.server_id).await?;
+    // One reading of the songs serves every list of the run.
+    let mut catalog = None;
     for (at, wanted) in lists.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -414,7 +416,8 @@ async fn work(
             if entries.is_empty() && preview {
                 return Err(Stop("empty").into());
             }
-            let (matches, seen) = matching::find(pool, account, &entries, &roots).await?;
+            let (matches, seen) =
+                matching::find_with(pool, account, &entries, &roots, &mut catalog).await?;
             links::save_roots(pool, opened.server_id, &seen).await?;
             let mut items: Vec<Item> = entries
                 .into_iter()

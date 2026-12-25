@@ -113,6 +113,8 @@ async fn follow(pool: &PgPool) -> anyhow::Result<()> {
         .bind(opened.id)
         .fetch_all(pool)
         .await?;
+        // One reading of the songs serves every list of the round.
+        let mut catalog = None;
         for (list, remote_id, changed_at, generated, synced_at, written) in linked {
             let there = remote.iter().find(|list| list.id == remote_id);
             let stale = generated
@@ -121,7 +123,7 @@ async fn follow(pool: &PgPool) -> anyhow::Result<()> {
             // that stopped halfway is finished.
             // A list that is gone there stays here, and its link says so.
             if there.is_none_or(|there| there.changed_at != changed_at || stale || written)
-                && links::run(pool, account, list, links::Consent::Ask)
+                && links::run_with(pool, account, list, links::Consent::Ask, &mut catalog)
                     .await
                     .is_err()
             {
