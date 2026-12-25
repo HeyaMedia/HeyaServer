@@ -254,10 +254,18 @@ pub(crate) async fn warm(pool: PgPool) {
             return;
         }
     };
+    let started = std::time::Instant::now();
+    let mut read = 0;
     for some in keys.chunks(READERS) {
         crate::http::give_way().await;
-        documents(some.to_vec()).await;
+        read += documents(some.to_vec()).await.len();
     }
+    tracing::info!(
+        read,
+        listed = keys.len(),
+        seconds = started.elapsed().as_secs_f32(),
+        "read the series schedules"
+    );
 }
 
 /// What the documents say, without regard to the day.
