@@ -871,3 +871,60 @@ async fn a_moved_episode_stays_in_the_queue() {
     boss.post(&format!("{path}/undo"), json!({}), 200).await;
     assert_eq!(queued().await, (entry, 2));
 }
+
+/// What an app sends while its room ends finds no room, and is no fault of the
+/// server. The same for one who left.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_room_that_ends_meanwhile_is_not_written_to() {
+    let house = house().await;
+    let server = house.service.start("serve").await;
+    let anna = &mut App::open(&house.service, &server, &house.anna).await;
+    let bo = &mut App::open(&house.service, &server, &house.bo).await;
+    let room = party(anna, &mut [bo], &["one"]).await;
+    let entry = anna.room().await["state"]["entry"].clone();
+    let output = format!("/v1/rooms/{room}/output");
+    let messages = format!("/v1/rooms/{room}/messages");
+    let say = json!({"kind":"text","text":"hi"});
+    let said = |delay: i32| {
+        json!({"device_id":"app","entry":entry,"ready":true,"place_ms":0,
+            "at":chrono::Utc::now().timestamp_millis(),"delay_ms":delay})
+    };
+    bo.post(&format!("/v1/rooms/{room}/leave"), json!({}), 204)
+        .await;
+    let gone = bo
+        .api
+        .request(Method::PUT, &output, Some(&said(40)), 404)
+        .await;
+    assert_eq!(gone["code"], "room_ended");
+
+    // The room is gone, but not yet for others, when both requests look.
+    let mut end = house.db.begin().await.unwrap();
+    sqlx::query("DELETE FROM rooms WHERE id=$1::uuid")
+        .bind(&room)
+        .execute(&mut *end)
+        .await
+        .unwrap();
+    let report = said(80);
+    let (delay, message, ()) = tokio::join!(
+        anna.api.request(Method::PUT, &output, Some(&report), 404),
+        anna.api.request(Method::POST, &messages, Some(&say), 404),
+        async {
+            eventually("both requests wait for the end", async || {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname=current_database() AND wait_event_type='Lock'",
+                )
+                .fetch_one(&house.db)
+                .await
+                .unwrap();
+                (waiting == 2).then_some(())
+            })
+            .await;
+            end.commit().await.unwrap();
+        }
+    );
+    assert_eq!(delay["code"], "room_ended");
+    assert_eq!(message["code"], "room_ended");
+    server.stop().await;
+}

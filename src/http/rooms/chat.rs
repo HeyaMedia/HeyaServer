@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     Refusal,
-    change::{Change, mine, say},
+    change::{Change, hold, mine, say},
     live::{self, Output, Pace, Signal},
     view,
 };
@@ -181,6 +181,7 @@ pub(super) async fn send(
         return Err(Refusal::too_fast());
     }
     let mut tx = pool.begin().await?;
+    hold(&mut tx, session.user, id).await?;
     // Only an entry of this room, so that nothing else can be asked about.
     let entry: Option<Uuid> =
         sqlx::query_scalar("SELECT id FROM room_items WHERE room_id=$1 AND id=$2")
@@ -311,7 +312,8 @@ pub(super) async fn output(
             at: Instant::now(),
         };
         let device = input.device_id.clone();
-        let before = live::report(id, session.user, input.device_id, said.clone());
+        let mut tx = pool.begin().await?;
+        hold(&mut tx, session.user, id).await?;
         sqlx::query(
             "INSERT INTO room_outputs(room_id,account_id,device_id,delay_ms) VALUES($1,$2,$3,$4)
              ON CONFLICT(room_id,account_id,device_id) DO UPDATE SET delay_ms=excluded.delay_ms
@@ -321,8 +323,10 @@ pub(super) async fn output(
         .bind(session.user)
         .bind(device)
         .bind(input.delay_ms)
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        let before = live::report(id, session.user, input.device_id, said.clone());
         news = before.is_none_or(|before| {
             (before.entry, before.ready, before.stalled) != (said.entry, said.ready, said.stalled)
                 || before.behind_ms.abs_diff(said.behind_ms) > 250

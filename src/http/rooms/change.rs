@@ -38,6 +38,25 @@ pub(super) async fn mine(pool: &PgPool, user: Uuid, room: Uuid) -> sqlx::Result<
     .await
 }
 
+/// Hold the room of a member until the transaction ends, for what is saved
+/// beside its state. A room that ends meanwhile is refused, not written to.
+pub(super) async fn hold(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    room: Uuid,
+) -> Result<(), Refusal> {
+    let held = sqlx::query(
+        "SELECT FROM rooms r JOIN room_members m ON m.room_id=r.id
+         WHERE r.id=$1 AND m.account_id=$2 AND m.state IN ('here','away','apart')
+         FOR KEY SHARE OF r",
+    )
+    .bind(room)
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await?;
+    held.map(|_| ()).ok_or_else(Refusal::ended)
+}
+
 /// A change in the making. Everything it reads goes over its own connection:
 /// many changes that each ask for a second one would wait for each other.
 pub(super) struct Change {
