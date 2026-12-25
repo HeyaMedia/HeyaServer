@@ -239,11 +239,10 @@ It reads missing vectors in batches of 1,024 and caches up to 100,000 vectors by
 The cache holds about 195 MiB of vector data at that limit. The server releases the encoder and cache after two idle minutes.
 The search keeps at most 512 matches for queue selection or playlist rules.
 
-A semantic match needs a cosine of at least 0.18 and must fall within 0.08 of the best eligible score.
-On 40 recordings by six artists, `rainy night drive` peaked at 0.203 and `epic cinematic battle music` at 0.660.
-The relative limit kept the top three battle scores above 0.62 and excluded the median of 0.32.
-`dogs barking and cats meowing` peaked at 0.115. These thresholds cannot reject all unrelated prompts.
-For example, `the sound of an airplane taking off` reached 0.224.
+A semantic match needs a cosine of at least 0.22 and must fall within 0.09 of the best eligible score.
+The limits were set on 538 songs and 18 genre words.
+They keep the same share of song and word pairs as 0.18 and 0.08 did with the older, smaller model.
+No measurement shows that they reject unrelated prompts.
 
 When the encoder is unavailable, the server matches words against the analyzed style labels.
 Files without CLAP vectors can still match by label during backfill.
@@ -349,7 +348,10 @@ The small classifier heads use CPU.
 The worker keeps the models in `models/sonic/v1` under `HEYA_DATA_DIR`, `.data` in the working directory by default.
 When the server and worker use separate storage, run `sonic models` on the server too.
 The HTTP process reads verified files from disk. It never downloads models during search.
-The [CLAP model](https://huggingface.co/Xenova/clap-htsat-unfused/tree/c28f2883575e590e04d3146ff0713c2448d691ba) uses full-precision audio and text encoders and a RoBERTa tokenizer.
+The [CLAP model](https://huggingface.co/Xenova/larger_clap_music_and_speech/tree/e9fd5ac1dbf3280936a7fc3ec8a020453ff184db), larger CLAP music and speech, uses full-precision audio and text encoders and a RoBERTa tokenizer.
+Each vector is stored with the name of its model in `clap_version`.
+Search by words reads only vectors of the present model, and a song with an older one counts as not analyzed.
+The next run then makes its CLAP vector again, and nothing else.
 The tokenizer adds special tokens. The encoder reads the first 77 tokens.
 The worker checks SHA-256 digests before loading the versioned model set.
 The manifest pins the downloaded files.
@@ -383,7 +385,7 @@ A library scan excludes media with failed probes from the eligible count.
 - [Inference and hardware checks](../src/sonic/inference.rs)
 - [CLAP audio windows](../src/sonic/semantic.rs)
 - [Text inference and ranking](../src/sonic/text.rs)
-- [CLAP storage](../migrations/0008_sonic_clap.sql)
+- [CLAP storage](../migrations/0008_sonic_clap.sql) and [its version](../migrations/0107_clap_version.sql)
 - [Queue and recovery](../src/sonic/queue.rs)
 - [Authenticated music routes](../src/http/sonic.rs)
 - [Made-for-you mixes](../src/http/sonic/made.rs)

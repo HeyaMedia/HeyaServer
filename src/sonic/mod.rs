@@ -34,7 +34,7 @@ macro_rules! eligible_files {
 }
 
 pub mod queue;
-pub use models::{Model, VERSION, inventory};
+pub use models::{CLAP_VERSION, Model, VERSION, inventory};
 
 use crate::library::{
     probe,
@@ -306,10 +306,11 @@ pub async fn text_coverage(pool: &PgPool) -> Result<Vec<TextCoverage>> {
         ") f ON f.library_id = l.id
          -- Read the few analyzed files once, not one lookup for each track.
          LEFT JOIN (SELECT file_id FROM sonic_analysis WHERE model_version = $1
-             AND clap_embedding IS NOT NULL OFFSET 0) p ON p.file_id = f.file_id
+             AND clap_version = $2 AND clap_embedding IS NOT NULL OFFSET 0) p ON p.file_id = f.file_id
          WHERE l.kind = 'music' AND l.removed_at IS NULL GROUP BY l.id ORDER BY l.name",
     ))
     .bind(VERSION)
+    .bind(CLAP_VERSION)
     .fetch_all(&mut *tx)
     .await?)
 }
@@ -349,7 +350,7 @@ pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
                 avg(p.elapsed_ms)::float8 AS mean_ms
             FROM eligible f
             LEFT JOIN sonic_analysis p ON p.file_id = f.file_id AND p.model_version = $1
-                AND p.clap_embedding IS NOT NULL
+                AND p.clap_version = $3 AND p.clap_embedding IS NOT NULL
             LEFT JOIN last_job j ON j.library_key = f.library_id::text AND j.file_key = f.file_id::text
                 AND j.stamp = f.content_stamp
             GROUP BY f.library_id
@@ -371,6 +372,7 @@ pub async fn status(pool: &PgPool) -> Result<Vec<SonicLibrary>> {
     ))
     .bind(VERSION)
     .bind(queue::SCHEDULED_KEY)
+    .bind(CLAP_VERSION)
     .fetch_all(&mut *whole_library(pool).await?)
     .await?;
 

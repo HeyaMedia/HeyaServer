@@ -227,8 +227,9 @@ async fn scores(
         let candidates = songs!(
             "t.id, p.file_id, p.xmin::text::bigint",
             filters.named_styles(),
-            "AND p.clap_embedding IS NOT NULL"
+            "AND p.clap_version = $9 AND p.clap_embedding IS NOT NULL"
         )
+        .bind(sonic::CLAP_VERSION)
         .fetch_all(&mut *conn)
         .await?;
         if !candidates.is_empty() {
@@ -244,9 +245,11 @@ async fn scores(
             "t.id, max(coalesce(style.score, 0) + coalesce(mood.score, 0)
                 + CASE WHEN $8 THEN 1 - mood.voice ELSE 0 END)::real",
             &filters.styles,
-            "AND (NOT $9 OR p.clap_embedding IS NULL) GROUP BY t.id ORDER BY 2 DESC, t.id LIMIT 512"
+            "AND (NOT $9 OR p.clap_embedding IS NULL OR p.clap_version IS DISTINCT FROM $10)
+             GROUP BY t.id ORDER BY 2 DESC, t.id LIMIT 512"
         )
         .bind(semantic)
+        .bind(sonic::CLAP_VERSION)
         .fetch_all(conn)
         .await?;
         if !semantic {
@@ -267,8 +270,10 @@ async fn scores(
 fn keep_matches(ranked: &mut Vec<(Uuid, f32)>) {
     // Text-to-audio cosines have a different range from Discogs neighbors.
     // See docs/sonic.md for the calibration set and its limitations.
+    // Set for larger CLAP music and speech: the same share of 538 test songs
+    // for 18 genre words as the older model kept at 0.18 and 0.08.
     if let Some(&(_, best)) = ranked.first() {
-        let floor = 0.18_f32.max(best - 0.08);
+        let floor = 0.22_f32.max(best - 0.09);
         ranked.retain(|&(_, score)| score >= floor);
     }
 }
@@ -291,8 +296,8 @@ fn description_filters_and_similarity_floor() {
             .is_empty()
     );
     for (scores, count) in [
-        (vec![0.17, 0.1], 0),
-        (vec![0.203, 0.19, 0.17], 2),
+        (vec![0.21, 0.1], 0),
+        (vec![0.243, 0.23, 0.21], 2),
         (vec![0.66, 0.62, 0.45], 2),
     ] {
         let mut rows: Vec<_> = scores

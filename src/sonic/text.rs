@@ -187,9 +187,15 @@ impl Query {
             let loaded: Vec<(Uuid, i64, Vec<u8>)> = if missing.is_empty() {
                 vec![]
             } else {
-                sqlx::query_as("SELECT file_id, xmin::text::bigint, array_send(clap_embedding)
-                                FROM sonic_analysis WHERE file_id = ANY($1) AND clap_embedding IS NOT NULL")
-                    .bind(&missing).fetch_all(&mut *conn).await?
+                sqlx::query_as(
+                    "SELECT file_id, xmin::text::bigint, array_send(clap_embedding)
+                                FROM sonic_analysis WHERE file_id = ANY($1) AND clap_version = $2
+                                    AND clap_embedding IS NOT NULL",
+                )
+                .bind(&missing)
+                .bind(models::CLAP_VERSION)
+                .fetch_all(&mut *conn)
+                .await?
             };
             let rows = rows.to_vec();
             let text = self.vector.clone();

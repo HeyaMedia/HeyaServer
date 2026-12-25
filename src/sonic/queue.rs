@@ -1,4 +1,8 @@
-use super::{Mix, Profile, ProviderTiming, analyze, inference, models::VERSION, projection};
+use super::{
+    Mix, Profile, ProviderTiming, analyze, inference,
+    models::{CLAP_VERSION, VERSION},
+    projection,
+};
 use crate::{
     keys::{Key, Scope},
     library::{inventory::Source, volume::Purpose},
@@ -155,7 +159,7 @@ async fn fill(
         "WITH eligible AS NOT MATERIALIZED (", eligible_files!("$5"), ")
          SELECT f.file_id,f.content_stamp FROM eligible f
          LEFT JOIN sonic_analysis p ON p.file_id=f.file_id AND p.model_version=$2 AND p.file_id >= $5
-             AND p.clap_embedding IS NOT NULL
+             AND p.clap_version = $6 AND p.clap_embedding IS NOT NULL
          LEFT JOIN LATERAL (
              SELECT id,state FROM river_job WHERE queue='sonic' AND kind='sonic_analysis'
                AND args->>'id'=$1::uuid::text AND args->>'version'=$2
@@ -182,6 +186,7 @@ async fn fill(
             .bind(retry_before)
             .bind(room + 1)
             .bind(lower)
+            .bind(CLAP_VERSION)
             .fetch_all(&mut **tx)
             .await?;
         if lower.is_nil() || files.len() as i64 > room {
@@ -352,9 +357,10 @@ async fn store(
              waveform_summary, embedding, tags, tag_scores, styles, style_scores,
              analyzed_ms, active_start_ms, active_end_ms, mono_lufs, mono_true_peak,
              true_peak_dbtp, elapsed_ms, provider_name, timing_providers, timing_verified,
-             timing_us, timing_cosine, timing_errors, projection_bands, clap_embedding
+             timing_us, timing_cosine, timing_errors, projection_bands, clap_embedding,
+             clap_version
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                   $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+                   $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
          ON CONFLICT (file_id) DO UPDATE SET
              model_version = excluded.model_version,
              fingerprint = coalesce(nullif(excluded.fingerprint, ''::bytea), sonic_analysis.fingerprint),
@@ -371,7 +377,8 @@ async fn store(
              timing_providers = excluded.timing_providers, timing_verified = excluded.timing_verified,
              timing_us = excluded.timing_us, timing_cosine = excluded.timing_cosine,
              timing_errors = excluded.timing_errors, projection_bands = excluded.projection_bands,
-             clap_embedding = excluded.clap_embedding",
+             clap_embedding = excluded.clap_embedding,
+             clap_version = excluded.clap_version",
     )
     .bind(file_id)
     .bind(VERSION)
@@ -400,6 +407,7 @@ async fn store(
     .bind(errors)
     .bind(bands)
     .bind(profile.clap)
+    .bind(CLAP_VERSION)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -437,12 +445,14 @@ async fn process(
             return Ok(WorkOutcome::Complete);
         }
         let existing = sqlx::query_as::<_, (i64, bool, bool)>(
-            "SELECT coalesce(analyzed_ms, 0), clap_embedding IS NULL,
+            "SELECT coalesce(analyzed_ms, 0),
+                    clap_embedding IS NULL OR clap_version IS DISTINCT FROM $3,
                     loudness_lufs IS NULL OR true_peak_dbtp IS NULL
              FROM sonic_analysis WHERE file_id=$1 AND model_version=$2",
         )
         .bind(file_id)
         .bind(VERSION)
+        .bind(CLAP_VERSION)
         .fetch_optional(&mut *conn)
         .await?;
         let metered: bool = sqlx::query_scalar(
@@ -515,12 +525,13 @@ async fn process(
         }
         if let Some(vector) = clap {
             sqlx::query(
-                "UPDATE sonic_analysis SET clap_embedding=$3
-                WHERE file_id=$1 AND model_version=$2 AND clap_embedding IS NULL",
+                "UPDATE sonic_analysis SET clap_embedding=$3, clap_version=$4
+                WHERE file_id=$1 AND model_version=$2",
             )
             .bind(file_id)
             .bind(VERSION)
             .bind(vector)
+            .bind(CLAP_VERSION)
             .execute(&mut *tx)
             .await?;
         }

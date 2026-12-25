@@ -10,7 +10,10 @@ pub const VERSION: &str = "discogs-1-mel96-v1";
 pub const AUDIO: &str = "clap/audio_model";
 pub const TEXT: &str = "clap/text_model";
 pub const TOKENIZER: &str = "clap/text_words.json";
-const CLAP: &str = "https://huggingface.co/Xenova/clap-htsat-unfused/resolve/c28f2883575e590e04d3146ff0713c2448d691ba";
+/// Stored with each CLAP vector. A new model gets a new name, and then only
+/// the CLAP vectors are made again.
+pub const CLAP_VERSION: &str = "larger-clap-music-speech-v1";
+const CLAP: &str = "https://huggingface.co/Xenova/larger_clap_music_and_speech/resolve/e9fd5ac1dbf3280936a7fc3ec8a020453ff184db";
 
 pub fn manifest() -> BTreeMap<String, String> {
     serde_json::from_str(include_str!("manifest.json")).expect("model manifest")
@@ -29,7 +32,7 @@ pub fn path(dir: &Path, name: &str) -> PathBuf {
 fn source(name: &str) -> (String, usize) {
     let essentia = "https://essentia.upf.edu/models";
     match name {
-        AUDIO => (format!("{CLAP}/onnx/audio_model.onnx"), 117_528_416),
+        AUDIO => (format!("{CLAP}/onnx/audio_model.onnx"), 281_749_092),
         TEXT => (format!("{CLAP}/onnx/text_model.onnx"), 501_513_769),
         TOKENIZER => (format!("{CLAP}/tokenizer.json"), 2_108_774),
         BASE => (
