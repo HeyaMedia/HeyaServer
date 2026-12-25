@@ -331,7 +331,7 @@ pub(super) async fn user(pool: &PgPool, account: Uuid) -> Result<Option<String>>
 
 pub(super) struct Recent {
     pub(super) total: Option<u64>,
-    pub(super) listens: Vec<history::Heard>,
+    pub(super) listens: Vec<history::Entry>,
 }
 
 /// One page of the user's listens before a time, newest first.
@@ -360,17 +360,25 @@ pub(super) async fn recent(pool: &PgPool, user: &str, before: i64) -> Result<Rec
         .as_array()
         .context("no listens in the answer")?
         .iter()
-        .filter_map(|track| {
-            // The song that plays now has no time.
-            let at = track["date"]["uts"].as_str()?.parse().ok()?;
-            Some(history::Heard {
-                at: DateTime::from_timestamp(at, 0)?,
-                artist: text(&track["artist"]["#text"])?,
-                title: text(&track["name"])?,
-                album: text(&track["album"]["#text"]),
-                recording: track["mbid"].as_str().and_then(tag_mbid),
-                duration_ms: None,
-            })
+        // The song that plays now is no listen yet, and has no time.
+        .filter(|track| track["@attr"]["nowplaying"] != "true")
+        .map(|track| {
+            let at = track["date"]["uts"].as_str().and_then(|at| at.parse().ok());
+            let heard = || {
+                Some(history::Heard {
+                    at: DateTime::from_timestamp(at?, 0)?,
+                    artist: text(&track["artist"]["#text"])?,
+                    title: text(&track["name"])?,
+                    album: text(&track["album"]["#text"]),
+                    recording: track["mbid"].as_str().and_then(tag_mbid),
+                    duration_ms: None,
+                })
+            };
+            history::Entry {
+                at,
+                key: track.to_string(),
+                heard: heard(),
+            }
         })
         .collect();
     Ok(Recent {

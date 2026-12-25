@@ -84,6 +84,8 @@ async fn listens(Query(query): Query<HashMap<String, i64>>) -> Json<Value> {
             // of a play that Last.fm told of.
             {"listened_at": HEARD - 2990, "track_metadata": {"artist_name": "Artist",
                 "track_name": "First", "additional_info": {"duration_ms": 600_000}}},
+            // Without a title.
+            {"listened_at": HEARD - 2000, "track_metadata": {"artist_name": "Other"}},
         ])
     } else {
         json!([])
@@ -333,6 +335,18 @@ async fn listenbrainz_scrobbling() {
         })
         .await;
     }
+    // Every listen that was read is counted once.
+    let done = api.get(import).await["import"].take();
+    for (field, count) in [
+        ("read", 6),
+        ("added", 0),
+        ("already_here", 2),
+        ("unmatched", 3),
+        ("repeated", 0),
+        ("unreadable", 1),
+    ] {
+        assert_eq!(done[field], count, "{field}: {done}");
+    }
     let sources: Vec<(String, i64)> = sqlx::query_as(
         "SELECT source,count(*) FROM play_events WHERE started_at<=to_timestamp($1) GROUP BY 1
          UNION ALL SELECT DISTINCT source,0 FROM play_events WHERE playback_id IS NOT NULL
@@ -537,7 +551,11 @@ async fn listenbrainz_scrobbling() {
     .await;
     worker.stop().await;
     let mut kept = Vec::new();
-    for (number, title, age) in [(1, "Closed", Some(18_i16)), (2, "Fifth", None)] {
+    for (number, title, age) in [
+        (1, "Closed", Some(18_i16)),
+        (2, "Fifth", None),
+        (2, "Sixth", None),
+    ] {
         sqlx::query(
             "INSERT INTO entities(library_id,id,entity_key,kind,parent_id,title,display_title,
                 sort_title,search_terms,available)
@@ -577,6 +595,13 @@ async fn listenbrainz_scrobbling() {
             .unwrap()
     })
     .await;
+    // Another song of the same second is a play of its own.
+    let same_second: Option<Uuid> = sqlx::query_scalar("SELECT id FROM play_events WHERE id=$1")
+        .bind(kept[2])
+        .fetch_optional(&db)
+        .await
+        .unwrap();
+    assert!(same_second.is_some());
     let closed: i64 = sqlx::query_scalar("SELECT count(*) FROM outside_listens WHERE id=$1")
         .bind(kept[0])
         .fetch_one(&db)

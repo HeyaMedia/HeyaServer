@@ -205,7 +205,16 @@ A connected account can add its past listens to Heya.
 | `added` | Plays added |
 | `already_here` | Listens of songs here that already had a play |
 | `unmatched` | Listens of songs that are not in your libraries |
+| `repeated` | Reports of a listen that another report told of already |
+| `unreadable` | Listens without an artist, a title or a time that can be read |
 | `error` | `token_refused`, `not_connected` or `service_unavailable` |
+
+When the import is done, `read` is the sum of `added`, `already_here`, `unmatched`, `repeated` and `unreadable`.
+
+Two programs can report one listen. Two reports of a song are one listen when the second comes within
+15 seconds of the first, or at about half of the song. The same applies at the end of the song, when
+another song begins there. The first report counts.
+A song that you stop and begin again stays two listens.
 
 The server matches a listen by recording ID. Otherwise it matches artist and title, and the lengths
 must differ by 5 seconds or less when both are known.

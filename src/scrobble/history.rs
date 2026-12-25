@@ -7,6 +7,10 @@ use std::{
     sync::Mutex,
 };
 
+mod pages;
+pub(super) use pages::Entry;
+use pages::{Pages, Song as Told, Taken};
+
 /// How an imported play names its source in `play_events`.
 pub(super) const LISTENBRAINZ: &str = "ListenBrainz";
 pub(super) const LASTFM: &str = "Last.fm";
@@ -33,6 +37,8 @@ pub(crate) struct Import {
     state: State,
     /// Listens that ListenBrainz reports for the user. Null until it answers.
     total: Option<u64>,
+    /// Each is counted once below. While the import runs, the oldest of them
+    /// wait for the next page.
     read: u64,
     /// Plays added to this server.
     added: u64,
@@ -40,6 +46,10 @@ pub(crate) struct Import {
     already_here: u64,
     /// Listens of songs that are not in the account's libraries.
     unmatched: u64,
+    /// Reports of a listen that another report told of already.
+    repeated: u64,
+    /// Listens without an artist, a title or a time that can be read.
+    unreadable: u64,
     /// `token_refused`, `not_connected` or `service_unavailable`.
     error: Option<&'static str>,
 }
@@ -135,26 +145,22 @@ fn spawn(key: Key, work: impl Future<Output = Result<()>> + Send + 'static) -> I
 
 async fn run_lastfm(pool: &PgPool, account: Uuid, user: &str) -> Result<()> {
     let catalog = Catalog::read(pool, account).await?;
-    let mut before = Utc::now().timestamp() + 1;
+    let mut pages = Pages::new();
     loop {
         if lastfm::user(pool, account).await?.is_none() {
             return Err(Stop("not_connected").into());
         }
-        let page = lastfm::recent(pool, user, before).await?;
+        let page = lastfm::recent(pool, user, pages.before).await?;
         update((account, LASTFM), |import| {
             if import.total.is_none() {
                 import.total = page.total;
             }
         });
-        let Some(oldest) = page.listens.iter().map(|l| l.at.timestamp()).min() else {
-            return Ok(());
-        };
-        if oldest >= before {
+        let (taken, more) = pages.take(page.listens, |listen| catalog.told(listen));
+        store(pool, (account, LASTFM), &catalog, taken).await?;
+        if !more {
             return Ok(());
         }
-        before = oldest;
-        let read = page.listens.len();
-        store(pool, (account, LASTFM), &catalog, read, page.listens).await?;
     }
 }
 
@@ -293,10 +299,6 @@ struct Outside {
 
 impl Outside {
     fn add(&mut self, listen: Heard, named: &[(Uuid, Option<i64>)]) {
-        // A time that the database may not hold would stop the import.
-        if listen.at.timestamp() <= 0 || listen.at > Utc::now() + chrono::Duration::days(1) {
-            return;
-        }
         let (Some(artist), Some(title)) = (kept_name(&listen.artist), kept_name(&listen.title))
         else {
             return;
@@ -322,32 +324,37 @@ impl Outside {
 
     /// Keep them. A listen that another service already told of is left out, as
     /// is one that is kept from an earlier run, and one that a play of a song
-    /// with these names already stands for.
-    async fn store(self, pool: &PgPool, account: Uuid, source: &str) -> sqlx::Result<()> {
+    /// with these names already stands for. Says how many a play stands for.
+    async fn store(self, pool: &PgPool, account: Uuid, source: &str) -> sqlx::Result<u64> {
         if self.at.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        sqlx::query(
-            "INSERT INTO outside_listens(account_id,source,artist,album,title,artist_key,
-                title_key,started_at,played_ms,recording)
-             SELECT $1,$2,i.artist,i.album,i.title,i.artist_key,i.title_key,i.at,i.played,
-                    i.recording
-             FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::text[],
-                    $8::timestamptz[],$9::bigint[],$10::uuid[]) WITH ORDINALITY
-                AS i(artist,album,title,artist_key,title_key,at,played,recording,n)
-             WHERE NOT EXISTS (SELECT FROM unnest($12::bigint[],$13::uuid[]) AS c(n,song)
+        let played: i64 = sqlx::query_scalar(
+            "WITH told AS (
+             SELECT i.*,EXISTS (SELECT FROM unnest($12::bigint[],$13::uuid[]) AS c(n,song)
                 JOIN play_events p ON p.account_id=$1 AND p.entity_id=c.song
                 WHERE c.n=i.n AND (p.playback_id IS NOT NULL OR p.source<>$2)
                   AND p.started_at BETWEEN
                       i.at-(coalesce(nullif(i.played,0),$11)+60000)*interval '1 millisecond'
                       AND i.at+(coalesce(nullif(i.played,0),$11)+60000)*interval '1 millisecond')
-               AND NOT EXISTS (SELECT FROM outside_listens o
+                AS known
+             FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::text[],
+                    $8::timestamptz[],$9::bigint[],$10::uuid[]) WITH ORDINALITY
+                AS i(artist,album,title,artist_key,title_key,at,played,recording,n)
+             ), kept AS (
+             INSERT INTO outside_listens(account_id,source,artist,album,title,artist_key,
+                title_key,started_at,played_ms,recording)
+             SELECT $1,$2,i.artist,i.album,i.title,i.artist_key,i.title_key,i.at,i.played,
+                    i.recording
+             FROM told i
+             WHERE NOT i.known AND NOT EXISTS (SELECT FROM outside_listens o
                 WHERE o.account_id=$1 AND o.source<>$2
                   AND o.artist_key=i.artist_key AND o.title_key=i.title_key
                   AND o.started_at BETWEEN
                       i.at-(coalesce(nullif(i.played,0),$11)+60000)*interval '1 millisecond'
                       AND i.at+(coalesce(nullif(i.played,0),$11)+60000)*interval '1 millisecond')
-             ON CONFLICT(account_id,started_at,artist_key,title_key) DO NOTHING",
+             ON CONFLICT(account_id,started_at,artist_key,title_key) DO NOTHING
+             ) SELECT count(*) FROM told WHERE known",
         )
         .bind(account)
         .bind(source)
@@ -362,9 +369,9 @@ impl Outside {
         .bind(USUAL_MS)
         .bind(self.named.0)
         .bind(self.named.1)
-        .execute(pool)
+        .fetch_one(pool)
         .await?;
-        Ok(())
+        Ok(played as u64)
     }
 }
 
@@ -457,6 +464,14 @@ impl Catalog {
         self.names.get(&names).map_or(&[], Vec::as_slice)
     }
 
+    /// The song of a report and its length, to know it in another report.
+    fn told(&self, listen: &Heard) -> (Told, Option<i64>) {
+        match self.find(listen).first() {
+            Some(&(id, length)) => (Told::Here(id), listen.duration_ms.or(length)),
+            None => (Told::outside(listen), listen.duration_ms),
+        }
+    }
+
     /// Every copy of the listened song, the closest in length first.
     pub(crate) fn find(&self, listen: &Heard) -> Vec<(Uuid, Option<i64>)> {
         let mut found = listen
@@ -537,49 +552,43 @@ async fn run(pool: &PgPool, account: Uuid, token: &Token, user: &str) -> Result<
         import.total = count["payload"]["count"].as_u64();
     });
     let catalog = Catalog::read(pool, account).await?;
-    let mut before = Utc::now().timestamp() + 1;
+    let mut pages = Pages::new();
     loop {
         if connection(pool, account).await?.is_none() {
             return Err(Stop("not_connected").into());
         }
         let page = get(
             token,
-            &format!("{base}/listens?count={PAGE}&max_ts={before}"),
+            &format!("{base}/listens?count={PAGE}&max_ts={}", pages.before),
         )
         .await?;
         let listens = page["payload"]["listens"]
             .as_array()
             .context("no listens in the answer")?;
-        let Some(oldest) = listens
+        let entries = listens
             .iter()
-            .filter_map(|listen| listen["listened_at"].as_i64())
-            .min()
-        else {
-            return Ok(());
-        };
-        // The next page ends before the oldest listen of this one.
-        if oldest >= before {
+            .map(|listen| Entry {
+                at: listen["listened_at"].as_i64(),
+                key: listen.to_string(),
+                heard: heard(listen),
+            })
+            .collect();
+        let (taken, more) = pages.take(entries, |listen| catalog.told(listen));
+        store(pool, (account, LISTENBRAINZ), &catalog, taken).await?;
+        if !more {
             return Ok(());
         }
-        before = oldest;
-        let read = listens.len();
-        let heard = listens.iter().filter_map(heard).collect();
-        store(pool, (account, LISTENBRAINZ), &catalog, read, heard).await?;
     }
 }
 
 /// Add the plays of one page and count what happened to each listen.
-async fn store(
-    pool: &PgPool,
-    key: Key,
-    catalog: &Catalog,
-    read: usize,
-    listens: Vec<Heard>,
-) -> Result<()> {
+async fn store(pool: &PgPool, key: Key, catalog: &Catalog, taken: Taken) -> Result<()> {
     let (account, device) = key;
-    let counts = add(pool, account, device, catalog, listens).await?;
+    let counts = add(pool, account, device, catalog, taken.listens).await?;
     update(key, |import| {
-        import.read += read as u64;
+        import.read += taken.read as u64;
+        import.repeated += taken.repeated;
+        import.unreadable += taken.unreadable;
         import.added += counts.added;
         import.already_here += counts.matched.saturating_sub(counts.added);
         import.unmatched += counts.unmatched;
@@ -615,7 +624,25 @@ async fn add(
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut artists, mut titles) = (Vec::new(), Vec::new());
     let mut outside = Outside::default();
-    let mut times = HashSet::new();
+    // The plays that this service told of at the same times. A song can have
+    // another copy by now, so the title tells too.
+    let times: Vec<DateTime<Utc>> = listens.iter().map(|listen| listen.at).collect();
+    let mut there: HashMap<DateTime<Utc>, Vec<(Uuid, String)>> = HashMap::new();
+    let plays: Vec<(DateTime<Utc>, Uuid, String)> = sqlx::query_as(
+        "SELECT p.started_at,p.entity_id,e.display_title FROM play_events p
+         JOIN entities e ON e.id=p.entity_id
+         WHERE p.account_id=$1 AND p.source=$2 AND p.started_at=ANY($3)",
+    )
+    .bind(account)
+    .bind(source)
+    .bind(times)
+    .fetch_all(pool)
+    .await?;
+    for (at, song, title) in plays {
+        there.entry(at).or_default().push((song, key_of(&title)));
+    }
+    let mut had = Vec::new();
+    let mut taken = HashSet::new();
     let (mut unmatched, mut matched) = (0u64, 0u64);
     for (index, listen) in listens.into_iter().enumerate() {
         let found = catalog.find(&listen);
@@ -626,9 +653,15 @@ async fn add(
             continue;
         }
         matched += 1;
-        if !times.insert(listen.at) {
+        if !taken.insert((listen.at, found[0].0)) {
             continue;
         }
+        let title = key_of(&listen.title);
+        let known = there.get(&listen.at).is_some_and(|plays| {
+            plays
+                .iter()
+                .any(|(song, name)| *name == title || found.iter().any(|(copy, _)| copy == song))
+        });
         for (copy, (id, duration)) in found.into_iter().take(20).enumerate() {
             number.push(index as i32);
             song.push(id);
@@ -636,10 +669,14 @@ async fn add(
             length.push(listen.duration_ms.or(duration).unwrap_or(USUAL_MS));
             chosen.push(copy == 0);
             artists.push(key_of(&listen.artist));
-            titles.push(key_of(&listen.title));
+            titles.push(title.clone());
+            had.push(known);
         }
     }
-    outside.store(pool, account, source).await?;
+    // A song here with another length: the play is there, so it is not unmatched.
+    let played = outside.store(pool, account, source).await?;
+    matched += played;
+    unmatched -= played;
     // A play of this server within a song's length of the listen is that listen.
     // A listen that was kept before its song arrived becomes the play, with the
     // ID of the nearest kept row. Another service's row may be some seconds off,
@@ -647,8 +684,8 @@ async fn add(
     let added: i64 = sqlx::query_scalar(
         "WITH input AS (
             SELECT * FROM unnest($2::int[],$3::uuid[],$4::timestamptz[],$5::bigint[],$6::bool[],
-                    $9::text[],$10::text[])
-                AS i(n,song,at,length,chosen,artist_key,title_key)
+                    $9::text[],$10::text[],$11::bool[])
+                AS i(n,song,at,length,chosen,artist_key,title_key,had)
          ), kept AS (
             DELETE FROM outside_listens o USING input i
             WHERE i.chosen AND o.account_id=$1
@@ -666,14 +703,12 @@ async fn add(
                 ORDER BY k.id,apart,i.n
             ) nearest ORDER BY n,apart,id
          ), fresh AS (
-            SELECT i.* FROM input i WHERE i.chosen
+            SELECT i.* FROM input i WHERE i.chosen AND NOT i.had
               AND NOT EXISTS (SELECT FROM input c JOIN play_events p
                     ON p.entity_id=c.song AND p.account_id=$1
                     AND p.started_at BETWEEN c.at-(c.length+60000)*interval '1 millisecond'
                         AND c.at+(c.length+60000)*interval '1 millisecond'
                   WHERE c.n=i.n AND (p.playback_id IS NOT NULL OR p.source<>$8))
-              AND NOT EXISTS (SELECT FROM play_events p WHERE p.account_id=$1
-                    AND p.started_at=i.at AND p.source=$8)
          ), inserted AS (
             INSERT INTO play_events(id,account_id,entity_id,started_at,last_at,played_ms,
                 last_position_ms,completed,device_name,source,scrobbled_at,lastfm_sent_at)
@@ -700,6 +735,7 @@ async fn add(
     .bind(source)
     .bind(artists)
     .bind(titles)
+    .bind(had)
     .fetch_one(pool)
     .await?;
     Ok(Counts {
