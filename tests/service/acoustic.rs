@@ -626,7 +626,10 @@ async fn fingerprint_failures_are_not_misses() {
     let chosen = fixture.track(2).await;
     sqlx::query(
         "INSERT INTO entity_metadata(entity_id,match_state,review_choice_key,lookup_retry_key,next_retry_at)
-         SELECT entity_id,'queued','fingerprint:'||file_id,$2,now() FROM entity_files WHERE entity_id=$1",
+         SELECT entity_id,'queued','fingerprint:'||file_id,$2,now() FROM entity_files WHERE entity_id=$1
+         ON CONFLICT (entity_id) DO UPDATE SET match_state=excluded.match_state,
+             review_choice_key=excluded.review_choice_key,
+             lookup_retry_key=excluded.lookup_retry_key,next_retry_at=excluded.next_retry_at",
     )
     .bind(chosen)
     .bind(Uuid::now_v7())
@@ -672,7 +675,8 @@ async fn fingerprint_failures_are_not_misses() {
         fixture.sync().await;
         assert_eq!(status().await.as_deref(), Some(expected));
         assert_eq!(fixture.outcome(1).await.0, None);
-        assert_eq!(fixture.state(1).await, None);
+        // The sync may have looked the song up by name; nothing identified it.
+        assert_eq!(fixture.state(1).await.and_then(|state| state.1), None);
         // The service backs off instead of asking again.
         fixture.sync().await;
         let keys = fixture.metadata.keys(300);
@@ -686,7 +690,8 @@ async fn fingerprint_failures_are_not_misses() {
     .fetch_one(&fixture.db)
     .await
     .unwrap();
-    assert!(hours > 23.0);
+    // It may be a service that is being replaced: asked again within the hour.
+    assert!((0.9..=1.0).contains(&hours), "{hours}");
 
     fixture.metadata.answer(300, Answer::Candidates(vec![hit]));
     fixture.elapse().await;
