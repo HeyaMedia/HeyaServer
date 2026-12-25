@@ -289,8 +289,10 @@ async fn save(
             save_works(&mut tx, entity, recording).await?;
         }
     }
-    // A name from a tag may now stand beside its person.
-    crate::library::tidy_credits(&mut tx, &entities, &mut None).await?;
+    // A name from a tag may now stand beside its person. No names to split by
+    // here: reading all known names for every album takes too long, and the
+    // scan splits.
+    crate::library::tidy_credits(&mut tx, &entities, &mut Some(Default::default())).await?;
     tx.commit().await?;
     Ok(())
 }
