@@ -150,6 +150,7 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> anyhow::Res
 
 /// One step of whatever is to do. True: more is waiting.
 async fn step(pool: &PgPool, asked: bool) -> sqlx::Result<bool> {
+    crate::http::give_way().await;
     if !ROUNDS {
         look(pool, asked).await?;
         return Ok(false);
@@ -303,6 +304,7 @@ async fn publish(tx: &mut sqlx::PgConnection, all: bool) -> sqlx::Result<(u64, u
 }
 
 async fn pass(pool: &PgPool) -> sqlx::Result<()> {
+    crate::http::give_way().await;
     let started = Instant::now();
     // Both statements group several hundred thousand credits. They would
     // write their sorts to disk with the usual memory.

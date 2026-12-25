@@ -884,6 +884,7 @@ pub(super) async fn submit(
                             continue;
                         }
                         let id = job.id;
+                        crate::http::give_way().await;
                         let step =
                             Box::pin(submit_one(pool, client, &mut cache, lists, job, ask)).await?;
                         if step.needs_place {
@@ -1271,6 +1272,7 @@ pub(super) async fn completed(
             let mut cache = cache.fork();
             async move {
                 for (job, result) in group {
+                    crate::http::give_way().await;
                     Box::pin(outcome(pool, client, &job, result, &mut cache)).await?;
                 }
                 Ok(())

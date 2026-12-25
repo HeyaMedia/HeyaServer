@@ -477,6 +477,7 @@ async fn refresh_side_by_side(
             let mut cache = cache.fork();
             async move {
                 for job in group {
+                    crate::http::give_way().await;
                     refresh_or_record(pool, client, &job, &mut cache).await?;
                 }
                 Ok(())

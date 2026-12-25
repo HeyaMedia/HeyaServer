@@ -12,13 +12,13 @@ use uuid::Uuid;
 static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
 
 pub async fn connect() -> Result<PgPool> {
-    connect_up_to(limit("HEYA_DB_MAX_CONNS", 32)?).await
+    connect_up_to(limit("HEYA_DB_MAX_CONNS", 32)?, 0, 100).await
 }
 
 /// Connections for pages alone. Matching can use all of the others at once,
 /// and a page would wait for seconds until one is free.
 pub async fn connect_for_pages() -> Result<PgPool> {
-    connect_up_to(limit("HEYA_DB_PAGE_CONNS", 24)?).await
+    connect_up_to(limit("HEYA_DB_PAGE_CONNS", 24)?, 4, 400).await
 }
 
 /// The most connections of one pool, from the environment. Background work
@@ -34,7 +34,7 @@ fn limit(variable: &str, default: u32) -> Result<u32> {
         .with_context(|| format!("{variable} must be a number from 8 to 200"))
 }
 
-async fn connect_up_to(most: u32) -> Result<PgPool> {
+async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool> {
     let url = env::var("HEYA_DATABASE_URL")
         .context("set HEYA_DATABASE_URL to a dedicated PostgreSQL database")?;
     // JIT compiles a statement on every run. Planner overestimates trigger it on
@@ -42,9 +42,19 @@ async fn connect_up_to(most: u32) -> Result<PgPool> {
     let options = url
         .parse::<PgConnectOptions>()
         .context("read HEYA_DATABASE_URL")?
-        .options([("jit", "off")]);
+        .options([("jit", "off")])
+        // The pages use more statements than the 100 a connection keeps by
+        // default, and a dropped one is planned anew: a third of a second for
+        // Home. A plan takes about 120 KB in PostgreSQL, so only the
+        // connections for pages keep more.
+        .statement_cache_capacity(statements);
     PgPoolOptions::new()
         .max_connections(most)
+        // A new connection has planned nothing, and the first pages on it are
+        // slow. Pages keep a few open, and none is replaced every half hour.
+        .min_connections(open)
+        .idle_timeout(Duration::from_secs(60 * 60))
+        .max_lifetime(Duration::from_secs(6 * 60 * 60))
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await

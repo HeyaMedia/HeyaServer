@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -173,6 +173,47 @@ impl Drop for Waiting {
     }
 }
 
+/// Pages that someone waits for, and when the last one was answered.
+static PAGES: AtomicU64 = AtomicU64::new(0);
+static ANSWERED_PAGE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// A page request that runs, until it is dropped.
+pub(super) struct Page;
+impl Page {
+    pub fn new() -> Self {
+        PAGES.fetch_add(1, Relaxed);
+        Self
+    }
+}
+impl Drop for Page {
+    fn drop(&mut self) {
+        *ANSWERED_PAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        PAGES.fetch_sub(1, Relaxed);
+    }
+}
+
+/// How long after a page the next one of the same person is still expected.
+const QUIET: Duration = Duration::from_secs(1);
+/// Background work goes on after this, so that an import moves while somebody
+/// pages the whole time.
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
+
+/// Background work calls this before it takes its next piece: people go first.
+pub(crate) async fn give_way() {
+    let until = Instant::now() + LONGEST_WAIT;
+    loop {
+        let busy = PAGES.load(Relaxed) > 0
+            || ANSWERED_PAGE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|at| at.elapsed() < QUIET);
+        if !busy || Instant::now() >= until {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 pub(super) fn record(method: &str, route: Option<&str>, status: StatusCode, took: Duration) {
     REQUESTS.fetch_add(1, Relaxed);
     if status.is_client_error() {
@@ -313,6 +354,21 @@ impl<R> Drop for Transfer<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_work_waits_for_pages_and_not_for_ever() {
+        let started = Instant::now();
+        give_way().await;
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let page = Page::new();
+        let started = Instant::now();
+        give_way().await;
+        assert!(started.elapsed() >= LONGEST_WAIT);
+        drop(page);
+        let started = Instant::now();
+        give_way().await;
+        assert!((Duration::from_millis(900)..LONGEST_WAIT).contains(&started.elapsed()));
+    }
 
     #[test]
     fn requests_are_counted_by_route_and_minute() {
