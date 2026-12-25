@@ -87,9 +87,9 @@ expect("all names before the limit", OWN - words(), set())
 expect("airs today", page("/Shows/Upcoming"), ([episode], 1))
 expect("like another film", film in page(f"/Items/{other}/Similar")[0], True)
 
-# Something to continue, before the limit.
+# Something to continue, before the limit. The first twentieth of a title does not count.
 for one in (film, episode):
-    report = {"ItemId": one, "PositionTicks": 20_000_000}
+    report = {"ItemId": one, "PositionTicks": 200_000_000}
     expect("a report", ask("/Sessions/Playing/Stopped", report)[0], 204)
 expect("both can go on", len(hidden & set(page("/UserItems/Resume")[0])), 2)
 
