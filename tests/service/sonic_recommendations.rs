@@ -199,12 +199,7 @@ async fn mixes(api: &Api<'_>) -> BTreeMap<String, bool> {
 
 /// The IDs of the songs on a mix page.
 fn page_songs(page: &Value) -> Vec<Uuid> {
-    page["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["id"].as_str().unwrap().parse().unwrap())
-        .collect()
+    serde_json::from_value(page["shelves"]["results"].clone()).unwrap()
 }
 
 /// A mix's page shows what its queue plays, the same until it is renewed.
@@ -261,6 +256,29 @@ async fn mix_pages(
     let made = viewer.get("/v1/music/mixes/genre-test").await;
     assert_eq!(page_songs(&made), [songs[0], songs[2]], "{made}");
     assert_eq!(made["mix"], "made");
+    // The page is what resolving its songs gives, with albums and artists.
+    let resolved = viewer
+        .request(
+            Method::POST,
+            "/v1/browse/resolve",
+            Some(&json!({"ids":[songs[0], songs[2]]})),
+            200,
+        )
+        .await;
+    assert_eq!(made["items"], resolved["items"]);
+    assert_eq!(made["shelves"], resolved["shelves"]);
+    let kinds: Vec<_> = made["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["kind"])
+        .collect();
+    for kind in ["track", "album", "artist"] {
+        assert!(kinds.contains(&&json!(kind)), "{kinds:?}");
+    }
+    assert_eq!(made["total"], 2);
+    let secret = tracks["secret"].item.to_string();
+    assert!(!made.to_string().contains(&secret));
     assert_eq!(
         viewer
             .get("/v1/music/queue?mix=made&mix_id=genre-test")

@@ -64,7 +64,7 @@ Each reference has an `id` and `role` set to `cover` for `GET /v1/items/{id}/art
 The server looks for catalog artwork, embedded cover flags, and common cover files beside the seed tracks.
 Use a placeholder when no cover is listed or the artwork request fails.
 
-`GET /v1/music/mixes/{id}` returns `id`, `mix`, `kind`, `title`, `description`, `artist`, `made_at`, `total`, `duration_ms`, `revision`, and `items`, the songs as a playlist page gives them. The four fixed mixes are drawn when first opened or played. A list stays until the day ends or the account asks for new mixes, and `revision` grows each time it is drawn anew. `GET /v1/music/queue` for a listed mix returns exactly the songs of its page, whatever `limit` says. Songs that the account may no longer see are left out. An unknown ID returns HTTP 404.
+`GET /v1/music/mixes/{id}` returns `id`, `mix`, `kind`, `title`, `description`, `artist`, `made_at`, `total`, `duration_ms`, `revision`, `items` and `shelves`. `items` has the songs with their albums and artists, as `POST /v1/browse/resolve` gives them, and `shelves.results` has the songs in the order in which they play. The four fixed mixes are drawn when first opened or played. A list stays until the day ends or the account asks for new mixes, and `revision` grows each time it is drawn anew. `GET /v1/music/queue` for a listed mix returns exactly the songs of its page, whatever `limit` says. Songs that the account may no longer see are left out. An unknown ID returns HTTP 404.
 
 | `mix` | Queue content |
 | --- | --- |

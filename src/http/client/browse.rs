@@ -324,23 +324,33 @@ struct Resolve {
     ids: Vec<Uuid>,
 }
 
-/// These songs as a playlist page gives them, in this order, and their length.
+/// Songs in a fixed order, as `POST /v1/browse/resolve` gives them.
+pub(in crate::http) struct Listed {
+    /// The songs with their albums and artists.
+    pub items: Vec<Item>,
+    /// `results` has the songs in order.
+    pub shelves: BTreeMap<String, Vec<Uuid>>,
+    pub total: usize,
+    pub duration_ms: i64,
+}
+
 pub(in crate::http) async fn listed_songs(
     pool: &PgPool,
     user: Uuid,
     ids: Vec<Uuid>,
-) -> Result<(Vec<Item>, i64), ApiError> {
+) -> Result<Listed, ApiError> {
     let mut page = Page::default();
-    page.shelves.insert("results".into(), ids.clone());
+    page.shelves.insert("results".into(), ids);
     page.hydrate(pool, user, true, None, &copies::Copies::default())
         .await?;
-    let mut found: std::collections::HashMap<Uuid, Item> = std::mem::take(&mut page.items)
-        .into_iter()
-        .map(|item| (item.id, item))
-        .collect();
-    let items: Vec<Item> = ids.iter().filter_map(|id| found.remove(id)).collect();
-    let duration = items.iter().filter_map(|item| item.duration_ms).sum();
-    Ok((items, duration))
+    let songs: HashSet<Uuid> = page.shelves["results"].iter().copied().collect();
+    let length = |item: &Item| item.duration_ms.filter(|_| songs.contains(&item.id));
+    Ok(Listed {
+        total: songs.len(),
+        duration_ms: page.items.iter().filter_map(length).sum(),
+        items: page.items,
+        shelves: page.shelves,
+    })
 }
 
 async fn resolve(

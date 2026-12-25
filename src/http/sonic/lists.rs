@@ -3,6 +3,8 @@
 //! The made mixes are written when their set is made. A ranked mix gets its
 //! list when it is first opened or played. A list stays until the day turns or
 //! the account asks for new mixes, so a page shows what plays.
+use std::collections::BTreeMap;
+
 use axum::{
     Json,
     extract::{Path, State},
@@ -227,8 +229,11 @@ pub(super) struct MixPage {
     duration_ms: i64,
     /// Grows each time the list is drawn anew.
     revision: i32,
-    /// The songs in the order in which they play, as a playlist page gives them.
+    /// The songs with their albums and artists, as `POST /v1/browse/resolve`
+    /// gives them.
     items: Vec<Item>,
+    /// `results` has the songs in the order in which they play.
+    shelves: BTreeMap<String, Vec<Uuid>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -265,7 +270,7 @@ pub(super) async fn page(
         .collect();
     let artist = mixes::artist_of(&mut tx, session.user, kind, seeds).await?;
     tx.commit().await?;
-    let (items, duration_ms) = listed_songs(&pool, session.user, songs).await?;
+    let listed = listed_songs(&pool, session.user, songs).await?;
     Ok(Json(MixPage {
         mix: ranked_mix(&list.mix).unwrap_or(Mix::Made),
         id: list.mix,
@@ -274,9 +279,10 @@ pub(super) async fn page(
         description: list.description,
         artist,
         made_at: list.made_at,
-        total: items.len(),
-        duration_ms,
+        total: listed.total,
+        duration_ms: listed.duration_ms,
         revision: list.revision,
-        items,
+        items: listed.items,
+        shelves: listed.shelves,
     }))
 }
