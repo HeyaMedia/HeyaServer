@@ -780,6 +780,27 @@ async fn log_step(pool: &PgPool, job: &Job<Analyze>, started: Instant, done: boo
         "analysis step");
 }
 
+/// An address of a share or of a stream can hold a name and a password.
+fn without_addresses(text: &str) -> String {
+    text.split_whitespace()
+        .map(|word| {
+            if word.contains("://") || word.contains('@') {
+                "<address>"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn a_job_error_holds_no_address() {
+    let found = without_addresses("read smb://ann:secret@nas/music/a.flac: \n ann@nas refused");
+    assert_eq!(found, "read <address> <address> refused");
+}
+
 impl Worker<Analyze> for Analyzer {
     type Error = anyhow::Error;
 
@@ -819,6 +840,11 @@ impl Worker<Analyze> for Analyzer {
             job.args.target,
             Target::Now { .. } | Target::Loudness { .. } | Target::Levels { .. }
         );
+        // The song that plays has priority 1 for its loudness and 3 for the
+        // other steps. Loudness with 3 is of a song further down a list.
+        let playing = job.row.priority == 1
+            || job.row.priority == 3 && !matches!(job.args.target, Target::Loudness { .. });
+        let run = super::LOW.scope(!playing, run);
         let started = Instant::now();
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => {
@@ -853,7 +879,7 @@ impl Worker<Analyze> for Analyzer {
                 };
                 if code == "analysis_failed" {
                     // The cause goes with the job, where an administrator reads it.
-                    anyhow::bail!("{code}: {err:#}")
+                    anyhow::bail!("{code}: {}", without_addresses(&format!("{err:#}")))
                 }
                 anyhow::bail!("{code}")
             }

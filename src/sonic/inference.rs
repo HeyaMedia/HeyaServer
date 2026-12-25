@@ -360,7 +360,7 @@ pub fn unload() {
         if let Ok(mut engine) = model.try_lock()
             && engine
                 .as_ref()
-                .is_some_and(|e| e.last_used.elapsed() > Duration::from_secs(120))
+                .is_some_and(|e| e.last_used.elapsed() > Duration::from_secs(900))
         {
             *engine = None;
         }

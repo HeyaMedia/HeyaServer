@@ -1,5 +1,5 @@
 //! CLAP HTSAT-unfused uses 48 kHz float PCM and a periodic Hann window.
-use super::{File, MediaInput, Process, dsp, inference, probe};
+use super::{File, MediaInput, dsp, inference, probe};
 use anyhow::{Context, Result, ensure};
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::{f32::consts::TAU, path::PathBuf};
@@ -44,7 +44,7 @@ fn starts(samples: usize) -> Vec<usize> {
 async fn window(input: &MediaInput, start: usize, expected: usize) -> Result<Vec<u8>> {
     let seek = (start / RATE).saturating_sub(1);
     let offset = start - seek * RATE;
-    let mut ffmpeg = Process::new("ffmpeg");
+    let mut ffmpeg = super::ffmpeg();
     ffmpeg.args([
         "-nostdin",
         "-v",

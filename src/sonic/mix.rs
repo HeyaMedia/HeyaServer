@@ -4,7 +4,7 @@ use crate::library::{probe, volume::MediaInput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, time::timeout};
 
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug)]
 #[schemars(rename = "MixLoudness")]
@@ -88,7 +88,7 @@ pub(super) async fn measure(
     duration_ms: Option<i64>,
     print: Option<&Path>,
 ) -> Option<Meter> {
-    let mut meter = Command::new("ffmpeg");
+    let mut meter = super::ffmpeg();
     if recovered_duration.is_some() {
         // The analysis decoder already recovered this file. Require the
         // full duration here, even for works longer than its ten-minute sample.

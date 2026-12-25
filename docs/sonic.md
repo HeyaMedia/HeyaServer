@@ -340,7 +340,8 @@ Each provider gets a warmup and five timed batches.
 The fastest median wins if each test input reaches 0.995 cosine similarity to the reference.
 Discogs uses eight windows for this check. CLAP tests its first window separately.
 The worker falls back to CPU if the selected provider fails.
-It releases idle models after about two minutes.
+It releases models after 15 minutes without use, so that a playing queue keeps them.
+FFmpeg runs at a lower priority for songs that are not playing.
 
 | System | Candidate providers |
 | --- | --- |

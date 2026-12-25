@@ -125,7 +125,7 @@ fn reached(seconds: f64, duration: f64) -> bool {
 }
 
 async fn decode(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
-    let mut ffmpeg = Process::new("ffmpeg");
+    let mut ffmpeg = ffmpeg();
     if recover {
         ffmpeg.args(["-max_error_rate", DAMAGED]);
     } else {
@@ -222,6 +222,22 @@ impl Lap {
 }
 
 /// `metered` skips the full-mix loudness pass when the song already has one.
+tokio::task_local! {
+    /// Whether this job is for a song that nobody is playing.
+    static LOW: bool;
+}
+
+/// FFmpeg, behind `nice` for work that nobody waits to hear.
+fn ffmpeg() -> Process {
+    if cfg!(unix) && LOW.try_with(|low| *low).unwrap_or(false) {
+        let mut command = Process::new("nice");
+        command.args(["-n", "10", "ffmpeg"]);
+        command
+    } else {
+        Process::new("ffmpeg")
+    }
+}
+
 async fn analyze(
     file: &File,
     metered: bool,

@@ -7,7 +7,6 @@ use crate::library::{
 };
 use anyhow::{Context, Result, ensure};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgAdvisoryLock};
-use tokio::process::Command;
 use uuid::Uuid;
 
 pub(super) const VERSION: &str = "measurements-v1";
@@ -145,7 +144,7 @@ async fn fingerprint(input: &MediaInput, duration_ms: Option<i64>) -> Result<Vec
 
 /// The first two minutes as 16 kHz mono samples.
 async fn opening(input: &MediaInput, recover: bool) -> Result<Option<Vec<u8>>> {
-    let mut ffmpeg = Command::new("ffmpeg");
+    let mut ffmpeg = super::ffmpeg();
     if recover {
         ffmpeg.args(["-max_error_rate", super::DAMAGED]);
     } else {
