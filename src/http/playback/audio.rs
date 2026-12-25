@@ -498,12 +498,22 @@ async fn choose(
         }
     }
     found.sort_by_key(|candidate| std::cmp::Reverse(candidate.rank(item)));
+    // A song with one file of its own takes it unopened, and the stream reports
+    // what is wrong with it. Of several, the one that opens is taken.
+    let several = found.iter().filter(|c| c.owner == item).count() > 1;
+    let mut closed = None;
     for candidate in found {
-        if candidate.owner == item || files::open(pool, &candidate.source.file).await.is_ok() {
+        if candidate.owner == item && !several
+            || files::open(pool, &candidate.source.file).await.is_ok()
+        {
             return Ok(candidate);
         }
+        if candidate.owner == item {
+            closed.get_or_insert(candidate);
+        }
     }
-    Err(super::refused(reason))
+    // None opens: the first of the song's own, for the same report.
+    closed.ok_or_else(|| super::refused(reason))
 }
 
 struct Selection {
