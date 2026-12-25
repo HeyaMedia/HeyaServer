@@ -43,9 +43,6 @@ const AHEAD: usize = 25;
 /// An entry after the first one of a pass starts with this much time left, so
 /// that few are cut off halfway.
 const ROOM: Duration = Duration::from_secs(2);
-/// Moves are only logged, but for the entries marked `split_sample` in
-/// `background_checks`, until the moves of those have been compared.
-const HELD_BACK: bool = true;
 /// Files that an album needs before the number of its songs says something: a
 /// single holds up to three.
 const COUNTED: usize = 4;
@@ -950,8 +947,6 @@ async fn albums(
         }
         let mut owners: BTreeMap<Uuid, (Arc<Profile>, Vec<&Held>)> = BTreeMap::new();
         let mut asked: HashMap<Uuid, Option<Arc<Profile>>> = HashMap::new();
-        // Albums whose own record credits the artist by its MusicBrainz ID.
-        let mut credited_by_id = HashSet::new();
         for (album, record, printed, printed_id) in other {
             let Some(credited) = reader.profile(record).await else {
                 continue;
@@ -1002,9 +997,6 @@ async fn albums(
                         continue;
                     }
                 }
-                if printed_id.is_some() {
-                    credited_by_id.insert(album.album);
-                }
                 owners
                     .entry(owner.record)
                     .or_insert_with(|| (owner, Vec::new()))
@@ -1039,33 +1031,6 @@ async fn albums(
                 .bind(artist.artist)
                 .fetch_one(pool)
                 .await?;
-        let sampled: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM background_checks
-                 WHERE job='split_sample' AND entity_id=$1)",
-        )
-        .bind(artist.artist)
-        .fetch_one(pool)
-        .await?;
-        if HELD_BACK && !sampled {
-            for (owner, moving) in owners.values() {
-                let titles: Vec<String> = moving
-                    .iter()
-                    .map(|album| {
-                        let proof = if credited_by_id.contains(&album.album) {
-                            "its record credits the ID"
-                        } else {
-                            "two or more titles in that artist's list"
-                        };
-                        format!("{} ({proof})", album.title)
-                    })
-                    .collect();
-                tracing::info!(artist=%artist.name, entry=%artist.artist, to=?owner.mbid,
-                    to_names=?owner.names,
-                    whole = owners.len() == 1 && moving.len() as i64 == total, ?titles,
-                    "would move albums of another artist of this name");
-            }
-            continue;
-        }
         // All of it is by one other artist: the entry itself is wrong.
         if owners.len() == 1
             && let Some((owner, moving)) = owners.values().next()
