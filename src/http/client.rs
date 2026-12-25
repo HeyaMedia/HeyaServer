@@ -989,6 +989,23 @@ async fn items(
     if q.len() > 256 {
         return Err(invalid());
     }
+    // A list of one kind by title is picked first and built after: building
+    // every song of a large library to keep fifty takes many seconds.
+    if f.parent_id.is_none()
+        && q.is_empty()
+        && !f.continuing.unwrap_or(false)
+        && let Some(kind) = f.kind.as_deref()
+    {
+        let ids = titled(&pool, session.user, &f, kind).await?;
+        let mut rows: Vec<Item> =
+            sqlx::query_as(visible!("AND i.id=ANY($2) ORDER BY i.sort_title,i.id"))
+                .bind(session.user)
+                .bind(ids)
+                .fetch_all(&pool)
+                .await?;
+        display::decorate(&pool, session.user, &mut rows, f.flat.unwrap_or(false)).await?;
+        return Ok(Json(rows));
+    }
     let sql=visible!("
         AND ($2::uuid IS NULL OR i.library_id=$2)
         AND (CASE WHEN $3::uuid IS NOT NULL THEN i.parent_id=$3
@@ -1029,6 +1046,38 @@ async fn items(
         .await?;
     display::decorate(&pool, session.user, &mut rows, flat).await?;
     Ok(Json(rows))
+}
+
+/// The IDs of one page of a kind, by title: each library's own first ones from
+/// its title index, then merged.
+async fn titled(pool: &PgPool, account: Uuid, f: &Filter, kind: &str) -> sqlx::Result<Vec<Uuid>> {
+    let limit = f.limit.unwrap_or(50).clamp(1, 200);
+    let offset = f.offset.unwrap_or_default().clamp(0, i64::MAX / 2);
+    sqlx::query_scalar(concat!(
+        "SELECT x.id FROM libraries lib
+         JOIN library_access a ON a.library_id=lib.id AND a.account_id=$1
+         CROSS JOIN LATERAL (
+            SELECT i.id,i.sort_title FROM entities i
+            WHERE i.library_id=lib.id AND i.available
+                AND i.kind=CASE WHEN $3 IN ('tv','anime') THEN 'series' ELSE $3 END
+                -- A series is asked for as `tv` or `anime`. No join, so that
+                -- the rows keep the order of the index.
+                AND $3<>'series' AND (i.kind<>'series' OR $3=CASE WHEN
+                    (SELECT tv.anime FROM tv_series tv WHERE tv.id=i.id)
+                    THEN 'anime' ELSE 'tv' END) ",
+        age_open!("i", "$1"),
+        " ORDER BY i.sort_title,i.id LIMIT $4+$5
+         ) x
+         WHERE lib.removed_at IS NULL AND ($2::uuid IS NULL OR lib.id=$2)
+         ORDER BY x.sort_title,x.id LIMIT $4 OFFSET $5"
+    ))
+    .bind(account)
+    .bind(f.library_id)
+    .bind(kind)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
