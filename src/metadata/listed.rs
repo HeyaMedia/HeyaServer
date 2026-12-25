@@ -21,7 +21,7 @@
 pub(super) mod tagged;
 
 use super::{
-    PROVIDER_ORDINAL, evidence, hierarchy, snapshots,
+    PROVIDER_ORDINAL, evidence, hierarchy, snapshots, storefront,
     work::{self, ACTIVE_LIBRARIES},
 };
 use anyhow::Result;
@@ -757,6 +757,7 @@ async fn settle(
     waiting: &Waiting,
     editions: &[Vec<Link>],
     links: &[Link],
+    claimed: Claims,
 ) -> Result<&'static str> {
     let Some(song) = Song::read(pool, waiting.song).await? else {
         return Ok("gone or placed by hand");
@@ -769,8 +770,13 @@ async fn settle(
     if job.match_state != waiting.state || job.review_choice_key.is_some() {
         return Ok("changed");
     }
-    let Some(mut wanted) =
-        evidence::load(&mut *pool.acquire().await?, job.id, job.language.as_deref()).await?
+    let Some(mut wanted) = evidence::load_with(
+        &mut *pool.acquire().await?,
+        job.id,
+        job.language.as_deref(),
+        Some(claimed),
+    )
+    .await?
     else {
         return Ok("no evidence");
     };
@@ -930,6 +936,7 @@ async fn compare(
     client: &Client,
     cache: &mut hierarchy::EditionCache,
     album: &[Waiting],
+    claims: &HashMap<Uuid, Claims>,
 ) -> Result<Vec<Result<&'static str>>> {
     let first = &album[0];
     let editions = hierarchy::track_list(
@@ -943,7 +950,8 @@ async fn compare(
     let links: Vec<Link> = editions.concat();
     let mut outcomes = Vec::with_capacity(album.len());
     for song in album {
-        outcomes.push(settle(pool, client, cache, song, &editions, &links).await);
+        let claimed = claims.get(&song.song).cloned().unwrap_or_default();
+        outcomes.push(settle(pool, client, cache, song, &editions, &links, claimed).await);
     }
     Ok(outcomes)
 }
@@ -985,6 +993,10 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
         .filter(|w| state.seen.get(&w.song) != Some(&(w.version.clone(), w.record)))
         .filter(|w| !state.waits(w.song, now) && !state.waits(w.album, now))
         .collect();
+    // The store IDs of the files, for all songs with one statement.
+    let ids: Vec<Uuid> = new.iter().map(|waiting| waiting.song).collect();
+    let claims = storefront::song_claims(pool, &ids).await?;
+    let claims = &claims;
     let until = Instant::now() + BUDGET;
     let mut finished = true;
     let mut outcomes: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1005,7 +1017,7 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
         if Instant::now() > until {
             return None;
         }
-        let result = compare(pool, client, &mut cache.fork(), &album).await;
+        let result = compare(pool, client, &mut cache.fork(), &album, claims).await;
         Some((album, result))
     });
     let compared: Vec<_> = futures_util::stream::iter(runs)
