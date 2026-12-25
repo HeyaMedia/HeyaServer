@@ -628,7 +628,8 @@ pub(super) async fn prepare(
                 && (!series.season_order.is_empty()
                     || links.iter().any(|link| {
                         link.relation == "placement"
-                            && matches!(link.source.as_deref(), Some("thexem" | "tvdb"))
+                            && (link.source.as_deref() == Some("thexem")
+                                || aired::identity(link).is_some())
                     })) =>
         {
             Some(SeriesOrder {

@@ -22,11 +22,70 @@ struct Claim {
     current: Option<Uuid>,
 }
 
+/// The TVDB ID of the episode that a link gives TVDB's place for. A published
+/// link has no source and names its target by TMDb, with TVDB's ID beside it.
+pub(super) fn identity(link: &Link) -> Option<&str> {
+    let target = link.target.as_ref()?;
+    if !matches!(link.relation.as_str(), "placement" | "episode")
+        || !matches!(link.source.as_deref(), None | Some("tvdb"))
+        || !matches!(target.kind.as_str(), "episode" | "anime_episode")
+        || !link.placements.iter().any(|p| p.scheme == "tvdb")
+    {
+        return None;
+    }
+    let id = match link.external_ids.get("tvdb") {
+        Some(id) => id,
+        None if target.scheme == "tvdb" => &target.value,
+        None => return None,
+    };
+    id.parse::<u64>().is_ok_and(|n| n > 0).then_some(id)
+}
+
+/// A title as one file and one record can spell it: "Lookin'" is "Looking".
+fn spelled(title: &str) -> String {
+    let words: Vec<_> = title
+        .split_whitespace()
+        .map(|word| {
+            let word = word.trim_end_matches([',', '.', '!', '?', ':', ';', ')']);
+            match word
+                .strip_suffix("in'")
+                .or_else(|| word.strip_suffix("in’"))
+            {
+                Some(start) => format!("{start}ing"),
+                None => word.to_owned(),
+            }
+        })
+        .collect();
+    episode_title(&words.join(" "))
+}
+
+/// The title is one of another episode of the series, and not of `target`.
+fn names_another(links: &[Link], target: Uuid, title: &str) -> bool {
+    let title = spelled(title);
+    if title
+        .strip_prefix("episode ")
+        .is_some_and(|number| number.parse::<u32>().is_ok())
+    {
+        return false;
+    }
+    let mut another = false;
+    for link in links.iter().filter(|link| identity(link).is_some()) {
+        let mut names = std::iter::once(&link.title).chain(link.titles.values());
+        if names.any(|name| spelled(name) == title) {
+            if link.entity_id == Some(target) {
+                return false;
+            }
+            another = true;
+        }
+    }
+    another
+}
+
 /// An ID that a file states beats a place counted by number, also where the
 /// number matched first.
 ///
-/// The episode claim and its placement must come from the same TVDB link.
-/// A TheXEM placement on a TMDb target is a crosswalk, not a TVDB ID.
+/// The episode ID and its TVDB place must come from the same link. A TheXEM
+/// link is a crosswalk and is not read.
 pub(super) async fn extend(
     tx: &mut Tx<'_>,
     series: Uuid,
@@ -36,16 +95,11 @@ pub(super) async fn extend(
     let mut slots = BTreeMap::new();
     let mut positions = BTreeMap::new();
     for link in links {
-        let (Some(target), Some(id)) = (&link.target, link.entity_id) else {
+        let (Some(tvdb), Some(target), Some(id)) = (identity(link), &link.target, link.entity_id)
+        else {
             continue;
         };
-        if !matches!(link.relation.as_str(), "placement" | "episode")
-            || link.source.as_deref() != Some("tvdb")
-            || target.scheme != "tvdb"
-            || !matches!(target.kind.as_str(), "episode" | "anime_episode")
-            || id.is_nil()
-            || !target.value.parse::<u64>().is_ok_and(|n| n > 0)
-        {
+        if id.is_nil() {
             continue;
         }
         for p in &link.placements {
@@ -56,7 +110,7 @@ pub(super) async fn extend(
                 continue;
             }
             let slot = (p.season, n);
-            let identity = (id, target.value.as_str(), target.kind == "anime_episode");
+            let identity = (id, tvdb, target.kind == "anime_episode");
             slots
                 .entry(slot)
                 .and_modify(|old| {
@@ -155,16 +209,24 @@ pub(super) async fn extend(
                 || episode_title(&claim.shown) != episode_title(&claim.title)
         })
         .collect();
+    // A file that has the title of another episode contradicts the ID that it
+    // states, and stays as it is. A number for a title names no episode.
+    let claims: Vec<_> = claims
+        .into_iter()
+        .filter(|claim| {
+            claim.current == Some(claim.target) || !names_another(links, claim.target, &claim.title)
+        })
+        .collect();
     // Who holds the episodes that a file is to move to. A holder gives way only
     // if the match was automatic, its file holds one episode and states another
-    // ID. The records lead: a library has far more episodes than there are
+    // ID, and the record's title is not the file's own. The records lead: a library has far more episodes than there are
     // records to look for.
     let wanted: Vec<Uuid> = claims
         .iter()
         .filter(|claim| claim.current != Some(claim.target))
         .map(|claim| claim.target)
         .collect();
-    let holders: Vec<(Uuid, Uuid, bool, Vec<String>)> = if wanted.is_empty() {
+    let holders: Vec<(Uuid, Uuid, String, String, bool, Vec<String>)> = if wanted.is_empty() {
         Vec::new()
     } else {
         sqlx::query_as(
@@ -175,7 +237,7 @@ pub(super) async fn extend(
                      AND m.season_order IS NULL AS automatic
             FROM entity_metadata m WHERE m.provider_entity_key=ANY($2)
          )
-         SELECT h.entity_id,h.provider_entity_key,
+         SELECT h.entity_id,h.provider_entity_key,e.title,e.display_title,
                 h.automatic AND NOT EXISTS (SELECT FROM entity_files a JOIN entity_files b
                     ON b.file_id=a.file_id AND b.entity_id<>a.entity_id
                     WHERE a.entity_id=h.entity_id),
@@ -184,7 +246,7 @@ pub(super) async fn extend(
                     JOIN library_files_details d ON d.file_id=n.id AND d.ordinal=0 AND d.key='nfo_tvdb'
                     WHERE a.entity_id=h.entity_id)
          FROM held h CROSS JOIN LATERAL (
-            SELECT FROM entities e WHERE e.id=h.entity_id AND e.available
+            SELECT e.title,e.display_title FROM entities e WHERE e.id=h.entity_id AND e.available
               AND e.library_id=(SELECT library_id FROM entities WHERE id=$1) OFFSET 0
          ) e",
         )
@@ -198,10 +260,12 @@ pub(super) async fn extend(
         let mut others = holders.iter().filter(|(id, held, ..)| {
             claim.current != Some(claim.target) && *held == claim.target && *id != claim.id
         });
-        if others
-            .clone()
-            .any(|(.., gives_way, ids)| !gives_way || ids.is_empty() || ids.contains(&claim.tvdb))
-        {
+        if others.clone().any(|(_, _, title, shown, gives_way, ids)| {
+            !gives_way
+                || ids.is_empty()
+                || ids.contains(&claim.tvdb)
+                || episode_title(shown) == episode_title(title)
+        }) {
             continue;
         }
         stated

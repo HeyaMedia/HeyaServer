@@ -903,16 +903,26 @@ async fn a_stated_episode_id_beats_a_match_by_number() {
             tv,
             "placement",
             record,
-            json!({"source":"tvdb",
-                "target":{"kind":"episode","scheme":"tvdb","value":tvdb},
+            // As published: no source, the target by TMDb, TVDB's ID beside it.
+            json!({"target":{"kind":"episode","scheme":"tmdb","value":format!("9{tvdb}")},
+                "external_ids":{"tvdb":tvdb},
                 "placements":[{"scheme":"tvdb","season":1,"episode":number.to_string()}]}),
         );
     }
+    // Its place for a fourth episode, which its own list does not have.
+    index.link(
+        tv,
+        "placement",
+        records[0],
+        json!({"target":{"kind":"episode","scheme":"tmdb","value":"914"},
+            "external_ids":{"tvdb":"14"},
+            "placements":[{"scheme":"tvdb","season":1,"episode":"4"}]}),
+    );
     let metadata = Metadata::start(index).await;
     metadata.configure(&mut service, cache.path());
     let folder = root.path().join("Blue Harbor/Season 01");
     fs::create_dir_all(&folder).unwrap();
-    for number in 1..=3 {
+    for number in 1..=4 {
         File::create(folder.join(format!("Blue Harbor - S01E0{number}.mkv"))).unwrap();
     }
     service
@@ -942,7 +952,12 @@ async fn a_stated_episode_id_beats_a_match_by_number() {
         service.cli(&["metadata", "sync"]).await;
         let rows = held().await;
         (rows.iter().map(|row| row.2).collect::<Vec<_>>()
-            == records.iter().copied().map(Some).collect::<Vec<_>>())
+            == records
+                .iter()
+                .copied()
+                .map(Some)
+                .chain([None])
+                .collect::<Vec<_>>())
         .then_some(())
     })
     .await;
@@ -954,7 +969,12 @@ async fn a_stated_episode_id_beats_a_match_by_number() {
         .unwrap();
 
     // The sidecars arrive: the third states an episode that nothing knows.
-    for (number, title, tvdb) in [(1, "Beta", "12"), (2, "Gamma", "13"), (3, "Delta", "99")] {
+    for (number, title, tvdb) in [
+        (1, "Beta", "12"),
+        (2, "Gamma", "13"),
+        (3, "Delta", "99"),
+        (4, "Beta", "14"),
+    ] {
         fs::write(
             folder.join(format!("Blue Harbor - S01E0{number}.nfo")),
             format!(
@@ -975,6 +995,8 @@ async fn a_stated_episode_id_beats_a_match_by_number() {
         (1, "Beta".to_owned(), Some(records[1])),
         (2, "Gamma".to_owned(), Some(records[2])),
         (3, "Delta".to_owned(), None),
+        // Its ID is Alpha's, its title Beta's: the two contradict each other.
+        (4, "Beta".to_owned(), None),
     ];
     let mut rows = Vec::new();
     for _ in 0..40 {
