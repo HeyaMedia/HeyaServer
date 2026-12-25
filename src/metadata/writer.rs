@@ -188,6 +188,14 @@ pub(super) fn keywords<'a>(
         .take(200)
 }
 
+/// MusicBrainz marks names such as "[unknown]" with a label that stands among
+/// the genres.
+fn is_genre(name: &str) -> bool {
+    !["special purpose", "special purpose artist"]
+        .iter()
+        .any(|label| name.trim().eq_ignore_ascii_case(label))
+}
+
 pub(super) async fn apply(
     tx: &mut Tx<'_>,
     id: Uuid,
@@ -257,7 +265,7 @@ pub(super) async fn apply(
         record
             .genres
             .iter()
-            .filter(|g| genres.insert(g.to_lowercase()))
+            .filter(|g| is_genre(g) && genres.insert(g.to_lowercase()))
             .take(100)
             .cloned()
             .map(|genre| ("genre", genre)),
@@ -488,4 +496,13 @@ pub(super) async fn replace_overrides(pool: &sqlx::PgPool, id: Uuid, fields: Val
     }
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_label_of_the_provider_is_no_genre() {
+        assert!(!super::is_genre("Special Purpose Artist"));
+        assert!(super::is_genre("Spoken Word"));
+    }
 }
