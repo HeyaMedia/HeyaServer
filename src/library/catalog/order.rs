@@ -91,6 +91,17 @@ fn index(series: &str, links: &[Link], ranges: &[SeasonRange]) -> Shown {
         }
         claim(&mut shown.readings[2], key((1, position)), slot);
     };
+    // An episode without a TVDB number counts at its provider's number, as the
+    // service takes it, unless TVDB has another episode there. A provider with
+    // a single season counts through the seasons of TVDB.
+    let stated: BTreeSet<Slot> = links.iter().filter_map(|l| slot(l, "tvdb")).collect();
+    let several = links
+        .iter()
+        .any(|l| l.relation == "placement" && l.medium.is_some_and(|season| season > 1));
+    let own = |link: &Link| {
+        let place = (link.medium?, link.position?);
+        (several && !stated.contains(&place)).then_some(place)
+    };
     for link in links.iter().filter(|l| l.relation == "placement") {
         if !is(link, ["episode", "anime_episode"]) {
             continue;
@@ -101,7 +112,9 @@ fn index(series: &str, links: &[Link], ranges: &[SeasonRange]) -> Shown {
         let Some(&season) = seasons.get(&place.0) else {
             continue;
         };
-        let tvdb = slot(link, "tvdb").filter(|slot| slot.0 >= 0 && slot.1 >= 0);
+        let tvdb = slot(link, "tvdb")
+            .or_else(|| own(link))
+            .filter(|slot| slot.0 >= 0 && slot.1 >= 0);
         let target = Destination {
             slot: place,
             episode: link.entity_id.filter(|id| !id.is_nil()),
@@ -721,6 +734,42 @@ mod tests {
     fn a_show_is_read_as_anime_and_as_a_series() {
         let shown = moved_as("anime_season", "anime_episode");
         assert_eq!(read(&shown, &[(3, 2)], &[]), [Some((2, 2))]);
+    }
+
+    #[test]
+    fn an_episode_without_a_tvdb_number_counts_at_its_providers() {
+        // Season 1 stays and has no TVDB numbers; one of season 2 goes to 3.
+        let links = {
+            let mut links = Vec::new();
+            for season in 1..=3 {
+                links.push(
+                    serde_json::json!({"source":"thexem","relation":"season","title":"",
+                    "position":season,"entity_id":Uuid::from_u128(season as u128),
+                    "target":{"kind":"season","scheme":"tmdb","value":"1"}}),
+                );
+            }
+            for (n, own, shown) in [
+                (1, (1, 1), (1, 1)),
+                (2, (2, 1), (2, 1)),
+                (3, (2, 2), (3, 1)),
+                (4, (3, 1), (3, 2)),
+            ] {
+                let place = |scheme: &str, at: Slot| serde_json::json!({"scheme":scheme,"season":at.0,"episode":at.1.to_string()});
+                let mut places = vec![place("thexem", shown)];
+                if own.0 > 1 {
+                    places.push(place("tvdb", own));
+                }
+                links.push(serde_json::json!({"relation":"placement","title":"",
+                    "entity_id":Uuid::from_u128(100 + n),"medium":own.0,"position":own.1,
+                    "target":{"kind":"episode","scheme":"tmdb","value":"1"},"placements":places}));
+            }
+            serde_json::from_value::<Vec<Link>>(serde_json::Value::Array(links)).unwrap()
+        };
+        let shown = index("show", &links, &[]);
+        let files = [(1, 1), (2, 1), (2, 2), (3, 1)];
+        let split = [Some((1, 1)), Some((2, 1)), Some((3, 1)), Some((3, 2))];
+        assert_eq!(read(&shown, &files, &[]), split);
+        assert_eq!(shown.places[&(1, 1)].unwrap().tvdb, Some((1, 1)));
     }
 
     #[test]
