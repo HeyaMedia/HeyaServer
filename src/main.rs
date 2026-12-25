@@ -151,6 +151,7 @@ async fn run(
     let serving = http.is_some();
     let stop = CancellationToken::new();
     let mut tasks = JoinSet::<Result<()>>::new();
+    runtime::watch(stop.clone());
     if std::env::var_os("HEYA_MIN_FREE_MIB").is_some() {
         operations::check_space().await?;
         tasks.spawn(operations::disk_guard(stop.clone()));

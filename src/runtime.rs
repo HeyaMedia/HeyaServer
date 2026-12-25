@@ -1,6 +1,9 @@
 //! Database-backed heartbeats make separate HTTP, worker and cron processes visible.
 use sqlx::PgPool;
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -134,12 +137,138 @@ async fn sample(pool: &PgPool, id: Uuid, system: &mut System, sequence: u64) -> 
     Ok(())
 }
 
+/// The guarded passes that are inside one of their turns right now.
+static TURNS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn turns() -> std::sync::MutexGuard<'static, Vec<&'static str>> {
+    TURNS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// A pass that says by name when it runs.
+struct Named<F> {
+    name: &'static str,
+    pass: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for Named<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
+        struct Turn(&'static str);
+        impl Drop for Turn {
+            fn drop(&mut self) {
+                let mut running = turns();
+                if let Some(at) = running.iter().position(|name| *name == self.0) {
+                    running.swap_remove(at);
+                }
+            }
+        }
+        turns().push(self.name);
+        let _turn = Turn(self.name);
+        self.pass.as_mut().poll(context)
+    }
+}
+
+/// How often the runtime shows that it moves, and how late it may be.
+const BEAT: Duration = Duration::from_millis(250);
+const LATE: Duration = Duration::from_secs(1);
+/// A stall that goes on is told of while it lasts.
+const STILL_HELD: Duration = Duration::from_secs(10);
+
+/// Say so when the async runtime stops moving, as when a pass computes for
+/// seconds without giving way: nothing is answered in that time.
+pub fn watch(stop: CancellationToken) {
+    watch_with(stop, |held, passes| {
+        tracing::warn!(
+            held_ms = held.as_millis() as u64,
+            passes,
+            "the server answered nothing for a while"
+        );
+    });
+}
+
+fn watch_with(stop: CancellationToken, report: impl Fn(Duration, &str) + Send + 'static) {
+    let beat = Arc::new(Mutex::new(Instant::now()));
+    let beating = beat.clone();
+    let ended = stop.clone();
+    tokio::spawn(async move {
+        while !ended.is_cancelled() {
+            *beating.lock().unwrap_or_else(|error| error.into_inner()) = Instant::now();
+            tokio::time::sleep(BEAT).await;
+        }
+    });
+    // A thread of its own, which runs while the runtime is held.
+    let watcher = std::thread::Builder::new().name("runtime watch".into());
+    let spawned = watcher.spawn(move || {
+        // Since when it has been held, by what, and whether that was told.
+        let mut held: Option<(Instant, String, bool)> = None;
+        while !stop.is_cancelled() {
+            std::thread::sleep(BEAT);
+            let last = *beat.lock().unwrap_or_else(|error| error.into_inner());
+            if last.elapsed() > BEAT + LATE {
+                let (since, passes, told) = held.get_or_insert_with(|| {
+                    let running = turns().join(", ");
+                    (last, running, false)
+                });
+                if !*told && since.elapsed() >= STILL_HELD {
+                    report(since.elapsed(), passes);
+                    *told = true;
+                }
+            } else if let Some((since, passes, told)) = held.take()
+                && !told
+            {
+                report(last.duration_since(since), &passes);
+            }
+        }
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not watch the runtime");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_that_holds_the_runtime_is_named() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (told, heard) = std::sync::mpsc::channel();
+        let stop = CancellationToken::new();
+        let ended = stop.clone();
+        runtime.block_on(async move {
+            watch_with(ended, move |held, passes| {
+                let _ = told.send((held, passes.to_owned()));
+            });
+            tokio::time::sleep(BEAT * 2).await;
+            tokio::spawn(guarded("a slow pass", || async {
+                std::thread::sleep(Duration::from_secs(2));
+            }))
+            .await
+            .unwrap();
+            tokio::time::sleep(BEAT * 4).await;
+        });
+        let (held, passes) = heard.try_recv().unwrap();
+        stop.cancel();
+        assert!(held >= Duration::from_millis(1700), "{held:?}");
+        assert_eq!(passes, "a slow pass");
+        assert!(heard.try_recv().is_err());
+    }
+}
+
 /// Run a background pass that must not take the server down. After a panic it
 /// is logged and starts again a minute later, with nothing kept in memory.
 pub async fn guarded<T, F: Future<Output = T>>(name: &'static str, pass: impl Fn() -> F) -> T {
     use futures_util::FutureExt;
     loop {
-        let run = std::panic::AssertUnwindSafe(Box::pin(pass()));
+        let run = std::panic::AssertUnwindSafe(Named {
+            name,
+            pass: Box::pin(pass()),
+        });
         match run.catch_unwind().await {
             Ok(done) => return done,
             Err(panic) => {
