@@ -63,7 +63,7 @@ pub(crate) use items::{
 pub(crate) use keywords::fill_keywords;
 pub(crate) use snapshots::{Recheck, clear_projection as clear_match, recheck, relanguage};
 pub(crate) use storefront::queue as queue_store_tags;
-pub use sync::consume;
+pub use sync::{consume, merged_artists};
 pub(crate) use writer::{NFO_ORDINAL, PROVIDER_ORDINAL, set_title};
 
 #[derive(Args)]

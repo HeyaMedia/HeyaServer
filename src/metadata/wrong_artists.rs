@@ -11,10 +11,20 @@
 //! its albums or their matches changed.
 
 mod foreign;
+mod merged;
 mod split;
 mod unmatched;
 
 pub(super) use split::{plain, profile};
+
+/// See [`merged::follow`].
+pub(super) async fn follow_merges(
+    pool: &PgPool,
+    client: &Client,
+    apply: bool,
+) -> Result<Vec<String>> {
+    merged::follow(pool, client, apply).await
+}
 
 use super::{
     PROVIDER_ORDINAL,

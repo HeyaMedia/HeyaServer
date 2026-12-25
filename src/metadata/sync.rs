@@ -4,7 +4,7 @@ use super::{
     joint_artists, listed, music_credits, person_join, ratings, second_try, snapshots,
     song_version, viewing_orders, wrong_artists,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use heya_metadata_client::{Client, Error, api::Cursor};
 use serde::Serialize;
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
@@ -387,6 +387,19 @@ pub(super) async fn tick(
         hierarchy: hierarchy::Report::default(),
         display_links: reads,
     })
+}
+
+/// Ask the service about the artist records that kept credits name, and print
+/// which were merged. With `apply` the credits follow.
+pub async fn merged_artists(pool: &PgPool, apply: bool) -> Result<()> {
+    let token = std::env::var("HEYA_METADATA_TOKEN").context("HEYA_METADATA_TOKEN is not set")?;
+    let root =
+        std::env::var("HEYA_METADATA_URL").unwrap_or_else(|_| "http://127.0.0.1:3071".into());
+    let client = crate::outbound::metadata(&root, &token)?;
+    for line in wrong_artists::follow_merges(pool, &client, apply).await? {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 pub async fn consume(pool: &PgPool) -> Result<()> {

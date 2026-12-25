@@ -212,6 +212,12 @@ pub enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Give the artist credits of merged records the record that is kept.
+    MergedArtists {
+        /// Write the changes. Without it, only count them.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Replace Discogs covers where a picture that looks like them is better.
     Covers {
         /// Write the changes. Without it, only list them.
@@ -444,6 +450,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
 
     match action {
         Command::CreditNames { apply } => tidy_credit_names(pool, apply).await,
+        Command::MergedArtists { apply } => crate::metadata::merged_artists(pool, apply).await,
         Command::Covers {
             apply,
             fronts,
