@@ -166,6 +166,17 @@ async fn music_people_and_works_follow_identity_and_grants() {
     let bach = format!("mbid:{BACH}");
     let anna = "name:anna / nameless";
 
+    // The worker lists the people of the Credits page a minute after its start.
+    let worker = service.start("worker").await;
+    for _ in 0..600 {
+        if api.get("/v1/music/credits").await["works"] == 2
+            && api.get("/v1/music/people?role=composer").await["total"] == 2
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    worker.stop().await;
     let composers = api.get("/v1/music/people?role=composer").await;
     assert_eq!(
         names(&composers["people"]),

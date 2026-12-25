@@ -21,9 +21,11 @@ macro_rules! people_from {
             FROM credit c WHERE c.",
             any_role!(),
             "),
+        -- Within one library: an account that cannot see a library learns
+        -- nothing from its credits.
         alias AS (
-            SELECT folded,min(mbid::text)::uuid AS mbid FROM named WHERE mbid IS NOT NULL
-            GROUP BY folded HAVING count(DISTINCT mbid)=1),
+            SELECT library_id,folded,min(mbid::text)::uuid AS mbid FROM named
+            WHERE mbid IS NOT NULL GROUP BY library_id,folded HAVING count(DISTINCT mbid)=1),
         artist AS (
             SELECT a.id,min(lower(d.value)) AS first,max(lower(d.value)) AS last FROM entities a
             LEFT JOIN entities_details d ON d.entity_id=a.id AND d.key='musicbrainz'
@@ -39,7 +41,8 @@ macro_rules! people_from {
                     OR (artist.first,artist.last)
                         =(coalesce(n.mbid,a.mbid)::text,coalesce(n.mbid,a.mbid)::text)
                     THEN artist.id END AS artist_id
-            FROM named n LEFT JOIN alias a ON n.mbid IS NULL AND a.folded=n.folded
+            FROM named n LEFT JOIN alias a ON n.mbid IS NULL AND a.library_id=n.library_id
+                AND a.folded=n.folded
             LEFT JOIN artist ON artist.id=n.artist_id),
         listed AS (
             SELECT library_id,role,key,mode() WITHIN GROUP (ORDER BY name) AS name,
@@ -74,7 +77,7 @@ macro_rules! works_listed {
                 CROSS JOIN unnest(p.keys) AS k(composer)) u
             LEFT JOIN ",
             $names,
-            " n ON n.key=u.composer GROUP BY u.library_id,u.key),
+            " n ON n.library_id=u.library_id AND n.key=u.composer GROUP BY u.library_id,u.key),
         listed AS (
             SELECT p.library_id,p.key,mode() WITHIN GROUP (ORDER BY p.title) AS title,
                 string_agg(DISTINCT p.title,E'\\n' ORDER BY p.title) AS spellings,p.mbid,
@@ -642,14 +645,14 @@ const PEOPLE_INPUT: [&str; 2] = [
 ];
 const WORKS_INPUT: [&str; 5] = [
     "CREATE TEMP TABLE c_work ON COMMIT DROP AS
-     SELECT entity_id AS track_id,album_id,mbid,title,folded,movement,number,
+     SELECT entity_id AS track_id,album_id,library_id,mbid,title,folded,movement,number,
          0 AS priority,n AS ordinal
      FROM music_work_credits
      WHERE folded=ANY(ARRAY(SELECT folded FROM c_work_titles))
          OR mbid=ANY(ARRAY(SELECT mbid FROM c_work_ids))",
     "ANALYZE c_work",
     "CREATE TEMP TABLE c_credit ON COMMIT DROP AS
-     SELECT entity_id,role,name,folded,mbid FROM music_person_credits
+     SELECT entity_id,library_id,role,name,folded,mbid FROM music_person_credits
      WHERE folded=ANY(ARRAY(SELECT folded FROM music_person_credits
          WHERE role='composer' AND entity_id=ANY(ARRAY(
              SELECT track_id FROM c_work UNION SELECT album_id FROM c_work))))",
@@ -688,31 +691,32 @@ async fn count_works(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
         // only of the works that are counted here.
         ",
         theirs AS MATERIALIZED (
-            SELECT entity_id,role,name,folded,mbid FROM music_person_credits
+            SELECT entity_id,library_id,role,name,folded,mbid FROM music_person_credits
             WHERE folded=ANY(ARRAY(SELECT folded FROM composer UNION
                 SELECT folded FROM music_person_credits WHERE mbid=ANY(ARRAY(
                     SELECT substr(key,6)::uuid FROM composed WHERE key LIKE 'mbid:%'))))),
         their_alias AS (
-            SELECT folded,min(mbid::text)::uuid AS mbid FROM theirs
-            WHERE mbid IS NOT NULL GROUP BY folded HAVING count(DISTINCT mbid)=1),
+            SELECT library_id,folded,min(mbid::text)::uuid AS mbid FROM theirs
+            WHERE mbid IS NOT NULL GROUP BY library_id,folded HAVING count(DISTINCT mbid)=1),
         keyed AS MATERIALIZED (
-            SELECT t.entity_id,t.name,k.key FROM theirs t
-            LEFT JOIN their_alias a ON t.mbid IS NULL AND a.folded=t.folded
+            SELECT t.entity_id,t.library_id,t.name,k.key FROM theirs t
+            LEFT JOIN their_alias a ON t.mbid IS NULL AND a.library_id=t.library_id
+                AND a.folded=t.folded
             CROSS JOIN LATERAL (SELECT
                 coalesce('mbid:'||coalesce(t.mbid,a.mbid)::text,'name:'||t.folded) AS key) k
             WHERE t.role='composer' AND k.key IN (SELECT key FROM composed)),
         all_names AS (
-            SELECT key,mode() WITHIN GROUP (ORDER BY name) AS name FROM (
-                SELECT k.key,k.name FROM keyed k WHERE EXISTS (
+            SELECT library_id,key,mode() WITHIN GROUP (ORDER BY name) AS name FROM (
+                SELECT k.library_id,k.key,k.name FROM keyed k WHERE EXISTS (
                     SELECT FROM music_work_credits w WHERE w.entity_id=k.entity_id)
                 UNION ALL
-                SELECT k.key,k.name FROM keyed k
+                SELECT k.library_id,k.key,k.name FROM keyed k
                 JOIN (SELECT DISTINCT entity_id,album_id FROM music_work_credits
                     WHERE album_id=ANY(ARRAY(SELECT entity_id FROM keyed))) w
                     ON w.album_id=k.entity_id
                 WHERE NOT EXISTS (SELECT FROM music_person_credits o
                     WHERE o.entity_id=w.entity_id AND o.role='composer')) both_ways
-            GROUP BY key),",
+            GROUP BY library_id,key),",
         works_listed!(
             "all_names",
             "WHERE i.mbid IN (SELECT mbid FROM c_work_ids)

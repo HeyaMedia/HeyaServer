@@ -125,25 +125,26 @@ macro_rules! works_from {
         concat!(
             "
             own AS MATERIALIZED (
-                SELECT entity_id AS track_id,folded,name,mbid FROM credit
+                SELECT entity_id AS track_id,library_id,folded,name,mbid FROM credit
                 WHERE role='composer' AND entity_id IN (SELECT track_id FROM work)),
             borrowed AS (
-                SELECT w.track_id,c.folded,c.name,c.mbid
+                SELECT w.track_id,c.library_id,c.folded,c.name,c.mbid
                 FROM (SELECT DISTINCT track_id,album_id FROM work) w
                 JOIN credit c ON c.entity_id=w.album_id AND c.role='composer'
                 WHERE NOT EXISTS (SELECT FROM own WHERE own.track_id=w.track_id)),
             composer AS MATERIALIZED (SELECT * FROM own UNION ALL SELECT * FROM borrowed),
             alias AS (
-                SELECT folded,min(mbid::text)::uuid AS mbid FROM credit
+                SELECT library_id,folded,min(mbid::text)::uuid AS mbid FROM credit
                 WHERE ",
             any_role!(),
             " AND mbid IS NOT NULL
                     AND folded IN (SELECT folded FROM composer WHERE mbid IS NULL)
-                GROUP BY folded HAVING count(DISTINCT mbid)=1),
+                GROUP BY library_id,folded HAVING count(DISTINCT mbid)=1),
             composed AS MATERIALIZED (
-                SELECT c.track_id,c.name,
+                SELECT c.track_id,c.library_id,c.name,
                     coalesce('mbid:'||coalesce(c.mbid,a.mbid)::text,'name:'||c.folded) AS key
-                FROM composer c LEFT JOIN alias a ON c.mbid IS NULL AND a.folded=c.folded),
+                FROM composer c LEFT JOIN alias a ON c.mbid IS NULL
+                    AND a.library_id=c.library_id AND a.folded=c.folded),
             sets AS (
                 SELECT track_id,array_agg(DISTINCT key ORDER BY key) AS keys
                 FROM composed GROUP BY track_id),
@@ -151,19 +152,21 @@ macro_rules! works_from {
                 SELECT work.*,coalesce(sets.keys,'{}') AS keys
                 FROM work LEFT JOIN sets USING(track_id)),
             same AS (
-                SELECT folded,keys,min(mbid::text)::uuid AS mbid FROM credited
+                SELECT library_id,folded,keys,min(mbid::text)::uuid AS mbid FROM credited
                 WHERE mbid IS NOT NULL AND folded IS NOT NULL
-                GROUP BY folded,keys HAVING count(DISTINCT mbid)=1),
+                GROUP BY library_id,folded,keys HAVING count(DISTINCT mbid)=1),
             identified AS MATERIALIZED (
                 SELECT r.track_id,r.album_id,r.title,r.folded,r.movement,r.number,r.priority,r.ordinal,
                     r.keys,coalesce(r.mbid,s.mbid) AS mbid,
                     coalesce('mbid:'||coalesce(r.mbid,s.mbid)::text,
                         'name:'||(jsonb_build_array(r.folded)||to_jsonb(r.keys))::text) AS key
                 FROM credited r
-                LEFT JOIN same s ON r.mbid IS NULL AND s.folded=r.folded AND s.keys=r.keys
+                LEFT JOIN same s ON r.mbid IS NULL AND s.library_id=r.library_id
+                    AND s.folded=r.folded AND s.keys=r.keys
                 WHERE r.mbid IS NOT NULL OR r.folded IS NOT NULL),
             names AS (
-                SELECT key,mode() WITHIN GROUP (ORDER BY name) AS name FROM composed GROUP BY key)"
+                SELECT library_id,key,mode() WITHIN GROUP (ORDER BY name) AS name FROM composed
+                GROUP BY library_id,key)"
         )
     };
 }
@@ -180,7 +183,8 @@ macro_rules! works {
             credit!($access),
             ",
             work AS MATERIALIZED (
-                SELECT w.entity_id AS track_id,al.id AS album_id,w.musicbrainz_key AS mbid,
+                SELECT w.entity_id AS track_id,al.id AS album_id,e.library_id,
+                    w.musicbrainz_key AS mbid,
                     nullif(btrim(w.title),'') AS title,lower(nullif(btrim(w.title),'')) AS folded,
                     nullif(btrim(w.movement),'') AS movement,w.movement_number AS number,
                     CASE w.source WHEN 'user' THEN 0 WHEN 'local' THEN 1 ELSE 2 END AS priority,
@@ -926,8 +930,8 @@ async fn work(
         ",
         found AS MATERIALIZED (SELECT * FROM identified WHERE key=$4),
         composers AS (
-            SELECT names.key,names.name FROM names
-            WHERE names.key IN (SELECT unnest(keys) FROM found)),
+            SELECT key,mode() WITHIN GROUP (ORDER BY name) AS name FROM composed
+            WHERE key IN (SELECT unnest(keys) FROM found) GROUP BY key),
         entry AS (
             SELECT DISTINCT ON (track_id) track_id,album_id,movement,number FROM found
             ORDER BY track_id,priority,ordinal)
