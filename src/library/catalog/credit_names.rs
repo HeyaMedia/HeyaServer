@@ -52,12 +52,17 @@ pub(crate) struct Known {
     identified: HashSet<String>,
     artists: HashSet<String>,
     first: HashMap<String, usize>,
+    /// Names that MusicBrainz was asked about.
+    asked: HashSet<String>,
 }
 
 impl Known {
     /// One row for each name, whether an artist entry has it, and a
     /// MusicBrainz ID that stands beside it.
-    fn new(rows: impl IntoIterator<Item = (String, bool, Option<Uuid>)>) -> Self {
+    fn new(
+        rows: impl IntoIterator<Item = (String, bool, Option<Uuid>)>,
+        answers: impl IntoIterator<Item = (String, Option<Uuid>)>,
+    ) -> Self {
         let mut names: HashMap<String, (bool, HashSet<Uuid>)> = HashMap::new();
         for (name, artist, id) in rows {
             let entry = names.entry(name).or_default();
@@ -65,6 +70,23 @@ impl Known {
             entry.1.extend(id);
         }
         let mut known = Self::default();
+        let mut confirmed = HashSet::new();
+        for (name, id) in answers {
+            known.asked.insert(name.clone());
+            let Some(id) = id else { continue };
+            // The ID is the one of the whole name, not of one of its parts.
+            for part in cut(&name).0.iter().map(|part| fold(part)) {
+                if part != name
+                    && let Some((_, ids)) = names.get_mut(&part)
+                {
+                    ids.remove(&id);
+                }
+            }
+            let entry = names.entry(name.clone()).or_default();
+            entry.0 = true;
+            entry.1.insert(id);
+            confirmed.insert(name);
+        }
         for (name, (artist, ids)) in &names {
             // A name that names others is one only as an artist of its own:
             // with an ID that none of its parts has.
@@ -74,7 +96,7 @@ impl Known {
                 .map(|part| fold(part))
                 .filter(|part| !part.is_empty() && !suffix(part))
                 .collect();
-            if parts.len() > 1 {
+            if parts.len() > 1 && !confirmed.contains(name) {
                 let of_a_part = |id: &Uuid| {
                     parts
                         .iter()
@@ -110,9 +132,13 @@ impl Known {
              FROM entities e LEFT JOIN entity_metadata m ON m.entity_id=e.id
              WHERE e.kind='artist' AND e.available",
         )
-        .fetch_all(conn)
+        .fetch_all(&mut *conn)
         .await?;
-        Ok(Self::new(rows))
+        let answers: Vec<(String, Option<Uuid>)> =
+            sqlx::query_as("SELECT name,mbid FROM music_artist_names WHERE checked_at IS NOT NULL")
+                .fetch_all(conn)
+                .await?;
+        Ok(Self::new(rows, answers))
     }
 }
 
@@ -153,8 +179,46 @@ struct Piece {
     written: String,
 }
 
-/// The people that one entry names, if it names others than itself.
-pub(crate) fn people(entry: &str, known: &Known) -> Option<Vec<String>> {
+/// A sign that may also stand inside the name of one artist.
+fn joins_one(sign: &str) -> bool {
+    matches!(sign, "&" | "x" | "vs" | "vs.")
+}
+
+/// The names joined by such a sign that are about to be cut and that nobody
+/// has asked about. A name whose parts all stand alone in the entry is a list.
+fn unasked(pieces: &[Piece], known: &Known) -> Vec<String> {
+    let mut wanted = Vec::new();
+    let mut start = 0;
+    for end in 1..=pieces.len() {
+        if pieces.get(end).is_some_and(|p| joins_one(&p.before)) {
+            continue;
+        }
+        let chain = &pieces[start..end];
+        let alone = |name: &str| {
+            pieces
+                .iter()
+                .enumerate()
+                .any(|(at, p)| (at < start || at >= end) && fold(&p.name) == name)
+        };
+        if chain.len() > 1 && !chain.iter().all(|p| alone(&fold(&p.name))) {
+            let mut name = chain[0].name.clone();
+            for piece in &chain[1..] {
+                name.push_str(&piece.written);
+                name.push_str(&piece.name);
+            }
+            let name = fold(&name);
+            if !known.asked.contains(&name) {
+                wanted.push(name);
+            }
+        }
+        start = end;
+    }
+    wanted
+}
+
+/// The people that one entry names, if it names others than itself. A name that
+/// has to be asked about first goes to `ask`, and the entry stays as it is.
+pub(crate) fn people(entry: &str, known: &Known, ask: &mut Vec<String>) -> Option<Vec<String>> {
     if known.whole.contains(&fold(entry)) {
         return None;
     }
@@ -273,6 +337,11 @@ pub(crate) fn people(entry: &str, known: &Known) -> Option<Vec<String>> {
             return None;
         }
     }
+    let wanted = unasked(&pieces, known);
+    if !wanted.is_empty() {
+        ask.extend(wanted);
+        return None;
+    }
     let mut names: Vec<String> = Vec::new();
     for piece in pieces {
         match names.iter_mut().find(|n| plain(n) == plain(&piece.name)) {
@@ -330,6 +399,18 @@ pub(crate) async fn tidy(
     known: &mut Option<Known>,
 ) -> Result<Tidied> {
     let mut done = Tidied::default();
+    // A file may give one of a duo the ID of the duo.
+    sqlx::query(
+        "UPDATE music_contributors c SET musicbrainz_key=NULL,artist_id=NULL
+         FROM music_artist_names n
+         WHERE c.entity_id=ANY($1) AND c.source='local' AND n.mbid=c.musicbrainz_key
+           AND lower(btrim(c.name))<>n.name
+           AND lower(btrim(c.name))=ANY(regexp_split_to_array(n.name,' & | x | vs\\.? |, '))",
+    )
+    .bind(entities)
+    .execute(&mut *conn)
+    .await?;
+    let mut ask = Vec::new();
     let saved: Vec<Row> = sqlx::query_as(
         "SELECT entity_id,ordinal,role,label,name,join_phrase,instrument,artist_id,
              musicbrainz_key
@@ -353,7 +434,7 @@ pub(crate) async fn tidy(
             let names = known
                 .as_ref()
                 .filter(|_| joined)
-                .and_then(|known| people(&row.name, known));
+                .and_then(|known| people(&row.name, known, &mut ask));
             let Some(names) = names else {
                 new.push(row.clone());
                 continue;
@@ -376,6 +457,18 @@ pub(crate) async fn tidy(
         songs.push((old.to_vec(), new));
     }
 
+    if !ask.is_empty() {
+        ask.sort();
+        ask.dedup();
+        sqlx::query(
+            "INSERT INTO music_artist_names(name) SELECT unnest($1::text[])
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&ask)
+        .execute(&mut *conn)
+        .await?;
+    }
+
     let loose: Vec<String> = songs
         .iter()
         .flat_map(|(_, new)| new)
@@ -388,6 +481,8 @@ pub(crate) async fn tidy(
          WHERE role=ANY(ARRAY['performer','featured','composer','lyricist','conductor',
                'orchestra','ensemble','producer','engineer','mixer','remixer','arranger','other'])
            AND lower(btrim(name))=ANY($1) AND musicbrainz_key IS NOT NULL
+           AND NOT EXISTS (SELECT FROM music_artist_names n
+               WHERE n.mbid=musicbrainz_key AND n.name<>lower(btrim(music_contributors.name)))
          GROUP BY 1 HAVING count(DISTINCT musicbrainz_key)=1",
     )
     .bind(&loose)
@@ -477,9 +572,16 @@ pub(crate) async fn tidy(
 /// The changed credits go to a file first, one JSON row in each line.
 pub(crate) async fn run(pool: &PgPool, apply: bool) -> Result<()> {
     let songs: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT entity_id FROM music_contributors
+        "SELECT entity_id FROM music_contributors
          WHERE source='local' AND artist_id IS NULL AND musicbrainz_key IS NULL
-           AND ordinal<$1 ORDER BY 1",
+           AND ordinal<$1
+         UNION
+         -- A part that bears the ID of the joined name it is a part of.
+         SELECT c.entity_id FROM music_artist_names n
+         JOIN music_contributors c ON c.musicbrainz_key=n.mbid AND c.source='local'
+         WHERE lower(btrim(c.name))<>n.name
+           AND lower(btrim(c.name))=ANY(regexp_split_to_array(n.name,' & | x | vs\\.? |, '))
+         ORDER BY 1",
     )
     .bind(SPLIT_ARTISTS)
     .fetch_all(pool)
@@ -600,11 +702,47 @@ mod tests {
         let marshmello = identified.iter().position(|n| *n == "marshmello").unwrap();
         rows.push(("marshmello, halsey".into(), false, Some(id(marshmello))));
         rows.push(("marshmello, halsey".into(), true, None));
-        Known::new(rows)
+        // What MusicBrainz said about names that a sign joins.
+        let answers = [
+            ("super8 & tab", true),
+            ("giolì & assia", true),
+            ("above & beyond", true),
+            ("camo & krooked", true),
+            ("sam feldt & deepend", false),
+            ("malay & lorde", false),
+            ("york & dan & kyle", false),
+        ];
+        for name in [
+            "super8",
+            "tab",
+            "giolì",
+            "assia",
+            "above",
+            "beyond",
+            "camo",
+            "krooked",
+            "sam feldt",
+            "deepend",
+        ] {
+            rows.push((name.into(), false, Some(Uuid::new_v4())));
+        }
+        // A tag gave one of a duo the ID of the duo.
+        let duo = Uuid::from_u128(999);
+        rows.push(("super8".into(), false, Some(duo)));
+        Known::new(
+            rows,
+            answers.iter().enumerate().map(|(n, (name, artist))| {
+                let id = match *name {
+                    "super8 & tab" => duo,
+                    _ => Uuid::from_u128(2000 + n as u128),
+                };
+                (name.to_string(), artist.then_some(id))
+            }),
+        )
     }
 
     fn split(entry: &str) -> Option<Vec<String>> {
-        people(entry, &known())
+        people(entry, &known(), &mut Vec::new())
     }
 
     #[test]
@@ -664,6 +802,33 @@ mod tests {
             split("Don Schlitz, Kyle X Alex").unwrap(),
             ["Don Schlitz", "Kyle X Alex"]
         );
+    }
+
+    #[test]
+    fn a_duo_of_its_own_stays_whole_and_others_are_asked_about() {
+        for name in [
+            "Super8 & Tab",
+            "Giolì & Assia",
+            "Above & Beyond",
+            "Camo & Krooked",
+        ] {
+            let entry = format!("{name}, Don Schlitz");
+            assert_eq!(split(&entry).unwrap(), [name, "Don Schlitz"], "{entry}");
+        }
+        assert_eq!(
+            split("Sam Feldt & Deepend, Don Schlitz").unwrap(),
+            ["Sam Feldt", "Deepend", "Don Schlitz"]
+        );
+        let mut ask = Vec::new();
+        assert_eq!(
+            people(
+                "Don Schlitz, Nosferatu & Endymion & Arnej",
+                &known(),
+                &mut ask
+            ),
+            None
+        );
+        assert_eq!(ask, ["nosferatu & endymion & arnej"]);
     }
 
     #[test]

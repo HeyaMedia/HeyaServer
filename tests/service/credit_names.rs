@@ -10,6 +10,7 @@ use super::support::{Postgres, Service};
 
 const ANNA: &str = "3f2b9c64-5d1a-4f7e-9a21-8c0d6e5b4a10";
 const BEN: &str = "9d7e1a52-0c3b-4b86-a4f9-2e6c8b1d7f35";
+const DUO: &str = "c54d9d94-e94f-4d8d-850d-1c314bd4ee15";
 
 async fn song(folder: &Path, track: u8, composer: &str) {
     fs::create_dir_all(folder).unwrap();
@@ -102,4 +103,50 @@ async fn joined_names_are_split_by_the_scan_and_by_the_command() {
         .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
         .collect::<String>();
     assert!(kept.contains("Anna Alpha, Ben Beta, Anna Alpha"));
+
+    // A duo of its own stays whole, and its ID on one of the two is not taken.
+    sqlx::query(
+        "INSERT INTO music_artist_names(name,mbid,title,checked_at)
+         VALUES('anna alpha & ben beta',$1::uuid,'Anna Alpha & Ben Beta',now())",
+    )
+    .bind(DUO)
+    .execute(&db)
+    .await
+    .unwrap();
+    song(&folder, 4, "Anna Alpha & Ben Beta, Carl Gamma").await;
+    song(&folder, 5, "Anna Alpha").await;
+    service.json(&["library", "scan", "credits"]).await;
+    service
+        .json(&["library", "probe", "credits", "--limit", "10"])
+        .await;
+    assert_eq!(
+        composers(&db, "Song 4").await,
+        [("Anna Alpha & Ben Beta, Carl Gamma".to_owned(), None)]
+    );
+    sqlx::query(
+        "UPDATE music_contributors SET musicbrainz_key=$1::uuid
+         WHERE entity_id=(SELECT id FROM entities WHERE title='Song 5') AND role='composer'",
+    )
+    .bind(DUO)
+    .execute(&db)
+    .await
+    .unwrap();
+    service.cli(&["library", "credit-names", "--apply"]).await;
+    assert_eq!(
+        composers(&db, "Song 5").await,
+        [("Anna Alpha".to_owned(), Some(ANNA.to_owned()))]
+    );
+    // A rescan of the changed file runs the rule over that song again.
+    fs::remove_file(folder.join("05.flac")).unwrap();
+    song(&folder, 5, "Anna Alpha;Ben Beta").await;
+    service.json(&["library", "scan", "credits"]).await;
+    service
+        .json(&["library", "probe", "credits", "--limit", "10"])
+        .await;
+    let ids: Vec<Option<String>> = composers(&db, "Song 5")
+        .await
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    assert_eq!(ids, [Some(ANNA.to_owned()), Some(BEN.to_owned())]);
 }
