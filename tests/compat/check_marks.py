@@ -109,7 +109,7 @@ expect("ping", ask("/Sessions/Playing/Ping", method="POST", playSessionId="1")[0
 expect("old progress", ask(f"/Users/{me}/PlayingItems/{film}/Progress", method="POST", positionTicks=40 * second)[0], 204)
 expect("old position", marks(film, "PlaybackPositionTicks"), (40 * second,))
 expect("the end", ask("/Sessions/Playing/Stopped", {**at, "PositionTicks": length - second})[0], 204)
-expect("finished", marks(film, "Played"), (True,))
+expect("finished, and begins anew", marks(film, "Played", "PlaybackPositionTicks"), (True, 0))
 expect("nothing to continue", names("/UserItems/Resume"), [])
 expect("a play by this device", sql(BOX, "SELECT count(*),max(device_name) FROM play_events"), "1|Infuse, TV")
 expect("an episode", ask("/Sessions/Playing/Stopped", {"ItemId": episodes[0], "PositionTicks": 10**12})[0], 204)
