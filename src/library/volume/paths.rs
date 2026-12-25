@@ -1,7 +1,12 @@
 //! Registration and updates of mixed local and SMB paths.
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
+use futures_util::future::join_all;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgExecutor};
@@ -226,6 +231,315 @@ impl std::fmt::Display for Conflict {
 
 impl std::error::Error for Conflict {}
 
+/// The folder, one above it or one below it, is in another library.
+#[derive(Debug)]
+pub(crate) struct FolderInUse {
+    /// The other library.
+    pub(crate) library: String,
+}
+
+impl std::fmt::Display for FolderInUse {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "this folder is already in the library {:?}",
+            self.library
+        )
+    }
+}
+
+impl std::error::Error for FolderInUse {}
+
+/// Where a library reads files, as two libraries are compared. A folder of a
+/// share is one place and the local folder that also reaches it is another.
+#[derive(Clone, PartialEq)]
+enum Place {
+    Local(PathBuf),
+    /// Shares take names without regard to case. A host named in two ways, or
+    /// by name and by address, is not seen to be one.
+    Share {
+        server: (String, u16, String),
+        folders: Vec<String>,
+    },
+}
+
+impl Place {
+    fn share(host: &str, port: u16, share: &str, path: &str) -> Self {
+        Self::Share {
+            server: (host.to_lowercase(), port, share.to_lowercase()),
+            folders: path
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .map(str::to_lowercase)
+                .collect(),
+        }
+    }
+
+    fn named(path: &str) -> Self {
+        Self::Local(Path::new(path).components().collect())
+    }
+
+    /// A folder with its links followed. One that cannot be read now, such as a
+    /// share that is not mounted or does not answer, is taken as it is named.
+    async fn local(path: &str) -> Self {
+        let read = tokio::time::timeout(Duration::from_secs(2), tokio::fs::canonicalize(path));
+        match read.await {
+            Ok(Ok(resolved)) => Self::Local(resolved),
+            _ => Self::named(path),
+        }
+    }
+
+    /// Whether the two are one folder, or one of them lies in the other.
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(a), Self::Local(b)) => a.starts_with(b) || b.starts_with(a),
+            (
+                Self::Share { server, folders },
+                Self::Share {
+                    server: theirs,
+                    folders: other,
+                },
+            ) => server == theirs && (folders.starts_with(other) || other.starts_with(folders)),
+            _ => false,
+        }
+    }
+}
+
+/// The local folders of paths, read all at the same time, so that several that
+/// do not answer take as long as one.
+pub(crate) struct Folders(HashMap<String, Place>);
+
+impl Folders {
+    async fn read(wanted: BTreeSet<String>) -> Self {
+        let read = wanted.into_iter().map(|path| async move {
+            let place = Place::local(&path).await;
+            (path, place)
+        });
+        Self(join_all(read).await.into_iter().collect())
+    }
+
+    /// One that was not read is taken as named, so that no disk is waited for.
+    fn local(&self, path: &str) -> Place {
+        self.0
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| Place::named(path))
+    }
+}
+
+/// The local folders that a registered path reads.
+fn local_folders(path: &Registered) -> impl Iterator<Item = &str> {
+    let folder = (path.storage != "smb").then_some(path.path.as_str());
+    folder.into_iter().chain(path.local_path.as_deref())
+}
+
+/// The places of a registered path.
+fn places(path: &Registered, folders: &Folders) -> Vec<Place> {
+    let share = match (&path.host, path.port, &path.share) {
+        (Some(host), Some(port), Some(share)) if path.storage == "smb" => {
+            Some(Place::share(host, port, share, &path.path))
+        }
+        _ => None,
+    };
+    let local = local_folders(path).map(|path| folders.local(path));
+    share.into_iter().chain(local).collect()
+}
+
+/// The places that a path would have once saved over `previous`.
+fn places_after(path: &Prepared, previous: Option<&Registered>, folders: &Folders) -> Vec<Place> {
+    match path {
+        Prepared::Local { path } => vec![folders.local(path)],
+        Prepared::Smb {
+            location,
+            local_path,
+            ..
+        } => {
+            let mut places = vec![Place::share(
+                &location.host,
+                location.port,
+                &location.share,
+                &location.path,
+            )];
+            // As `save` does: none given keeps the saved one.
+            let local = local_path
+                .as_deref()
+                .or_else(|| previous?.local_path.as_deref());
+            if let Some(local) = local.filter(|local| !local.is_empty()) {
+                places.push(folders.local(local));
+            }
+            places
+        }
+    }
+}
+
+/// Reads the folders that the check of these new paths compares. It comes before
+/// the check's lock, which others wait for.
+pub(crate) async fn folders(conn: &mut PgConnection, new: &[Prepared]) -> Result<Folders> {
+    let mut wanted: BTreeSet<String> = new
+        .iter()
+        .filter_map(|path| match path {
+            Prepared::Local { path } => Some(path),
+            Prepared::Smb { local_path, .. } => local_path.as_ref(),
+        })
+        .filter(|path| !path.is_empty())
+        .cloned()
+        .collect();
+    for (_, _, path) in every_path(conn).await? {
+        wanted.extend(local_folders(&path).map(str::to_owned));
+    }
+    Ok(Folders::read(wanted).await)
+}
+
+/// The paths of every library that is not removed, with its ID and name.
+async fn every_path(conn: &mut PgConnection) -> Result<Vec<(Uuid, String, Registered)>> {
+    let libraries: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id,name FROM libraries WHERE removed_at IS NULL ORDER BY name,id")
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut every = Vec::new();
+    for (id, name) in libraries {
+        for path in list(&mut *conn, id).await? {
+            every.push((id, name.clone(), path));
+        }
+    }
+    Ok(every)
+}
+
+/// Refuses a path that brings a folder of another library into this one. What
+/// this path already reached stays allowed, so that libraries that share a
+/// folder from before can still be changed.
+async fn check_folder(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    path: &Prepared,
+    previous: Option<&Registered>,
+    folders: &Folders,
+) -> Result<()> {
+    // Two libraries added at once must see each other.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('library folders',0))")
+        .execute(&mut *conn)
+        .await?;
+    let before = previous.map_or_else(Vec::new, |previous| places(previous, folders));
+    let mut new = places_after(path, previous, folders);
+    new.retain(|place| !before.contains(place));
+    if new.is_empty() {
+        return Ok(());
+    }
+    for (id, name, other) in every_path(conn).await? {
+        if id == library_id {
+            continue;
+        }
+        let theirs = places(&other, folders);
+        if new.iter().any(|a| theirs.iter().any(|b| a.overlaps(b))) {
+            return Err(FolderInUse { library: name }.into());
+        }
+    }
+    Ok(())
+}
+
+/// For each library that shares a folder with others, their names.
+pub(crate) async fn shared(conn: &mut PgConnection) -> Result<HashMap<Uuid, Vec<String>>> {
+    let paths = every_path(conn).await?;
+    let local = paths.iter().flat_map(|(_, _, path)| local_folders(path));
+    let folders = Folders::read(local.map(str::to_owned).collect()).await;
+    let every: Vec<_> = paths
+        .into_iter()
+        .map(|(id, name, path)| (id, name, places(&path, &folders)))
+        .collect();
+    let mut shared = HashMap::<Uuid, BTreeSet<&str>>::new();
+    for (id, _, mine) in &every {
+        for (other, name, theirs) in &every {
+            if id != other && mine.iter().any(|a| theirs.iter().any(|b| a.overlaps(b))) {
+                shared.entry(*id).or_default().insert(name);
+            }
+        }
+    }
+    Ok(shared
+        .into_iter()
+        .map(|(id, names)| (id, names.into_iter().map(str::to_owned).collect()))
+        .collect())
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_folder_comes_into_one_library_only() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("folder_test").await;
+        crate::db::migrate(&pool).await?;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("music/live"))?;
+        std::fs::create_dir_all(root.path().join("other"))?;
+        let local = async |name: &str| {
+            Input::Local {
+                path: root.path().join(name),
+            }
+            .prepare()
+            .await
+        };
+        let mut conn = pool.acquire().await?;
+        let kind = library::Kind::Music;
+        let first = library::create(&mut conn, "first", kind, vec![local("music").await?]).await?;
+        let second =
+            library::create(&mut conn, "second", kind, vec![local("other").await?]).await?;
+
+        for name in ["music", "music/live", ""] {
+            let refused = add(&mut conn, second, local(name).await?)
+                .await
+                .unwrap_err();
+            let used = refused.downcast::<FolderInUse>().expect("folder in use");
+            assert_eq!(used.library, "first", "{name}");
+        }
+        assert!(shared(&mut conn).await?.is_empty());
+
+        // A folder that two libraries share from before stays as it is.
+        sqlx::query("INSERT INTO library_paths(library_id,path) SELECT $1,path FROM library_paths WHERE library_id=$2")
+            .bind(second)
+            .bind(first)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO libraries_config(library_id,library_path_id,key,value)
+             SELECT library_id,id,'share_type','file' FROM library_paths p
+             WHERE NOT EXISTS (SELECT FROM libraries_config c WHERE c.library_path_id=p.id)",
+        )
+        .execute(&mut *conn)
+        .await?;
+        let told = shared(&mut conn).await?;
+        assert_eq!(told[&first], ["second"]);
+        assert_eq!(told[&second], ["first"]);
+        let path = list(&mut *conn, first).await?[0].id;
+        replace(&mut conn, first, path, local("music").await?).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folders_overlap_in_themselves_and_below() {
+        let share = |path| Place::share("Nas", 445, "Storage", path);
+        assert!(share("Music").overlaps(&share("music/Live")));
+        assert!(share("").overlaps(&share("TV")));
+        assert!(!share("TV/Anime").overlaps(&share("TV/Foreign")));
+        assert!(!share("Music").overlaps(&share("Musicals")));
+        assert!(!share("TV").overlaps(&Place::share("nas", 445, "other", "TV")));
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("music/live")).unwrap();
+        std::fs::create_dir_all(root.path().join("other")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.path().join("music"), root.path().join("link")).unwrap();
+        let local = async |name: &str| Place::local(root.path().join(name).to_str().unwrap()).await;
+        let music = local("music").await;
+        assert!(music.overlaps(&local("music/live").await));
+        #[cfg(unix)]
+        assert!(music.overlaps(&local("link/live").await));
+        assert!(!music.overlaps(&local("other").await));
+        assert!(!music.overlaps(&share("music")));
+    }
+}
+
 impl Prepared {
     pub(crate) async fn check_new(&self) -> Result<(), smb::Error> {
         let Self::Smb {
@@ -279,6 +593,18 @@ pub(crate) async fn lock(conn: &mut PgConnection, library_id: Uuid) -> Result<()
 }
 
 pub(crate) async fn add(conn: &mut PgConnection, library_id: Uuid, path: Prepared) -> Result<Uuid> {
+    let folders = folders(conn, std::slice::from_ref(&path)).await?;
+    add_read(conn, library_id, path, &folders).await
+}
+
+/// [`add`] with folders that are read already. The check's lock is held from the
+/// first path that is added, so several are read together before it.
+pub(crate) async fn add_read(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    path: Prepared,
+    folders: &Folders,
+) -> Result<Uuid> {
     if list(&mut *conn, library_id)
         .await?
         .iter()
@@ -286,6 +612,7 @@ pub(crate) async fn add(conn: &mut PgConnection, library_id: Uuid, path: Prepare
     {
         return Err(Conflict::PathExists.into());
     }
+    check_folder(&mut *conn, library_id, &path, None, folders).await?;
     let id = sqlx::query_scalar(
         "INSERT INTO library_paths (library_id,path) VALUES ($1,$2) RETURNING id",
     )
@@ -308,6 +635,8 @@ pub(crate) async fn replace(
         .iter()
         .find(|saved| saved.id == id)
         .ok_or(sqlx::Error::RowNotFound)?;
+    let read = folders(conn, std::slice::from_ref(&path)).await?;
+    check_folder(&mut *conn, library_id, &path, Some(previous), &read).await?;
     if !path.same_location(previous) {
         check_empty(conn, library_id, id).await?;
         if paths

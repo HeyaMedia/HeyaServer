@@ -431,8 +431,9 @@ pub(crate) async fn create(
     .bind(id)
     .execute(&mut *conn)
     .await?;
+    let folders = volume::paths::folders(conn, &paths).await?;
     for path in paths {
-        volume::paths::add(conn, id, path).await?;
+        volume::paths::add_read(conn, id, path, &folders).await?;
     }
     crate::rights::grant_new_library(conn, id).await?;
     Ok(id)

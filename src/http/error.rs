@@ -9,6 +9,9 @@ use serde::Serialize;
 #[derive(Serialize, JsonSchema)]
 pub struct Problem {
     pub code: &'static str,
+    /// With `folder_in_use`: the library that has the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
 }
 
 pub struct ApiError(StatusCode, Problem);
@@ -23,7 +26,19 @@ impl ApiError {
     }
 
     pub fn new(status: StatusCode, code: &'static str) -> Self {
-        Self(status, Problem { code })
+        Self(
+            status,
+            Problem {
+                code,
+                library: None,
+            },
+        )
+    }
+
+    /// Names the library that a refusal is about.
+    pub(in crate::http) fn naming(mut self, library: String) -> Self {
+        self.1.library = Some(library);
+        self
     }
 
     pub fn unavailable(error: impl std::fmt::Display) -> Self {

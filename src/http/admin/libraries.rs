@@ -17,6 +17,7 @@ const PATH_CONFLICTS: &[&str] = &[
     "library_path_exists",
     "library_path_in_use",
     "library_last_path",
+    "folder_in_use",
 ];
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
@@ -39,7 +40,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .post_with(create, |op| {
                 let op = errors::<409>(
                     admin(op, "adminAddLibrary"),
-                    &["already_exists", "library_path_exists"],
+                    &["already_exists", "library_path_exists", "folder_in_use"],
                 );
                 errors::<502>(op, SMB_FAILURES)
                     .summary("Register a library with its initial paths")
@@ -190,6 +191,10 @@ fn path_operation<'a>(op: TransformOperation<'a>, name: &'static str) -> Transfo
 }
 
 fn mutation_error(error: anyhow::Error) -> ApiError {
+    let error = match error.downcast::<paths::FolderInUse>() {
+        Ok(used) => return conflict("folder_in_use").naming(used.library),
+        Err(error) => error,
+    };
     match error.downcast::<paths::Conflict>() {
         Ok(error) => conflict(error.code()),
         Err(error) => match error.downcast::<sqlx::Error>() {
@@ -224,6 +229,9 @@ struct Library {
     watch_status: WatchStatus,
     scanned_at: Option<crate::Timestamp>,
     last_scan: Option<Attempt>,
+    /// Other libraries that read a folder of this one too, from before a folder
+    /// could be in one library only. Empty for most.
+    shares_folders_with: Vec<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -291,6 +299,9 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
                AND r.task='library_scan' AND r.outcome='completed' ORDER BY r.started_at DESC,r.id LIMIT 1) scanned_at
          FROM libraries l WHERE l.removed_at IS NULL ORDER BY l.name",
     ).fetch_all(&pool).await?;
+    let mut shared = paths::shared(&mut *pool.acquire().await?)
+        .await
+        .map_err(mutation_error)?;
     let mut libraries = Vec::with_capacity(rows.len());
     for row in rows {
         let last_scan = last_scan(&pool, row.id).await?;
@@ -313,6 +324,7 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
             scanned_at: row.scanned_at,
             paths: paths::list(&pool, row.id).await.map_err(mutation_error)?,
             last_scan,
+            shares_folders_with: shared.remove(&row.id).unwrap_or_default(),
         });
     }
     Ok(Json(libraries))
