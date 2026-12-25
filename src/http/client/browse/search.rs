@@ -440,6 +440,13 @@ impl Query<'_> {
         Ok(Some(hits))
     }
 
+    /// Whether an artist is also found by the title of an album. Not for one
+    /// letter: nearly every artist has such an album, nobody looks for one that
+    /// way, and it reads every album title of the libraries.
+    fn through_albums(&self, group: &Group) -> bool {
+        group.layout == SearchLayout::Artists && !self.terms.one_letter()
+    }
+
     /// The rows of the group that hold the query and may be shown.
     fn filters(&self, sql: &mut QueryBuilder<Postgres>, group: &Group, starts: bool) {
         scope(sql, self.libraries, group.kinds, &self.request.copies);
@@ -447,7 +454,7 @@ impl Query<'_> {
         if starts {
             self.terms.starting(sql, group.kinds);
         }
-        if group.layout == SearchLayout::Artists {
+        if self.through_albums(group) {
             sql.push(" AND b.id IN (SELECT artist_id FROM matching_artists)");
         } else {
             self.match_terms(sql);
@@ -483,7 +490,7 @@ impl Query<'_> {
     fn hits(&self, sql: &mut QueryBuilder<Postgres>, group: &Group, famous: bool, starts: bool) {
         let artists = group.layout == SearchLayout::Artists;
         let merge_hits = !self.request.copies.hidden().is_empty();
-        if artists {
+        if self.through_albums(group) {
             // Look up artists and albums together, then rank each visible
             // artist once even if several of its albums matched the query.
             sql.push(

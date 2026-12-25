@@ -398,6 +398,21 @@ async fn a_full_page_of_starting_titles_counts_up_to_a_cap() {
     let (_, section, _) = songs(json!({"group":"songs","q":"avalanche"})).await;
     assert_eq!(section["total"], 61);
     assert_ne!(section["total_capped"], true);
+    // One letter finds artists by their own name, and not by an album's: the
+    // artist of the "Avalanche" albums is no hit, the one called A is first.
+    sqlx::raw_sql(
+        "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,search_terms,kind)
+          SELECT md5(n.name)::uuid,e.library_id,n.name,n.name,lower(n.name),n.name,lower(n.name),'artist'
+            FROM entities e CROSS JOIN (VALUES ('Zed A'),('A')) n(name) WHERE e.entity_key='music1';",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (_, section, titles) = songs(json!({"group":"music","q":"a"})).await;
+    assert_eq!(titles, ["A", "Zed A"]);
+    assert_eq!(section["total"], 2);
+    let (_, _, titles) = songs(json!({"group":"music","q":"av"})).await;
+    assert_eq!(titles, ["Dr. Peacock"]);
     // Too few starting titles: the page is filled the full way.
     let (_, section, titles) = songs(json!({"group":"songs","q":"zebra"})).await;
     assert_eq!(section["total"], 25);

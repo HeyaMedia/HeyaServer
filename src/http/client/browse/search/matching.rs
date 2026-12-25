@@ -125,6 +125,11 @@ impl Terms {
         }
     }
 
+    /// The query is a single letter or digit.
+    pub(super) fn one_letter(&self) -> bool {
+        matches!(self.words.as_slice(), [word] if !word.literal && word.chars() == 1)
+    }
+
     /// The query as [`Self::starting`] looks for it.
     fn start(&self) -> String {
         self.phrase.replace(' ', "")
