@@ -76,6 +76,7 @@ async fn session_expiry_revocation_and_ticket_scope() {
             BTreeSet::from([
                 "id",
                 "client_name",
+                "app",
                 "created_at",
                 "expires_at",
                 "current",
@@ -85,6 +86,8 @@ async fn session_expiry_revocation_and_ticket_scope() {
         let date = |key| chrono::DateTime::parse_from_rfc3339(text(&row[key])).unwrap();
         assert!(date("created_at") < date("expires_at"));
         assert_eq!(row["valid_tickets"], 0);
+        // Only the apps of other servers have a kind.
+        assert_eq!(row["app"], Value::Null);
     }
     let alice_id = current(&sessions);
     let device_id = current(&device.get(SESSIONS).await);

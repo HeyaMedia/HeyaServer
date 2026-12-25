@@ -16,6 +16,7 @@ Send the session token in the `Authorization: Bearer` header. The server selects
 | `client_name` | Device label or `null` |
 | `current` | Whether the session authenticated this request |
 | `created_at`, `expires_at` | UTC timestamps |
+| `app` | `jellyfin` or `subsonic` for a session of such an app, null for Heya's own clients |
 | `valid_tickets` | Count of unexpired file tickets attached to the session |
 
 `DELETE /v1/sessions/{id}` revokes an owned session and its file tickets. It returns HTTP 204. Revoking the current session signs out the calling device.

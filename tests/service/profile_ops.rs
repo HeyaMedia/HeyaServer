@@ -513,7 +513,7 @@ async fn visibility(
     assert!(!current.to_string().contains(&outside.to_string()));
     assert_eq!(
         current["sections"]["queue"]["entries"]["active"],
-        json!({"items":[track,movie,episode],"index":1,"count":3})
+        json!({"items":[track,movie,episode],"index":1,"count":3,"position_ms":0})
     );
     assert_eq!(
         current["sections"]["playlists"]["entries"][playlist]["count"],
@@ -640,7 +640,7 @@ async fn restore_order(service: &Service, alice: &Profile<'_>, device: &Profile<
     let restored = device.send_op("queue", &request, 200).await;
     assert_eq!(
         active(&restored),
-        &json!({"items":[current,movie,track,outside,other,chapter],"index":0,"count":6,"purpose":"album_playback"})
+        &json!({"items":[current,movie,track,outside,other,chapter],"index":0,"count":6,"purpose":"album_playback","position_ms":0})
     );
     assert_eq!(
         alice.feed(Some(&cursor), 200).await["sections"]["queue"],

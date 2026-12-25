@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::super::command_line::confirm_missing;
 use super::super::play_tracks::ffmpeg;
 use super::super::scanner::{completed, processed, processing};
 use super::super::support::eventually;
@@ -98,13 +99,14 @@ async fn delayed_removal(service: &Service, db: &PgPool, folder: &Path) {
         .await;
     let worker = service.start("worker").await;
     completed(db, &queued["job_id"]).await;
+    confirm_missing(service, "cinema", 1).await;
     let published: bool = sqlx::query_scalar("SELECT available FROM entities WHERE id=$1")
         .bind(first)
         .fetch_one(db)
         .await
         .unwrap();
-    // A verified removal changes availability when inventory commits, even
-    // while deferred file processing is paused.
+    // A confirmed removal changes availability at once, even while deferred
+    // file processing is paused.
     assert!(!published);
     let inventory = refreshed(&remote, &initial["cursor"]).await;
     assert!(!inventory.to_string().contains(&first.to_string()));
@@ -239,7 +241,7 @@ async fn chapters(service: &Service, db: &PgPool, ids: &Media) {
     assert_eq!(remote.entries("audio_bookmarks").await, bookmark);
     assert_eq!(
         remote.entries("queue").await["active"],
-        json!({"items":queue,"index":1})
+        json!({"items":queue,"index":1,"position_ms":0})
     );
     grant(service, "chapter-owner", "spoken", false).await;
     let revoked = refreshed(&remote, &restored["cursor"]).await;
@@ -387,7 +389,7 @@ async fn revoke_during_change(service: &Service, db: &PgPool, ids: &Media) {
     grant(service, USER, "video", true).await;
     assert_eq!(
         profile.entries("queue").await["active"],
-        json!({"items":items,"index":0})
+        json!({"items":items,"index":0,"position_ms":0})
     );
     server.stop().await;
 }

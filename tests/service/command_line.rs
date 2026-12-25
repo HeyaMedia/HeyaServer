@@ -122,3 +122,17 @@ async fn missing_files_are_confirmed_at_the_machine_only_as_shown() {
         "{queues}"
     );
 }
+
+/// A scan only holds the files that it did not find. Mark them missing, as an
+/// administrator does.
+pub(super) async fn confirm_missing(service: &Service, library: &str, count: u64) {
+    let held = service.json(&["library", "missing", "list", library]).await;
+    assert_eq!(held["total"], count, "{held}");
+    let count = count.to_string();
+    let as_of = held["as_of"].as_str().unwrap();
+    service
+        .cli(&[
+            "library", "missing", "confirm", library, &count, "--as-of", as_of,
+        ])
+        .await;
+}

@@ -170,7 +170,7 @@ async fn projects_paginated_links_at_the_published_revision() -> Result<()> {
     assert_eq!(details["studios"], json!(["Fixture Pictures"]));
     assert_eq!(
         details["related"],
-        json!([{"id":similar,"title":"Another film"}])
+        json!([{"id":similar,"title":"Another film","refs":["tmdb:movie:4242"]}])
     );
     assert_eq!(
         details["collection"],

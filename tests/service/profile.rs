@@ -201,7 +201,12 @@ impl Profile<'_> {
             self.change(section, revision, set.clone(), 200).await,
             json!({"revision":(revision.parse::<i64>().unwrap() + 1).to_string()})
         );
-        assert_eq!(self.entries(section).await, set);
+        // The server adds the place in the queue's song.
+        let mut expected = set;
+        if section == "queue" {
+            expected["active"]["position_ms"] = json!(0);
+        }
+        assert_eq!(self.entries(section).await, expected);
     }
     async fn progress(&self, item: Uuid, ms: i64, finished: bool) {
         self.api
@@ -563,7 +568,7 @@ async fn reading_and_music(
     );
     assert_eq!(
         device.entries("queue").await,
-        json!({"active":{"items":[song,episode,chapter],"index":0}})
+        json!({"active":{"items":[song,episode,chapter],"index":0,"position_ms":0}})
     );
     let history = device.read("history").await;
     assert_eq!(

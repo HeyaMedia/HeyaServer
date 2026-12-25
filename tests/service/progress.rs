@@ -19,8 +19,8 @@ async fn seed(db: &PgPool) -> Items {
           ('one','Season One','season','show'),
           ('two','Season Two','season','show')
         ) AS item(key,title,kind,parent) CROSS JOIN libraries l WHERE l.name='shows';
-        INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,available)
-          SELECT md5(n::text)::uuid,l.id,n::text,'Part '||n,'Part '||n,'Part '||n,'episode',
+        INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,duration_ms,parent_id,available)
+          SELECT md5(n::text)::uuid,l.id,n::text,'Part '||n,'Part '||n,'Part '||n,'episode',100000,
               md5(CASE WHEN n<=201 THEN 'one' ELSE 'two' END)::uuid,n<>203
           FROM generate_series(1,203) n CROSS JOIN libraries l WHERE l.name='shows';
         INSERT INTO tv_series(id) VALUES (md5('show')::uuid);

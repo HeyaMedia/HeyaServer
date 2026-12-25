@@ -761,7 +761,7 @@ async fn editions_play_their_own_files() {
     let pressing = |number: usize| folder.join(format!("{number:02} - Tone {number}.flac"));
     let remaster = |number: usize| folder.join(format!("{number:02} - Tone {number} (2).flac"));
     for number in 1..=3 {
-        tone(&remaster(number), number, REMASTER, "s16", 44_100, -7).await;
+        tone(&remaster(number), number, REMASTER, "s16", 44_100, -5).await;
         if number < 3 {
             tone(&pressing(number), number, FIRST_PRESSING, "s32", 96_000, -2).await;
         }
@@ -838,8 +838,8 @@ async fn editions_play_their_own_files() {
         finish(api, &played["playback"]).await;
     };
 
-    // Without a choice the preferred edition plays throughout, in the queue
-    // and in the album.
+    // Without a choice the best file of each track plays, in the queue and in
+    // the album. The preferred edition lacks it for the first two.
     queue_op(
         &api,
         "replace",
@@ -847,8 +847,12 @@ async fn editions_play_their_own_files() {
         200,
     )
     .await;
-    for (track, file) in [one, two, three].into_iter().zip(new) {
-        plays(&api, track, file, -7.0).await;
+    for (track, file, gain) in [
+        (one, old[0], -2.0),
+        (two, old[1], -2.0),
+        (three, new[2], -5.0),
+    ] {
+        plays(&api, track, file, gain).await;
         let played = start(&api, &parent.to_string(), json!({"member":track})).await;
         assert_eq!(id(&played["file_id"]), file);
         finish(&api, &played["playback"]).await;
@@ -881,7 +885,19 @@ async fn editions_play_their_own_files() {
         assert_eq!(refused["code"], "invalid_input");
     }
 
-    // A chosen edition plays its own files on both devices.
+    // A chosen edition wins over better files, on both devices.
+    queue_op(
+        &api,
+        "replace",
+        json!({"items":[one,two,three],"index":0,"purpose":"album_playback","files":new}),
+        200,
+    )
+    .await;
+    for device in [&api, &second] {
+        for (track, file) in [one, two, three].into_iter().zip(new) {
+            plays(device, track, file, -5.0).await;
+        }
+    }
     queue_op(
         &api,
         "replace",
@@ -895,7 +911,7 @@ async fn editions_play_their_own_files() {
         plays(device, one, old[0], -2.0).await;
         plays(device, two, old[1], -2.0).await;
         // The chosen edition lacks the third track.
-        plays(device, three, new[2], -7.0).await;
+        plays(device, three, new[2], -5.0).await;
     }
     let shown = api.get("/v1/profile/queue?format=operations").await;
     assert!(!shown.to_string().contains(&old[0].to_string()), "{shown}");
@@ -928,7 +944,7 @@ async fn editions_play_their_own_files() {
     )
     .await;
     assert_eq!(chosen(&db).await, BTreeMap::from([(one, old[0])]));
-    plays(&api, two, new[1], -7.0).await;
+    plays(&api, two, old[1], -2.0).await;
     let changed = queue_op(&api, "append", json!({"items":[two],"files":[old[1]]}), 200).await;
     assert_eq!(changed["unchanged"], false);
     assert_eq!(chosen(&db).await, both);
@@ -968,9 +984,10 @@ async fn editions_play_their_own_files() {
 
     // A file that is gone falls back, before and after the scan notices.
     fs::remove_file(pressing(1)).unwrap();
-    plays(&api, one, new[0], -7.0).await;
+    plays(&api, one, new[0], -5.0).await;
     service.cli(&["library", "scan", "music"]).await;
-    plays(&api, one, new[0], -7.0).await;
+    super::command_line::confirm_missing(&service, "music", 1).await;
+    plays(&api, one, new[0], -5.0).await;
     plays(&api, two, old[1], -2.0).await;
 
     // Missing-file cleanup removes the song file and keeps the track queued.
@@ -993,12 +1010,13 @@ async fn editions_play_their_own_files() {
         api.get("/v1/profile/queue?format=operations").await["entries"]["active"]["items"],
         json!([one, two, chapters[1]])
     );
-    plays(&api, one, new[0], -7.0).await;
+    plays(&api, one, new[0], -5.0).await;
     chapter().await;
 
     // A queued chapter still keeps its missing file.
     fs::remove_file(root.path().join("spoken/Separately Spoken/Chapter 02.m4a")).unwrap();
     service.cli(&["library", "scan", "spoken"]).await;
+    super::command_line::confirm_missing(&service, "spoken", 1).await;
     let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='spoken'")
         .fetch_one(&db)
         .await
