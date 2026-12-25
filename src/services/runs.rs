@@ -32,6 +32,7 @@ pub(crate) const MAX_LISTS: usize = 200;
 
 #[derive(Serialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "ImportRunState")]
 pub(crate) enum RunState {
     Running,
     Done,
@@ -41,6 +42,7 @@ pub(crate) enum RunState {
 
 #[derive(Serialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "ImportListState")]
 pub(crate) enum ListState {
     Waiting,
     Reading,
@@ -100,6 +102,7 @@ pub(crate) fn events() -> broadcast::Receiver<Event> {
 
 #[derive(Deserialize, JsonSchema, Clone)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "ImportWanted")]
 pub(crate) struct Wanted {
     pub(crate) remote_id: String,
     /// Where an import puts the list. A list that is linked needs none.

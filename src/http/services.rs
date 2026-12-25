@@ -58,6 +58,7 @@ fn database(error: sqlx::Error) -> ApiError {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceContent")]
 struct Content {
     kind: &'static str,
     /// `in` brings lists from the service here.
@@ -65,12 +66,14 @@ struct Content {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceServerChoice")]
 struct ServerChoice {
     id: Uuid,
     name: String,
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceCard")]
 struct Card {
     service: &'static str,
     name: &'static str,
@@ -85,6 +88,7 @@ struct Card {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceCards")]
 struct Cards {
     services: Vec<Card>,
 }
@@ -132,6 +136,7 @@ async fn disconnect(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "StartServiceSignIn")]
 struct StartSignIn {
     server_id: Uuid,
 }
@@ -163,6 +168,7 @@ async fn read_sign_in(
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceListLink")]
 struct RemoteLink {
     list_id: Uuid,
     list_name: String,
@@ -173,6 +179,7 @@ struct RemoteLink {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceList")]
 struct RemoteList {
     remote_id: String,
     name: String,
@@ -189,6 +196,7 @@ struct RemoteList {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceLists")]
 struct RemoteLists {
     lists: Vec<RemoteList>,
 }
@@ -255,6 +263,7 @@ async fn remote_lists(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "StartImportRun")]
 struct StartRun {
     preview: bool,
     /// An earlier preview, whose choices made by hand the import takes over.
@@ -306,6 +315,7 @@ async fn stop_run(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "ImportRowsQuery")]
 struct PageQuery {
     filter: Option<Filter>,
     #[serde(default)]
@@ -374,6 +384,7 @@ async fn choose_in_run(
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ListLinkState")]
 struct ListLinkState {
     /// Null when the list is not linked.
     link: Option<links::Status>,
@@ -425,6 +436,7 @@ async fn run_link(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "ListLinkDecision")]
 struct Decision {
     /// The token of the waiting state that was shown.
     token: Uuid,
@@ -496,6 +508,7 @@ async fn choose_in_link(
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceServers")]
 struct Servers {
     servers: Vec<connect::ServerInfo>,
 }
@@ -508,12 +521,14 @@ async fn admin_servers(_: Admin, State(pool): State<PgPool>) -> Result<Json<Serv
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "ServiceName")]
 enum ServiceName {
     Plex,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "AddServiceServer")]
 struct AddServer {
     #[expect(dead_code, reason = "Plex is the only service with its own servers")]
     service: ServiceName,
@@ -541,6 +556,7 @@ async fn admin_add_server(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "ChangeServiceServer")]
 struct ChangeServer {
     url: Option<String>,
     name: Option<String>,
@@ -584,12 +600,14 @@ async fn admin_remove_server(
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceFolderExample")]
 struct Example {
     remote: String,
     local: String,
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceFolder")]
 struct Folder {
     remote_root: String,
     library_path_id: Uuid,
@@ -602,6 +620,7 @@ struct Folder {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ServiceFolders")]
 struct Folders {
     roots: Vec<Folder>,
 }
@@ -659,6 +678,7 @@ async fn admin_folders(
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "HandServiceFolder")]
 struct HandFolder {
     remote_root: String,
     library_path_id: Uuid,
@@ -666,6 +686,7 @@ struct HandFolder {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "HandServiceFolders")]
 struct HandFolders {
     roots: Vec<HandFolder>,
 }

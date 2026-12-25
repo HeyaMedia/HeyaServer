@@ -296,6 +296,7 @@ pub(crate) async fn open(pool: &PgPool, account: Uuid) -> anyhow::Result<Opened>
 
 #[derive(Serialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "ServiceSignInState")]
 pub(crate) enum SignInState {
     Waiting,
     Done,

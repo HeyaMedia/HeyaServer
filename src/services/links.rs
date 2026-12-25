@@ -17,6 +17,7 @@ use super::{
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "ImportRowFilter")]
 pub(crate) enum Filter {
     Found,
     Unsure,
@@ -39,6 +40,7 @@ impl Filter {
 /// What a person chooses for one entry.
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(tag = "choice", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "ImportChoice")]
 pub(crate) enum Choice {
     Entity { entity_id: Uuid },
     LeftOut {},
@@ -432,6 +434,7 @@ pub(crate) async fn missing_rows(
 /// Where a run puts a list.
 #[derive(Deserialize, JsonSchema, Clone, Debug)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "ImportTarget")]
 pub(crate) enum Target {
     New { op_id: Uuid, name: Option<String> },
     ListId(Uuid),
