@@ -78,22 +78,13 @@ pub(super) async fn series(
     let dir = directory.rsplit('/').next().unwrap_or_default();
     // A year can be a literal part of the title, as in Blade Runner 2099.
     let title_year = comparable(dir) == comparable(name) && dir == format!("{local} {year}");
-    // A stylized single I in the middle of a word may be written as 1.
-    // Never collapse a numbered sequel or discard a year.
-    let stylized = clean(name);
-    let spelling = stylized.match_indices('1').count() == 1
-        && stylized.split_once('1').is_some_and(|(before, after)| {
-            before.ends_with(char::is_alphabetic)
-                && after.starts_with(char::is_alphabetic)
-                && format!("{before}i{after}") == key
-        });
-    let related = spelling
-        || stylized == key
+    let sidecar = clean(name);
+    let related = sidecar == key
         || name
             .split_once(':')
             .is_some_and(|(short, _)| clean(short) == key);
     if key.len() < 4
-        || clean(alias) != stylized
+        || clean(alias) != sidecar
         || (!title_year && (clean(dir) != key || !related || first.abs_diff(year) > 1))
     {
         return Ok(None);
