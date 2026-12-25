@@ -3,24 +3,11 @@
 
 use std::collections::BTreeSet;
 
-use heya_metadata_client::api::Hit;
+use heya_metadata_client::api::{Hit, versions::words as version_words};
 use unicode_normalization::UnicodeNormalization;
 
 // Words that change nothing about which edition a bracket names.
 const FILLER: [&str; 5] = ["a", "an", "by", "of", "the"];
-// A part after a dash is an edition note only with one of these.
-const EDITION: [&str; 10] = [
-    "cut",
-    "edit",
-    "instrumental",
-    "live",
-    "mix",
-    "remaster",
-    "remastered",
-    "remix",
-    "rmx",
-    "version",
-];
 const FEATURING: [&str; 3] = ["feat", "featuring", "ft"];
 
 /// Fold case, width, Latin accents and punctuation into single-spaced words.
@@ -80,7 +67,8 @@ fn parts(title: &str) -> (String, BTreeSet<String>) {
     }
     notes.push(note);
     if let Some((name, last)) = base.rsplit_once(" - ")
-        && fold(last).split(' ').any(|word| EDITION.contains(&word))
+        // A part after a dash is an edition note only with such a word.
+        && (!version_words(last).is_empty() || fold(last).split(' ').any(|word| word == "version"))
     {
         notes.push(last.to_owned());
         base = name.to_owned();

@@ -126,7 +126,10 @@ pub(crate) async fn gc_documents(conn: &mut PgConnection) -> Result<u64> {
     lock(&mut tx).await?;
     let cutoff = SystemTime::now();
     let referenced: HashSet<String> = sqlx::query_scalar(
-        "SELECT document_key FROM entity_metadata WHERE document_key IS NOT NULL",
+        // An undo puts a replaced match back, with its document.
+        "SELECT document_key FROM entity_metadata WHERE document_key IS NOT NULL
+         UNION SELECT document_key FROM metadata_undo
+         WHERE document_key IS NOT NULL AND undone_at IS NULL",
     )
     .fetch_all(&mut *tx)
     .await?

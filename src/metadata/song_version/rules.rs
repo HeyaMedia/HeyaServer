@@ -2,13 +2,11 @@
 //! A tag can carry the ID of another recording of the song, as some download
 //! tools write the first one that a search by title gave.
 
-use super::{fits, letters, parts};
+use super::{letters, parts};
+use heya_metadata_client::api::versions::{
+    Agreement, Rule, Word, agreement, same_cut, same_names, words,
+};
 use std::collections::BTreeSet;
-
-/// Words that tell one version of a song from another.
-const WORDS: [&str; 6] = ["live", "remix", "acoustic", "instrumental", "demo", "radio"];
-/// A record that names one of these, where the file does not, is no gain.
-const NOTED: [&str; 5] = ["clean", "explicit", "censored", "instrumental", "live"];
 
 /// What is known of a file and of the record it has.
 pub(super) struct File<'a> {
@@ -22,24 +20,26 @@ pub(super) struct File<'a> {
     pub concert: bool,
 }
 
-fn among<const N: usize>(text: &str, words: &[&'static str; N]) -> BTreeSet<&'static str> {
-    let text = text.to_lowercase();
-    let said: BTreeSet<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
-    words
-        .iter()
-        .copied()
-        .filter(|word| said.contains(word))
-        .collect()
-}
-
 /// The version words in the brackets and after the dash of a title.
-fn named(title: &str) -> BTreeSet<&'static str> {
+fn named(title: &str) -> BTreeSet<Word> {
     let stem = parts(title).0;
     title
         .trim()
         .get(stem.len()..)
-        .map(|rest| among(rest, &WORDS))
+        .map(words)
         .unwrap_or_default()
+}
+
+/// A record that says one of these, where the file does not, is no gain.
+fn noted(text: &str) -> BTreeSet<Word> {
+    let mut found = words(text);
+    found.retain(|word| {
+        matches!(
+            word,
+            Word::Clean | Word::Explicit | Word::Instrumental | Word::Live
+        )
+    });
+    found
 }
 
 /// The mixes that a title names, each as a whole.
@@ -53,23 +53,23 @@ fn mixes(title: &str) -> BTreeSet<String> {
 
 /// Whether the file and a record name different versions. Words of the album's
 /// title and of the file's title count as the file's.
-fn differ(file: &File, title: &str, note: &str) -> bool {
-    let album = among(file.album, &WORDS);
-    let ours = among(file.title, &WORDS);
+fn differ(file: &File, title: &str, note: &str) -> Agreement {
+    let album = words(file.album);
+    let mut ours = named(file.title);
     let mut theirs = named(title);
-    theirs.extend(among(note, &WORDS));
-    theirs
-        .iter()
-        .any(|w| !ours.contains(w) && !album.contains(w))
-        || named(file.title)
-            .iter()
-            .any(|w| !album.contains(w) && !theirs.contains(w))
+    theirs.extend(words(note));
+    ours.retain(|word| !album.contains(word));
+    theirs.retain(|word| !album.contains(word));
+    agreement(&ours, &theirs)
 }
 
 impl File<'_> {
     /// Whether the record that the file has names another version.
     pub(super) fn disagrees(&self) -> bool {
-        differ(self, self.record_title, self.record_note)
+        matches!(
+            differ(self, self.record_title, self.record_note),
+            Agreement::Other | Agreement::Unsure
+        )
     }
 
     /// Whether the record is of another version, so that its place on an album
@@ -77,12 +77,15 @@ impl File<'_> {
     /// title does not say so.
     pub(super) fn holds_other(&self) -> bool {
         let ours = named(self.title);
-        let known = among(&format!("{} {}", self.title, self.album), &WORDS);
+        let known = words(&format!("{} {}", self.title, self.album));
         let mut theirs = named(self.record_title);
-        theirs.extend(among(self.record_note, &WORDS));
+        theirs.extend(words(self.record_note));
         let (mine, held) = (mixes(self.title), mixes(self.record_title));
-        theirs.iter().any(|w| *w != "live" && !known.contains(w))
-            || ours.iter().any(|w| !theirs.contains(w))
+        let decides = |word: &Word| word.rule() != Rule::Prefer;
+        theirs
+            .iter()
+            .any(|w| decides(w) && *w != Word::Live && !known.contains(w))
+            || ours.iter().any(|w| decides(w) && !theirs.contains(w))
             || (!mine.is_empty() && !held.is_empty() && mine != held)
     }
 
@@ -90,9 +93,10 @@ impl File<'_> {
     /// has: the same title, version and mix, a length that fits and is at
     /// least three seconds and half nearer.
     pub(super) fn better(&self, title: &str, note: &str, length_ms: i64) -> bool {
-        if !fits(self.duration_ms, length_ms)
+        if !same_cut(self.duration_ms, length_ms)
             || letters(parts(title).0) != letters(parts(self.title).0)
-            || differ(self, title, note)
+            || differ(self, title, note) != Agreement::Same
+            || !same_names(self.title, &format!("{title} ({note})"), self.album)
         {
             return false;
         }
@@ -110,11 +114,11 @@ impl File<'_> {
         if old - new < 3_000 || new * 2 > old {
             return false;
         }
-        let theirs = among(&format!("{title} {note}"), &NOTED);
-        let ours = among(&format!("{} {}", self.title, self.album), &NOTED);
+        let theirs = noted(&format!("{title} {note}"));
+        let ours = noted(&format!("{} {}", self.title, self.album));
         // A concert album whose file has another length than the concert's
         // recording: the file is probably not what the album says.
-        theirs.is_subset(&ours) && !(self.concert && !theirs.contains("live"))
+        theirs.is_subset(&ours) && !(self.concert && !theirs.contains(&Word::Live))
     }
 }
 
@@ -162,8 +166,10 @@ mod tests {
         assert!(!club.better("Got to Get It (club mix)", "", 178_000));
         let extended = file("DLMD (extended mix)", "DLMD (extended mix)", "");
         assert!(!extended.better("DLMD", "", 178_000));
+        // A bare title does not say extended, so it is not taken for one.
         let edit = file("MMIX (Extended Mix)", "MMIX (radio edit)", "");
-        assert!(edit.better("MMIX", "", 178_000));
+        assert!(!edit.better("MMIX", "", 178_000));
+        assert!(edit.better("MMIX (extended mix)", "", 178_000));
     }
 
     #[test]

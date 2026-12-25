@@ -16,6 +16,7 @@
 //! Only songs that are queued for the job in `background_checks` are looked at.
 //! The queued state names the proposed recording, or is empty.
 
+pub(super) mod crossed;
 mod rules;
 mod takes;
 
@@ -28,7 +29,7 @@ use crate::rounds;
 use anyhow::Result;
 use heya_metadata_client::{
     Client, Read, Submission, Uuid,
-    api::{Detail, Link, LinkQuery},
+    api::{Detail, Link, LinkQuery, versions::same_cut},
 };
 use sqlx::PgPool;
 use std::{
@@ -181,11 +182,6 @@ struct Song {
     shifted: bool,
 }
 
-/// A length within three seconds or 2%, whichever is more.
-fn fits(ours: i64, theirs: i64) -> bool {
-    (ours - theirs).abs() <= (ours / 50).max(3_000)
-}
-
 impl Song {
     async fn read(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Self>> {
         // A song that a person placed, chose or took back keeps its match.
@@ -280,7 +276,7 @@ async fn settle(
     cache: &mut hierarchy::EditionCache,
 ) -> Result<Option<Uuid>> {
     let song = Song::read(pool, id).await?;
-    let Some(song) = song.filter(|s| !fits(s.duration_ms, s.record_ms)) else {
+    let Some(song) = song.filter(|s| !same_cut(s.duration_ms, s.record_ms)) else {
         return Ok(None);
     };
     let job = Job::find(pool, id).await?;
@@ -434,7 +430,7 @@ async fn better(pool: &PgPool, client: &Client, song: &Song, job: &Job) -> Resul
                 letters(parts(&link.title).0) == stem
                     && link
                         .duration_ms
-                        .is_some_and(|ms| fits(song.duration_ms, ms))
+                        .is_some_and(|ms| same_cut(song.duration_ms, ms))
             })
             .filter_map(|link| link.entity_id)
             .collect();
@@ -567,7 +563,7 @@ async fn other_version(
     let fitting = found
         .recordings
         .iter()
-        .filter(|r| r.length_ms.is_some_and(|ms| fits(song.duration_ms, ms)))
+        .filter(|r| r.length_ms.is_some_and(|ms| same_cut(song.duration_ms, ms)))
         .filter(|r| {
             let (theirs, _) = parts(&r.title);
             let named = letters(&format!(

@@ -7,6 +7,7 @@ mod orders;
 pub use books::*;
 pub use locales::{LOCALES, locale};
 pub mod model;
+pub mod versions;
 pub use lookup::*;
 pub use model::*;
 pub use orders::*;

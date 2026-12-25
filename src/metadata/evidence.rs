@@ -287,19 +287,54 @@ fn isrc(tag: &str) -> Option<String> {
     .then_some(code)
 }
 
+/// The names of MusicBrainz's special artist "Various Artists", one in each of
+/// its languages, and spellings that files have. Its other aliases also name
+/// series and stations, which must not mean every artist.
+const EVERYONE: [&str; 38] = [
+    "Various",
+    "VA",
+    "Various Artist",
+    "Various Artists",
+    "Verschiedene Interpreten",
+    "Artisti vari",
+    "مختلف الفنانين",
+    "розныя выканаўцы",
+    "Различни изпълнители",
+    "diversos artistes",
+    "Různí interpreti",
+    "Artistiaid Amrywiol",
+    "Diverse kunstnere",
+    "Diverse Interpreten",
+    "Διάφοροι Καλλιτέχνες",
+    "Pluraj artistoj",
+    "Varios artistas",
+    "Erinevad esitajad",
+    "Hainbat artista",
+    "هنرمندان مختلف",
+    "Eri esittäjiä",
+    "Multi‐interprètes",
+    "אמנים שונים",
+    "ヴァリアス・アーティスト",
+    "여러 아티스트",
+    "Įvairūs atlikėjai",
+    "Разни изведувачи",
+    "Diverse Artister",
+    "Diverse Artiesten",
+    "Różni wykonawcy",
+    "Vários artistas",
+    "Разные артисты",
+    "Blandade artister",
+    "รวมศิลปิน",
+    "Різні виконавці",
+    "Nhiều ca sĩ",
+    "群星",
+    "Various Artitsts",
+];
+
 /// Whether a folder or tag means a compilation of several artists.
 fn everyone(name: &str) -> bool {
-    matches!(
-        name_key(name).as_str(),
-        "various"
-            | "va"
-            | "variousartist"
-            | "variousartists"
-            | "variosartistas"
-            | "artistivari"
-            | "verschiedeneinterpreten"
-            | "diverseartister"
-    )
+    let name = name_key(name);
+    EVERYONE.iter().any(|one| name_key(one) == name)
 }
 
 pub(crate) fn name_key(title: &str) -> String {

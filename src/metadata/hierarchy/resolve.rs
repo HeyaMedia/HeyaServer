@@ -1,5 +1,5 @@
 use super::{Binding, Child, Parent};
-use heya_metadata_client::api::{Claims, Credit, Detail, Link, Record};
+use heya_metadata_client::api::{Claims, Credit, Detail, Link, Record, versions::only_fit};
 
 fn name(value: &str) -> String {
     value
@@ -255,7 +255,7 @@ fn track(child: &Child, link: &Link, artist: Option<&Record>) -> bool {
 /// Whether two lengths can belong to one song, once its title or code and its
 /// place on the album agree. Rips add silence, and sources measure differently.
 pub(in crate::metadata) fn near(a: i64, b: i64) -> bool {
-    a > 0 && b > 0 && a.abs_diff(b) <= (a.unsigned_abs() / 10).max(3_000)
+    only_fit(a, b)
 }
 
 fn track_slot(child: &Child, link: &Link, artist: Option<&Record>) -> bool {

@@ -1,7 +1,7 @@
 //! Whether one release holds an album as the files have it.
 
 use super::{hierarchy::near, storefront::unguested};
-use heya_metadata_client::api::EditionSong;
+use heya_metadata_client::api::{EditionSong, versions::same_cut};
 use std::collections::HashSet;
 
 /// Whether every file has its own song on this release, by title and by length.
@@ -22,7 +22,7 @@ pub(crate) fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]
                 .filter(|(at, song)| !used.contains(at) && name(&song.title) == title)
                 .filter_map(|(at, song)| Some((song.duration_ms?, at)))
                 .filter(|(theirs, _)| match ours.len() {
-                    1 => theirs.abs_diff(length) <= (length.unsigned_abs() * 3 / 100).max(3_000),
+                    1 => same_cut(length, *theirs),
                     _ => near(length, *theirs),
                 })
                 .min_by_key(|(theirs, _)| theirs.abs_diff(length))

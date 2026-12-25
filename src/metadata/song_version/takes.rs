@@ -4,36 +4,15 @@
 //! has too, or else the record has to say that it is a cut of the song.
 
 use super::{super::storefront::plain, parts, rules::File};
-use heya_metadata_client::api::RecordingVersion;
+use heya_metadata_client::api::{
+    RecordingVersion,
+    versions::{FAR_MS, Rule, SAME_CUT_MS, SAME_ENTRY_MS, words as version_words},
+};
 use std::collections::BTreeSet;
 
-/// How far the record is off before a tag can be wrong: both must hold.
-const FAR_MS: i64 = 10_000;
+/// The part of its length by which a record also has to be off before a tag
+/// can be wrong.
 const FAR_PART: i64 = 10;
-/// Lengths of one take.
-const NEAR_MS: i64 = 3_000;
-/// Two entries of one recording differ by no more than this.
-const TWICE_MS: i64 = 1_500;
-/// Words that make a bracket a version and not a subtitle.
-const VERSIONS: [&str; 17] = [
-    "remixed",
-    "remixes",
-    "rmx",
-    "edit",
-    "version",
-    "dub",
-    "vip",
-    "bootleg",
-    "rework",
-    "reconstruction",
-    "instrumental",
-    "acoustic",
-    "demo",
-    "flip",
-    "refix",
-    "extended",
-    "radio",
-];
 /// A recording that says one of these, where the file does not, is another one.
 const OTHERS: [&str; 15] = [
     "part of",
@@ -75,9 +54,12 @@ fn says(text: &str, phrase: &str) -> bool {
 
 /// Whether a text names a version, such as a remix.
 fn names_version(text: &str) -> bool {
-    words(text)
-        .split(' ')
-        .any(|word| word.ends_with("mix") || VERSIONS.contains(&word))
+    version_words(text)
+        .iter()
+        .any(|word| word.rule() != Rule::Prefer)
+        || words(text)
+            .split(' ')
+            .any(|word| word.ends_with("mix") || word == "version")
 }
 
 fn versions(title: &str) -> BTreeSet<String> {
@@ -102,7 +84,7 @@ pub(super) fn joined(mut found: Vec<&RecordingVersion>) -> Vec<Vec<&RecordingVer
                 && last
                     .length_ms
                     .zip(one.length_ms)
-                    .is_some_and(|(a, b)| b - a <= TWICE_MS)
+                    .is_some_and(|(a, b)| b.abs_diff(a) <= SAME_ENTRY_MS)
         };
         match takes.last_mut() {
             Some(take) if take.last().is_some_and(same) => take.push(one),
@@ -172,7 +154,7 @@ pub(super) fn take<'a>(
     let off = (file.duration_ms - file.record_ms).abs();
     let ours = words(&format!("{} {}", file.title, file.album));
     let record = words(&format!("{} {}", file.record_title, file.record_note));
-    if off < FAR_MS
+    if off.unsigned_abs() < FAR_MS
         || off * FAR_PART < file.record_ms
         || file.concert
         || says(&ours, "live")
@@ -205,7 +187,7 @@ pub(super) fn take<'a>(
                 has.insert(plain(note));
             }
             one.length_ms
-                .is_some_and(|ms| (ms - file.duration_ms).abs() <= NEAR_MS)
+                .is_some_and(|ms| ms.abs_diff(file.duration_ms) <= SAME_CUT_MS)
                 && plain(parts(&one.title).0) == plain(stem)
                 && has == wanted
                 && OTHERS

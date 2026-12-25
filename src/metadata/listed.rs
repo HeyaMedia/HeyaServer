@@ -19,6 +19,7 @@
 //! The same pass runs [`tagged`] over the songs matched by a tagged ID.
 
 pub(super) mod tagged;
+mod translated;
 
 use super::{
     PROVIDER_ORDINAL, evidence, hierarchy, snapshots, storefront,
@@ -26,6 +27,10 @@ use super::{
 };
 use anyhow::Result;
 use futures_util::StreamExt;
+use heya_metadata_client::api::versions::{
+    Agreement, LISTED_MS, Rule, SAME_CUT_MS, Word, agreement as compared, only_edit_differs,
+    only_fit, same_cut, same_names, spelled, words,
+};
 use heya_metadata_client::{
     Client, Error, Read, Uuid,
     api::{Claims, Detail, Hit, Link},
@@ -41,11 +46,6 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 pub(super) const CHOICE: &str = "recording_choice";
 /// The detail that says why the album's list did not settle a song.
 const REASON: &str = "album_list_reason";
-/// Lengths this close are the same cut.
-const SLACK_MS: i64 = 2_000;
-/// The part of a song's length by which the only fitting entry may differ,
-/// when none is closer.
-const LEEWAY: i64 = 10;
 /// Songs of an edition that say which album it is, when all are there.
 const WHOLE: usize = 5;
 const PAUSE: Duration = Duration::from_secs(60);
@@ -56,27 +56,6 @@ const LONGEST: Duration = Duration::from_secs(3_600);
 const BUDGET: Duration = Duration::from_secs(10);
 /// Albums compared side by side.
 const ALBUMS: usize = 16;
-/// Words that name another version of a song.
-const VERSIONS: [&str; 17] = [
-    "acapella",
-    "acappella",
-    "acoustic",
-    "bootleg",
-    "club",
-    "demo",
-    "dub",
-    "edit",
-    "extended",
-    "instrumental",
-    "karaoke",
-    "live",
-    "mix",
-    "radio",
-    "remaster",
-    "remix",
-    "vip",
-];
-
 fn plain(text: &str) -> String {
     text.nfkd()
         .filter(|c| !is_combining_mark(*c))
@@ -157,16 +136,16 @@ fn base(title: &str) -> String {
     }
 }
 
-fn versions(title: &str) -> BTreeSet<&'static str> {
-    let text = unfeatured(title)
-        .replace("original mix", " ")
-        .replace("a cappella", "acappella")
-        .replace("remastered", "remaster");
-    let words: BTreeSet<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
-    VERSIONS
-        .into_iter()
-        .filter(|version| words.contains(version))
-        .collect()
+fn versions(title: &str) -> BTreeSet<Word> {
+    let mut found = words(&unfeatured(title));
+    // Accent folding takes the voicing marks of kana along.
+    if title
+        .chars()
+        .any(|c| ('\u{30a1}'..='\u{30fa}').contains(&c))
+    {
+        found.extend(words(title));
+    }
+    found
 }
 
 #[derive(sqlx::FromRow)]
@@ -181,6 +160,24 @@ struct Song {
 }
 
 impl Song {
+    /// The songs of one album with one statement, placed files left out.
+    async fn of_album(pool: &PgPool, album: Uuid) -> sqlx::Result<Vec<Self>> {
+        sqlx::query_as(
+            "SELECT t.id,t.parent_id AS album,t.title,al.title AS album_title,
+                    t.duration_ms::bigint AS duration_ms,
+                    tr.disc_number AS disc,tr.track_number AS number
+             FROM entities t JOIN music_tracks tr ON tr.id=t.id
+             JOIN entities al ON al.id=t.parent_id
+             WHERE t.parent_id=$1 AND t.available AND NOT EXISTS (SELECT FROM entity_files x
+                 JOIN library_files_details d ON d.file_id=x.file_id AND d.key='assigned'
+                 WHERE x.entity_id=t.id)
+             ORDER BY t.id",
+        )
+        .bind(album)
+        .fetch_all(pool)
+        .await
+    }
+
     async fn read(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Self>> {
         // A file that an administrator placed keeps its own decision.
         sqlx::query_as(
@@ -202,14 +199,26 @@ impl Song {
         self.duration_ms
             .zip(link.duration_ms)
             .is_some_and(|(a, b)| {
-                let slack = if near { SLACK_MS } else { a / LEEWAY };
-                a > 0 && b > 0 && (a - b).abs() <= slack
+                // Far off, both titles have to say the same about the version.
+                same_cut(a, b)
+                    || !near
+                        && only_fit(a, b)
+                        && spelled(&unfeatured(&self.title)) == spelled(&unfeatured(&link.title))
             })
+    }
+
+    /// Whether a title names no one and nothing that ours lacks, or ours it.
+    fn names_agree(&self, title: &str) -> bool {
+        same_names(
+            &unfeatured(&self.title),
+            &unfeatured(title),
+            &plain(&self.album_title),
+        )
     }
 
     /// The version words of a title. One that the album's own title holds
     /// tells no versions apart.
-    fn versions(&self, title: &str) -> BTreeSet<&'static str> {
+    fn versions(&self, title: &str) -> BTreeSet<Word> {
         let album = versions(&self.album_title);
         let mut words = versions(title);
         words.retain(|word| !album.contains(word));
@@ -254,13 +263,13 @@ pub(super) fn agreement(songs: &[(String, i64)], list: &[Link]) -> (usize, usize
         .collect();
     let close = found
         .iter()
-        .filter(|(length, lengths)| lengths.iter().any(|l| (l - length).abs() <= SLACK_MS))
+        .filter(|(length, lengths)| lengths.iter().any(|l| same_cut(*l, *length)))
         .count();
     (close, found.len(), -tracks)
 }
 
 /// The recordings of a track list.
-fn recordings(links: &[Link]) -> impl Iterator<Item = (Uuid, &Link)> {
+pub(super) fn recordings(links: &[Link]) -> impl Iterator<Item = (Uuid, &Link)> {
     links.iter().filter_map(|link| {
         let recording = matches!(link.relation.as_str(), "track" | "store_track")
             && link.target.as_ref()?.kind == "recording";
@@ -330,7 +339,7 @@ fn titled_within(song: &Song, links: &[Link], near: bool) -> Option<Uuid> {
                 && key(&link.title).0 == wanted
                 && length
                     .zip(link.duration_ms)
-                    .is_some_and(|(a, b)| (a - b).abs() <= SLACK_MS)
+                    .is_some_and(|(a, b)| same_cut(a, b))
         };
         // "(Original Mix)" is the bare title only when no other version of
         // the song has this length.
@@ -354,6 +363,8 @@ enum Offer {
     Unlisted,
     /// The list holds no other candidate.
     Only(Uuid),
+    /// One entry, whose record has to say the version that the list leaves out.
+    Noted(Uuid),
     Several(Vec<Uuid>),
 }
 
@@ -384,13 +395,55 @@ fn offered_within(song: &Song, candidates: &[Hit], links: &[Link], near: bool) -
     };
     let mut on = BTreeSet::new();
     let mut fitting = BTreeSet::new();
+    let mut short = BTreeSet::new();
+    let mut unsaid = BTreeSet::new();
+    let ours = song.versions(&song.title);
     for (id, link) in recordings(links) {
         if candidates.iter().any(|hit| is(hit, id, link)) {
             on.insert(id);
-            if song.fits(link, near) && song.versions(&link.title) == song.versions(&song.title) {
-                fitting.insert(id);
+            let theirs = song.versions(&link.title);
+            let agreed = if song.names_agree(&link.title) {
+                compared(&ours, &theirs)
+            } else {
+                Agreement::Other
+            };
+            if agreed != Agreement::Same
+                && theirs.is_subset(&ours)
+                && song.names_agree(&link.title)
+                && song.fits(link, true)
+            {
+                unsaid.insert(id);
+            }
+            match agreed {
+                Agreement::Same if song.fits(link, near) => {
+                    fitting.insert(id);
+                }
+                Agreement::IfAlone if song.fits(link, true) => {
+                    short.insert(id);
+                }
+                _ => {}
             }
         }
+    }
+    // A title that leaves out "radio" or "edit" is that cut when the list
+    // holds no other version of the song at this length.
+    if fitting.is_empty()
+        && short.len() == 1
+        && recordings(links).all(|(id, link)| {
+            short.contains(&id) || !song.fits(link, true) || base(&link.title) != base(&song.title)
+        })
+    {
+        fitting = short;
+    }
+    // "Akustik" in the file's title can stand in the record's note alone.
+    if fitting.is_empty()
+        && unsaid.len() == 1
+        && recordings(links).all(|(id, link)| {
+            unsaid.contains(&id) || !song.fits(link, true) || base(&link.title) != base(&song.title)
+        })
+        && let Some(id) = unsaid.pop_first()
+    {
+        return Offer::Noted(id);
     }
     match (on.len(), fitting.len()) {
         (0, _) => Offer::Unlisted,
@@ -514,7 +567,8 @@ fn chosen(
         [_, _, ..] => {
             let same = left.windows(2).all(|pair| {
                 advised(&pair[0].note) == advised(&pair[1].note)
-                    && versions(&pair[0].note) == versions(&pair[1].note)
+                    && compared(&versions(&pair[0].note), &versions(&pair[1].note))
+                        == Agreement::Same
             });
             let apart = editions.iter().all(|list| {
                 let held: BTreeSet<Uuid> = recordings(list)
@@ -638,7 +692,7 @@ async fn taken(pool: &PgPool, song: &Song, id: Uuid) -> sqlx::Result<bool> {
     .bind(song.number)
     .bind(&song.title)
     .bind(song.duration_ms)
-    .bind(SLACK_MS)
+    .bind(SAME_CUT_MS as i64)
     .fetch_one(pool)
     .await
 }
@@ -736,9 +790,7 @@ async fn alone(
                     .artist
                     .as_deref()
                     .is_some_and(|credit| evidence::leads(artist, credit))
-                && hit
-                    .duration_ms
-                    .is_some_and(|theirs| (ours - theirs).abs() <= SLACK_MS)
+                && hit.duration_ms.is_some_and(|theirs| same_cut(ours, theirs))
         })
         .filter_map(|hit| hit.id)
         .collect();
@@ -748,6 +800,40 @@ async fn alone(
 }
 
 const UNREAD: &str = "unread";
+
+/// The batches of the choices by place and by the other list rules, so that
+/// each can be taken back by itself.
+const OWN_PLACE: Uuid = Uuid::from_u128(0x01a2_b000_0000_7000_8000_0000_5afe_0004);
+const BY_LIST: Uuid = Uuid::from_u128(0x01a2_b000_0000_7000_8000_0000_5afe_0005);
+
+/// The entry at the song's own disc and place, when its plain title is ours, its
+/// length is within `LISTED_MS` and neither side names a version or a person
+/// that the other lacks. "Radio" and "edit" may be left out. Every edition that
+/// has such an entry must have the same one.
+fn own_place(song: &Song, editions: &[Vec<Link>]) -> Option<Uuid> {
+    let number = song.number?;
+    let ours = song.duration_ms.filter(|ms| *ms > 0)?;
+    let found: BTreeSet<Uuid> = editions
+        .iter()
+        .flat_map(|list| recordings(list))
+        .filter(|(_, link)| {
+            link.relation == "track"
+                && link.medium.unwrap_or(1) == song.disc.unwrap_or(1)
+                && link.position == Some(number)
+                && base(&link.title) == base(&song.title)
+                && link
+                    .duration_ms
+                    .is_some_and(|ms| ours.abs_diff(ms) <= LISTED_MS)
+                && only_edit_differs(&song.versions(&song.title), &song.versions(&link.title))
+                && song.names_agree(&link.title)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let [id] = found.into_iter().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    Some(id)
+}
 
 /// Compare one song, and bind it. Returns why it stays as it is, if it does.
 async fn settle(
@@ -847,9 +933,16 @@ async fn settle(
         }
         offer => (offer, false),
     };
+    let (offer, placed) = match offer {
+        Offer::Nothing | Offer::Unlisted => match own_place(&song, editions) {
+            Some(id) => (Offer::Only(id), true),
+            None => (Offer::Nothing, false),
+        },
+        offer => (offer, false),
+    };
     let ids = match &offer {
         Offer::Nothing | Offer::Unlisted => return Ok("not on the list at this length"),
-        Offer::Only(id) => std::slice::from_ref(id),
+        Offer::Only(id) | Offer::Noted(id) => std::slice::from_ref(id),
         Offer::Several(ids) => ids.as_slice(),
     };
     if !elsewhere && !borne_out(pool, song.album, links, editions).await? {
@@ -861,13 +954,24 @@ async fn settle(
         let Some(read) = version(client, id, language).await else {
             return Ok(UNREAD);
         };
-        // A version note that the file does not share, such as "clean", is
-        // read by the advisory rule; "live" or "instrumental" rules it out.
-        // The only entry on the album's own list is ours, whatever its note.
-        if (ids.len() == 1 && !elsewhere)
-            || song
-                .versions(&read.note)
-                .is_subset(&song.versions(&song.title))
+        // A note that the file does not share, such as "clean", is read by
+        // the advisory rule; "live" or "instrumental" rules it out. The only
+        // entry on the album's own list is ours, whatever its note.
+        let ours = song.versions(&song.title);
+        let said = song.versions(&read.note);
+        if placed {
+            // The record's note can name a version that the list leaves out.
+            if only_edit_differs(&ours, &said) || said.is_subset(&ours) {
+                found.push(read);
+            }
+        } else if matches!(offer, Offer::Noted(_)) {
+            if compared(&ours, &said) == Agreement::Same {
+                found.push(read);
+            }
+        } else if (ids.len() == 1 && !elsewhere)
+            || said.difference(&ours).all(|word| {
+                word.rule() == Rule::Prefer || word.rule() == Rule::Cut && ids.len() == 1
+            })
         {
             found.push(read);
         }
@@ -875,7 +979,9 @@ async fn settle(
     let choice = match offer {
         Offer::Several(_) => chosen(&found, advisory(pool, &song).await?, editions),
         _ => {
-            let rule = if elsewhere {
+            let rule = if placed {
+                "own_place"
+            } else if elsewhere {
                 "only_candidate"
             } else {
                 "album_track"
@@ -901,6 +1007,16 @@ async fn settle(
     }
     // The list chose the record, so a store ID of another release is no claim.
     wanted.ids.clear();
+    let batch = if rule == "own_place" {
+        OWN_PLACE
+    } else {
+        BY_LIST
+    };
+    let mut tx = pool.begin().await?;
+    crate::http::remember_undo(&mut tx, batch, None, song.id, id)
+        .await
+        .map_err(|_| anyhow::anyhow!("could not keep the old match"))?;
+    tx.commit().await?;
     snapshots::initial(pool, client, &job, id, &wanted, cache).await?;
     mark(pool, song.id, id, rule).await?;
     tracing::info!(song=%song.title, recording=%id, rule, "settled a song under its album");
@@ -1069,7 +1185,17 @@ async fn pass(pool: &PgPool, client: &Client, state: &mut Pass) -> Result<bool> 
 pub(super) async fn run(pool: &PgPool, client: &Client) {
     let mut state = Pass::default();
     loop {
-        let pause = match pass(pool, client, &mut state).await {
+        let found: Result<bool> = async {
+            let done = pass(pool, client, &mut state).await?;
+            let until = Instant::now() + BUDGET;
+            let cache = &state.cache;
+            let titled = translated::pass(pool, client, &mut cache.fork(), until).await?;
+            let moved =
+                super::song_version::crossed::pass(pool, client, &mut cache.fork(), until).await?;
+            Ok(done && titled && moved)
+        }
+        .await;
+        let pause = match found {
             Ok(true) => PAUSE,
             Ok(false) => SOON,
             Err(error) => {

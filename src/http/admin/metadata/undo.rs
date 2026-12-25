@@ -42,7 +42,7 @@ pub(super) async fn batch(pool: &PgPool, actor: &Admin, asked: Option<Uuid>) -> 
 /// hangs below it, the artist of an album and the albums of an artist. Rows
 /// that are matched already stay as they are, so only the item itself and
 /// unmatched ones are kept.
-pub(super) async fn remember(
+pub(crate) async fn remember(
     conn: &mut PgConnection,
     batch: Uuid,
     account: Option<Uuid>,

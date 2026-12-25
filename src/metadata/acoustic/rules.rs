@@ -1,41 +1,16 @@
 //! Decide whether a fingerprint candidate is the local song. A wrong match is
 //! worse than no match, so every doubt keeps the track unmatched.
 use crate::metadata::parts::same_title;
-use heya_metadata_client::api::{FingerprintRecording, Hit};
+use heya_metadata_client::api::{
+    FingerprintRecording, Hit,
+    versions::{Rule, SAME_CUT_MS, words as version_words},
+};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
 const MIN_SCORE: f64 = 0.9;
-const MAX_DELTA_MS: u64 = 3_000;
+const MAX_DELTA_MS: u64 = SAME_CUT_MS;
 
-/// Words that name another version of a song.
-const VERSIONS: &[&str] = &[
-    "remix",
-    "remixed",
-    "mix",
-    "live",
-    "instrumental",
-    "acoustic",
-    "edit",
-    "extended",
-    "sped",
-    "slowed",
-    "nightcore",
-    "karaoke",
-    "cover",
-    "version",
-    "demo",
-    "acapella",
-    "cappella",
-    "unplugged",
-    "dub",
-    "vip",
-    "reprise",
-    "orchestral",
-    "remaster",
-    "remastered",
-    "reverb",
-];
 /// Version words that also count at the bare end of a title.
 const SUFFIXES: &[&str] = &["remix", "mix", "edit"];
 const AUDIO: &[&str] = &[
@@ -104,7 +79,11 @@ fn credit_word(word: &str) -> bool {
 }
 
 fn version_word(word: &str) -> bool {
-    VERSIONS.contains(&word)
+    // "Sped" and "cappella" are halves of words that stand apart.
+    matches!(word, "sped" | "cappella")
+        || version_words(word)
+            .iter()
+            .any(|word| word.rule() != Rule::Prefer)
 }
 
 /// The base of a title and its bracketed parts.
@@ -191,7 +170,12 @@ fn versions(value: &str, anywhere: bool, dashes: bool) -> BTreeSet<String> {
         {
             part.truncate(at);
         }
-        if part.iter().any(|w| version_word(w) || year(w)) {
+        // "Original Mix" says nothing, and a remaster or a clean cut is the
+        // same recording.
+        let said = version_words(&part.join(" "));
+        let silent = !said.is_empty() && said.iter().all(|w| w.rule() == Rule::Prefer)
+            || said.is_empty() && part.iter().any(|w| w == "original");
+        if !silent && part.iter().any(|w| version_word(w) || year(w)) {
             found.extend(
                 part.iter()
                     .filter(|w| version_word(w))

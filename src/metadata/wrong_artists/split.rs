@@ -117,15 +117,21 @@ fn joined(name: &str, joins: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// A name of five letters has 27 other artists one letter apart, and one of
+/// ten has fewer than one.
+const ALONE: usize = 10;
+/// Shorter than [`ALONE`], a letter counts only with a second proof.
+const PROVEN: usize = 5;
+
 /// At most one letter apart, as "Travellers" and "Travelers", or two letters
-/// that changed places.
-fn near(a: &str, b: &str) -> bool {
+/// that changed places, in names of at least `least` letters.
+fn near(a: &str, b: &str, least: usize) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
     if long == short {
         return true;
     }
-    if short.len() < 5 || long.len() - short.len() > 1 {
+    if short.len() < least || long.len() - short.len() > 1 {
         return false;
     }
     let at = long.iter().zip(&short).take_while(|(a, b)| a == b).count();
@@ -176,7 +182,7 @@ impl Profile {
                 continue;
             }
             compared = true;
-            if near(&ours.concat(), &theirs.concat()) {
+            if near(&ours.concat(), &theirs.concat(), ALONE) {
                 return true;
             }
         }
@@ -197,7 +203,7 @@ impl Profile {
             compared = true;
             if within(&ours, &theirs)
                 || within(&theirs, &ours)
-                || near(&ours.concat(), &theirs.concat())
+                || near(&ours.concat(), &theirs.concat(), PROVEN)
             {
                 return true;
             }

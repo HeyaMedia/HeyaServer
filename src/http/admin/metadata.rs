@@ -25,6 +25,7 @@ pub(crate) use grouping::sort_reviews;
 use heya_metadata_client::api::{Hit, StoppedProvider};
 pub(super) use settles::settles;
 pub(crate) use sure::accept_sure;
+pub(crate) use undo::remember as remember_undo;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()

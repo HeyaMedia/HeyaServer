@@ -1,7 +1,10 @@
 //! Recover exact music store links that are present only on the audio files.
 use heya_metadata_client::{
     Client, Read,
-    api::{Claims, Detail, Discovery, Hit, Link, LinkQuery, Record, Search},
+    api::{
+        Claims, Detail, Discovery, Hit, Link, LinkQuery, Record, Search,
+        versions::{SAME_CUT_MS, listed_length},
+    },
 };
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
@@ -234,7 +237,7 @@ pub(super) async fn refusal(
     let slack = if title_matches && same_code == Some(true) {
         10_000
     } else {
-        2_500
+        SAME_CUT_MS
     };
     if !wanted
         .hints
@@ -396,7 +399,8 @@ async fn editions_hold(
 ) -> anyhow::Result<Held> {
     let near = match how {
         Compare::Exact => super::hierarchy::near,
-        _ => same_length,
+        // Stricter than for an album that its name or ID settles.
+        _ => on_list,
     };
     let editions: Vec<Uuid> = match record.detail {
         Detail::Release(_) => vec![record.id],
@@ -485,8 +489,8 @@ pub(super) enum ByTracks {
 }
 
 // Stricter than for an album that its name or ID settles.
-fn same_length(ours: i64, theirs: i64) -> bool {
-    ours > 0 && theirs > 0 && ours.abs_diff(theirs) <= 5_000
+fn on_list(ours: i64, theirs: i64) -> bool {
+    listed_length(ours, theirs)
 }
 
 /// The one album of our artist, under a reading of our title, that holds our
@@ -671,7 +675,7 @@ pub(super) async fn song_without_notes(
         if let Detail::Recording(track) = &record.detail
             && track
                 .duration_ms
-                .is_some_and(|theirs| theirs > 0 && length.abs_diff(theirs) <= 3_000)
+                .is_some_and(|theirs| theirs > 0 && length.abs_diff(theirs) <= SAME_CUT_MS)
         {
             fitting.push(song);
         }
@@ -700,8 +704,9 @@ pub(super) async fn none_listed(
     .fetch_all(pool)
     .await?;
     // A short title inside a longer one is the same song with another note.
-    let same =
-        |a: &str, b: &str| a == b || a.len() >= 4 && b.contains(a) || b.len() >= 4 && a.contains(b);
+    // A shorter title is inside too many others to mean the same song.
+    let inside = |a: &str, b: &str| a.chars().count() >= 6 && b.contains(a);
+    let same = |a: &str, b: &str| a == b || inside(a, b) || inside(b, a);
     // Another mix of a song is still a song of this record, see `base`.
     // Titles in two scripts, as "veronica" and "ベロニカ", cannot be compared.
     let foreign = |name: &str| {

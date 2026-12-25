@@ -17,7 +17,10 @@ use anyhow::Result;
 use futures_util::{StreamExt, stream};
 use heya_metadata_client::{
     Client, Uuid,
-    api::{Detail, Edition, EditionsAnswer, EditionsAsk, EditionsSearchState, ReleaseEdition},
+    api::{
+        Detail, Edition, EditionsAnswer, EditionsAsk, EditionsSearchState, ReleaseEdition,
+        versions::listed_length,
+    },
 };
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
 use std::{
@@ -111,11 +114,6 @@ fn unversioned(title: &str) -> Option<String> {
     Some(unguested(&title[..end])).filter(|stem| !stem.is_empty())
 }
 
-/// A song fits at its length within three seconds or 2%, whichever is more.
-fn fits(ours: i64, theirs: i64) -> bool {
-    (ours - theirs).abs() <= (ours / 50).max(3_000)
-}
-
 /// Pair our songs with those of an edition, each used once, the closest first.
 fn score(ours: &[Song], edition: &ReleaseEdition) -> Score {
     let mut pairs = Vec::new();
@@ -127,7 +125,7 @@ fn score(ours: &[Song], edition: &ReleaseEdition) -> Score {
             let Some(other) = theirs.duration_ms else {
                 continue;
             };
-            if fits(length, other) && same_title(&song.title, &theirs.title) {
+            if listed_length(length, other) && same_title(&song.title, &theirs.title) {
                 let placed = song.position == i32::try_from(theirs.position).ok()
                     && song.disc.unwrap_or(1) == i32::try_from(theirs.disc).unwrap_or(1);
                 pairs.push((!placed, (length - other).abs(), i, j));

@@ -20,7 +20,7 @@ use anyhow::Result;
 use futures_util::future::join_all;
 use heya_metadata_client::{
     Client, Uuid,
-    api::{Detail, Edition, Link, Record},
+    api::{Detail, Edition, Link, Record, versions::SAME_CUT_MS},
 };
 use sqlx::PgPool;
 use std::{
@@ -36,7 +36,7 @@ const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// A file agrees with its own recording almost to the second. An unrelated
 /// title that is further off than this is of another song.
-const EXACT: i64 = 3_000;
+const EXACT: i64 = SAME_CUT_MS as i64;
 
 /// Whether a title is in Latin letters. A translated or romanised title keeps
 /// the usual leeway in length.
