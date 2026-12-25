@@ -169,7 +169,7 @@ async fn store(pool: &PgPool, actor: &Admin, maker: Maker, key: Option<&Secret>)
 }
 
 async fn set_key(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(which): Path<Which>,
     Json(data): Json<Key>,
@@ -183,7 +183,7 @@ async fn set_key(
 }
 
 async fn remove_key(
-    actor: Admin,
+    AccountAdmin(actor): AccountAdmin,
     State(pool): State<PgPool>,
     Path(which): Path<Which>,
 ) -> Result<StatusCode> {
