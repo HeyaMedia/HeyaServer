@@ -64,9 +64,9 @@ impl Session {
         &self,
         pool: &PgPool,
         song: Uuid,
-    ) -> Result<Vec<(Option<i64>, String)>, ApiError> {
+    ) -> Result<Vec<Verse>, ApiError> {
         match super::lyrics::lines(pool, self.user, song).await {
-            Ok((_, lines)) => Ok(lines.into_iter().map(|l| (l.at_ms, l.text)).collect()),
+            Ok((_, lines)) => Ok(lines.into_iter().map(Verse::from).collect()),
             Err(error)
                 if matches!(
                     error.status(),
@@ -136,4 +136,53 @@ pub(in crate::http) async fn next_episodes(
     )
     .await?;
     Ok((ids, totals.values().sum()))
+}
+
+/// A line of lyrics as other apps read it.
+pub(in crate::http) struct Verse {
+    pub(in crate::http) at_ms: Option<i64>,
+    pub(in crate::http) text: String,
+    pub(in crate::http) cues: Vec<Cue>,
+}
+
+/// When a part of a line is sung.
+pub(in crate::http) struct Cue {
+    pub(in crate::http) start_ms: i64,
+    pub(in crate::http) end_ms: Option<i64>,
+    /// Where the part is in the text, in units of UTF-16.
+    pub(in crate::http) from: usize,
+    pub(in crate::http) to: usize,
+}
+
+impl From<super::lyrics::LyricLine> for Verse {
+    fn from(line: super::lyrics::LyricLine) -> Self {
+        let size = |text: &str| text.encode_utf16().count();
+        // The line begins without the spaces of its first word.
+        let cut = line
+            .words
+            .first()
+            .map_or(0, |word| size(&word.text) - size(word.text.trim_start()));
+        let whole = size(&line.text);
+        let mut at = 0;
+        let cues = line
+            .words
+            .iter()
+            .map(|word| {
+                let from = at;
+                at += size(&word.text);
+                let place = |at: usize| at.saturating_sub(cut).min(whole);
+                Cue {
+                    start_ms: word.at_ms,
+                    end_ms: word.end_ms,
+                    from: place(from),
+                    to: place(at),
+                }
+            })
+            .collect();
+        Self {
+            at_ms: line.at_ms,
+            text: line.text,
+            cues,
+        }
+    }
 }

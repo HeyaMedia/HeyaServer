@@ -28,6 +28,10 @@ pub(crate) use artwork::{
 mod display;
 pub(in crate::http) use display::audio_label;
 mod lyrics;
+pub(in crate::http) use lyrics::{
+    SERVICES as LYRICS_SERVICES, SETTING as LYRICS_SETTING, WORDS_FIRST as LYRICS_WORDS_FIRST,
+    service_names as lyrics_services, words_first as lyrics_words_first,
+};
 mod music_artist;
 mod music_detail;
 mod music_files;
@@ -208,6 +212,12 @@ pub fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/items/{id}/lyrics",get_with(lyrics::read,|op|protected(op).id("trackLyrics").tag("Playback")
             .summary("Read lyrics for a granted track: its own, else found online")
             .response::<200,Json<Vec<lyrics::LyricLine>>>().response::<409,Json<Problem>>().response::<422,Json<Problem>>()))
+        .api_route("/v1/items/{id}/lyrics/sheet",get_with(lyrics::sheet,|op|protected(op).id("songLyrics").tag("Playback")
+            .summary("Read the lyrics of a granted track with word times, thanks and what else there is")
+            .response::<200,Json<lyrics::Sheet>>().response::<409,Json<Problem>>().response::<503,Json<Problem>>()))
+        .api_route("/v1/items/{id}/lyrics/choice",put_with(lyrics::choose,|op|protected(op).id("chooseSongLyrics").tag("Playback")
+            .summary("Choose, hide or shift the lyrics of a track for this account")
+            .response::<200,Json<lyrics::Sheet>>().response::<400,Json<Problem>>().response::<503,Json<Problem>>()))
         .api_route("/v1/items/{id}/waveform",get_with(waveform::read,|op|protected(op).id("trackWaveform").tag("Playback")
             .summary("Read the loudness shape of a granted track; 202 while the server reads it")
             .response::<200,Json<waveform::Waveform>>().response::<202,Json<waveform::Waveform>>().response::<404,Json<Problem>>()))

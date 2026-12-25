@@ -179,10 +179,10 @@ pub(super) async fn lyrics(pool: &PgPool, caller: &Caller, params: &Params) -> A
     let lines = caller.heya().lyrics(pool, id).await?;
     let mut found = Vec::new();
     if !lines.is_empty() {
-        let synced = lines.iter().all(|(at, _)| at.is_some());
-        let lines = lines.into_iter().map(|(at, text)| {
-            let at = at.filter(|_| synced);
-            Node::new().maybe("start", at).text("value", text)
+        let synced = lines.iter().all(|line| line.at_ms.is_some());
+        let lines = lines.into_iter().map(|line| {
+            let at = line.at_ms.filter(|_| synced);
+            Node::new().maybe("start", at).text("value", line.text)
         });
         // Heya does not know the language.
         let lyrics = Node::new().set("lang", "und").set("synced", synced);

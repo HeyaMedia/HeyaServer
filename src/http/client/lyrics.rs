@@ -3,6 +3,9 @@
 //! changed or not text gives way to the next one; storage that does not answer
 //! does not.
 mod online;
+mod sheet;
+mod sources;
+mod timed;
 
 use super::*;
 use crate::{
@@ -12,6 +15,10 @@ use crate::{
         volume::{self, Purpose, Volume},
     },
 };
+pub(in crate::http) use online::{SETTING, WORDS_FIRST, service_names, words_first};
+pub(super) use sheet::{Sheet, choose, read as sheet};
+pub(in crate::http) use sources::NAMES as SERVICES;
+
 use axum::response::IntoResponse;
 use tokio::io::AsyncReadExt;
 
@@ -52,26 +59,52 @@ pub(super) async fn available(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<U
         ") OR EXISTS (SELECT ",
         stored!(),
         // A song that can still be looked up counts, so that its lyrics can be opened.
-        ") OR EXISTS (SELECT FROM entities_details o WHERE o.entity_id=i.id
-                AND o.key='lyrics_lrclib_result' AND o.value IN ('found2','instrumental'))
+        ") OR EXISTS (SELECT FROM song_lyrics o WHERE o.entity_id=i.id AND o.timing<>'missing')
            OR (EXISTS (SELECT FROM libraries_config c WHERE c.library_id=i.library_id
                 AND c.library_path_id IS NULL AND c.key='metadata_lookups' AND c.value='true')
-              AND NOT EXISTS (SELECT FROM entities_details o WHERE o.entity_id=i.id
-                AND o.key='lyrics_lrclib_result' AND o.value LIKE 'missing2:%'
-                AND split_part(o.value,':',2)::bigint>extract(epoch FROM now())-$3)))",
+              AND (SELECT count(*) FROM song_lyrics o WHERE o.entity_id=i.id
+                AND o.timing='missing' AND o.due_at>now())<cardinality($3::text[])))",
     ))
     .bind(ids)
     .bind(MAX_BYTES as i64)
-    .bind(online::MISS_SECONDS)
+    .bind(online::names(&online::services(pool).await?))
     .fetch_all(pool)
     .await
 }
 
-#[derive(Serialize, JsonSchema, Debug, PartialEq)]
+#[derive(Serialize, JsonSchema, Debug, Default, PartialEq)]
 pub(super) struct LyricLine {
     /// Milliseconds from the beginning of the track. Null for plain text.
     pub(super) at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) end_ms: Option<i64>,
     pub(super) text: String,
+    /// Words, or parts of them, when each has a time. Together they are the
+    /// text of the line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) words: Vec<LyricWord>,
+    /// Which one sings this line, from 1. Absent when only one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) singer: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) background: Option<Background>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, PartialEq)]
+pub(super) struct LyricWord {
+    pub(super) at_ms: i64,
+    /// Absent when it lasts to the next word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) end_ms: Option<i64>,
+    /// With the space behind it, if there is one.
+    pub(super) text: String,
+}
+
+/// Voices behind a line.
+#[derive(Serialize, JsonSchema, Debug, PartialEq)]
+pub(super) struct Background {
+    pub(super) text: String,
+    pub(super) words: Vec<LyricWord>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -92,11 +125,32 @@ pub(super) async fn read(
 }
 
 /// The lines of a song that this account may open, and where they came from.
+/// Thanks that a service asks for are the last line, because who reads this has
+/// no other place for them.
 pub(super) async fn lines(
     pool: &PgPool,
     account: Uuid,
     id: Uuid,
 ) -> Result<(&'static str, Vec<LyricLine>), ApiError> {
+    let sheet = sheet::find(pool, account, id, false).await?;
+    Ok(match sheet.timing {
+        sources::Timing::Instrumental => (
+            sheet.origin,
+            vec![LyricLine {
+                text: "Instrumental".into(),
+                ..LyricLine::default()
+            }],
+        ),
+        _ => (sheet.origin, sheet::with_thanks(sheet.lines, &sheet.credit)),
+    })
+}
+
+/// The lyrics that belong to the song itself, and where they are.
+async fn own(
+    pool: &PgPool,
+    account: Uuid,
+    id: Uuid,
+) -> Result<Option<(&'static str, Vec<LyricLine>)>, ApiError> {
     let sources = sqlx::query_as::<_, Source>(concat!(
         "SELECT source.* FROM entities i
          JOIN libraries lib ON lib.id=i.library_id AND lib.removed_at IS NULL
@@ -126,7 +180,7 @@ pub(super) async fn lines(
     .await?;
     for source in sources {
         if let Some(found) = from_file(pool, &source).await? {
-            return Ok(found);
+            return Ok(Some(found));
         }
     }
     let invalid = || ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_lyrics");
@@ -145,8 +199,7 @@ pub(super) async fn lines(
     .fetch_optional(pool)
     .await?;
     let Some(raw) = raw else {
-        let lines = online::read(pool, account, id).await?;
-        return Ok(("lrclib", lines));
+        return Ok(None);
     };
     let value = Key::lookup(Scope::Entity, "lyrics")
         .and_then(|key| key.parse(&raw))
@@ -154,8 +207,23 @@ pub(super) async fn lines(
     return value
         .public_text()
         .and_then(parse)
-        .map(|lines| ("catalog", lines))
+        .map(|lines| Some(("catalog", lines)))
         .ok_or_else(invalid);
+}
+
+/// Whether the song has lyrics of its own, by what the last scan saw.
+async fn has_own(pool: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT",
+        matched!(),
+        ") OR EXISTS (SELECT",
+        stored!(),
+        ") FROM entities i WHERE i.id=$1",
+    ))
+    .bind(id)
+    .bind(MAX_BYTES as i64)
+    .fetch_one(pool)
+    .await
 }
 
 /// The lines of one file, or `None` when it has none to give: it is gone,
@@ -268,14 +336,22 @@ fn parse(data: &str) -> Option<Vec<LyricLine>> {
         } else {
             timed = true;
         }
-        for at_ms in stamps {
+        for (number, at_ms) in stamps.into_iter().enumerate() {
             if lines.len() == MAX_LINES {
                 return None;
             }
             remaining = remaining.checked_sub(line.len())?;
+            // The times of words fit the first time of a line only.
+            let (text, mut words) =
+                timed::marked(line, at_ms).unwrap_or_else(|| (line.to_owned(), Vec::new()));
+            if number > 0 {
+                words.clear();
+            }
             lines.push(LyricLine {
                 at_ms,
-                text: line.to_string(),
+                text,
+                words,
+                ..LyricLine::default()
             });
         }
     }
@@ -283,6 +359,10 @@ fn parse(data: &str) -> Option<Vec<LyricLine>> {
         lines.retain(|line| line.at_ms.is_some());
         for line in &mut lines {
             line.at_ms = line.at_ms.map(|t| (t - offset).max(0));
+            for word in &mut line.words {
+                word.at_ms = (word.at_ms - offset).max(0);
+                word.end_ms = word.end_ms.map(|t| (t - offset).max(0));
+            }
         }
         lines.sort_by_key(|line| line.at_ms);
     }
@@ -321,5 +401,13 @@ mod tests {
         assert!(parse(&format!("{}{}", "[00:01]".repeat(900), "a".repeat(1000))).is_none());
         assert!(parse(&"Line\n".repeat(MAX_LINES + 1)).is_none());
         assert_eq!(timestamp("01:89.0"), None);
+        let timed =
+            parse("[offset:+200]\n[00:01.00][00:09.00]<00:01.00>Two <00:01.50>words").unwrap();
+        assert_eq!(
+            (timed[0].text.as_str(), timed[0].words.len()),
+            ("Two words", 2)
+        );
+        assert_eq!((timed[0].at_ms, timed[0].words[1].at_ms), (Some(800), 1300));
+        assert!(timed[1].text == "Two words" && timed[1].words.is_empty());
     }
 }

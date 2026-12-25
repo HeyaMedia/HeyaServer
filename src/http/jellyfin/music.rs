@@ -289,10 +289,23 @@ pub(super) async fn lyrics(
     if lines.is_empty() {
         return Err(Refusal::Missing);
     }
-    let synced = lines.iter().all(|(at, _)| at.is_some());
+    let synced = lines.iter().all(|line| line.at_ms.is_some());
     let lines: Vec<Value> = lines
         .into_iter()
-        .map(|(at, text)| json!({"Text": text, "Start": at.filter(|_| synced).map(ticks)}))
+        .map(|line| {
+            let mut said = json!({"Text": line.text});
+            if let Some(at) = line.at_ms.filter(|_| synced) {
+                said["Start"] = ticks(at).into();
+            }
+            if synced && !line.cues.is_empty() {
+                let cues = line.cues.iter().map(|cue| {
+                    json!({"Position": cue.from, "EndPosition": cue.to,
+                        "Start": ticks(cue.start_ms), "End": cue.end_ms.map(ticks)})
+                });
+                said["Cues"] = cues.collect();
+            }
+            said
+        })
         .collect();
     json(&json!({"Metadata": {"IsSynced": synced}, "Lyrics": lines}))
 }

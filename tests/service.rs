@@ -37,6 +37,8 @@ mod item_files;
 mod library;
 #[path = "service/listen.rs"]
 mod listen;
+#[path = "service/lyrics.rs"]
+mod lyrics;
 #[path = "service/markers.rs"]
 mod markers;
 #[path = "service/match_undo.rs"]

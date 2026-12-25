@@ -92,21 +92,36 @@ After a file change, HTTP 409 indicates that the library needs another scan.
 
 ### Lyrics from online
 
-A track without a sidecar, embedded or catalog lyrics can get lyrics from LRCLIB.
-The library's metadata lookup setting must be on. The server asks only when a client requests the lyrics.
-The [metadata service](../../metadata/docs/api.md#song-lyrics) matches the artist, title, album and length from the file's tags.
-The server saves the text on the track. It never writes to a library folder. Local lyrics always win.
+Heya can ask [Unison](https://unison.betterlyrics.org) and [LRCLIB](https://lrclib.net) for lyrics.
+It asks only when somebody opens the lyrics of a song, and only when the library's metadata lookup setting is on.
+A service learns the artist, title, album, length and ISRC of the song. It learns nothing about the server or the listener.
+The server keeps the answer in its database. It never writes to a library folder.
 
-The `lyrics-source` response header is `sidecar`, `embedded`, `catalog` or `lrclib`.
+What shows first:
+
+1. What the account chose for this song
+2. Online lyrics with a time for each word, if the song's own lyrics have none
+3. The song's own lyrics: the file beside it, then the ones inside it
+4. The online lyrics with the best timing
+
+An administrator chooses the services, their order and whether rule 2 applies at `/v1/admin/lyrics`.
+
+Read the lyrics at `GET /v1/items/{id}/lyrics/sheet`. Add `?others=true` to ask the services even if the song has its own lyrics.
+Change the choice at `PUT /v1/items/{id}/lyrics/choice` with `show`, `hide`, `shift_ms` or `reset`.
+Show the `credit` with its links below the last line. The licence of Unison requires it.
+Show the text as plain text, never as markup.
+
+`GET /v1/items/{id}/lyrics` gives only the lines. Its last line holds the credit, if a service asks for one.
+Its `lyrics-source` header is `sidecar`, `embedded`, `catalog`, `unison`, `lrclib` or `none`.
 
 | Answer | Meaning |
 | --- | --- |
-| Lines | Lyrics. An instrumental is one line, `Instrumental`, without a time. |
-| `[]` | No record matches. The server asks again after seven days, or sooner after a change to the matching rules. |
-| 503 `lyrics_pending` | The lookup is still running. Request the lyrics again. |
-| 503 `lyrics_unavailable` | The metadata service or the provider did not answer. |
+| `missing` or `[]` | No service has the song. The server asks again after 14 days, or when the tags or the length change. |
+| `pending` is `true` | The server still asks. Better lyrics can be there after two seconds. |
+| 503 `lyrics_pending` | The same, and the song has nothing to show yet. |
+| 503 `lyrics_unavailable` | A service did not answer, and nothing else is there. |
 
-One request waits at most four seconds for the lookup.
+Lyrics that were found are checked again after 30 days.
 `has_lyrics` is also `true` for a track that the server can still look up.
 
 `artwork` maps each role of an item, such as `poster` or `backdrop`, to a sized address on your Heya server.

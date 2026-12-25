@@ -2,8 +2,8 @@
 //! analysis and online markers. Settings apply to this process at once and to
 //! others within a few seconds.
 use super::*;
-use crate::http::discovery;
 use crate::http::prepared::{self, LimitSource, Removed};
+use crate::http::{client, discovery};
 use crate::{
     accelerator::{self, Device, Engine},
     jobs::{media, settings},
@@ -24,6 +24,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             .put_with(set_markers, |op| {
                 admin(op, "adminSetMarkers")
                     .summary("Turn online lookups of intro and credits times on or off")
+                    .response::<204, ()>()
+            }),
+        )
+        .api_route(
+            "/v1/admin/lyrics",
+            get_with(lyrics, |op| {
+                admin(op, "adminLyrics")
+                    .summary("Read which services are asked for lyrics")
+                    .response::<200, Json<Lyrics>>()
+            })
+            .put_with(set_lyrics, |op| {
+                admin(op, "adminSetLyrics")
+                    .summary("Choose the services for lyrics and what comes first")
                     .response::<204, ()>()
             }),
         )
@@ -217,6 +230,60 @@ async fn set_markers(
         &actor,
         "markers.configured",
         &[(online::SETTING, Some(data.online_markers.to_string()))],
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Lyrics {
+    /// The services to ask, the preferred one first: `unison` and `lrclib`.
+    /// Those that are left out are not asked, and what they gave stays hidden.
+    /// A service learns the artist, title, album, length and ISRC of a song.
+    sources: Vec<String>,
+    /// Lyrics with a time for each word come before a song's own ones that
+    /// have none. Then the services are also asked for songs with own lyrics.
+    words_first: bool,
+}
+
+async fn lyrics(_: Admin, State(pool): State<PgPool>) -> Result<Json<Lyrics>> {
+    let sources = client::lyrics_services(&pool).await?;
+    Ok(Json(Lyrics {
+        sources: sources.into_iter().map(str::to_owned).collect(),
+        words_first: client::lyrics_words_first(&pool).await?,
+    }))
+}
+
+async fn set_lyrics(
+    actor: Admin,
+    State(pool): State<PgPool>,
+    Json(data): Json<Lyrics>,
+) -> Result<StatusCode> {
+    let known = |name: &String| client::LYRICS_SERVICES.contains(&name.as_str());
+    let twice = data
+        .sources
+        .iter()
+        .enumerate()
+        .any(|(at, name)| data.sources[..at].contains(name));
+    if twice || !data.sources.iter().all(known) {
+        return Err(invalid());
+    }
+    let sources = match data.sources.as_slice() {
+        [] => "none".to_owned(),
+        sources => sources.join(","),
+    };
+    save(
+        &pool,
+        &actor,
+        "lyrics.configured",
+        &[
+            (client::LYRICS_SETTING, Some(sources)),
+            (
+                client::LYRICS_WORDS_FIRST,
+                Some(data.words_first.to_string()),
+            ),
+        ],
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

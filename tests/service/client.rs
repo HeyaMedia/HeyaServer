@@ -486,6 +486,11 @@ async fn lyrics_sidecars_embedded_tags_and_privacy() {
     .unwrap();
     fs::write(album.join("02 - Other.lrc"), "Wrong song").unwrap();
     add(&service, "lyrics", "music", root.path()).await;
+    // Only what lies beside or inside the files counts here.
+    sqlx::query("UPDATE libraries_config SET value='false' WHERE key='metadata_lookups'")
+        .execute(&db)
+        .await
+        .unwrap();
     scan(&service, "lyrics").await;
     let song = || {
         sqlx::query_scalar::<_,Uuid>("SELECT i.id FROM entities i JOIN libraries l ON l.id=i.library_id WHERE l.name='lyrics' AND i.kind='track' AND i.available").fetch_one(&db)
@@ -504,7 +509,8 @@ async fn lyrics_sidecars_embedded_tags_and_privacy() {
         json!([{"at_ms":0,"text":"Verse"},{"at_ms":1000,"text":"Chorus"},{"at_ms":2200,"text":"Verse"}])
     );
     fs::write(&lrc, "A completely new song.").unwrap();
-    api.request(Method::GET, &lyric, None, 409).await;
+    // A changed file has nothing to give until the next scan.
+    api.request(Method::GET, &lyric, None, 404).await;
     scan(&service, "lyrics").await;
     assert_eq!(
         api.get(&lyric).await,
@@ -514,7 +520,7 @@ async fn lyrics_sidecars_embedded_tags_and_privacy() {
     api.request(Method::GET, &lyric, None, 404).await;
     service.cli(&["user", "grant", "singer", "lyrics"]).await;
     fs::remove_file(&lrc).unwrap();
-    scan(&service, "lyrics").await;
+    service.confirm_missing("lyrics", 1).await;
     api.request(Method::GET, &lyric, None, 404).await;
     assert_ne!(api.get(&item).await["item"]["has_lyrics"], true);
 
