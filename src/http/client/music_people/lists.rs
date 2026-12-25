@@ -328,8 +328,10 @@ async fn pass(pool: &PgPool) -> sqlx::Result<()> {
     .await?;
     sqlx::query(concat!(
         works!("true", "JOIN libraries own ON own.id=e.library_id"),
-        ",",
-        works_listed!("names", ""),
+        // Spelled as the composers of the page are, filled above.
+        ",composer_names AS (
+            SELECT library_id,key,name FROM c_people WHERE role='composer'),",
+        works_listed!("composer_names", ""),
         "
         INSERT INTO c_works(library_id,fingerprint,key,title,spellings,mbid,
             composer_keys,composers,recordings,movements)
@@ -672,7 +674,7 @@ const PEOPLE_INPUT: [&str; 2] = [
 ];
 /// Both temp tables hold only what names a composer. A statement cannot guess
 /// how many rows such a step inside it returns, and nests the joins around it.
-const WORKS_INPUT: [&str; 7] = [
+const WORKS_INPUT: [&str; 5] = [
     "CREATE TEMP TABLE c_work ON COMMIT DROP AS
      SELECT entity_id AS track_id,album_id,library_id,mbid,title,folded,movement,number,
          0 AS priority,n AS ordinal
@@ -711,40 +713,6 @@ const WORKS_INPUT: [&str; 7] = [
     ),
     "CREATE INDEX ON c_credit(entity_id)",
     "ANALYZE c_credit",
-    // How these composers are spelled: the most used name on any work, under
-    // any spelling of their ID, not only on the works that are counted here.
-    concat!(
-        "CREATE TEMP TABLE c_their_credit ON COMMIT DROP AS
-     WITH own AS MATERIALIZED (
-         SELECT entity_id,library_id,role,name,folded,coalesce(mbid,",
-        derived_id!(
-            "c.library_id",
-            "c.album_id",
-            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
-            "c.folded",
-            "c.artist_id"
-        ),
-        ") AS mbid FROM music_person_credits c
-         WHERE role='composer' AND folded=ANY(ARRAY(
-                 SELECT folded FROM c_credit WHERE role='composer' AND entity_id IS NOT NULL
-                 UNION SELECT folded FROM music_person_credits
-                     WHERE mbid=ANY(ARRAY(SELECT mbid FROM c_credit WHERE mbid IS NOT NULL))))
-             AND (EXISTS (SELECT FROM music_work_credits w WHERE w.entity_id=c.entity_id)
-                 OR EXISTS (SELECT FROM music_work_credits w WHERE w.album_id=c.entity_id)))
-     SELECT * FROM own
-     UNION ALL
-     SELECT DISTINCT NULL::uuid,library_id,'',NULL::text,folded,coalesce(mbid,",
-        derived_id!(
-            "c.library_id",
-            "c.album_id",
-            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
-            "c.folded",
-            "c.artist_id"
-        ),
-        ") AS mbid FROM music_person_credits c
-     WHERE folded=ANY(ARRAY(SELECT folded FROM own WHERE mbid IS NULL))"
-    ),
-    "ANALYZE c_their_credit",
 ];
 
 /// Compute the people of the keys in `c_keys`.
@@ -775,31 +743,13 @@ async fn count_works(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
         ",
         works_from!(),
         ",
-        theirs AS NOT MATERIALIZED (SELECT * FROM c_their_credit),
-        their_alias AS (
-            SELECT library_id,folded,min(mbid::text)::uuid AS mbid FROM theirs
-            WHERE mbid IS NOT NULL GROUP BY library_id,folded HAVING count(DISTINCT mbid)=1),
-        keyed AS MATERIALIZED (
-            SELECT t.entity_id,t.library_id,t.name,k.key FROM theirs t
-            LEFT JOIN their_alias a ON t.mbid IS NULL AND a.library_id=t.library_id
-                AND a.folded=t.folded
-            CROSS JOIN LATERAL (SELECT
-                coalesce('mbid:'||coalesce(t.mbid,a.mbid)::text,'name:'||t.folded) AS key) k
-            WHERE t.role='composer' AND k.key IN (SELECT key FROM composed)),
-        all_names AS (
-            SELECT library_id,key,mode() WITHIN GROUP (ORDER BY name) AS name FROM (
-                SELECT k.library_id,k.key,k.name FROM keyed k WHERE EXISTS (
-                    SELECT FROM music_work_credits w WHERE w.entity_id=k.entity_id)
-                UNION ALL
-                SELECT k.library_id,k.key,k.name FROM keyed k
-                JOIN (SELECT DISTINCT entity_id,album_id FROM music_work_credits
-                    WHERE album_id=ANY(ARRAY(SELECT entity_id FROM keyed))) w
-                    ON w.album_id=k.entity_id
-                WHERE NOT EXISTS (SELECT FROM music_person_credits o
-                    WHERE o.entity_id=w.entity_id AND o.role='composer')) both_ways
-            GROUP BY library_id,key),",
+        composer_names AS (
+            SELECT library_id,key,name FROM c_people WHERE role='composer'
+            UNION ALL
+            SELECT library_id,key,name FROM music_role_people
+            WHERE role='composer' AND key NOT IN (SELECT key FROM c_keys)),",
         works_listed!(
-            "all_names",
+            "composer_names",
             "WHERE i.mbid IN (SELECT mbid FROM c_work_ids)
                 OR (i.mbid IS NULL AND i.folded IN (SELECT folded FROM c_titles))"
         ),
