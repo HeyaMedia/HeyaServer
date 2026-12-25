@@ -469,6 +469,7 @@ pub(super) fn album_readings<'a>(title: &'a str, artist: &str) -> Vec<&'a str> {
     let mut readings = vec![title];
     readings.extend(untagged(title));
     readings.extend(after_number(title, artist));
+    readings.extend(after_episode(title));
     let mut base = readings[readings.len() - 1];
     while let Some(bare) = unbracketed(base) {
         readings.push(bare);
@@ -480,6 +481,23 @@ pub(super) fn album_readings<'a>(title: &'a str, artist: &str) -> Vec<&'a str> {
         !key.is_empty() && seen.insert(key)
     });
     readings
+}
+
+/// "ASOT123 Artist - Title" reads "Title", whatever the album's artist. ASOT is
+/// the radio show A State of Trance, whose label numbers its releases so. The
+/// artist tag of such a release is often spelled another way, or says who
+/// compiled it.
+fn after_episode(title: &str) -> Option<&str> {
+    let (label, rest) = title.trim().split_at_checked(4)?;
+    if !label.eq_ignore_ascii_case("asot") {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    if tail.len() == rest.len() || !tail.starts_with(' ') {
+        return None;
+    }
+    tail.split_once(" - ").map(|(_, title)| title.trim())
 }
 
 /// "ABC123 Artist - Title" reads "Title" when Artist is the album's artist.

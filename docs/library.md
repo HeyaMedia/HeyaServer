@@ -300,10 +300,10 @@ A song or album that gets no answer waits a minute, then longer each time, up to
 The title and year do not settle every album without tagged IDs. Heya then searches under readings of its title.
 The record must be by your artist, and its songs must agree by title and length.
 All songs must agree. Two thirds are enough for eight songs or more, if no other record holds half of them.
-Heya also checks a record that the lookup offered under an alias.
 
 A reading can leave out the source mark of a rip, notes in brackets, or a catalog number.
 `ABC123 Artist - Title` reads as `Title` only when `Artist` is the album artist.
+Releases numbered `ASOT`, from A State of Trance, read so whatever the artist tag says.
 
 #### Names and release folders
 
