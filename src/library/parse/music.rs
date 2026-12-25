@@ -214,12 +214,7 @@ pub fn track(path: &Path) -> Option<Entry> {
         LazyLock::new(|| pattern(r"^([0-9]{1,2})-([0-9]{2,3}) - (.+)$"));
     let mut parent = path.parent()?;
     let disc = DISC.captures(name(parent)).and_then(|c| c[1].parse().ok());
-    if disc.is_some()
-        || matches!(
-            name(parent).to_ascii_lowercase().as_str(),
-            "bonus disc" | "alternative quality"
-        )
-    {
+    if disc.is_some() || name(parent).eq_ignore_ascii_case("bonus disc") {
         parent = parent.parent()?;
     }
     let folder = name(parent);
