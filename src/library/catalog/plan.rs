@@ -193,7 +193,16 @@ pub(super) fn episode_key(season: &str, number: i32) -> String {
     )
 }
 
+/// What an entry keeps of these tags: the values that can be IDs.
 fn details(ids: &Ids, mapping: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let mut details = written(ids, mapping);
+    details.retain(|key, value| crate::metadata::usable_claim(key, value));
+    details
+}
+
+/// The values as the tags wrote them. A store number keys an album, though it
+/// is no ID.
+fn written(ids: &Ids, mapping: &[(&str, &str)]) -> BTreeMap<String, String> {
     mapping
         .iter()
         .filter_map(|&(from, to)| {
@@ -750,14 +759,12 @@ impl Plan {
                 album.year = album_year;
                 album.context = creator.to_owned();
                 album.artist_hint = Some(creator.to_owned());
-                album.details = details(
-                    album_ids,
-                    &[
-                        ("musicbrainz_release_group", "musicbrainz"),
-                        ("musicbrainz_album", "musicbrainz_release"),
-                        ("itunes_album", "apple"),
-                    ],
-                );
+                let mapping = [
+                    ("musicbrainz_release_group", "musicbrainz"),
+                    ("musicbrainz_album", "musicbrainz_release"),
+                    ("itunes_album", "apple"),
+                ];
+                album.details = details(album_ids, &mapping);
                 // A new file goes to the album that its folder already has.
                 let kept = entry
                     .anchor
@@ -767,7 +774,7 @@ impl Plan {
                 album.derived = kept.is_some();
                 let album_key = kept.unwrap_or_else(|| {
                     // A store number keys an album, and is evidence of nothing.
-                    let mut ids = album.details.clone();
+                    let mut ids = written(album_ids, &mapping);
                     if let Some(number) = album_ids.get("deezer_album") {
                         ids.insert("deezer".into(), number.clone());
                     }

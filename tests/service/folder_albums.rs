@@ -107,6 +107,36 @@ async fn one_folder_is_one_album() {
         .json(&["library", "probe", "folders", "--limit", "10"])
         .await;
     assert_eq!(albums(&db).await, expected(6));
+
+    // The store numbers told the albums apart, and are stored as no IDs.
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT value FROM entities_details WHERE key LIKE 'musicbrainz%' ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(
+        ids.iter().all(|id| id == ONE || id == OTHER),
+        "stored: {ids:?}"
+    );
+    // The SQL rule is the rule of the Rust code.
+    for (value, real) in [
+        (ONE, true),
+        (PADDED, false),
+        ("eeeeeeee-eeee-eeee-eeee-eee000001234", false),
+        ("dddddddd-bbbb-aaaa-9999-999999999999", false),
+        ("00000000-0000-0000-0000-000000000000", false),
+        // A real ID of an old version, and one that only starts evenly.
+        ("aaaaaaaa-1b2c-3d4e-5f60-718293a4b5c6", true),
+        ("not an id", false),
+    ] {
+        let found: bool = sqlx::query_scalar("SELECT tag_mbid($1) IS NOT NULL")
+            .bind(value)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(found, real, "{value}");
+    }
 }
 
 #[tokio::test]

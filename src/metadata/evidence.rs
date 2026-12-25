@@ -7,6 +7,7 @@ use heya_metadata_client::api::{
     StoreClue,
 };
 use sqlx::PgConnection;
+use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
@@ -60,21 +61,21 @@ pub(crate) fn scope_series_ids(kind: &str, ids: &mut Claims) {
     }
 }
 
-/// Some taggers pad decimal store IDs with repeated letters to look like
-/// MusicBrainz UUIDs. Keep the tags, but never use them as provider keys.
+/// A MusicBrainz ID from a tag. Some download tools write a store's number in
+/// the form of one, with each of the first four groups one repeated digit. No
+/// real ID looks so. The version says nothing: old IDs have others. The SQL
+/// function `tag_mbid` is the same rule.
 pub(crate) fn tag_mbid(value: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(value).ok()?;
-    // A repeated digit can even encode a valid UUID version and variant.
-    let prefix = &id.as_bytes()[..10];
-    let byte = prefix[0];
-    let padded = byte >> 4 == byte & 15 && prefix.iter().all(|&b| b == byte);
-    (id.get_variant() == uuid::Variant::RFC4122
-        && (1..=8).contains(&id.get_version_num())
-        && !padded)
-        .then_some(id)
+    let text = id.simple().to_string();
+    let padded = [0..8, 8..12, 12..16, 16..20].into_iter().all(|group| {
+        let digits = &text.as_bytes()[group];
+        digits.iter().all(|digit| *digit == digits[0])
+    });
+    (!padded).then_some(id)
 }
 
-pub(super) fn usable_claim(key: &str, value: &str) -> bool {
+pub(crate) fn usable_claim(key: &str, value: &str) -> bool {
     !matches!(key, "musicbrainz" | "musicbrainz_release") || tag_mbid(value).is_some()
 }
 
@@ -203,32 +204,35 @@ async fn store_hints(
     if !ids.is_empty() || !measured {
         return Ok(());
     }
-    // Not local_details: that one leaves out the very values looked for here.
+    // The numbers are no IDs, so only the tags of the files hold them.
     let tags: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT ON (key) key,value FROM entities_details
-         WHERE entity_id=$1 AND ordinal<$2 AND key IN ('musicbrainz','musicbrainz_release')
-         ORDER BY key,ordinal",
+        "SELECT DISTINCT substr(d.key,29),d.value FROM entity_files x
+         JOIN library_files_details d ON d.file_id=x.file_id
+         WHERE x.entity_id=ANY(ARRAY(SELECT id FROM entities WHERE parent_id=$1)||$1::uuid)
+           AND d.key IN ('probe_music_tag_musicbrainz_releasegroupid',
+             'probe_music_tag_musicbrainz_albumid','probe_music_tag_musicbrainz_trackid')",
     )
     .bind(id)
-    .bind(NFO_ORDINAL)
     .fetch_all(&mut *conn)
     .await?;
-    let number = |key: &str, letter| {
-        let (_, value) = tags.iter().find(|(k, _)| k == key)?;
-        store_number(value, letter)
+    // Files that name two numbers name none.
+    let number = |tag: &str, letter| {
+        let numbers: BTreeSet<u64> = tags
+            .iter()
+            .filter(|(key, _)| key == tag)
+            .filter_map(|(_, value)| store_number(value, letter))
+            .collect();
+        numbers.first().copied().filter(|_| numbers.len() == 1)
     };
     let found = if album {
-        match (
-            number("musicbrainz", 'b'),
-            number("musicbrainz_release", 'd'),
-        ) {
+        match (number("releasegroupid", 'b'), number("albumid", 'd')) {
             (Some(a), Some(b)) if a != b => None,
             (a, b) => a.or(b),
         }
     } else {
         let (deezer, isrc) = song_numbers(conn, id).await?;
         hints.isrc = isrc;
-        match (number("musicbrainz", 'e'), deezer) {
+        match (number("trackid", 'e'), deezer) {
             (Some(a), Some(b)) if a != b => None,
             (a, b) => a.or(b),
         }

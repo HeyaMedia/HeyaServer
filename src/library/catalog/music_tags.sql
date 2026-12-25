@@ -35,8 +35,7 @@ WITH scope AS MATERIALIZED (
     WHERE t.tag<>'artist' OR n.artists=0
 ), printed AS (
     SELECT n.*, coalesce(c.value,n.value) AS name,
-           CASE WHEN n.performer AND n.members=n.mbids AND pg_input_is_valid(m.value,'uuid')
-                THEN nullif(m.value::uuid,'00000000-0000-0000-0000-000000000000') END AS mbid
+           CASE WHEN n.performer AND n.members=n.mbids THEN tag_mbid(m.value) END AS mbid
     FROM names n
     LEFT JOIN tags m ON m.id=n.id AND m.tag='musicbrainz_artistid' AND m.ordinal=n.ordinal
     LEFT JOIN tags c ON c.id=n.id AND n.performer AND c.tag='artist_credit' AND n.members=1 AND c.ordinal=0
@@ -73,8 +72,8 @@ WITH scope AS MATERIALIZED (
 ), works AS MATERIALIZED (
     SELECT t.id,t.ordinal,
         max(value) FILTER (WHERE tag='work') AS title,
-        nullif(max(value) FILTER (WHERE tag='musicbrainz_workid' AND pg_input_is_valid(value,'uuid')
-            AND (n.works=0 OR n.works=n.work_ids))::uuid,'00000000-0000-0000-0000-000000000000') AS mbid,
+        tag_mbid(max(value) FILTER (WHERE tag='musicbrainz_workid'
+            AND (n.works=0 OR n.works=n.work_ids))) AS mbid,
         coalesce(max(value) FILTER (WHERE tag='movementname'),max(value) FILTER (WHERE tag='movement')) AS movement,
         max(value::integer) FILTER (WHERE tag='movementnumber' AND value ~ '^[1-9][0-9]{0,5}$') AS number,
         max(value::integer) FILTER (WHERE tag='movementtotal' AND value ~ '^[1-9][0-9]{0,5}$') AS total

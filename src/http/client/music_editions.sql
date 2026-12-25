@@ -1,12 +1,9 @@
 -- Narrow by indexed catalogue identity or local key before reading file tags.
 -- A local key alone never proves that two albums are the same release group.
--- Match tag_mbid's version and variant checks. Padded store numbers can
--- look like UUIDs without corresponding to any MusicBrainz release.
+-- tag_mbid leaves out store numbers in the form of UUIDs.
 WITH groups AS NOT MATERIALIZED (
-    SELECT entity_id,lower(value) AS mb_group FROM entities_details
-    WHERE key='musicbrainz' AND ordinal=0
-      AND left(replace(lower(value),'-',''),20)<>repeat(lower(left(value,1)),20)
-      AND value ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    SELECT entity_id,tag_mbid(value) AS mb_group FROM entities_details
+    WHERE key='musicbrainz' AND ordinal=0 AND tag_mbid(value) IS NOT NULL
 ), requested AS MATERIALIZED (
     SELECT a.id,a.entity_key,m.provider_entity_key,d.mb_group
     FROM entities a
@@ -55,9 +52,7 @@ WITH groups AS NOT MATERIALIZED (
     ) s ON true
     CROSS JOIN LATERAL (
         SELECT CASE WHEN count(DISTINCT lower(value)) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid')=1
-                   THEN (min(value) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid'
-                       AND left(replace(lower(value),'-',''),20)<>repeat(lower(left(value,1)),20)
-                       AND value ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))::uuid
+                   THEN tag_mbid(min(value) FILTER (WHERE key='probe_music_tag_musicbrainz_albumid'))
                END AS release_id,
                max(value) FILTER (WHERE key='probe_music_tag_label') AS label,
                max(value) FILTER (WHERE key='probe_music_tag_media') AS media,
