@@ -117,6 +117,23 @@ pub(super) struct MediaStream {
 }
 
 impl MediaSource {
+    fn preselect(&mut self, chosen: crate::http::playback::Preselected) {
+        let number = |kind: &str, probed: Option<u32>, stored: Option<Uuid>| {
+            let mut all = self.media_streams.iter().filter(|s| s.kind == kind);
+            all.find(|s| match stored {
+                Some(row) => s.stored == Some(row),
+                None => probed.is_some() && s.probed == probed,
+            })
+            .map(|s| s.index)
+        };
+        let audio = number("Audio", chosen.audio, None);
+        let subtitle = number("Subtitle", chosen.subtitle, chosen.stored_subtitle);
+        if audio.is_some() {
+            self.default_audio_stream_index = audio;
+        }
+        self.default_subtitle_stream_index = subtitle;
+    }
+
     pub(super) fn subtitles(&mut self) -> impl Iterator<Item = &mut MediaStream> {
         self.media_streams
             .iter_mut()
@@ -229,6 +246,18 @@ pub(super) async fn sources(
         source.supports_direct_play = !above_limits;
         source.supports_direct_stream = !above_limits;
         source.supports_transcoding = limits.may_convert_video;
+        // One title is about to be shown or played: mark the tracks that Heya's
+        // own players would take. A list keeps what the files mark.
+        if titles.len() == 1 {
+            let account = caller.rights.account;
+            let probe = &facts.probe;
+            match crate::http::playback::preselect(pool, account, source.file, probe).await {
+                Ok(chosen) => source.preselect(chosen),
+                // A file without a picture has nothing to choose among.
+                Err(error) if !error.status().is_server_error() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         found.entry(title).or_default().push(source);
     }
     for sources in found.values_mut() {
@@ -236,6 +265,18 @@ pub(super) async fn sources(
             let size = source.size().map(|(width, height)| width * height);
             (source.above_limits, std::cmp::Reverse(size))
         });
+    }
+    // Apps take the first: of one title, the version that Heya's players take.
+    if let [title] = titles
+        && let Some(sources) = found.get_mut(title)
+        && sources.len() > 1
+    {
+        let (account, limits) = (caller.rights.account, &caller.rights.limits);
+        match crate::http::playback::preselect_version(pool, account, *title, limits).await {
+            Ok(file) => sources.sort_by_key(|source| source.file != file),
+            Err(error) if !error.status().is_server_error() => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(found)
 }

@@ -1,0 +1,207 @@
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use reqwest::Method;
+use serde_json::{Value, json};
+use tokio::process::Command;
+use uuid::Uuid;
+
+use super::support::{Api, Postgres, Service, command_output, stdout};
+
+/// One episode: English and Japanese audio, the English marked, and English
+/// subtitles for the whole of it and for its signs alone.
+async fn episode(scratch: &Path, file: &Path, size: &str) {
+    let text = scratch.join("cue.srt");
+    fs::write(&text, "1\n00:00:00,000 --> 00:00:02,000\nCue\n").unwrap();
+    let picture = format!("testsrc2=size={size}:rate=24:duration=4");
+    let text = text.to_str().unwrap();
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", &picture])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=4"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=330:duration=4"])
+        .args(["-i", text, "-i", text])
+        .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
+        .args(["-map", "3:s", "-map", "4:s"])
+        .args(["-c:v", "libx264", "-c:a", "aac", "-c:s", "srt"])
+        .args(["-metadata:s:a:0", "language=eng"])
+        .args(["-metadata:s:a:1", "language=jpn"])
+        .args(["-metadata:s:s:0", "language=eng"])
+        .args(["-metadata:s:s:1", "language=eng"])
+        .args(["-metadata:s:s:1", "title=Signs & Songs"])
+        .args(["-disposition:a:0", "default", "-disposition:a:1", "0"])
+        .args(["-disposition:s:0", "default", "-disposition:s:1", "forced"])
+        .arg(file);
+    stdout(
+        command_output(command, Duration::from_secs(30)).await,
+        "generate episode",
+        true,
+    );
+}
+
+fn taken<'a>(answer: &'a Value, field: &str) -> Option<&'a Value> {
+    let rows = answer[field].as_array().unwrap();
+    rows.iter().find(|row| row["selected"] == true)
+}
+
+/// The language of the audio, whether the subtitle is the signs, and how wide
+/// the version is, as the page and a start answer them.
+fn choice(answer: &Value, width: &dyn Fn(&Value) -> u64) -> (String, Option<bool>, u64) {
+    (
+        taken(answer, "audio_tracks").unwrap()["language"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        taken(answer, "subtitle_tracks").map(|track| track["forced"] == true),
+        width(answer),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn a_choice_follows_the_show_by_every_way_in() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let large = scratch.path().join("large.mkv");
+    let small = scratch.path().join("small.mkv");
+    episode(scratch.path(), &large, "640x480").await;
+    episode(scratch.path(), &small, "320x240").await;
+    for show in ["Aoi (2020)", "Beni (2021)"] {
+        let season = folder.path().join(show).join("Season 01");
+        fs::create_dir_all(&season).unwrap();
+        for number in 1..=2 {
+            let name = format!("{show} - S01E{number:02}");
+            fs::copy(&large, season.join(format!("{name} - 480p.mkv"))).unwrap();
+            fs::copy(&small, season.join(format!("{name} - 240p.mkv"))).unwrap();
+        }
+    }
+    let root = folder.path().to_str().unwrap();
+    service.cli(&["library", "add", "tv", "tv", root]).await;
+    service.cli(&["library", "scan", "tv"]).await;
+    let episodes: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT e.id FROM tv_episodes e JOIN entities i ON i.id=e.id
+         JOIN entities season ON season.id=i.parent_id
+         JOIN entities show ON show.id=season.parent_id
+         ORDER BY show.display_title,e.episode_number",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let [first, next, other, _] = episodes[..] else {
+        panic!("{episodes:?}")
+    };
+    sqlx::query("INSERT INTO config(key,value) VALUES ('jellyfin_api','true')")
+        .execute(&db)
+        .await
+        .unwrap();
+    let account = service.account("viewer", "tv").await;
+    let running = service.start("serve").await;
+    let api = Api::login(&service, &running, &account).await;
+    let page = |item| format!("/v1/items/{item}/tracks");
+    let shown = |answer: &Value| {
+        let file = &answer["file_id"];
+        let versions = answer["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 2, "{answer}");
+        let version = versions.iter().find(|v| &v["file_id"] == file).unwrap();
+        version["width"].as_u64().unwrap()
+    };
+    let usual = ("eng".to_owned(), None, 640);
+    let chosen = ("jpn".to_owned(), Some(true), 320);
+
+    let before = api.get(&page(first)).await;
+    assert_eq!(choice(&before, &shown), usual, "{before}");
+    let id_of = |field: &str, pick: &dyn Fn(&Value) -> bool| {
+        let rows = before[field].as_array().unwrap();
+        rows.iter().find(|row| pick(row)).unwrap()["id"].clone()
+    };
+    let low = before["versions"].as_array().unwrap();
+    let low = low.iter().find(|v| v["width"] == 320).unwrap()["file_id"].clone();
+    let said = json!({
+        "file_id": low,
+        "audio_track": id_of("audio_tracks", &|row| row["language"] == "jpn"),
+        "subtitle_track": id_of("subtitle_tracks", &|row| row["forced"] == true),
+    });
+    api.request(Method::PUT, &page(first), Some(&said), 200)
+        .await;
+
+    // The page of the next episode, and of another show.
+    for (item, expected) in [(first, &chosen), (next, &chosen), (other, &usual)] {
+        let answer = api.get(&page(item)).await;
+        assert_eq!(&choice(&answer, &shown), expected, "{answer}");
+    }
+
+    // A start by Heya's players: the browser, the native one, and one that has
+    // to have the picture converted.
+    let low_next = api.get(&page(next)).await["file_id"].clone();
+    for (profile, converts) in [
+        (json!({"preset":"portable","hdr":false}), None),
+        (json!({"preset":"native","hdr":false}), Some(false)),
+        (
+            json!({"preset":"portable","hdr":false,"max_height":144,"hls":true}),
+            Some(true),
+        ),
+    ] {
+        let body = json!({"item":next,"intent":"start","profile":profile});
+        let play = api
+            .request(Method::POST, "/v1/play", Some(&body), 201)
+            .await;
+        assert_eq!(
+            choice(&play, &|_| 0),
+            ("jpn".to_owned(), Some(true), 0),
+            "{play}"
+        );
+        assert_eq!(play["file_id"], low_next, "{play}");
+        if let Some(converts) = converts {
+            let action = &play["playback"]["plan"]["action"];
+            assert_eq!(action == "transcode", converts, "{play}");
+        }
+    }
+
+    // An app of the Jellyfin kind takes the first version and its marked tracks.
+    let device = "MediaBrowser Client=\"Test\", Device=\"Test\", DeviceId=\"1\", Version=\"1\"";
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let signed: Value = client
+        .post(running.url("/Users/AuthenticateByName"))
+        .header("Authorization", device)
+        .json(&json!({"Username":account["username"],"Pw":account["password"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = signed["AccessToken"].as_str().expect("app sign-in");
+    for (item, language, forced, width) in
+        [(next, "jpn", Some(true), 320), (other, "eng", None, 640)]
+    {
+        let path = format!("/Items/{}/PlaybackInfo", item.simple());
+        let answer = client
+            .post(running.url(&path))
+            .header("X-Emby-Token", token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), 200, "{path}");
+        let info: Value = answer.json().await.unwrap();
+        let source = &info["MediaSources"][0];
+        let stream = |index: &Value| {
+            let streams = source["MediaStreams"].as_array().unwrap();
+            streams.iter().find(|s| &s["Index"] == index).unwrap()
+        };
+        let audio = stream(&source["DefaultAudioStreamIndex"]);
+        assert_eq!(audio["Language"], language, "{info}");
+        let subtitle = &source["DefaultSubtitleStreamIndex"];
+        let signs = (!subtitle.is_null()).then(|| stream(subtitle)["IsForced"] == true);
+        assert_eq!(signs, forced, "{info}");
+        let picture = source["MediaStreams"].as_array().unwrap();
+        let picture = picture.iter().find(|s| s["Type"] == "Video").unwrap();
+        assert_eq!(picture["Width"], width, "{info}");
+    }
+    running.stop().await;
+}

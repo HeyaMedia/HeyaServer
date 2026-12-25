@@ -53,6 +53,8 @@ mod person_redirect;
 mod play_audio;
 #[path = "service/play_intent.rs"]
 mod play_intent;
+#[path = "service/play_memory.rs"]
+mod play_memory;
 #[path = "service/play_tracks.rs"]
 mod play_tracks;
 #[path = "service/playback.rs"]

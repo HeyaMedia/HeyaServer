@@ -401,6 +401,40 @@ fn app_profile(source: &Source, player: &AppPlayer) -> Profile {
     Profile::of_app(player, &source.probe, extension, &source.limits)
 }
 
+/// The tracks that playback would take of a file, for an app that asks before
+/// it plays: the audio's and the subtitle's numbers in the file, or the row of
+/// a subtitle that is a file of its own.
+pub(in crate::http) struct Preselected {
+    pub(in crate::http) audio: Option<u32>,
+    pub(in crate::http) subtitle: Option<u32>,
+    pub(in crate::http) stored_subtitle: Option<Uuid>,
+}
+
+/// The version of a title that playback would take when nobody names one.
+pub(in crate::http) async fn preselect_version(
+    pool: &PgPool,
+    account: Uuid,
+    title: Uuid,
+    limits: &crate::rights::Limits,
+) -> Result<Uuid> {
+    intent::version(pool, account, title, limits).await
+}
+
+pub(in crate::http) async fn preselect(
+    pool: &PgPool,
+    account: Uuid,
+    file: Uuid,
+    probe: &Value,
+) -> Result<Preselected> {
+    let mut profile = Profile::default();
+    tracks::choose(pool, account, file, probe, &mut profile, None, None).await?;
+    Ok(Preselected {
+        audio: profile.audio_stream,
+        subtitle: profile.subtitle_stream,
+        stored_subtitle: profile.external_subtitle.map(|subtitle| subtitle.file_id),
+    })
+}
+
 /// Choose the way, within the limits of the account. Opens and starts nothing.
 pub(in crate::http) async fn plan_for_app(
     pool: &PgPool,
@@ -443,7 +477,12 @@ pub(in crate::http) async fn play_for_app(
     player: &AppPlayer,
 ) -> Result<Uuid> {
     let source = source(pool, session, file).await?;
-    let profile = app_profile(&source, player);
+    let mut profile = app_profile(&source, player);
+    // An app that names no audio gets what Heya's own players would take.
+    if profile.audio_stream.is_none() {
+        let chosen = preselect(pool, session.user, file, &source.probe).await?;
+        profile.audio_stream = chosen.audio;
+    }
     let mut prepared = prepare(pool, file, source, &profile).await?;
     if prepared.plan.action == Action::Direct {
         return Err(bad("no_compatible_output"));

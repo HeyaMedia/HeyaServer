@@ -44,6 +44,19 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         )
 }
 
+/// The version of a title that a start would take.
+pub(super) async fn version(
+    pool: &PgPool,
+    account: Uuid,
+    title: Uuid,
+    limits: &crate::rights::Limits,
+) -> Result<Uuid> {
+    let profile = Profile::default();
+    let work = versions::choose(pool, account, title, None, &profile, limits).await?;
+    let (index, _) = work.locate(0, None)?;
+    Ok(work.parts[index].file_id)
+}
+
 async fn languages(_: Session) -> Json<tracks::Languages> {
     Json(tracks::languages())
 }
