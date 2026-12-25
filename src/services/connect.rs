@@ -2,7 +2,7 @@
 //! its connection.
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -13,7 +13,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{Stop, plex};
-use crate::smb;
+use crate::{db, smb};
 
 pub(crate) const PLEX: &str = "plex";
 /// The server-wide `config` key that names this server to plex.tv. It is random.
@@ -21,6 +21,19 @@ const CLIENT_ID: &str = "plex_client_identifier";
 /// How long a person has to allow Heya.
 const SIGN_IN: Duration = Duration::from_secs(10 * 60);
 const ASK_EVERY: Duration = Duration::from_secs(2);
+
+/// Ten minutes. A test with the imitation may wait less for one to expire.
+fn sign_in_time() -> Duration {
+    plex::imitated()
+        .then(|| {
+            std::env::var("HEYA_PLEX_SIGN_IN_SECONDS")
+                .ok()?
+                .parse()
+                .ok()
+        })
+        .flatten()
+        .map_or(SIGN_IN, Duration::from_secs)
+}
 
 /// Binds a sealed token to its connection.
 fn scope(connection: Uuid) -> Vec<u8> {
@@ -197,6 +210,7 @@ pub(crate) async fn remove_server(conn: &mut PgConnection, id: Uuid) -> anyhow::
 #[schemars(rename = "ServiceConnection")]
 pub(crate) struct Connection {
     pub(crate) server_id: Uuid,
+    server_name: String,
     remote_name: Option<String>,
     connected_at: DateTime<Utc>,
     checked_at: Option<DateTime<Utc>>,
@@ -206,8 +220,9 @@ pub(crate) struct Connection {
 
 pub(crate) async fn connection(pool: &PgPool, account: Uuid) -> sqlx::Result<Option<Connection>> {
     sqlx::query_as(
-        "SELECT server_id,remote_name,connected_at,checked_at,error FROM service_connections
-         WHERE account_id=$1 AND service='plex'",
+        "SELECT c.server_id,s.name AS server_name,c.remote_name,c.connected_at,c.checked_at,c.error
+         FROM service_connections c JOIN service_servers s ON s.id=c.server_id
+         WHERE c.account_id=$1 AND c.service='plex'",
     )
     .bind(account)
     .fetch_optional(pool)
@@ -292,16 +307,37 @@ pub(crate) async fn open(pool: &PgPool, account: Uuid) -> anyhow::Result<Opened>
     }
 }
 
-// The sign-in by PIN.
+// The sign-in by PIN, and the choice of a server.
 
 #[derive(Serialize, JsonSchema, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "ServiceSignInState")]
 pub(crate) enum SignInState {
     Waiting,
+    /// The person allowed Heya. `servers` are theirs to choose from.
+    Choose,
+    Connecting,
     Done,
     Expired,
     Failed,
+}
+
+#[derive(Serialize, JsonSchema, Clone)]
+#[schemars(rename = "ServiceSignInServer")]
+pub(crate) struct Offer {
+    machine_id: String,
+    name: String,
+    /// Who shares it. Null for an own server.
+    owner: Option<String>,
+    owned: bool,
+    home: bool,
+    /// On the same network as Heya, as plex.tv sees it.
+    local: bool,
+    online: bool,
+    /// An administrator has added it to Heya already.
+    known: bool,
+    /// Why it cannot be chosen: `ask_admin`.
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize, JsonSchema, Clone)]
@@ -313,11 +349,27 @@ pub(crate) struct SignIn {
     url: String,
     expires_at: DateTime<Utc>,
     pub(crate) state: SignInState,
+    /// Why the sign-in failed, or why the chosen server was not connected.
     error: Option<&'static str>,
+    servers: Vec<Offer>,
 }
 
-/// The sign-ins of this run of the server, by ID, with the account of each.
-static SIGN_INS: LazyLock<Mutex<HashMap<Uuid, (Uuid, SignIn)>>> = LazyLock::new(Default::default);
+/// What is needed to choose. It holds the token of the Plex account, so it lives
+/// in memory only and no longer than the code.
+struct Held {
+    client_id: String,
+    user: plex::User,
+    offered: Vec<plex::Offered>,
+}
+
+struct Waiting {
+    account: Uuid,
+    sign_in: SignIn,
+    held: Option<Arc<Held>>,
+}
+
+/// The sign-ins of this run of the server, by ID.
+static SIGN_INS: LazyLock<Mutex<HashMap<Uuid, Waiting>>> = LazyLock::new(Default::default);
 
 /// When each account last asked for a code.
 static ASKED: LazyLock<Mutex<HashMap<Uuid, Instant>>> = LazyLock::new(Default::default);
@@ -334,7 +386,7 @@ fn may_ask(account: Uuid) -> bool {
     free
 }
 
-fn sign_ins() -> std::sync::MutexGuard<'static, HashMap<Uuid, (Uuid, SignIn)>> {
+fn sign_ins() -> std::sync::MutexGuard<'static, HashMap<Uuid, Waiting>> {
     SIGN_INS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -342,16 +394,30 @@ fn sign_ins() -> std::sync::MutexGuard<'static, HashMap<Uuid, (Uuid, SignIn)>> {
 pub(crate) fn sign_in(account: Uuid, id: Uuid) -> Option<SignIn> {
     sign_ins()
         .get(&id)
-        .filter(|(owner, _)| *owner == account)
-        .map(|(_, sign_in)| sign_in.clone())
+        .filter(|waiting| waiting.account == account)
+        .map(|waiting| waiting.sign_in.clone())
+}
+
+/// Change a sign-in that still is there.
+fn set(id: Uuid, change: impl FnOnce(&mut Waiting)) {
+    if let Some(waiting) = sign_ins().get_mut(&id) {
+        change(waiting);
+    }
+}
+
+fn end(id: Uuid, state: SignInState, error: Option<&'static str>) {
+    set(id, |waiting| {
+        waiting.sign_in.state = state;
+        waiting.sign_in.error = error;
+        waiting.held = None;
+    });
 }
 
 pub(crate) async fn start_sign_in(
     pool: &PgPool,
     account: Uuid,
-    server_id: Uuid,
+    admin: bool,
 ) -> anyhow::Result<SignIn> {
-    let server = server(pool, server_id).await?;
     if !may_ask(account) {
         return Err(Stop("too_soon").into());
     }
@@ -361,82 +427,223 @@ pub(crate) async fn start_sign_in(
         id: Uuid::new_v4(),
         code: pin.code,
         url: pin.url,
-        expires_at: Utc::now() + TimeDelta::from_std(SIGN_IN)?,
+        expires_at: Utc::now() + TimeDelta::from_std(sign_in_time())?,
         state: SignInState::Waiting,
         error: None,
+        servers: Vec::new(),
     };
     {
         let mut all = sign_ins();
         // One sign-in waits for each account, and old ones are forgotten.
-        all.retain(|_, (owner, old)| *owner != account && old.expires_at > Utc::now());
-        all.insert(sign_in.id, (account, sign_in.clone()));
+        all.retain(|_, old| old.account != account && old.sign_in.expires_at > Utc::now());
+        all.insert(
+            sign_in.id,
+            Waiting {
+                account,
+                sign_in: sign_in.clone(),
+                held: None,
+            },
+        );
     }
     let (pool, id) = (pool.clone(), sign_in.id);
     tokio::spawn(async move {
-        let end = Instant::now() + SIGN_IN;
-        let (state, error) = loop {
+        let until = Instant::now() + sign_in_time();
+        let token = loop {
             tokio::time::sleep(ASK_EVERY).await;
             // A newer sign-in or a disconnect ends this one.
             if sign_in_gone(id) {
                 return;
             }
-            if Instant::now() >= end {
-                break (SignInState::Expired, None);
+            if Instant::now() >= until {
+                return end(id, SignInState::Expired, None);
             }
             match plex::pin_token(&client_id, &pin.id).await {
                 Ok(None) => {}
                 // Keep asking while plex.tv cannot be read.
                 Err(Stop("service_unavailable")) => {}
-                Err(Stop("remote_missing")) => break (SignInState::Expired, None),
-                Err(stop) => break (SignInState::Failed, Some(stop.0)),
-                Ok(Some(token)) => {
-                    match finish(&pool, account, id, server.id, &client_id, &token).await {
-                        Ok(()) => break (SignInState::Done, None),
-                        Err(error) => {
-                            let code = error.downcast_ref::<Stop>().map(|stop| stop.0);
-                            if code.is_none() {
-                                tracing::warn!("could not store a Plex connection");
-                            }
-                            break (SignInState::Failed, Some(code.unwrap_or("failed")));
-                        }
-                    }
-                }
+                Err(Stop("remote_missing")) => return end(id, SignInState::Expired, None),
+                Err(stop) => return end(id, SignInState::Failed, Some(stop.0)),
+                Ok(Some(token)) => break token,
             }
         };
-        if let Some((_, sign_in)) = sign_ins().get_mut(&id) {
-            sign_in.state = state;
-            sign_in.error = error;
+        match offer(&pool, admin, client_id, &token).await {
+            Ok((servers, held)) => set(id, |waiting| {
+                waiting.sign_in.state = SignInState::Choose;
+                waiting.sign_in.servers = servers;
+                waiting.held = Some(Arc::new(held));
+            }),
+            Err(error) => return end(id, SignInState::Failed, Some(why(&error))),
         }
+        drop(token);
+        tokio::time::sleep_until(until.into()).await;
+        // A choice that is being tried finishes; the rest is forgotten.
+        set(id, |waiting| {
+            waiting.held = None;
+            if waiting.sign_in.state == SignInState::Choose {
+                waiting.sign_in.state = SignInState::Expired;
+            }
+        });
     });
     Ok(sign_in)
+}
+
+fn why(error: &anyhow::Error) -> &'static str {
+    error.downcast_ref::<Stop>().map_or_else(
+        || {
+            tracing::warn!("could not store a Plex connection");
+            "failed"
+        },
+        |stop| stop.0,
+    )
+}
+
+/// The servers to choose from: added ones first, then own, then shared.
+async fn offer(
+    pool: &PgPool,
+    admin: bool,
+    client_id: String,
+    token: &plex::Secret,
+) -> anyhow::Result<(Vec<Offer>, Held)> {
+    let user = plex::user(&client_id, token).await?;
+    let offered = plex::resources(&client_id, token).await?;
+    let known: Vec<String> =
+        sqlx::query_scalar("SELECT machine_id FROM service_servers WHERE service='plex'")
+            .fetch_all(pool)
+            .await?;
+    let mut servers: Vec<Offer> = offered
+        .iter()
+        .map(|server| {
+            let known = known.contains(&server.machine_id);
+            Offer {
+                machine_id: server.machine_id.clone(),
+                name: server.name.clone(),
+                owner: server.owner.clone(),
+                owned: server.owned,
+                home: server.home,
+                local: server.local,
+                online: server.online,
+                known,
+                reason: (!known && !admin).then_some("ask_admin"),
+            }
+        })
+        .collect();
+    servers.sort_by_cached_key(|s| (!s.known, !s.owned, s.name.to_lowercase()));
+    Ok((
+        servers,
+        Held {
+            client_id,
+            user,
+            offered,
+        },
+    ))
 }
 
 fn sign_in_gone(id: Uuid) -> bool {
     !sign_ins().contains_key(&id)
 }
 
-/// Take the token of the chosen server and forget the token of the account.
-async fn finish(
+/// Connect to the chosen server. The answer comes at once; the sign-in says how
+/// it went. `not_found` when the sign-in has no choice to make.
+pub(crate) fn choose(
     pool: &PgPool,
     account: Uuid,
+    admin: bool,
+    id: Uuid,
+    machine_id: &str,
+) -> anyhow::Result<SignIn> {
+    let (sign_in, held, index) = {
+        let mut all = sign_ins();
+        let waiting = all
+            .get_mut(&id)
+            .filter(|waiting| waiting.account == account)
+            .filter(|waiting| waiting.sign_in.state == SignInState::Choose)
+            .ok_or(Stop("not_found"))?;
+        let held = waiting.held.clone().ok_or(Stop("not_found"))?;
+        let index = held
+            .offered
+            .iter()
+            .position(|server| server.machine_id == machine_id)
+            .ok_or(Stop("not_found"))?;
+        if waiting
+            .sign_in
+            .servers
+            .iter()
+            .any(|server| server.machine_id == machine_id && server.reason.is_some())
+        {
+            return Err(Stop("ask_admin").into());
+        }
+        waiting.sign_in.state = SignInState::Connecting;
+        waiting.sign_in.error = None;
+        (waiting.sign_in.clone(), held, index)
+    };
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        match connect(&pool, account, admin, id, &held, &held.offered[index]).await {
+            Ok(()) => end(id, SignInState::Done, None),
+            Err(error) => {
+                let error = why(&error);
+                set(id, |waiting| {
+                    waiting.sign_in.error = Some(error);
+                    waiting.sign_in.state = if waiting.held.is_some() {
+                        SignInState::Choose
+                    } else {
+                        SignInState::Expired
+                    };
+                });
+            }
+        }
+    });
+    Ok(sign_in)
+}
+
+/// Whether the server at `url` is the chosen machine and takes its token.
+async fn answers(url: &str, held: &Held, chosen: &plex::Offered) -> Result<(), Stop> {
+    let server = plex::Server::open(
+        url,
+        &chosen.machine_id,
+        &held.client_id,
+        chosen.token.copy(),
+    );
+    let server = server.await.map_err(|stop| match stop.0 {
+        "not_this_server" => Stop("wrong_machine"),
+        _ => stop,
+    })?;
+    server.playlists().await.map(|_| ())
+}
+
+/// Find the address, add the server when it is new, and keep its token. The
+/// addresses come from plex.tv alone. Only an administrator adds a server or
+/// moves one: an account can publish any address at plex.tv under any machine
+/// ID, and others' tokens go to the stored address.
+async fn connect(
+    pool: &PgPool,
+    account: Uuid,
+    admin: bool,
     sign_in: Uuid,
-    server_id: Uuid,
-    client_id: &str,
-    account_token: &plex::Secret,
+    held: &Held,
+    chosen: &plex::Offered,
 ) -> anyhow::Result<()> {
-    // The address may have changed since the sign-in began.
-    let server = server(pool, server_id).await?;
-    let user = plex::user(client_id, account_token).await?;
-    let token = plex::server_token(client_id, account_token, &server.machine_id).await?;
-    // The server must answer to it, and must be the machine that was added.
-    let opened = plex::Server::open(
-        &server.url,
-        &server.machine_id,
-        client_id,
-        plex::Secret::new(std::str::from_utf8(token.bytes())?).ok_or(Stop("token_refused"))?,
-    )
-    .await?;
-    opened.playlists().await?;
+    let known: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT id,url FROM service_servers WHERE service='plex' AND machine_id=$1")
+            .bind(&chosen.machine_id)
+            .fetch_optional(pool)
+            .await?;
+    let stored = match &known {
+        Some((_, url)) => Some(answers(url, held, chosen).await),
+        None => None,
+    };
+    let found = match stored {
+        Some(Ok(())) => None,
+        Some(Err(stop)) if !admin || stop.0 == "token_refused" || stop.0 == "no_access" => {
+            return Err(stop.into());
+        }
+        None if !admin => return Err(Stop("ask_admin").into()),
+        _ => {
+            let url = plex::find(chosen.addresses(), &chosen.machine_id).await?;
+            answers(&url, held, chosen).await?;
+            Some(url)
+        }
+    };
     let mut tx = pool.begin().await?;
     if !lock_account(&mut tx, account).await? {
         return Err(Stop("no_access").into());
@@ -445,14 +652,65 @@ async fn finish(
     if sign_in_gone(sign_in) {
         return Ok(());
     }
+    let server_id =
+        match (known, found) {
+            (Some((id, _)), None) => id,
+            (Some((id, _)), Some(url)) => {
+                sqlx::query("UPDATE service_servers SET url=$2 WHERE id=$1")
+                    .bind(id)
+                    .bind(&url)
+                    .execute(&mut *tx)
+                    .await?;
+                db::audit(
+                    &mut tx,
+                    Some(account),
+                    "service_server.changed",
+                    format!("{id} {url}"),
+                )
+                .await?;
+                id
+            }
+            (None, Some(url)) => {
+                let added: Option<Uuid> = sqlx::query_scalar(
+                "INSERT INTO service_servers(service,url,machine_id,name) VALUES('plex',$1,$2,$3)
+                 ON CONFLICT(service,machine_id) DO NOTHING RETURNING id",
+            )
+            .bind(&url)
+            .bind(&chosen.machine_id)
+            .bind(chosen.name.chars().filter(|c| !c.is_control()).take(160).collect::<String>())
+            .fetch_optional(&mut *tx)
+            .await?;
+                match added {
+                    Some(id) => {
+                        db::audit(
+                            &mut tx,
+                            Some(account),
+                            "service_server.added",
+                            format!("{id} {url}"),
+                        )
+                        .await?;
+                        id
+                    }
+                    None => {
+                        sqlx::query_scalar(
+                            "SELECT id FROM service_servers WHERE service='plex' AND machine_id=$1",
+                        )
+                        .bind(&chosen.machine_id)
+                        .fetch_one(&mut *tx)
+                        .await?
+                    }
+                }
+            }
+            (None, None) => return Err(Stop("server_unreachable").into()),
+        };
     // Another person or another server: the links would point at other lists.
     sqlx::query(
         "DELETE FROM service_connections WHERE account_id=$1 AND service='plex'
            AND (remote_user IS DISTINCT FROM $2 OR server_id IS DISTINCT FROM $3)",
     )
     .bind(account)
-    .bind(&user.id)
-    .bind(server.id)
+    .bind(&held.user.id)
+    .bind(server_id)
     .execute(&mut *tx)
     .await?;
     let existing: Option<Uuid> = sqlx::query_scalar(
@@ -462,7 +720,7 @@ async fn finish(
     .fetch_optional(&mut *tx)
     .await?;
     let id = existing.unwrap_or_else(Uuid::now_v7);
-    let sealed = smb::seal(&scope(id), token.bytes(), "service token")?;
+    let sealed = smb::seal(&scope(id), chosen.token.bytes(), "service token")?;
     sqlx::query(
         "INSERT INTO service_connections
             (id,account_id,service,server_id,remote_user,remote_name,secret,secret_scheme)
@@ -473,9 +731,9 @@ async fn finish(
     )
     .bind(id)
     .bind(account)
-    .bind(server.id)
-    .bind(&user.id)
-    .bind(&user.name)
+    .bind(server_id)
+    .bind(&held.user.id)
+    .bind(&held.user.name)
     .bind(sealed)
     .bind(smb::SCHEME)
     .execute(&mut *tx)
@@ -486,5 +744,5 @@ async fn finish(
 
 /// Forget a waiting sign-in, so that it cannot connect after a disconnect.
 fn forget_sign_ins(account: Uuid) {
-    sign_ins().retain(|_, (owner, _)| *owner != account);
+    sign_ins().retain(|_, waiting| waiting.account != account);
 }

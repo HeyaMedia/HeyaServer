@@ -5,14 +5,22 @@ Heya writes to a playlist in Plex only when its owner turns that on.
 
 ## Set up
 
-1. An administrator adds the Plex server by its address, such as
-   `http://192.168.1.2:32400`. Heya asks the server who it is, without a token.
-   This needs a password sign-in; an API token cannot do it. Plain `http` is for
-   addresses at home only. Elsewhere the address must use `https`.
-2. A person signs in with a PIN on the Plex website. Heya keeps the token of
-   that one server, encrypted, and forgets the token of the Plex account.
-3. The person previews or imports playlists. Songs make a playlist, movies and
+1. A person presses Sign in with Plex and allows Heya on the Plex website.
+2. Heya shows the servers that this Plex account can reach. The person chooses
+   one. An administrator's choice adds it to Heya; another account can choose
+   only a server that is added already.
+3. Heya tries the addresses that plex.tv names, those at home first, and keeps
+   the first one where the chosen machine answers. It sends no token before
+   that. It keeps the token of that one server, encrypted, and forgets the token
+   of the Plex account. Only an administrator's sign-in moves an added server to
+   a new address.
+4. The person previews or imports playlists. Songs make a playlist, movies and
    episodes make a list.
+
+An administrator can also add a server by its address, such as
+`http://192.168.1.2:32400`. This needs a password sign-in; an API token cannot do
+it. Plain `http` is for addresses at home only. Elsewhere the address must use
+`https`.
 
 ## Matching
 

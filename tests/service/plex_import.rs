@@ -70,6 +70,11 @@ struct Plex {
     slow: bool,
     /// The change of this number is made and never answered.
     hang_at: Option<usize>,
+    /// Where it listens, and the machine ID it gives when it is another.
+    port: u16,
+    machine: Option<&'static str>,
+    /// What plex.tv lists, when not just this server.
+    offers: Option<Value>,
 }
 
 type Shared = Arc<Mutex<Plex>>;
@@ -100,22 +105,55 @@ async fn user(headers: HeaderMap) -> Response {
     Json(json!({"id": 42, "username": "plexer"})).into_response()
 }
 
-async fn resources(headers: HeaderMap) -> Response {
+async fn resources(State(shared): State<Shared>, headers: HeaderMap) -> Response {
     if token(&headers) != ACCOUNT_TOKEN {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let plex = shared.lock().unwrap();
+    if let Some(offers) = &plex.offers {
+        return Json(offers.clone()).into_response();
+    }
     Json(json!([
-        {"clientIdentifier": "another-machine", "accessToken": "not-this-one"},
-        {"clientIdentifier": MACHINE, "accessToken": SERVER_TOKEN},
+        {"clientIdentifier": "a-player", "provides": "player", "accessToken": "not-this-one"},
+        offered(MACHINE, "Home", &[plex.port]),
     ]))
     .into_response()
+}
+
+/// A server as plex.tv lists it, with these ports on this computer.
+fn offered(machine: &str, name: &str, ports: &[u16]) -> Value {
+    let ways: Vec<Value> = ports
+        .iter()
+        .map(|port| {
+            json!({"uri": format!("https://127.0.0.1:{port}"), "address": "127.0.0.1",
+                   "port": port, "local": true, "relay": false})
+        })
+        .collect();
+    json!({"clientIdentifier": machine, "name": name, "provides": "server",
+           "accessToken": SERVER_TOKEN, "owned": true, "connections": ways})
+}
+
+/// Allow Heya, then connect to `machine`.
+async fn choose(api: &Api<'_>, path: &str, machine: &str) {
+    eventually("to choose", async || {
+        (api.get(path).await["state"] == "choose").then_some(())
+    })
+    .await;
+    api.request(
+        Method::POST,
+        &format!("{path}/server"),
+        Some(&json!({"machine_id": machine})),
+        200,
+    )
+    .await;
 }
 
 async fn identity(State(shared): State<Shared>, headers: HeaderMap) -> Json<Value> {
     if headers.contains_key("X-Plex-Token") {
         shared.lock().unwrap().leaked = true;
     }
-    Json(json!({"MediaContainer": {"machineIdentifier": MACHINE}}))
+    let machine = shared.lock().unwrap().machine.unwrap_or(MACHINE);
+    Json(json!({"MediaContainer": {"machineIdentifier": machine}}))
 }
 
 fn refusal(plex: &Plex, headers: &HeaderMap) -> Option<Response> {
@@ -348,6 +386,7 @@ async fn search(
 async fn stand_in(shared: Shared) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    shared.lock().unwrap().port = address.port();
     let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let worst = most.clone();
     let watched = shared.clone();
@@ -696,7 +735,7 @@ async fn plex_playlist_import() {
         .request(
             Method::POST,
             "/v1/services/plex/sign-in",
-            Some(&json!({"server_id": server_id})),
+            Some(&json!({})),
             200,
         )
         .await;
@@ -713,6 +752,7 @@ async fn plex_playlist_import() {
     );
     owner.request(Method::GET, &path, None, 404).await;
     shared.lock().unwrap().allowed = true;
+    choose(&api, &path, MACHINE).await;
     eventually("signed in", async || {
         (api.get(&path).await["state"] == "done").then_some(())
     })
@@ -946,13 +986,18 @@ async fn plex_playlist_import() {
         .execute(&mut *held)
         .await
         .unwrap();
-    api.request(
-        Method::POST,
-        "/v1/services/plex/sign-in",
-        Some(&json!({"server_id": server_id})),
-        200,
-    )
-    .await;
+    let sign_in = api
+        .request(
+            Method::POST,
+            "/v1/services/plex/sign-in",
+            Some(&json!({})),
+            200,
+        )
+        .await;
+    let path = format!(
+        "/v1/services/plex/sign-in/{}",
+        sign_in["id"].as_str().unwrap()
+    );
     let waiting = async |count: i64| {
         eventually("waiting for the account", async || {
             let waiting: i64 = sqlx::query_scalar(
@@ -971,6 +1016,7 @@ async fn plex_playlist_import() {
         async {
             waiting(1).await;
             shared.lock().unwrap().allowed = true;
+            choose(&api, &path, MACHINE).await;
             waiting(2).await;
             held.commit().await.unwrap();
         }
@@ -1048,7 +1094,7 @@ async fn plex_playlist_write() {
     visible_tracks(&db, 5).await;
     worker.stop().await;
 
-    let added = owner
+    owner
         .request(
             Method::POST,
             "/v1/admin/service-servers",
@@ -1061,7 +1107,7 @@ async fn plex_playlist_write() {
         .request(
             Method::POST,
             "/v1/services/plex/sign-in",
-            Some(&json!({"server_id": added["id"]})),
+            Some(&json!({})),
             200,
         )
         .await;
@@ -1069,6 +1115,7 @@ async fn plex_playlist_write() {
         "/v1/services/plex/sign-in/{}",
         sign_in["id"].as_str().unwrap()
     );
+    choose(&api, &path, MACHINE).await;
     eventually("signed in", async || {
         (api.get(&path).await["state"] == "done").then_some(())
     })
@@ -1524,4 +1571,166 @@ async fn plex_playlist_write() {
     }
     assert_eq!(writes(&shared), count);
     server.stop().await;
+}
+
+#[tokio::test]
+async fn plex_sign_in() {
+    let shared = Shared::default();
+    let (plex_url, _) = stand_in(shared.clone()).await;
+    let other = Shared::default();
+    other.lock().unwrap().machine = Some("another-machine");
+    let (_keep, _) = stand_in(other.clone()).await;
+    let (port, wrong) = (shared.lock().unwrap().port, other.lock().unwrap().port);
+    // A port where nothing listens.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let offers = |ports: &[u16]| {
+        let mut shared_one = offered("gone-machine", "Gone", &[dead]);
+        shared_one["owned"] = json!(false);
+        shared_one["sourceTitle"] = json!("friend");
+        json!([
+            {"clientIdentifier": "a-player", "provides": "player", "accessToken": "other"},
+            shared_one,
+            // The same machine as somebody shares it: the own entry wins.
+            {"clientIdentifier": MACHINE, "name": "Shared", "provides": "server",
+             "accessToken": "other", "owned": false, "connections": []},
+            offered(MACHINE, "Home", ports),
+        ])
+    };
+    {
+        let mut plex = shared.lock().unwrap();
+        plex.offers = Some(offers(&[dead, wrong, port]));
+        plex.allowed = true;
+    }
+
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_PLEX_TV_URL", plex_url.clone());
+    service.setting("HEYA_PLEX_SIGN_IN_SECONDS", "15");
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner_login = service.create_account("owner", true).await;
+    let listener_login = service.create_account("listener", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_login).await;
+    let api = Api::login(&service, &server, &listener_login).await;
+    let pause = || tokio::time::sleep(std::time::Duration::from_secs(5));
+    let start = async |api: &Api<'_>| {
+        let sign_in = api
+            .request(
+                Method::POST,
+                "/v1/services/plex/sign-in",
+                Some(&json!({})),
+                200,
+            )
+            .await;
+        let path = format!(
+            "/v1/services/plex/sign-in/{}",
+            sign_in["id"].as_str().unwrap()
+        );
+        eventually("to choose", async || {
+            (api.get(&path).await["state"] == "choose").then_some(())
+        })
+        .await;
+        path
+    };
+    let pick = async |api: &Api<'_>, path: &str, machine: &str, status: u16| {
+        api.request(
+            Method::POST,
+            &format!("{path}/server"),
+            Some(&json!({"machine_id": machine})),
+            status,
+        )
+        .await
+    };
+    let ended = async |api: &Api<'_>, path: &str| {
+        eventually("an answer", async || {
+            let state = api.get(path).await;
+            (state["state"] != "connecting").then_some(state)
+        })
+        .await
+    };
+    let stored = async || {
+        sqlx::query_scalar::<_, String>("SELECT url FROM service_servers")
+            .fetch_all(&db)
+            .await
+            .unwrap()
+    };
+
+    // Another account adds no server.
+    let path = start(&api).await;
+    let list = api.get(&path).await["servers"].take();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["name"], "Home");
+    assert_eq!(list[0]["reason"], "ask_admin");
+    assert_eq!(list[1]["owner"], "friend");
+    let refused = pick(&api, &path, MACHINE, 409).await;
+    assert_eq!(refused, json!({"code": "ask_admin"}));
+    assert!(stored().await.is_empty());
+
+    // An administrator does. A failed choice leaves the other ones.
+    let path = start(&owner).await;
+    assert_eq!(owner.get(&path).await["servers"][0]["reason"], Value::Null);
+    pick(&owner, &path, "gone-machine", 200).await;
+    let state = ended(&owner, &path).await;
+    assert_eq!(state["state"], "choose");
+    assert_eq!(state["error"], "server_unreachable");
+    pick(&owner, &path, MACHINE, 200).await;
+    assert_eq!(ended(&owner, &path).await["state"], "done");
+    let good = format!("http://127.0.0.1:{port}");
+    assert_eq!(stored().await, std::slice::from_ref(&good));
+
+    pause().await;
+    let path = start(&api).await;
+    assert_eq!(api.get(&path).await["servers"][0]["known"], true);
+    pick(&api, &path, MACHINE, 200).await;
+    assert_eq!(ended(&api, &path).await["state"], "done");
+
+    // The stored address is dead: only an administrator moves the server.
+    let old = format!("http://127.0.0.1:{dead}");
+    sqlx::query("UPDATE service_servers SET url=$1")
+        .bind(&old)
+        .execute(&db)
+        .await
+        .unwrap();
+    pause().await;
+    let path = start(&api).await;
+    pick(&api, &path, MACHINE, 200).await;
+    assert_eq!(ended(&api, &path).await["error"], "server_unreachable");
+    assert_eq!(stored().await, [old]);
+    let path = start(&owner).await;
+    pick(&owner, &path, MACHINE, 200).await;
+    assert_eq!(ended(&owner, &path).await["state"], "done");
+    assert_eq!(stored().await, [good]);
+
+    // Another machine answers where the chosen one should.
+    sqlx::query("DELETE FROM service_servers")
+        .execute(&db)
+        .await
+        .unwrap();
+    shared.lock().unwrap().offers = Some(offers(&[wrong]));
+    pause().await;
+    let path = start(&owner).await;
+    pick(&owner, &path, MACHINE, 200).await;
+    assert_eq!(ended(&owner, &path).await["error"], "wrong_machine");
+    assert!(stored().await.is_empty());
+
+    // The code runs out, and no token is left to choose with.
+    eventually("expired", async || {
+        (owner.get(&path).await["state"] == "expired").then_some(())
+    })
+    .await;
+    pick(&owner, &path, MACHINE, 404).await;
+
+    // No token was sent to a server before it gave its machine ID, and none
+    // is in the log.
+    assert!(!shared.lock().unwrap().leaked);
+    assert!(!other.lock().unwrap().leaked);
+    let log = server.log();
+    assert!(!log.contains(ACCOUNT_TOKEN) && !log.contains(SERVER_TOKEN));
 }

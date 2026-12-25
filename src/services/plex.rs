@@ -6,12 +6,13 @@
 //! header, after the server has given its machine ID.
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
 use chrono::{DateTime, Utc};
+use futures_util::{StreamExt, stream};
 use reqwest::{
     Client, Method, RequestBuilder, Response, Url,
     header::{ACCEPT, HeaderValue, RETRY_AFTER},
@@ -48,6 +49,11 @@ static ACCOUNT_SERVICE: LazyLock<String> = LazyLock::new(|| {
             |value| value.trim_end_matches('/').to_owned(),
         )
 });
+
+/// Whether the account service is the tests' imitation.
+pub(crate) fn imitated() -> bool {
+    *ACCOUNT_SERVICE != PLEX_TV
+}
 
 fn loopback(address: &str) -> bool {
     Url::parse(address).is_ok_and(|url| {
@@ -87,6 +93,10 @@ impl Secret {
 
     pub(crate) fn bytes(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+
+    pub(crate) fn copy(&self) -> Self {
+        Self(self.0.clone())
     }
 
     fn header(&self) -> Result<HeaderValue, Stop> {
@@ -258,30 +268,210 @@ pub(crate) async fn user(client_id: &str, token: &Secret) -> Result<User, Stop> 
     })
 }
 
-/// The token of one server for this account. `no_access` when the account has
-/// none there.
-pub(crate) async fn server_token(
-    client_id: &str,
-    token: &Secret,
-    machine_id: &str,
-) -> Result<Secret, Stop> {
+/// One address of a server, as plex.tv names it.
+struct Way {
+    uri: String,
+    address: String,
+    port: u16,
+    local: bool,
+    relay: bool,
+}
+
+/// A server that this account can reach, with its token for that account.
+pub(crate) struct Offered {
+    pub(crate) machine_id: String,
+    pub(crate) name: String,
+    /// Who shares it. `None` for an own server.
+    pub(crate) owner: Option<String>,
+    pub(crate) owned: bool,
+    pub(crate) home: bool,
+    /// plex.tv sees the server behind the address that Heya comes from.
+    pub(crate) local: bool,
+    pub(crate) online: bool,
+    ways: Vec<Way>,
+    pub(crate) token: Secret,
+}
+
+impl Offered {
+    /// Its addresses, the best first: HTTPS at home, plain HTTP at home for a
+    /// network that does not resolve those names, HTTPS from outside, a relay.
+    pub(crate) fn addresses(&self) -> Vec<String> {
+        let home = |way: &&Way| way.local && !way.relay;
+        let https = |way: &Way| way.uri.starts_with("https://");
+        let plain = |way: &Way| {
+            let ip: IpAddr = way.address.parse().ok()?;
+            private_ip(ip).then(|| format!("http://{}", SocketAddr::new(ip, way.port)))
+        };
+        let mut all: Vec<String> = Vec::new();
+        for url in (self.ways.iter().filter(home))
+            .filter(|way| https(way))
+            .map(|way| way.uri.clone())
+            .chain(self.ways.iter().filter(home).filter_map(plain))
+            .chain(
+                (self.ways.iter())
+                    .filter(|way| !way.local && !way.relay && https(way))
+                    .map(|way| way.uri.clone()),
+            )
+            .chain(
+                (self.ways.iter())
+                    .filter(|way| way.relay && https(way))
+                    .map(|way| way.uri.clone()),
+            )
+            .filter_map(|url| address(&url))
+        {
+            if !all.contains(&url) && all.len() < MAX_ADDRESSES {
+                all.push(url);
+            }
+        }
+        all
+    }
+}
+
+/// The servers of this account.
+pub(crate) async fn resources(client_id: &str, token: &Secret) -> Result<Vec<Offered>, Stop> {
     let call = account_call(
         Method::GET,
-        "/api/v2/resources?includeHttps=1",
+        "/api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=1",
         client_id,
         Some(token),
     )?;
     let mut answer = json(send(call, "service_unavailable").await?).await?;
-    let mut found = None;
+    let mut all: Vec<Offered> = Vec::new();
     for resource in answer.as_array_mut().ok_or(Stop("service_unavailable"))? {
-        if let Value::String(value) = resource["accessToken"].take() {
-            let value = Zeroizing::new(value);
-            if resource["clientIdentifier"].as_str() == Some(machine_id) {
-                found = Secret::new(&value);
-            }
+        let token = match resource["accessToken"].take() {
+            Value::String(value) => Secret::new(&Zeroizing::new(value)),
+            _ => None,
+        };
+        let serves = resource["provides"]
+            .as_str()
+            .is_some_and(|provides| provides.split(',').any(|kind| kind == "server"));
+        let machine_id = resource["clientIdentifier"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 160);
+        let (Some(token), Some(machine_id), true) = (token, machine_id, serves) else {
+            continue;
+        };
+        let owned = resource["owned"].as_bool().unwrap_or(false);
+        let ways = resource["connections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|way| {
+                Some(Way {
+                    uri: way["uri"].as_str()?.to_owned(),
+                    address: way["address"].as_str()?.to_owned(),
+                    port: way["port"].as_u64()?.try_into().ok()?,
+                    local: way["local"].as_bool().unwrap_or(false),
+                    relay: way["relay"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect();
+        let offered = Offered {
+            machine_id: machine_id.to_owned(),
+            name: Some(text(&resource["name"]))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "Plex".to_owned()),
+            owner: (!owned)
+                .then(|| text(&resource["sourceTitle"]))
+                .filter(|owner| !owner.is_empty()),
+            owned,
+            home: resource["home"].as_bool().unwrap_or(false),
+            local: resource["publicAddressMatches"].as_bool().unwrap_or(false),
+            online: resource["presence"].as_bool().unwrap_or(false),
+            ways,
+            token,
+        };
+        // A machine is listed once, and the account's own entry wins: a shared
+        // one never gives the address of an own server.
+        match all.iter_mut().find(|o| o.machine_id == offered.machine_id) {
+            Some(listed) if offered.owned && !listed.owned => *listed = offered,
+            Some(_) => {}
+            None => all.push(offered),
         }
     }
-    found.ok_or(Stop("no_access"))
+    Ok(all)
+}
+
+// An address that plex.tv names.
+
+/// Addresses that are tried for one server.
+const MAX_ADDRESSES: usize = 12;
+const PROBE: Duration = Duration::from_secs(5);
+const ALL_PROBES: Duration = Duration::from_secs(20);
+
+/// Never asked: this computer, link-local (where clouds keep their metadata) and
+/// what is no single machine. The tests' imitation is on this computer.
+fn refused(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let special = match ip {
+        IpAddr::V4(ip) => {
+            ip.is_link_local() || ip.is_broadcast() || ip.octets() == [100, 100, 100, 200]
+        }
+        IpAddr::V6(ip) => {
+            ip.is_unicast_link_local() || ip.segments() == [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254]
+        }
+    };
+    special || ip.is_unspecified() || ip.is_multicast() || (ip.is_loopback() && !imitated())
+}
+
+/// Whether the machine `machine_id` answers at `url`. No token is sent.
+async fn probe(url: &str, machine_id: &str) -> Result<(), Stop> {
+    let unreachable = || Stop("server_unreachable");
+    let parsed = Url::parse(url).map_err(|_| unreachable())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(unreachable)?
+        .trim_matches(['[', ']']);
+    let port = parsed.port_or_known_default().ok_or_else(unreachable)?;
+    let ask = async {
+        if crate::outbound::blocked(host) {
+            return Err(unreachable());
+        }
+        let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| unreachable())?
+            .collect();
+        if found.is_empty()
+            || found.iter().any(|address| refused(address.ip()))
+            || (parsed.scheme() == "http" && !found.iter().all(|address| private_ip(address.ip())))
+        {
+            return Err(unreachable());
+        }
+        let client = configured(crate::outbound::direct())
+            .resolve_to_addrs(host, &found)
+            .build()
+            .map_err(|_| unreachable())?;
+        match ask_identity(&client, url).await {
+            Ok(found) if found == machine_id => Ok(()),
+            Ok(_) => Err(Stop("wrong_machine")),
+            Err(_) => Err(unreachable()),
+        }
+    };
+    tokio::time::timeout(PROBE, ask)
+        .await
+        .map_err(|_| unreachable())?
+}
+
+/// The first address in this order where the machine answers. A few are asked
+/// at once.
+pub(crate) async fn find(urls: Vec<String>, machine_id: &str) -> Result<String, Stop> {
+    let first = async {
+        let mut answers = stream::iter(urls)
+            .map(|url| async move { probe(&url, machine_id).await.map(|()| url) })
+            .buffered(3);
+        let mut why = Stop("server_unreachable");
+        while let Some(answer) = answers.next().await {
+            match answer {
+                Ok(url) => return Ok(url),
+                Err(stop) if stop.0 == "wrong_machine" => why = stop,
+                Err(_) => {}
+            }
+        }
+        Err(why)
+    };
+    tokio::time::timeout(ALL_PROBES, first)
+        .await
+        .map_err(|_| Stop("server_unreachable"))?
 }
 
 // A server at home.

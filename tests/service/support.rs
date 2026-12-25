@@ -487,7 +487,7 @@ impl RunningService {
         format!("{}{path}", self.url.as_deref().expect("HTTP service URL"))
     }
 
-    fn log(&self) -> String {
+    pub fn log(&self) -> String {
         fs::read_to_string(self.data.path().join("service.log")).unwrap_or_default()
     }
 

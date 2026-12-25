@@ -149,21 +149,42 @@ async fn disconnect(
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 #[schemars(rename = "StartServiceSignIn")]
-struct StartSignIn {
-    server_id: Uuid,
-}
+struct StartSignIn {}
 
 async fn start_sign_in(
     SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
-    Json(input): Json<StartSignIn>,
+    Json(StartSignIn {}): Json<StartSignIn>,
 ) -> Result<Json<connect::SignIn>, ApiError> {
-    connect::start_sign_in(&pool, session.user, input.server_id)
+    connect::start_sign_in(&pool, session.user, session.admin)
         .await
         .map(Json)
         .map_err(failed)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "ChooseServiceServer")]
+struct ChooseServer {
+    machine_id: String,
+}
+
+async fn choose_server(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<IdPath>,
+    Json(input): Json<ChooseServer>,
+) -> Result<Json<connect::SignIn>, ApiError> {
+    connect::choose(
+        &pool,
+        session.user,
+        session.admin,
+        path.id,
+        &input.machine_id,
+    )
+    .map(Json)
+    .map_err(failed)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -850,7 +871,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route(
             "/v1/services/plex/sign-in",
             post_with(start_sign_in, |op| {
-                errors::<429>(errors::<404>(signed_in(op), &["not_found"]), &["too_soon"])
+                errors::<429>(signed_in(op), &["too_soon"])
                     .id("startPlexSignIn")
                     .summary("Get a code and the Plex page where the person allows Heya")
                     .response::<200, Json<connect::SignIn>>()
@@ -862,6 +883,15 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 errors::<404>(signed_in(op), &["not_found"])
                     .id("readPlexSignIn")
                     .summary("Read whether the person has allowed Heya")
+                    .response::<200, Json<connect::SignIn>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/plex/sign-in/{id}/server",
+            post_with(choose_server, |op| {
+                errors::<404>(errors::<409>(signed_in(op), &["ask_admin"]), &["not_found"])
+                    .id("choosePlexServer")
+                    .summary("Connect to one of the servers of the sign-in")
                     .response::<200, Json<connect::SignIn>>()
             }),
         )
