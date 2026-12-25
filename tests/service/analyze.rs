@@ -138,6 +138,28 @@ async fn songs_that_are_about_to_play_are_analyzed() {
     let background = waiting(&db, "sonic").await;
     assert!(background > 0);
 
+    // Songs kept ahead are described at once, and nothing is measured for them.
+    let kept = viewer
+        .request(
+            Method::POST,
+            "/v1/play/audio/prepare",
+            Some(&json!({
+                "items": [{"item_id":first}, {"item_id":second}],
+                "profile": {"preset":"native","max_channels":32,"max_opus_channels":2,
+                    "hls":false,"exclusive":true}
+            })),
+            200,
+        )
+        .await;
+    let kept = kept["items"].as_array().unwrap();
+    assert!(
+        kept.iter()
+            .all(|song| song["status"] == "ready" && song["loudness"]["gain_db"].is_null()),
+        "{kept:?}"
+    );
+    assert_eq!(waiting(&db, "sonic_levels").await, 0);
+    assert_eq!(waiting(&db, "sonic_now").await, 0);
+
     // A song that the account may not play is as if it did not exist.
     assert!(ask(&outsider, &[first]).await.is_empty());
     assert_eq!(waiting(&db, "sonic_levels").await, 0);

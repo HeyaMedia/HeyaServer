@@ -133,17 +133,13 @@ async fn download(
     let stream = candidate.stream();
     let (mut loudness, mut gapless) =
         loudness::describe(&candidate.source.probe, stream, wanted.album);
+    // A list of songs never waits and never measures. The client names its
+    // songs through `/v1/songs/analyze`, in playing order, and asks again.
     if profile.bit_perfect {
         loudness.unity();
     } else {
         loudness
-            .fallback(
-                pool,
-                file_id,
-                &stamp,
-                &candidate.source.probe,
-                loudness::patience(true),
-            )
+            .stored(pool, file_id, &stamp, &candidate.source.probe)
             .await?;
     }
     let duration_ms = candidate.plan.duration_ms;

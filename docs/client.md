@@ -182,6 +182,7 @@ Treat that URL as a secret.
 ### Keep songs on the client's disk
 
 `POST /v1/play/audio/prepare` describes up to 20 songs without opening a playback session.
+It answers with the levels that are stored and measures nothing. Send the songs to `POST /v1/songs/analyze` to have them measured.
 Send `items`, each with `item_id` and optionally the chosen `file_id` and `album: true`, and the same `profile` as for `POST /v1/play/audio`.
 
 Each entry in `items` has a `status`:

@@ -121,8 +121,8 @@ pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> 
             waiting.push(found.file_id);
         }
         let levels = match (wanted.playing, wanted.tagged) {
-            (true, false) => 1,
-            (true, true) | (false, false) => 2,
+            (true, _) => 1,
+            (false, false) => 2,
             (false, true) => 3,
         };
         let jobs = [
