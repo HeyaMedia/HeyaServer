@@ -82,6 +82,100 @@ fn typed(name: &str) -> Value {
 
 /// One video or music library with a published hierarchy, and the item of
 /// `kind` in it.
+/// The trigger that spells genres deletes rows of the item while a refresh
+/// writes them, which no statement that deletes rows itself may meet.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_genre_that_changes_its_spelling_survives_refreshes() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let cache = tempfile::tempdir().unwrap();
+    let roots = tempfile::tempdir().unwrap();
+    let root = roots.path().canonicalize().unwrap();
+    let mut index = Catalogue::default();
+    let film = index.root("movie", "Quiet Film", json!({}));
+    index.records.get_mut(&film).unwrap()["record"]["genres"] = json!(["Served;Again"]);
+    let metadata = Metadata::start(index).await;
+    metadata.configure(&mut service, cache.path());
+    service.setting("HEYA_LIBRARY_ROOTS", root.to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let folder = root.join("movies");
+    fs::create_dir_all(&folder).unwrap();
+    fs::File::create(folder.join("Quiet Film (2020).mkv")).unwrap();
+    service
+        .cli(&[
+            "library",
+            "add",
+            "movies",
+            "movies",
+            folder.to_str().unwrap(),
+        ])
+        .await;
+    service
+        .cli(&["library", "configure", "movies", "--enrich", "true"])
+        .await;
+    scan(&service, "movies").await;
+    let genres = async || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT coalesce(string_agg(value,',' ORDER BY ordinal),'') FROM entities_details
+             WHERE key='genre'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let id: Uuid = eventually("the film is published", async || {
+        service.cli(&["metadata", "sync"]).await;
+        sqlx::query_scalar(
+            "SELECT entity_id FROM entity_metadata WHERE provider_entity_key=$1
+                 AND document_key IS NOT NULL",
+        )
+        .bind(film)
+        .fetch_optional(&db)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert_eq!(genres().await, "Served,Again");
+    let server = service.start("serve").await;
+    let api = crate::support::Api::login(&service, &server, &owner).await;
+    for (revision, sent, shown) in [(2, "served;More", "More"), (3, "SERVED;More", "More")] {
+        {
+            let mut index = metadata.index.lock().unwrap();
+            let edition = index.records.get_mut(&film).unwrap();
+            edition["revision"] = json!(revision);
+            edition["record"]["genres"] = json!([sent]);
+            edition["record"]["overview"] = json!(format!("Revision {revision}"));
+        }
+        api.request(
+            Method::POST,
+            &format!("/v1/admin/metadata/{id}/refresh"),
+            None,
+            202,
+        )
+        .await;
+        eventually("refreshed", async || {
+            service.cli(&["metadata", "sync"]).await;
+            let overview: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM entities_details WHERE entity_id=$1 AND key='overview'",
+            )
+            .bind(id)
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+            (overview == Some(format!("Revision {revision}"))).then_some(())
+        })
+        .await;
+        let genres = genres().await;
+        assert!(
+            genres.ends_with(shown) && genres.matches(',').count() == 1,
+            "{genres}"
+        );
+    }
+}
+
 async fn proof(kind: &str) {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;

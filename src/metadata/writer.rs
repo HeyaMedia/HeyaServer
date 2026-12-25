@@ -129,17 +129,38 @@ async fn details(tx: &mut Tx<'_>, id: Uuid, values: Vec<(&str, String)>) -> Resu
         rows.push(value);
         *ordinal += 1;
     }
-    sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND ordinal>=$2")
-        .bind(id)
-        .bind(PROVIDER_ORDINAL)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("INSERT INTO entities_details(entity_id,key,ordinal,value)
-        SELECT $1,d.key,d.ordinal,d.value FROM unnest($2::text[],$3::int[],$4::text[]) d(key,ordinal,value)
-        WHERE NOT EXISTS (SELECT FROM entities_details local WHERE local.entity_id=$1 AND local.key=d.key
-            AND local.ordinal<$5 AND ((d.key IN ('genre','country','studio') AND local.value=d.value)
-              OR d.key IN ('publisher','language','rating_imdb','overview','original_title')))")
-        .bind(id).bind(keys).bind(positions).bind(rows).bind(NFO_ORDINAL).execute(&mut **tx).await?;
+    // Only what differs is written: most refreshes bring the same values. Two
+    // statements, because the trigger that spells genres deletes rows of the
+    // item, which one statement that deletes too may not.
+    const WANT: &str = "SELECT d.key,d.ordinal,d.value
+        FROM unnest($2::text[],$3::int[],$4::text[]) d(key,ordinal,value)
+        WHERE NOT EXISTS (SELECT FROM entities_details local WHERE local.entity_id=$1
+            AND local.key=d.key AND local.ordinal<$5
+            AND ((d.key IN ('genre','country','studio') AND local.value=d.value)
+              OR d.key IN ('publisher','language','rating_imdb','overview','original_title')))";
+    for sql in [
+        format!(
+            "DELETE FROM entities_details s WHERE s.entity_id=$1 AND s.ordinal>=$6
+             AND NOT EXISTS (SELECT FROM ({WANT}) w WHERE w.key=s.key AND w.ordinal=s.ordinal
+                 AND w.value=s.value)"
+        ),
+        format!(
+            "INSERT INTO entities_details(entity_id,key,ordinal,value)
+             SELECT $1,w.key,w.ordinal,w.value FROM ({WANT}) w
+             WHERE w.ordinal>=$6 AND NOT EXISTS (SELECT FROM entities_details s
+                 WHERE s.entity_id=$1 AND s.key=w.key AND s.ordinal=w.ordinal)"
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .bind(&keys)
+            .bind(&positions)
+            .bind(&rows)
+            .bind(NFO_ORDINAL)
+            .bind(PROVIDER_ORDINAL)
+            .execute(&mut **tx)
+            .await?;
+    }
     drop_superseded_nfo(tx, &[id]).await?;
     // Hand edits stay in front of what was written.
     super::apply_edits(tx, &[id]).await?;
