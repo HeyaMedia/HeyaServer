@@ -63,7 +63,7 @@ pub(super) async fn analyze_songs(
     if req.items.len() > MAX {
         return Err(bad("too_many_items"));
     }
-    let found = read(&pool, &session, &req.items).await?;
+    let mut found = read(&pool, &session, &req.items).await?;
     let waiting = events::asked(session.user);
     let still = now::still_waiting(&pool, &waiting).await?;
     let done: Vec<_> = waiting
@@ -106,6 +106,17 @@ pub(super) async fn analyze_songs(
         .filter(|file| !queued.contains(file) && !still.contains(file))
         .collect();
     events::forget(session.user, &idle);
+    // A job can end between the read above and the question what is queued.
+    // What it stored is then read again.
+    let ended = found.iter().any(|song| {
+        let answer = &song.answer;
+        (!answer.loudness.known() || song.one_mix && !answer.audible.known())
+            && !queued.contains(&answer.file_id)
+            && wanted.iter().any(|w| w.file_id == answer.file_id)
+    });
+    if ended {
+        found = read(&pool, &session, &req.items).await?;
+    }
     let songs = found
         .into_iter()
         .map(|mut song| {
