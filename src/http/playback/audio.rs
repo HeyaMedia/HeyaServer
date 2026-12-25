@@ -84,6 +84,8 @@ struct AudioRequest {
     /// may take a few seconds longer, for the volume of a song played first.
     #[serde(default)]
     preload: bool,
+    /// Play this file of the song or chapter and no other, as a party does.
+    file_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -421,7 +423,8 @@ async fn asked(
 /// The file to play. A track takes the file chosen for the queued song, then the
 /// file the account picked for the song, while that file plays. Otherwise it
 /// takes the best quality among its own files and those of its copies, with the
-/// preferred edition first among equal files.
+/// preferred edition first among equal files. A file that the request names is
+/// the only one it takes.
 async fn choose(
     pool: &PgPool,
     session: &Session,
@@ -429,7 +432,11 @@ async fn choose(
     profile: &Profile,
 ) -> Result<Candidate> {
     let item = selection.id;
-    let file = selection.chapter.as_ref().map(|c| c.file_id);
+    let chapter = selection.chapter.as_ref().map(|c| c.file_id);
+    if selection.only.is_some() && chapter.is_some() && chapter != selection.only {
+        return Err(hidden());
+    }
+    let file = selection.only.or(chapter);
     let mut ids = sqlx::query_as::<_, (Uuid, bool)>(
         "SELECT f.id,f.probed_at IS NULL FROM entity_files link JOIN entities i ON i.id=link.entity_id
          JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
@@ -444,6 +451,15 @@ async fn choose(
     .bind(file)
     .fetch_all(pool)
     .await?;
+    if selection.only.is_some() {
+        let &(file_id, pending) = ids.first().ok_or_else(hidden)?;
+        let mut found = consider(pool, session, file_id, pending, profile)
+            .await?
+            .map_err(super::refused)?;
+        files::open(pool, &found.source.file).await?;
+        found.owner = item;
+        return Ok(found);
+    }
     // A file that fails is left out below, so that it cannot fail the request
     // while another file can play.
     let several = ids.len() > 1;
@@ -521,6 +537,8 @@ struct Selection {
     item: Item,
     order: Sequence,
     chapter: Option<Chapter>,
+    /// The file that the request names.
+    only: Option<Uuid>,
 }
 
 async fn select(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Selection> {
@@ -557,6 +575,7 @@ async fn select(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Se
                 item,
                 order,
                 chapter: None,
+                only: None,
             })
         }
         "audiobook" => {
@@ -583,6 +602,7 @@ async fn select(pool: &PgPool, user: Uuid, req: &AudioOrderRequest) -> Result<Se
                 item,
                 order: queue.unwrap_or(chapters),
                 chapter: Some(chapter),
+                only: None,
             })
         }
         _ => Err(bad("not_playable")),
@@ -620,6 +640,7 @@ async fn start_audio(
 ) -> Result<(StatusCode, Json<AudioPlay>)> {
     let quality = req.profile.take_music_quality();
     let mut selection = select(&pool, session.user, &req.order).await?;
+    selection.only = req.file_id;
     let candidate = choose(&pool, &session, &selection, &req.profile).await?;
     if candidate.pending {
         // A first probe may split a whole-file placeholder into embedded chapters.

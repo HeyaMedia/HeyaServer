@@ -422,6 +422,31 @@ async fn music(
         )
         .contains("aac,48000")
     );
+    // A named file is played, or none.
+    let own = start(api, one, json!({})).await["file_id"].take();
+    let foreign = start(api, three, json!({})).await["file_id"].take();
+    let named = json!({"file_id":foreign});
+    play(api, one, "start", named.clone(), 404).await;
+    play(other, three, "start", named.clone(), 404).await;
+    let link = "INSERT INTO entity_files(entity_id,file_id,part_number,library_id)
+         SELECT id,$2,2,library_id FROM entities WHERE id=$1";
+    sqlx::query(link)
+        .bind(Uuid::parse_str(one).unwrap())
+        .bind(id(&foreign))
+        .execute(db)
+        .await
+        .unwrap();
+    for file in [&own, &foreign] {
+        let played = start(api, one, json!({"file_id":file})).await;
+        assert_eq!(&played["file_id"], file);
+        assert_eq!(played["item"]["id"], one);
+    }
+    sqlx::query("DELETE FROM entity_files WHERE entity_id=$1 AND file_id=$2")
+        .bind(Uuid::parse_str(one).unwrap())
+        .bind(id(&foreign))
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 async fn replace(api: &Api<'_>, items: &[&str], purpose: Option<&str>) -> Value {
