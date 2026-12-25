@@ -810,6 +810,10 @@ pub(super) fn bitmap_subtitle(codec: &str) -> bool {
 /// How a player gets one file, within what the account may receive. A file
 /// that only the account's limits stand in the way of is `quality_not_allowed`
 /// or `conversion_not_allowed`.
+///
+/// The previews page keeps the name that follows from this plan: raise
+/// `prepared::NAMES` with a change that gives a file another stream or
+/// duration, or lets another file be planned.
 pub fn decide(
     probe: &Value,
     profile: &Profile,

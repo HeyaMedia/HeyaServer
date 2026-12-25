@@ -1041,6 +1041,11 @@ const LOOKUP_ITEMS: &str = r#",
         SELECT q.* FROM catalog q
         WHERE ($3::text IS NULL OR coalesce(q.state, 'no_match') = $3
                OR ($3 = 'blocked' AND q.state IS NULL))
+          -- The same rows as above say it, but an index answers this one, so that
+          -- the items of one state are not looked for among all.
+          AND ($3::text IS NULL OR $3 IN ('no_match', 'blocked') OR q.id IN (
+                  SELECT entity_id FROM entity_metadata
+                  WHERE match_state = CASE $3 WHEN 'needs_selection' THEN 'needs_review' ELSE $3 END))
           AND (q.state IS NOT NULL OR q.kind <> 'season'
                OR EXISTS (SELECT FROM tv_seasons s WHERE s.id = q.id))
     )"#;

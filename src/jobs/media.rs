@@ -362,17 +362,44 @@ pub(crate) struct Previews {
     pub dropped: u64,
     /// The file itself could not be prepared.
     pub failed: u64,
+    /// Files whose picture name is still to be worked out, in no other number.
+    pub uncounted: u64,
     /// Eligible files without pictures.
     missing: Vec<Target>,
 }
 
+/// Work out up to two batches of the picture names that are due, unless
+/// somebody else is at it.
+pub(crate) async fn name_some_previews(pool: &PgPool) -> Result<()> {
+    http::prepared::mark_old_names(pool).await?;
+    for _ in 0..2 {
+        if !http::prepared::name_due(pool, false).await? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// The same files that the trickplay task accepts, without those that playback
-/// cannot plan. Read from the kept names, so no file is planned here unless it
-/// changed since the last look.
+/// cannot plan. Read from the kept names, so no file is planned here. A file
+/// whose name is still due is not counted but told in `uncounted`.
 pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
     let mut result = Previews::default();
-    http::prepared::mark_old_names(pool).await?;
-    while http::prepared::name_due(pool).await? {}
+    result.uncounted = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*)
+         FROM preview_names_due d
+         JOIN library_files f ON f.id=d.file_id
+         JOIN libraries l ON l.id=f.library_id
+         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id=f.library_path_id
+           AND c.key='share_type'
+         WHERE l.id=$1 AND l.removed_at IS NULL AND l.kind IN ('movies','tv','anime')
+           AND f.status='ok' AND f.class='primary' AND f.probed_at IS NOT NULL
+           AND NOT f.rescan_needed AND NOT f.inspection_pending
+           AND NOT f.verification_needed AND f.duration_ms>0",
+    )
+    .bind(library)
+    .fetch_one(pool)
+    .await? as u64;
     let found: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
         "SELECT f.id,f.content_stamp,p.name,m.outcome
          FROM libraries l
@@ -386,6 +413,7 @@ pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
            AND f.status='ok' AND f.class='primary' AND f.probed_at IS NOT NULL
            AND NOT f.rescan_needed AND NOT f.inspection_pending
            AND NOT f.verification_needed AND f.duration_ms>0 AND p.name IS NOT NULL
+           AND NOT EXISTS (SELECT FROM preview_names_due d WHERE d.file_id=f.id)
          ORDER BY f.id",
     )
     .bind(library)
@@ -424,6 +452,9 @@ pub(crate) struct QueuedPreviews {
 /// Queue pictures for every file that lacks them. These jobs take the lowest
 /// priority, so files that someone plays stay first.
 pub(crate) async fn queue_previews(pool: &PgPool, library: Uuid) -> Result<QueuedPreviews> {
+    http::prepared::mark_old_names(pool).await?;
+    // Every file is queued, so every name is needed first.
+    while http::prepared::name_due(pool, true).await? {}
     let missing = previews(pool, library).await?.missing;
     let outstanding: std::collections::HashSet<(String, String)> = sqlx::query_as(
         "SELECT args->>'item_id',args->>'stamp' FROM river_job
@@ -630,7 +661,7 @@ pub(super) async fn maintain(pool: &PgPool) -> Result<()> {
         // The previews page counts from kept names. Catch them up here, so
         // that it has little left to do.
         for _ in 0..8 {
-            match http::prepared::name_due(pool).await {
+            match http::prepared::name_due(pool, false).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {

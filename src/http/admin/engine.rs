@@ -634,6 +634,9 @@ struct LibraryPreviews {
     dropped: u64,
     /// Files that are at fault themselves, so no pictures can be made.
     failed: u64,
+    /// Files that are not looked at yet, after a start or a change. They are in
+    /// none of the other numbers.
+    uncounted: u64,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -654,6 +657,11 @@ async fn previews(_: Admin, State(pool): State<PgPool>) -> Result<Json<Previews>
     )
     .fetch_all(&pool)
     .await?;
+    // Name a few batches here and leave the rest to the worker, so that the
+    // page does not wait for them all.
+    media::name_some_previews(&pool)
+        .await
+        .map_err(ApiError::unavailable)?;
     let mut libraries = Vec::new();
     for (library_id, name, kind) in found {
         let coverage = media::previews(&pool, library_id)
@@ -667,6 +675,7 @@ async fn previews(_: Admin, State(pool): State<PgPool>) -> Result<Json<Previews>
             eligible: coverage.eligible,
             dropped: coverage.dropped,
             failed: coverage.failed,
+            uncounted: coverage.uncounted,
         });
     }
     Ok(Json(Previews {

@@ -399,6 +399,8 @@ async fn whole_library(pool: &PgPool) -> sqlx::Result<sqlx::Transaction<'static,
     sqlx::query("SET LOCAL enable_nestloop = off")
         .execute(&mut *tx)
         .await?;
+    // Compiling these joins costs more than it saves.
+    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
     Ok(tx)
 }
 

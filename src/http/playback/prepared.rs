@@ -253,15 +253,31 @@ async fn plan_names(pool: &PgPool, files: &[(Uuid, String)]) -> Result<HashMap<U
 /// Keep the picture name of the video files that are marked as due, so that
 /// the previews page counts them without planning. Reads no media and starts
 /// no work. A file that changes while it is planned stays marked. True while
-/// more are due.
-pub(crate) async fn name_due(pool: &PgPool) -> Result<bool> {
+/// more are due. One caller names at a time: with `wait` this one waits for its
+/// turn, and without it leaves the names to the other caller.
+pub(crate) async fn name_due(pool: &PgPool, wait: bool) -> Result<bool> {
     const TOGETHER: usize = 500;
+    // Held over the planning too, so that an older plan is never written over a
+    // newer one. Changes to files do not take it.
+    let mut tx = pool.begin().await?;
+    if wait {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('preview_names'))")
+            .execute(&mut *tx)
+            .await?;
+    } else if !sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_xact_lock(hashtext('preview_names'))",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        return Ok(false);
+    }
     let due: Vec<(Uuid, i32, String)> = sqlx::query_as(
         "SELECT d.file_id,d.changes,f.content_stamp FROM preview_names_due d
          JOIN library_files f ON f.id=d.file_id LIMIT $1",
     )
     .bind(TOGETHER as i64)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     if due.is_empty() {
         return Ok(false);
@@ -269,7 +285,6 @@ pub(crate) async fn name_due(pool: &PgPool) -> Result<bool> {
     let files: Vec<_> = due.iter().map(|d| (d.0, d.2.clone())).collect();
     let planned = plan_names(pool, &files).await?;
     let ids: Vec<_> = due.iter().map(|d| d.0).collect();
-    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO preview_names(file_id,stamp,format,name)
          SELECT f.id,d.stamp,$4,d.name FROM unnest($1::uuid[],$2::text[],$3::text[]) d(id,stamp,name)
@@ -280,12 +295,15 @@ pub(crate) async fn name_due(pool: &PgPool) -> Result<bool> {
     .bind(&ids)
     .bind(due.iter().map(|d| d.2.as_str()).collect::<Vec<_>>())
     .bind(ids.iter().map(|id| planned.get(id)).collect::<Vec<_>>())
-    .bind(FORMAT)
+    .bind(names_format())
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "DELETE FROM preview_names_due d USING unnest($1::uuid[],$2::int[]) done(id,changes)
-         WHERE d.file_id=done.id AND d.changes=done.changes",
+        "DELETE FROM preview_names_due WHERE file_id IN (
+             SELECT d.file_id FROM preview_names_due d
+             JOIN unnest($1::uuid[],$2::int[]) done(id,changes)
+               ON d.file_id=done.id AND d.changes=done.changes
+             FOR UPDATE OF d SKIP LOCKED)",
     )
     .bind(&ids)
     .bind(due.iter().map(|d| d.1).collect::<Vec<_>>())
@@ -301,7 +319,7 @@ pub(crate) async fn mark_old_names(pool: &PgPool) -> Result<()> {
         "INSERT INTO preview_names_due(file_id)
          SELECT file_id FROM preview_names WHERE format<>$1 ON CONFLICT DO NOTHING",
     )
-    .bind(FORMAT)
+    .bind(names_format())
     .execute(pool)
     .await?;
     Ok(())
@@ -309,6 +327,15 @@ pub(crate) async fn mark_old_names(pool: &PgPool) -> Result<()> {
 
 /// The format of what is made of a video. A new one makes every file due.
 pub(crate) const FORMAT: &str = "v1";
+
+/// The rules that give a file its picture name. A new one makes every name due
+/// and leaves what is made of the videos.
+const NAMES: u32 = 1;
+
+/// What the kept picture names were worked out under.
+fn names_format() -> String {
+    format!("{FORMAT}:{NAMES}")
+}
 
 /// The file itself cannot be prepared, so another attempt would not either.
 #[derive(Debug)]
