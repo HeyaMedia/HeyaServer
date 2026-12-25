@@ -69,6 +69,8 @@ mod playback;
 mod playback_control;
 #[path = "service/profile.rs"]
 mod profile;
+#[path = "service/profile_events.rs"]
+mod profile_events;
 #[path = "service/progress.rs"]
 mod progress;
 #[path = "service/progressive.rs"]

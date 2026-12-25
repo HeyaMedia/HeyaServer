@@ -557,10 +557,7 @@ async fn visibility(
         2
     );
     let cursor = &current["cursor"];
-    assert_eq!(
-        alice.feed(Some(cursor), 200).await["sections"],
-        current["sections"]
-    );
+    assert_eq!(alice.feed(Some(cursor), 200).await["sections"], json!({}));
     let revision = text(&current["sections"]["preferences"]["revision"]);
     let changed = device
         .change("preferences", revision, json!({"ambient":true}), 200)
@@ -904,7 +901,10 @@ async fn profile_operations_queue_and_change_feed() {
     };
     let (initial, parallel) = tokio::join!(alice.feed(None, 200), alice.feed(None, 200));
     assert_eq!(initial["sections"], parallel["sections"]);
-    assert_ne!(initial["cursor"], parallel["cursor"]);
+    assert_eq!(
+        initial["cursor"], parallel["cursor"],
+        "nothing changed between them"
+    );
     assert_eq!(
         keys(&initial["sections"]),
         BTreeSet::from([
@@ -923,10 +923,8 @@ async fn profile_operations_queue_and_change_feed() {
         ])
     );
     let cursor = &initial["cursor"];
-    assert_eq!(
-        device.feed(Some(cursor), 200).await["sections"],
-        initial["sections"]
-    );
+    // Nothing to read while nothing changed.
+    assert_eq!(device.feed(Some(cursor), 200).await["sections"], json!({}));
     lists(&service, &alice, &device, &bob, &ids, cursor).await;
     let playlist = playlists(&alice, &device, &ids).await;
     editing_queue(&alice, &device, &ids).await;

@@ -46,10 +46,36 @@ pub(super) async fn read(
 }
 
 async fn read_feed(pool: &PgPool, session: Session, input: Since) -> Result<Feed, ApiError> {
-    // Older clients still send a cursor. Each response is a fresh, grant-filtered snapshot.
-    let _ = input.since;
     let mut tx = snapshot(pool).await?;
+    // Everything that a section reads: the counters of the profile, the account
+    // with its age limit, its libraries and their newest change, and the files
+    // behind its audiobook chapters. While these stand, none is read.
+    let cursor: Uuid = sqlx::query_scalar(
+        "SELECT md5(concat_ws('/',$1::uuid,(SELECT xmin FROM accounts WHERE id=$1),
+             (SELECT string_agg(concat_ws(':',l.id,l.removed_at,(SELECT changed_at FROM entities e
+                  WHERE e.library_id=l.id ORDER BY changed_at DESC LIMIT 1)),
+                  ',' ORDER BY l.id)
+                FROM library_access g JOIN libraries l ON l.id=g.library_id WHERE g.account_id=$1),
+             (SELECT string_agg(concat_ws(':',f.id,f.status,f.probed_at),',' ORDER BY f.id)
+                FROM (SELECT DISTINCT i.entity_id FROM lists l JOIN list_items i ON i.list_id=l.id
+                      WHERE l.account_id=$1 AND (i.bookmark_chapter_id IS NOT NULL
+                          OR i.bookmark_file_id IS NOT NULL)) held
+                JOIN entity_files ef USING(entity_id) JOIN library_files f ON f.id=ef.file_id),
+             (SELECT string_agg(section||':'||revision,',' ORDER BY section)
+                FROM profile_marks WHERE account_id=$1)))::uuid",
+    )
+    .bind(session.user)
+    .fetch_one(&mut *tx)
+    .await?;
     let mut sections = BTreeMap::new();
+    if input.since == Some(cursor) {
+        tx.commit().await?;
+        return Ok(Feed {
+            cursor,
+            server_time: Utc::now(),
+            sections,
+        });
+    }
     // The account has one revision, and the snapshot holds it still.
     let revision = current_revision(&mut tx, session.user, Section::Queue).await?;
     for section in Section::ALL {
@@ -67,7 +93,7 @@ async fn read_feed(pool: &PgPool, session: Session, input: Since) -> Result<Feed
     }
     tx.commit().await?;
     Ok(Feed {
-        cursor: Uuid::now_v7(),
+        cursor,
         server_time: Utc::now(),
         sections,
     })

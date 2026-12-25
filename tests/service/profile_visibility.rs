@@ -13,8 +13,13 @@ use super::super::support::eventually;
 use super::{Api, Media, Postgres, Profile, Service, catalog, grant, rows};
 
 async fn unchanged(profile: &Profile<'_>, prior: &Value) {
-    let next = refreshed(profile, &prior["cursor"]).await;
-    assert_eq!(next["sections"], prior["sections"]);
+    let next = profile.feed(Some(&prior["cursor"]), 200).await;
+    // The same cursor says that nothing was read; a new one reads the same.
+    if next["cursor"] == prior["cursor"] {
+        assert_eq!(next["sections"], json!({}));
+    } else {
+        assert_eq!(next["sections"], prior["sections"]);
+    }
 }
 
 async fn refreshed(profile: &Profile<'_>, cursor: &Value) -> Value {

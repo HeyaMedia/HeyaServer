@@ -168,6 +168,18 @@ pub(super) fn paused(account: Uuid, session: Uuid) -> Option<bool> {
     playing.item.map(|_| playing.paused)
 }
 
+/// Whether the account has players that report and none of them plays.
+pub(super) fn resting(account: Uuid) -> bool {
+    accounts().get(&account).is_some_and(|players| {
+        let mut live = players
+            .values()
+            .filter(|player| player.at.elapsed() < STALE)
+            .peekable();
+        live.peek().is_some()
+            && live.all(|player| player.playing.item.is_none() || player.playing.paused)
+    })
+}
+
 /// Hand a command to a session's player. False when it is not connected.
 pub(super) fn send_to(account: Uuid, session: Uuid, command: Instruction) -> bool {
     if connected(account, session).is_none() {

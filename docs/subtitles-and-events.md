@@ -141,7 +141,7 @@ The audit log records the account and title of each command. It never records th
 | Marker | Read after a change |
 | --- | --- |
 | `library` | Compare `GET /v1/browse/revision` with the current page. Discard protected data if grants changed. |
-| `profile` | Use `GET /v1/profile/changes` with the last accepted `since` cursor. Keep pending local edits in the profile store. |
+| `profile` | Use `GET /v1/profile/changes` with the last accepted `since` cursor. Keep pending local edits in the profile store. `sections` and `edit_revision` say [what changed](profile.md#change-feed). |
 | `jobs` | Refresh visible administrator job and scan panels. |
 | `admin` | Refresh visible administrator status panels. |
 
@@ -200,7 +200,6 @@ The server-sent event feed samples every two seconds and sends keepalive comment
 | HTTP 401 or 404 | Sign in again or reopen the authorized playback. Older servers may lack these endpoints. |
 | HTTP 409 | The file changed. Reopen playback after the library reflects the current file. |
 | HTTP 429 | The server has no free slots. Retain the current tracks or continue polling. |
-| Expired profile cursor | Discard the cursor after HTTP 410 and read the complete profile in the current scope. |
 | Stream loss or invalid frame | Reconnect and refresh authorized resources. Clear the old stream and markers on a session change. |
 
 ## Source

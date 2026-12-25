@@ -557,11 +557,9 @@ Review moves and deletions against the new state before trying again. Use a new 
 
 ### Change feed
 
-Use `GET /v1/profile/changes` to start reading the account's profile, then send `GET /v1/profile/changes?since=<cursor>` to check for changes.
-The first request includes every profile section. Later requests include a first page for each section changed since the cursor.
-Legacy updates also appear in the feed. A request with no changes returns the same cursor and an empty `sections` object.
-Poll this route every five seconds while the app is visible. Check immediately when the app returns to the foreground or the device wakes.
-Increase the delay after repeated failures and vary the retry interval across devices. The feed includes preferences.
+Use `GET /v1/profile/changes` to read the account's profile, then send `GET /v1/profile/changes?since=<cursor>` to check for changes.
+Without `since`, the answer holds the first page of every section. With the cursor of an answer, `sections` is empty
+and the cursor is the same while nothing changed. After any change, the answer holds every section again.
 
 ```json
 {
@@ -573,6 +571,15 @@ Increase the delay after repeated failures and vary the retry interval across de
 }
 ```
 
+The `profile` event of [live events](subtitles-and-events.md#live-events) tells a client when to ask.
+Its `sections` object holds one counter for each part of the profile: the sections of the feed, `progress`, `history`,
+`podcasts`, and `radio`. A counter only grows. Read a part again when its counter differs from the one you hold.
+A part that is missing never changed. `edit_revision` is the revision of the account's own edits, the same value as
+`applied_revision` in the answer to an edit.
+
+The server sends a change of the profile at once. A change of only `progress` and `history` while the account plays
+something, and a change of only the library, can come up to 10 seconds later.
+
 Replace the cached section after all its pages have loaded. Fetch remaining pages from `GET /v1/profile/{section}`.
 Send `format=operations`, `after` from `next`, and the section's `revision` on each continuation request.
 Use `format=operations` on a direct read to get the same format as the feed.
@@ -581,14 +588,7 @@ In this format, list entries contain `name`, `items`, and `count`. Playlist entr
 The queue entry contains `items`, `index`, and `count`. Counts include only visible members.
 For loved sections, `order` contains the IDs on that page and `count` contains the full visible count.
 
-Keep the cursor after applying the response. A new session for the same account can resume from that cursor.
-Treat the cursor as opaque. Each session reuses its cursor for the same snapshot.
-The server keeps up to 128 cursors per account and gives priority to the newest valid cursor from each session.
-A cursor lasts seven days. Reusing it with six days or less remaining extends its lifetime to seven days.
-Changes in grants, availability, podcast membership, removed feed episodes or saved chapter sources can make a cursor stale.
-Adding new titles or episodes and updating display metadata leave profile cursors valid.
-An invalid cursor for the current feed scope returns `410 stale_cursor`.
-After `stale_cursor`, discard cached sections and request the feed without `since`.
+Keep the cursor after applying the response. Treat it as opaque. It does not expire.
 
 ### Legacy updates
 

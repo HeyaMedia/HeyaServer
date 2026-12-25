@@ -8,7 +8,7 @@ pub(crate) use catalog::{CatalogEntity, notify_catalog_batch, notify_catalog_res
 pub(super) use catalog::{notify_podcast, notify_watch};
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     convert::Infallible,
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -34,6 +34,7 @@ use super::{
     ApiError, Problem,
     client::{Session, unauthorized},
     openapi::text_media_type,
+    players,
 };
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
@@ -53,6 +54,8 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
     .merge(live::routes())
 }
 
+/// How often the changes of a scan or of a running playback are told.
+const PAUSE_BETWEEN: Duration = Duration::from_secs(10);
 static OPEN: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// How many event streams each account has open.
 pub(super) fn open_streams() -> Vec<(Uuid, i64)> {
@@ -104,10 +107,32 @@ struct Snapshot {
     profile: String,
     jobs: Option<String>,
     admin: Option<String>,
+    /// A counter for each part of the own profile. It grows when the part
+    /// changes; a part that never changed is missing.
+    sections: Json<BTreeMap<String, i64>>,
+    /// The revision that an edit of the profile answers with, so that a client
+    /// can tell its own edit from another device's.
+    edit_revision: String,
     #[serde(skip)]
     grant_scope: String,
     #[serde(skip)]
     recent: Json<Vec<CatalogItem>>,
+}
+
+impl Snapshot {
+    /// Whether this change can wait for the next report: the library alone, or
+    /// with it the progress and history of something that still plays.
+    fn can_wait(&self, last: &Self, resting: bool) -> bool {
+        let steady = |name: &String| {
+            (!resting && matches!(name.as_str(), "progress" | "history"))
+                || self.sections.0.get(name) == last.sections.0.get(name)
+        };
+        self.jobs == last.jobs
+            && self.admin == last.admin
+            && self.grant_scope == last.grant_scope
+            && self.edit_revision == last.edit_revision
+            && self.sections.0.keys().all(steady)
+    }
 }
 
 #[derive(Serialize)]
@@ -133,20 +158,18 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
                 string_agg(concat_ws('|',g.id,g.name,
                     (SELECT changed_at FROM entities b WHERE b.library_id=g.id ORDER BY changed_at DESC LIMIT 1)),
                     ',' ORDER BY g.id) content FROM grants g
+        ), marks AS (
+            SELECT coalesce(jsonb_object_agg(m.section,m.revision),'{}'::jsonb) AS sections
+            FROM profile_marks m JOIN principal p ON p.account_id=m.account_id
         ), user_state AS (
             SELECT p.*,
                 (SELECT max(shelf_changed_at) FROM entity_progress
-                   WHERE account_id=p.account_id) AS shelf_revision,
-                (SELECT max(updated_at) FROM entity_progress
-                   WHERE account_id=p.account_id) AS progress_revision
+                   WHERE account_id=p.account_id) AS shelf_revision
             FROM principal p
         )
         SELECT md5(concat_ws('/',p.id,p.is_admin,scope.grant_scope,scope.content,
             p.shelf_revision,p.profile_revision)) library,
-          md5(concat_ws('/',p.id,scope.grant_scope,p.profile_revision,p.progress_revision,
-            (SELECT string_agg(xmin::text,',' ORDER BY id) FROM radio_stations WHERE account_id=p.account_id),
-            (SELECT string_agg(xmin::text,',' ORDER BY feed_url,episode_key)
-                FROM podcast_state WHERE account_id=p.account_id))) profile,
+          md5(concat_ws('/',p.id,scope.grant_scope,marks.sections)) profile,
           CASE WHEN p.is_admin THEN md5(concat_ws('/',p.id,
             (SELECT string_agg(concat_ws('|',r.id,r.version),',' ORDER BY r.id)
                 FROM (SELECT s.id,s.xmin AS version FROM task_runs s
@@ -170,6 +193,8 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
             (SELECT count(*) FROM playback_sessions WHERE expires_at>now()),
             (SELECT count(*) FROM account_sessions WHERE revoked_at IS NULL AND expires_at>now())
           )) END admin,
+          marks.sections,
+          p.profile_revision::text edit_revision,
           coalesce(scope.grant_scope,'') grant_scope,
           CASE WHEN $3 THEN (
               WITH recent AS MATERIALIZED (
@@ -194,7 +219,7 @@ async fn snapshot(pool: &PgPool, session: &Session, catalog: bool) -> Result<Sna
               JOIN entities b ON b.id=i.id AND b.library_id=i.library_id AND b.available
               JOIN libraries l ON l.id=i.library_id
           ) ELSE '[]'::jsonb END recent
-        FROM user_state p CROSS JOIN scope
+        FROM user_state p CROSS JOIN scope CROSS JOIN marks
     "#).bind(session.id).bind(session.user).bind(catalog).fetch_optional(pool);
     timeout(Duration::from_secs(3), read)
         .await
@@ -210,16 +235,17 @@ async fn open(
     let slot = Slot::take(session.user)?;
     let first = snapshot(&pool, &session, options.catalog).await?;
     let expires = Instant::now() + Duration::from_secs(900);
-    let state = (pool, session, slot, first, true);
+    // A scan changes the library all the time: tell of that alone less often.
+    let state = (pool, session, slot, first, true, None::<Instant>);
     let events =
         stream::unfold(
             state,
-            move |(pool, session, slot, last, first)| async move {
+            move |(pool, session, slot, last, first, mut held)| async move {
                 if first {
                     let event = Event::default().event("revision").json_data(&last).ok()?;
                     return Some((
                         Ok::<_, Infallible>(event),
-                        (pool, session, slot, last, false),
+                        (pool, session, slot, last, false, held),
                     ));
                 }
                 loop {
@@ -230,6 +256,14 @@ async fn open(
                     let next = snapshot(&pool, &session, options.catalog).await.ok()?;
                     if next == last {
                         continue;
+                    }
+                    // A change that can wait goes out at once, and the next
+                    // of its kind after the pause.
+                    if next.can_wait(&last, players::resting(session.user)) {
+                        if held.is_some_and(|at| at.elapsed() < PAUSE_BETWEEN) {
+                            continue;
+                        }
+                        held = Some(Instant::now());
                     }
                     // Older rows can enter the recent page after a deletion. Only report
                     // additions at or beyond the last observed publication per library.
@@ -267,7 +301,7 @@ async fn open(
                         .ok()?;
                     return Some((
                         Ok::<_, Infallible>(event),
-                        (pool, session, slot, next, false),
+                        (pool, session, slot, next, false, held),
                     ));
                 }
             },
