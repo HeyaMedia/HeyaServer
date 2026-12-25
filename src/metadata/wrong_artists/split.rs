@@ -1169,7 +1169,8 @@ async fn albums(
             .await?;
         }
         if owners.is_empty() {
-            if !reader.unsure {
+            // A read that was left for later decides nothing either.
+            if !reader.unsure && !reader.cut {
                 state.settle(Check::Albums, artist.artist, seen);
             }
             continue;
