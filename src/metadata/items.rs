@@ -71,11 +71,15 @@ pub async fn enqueue_library(conn: &mut PgConnection, items: Vec<(Uuid, Discover
                     .iter()
                     .find(|(key, _)| *key == id)
                     .and_then(|(_, input)| input.year);
-                sqlx::query("UPDATE entities SET year=$2 WHERE id=$1")
-                    .bind(id)
-                    .bind(year)
-                    .execute(&mut *tx)
-                    .await?;
+                // A year typed by hand stays.
+                sqlx::query(
+                    "UPDATE entities SET year=$2 WHERE id=$1 AND NOT EXISTS (
+                         SELECT FROM entity_overrides WHERE entity_id=$1 AND key='year')",
+                )
+                .bind(id)
+                .bind(year)
+                .execute(&mut *tx)
+                .await?;
                 snapshots::clear_projection(&mut tx, id).await?;
             }
         }
