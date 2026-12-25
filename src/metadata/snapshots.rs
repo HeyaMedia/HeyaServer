@@ -677,7 +677,7 @@ pub(super) async fn fetch(
                 };
                 let mut tx = pool.begin().await?;
                 if job.lock(&mut tx).await? {
-                    hierarchy::apply(&mut tx, children).await?;
+                    hierarchy::apply(&mut tx, job.id, children).await?;
                     sqlx::query("UPDATE entity_metadata SET refreshed_at=now(),next_retry_at=NULL,attempts=0,last_error=NULL,refresh_request_key=NULL WHERE entity_id=$1")
                         .bind(job.id).execute(&mut *tx).await?;
                     tx.commit().await?;
@@ -1373,7 +1373,7 @@ async fn publish(
         .execute(&mut *tx)
         .await?;
     }
-    hierarchy::apply(&mut tx, children).await?;
+    hierarchy::apply(&mut tx, job.id, children).await?;
     // Last, as it holds the rows of the artists until the commit.
     if credits_changed {
         super::wrong_artists::unsettle(&mut tx, &[record.id]).await?;

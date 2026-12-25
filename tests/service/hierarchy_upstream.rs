@@ -1399,3 +1399,121 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
     }
     assert_eq!(episodes().await, expected);
 }
+
+/// A refused episode gets one more try each time its season or its show is
+/// read. Its own failure reads neither.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_refused_episode_is_tried_again_when_its_parent_is_read() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut index = Catalogue::default();
+    let tv = index.root("tv", "Red Harbor", json!({}));
+    let season = index.edition("season", "Season 1", json!({"series_id":"100","number":1}));
+    index.link(tv, "season", season, json!({"position":1}));
+    index.records.get_mut(&tv).unwrap()["record"]["ids"] = json!({"tmdb":"777"});
+    for (title, number) in ["Alpha", "Beta"].into_iter().zip(1..) {
+        let id = index.edition(
+            "episode",
+            title,
+            json!({"series_id":"100","season":1,"episode":number}),
+        );
+        // TMDB counts the second one two places further.
+        let slot = if number == 1 { 1 } else { 4 };
+        index.records.get_mut(&id).unwrap()["record"]["ids"] =
+            json!({"tvdb":format!("2{number}"),"tmdb_order":format!("777/1/{slot}")});
+        index.link(season, "episode", id, json!({"position":number}));
+    }
+    let metadata = Metadata::start(index).await;
+    metadata.configure(&mut service, cache.path());
+    let folder = root.path().join("Red Harbor/Season 01");
+    fs::create_dir_all(&folder).unwrap();
+    for number in 1..=2 {
+        File::create(folder.join(format!("Red Harbor - S01E0{number}.mkv"))).unwrap();
+    }
+    fs::write(
+        root.path().join("Red Harbor/tvshow.nfo"),
+        "<tvshow><title>Red Harbor</title><uniqueid type=\"tmdb\">777</uniqueid></tvshow>",
+    )
+    .unwrap();
+    service
+        .cli(&[
+            "library",
+            "add",
+            "shows",
+            "tv",
+            root.path().to_str().unwrap(),
+        ])
+        .await;
+    service
+        .cli(&["library", "configure", "shows", "--enrich", "true"])
+        .await;
+    scan(&service, "shows").await;
+    let second = async || {
+        sqlx::query_as::<_, (Option<String>, bool, bool)>(
+            "SELECT m.last_error,m.document_key IS NULL,m.next_retry_at IS NULL
+             FROM tv_episodes t JOIN entity_metadata m ON m.entity_id=t.id
+             WHERE t.episode_number=2",
+        )
+        .fetch_optional(&db)
+        .await
+        .unwrap()
+    };
+    let refused = Some((Some("binding_conflict".to_owned()), true, true));
+    eventually("the second episode is refused", async || {
+        service.cli(&["metadata", "sync"]).await;
+        (second().await == refused).then_some(())
+    })
+    .await;
+    // Every try that ends in a refusal is counted.
+    for statement in [
+        "CREATE TABLE tries(at timestamptz DEFAULT now())",
+        "CREATE FUNCTION tried() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           IF NEW.last_error='binding_conflict' AND NEW.next_retry_at IS NULL
+              AND OLD.next_retry_at IS NOT NULL THEN INSERT INTO tries DEFAULT VALUES; END IF;
+           RETURN NEW; END $$",
+        "CREATE TRIGGER tried AFTER UPDATE ON entity_metadata
+           FOR EACH ROW EXECUTE FUNCTION tried()",
+    ] {
+        sqlx::query(statement).execute(&db).await.unwrap();
+    }
+    // First a reading of the show, then one of the season.
+    for (read, expected) in [(tv, 1_i64), (season, 2)] {
+        sqlx::query("UPDATE entity_metadata SET next_retry_at=now() WHERE provider_entity_key=$1")
+            .bind(read)
+            .execute(&db)
+            .await
+            .unwrap();
+        for _ in 0..12 {
+            service.cli(&["metadata", "sync"]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let tries: i64 = sqlx::query_scalar("SELECT count(*) FROM tries")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!((tries, second().await), (expected, refused.clone()));
+    }
+    // The reason goes away: the file now states the ID of its record.
+    fs::write(
+        folder.join("Red Harbor - S01E02.nfo"),
+        "<episodedetails><season>1</season><episode>2</episode>\
+         <uniqueid type=\"tvdb\">22</uniqueid></episodedetails>",
+    )
+    .unwrap();
+    scan(&service, "shows").await;
+    sqlx::query("UPDATE entity_metadata SET next_retry_at=now() WHERE provider_entity_key=$1")
+        .bind(season)
+        .execute(&db)
+        .await
+        .unwrap();
+    eventually("the second episode gets its details", async || {
+        service.cli(&["metadata", "sync"]).await;
+        (second().await == Some((None, false, true))).then_some(())
+    })
+    .await;
+}

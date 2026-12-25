@@ -912,7 +912,21 @@ impl Binding {
     }
 }
 
-pub(super) async fn apply(tx: &mut Tx<'_>, prepared: Prepared) -> Result<u64> {
+/// Bind what a reading of `read` found about the items below it.
+pub(super) async fn apply(tx: &mut Tx<'_>, read: Uuid, prepared: Prepared) -> Result<u64> {
+    // A refused episode without details waits for nothing, and the reason can
+    // be gone. Each reading of its season or show gives it one more try.
+    sqlx::query(
+        "UPDATE entity_metadata m SET next_retry_at=now(),attempts=0
+         FROM entities e WHERE m.entity_id=e.id AND e.available AND e.kind='episode'
+           AND e.parent_id IN (SELECT $1 UNION ALL SELECT id FROM entities WHERE parent_id=$1)
+           AND m.match_state='ready' AND m.last_error='binding_conflict'
+           AND m.document_key IS NULL AND m.next_retry_at IS NULL
+           AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL",
+    )
+    .bind(read)
+    .execute(&mut **tx)
+    .await?;
     let Prepared {
         mut bindings,
         order,
