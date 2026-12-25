@@ -132,6 +132,7 @@ async fn projects_paginated_links_at_the_published_revision() -> Result<()> {
             original_title: None,
             overview: None,
             aliases: vec![],
+            names: None,
             date: None,
             genres: vec![],
             lyrics: None,
