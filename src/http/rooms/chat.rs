@@ -105,6 +105,7 @@ pub(super) async fn read(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "RoomMessagesAfter")]
 pub(super) struct Since {
     /// The last message that the app has.
     #[serde(default)]
@@ -125,6 +126,7 @@ pub(super) async fn list(
 }
 
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[schemars(rename = "RoomMessageKind")]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Text,

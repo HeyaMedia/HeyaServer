@@ -52,6 +52,10 @@ impl JsonSchema for Shared {
     fn schema_name() -> Cow<'static, str> {
         Item::schema_name()
     }
+    fn schema_id() -> Cow<'static, str> {
+        Item::schema_id()
+    }
+
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         Item::json_schema(generator)
     }

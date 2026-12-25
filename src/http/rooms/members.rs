@@ -472,6 +472,7 @@ pub(super) async fn new_link(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "RoomPeopleSearch")]
 pub(super) struct Search {
     /// Part of a name.
     #[serde(default)]

@@ -260,6 +260,7 @@ pub(super) async fn go_on(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "RoomEntriesPage")]
 pub(super) struct Part {
     #[serde(default)]
     offset: u32,
