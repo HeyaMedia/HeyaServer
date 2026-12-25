@@ -97,7 +97,7 @@ pub async fn command(action: Command) -> Result<()> {
             crate::cli::json(&status(&pool).await?)
         }
         Command::Analyze { path } => {
-            let mut profile = analyze(&Volume::open_path(&path).await?, false).await?;
+            let mut profile = analyze(&Volume::open_path(&path).await?, false, None).await?;
             profile.details["dimensions"] = json!(profile.vector.len());
             profile.details["clap_embedding"] = json!(profile.clap);
             profile.details["fingerprint_words"] = json!(profile.fingerprint.len() / 4);
@@ -222,7 +222,12 @@ impl Lap {
 }
 
 /// `metered` skips the full-mix loudness pass when the song already has one.
-async fn analyze(file: &File, metered: bool) -> Result<Profile> {
+async fn analyze(
+    file: &File,
+    metered: bool,
+    // What a levels job stored, and whether there is a fingerprint too.
+    known: Option<(Value, bool)>,
+) -> Result<Profile> {
     let input = file.input().await?;
     let mut lap = Lap::new();
     let (bytes, recovered) = decoded(file, &input).await?;
@@ -237,7 +242,12 @@ async fn analyze(file: &File, metered: bool) -> Result<Profile> {
     let (mut details, vector, fingerprint) = tokio::task::spawn_blocking(move || -> Result<_> {
         let samples = samples(&bytes);
         drop(bytes);
-        let (mut details, fingerprint) = dsp::features(&samples)?;
+        let (mut details, fingerprint) = match known {
+            // An empty fingerprint keeps the stored one.
+            Some((details, true)) => (details, Vec::new()),
+            Some((details, false)) => (details, dsp::fingerprint(&samples)?),
+            None => dsp::features(&samples)?,
+        };
         if recovered.is_some() {
             details["recovered_audio"] = json!(true);
         }

@@ -179,7 +179,8 @@ async fn songs_that_are_about_to_play_are_analyzed() {
     .await
     .unwrap();
     assert_eq!(steps, ["loudness 2", "levels 4"]);
-    assert_eq!(waiting(&db, "sonic_now").await, 1);
+    // The models follow the levels, so that they need not measure them again.
+    assert_eq!(waiting(&db, "sonic_now").await, 0);
 
     let worker = service.start("worker").await;
     let measured = eventually("loudness of an asked song", async || {
@@ -199,6 +200,10 @@ async fn songs_that_are_about_to_play_are_analyzed() {
     .await
     .unwrap();
     assert!(complete);
+    eventually("the models follow the levels", async || {
+        (waiting(&db, "sonic_now").await == 1).then_some(())
+    })
+    .await;
     assert_eq!(waiting(&db, "sonic").await, background);
 
     // Storage that went away fails nothing.

@@ -49,6 +49,17 @@ fn newest_first(place: usize) -> Timestamp {
 /// Queue what the files lack, in their order. A file that is queued already
 /// is not queued again. Returns the files that now wait for levels.
 pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> {
+    queue(pool, wanted, None).await
+}
+
+/// As `want`, for the steps that follow a job: they keep its place in the
+/// order, which is the time it was queued for.
+pub(super) async fn follow(pool: &PgPool, wanted: Wanted, at: Timestamp) -> Result<()> {
+    queue(pool, &[wanted], Some(at)).await?;
+    Ok(())
+}
+
+async fn queue(pool: &PgPool, wanted: &[Wanted], at: Option<Timestamp>) -> Result<Vec<Uuid>> {
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
@@ -158,7 +169,9 @@ pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> 
                 Analyze::levels(found.library_id, found.file_id, found.stamp.clone()),
             ),
             (
-                found.models && !found.models_queued,
+                // The models start from what the levels job stores, and it
+                // queues them when it is done.
+                !needs_levels && found.models && !found.models_queued,
                 MODELS,
                 if wanted.playing { 3 } else { 4 },
                 Analyze::now(found.library_id, found.file_id, found.stamp.clone()),
@@ -172,7 +185,7 @@ pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> 
                         InsertOpts::default()
                             .with_queue(queue)
                             .with_priority(priority)
-                            .with_scheduled_at(newest_first(place))
+                            .with_scheduled_at(at.unwrap_or_else(|| newest_first(place)))
                             .with_max_attempts(3),
                     )
                     .tx(&mut tx)
@@ -180,6 +193,17 @@ pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> 
             }
         }
     }
+    // A job with a time of its own, which gives the order, is stored as
+    // scheduled and would wait for the scheduler, up to five seconds.
+    sqlx::query(
+        "UPDATE river_job SET state = 'available'
+         WHERE kind = 'sonic_analysis' AND queue IN ($1, $2)
+           AND state = 'scheduled' AND scheduled_at <= now()",
+    )
+    .bind(LEVELS)
+    .bind(MODELS)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(waiting)
 }

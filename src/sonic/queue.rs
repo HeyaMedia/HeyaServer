@@ -10,8 +10,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use riverqueue::{
     Client, InsertOpts, Job, JobArgs, WorkContext, WorkOutcome, Worker, WorkerTimeout,
+    jiff::Timestamp,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::{
     collections::BTreeMap,
@@ -477,6 +479,8 @@ async fn levels(
     library_id: Uuid,
     file_id: Uuid,
     stamp: &str,
+    priority: i16,
+    at: Timestamp,
 ) -> Result<WorkOutcome> {
     let source = {
         let mut conn = pool.acquire().await?;
@@ -535,6 +539,14 @@ async fn levels(
         tx.commit().await?;
     }
     crate::http::notify_measured(pool, file_id, true).await?;
+    let next = super::now::Wanted {
+        file_id,
+        stamp: stamp.to_owned(),
+        // The priority of a levels job says whether the song plays.
+        playing: priority <= 3,
+        tagged: false,
+    };
+    super::now::follow(pool, next, at).await?;
     Ok(WorkOutcome::Complete)
 }
 
@@ -615,7 +627,7 @@ async fn process(
     stamp: &str,
 ) -> Result<WorkOutcome> {
     let started = Instant::now();
-    let (source, existing, metered) = {
+    let (source, existing, metered, known) = {
         let mut conn = pool.acquire().await?;
         if !eligible(&mut conn, library_id, file_id, stamp).await? {
             return Ok(WorkOutcome::Complete);
@@ -638,7 +650,27 @@ async fn process(
         .bind(file_id)
         .fetch_one(&mut *conn)
         .await?;
-        (Source::load(&mut conn, file_id).await?, existing, metered)
+        let known = sqlx::query_as::<_, (Value, bool)>(
+            "SELECT jsonb_build_object('analyzed_ms', analyzed_ms,
+                    'active_start_ms', active_start_ms, 'active_end_ms', active_end_ms,
+                    'mono_lufs', mono_lufs, 'mono_true_peak', mono_true_peak,
+                    'waveform', waveform_summary, 'bpm', tempo_bpm, 'key', musical_key),
+                coalesce(octet_length(fingerprint) > 0, false)
+             FROM sonic_analysis WHERE file_id=$1 AND model_version=$2
+               AND analyzed_ms IS NOT NULL AND active_start_ms IS NOT NULL
+               AND active_end_ms IS NOT NULL AND mono_true_peak IS NOT NULL
+               AND cardinality(waveform_summary) > 0",
+        )
+        .bind(file_id)
+        .bind(super::basics::VERSION)
+        .fetch_optional(&mut *conn)
+        .await?;
+        (
+            Source::load(&mut conn, file_id).await?,
+            existing,
+            metered,
+            known,
+        )
     };
     let Some(source) = source.filter(|source| source.stamp == stamp) else {
         return Ok(WorkOutcome::Complete);
@@ -667,7 +699,7 @@ async fn process(
             input.reached()?;
         }
     } else {
-        profile = Some(analyze(&file, metered).await?);
+        profile = Some(analyze(&file, metered, known).await?);
     }
     let current = source
         .checked(pool, Purpose::Playback)
@@ -772,7 +804,8 @@ impl Worker<Analyze> for Analyzer {
                 Target::Now { file_id, stamp } => now(&self.0, job.args.id, *file_id, stamp).await,
                 Target::Loudness { file_id, stamp } => loudness(&self.0, *file_id, stamp).await,
                 Target::Levels { file_id, stamp } => {
-                    levels(&self.0, job.args.id, *file_id, stamp).await
+                    let (priority, at) = (job.row.priority, job.row.scheduled_at);
+                    levels(&self.0, job.args.id, *file_id, stamp, priority, at).await
                 }
                 Target::Models => super::models::prepare()
                     .await
@@ -818,6 +851,10 @@ impl Worker<Analyze> for Analyzer {
                     _ if matches!(job.args.target, Target::Models) => "model_setup_failed",
                     _ => "analysis_failed",
                 };
+                if code == "analysis_failed" {
+                    // The cause goes with the job, where an administrator reads it.
+                    anyhow::bail!("{code}: {err:#}")
+                }
                 anyhow::bail!("{code}")
             }
         }
