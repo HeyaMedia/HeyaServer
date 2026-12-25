@@ -10,6 +10,7 @@ use super::{
     item::json,
     lists::{Names, exists, named},
     media::{self, MediaSource},
+    music,
     params::Params,
     profile::Wish,
     session::Caller,
@@ -48,7 +49,12 @@ pub(super) async fn info(
     }
     let profile = Params::nested(&body, "deviceprofile");
     let play = id(uuid::Uuid::new_v4());
+    let song = music::kind_of(&pool, &caller, item).await? == Some("track");
     for source in &mut sources {
+        if song {
+            music::offer(item, source, &said, &profile);
+            continue;
+        }
         let wish = Wish::read(source, &said, &profile);
         let player = wish.player(source);
         let session = caller.heya();

@@ -171,7 +171,18 @@ fn token_in_address(method: &Method, path: &str) -> bool {
     (method == Method::GET || method == Method::HEAD)
         && (["/videos/", "/audio/"].iter().any(|p| path.starts_with(p))
             || path.starts_with("/items/") && path.contains("/images/")
+            || file_of_title(path)
             || path == "/socket")
+}
+
+/// `/items/{id}/file` and `/items/{id}/download`, by which apps play songs.
+/// Nothing else that begins or ends like them.
+fn file_of_title(path: &str) -> bool {
+    let mut parts = path.split('/').skip(1);
+    parts.next() == Some("items")
+        && parts.next().is_some_and(|id| Uuid::parse_str(id).is_ok())
+        && matches!(parts.next(), Some("file" | "download"))
+        && parts.next().is_none()
 }
 
 /// Every token in a request, and how many of them came in headers.
@@ -462,12 +473,26 @@ mod tests {
         let none = HeaderMap::new();
         for name in ["api_key", "ApiKey"] {
             let query = format!("{name}={TOKEN}");
-            let read = |method, path| token(&method, path, Some(&query), &none);
+            let read = |method, path: &str| token(&method, path, Some(&query), &none);
             assert!(read(Method::GET, "/videos/1/stream").is_some());
             assert!(read(Method::HEAD, "/audio/1/universal").is_some());
             assert!(read(Method::GET, "/items/1/images/primary").is_some());
             assert!(read(Method::GET, "/socket").is_some());
             assert!(read(Method::POST, "/videos/1/stream").is_none());
+            let song = "/items/00000000000000000000000000000001";
+            for end in ["file", "download"] {
+                let path = format!("{song}/{end}");
+                assert!(read(Method::GET, &path).is_some());
+                assert!(read(Method::HEAD, &path).is_some());
+                assert!(read(Method::POST, &path).is_none());
+                assert!(read(Method::DELETE, &path).is_none());
+                assert!(read(Method::GET, &format!("{path}/more")).is_none());
+                assert!(read(Method::GET, &format!("{path}s")).is_none());
+                assert!(read(Method::GET, &format!("/items/x/{end}")).is_none());
+                assert!(read(Method::GET, &format!("/users{path}")).is_none());
+            }
+            assert!(read(Method::GET, song).is_none());
+            assert!(read(Method::GET, &format!("{song}/playbackinfo")).is_none());
             assert!(read(Method::GET, "/items").is_none());
             assert!(read(Method::GET, "/users/me").is_none());
             assert!(read(Method::POST, "/sessions/logout").is_none());

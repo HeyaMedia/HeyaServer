@@ -55,7 +55,7 @@ expect("old address", names(f"/Users/{me}/Items", parentId=films), every)
 expect("search", names(searchTerm="blue", recursive="true", includeItemTypes="Movie"), ["Blue Card"])
 expect("nothing by year", names(parentId=films, years="1900"), [])
 expect("favourites", names(parentId=films, filters="IsFavorite"), [])
-expect("music is not there", names(includeItemTypes="Audio", recursive="true"), [])
+expect("no music among films", names(parentId=films, includeItemTypes="Audio", recursive="true"), [])
 film = ask("/Items", parentId=films, searchTerm="blue", recursive="true")[1]["Items"][0]
 show = ask("/Items", parentId=shows)[1]["Items"][0]["Id"]
 expect("by ID", names(ids=f"{show},{film['Id']}")[1], "Blue Card")
@@ -145,7 +145,7 @@ expect("further parts are not played", ask(f"/Videos/{film['Id']}/AdditionalPart
 sql(BOX, f"UPDATE entity_files SET part_number=1 WHERE entity_id='{film['Id']}'")
 sql(BOX, "UPDATE accounts SET is_admin=false")
 sql(BOX, "DELETE FROM library_access WHERE library_id IN (SELECT id FROM libraries WHERE kind='movies')")
-expect("one library", [v["CollectionType"] for v in ask("/UserViews")[1]["Items"]], ["tvshows"])
+expect("without the films", [v["CollectionType"] for v in ask("/UserViews")[1]["Items"]], ["music", "tvshows"])
 for path in (poster, f"/Items/{film['Id']}", f"/Items/{films}", f"/MediaSegments/{film['Id']}",
              f"/Items/{film['Id']}/SpecialFeatures"):
     expect(f"hidden {path}", ask(path)[0], 404)
@@ -156,7 +156,7 @@ expect("hidden by ID", names(ids=film["Id"]), [])
 expect("hidden parts", ask(f"/Videos/{film['Id']}/AdditionalParts")[0], 404)
 expect("hidden in search", names(searchTerm="blue", recursive="true"), [])
 expect("hidden among the latest", [i["Type"] for i in ask("/Items/Latest")[1]], ["Series"])
-expect("hidden folders", len(ask("/Library/VirtualFolders")[1]), 1)
+expect("hidden folders", len(ask("/Library/VirtualFolders")[1]), 2)
 expect("folders of an account", films in ask("/Users/Me")[1]["Policy"]["EnabledFolders"], False)
 
 print(f"failed: {len(failed)}")

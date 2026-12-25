@@ -17,7 +17,9 @@ use super::{
     address,
     answer::{Answer, Refusal},
     lists::{Names, exists, named},
+    music,
     params::Params,
+    playlists,
     session::{Caller, says_token},
 };
 use crate::{
@@ -91,7 +93,12 @@ pub(super) async fn read(
         return Err(Refusal::Missing);
     }
     let roles: &[(&str, f64)] = match kind {
-        "primary" => &[("poster", 2.0 / 3.0), ("still", 16.0 / 9.0)],
+        "primary" => &[
+            ("poster", 2.0 / 3.0),
+            ("still", 16.0 / 9.0),
+            ("cover", 1.0),
+            ("portrait", 1.0),
+        ],
         "backdrop" | "art" => &[("backdrop", 16.0 / 9.0)],
         "thumb" => &[("still", 16.0 / 9.0)],
         "logo" => &[("logo", 2.5)],
@@ -99,14 +106,34 @@ pub(super) async fn read(
     };
     let format = format(&params, &headers);
     let account = caller.rights.account;
+    let mut shown = item;
     let title = match exists(&pool, &caller, item).await {
-        Ok(()) => true,
-        // It can still be a person.
+        Ok(()) => {
+            // A song has the cover of its album.
+            if music::kind_of(&pool, &caller, item).await? == Some("track") {
+                shown = sqlx::query_scalar("SELECT parent_id FROM entities WHERE id=$1")
+                    .bind(item)
+                    .fetch_one(&pool)
+                    .await?;
+            }
+            true
+        }
+        // It can still be a playlist, which has that of its first song.
+        Err(Refusal::Missing) if kind == "primary" => {
+            match playlists::cover(&pool, &caller, item).await? {
+                Some(album) => {
+                    shown = album;
+                    true
+                }
+                None => false,
+            }
+        }
+        // Or a person.
         Err(Refusal::Missing) => false,
         Err(other) => return Err(other),
     };
     for (role, shape) in roles.iter().filter(|_| title) {
-        let found = client::picture(&pool, account, item, role, width(&params, *shape), format)
+        let found = client::picture(&pool, account, shown, role, width(&params, *shape), format)
             .await
             .map_err(Refusal::from)?;
         if let Some(found) = found {

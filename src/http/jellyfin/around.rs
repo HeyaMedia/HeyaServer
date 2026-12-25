@@ -8,22 +8,90 @@ use uuid::Uuid;
 use super::{
     answer::{Answer, Refusal, id, time},
     item::{self, Item, Parts, json},
-    lists::{self, Names, Parent, exists, named, page, parts, window},
+    lists::{self, Names, Parent, exists, is_music, named, page, parts, window},
+    music,
     params::Params,
     session::Caller,
 };
 use crate::rights::age_open;
 
-/// The kinds of films and shows that an app names, or both.
+/// The kinds of films, shows and music that an app names, or films and shows.
 fn kinds(params: &Params, name: &str) -> Vec<String> {
     let mut wanted = params.list(name).peekable();
     if wanted.peek().is_none() {
         return vec!["movie".into(), "series".into()];
     }
     wanted
-        .map(str::to_ascii_lowercase)
-        .filter(|kind| kind == "movie" || kind == "series")
+        .filter_map(|kind| {
+            Some(match kind.to_ascii_lowercase().as_str() {
+                "movie" => "movie".into(),
+                "series" => "series".into(),
+                "musicartist" => "artist".into(),
+                "musicalbum" => "album".into(),
+                "audio" => "track".into(),
+                _ => return None,
+            })
+        })
         .collect()
+}
+
+fn of_music(kinds: &[String]) -> bool {
+    !kinds.is_empty()
+        && kinds
+            .iter()
+            .all(|kind| music::KINDS.contains(&kind.as_str()))
+}
+
+/// The genres of music. The database keeps their numbers, because there are too
+/// many songs to look at each.
+async fn music_genres(
+    pool: &PgPool,
+    caller: &Caller,
+    params: &Params,
+    kinds: &[String],
+) -> Answer<Vec<String>> {
+    let libraries = within(pool, caller, params).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT min(c.genre) FROM (
+             SELECT g.genre FROM genre_counts g JOIN libraries l ON l.id=g.library_id
+             WHERE g.library_id=ANY($1) AND l.kind='music' AND g.kind=ANY($2)
+             GROUP BY g.genre HAVING sum(g.items)>0) c
+         WHERE $3::text IS NULL OR strpos(lower(c.genre),lower($3))>0
+         GROUP BY lower(c.genre) ORDER BY lower(c.genre)",
+    )
+    .bind(libraries)
+    .bind(kinds)
+    .bind(params.get("searchterm"))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Every genre of the music, whatever kinds an app names.
+pub(super) async fn all_music_genres(
+    caller: Caller,
+    State(pool): State<PgPool>,
+    params: Params,
+) -> Answer<Json<Value>> {
+    let kinds = music::KINDS.map(str::to_owned);
+    let found = music_genres(&pool, &caller, &params, &kinds).await?;
+    shelf("MusicGenre", "genre", found, &params)
+}
+
+async fn genre_values(pool: &PgPool, caller: &Caller, params: &Params) -> Answer<Vec<String>> {
+    let kinds = kinds(params, "includeitemtypes");
+    if of_music(&kinds) {
+        return music_genres(pool, caller, params, &kinds).await;
+    }
+    // An app that names only the library means what is in it.
+    if params.get("includeitemtypes").is_none()
+        && let Some(id) = params.id("parentid")?
+        && caller.rights.libraries.contains(&id)
+        && is_music(pool, id).await?
+    {
+        let kinds = music::KINDS.map(str::to_owned);
+        return music_genres(pool, caller, params, &kinds).await;
+    }
+    values(pool, caller, params, &["genre"]).await
 }
 
 /// The library that an app names, or all of them.
@@ -92,7 +160,7 @@ pub(super) async fn genres(
     State(pool): State<PgPool>,
     params: Params,
 ) -> Answer<Json<Value>> {
-    let found = values(&pool, &caller, &params, &["genre"]).await?;
+    let found = genre_values(&pool, &caller, &params).await?;
     shelf("Genre", "genre", found, &params)
 }
 
@@ -127,7 +195,7 @@ pub(super) async fn filters(
     params: Params,
 ) -> Answer<Json<Value>> {
     let (genres, ratings, years) = tokio::try_join!(
-        values(&pool, &caller, &params, &["genre"]),
+        genre_values(&pool, &caller, &params),
         values(&pool, &caller, &params, &["content_rating"]),
         years(&pool, &caller, &params)
     )?;
@@ -141,7 +209,7 @@ pub(super) async fn filters2(
     State(pool): State<PgPool>,
     params: Params,
 ) -> Answer<Json<Value>> {
-    let genres = values(&pool, &caller, &params, &["genre"]).await?;
+    let genres = genre_values(&pool, &caller, &params).await?;
     let genres: Vec<_> = genres
         .into_iter()
         .map(|name| item::named("genre", name))
@@ -160,6 +228,9 @@ pub(super) async fn similar(
 ) -> Answer<Json<Value>> {
     let own = named(&names, "item")?;
     exists(&pool, &caller, own).await?;
+    if music::kind_of(&pool, &caller, own).await?.is_some() {
+        return music::similar(&pool, &caller, own, &params).await;
+    }
     let (_, limit) = window(&params)?;
     let found: Vec<Uuid> = sqlx::query_scalar(concat!(
         "WITH own AS MATERIALIZED (SELECT e.kind,e.year,
@@ -194,7 +265,11 @@ pub(super) async fn suggestions(
     pool: State<PgPool>,
     params: Params,
 ) -> Answer<Json<Value>> {
-    let kinds = kinds(&params, "type").join(",");
+    let kinds: Vec<String> = kinds(&params, "type")
+        .into_iter()
+        .filter(|kind| kind == "movie" || kind == "series")
+        .collect();
+    let kinds = kinds.join(",");
     if kinds.is_empty() {
         return json(&page(Vec::<Item>::new(), 0));
     }
@@ -369,10 +444,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_films_and_shows_have_these_lists() {
+    fn these_lists_are_of_the_kinds_that_an_app_names() {
         let read = |query| kinds(&Params::read(query), "includeitemtypes");
         assert_eq!(read(""), ["movie", "series"]);
-        assert_eq!(read("includeItemTypes=Movie,Audio"), ["movie"]);
-        assert!(read("includeItemTypes=MusicAlbum").is_empty());
+        assert_eq!(read("includeItemTypes=Movie,Audio"), ["movie", "track"]);
+        assert_eq!(read("includeItemTypes=MusicAlbum"), ["album"]);
+        assert!(read("includeItemTypes=Book").is_empty());
+        assert!(of_music(&read("includeItemTypes=Audio,MusicAlbum")));
+        assert!(!of_music(&read("")) && !of_music(&read("includeItemTypes=Book")));
     }
 }

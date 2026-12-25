@@ -18,11 +18,14 @@ use super::{
     answer::{Answer, Refusal},
     conversion,
     lists::{Names, exists, named},
-    media,
+    media, music,
     params::Params,
     session::{Caller, says_token},
 };
-use crate::{http::files, rights};
+use crate::{
+    http::{apps::music::files_of, files},
+    rights,
+};
 
 /// A file of a title that the request may open. A player shows either a token,
 /// or the ID that its app got for the file.
@@ -65,6 +68,13 @@ impl FromRequestParts<PgPool> for Opened {
             };
             let file = match chosen {
                 Some(file) => file,
+                // Its route decides whether the account gets a smaller copy.
+                None if music::kind_of(pool, &caller, title).await? == Some("track") => {
+                    *files_of(pool, &caller.rights, title)
+                        .await?
+                        .first()
+                        .ok_or(Refusal::Missing)?
+                }
                 None => media::best(pool, &caller, title).await?,
             };
             return Ok(Self {
@@ -87,7 +97,12 @@ impl FromRequestParts<PgPool> for Opened {
     }
 }
 
-async fn send(pool: PgPool, caller: &Caller, file: Uuid, headers: &HeaderMap) -> Answer<Response> {
+pub(super) async fn send(
+    pool: PgPool,
+    caller: &Caller,
+    file: Uuid,
+    headers: &HeaderMap,
+) -> Answer<Response> {
     let ticket =
         files::standing_ticket(&pool, &caller.heya(), file, files::Sends::Original).await?;
     // Turning the API off deletes the tickets. This one can be newer than that.

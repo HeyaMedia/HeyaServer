@@ -298,19 +298,44 @@ async fn similar(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Vec<SimilarItem>>, ApiError> {
+    Ok(Json(nearest(&pool, session.user, id).await?))
+}
+
+async fn nearest(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<SimilarItem>, ApiError> {
     let _slot = search_slot()?;
-    let mut tx = snapshot(&pool).await?;
-    let seed = search::seed(&mut tx, session.user, id).await?;
+    let mut tx = snapshot(pool).await?;
+    let seed = search::seed(&mut tx, user, id).await?;
     let vector = search::seed_center(&mut tx, &seed)
         .await?
         .ok_or_else(hidden)?;
-    let rows = search::neighbors(&mut tx, session.user, &vector).await?;
+    let rows = search::neighbors(&mut tx, user, &vector).await?;
     let mut results = search::similar(&mut tx, &seed, &vector, rows).await?;
     if seed.kind == search::Kind::Track {
-        mixes::unique_neighbors(&mut tx, session.user, id, &mut results).await?;
+        mixes::unique_neighbors(&mut tx, user, id, &mut results).await?;
     }
     tx.commit().await?;
-    Ok(Json(results))
+    Ok(results)
+}
+
+/// The titles that sound like this one, for another API.
+pub(super) async fn similar_to(pool: &PgPool, user: Uuid, id: Uuid) -> Result<Vec<Uuid>, ApiError> {
+    let found = nearest(pool, user, id).await?;
+    Ok(found.into_iter().map(|item| item.id).collect())
+}
+
+/// The radio of a song, an album or an artist, for another API.
+pub(super) async fn radio(
+    pool: &PgPool,
+    user: Uuid,
+    id: Uuid,
+    limit: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let _slot = search_slot()?;
+    let mut tx = snapshot(pool).await?;
+    let seed = search::seed(&mut tx, user, id).await?;
+    let queue = mixes::queue(&mut tx, user, Mix::Radio, Some(seed), limit).await?;
+    tx.commit().await?;
+    Ok(queue)
 }
 
 async fn mix_options(

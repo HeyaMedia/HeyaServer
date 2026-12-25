@@ -12,6 +12,7 @@ use super::{
     address,
     answer::{Answer, Refusal, id, time},
     media::{self, MediaSource, MediaStream},
+    music::{self, Music},
     server,
     session::Caller,
 };
@@ -50,13 +51,13 @@ struct Person {
 #[derive(Serialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct UserData {
-    played_percentage: Option<f64>,
+    pub played_percentage: Option<f64>,
     unplayed_item_count: Option<i64>,
-    playback_position_ticks: i64,
-    play_count: i32,
-    is_favorite: bool,
-    last_played_date: Option<String>,
-    played: bool,
+    pub playback_position_ticks: i64,
+    pub play_count: i32,
+    pub is_favorite: bool,
+    pub last_played_date: Option<String>,
+    pub played: bool,
     key: String,
     item_id: String,
 }
@@ -109,6 +110,10 @@ pub(super) struct Item {
     /// Only for a title with several versions.
     pub media_source_count: Option<usize>,
     pub media_sources: Option<Vec<MediaSource>>,
+    /// The place in a playlist, by which an app moves or removes it.
+    pub playlist_item_id: Option<String>,
+    #[serde(flatten)]
+    pub music: Option<Music>,
     #[serde(flatten)]
     pub more: Option<More>,
 }
@@ -244,6 +249,9 @@ pub(super) fn kind(name: &str) -> Option<&'static str> {
         "series" => "Series",
         "season" => "Season",
         "episode" => "Episode",
+        "artist" => "MusicArtist",
+        "album" => "MusicAlbum",
+        "track" => "Audio",
         _ => return None,
     })
 }
@@ -323,6 +331,7 @@ pub(super) async fn read(
         item.server_id.clone_from(&server);
         items.push(item);
     }
+    music::complete(pool, caller, &codes, &mut items).await?;
     if parts == Parts::All {
         for item in &mut items {
             people(pool, &codes, item).await?;
@@ -344,7 +353,7 @@ pub(super) async fn user_data(pool: &PgPool, caller: &Caller, id: Uuid) -> Answe
     json(&item.ok_or(Refusal::Missing)?.user_data)
 }
 
-fn ticks(ms: i64) -> i64 {
+pub(super) fn ticks(ms: i64) -> i64 {
     ms.saturating_mul(TICKS_PER_MS)
 }
 
@@ -352,6 +361,16 @@ fn ticks(ms: i64) -> i64 {
 pub(super) fn portrait_tag(codes: &address::Pictures, person: Uuid, photo: &str) -> Option<String> {
     let address = client::person_portrait(person, photo)?;
     Some(codes.tag(person, revision(&address)?))
+}
+
+/// The tag of one of a title's pictures.
+pub(super) fn picture_tag(
+    codes: &address::Pictures,
+    title: Uuid,
+    pictures: &BTreeMap<String, String>,
+    role: &str,
+) -> Option<String> {
+    Some(codes.tag(title, revision(pictures.get(role)?)?))
 }
 
 /// The revision in one of Heya's picture addresses. It changes with the picture.
@@ -381,13 +400,17 @@ fn card(
         found if found.is_empty() => take("network"),
         found => found,
     };
-    let folder = matches!(row.kind.as_str(), "series" | "season");
+    let folder = matches!(row.kind.as_str(), "series" | "season" | "artist" | "album");
+    let song = kind == "Audio";
+    let square = matches!(kind, "MusicArtist" | "MusicAlbum" | "Audio");
     let shown = row.id;
-    let tag = |role: &str| Some(codes.tag(shown, revision(pictures.get(role)?)?));
+    let tag = |role: &str| picture_tag(codes, shown, pictures, role);
     let mut image_tags = BTreeMap::new();
     for (name, role) in [
         ("Primary", "poster"),
         ("Primary", "still"),
+        ("Primary", "cover"),
+        ("Primary", "portrait"),
         ("Logo", "logo"),
     ] {
         if let Some(tag) = tag(role) {
@@ -433,13 +456,13 @@ fn card(
                 .collect(),
             taglines: take("tagline"),
             production_locations: take("country"),
-            primary_image_aspect_ratio: image_tags.contains_key("Primary").then_some(
-                if row.kind == "episode" {
-                    16.0 / 9.0
-                } else {
-                    2.0 / 3.0
-                },
-            ),
+            primary_image_aspect_ratio: image_tags.contains_key("Primary").then_some(if square {
+                1.0
+            } else if row.kind == "episode" {
+                16.0 / 9.0
+            } else {
+                2.0 / 3.0
+            }),
             original_title,
             media_streams: source.map(|source| source.media_streams.clone()),
             width: picture.map(|(width, _)| width),
@@ -451,7 +474,11 @@ fn card(
     Item {
         id: id(row.id),
         kind,
-        media_type: if folder { "Unknown" } else { "Video" },
+        media_type: match (folder, song) {
+            (true, _) => "Unknown",
+            (_, true) => "Audio",
+            _ => "Video",
+        },
         is_folder: folder,
         parent_id: Some(id(row.parent_id.unwrap_or(row.library_id))),
         location_type: "FileSystem",
@@ -522,7 +549,7 @@ fn card(
         air_days: (kind == "Series").then_some([]),
         path: source.map(|source| source.path.clone()),
         container: source.and_then(MediaSource::family),
-        video_type: (!folder).then_some("VideoFile"),
+        video_type: (!folder && !song).then_some("VideoFile"),
         has_subtitles: source
             .map(MediaSource::has_subtitles)
             .filter(|subtitles| *subtitles),

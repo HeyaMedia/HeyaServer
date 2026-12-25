@@ -38,7 +38,7 @@ pub(super) struct MediaSource {
     protocol: &'static str,
     #[serde(rename = "Type")]
     kind: &'static str,
-    video_type: &'static str,
+    video_type: Option<&'static str>,
     pub supports_direct_play: bool,
     pub supports_direct_stream: bool,
     pub supports_transcoding: bool,
@@ -140,6 +140,11 @@ impl MediaSource {
             .filter(|stream| stream.kind == "Subtitle")
     }
 
+    /// Whether it has a picture. A song has none.
+    pub(super) fn video(&self) -> bool {
+        self.media_streams.iter().any(|s| s.kind == "Video")
+    }
+
     pub(super) fn has_subtitles(&self) -> bool {
         self.media_streams.iter().any(|s| s.kind == "Subtitle")
     }
@@ -172,6 +177,7 @@ struct FileRow {
     content_stamp: String,
     edition_label: Option<String>,
     several: bool,
+    song: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -196,7 +202,8 @@ pub(super) async fn sources(
 ) -> Answer<HashMap<Uuid, Vec<MediaSource>>> {
     let files: Vec<FileRow> = sqlx::query_as(
         "SELECT m.entity_id,f.id,f.path,l.name AS library,f.size_bytes,f.duration_ms,f.container,
-                f.content_stamp,m.edition_label,count(*) OVER (PARTITION BY m.entity_id)>1 AS several
+                f.content_stamp,m.edition_label,count(*) OVER (PARTITION BY m.entity_id)>1 AS several,
+                l.kind='music' AS song
          FROM entity_files m JOIN library_files f ON f.id=m.file_id AND f.status='ok' AND f.class='primary'
          JOIN libraries l ON l.id=f.library_id AND l.removed_at IS NULL
          WHERE m.entity_id=ANY($1) AND f.library_id=ANY($2) AND m.part_number=1
@@ -235,7 +242,14 @@ pub(super) async fn sources(
         };
         let limits = &caller.rights.limits;
         let above_limits = !limits.allows_original(&facts.probe);
-        if above_limits && !limits.may_convert_video {
+        // Heya makes a smaller copy of a song, which is another right than a
+        // stream of a film.
+        let converts = if file.song {
+            !above_limits || limits.music_copy().is_some()
+        } else {
+            limits.may_convert_video
+        };
+        if above_limits && !converts {
             continue;
         }
         let external = external.remove(&file.id).unwrap_or_default();
@@ -245,10 +259,10 @@ pub(super) async fn sources(
         source.above_limits = above_limits;
         source.supports_direct_play = !above_limits;
         source.supports_direct_stream = !above_limits;
-        source.supports_transcoding = limits.may_convert_video;
+        source.supports_transcoding = converts;
         // One title is about to be shown or played: mark the tracks that Heya's
         // own players would take. A list keeps what the files mark.
-        if titles.len() == 1 {
+        if titles.len() == 1 && source.video() {
             let account = caller.rights.account;
             let probe = &facts.probe;
             match crate::http::playback::preselect(pool, account, source.file, probe).await {
@@ -263,13 +277,16 @@ pub(super) async fn sources(
     for sources in found.values_mut() {
         sources.sort_by_key(|source| {
             let size = source.size().map(|(width, height)| width * height);
-            (source.above_limits, std::cmp::Reverse(size))
+            // Songs have none, and the largest file is the best.
+            let bytes = std::cmp::Reverse(source.size);
+            (source.above_limits, std::cmp::Reverse(size), bytes)
         });
     }
     // Apps take the first: of one title, the version that Heya's players take.
     if let [title] = titles
         && let Some(sources) = found.get_mut(title)
         && sources.len() > 1
+        && sources.iter().any(MediaSource::video)
     {
         let (account, limits) = (caller.rights.account, &caller.rights.limits);
         match crate::http::playback::preselect_version(pool, account, *title, limits).await {
@@ -409,7 +426,7 @@ fn source(file: FileRow, signed: Uuid, probe: &Value, external: Vec<External>) -
         path: format!("{folder}/{}", file.path),
         protocol: "File",
         kind: "Default",
-        video_type: "VideoFile",
+        video_type: height.map(|_| "VideoFile"),
         supports_probing: true,
         transcoding_sub_protocol: "http",
         ..Default::default()

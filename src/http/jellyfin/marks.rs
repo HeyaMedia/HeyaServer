@@ -1,7 +1,7 @@
 //! What an account has watched, how far it came, and what it keeps on its list.
 //!
 //! Jellyfin's favourites are the account's own list in Heya, the one that films
-//! and shows are saved to.
+//! and shows are saved to. Of music they are what the account loves.
 
 use axum::{Json, body::Bytes, extract::State, http::StatusCode};
 use serde_json::Value;
@@ -12,7 +12,7 @@ use super::{
     answer::{Answer, Refusal},
     conversion, item,
     lists::{Names, exists, named},
-    media,
+    media, music,
     params::Params,
     session::Caller,
 };
@@ -22,6 +22,10 @@ const TICKS_PER_MS: i64 = 10_000;
 
 async fn set_watched(pool: &PgPool, caller: &Caller, item: Uuid, watched: bool) -> Answer<()> {
     exists(pool, caller, item).await?;
+    // Heya counts the plays of music, and nobody marks it.
+    if music::kind_of(pool, caller, item).await?.is_some() {
+        return Err(Refusal::Unsupported);
+    }
     let account = caller.rights.account;
     bulk::apply(pool, account, item, bulk::Scope::Catalog, watched).await?;
     Ok(())
@@ -29,7 +33,11 @@ async fn set_watched(pool: &PgPool, caller: &Caller, item: Uuid, watched: bool) 
 
 async fn set_saved(pool: &PgPool, caller: &Caller, item: Uuid, saved: bool) -> Answer<()> {
     exists(pool, caller, item).await?;
-    Ok(profile::set_saved(pool, caller.rights.account, item, saved).await?)
+    let account = caller.rights.account;
+    if let Some(kind) = music::kind_of(pool, caller, item).await? {
+        return Ok(profile::set_loved(pool, account, item, kind, saved).await?);
+    }
+    Ok(profile::set_saved(pool, account, item, saved).await?)
 }
 
 pub(super) async fn watched(
@@ -93,6 +101,9 @@ pub(super) async fn change(
     if let Some(saved) = body.flag("isfavorite") {
         set_saved(&pool, &caller, item, saved).await?;
     }
+    if music::kind_of(&pool, &caller, item).await?.is_some() {
+        return item::user_data(&pool, &caller, item).await;
+    }
     let position = position(&body, "playbackpositionticks");
     // Either mark forgets the position, so it is written last.
     if let Some(watched) = body.flag("played") {
@@ -152,6 +163,10 @@ pub(super) async fn moved(
 ) -> Answer<StatusCode> {
     let (item, said) = report(&names, query, &body)?;
     exists(&pool, &caller, item).await?;
+    // A song counts when it stops. Heya keeps no place in one.
+    if music::kind_of(&pool, &caller, item).await?.is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let file = media::chosen(&pool, &caller, item, said.get("mediasourceid")).await?;
     if let Some(position) = position(&said, "positionticks").filter(|_| !said.is("failed")) {
         caller
@@ -171,6 +186,15 @@ pub(super) async fn stopped(
     body: Bytes,
 ) -> Answer<StatusCode> {
     let said = Params::body(&body)?.or(query.clone());
+    let (item, _) = report(&names, query.clone(), &body)?;
+    if music::kind_of(&state, &caller, item).await? == Some("track") {
+        // An app cannot do anything about a play that is too short to count.
+        if let Some(position) = position(&said, "positionticks").filter(|_| !said.is("failed")) {
+            let file = media::chosen(&state, &caller, item, said.get("mediasourceid")).await?;
+            music::played(&state, &caller, item, file, position).await?;
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let ended = conversion::stop(&state, &caller, &said).await;
     // The place is saved, whatever became of the stream.
     let saved = moved(caller, state, names, query, body).await?;

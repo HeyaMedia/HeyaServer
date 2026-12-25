@@ -12,8 +12,10 @@ mod item;
 mod lists;
 mod marks;
 mod media;
+mod music;
 mod params;
 mod playback;
+mod playlists;
 mod profile;
 mod server;
 mod session;
@@ -155,7 +157,7 @@ fn routes() -> Router<PgPool> {
         .route("/users/{user}/items/latest", get(lists::latest))
         .route("/useritems/resume", get(lists::resume))
         .route("/users/{user}/items/resume", get(lists::resume))
-        .route("/items/{item}", get(lists::one))
+        .route("/items/{item}", get(lists::one).delete(playlists::delete))
         .route("/users/{user}/items/{item}", get(lists::one))
         .route("/items/{item}/localtrailers", get(lists::no_extras))
         .route("/items/{item}/specialfeatures", get(lists::no_extras))
@@ -167,6 +169,35 @@ fn routes() -> Router<PgPool> {
         )
         .route("/playback/bitratetest", get(speed::read))
         .route("/items/{item}/download", get(stream::download))
+        .route("/items/{item}/file", get(music::file))
+        .route("/audio/{item}/lyrics", get(music::lyrics))
+        .route("/audio/{item}/{name}", get(music::stream))
+        .route("/artists", get(music::artists))
+        .route("/artists/albumartists", get(music::album_artists))
+        .route("/artists/{item}/similar", get(around::similar))
+        .route("/albums/{item}/similar", get(around::similar))
+        .route("/items/{item}/instantmix", get(music::mix))
+        .route("/songs/{item}/instantmix", get(music::mix))
+        .route("/albums/{item}/instantmix", get(music::mix))
+        .route("/artists/{item}/instantmix", get(music::mix))
+        .route("/musicgenres", get(around::all_music_genres))
+        .route("/playlists", post(playlists::create))
+        .route(
+            "/playlists/{item}",
+            get(playlists::one).post(playlists::change),
+        )
+        .route(
+            "/playlists/{item}/items",
+            get(playlists::songs)
+                .post(playlists::add)
+                .delete(playlists::remove),
+        )
+        .route(
+            "/playlists/{item}/items/{entry}/move/{place}",
+            post(playlists::shift),
+        )
+        .route("/playlists/{item}/users", get(playlists::users))
+        .route("/playlists/{item}/users/{user}", get(playlists::user))
         .route("/videos/{item}/additionalparts", get(lists::further_parts))
         .route("/videos/activeencodings", delete(conversion::stopped))
         .route("/videos/{item}/{name}", get(stream::stream))
