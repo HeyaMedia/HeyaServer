@@ -1735,6 +1735,20 @@ pub(super) async fn reject_unproven(pool: &PgPool, job: &Job) -> Result<()> {
 
 async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) -> Result<()> {
     let mut tx = pool.begin().await?;
+    // A song or album that closes without a match reads its parent again. The
+    // parent is locked first, as its publication does: that locks the parent
+    // and then its children, and the other order deadlocks with it. A parent
+    // that is being published right now is waited for, or it would count as
+    // not published and not be read again.
+    if state == "no_match" && job.provider.is_none() {
+        sqlx::query(
+            "SELECT FROM entity_metadata WHERE entity_id=(SELECT parent_id FROM entities WHERE id=$1)
+             FOR NO KEY UPDATE",
+        )
+        .bind(job.id)
+        .execute(&mut *tx)
+        .await?;
+    }
     if job.lock(&mut tx).await? {
         sqlx::query(
             "UPDATE entity_metadata SET match_state=$2,next_retry_at=NULL,last_error=$3,
@@ -1767,12 +1781,6 @@ async fn terminal(pool: &PgPool, job: &Job, state: &str, error: Option<&str>) ->
                     .fetch_one(&mut *tx)
                     .await?;
             if let Some(parent) = parent {
-                // A parent that is being published right now is waited for,
-                // or it would count as not published and not be read again.
-                sqlx::query("SELECT FROM entity_metadata WHERE entity_id=$1 FOR SHARE")
-                    .bind(parent)
-                    .execute(&mut *tx)
-                    .await?;
                 hierarchy::queue(&mut tx, vec![parent]).await?;
                 // A new library leaves thousands of items due for a refresh.
                 // This song waits for its album, so the album goes first.
