@@ -9,7 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -231,11 +231,17 @@ pub(super) struct MixPage {
     items: Vec<Item>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct MixPath {
+    /// The `id` of a listed mix.
+    id: String,
+}
+
 /// One mix with the songs that its queue plays.
 pub(super) async fn page(
     session: Session,
     State(pool): State<PgPool>,
-    Path(id): Path<String>,
+    Path(MixPath { id }): Path<MixPath>,
 ) -> Result<Json<MixPage>, ApiError> {
     let list = open(&pool, session.user, &id).await?.ok_or_else(hidden)?;
     let kind: MixKind = serde_json::from_value(list.kind.clone().into())
