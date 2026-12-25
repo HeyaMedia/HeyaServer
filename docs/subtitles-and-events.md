@@ -84,6 +84,7 @@ Each text frame contains one JSON object. Use its `type` field to select the mes
 | `watch` | `changes` contains the account's progress. `up_next` contains the affected series decisions. | Refresh the account's watch state and apply the series decisions. |
 | `activity` | `active` and `recent` are replacement arrays. Only administrators receive these messages. | Replace both activity lists. |
 | `queue` | — | Read the profile's queue section again. |
+| `profile` | `sections` and `edit_revision` say [what changed](profile.md#change-feed). Sent after `connected`, then after each change. While something plays, a change of progress and history alone comes at most every 10 seconds. | Use `GET /v1/profile/changes` with the last accepted `since` cursor. |
 | `players` | `players` lists the account's players: `id`, `name`, `this`, `item`, `position_ms`, `duration_ms`, `paused` and `volume`. | Replace the list. Advance the position of a playing entry locally. |
 | `command` | `command` names the action, with its value. | Apply it to this session's player. |
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::Duration,
 };
@@ -17,7 +17,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use futures_util::SinkExt;
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, types::Json as Stored};
 use tokio::{
     sync::broadcast,
     time::{Instant, MissedTickBehavior, interval, timeout},
@@ -25,9 +25,9 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    ApiError, Problem, Session, Slot, activity,
+    ApiError, PAUSE_BETWEEN, Problem, Session, Slot, activity,
     catalog::{self, Bus, DELTA_LIMIT, Notice},
-    unauthorized, watch,
+    only_playing, unauthorized, watch,
 };
 use crate::http::{listen, players, rooms};
 
@@ -41,7 +41,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/events/ws", get_with(open, |op| {
             op.id("liveEvents").tag("Library").security_requirement("session")
                 .summary("Open the read-only authenticated WebSocket event stream")
-                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended or admin-only activity). Refresh authorized resources on connect and resync.")
+                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended or admin-only activity). Refresh authorized resources on connect and resync.")
                 .response::<101, ()>()
                 .response::<401, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -115,6 +115,9 @@ struct Scope {
     /// The age limit, to notice that it changed.
     age: String,
     limited: bool,
+    /// The counters and the edit revision of the own profile.
+    sections: Stored<BTreeMap<String, i64>>,
+    edit_revision: String,
     observed_at: DateTime<Utc>,
 }
 
@@ -122,6 +125,9 @@ async fn scope(conn: &mut PgConnection, session: &Session) -> sqlx::Result<Optio
     sqlx::query_as(
         "SELECT a.is_admin AS admin,statement_timestamp() AS observed_at,
                 concat_ws(',',a.max_age,a.show_unrated) AS age,a.max_age IS NOT NULL AS limited,
+                coalesce((SELECT jsonb_object_agg(m.section,m.revision) FROM profile_marks m
+                          WHERE m.account_id=a.id),'{}'::jsonb) AS sections,
+                a.profile_revision::text AS edit_revision,
                 ARRAY(SELECT l.id FROM library_access g JOIN libraries l ON l.id=g.library_id
                       WHERE g.account_id=a.id AND l.removed_at IS NULL ORDER BY l.id) AS libraries
          FROM accounts a JOIN account_sessions s ON s.account_id=a.id
@@ -157,6 +163,11 @@ enum Event<'a> {
     },
     /// The account's queue has a new revision.
     Queue {},
+    /// A part of the own profile changed. The same values as in `/v1/events`.
+    Profile {
+        sections: &'a BTreeMap<String, i64>,
+        edit_revision: &'a str,
+    },
     /// Loudness or the audible part of a song that the account asked for.
     SongMeasured {
         item_id: Uuid,
@@ -191,6 +202,10 @@ struct StreamState {
     catalog_seen: HashMap<(Uuid, Uuid), String>,
     watch_seen: HashMap<Uuid, String>,
     activity: Option<activity::Snapshot>,
+    /// The counters and the edit revision that the client was last told.
+    profile: Option<(BTreeMap<String, i64>, String)>,
+    /// When a change that playback alone made was last told.
+    held: Option<Instant>,
 }
 
 impl StreamState {
@@ -201,7 +216,31 @@ impl StreamState {
             catalog_seen: HashMap::new(),
             watch_seen: HashMap::new(),
             activity: None,
+            profile: None,
+            held: None,
         }
+    }
+
+    /// The profile message that is due now, if one is.
+    fn profile_due(&mut self, scope: &Scope, resting: bool) -> bool {
+        let (sections, revision) = (&scope.sections.0, &scope.edit_revision);
+        let can_wait = match &self.profile {
+            Some((last, told)) if told == revision => {
+                if last == sections {
+                    return false;
+                }
+                only_playing(last, sections, resting)
+            }
+            _ => false,
+        };
+        if can_wait {
+            if self.held.is_some_and(|at| at.elapsed() < PAUSE_BETWEEN) {
+                return false;
+            }
+            self.held = Some(Instant::now());
+        }
+        self.profile = Some((sections.clone(), revision.clone()));
+        true
     }
 }
 
@@ -413,11 +452,16 @@ async fn serve(
                 let Ok(Ok(Some(sample))) = timeout(IO_TIMEOUT, sample(pool, session, &mut state, &mut incoming)).await else {
                     break;
                 };
+                let profile = state.profile_due(&sample.scope, players::resting(session.user));
                 state.scope = Some(sample.scope);
                 if let Some(reason) = sample.resync && !send(socket, Event::Resync { reason }).await {
                     break;
                 }
                 if sample.resync == Some("connected") && !send(socket, players()).await { break; }
+                if profile
+                    && let Some((sections, edit_revision)) = &state.profile
+                    && !send(socket, Event::Profile { sections, edit_revision }).await
+                { break; }
                 let changes = sample.catalog.into_wire();
                 if !changes.is_empty() && !send(socket, Event::Catalog { changes }).await { break; }
                 if (!sample.watch.rows.is_empty() || !sample.watch.up_next.is_empty()) && !send(socket,

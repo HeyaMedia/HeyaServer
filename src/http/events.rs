@@ -124,16 +124,21 @@ impl Snapshot {
     /// Whether this change can wait for the next report: the library alone, or
     /// with it the progress and history of something that still plays.
     fn can_wait(&self, last: &Self, resting: bool) -> bool {
-        let steady = |name: &String| {
-            (!resting && matches!(name.as_str(), "progress" | "history"))
-                || self.sections.0.get(name) == last.sections.0.get(name)
-        };
         self.jobs == last.jobs
             && self.admin == last.admin
             && self.grant_scope == last.grant_scope
             && self.edit_revision == last.edit_revision
-            && self.sections.0.keys().all(steady)
+            && only_playing(&last.sections.0, &self.sections.0, resting)
     }
+}
+
+/// Whether the parts of the profile that changed are only those that something
+/// still playing changes all the time.
+fn only_playing(last: &BTreeMap<String, i64>, next: &BTreeMap<String, i64>, resting: bool) -> bool {
+    next.iter().all(|(name, revision)| {
+        (!resting && matches!(name.as_str(), "progress" | "history"))
+            || last.get(name) == Some(revision)
+    })
 }
 
 #[derive(Serialize)]

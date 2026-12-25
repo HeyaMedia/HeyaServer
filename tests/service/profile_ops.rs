@@ -1196,6 +1196,8 @@ async fn players(alice: &Profile<'_>, device: &Profile<'_>, bob: &Profile<'_>, s
             .len(),
         2
     );
+    let profile = event(&mut socket, "profile").await;
+    assert!(profile["sections"].is_object() && profile["edit_revision"].is_string());
     send(
         &device.api,
         json!({"command":"seek","position_ms":60_000}),
