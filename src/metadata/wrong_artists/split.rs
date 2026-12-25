@@ -43,9 +43,6 @@ const AHEAD: usize = 25;
 /// An entry after the first one of a pass starts with this much time left, so
 /// that few are cut off halfway.
 const ROOM: Duration = Duration::from_secs(2);
-/// Files that an album needs before the number of its songs says something: a
-/// single holds up to three.
-const COUNTED: usize = 4;
 
 /// An artist record.
 pub(in crate::metadata) struct Profile {
@@ -258,6 +255,7 @@ pub(super) struct Seen {
     profiles: HashMap<Uuid, (Instant, Arc<Profile>)>,
     releases: HashMap<Uuid, (Instant, Arc<Vec<Release>>)>,
     namesakes: HashMap<String, (Instant, Vec<(String, Uuid)>)>,
+    partners: HashMap<Uuid, (Instant, Arc<BTreeSet<Uuid>>)>,
     /// Albums moved since the last daily line.
     moved: usize,
     summed: Option<Instant>,
@@ -499,6 +497,53 @@ impl Reader<'_> {
         Some(found)
     }
 
+    /// The artists that an artist plays with, as a member or in its band.
+    async fn partners(&mut self, artist: Uuid) -> Option<Arc<BTreeSet<Uuid>>> {
+        if let Some((until, found)) = self.seen.partners.get(&artist)
+            && *until > Instant::now()
+        {
+            return Some(found.clone());
+        }
+        if self.late() {
+            return None;
+        }
+        let read = tokio::time::timeout(PATIENCE, self.client.memberships(artist)).await;
+        let found = match read {
+            Ok(Ok(found)) => found
+                .members
+                .iter()
+                .chain(&found.groups)
+                .filter_map(|other| other.musicbrainz)
+                .collect(),
+            Ok(Err(Error::Service {
+                status: 404 | 410, ..
+            })) => BTreeSet::new(),
+            _ => {
+                self.unsure = true;
+                return None;
+            }
+        };
+        let found = Arc::new(found);
+        self.seen
+            .partners
+            .insert(artist, (Instant::now() + AGE, found.clone()));
+        Some(found)
+    }
+
+    /// Whether two artists are one for the listener: one plays in the other, or
+    /// they share members, as a singer and the band of that name.
+    async fn linked(&mut self, a: &Profile, b: &Profile) -> Option<bool> {
+        let (ours, theirs) = (
+            self.partners(a.record).await?,
+            self.partners(b.record).await?,
+        );
+        Some(
+            a.mbid.is_some_and(|id| theirs.contains(&id))
+                || b.mbid.is_some_and(|id| ours.contains(&id))
+                || !ours.is_disjoint(&theirs),
+        )
+    }
+
     /// The one MusicBrainz artist of this name, other than `bound`, that made
     /// the albums of `credited`. The inner `None` says that none is certain.
     async fn owner(
@@ -556,44 +601,40 @@ impl Reader<'_> {
 
 /// Whether every file has its own song: of its title and at its length within a
 /// tenth, or, where one title is in Latin letters and the other is not, closer
-/// still, as the titles then say nothing.
+/// still, as the titles then say nothing. One song alone proves less, so its
+/// length has to be as close.
 fn sung(files: &[(String, Option<i64>)], songs: &[EditionSong]) -> bool {
     let mut used = HashSet::new();
-    files.iter().all(|(title, length)| {
-        let Some(length) = *length else {
-            return false;
-        };
-        let latin_title = latin(&words(title));
-        let closest = songs
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| !used.contains(at))
-            .filter_map(|(at, song)| {
-                let off = (song.duration_ms? - length).abs();
-                let fits = if album_editions::same_title(title, &song.title) {
-                    off <= length / 10
-                } else {
-                    latin(&words(&song.title)) != latin_title
-                        && off <= (length * 3 / 100).max(3_000)
-                };
-                fits.then_some((off, at))
-            })
-            .min();
-        closest.is_some_and(|(_, at)| used.insert(at))
-    })
-}
-
-/// Whether an edition is borne out by the files: they are its songs, or a whole
-/// album of them is as many as the edition, within a tenth.
-fn fits_files(files: &[(String, Option<i64>)], songs: &[EditionSong]) -> bool {
-    !songs.is_empty()
-        && (sung(files, songs)
-            || files.len() >= COUNTED && files.len().abs_diff(songs.len()) * 10 <= files.len())
+    !files.is_empty()
+        && !songs.is_empty()
+        && files.iter().all(|(title, length)| {
+            let Some(length) = *length else {
+                return false;
+            };
+            let close = (length * 3 / 100).max(3_000);
+            let far = if files.len() == 1 { close } else { length / 10 };
+            let latin_title = latin(&words(title));
+            let closest = songs
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| !used.contains(at))
+                .filter_map(|(at, song)| {
+                    let off = (song.duration_ms? - length).abs();
+                    let fits = if album_editions::same_title(title, &song.title) {
+                        off <= far
+                    } else {
+                        latin(&words(&song.title)) != latin_title && off <= close
+                    };
+                    fits.then_some((off, at))
+                })
+                .min();
+            closest.is_some_and(|(_, at)| used.insert(at))
+        })
 }
 
 /// Whether the files of an album bear out the record that it is matched to:
-/// their tags name it, or one of its editions fits them. `None` means that the
-/// service has no answer yet.
+/// their tags name it or its barcode, or they are the songs of one of its
+/// editions. `None` means that the service has no answer yet.
 async fn borne_out(
     pool: &PgPool,
     client: &Client,
@@ -624,9 +665,31 @@ async fn borne_out(
     if files.is_empty() {
         return Ok(Some(false));
     }
+    let codes: Vec<String> = sqlx::query_scalar(
+        "SELECT ltrim(d.value,'0') FROM entities t
+         JOIN entity_files x ON x.entity_id=t.id
+         JOIN library_files_details d ON d.file_id=x.file_id
+             AND d.key='probe_music_tag_barcode'
+         WHERE t.parent_id=$1 AND ltrim(d.value,'0')<>''",
+    )
+    .bind(album)
+    .fetch_all(pool)
+    .await?;
+    let coded = |code: &Option<String>| {
+        code.as_deref().is_some_and(|code| {
+            codes
+                .iter()
+                .any(|ours| ours == code.trim_start_matches('0'))
+        })
+    };
     let read = tokio::time::timeout(PATIENCE, client.editions(record, files.len()));
     Ok(match read.await {
-        Ok(Ok(found)) => Some(found.editions.iter().any(|e| fits_files(&files, &e.songs))),
+        Ok(Ok(found)) => Some(
+            found
+                .editions
+                .iter()
+                .any(|e| coded(&e.barcode) || sung(&files, &e.songs)),
+        ),
         Ok(Err(Error::Service {
             status: 404 | 410, ..
         })) => Some(false),
@@ -854,9 +917,17 @@ async fn albums(
             state.next = Some(Instant::now() + SOON);
         }
     }
+    let taken_back: HashSet<(Uuid, String)> =
+        sqlx::query_as("SELECT entity_id,state FROM background_checks WHERE job=$1")
+            .bind(UNDO)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
     let held: Vec<Held> = held
         .into_iter()
         .filter(|album| changed.contains(&album.artist) && !waiting.contains(&album.library))
+        .filter(|album| !taken_back.contains(&(album.album, album.record.to_string())))
         .collect();
     let records: Vec<Uuid> = held.iter().map(|album| album.record).collect();
     if !state.read_credits(pool, client, &records, until).await? {
@@ -978,6 +1049,10 @@ async fn albums(
             if !owner.names.iter().any(|name| plain(name) == spelled) {
                 continue;
             }
+            // A singer and the band of that name keep one page.
+            if reader.linked(&bound, &owner).await != Some(false) {
+                continue;
+            }
             let Some(own) = reader.releases(bound.record).await else {
                 continue;
             };
@@ -1086,6 +1161,38 @@ async fn albums(
     Ok(())
 }
 
+/// A row of this job names a moved album that goes back to the artist that its
+/// tags name. Its state then holds the album's record, and while the album
+/// keeps that record, no check moves it again.
+const UNDO: &str = "namesake_undo:1";
+
+async fn take_back(pool: &PgPool) -> Result<()> {
+    let asked: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT a.id,a.library_id,m.provider_entity_key FROM background_checks c
+         JOIN entities a ON a.id=c.entity_id AND a.kind='album' AND a.available
+         JOIN entity_metadata m ON m.entity_id=a.id AND m.provider_entity_key IS NOT NULL
+         WHERE c.job=$1 AND c.state=''",
+    )
+    .bind(UNDO)
+    .fetch_all(pool)
+    .await?;
+    for (album, library, record) in asked {
+        sqlx::query("DELETE FROM entities_details WHERE entity_id=$1 AND key='namesake_artist'")
+            .bind(album)
+            .execute(pool)
+            .await?;
+        crate::library::republish_albums(pool, library, &[album]).await?;
+        sqlx::query("UPDATE background_checks SET state=$3 WHERE job=$1 AND entity_id=$2")
+            .bind(UNDO)
+            .bind(album)
+            .bind(record.to_string())
+            .execute(pool)
+            .await?;
+        tracing::info!(%album, "took back the move of an album");
+    }
+    Ok(())
+}
+
 pub(super) async fn pass(
     pool: &PgPool,
     client: &Client,
@@ -1102,10 +1209,7 @@ pub(super) async fn pass(
             "albums moved to other artists of their name in a day"
         );
     }
-    // Held until linked artists are kept together.
-    if std::env::var_os("HEYA_SPLIT_ARTISTS").is_none() {
-        return Ok(());
-    }
+    take_back(pool).await?;
     albums(pool, client, state, cache, until).await
 }
 
@@ -1114,7 +1218,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_edition_is_borne_out_by_lengths_or_by_a_whole_album_of_songs() {
+    fn songs_bear_out_an_edition_by_their_lengths() {
         let song = |title: &str, duration_ms| EditionSong {
             title: title.into(),
             disc: 1,
@@ -1122,20 +1226,22 @@ mod tests {
             duration_ms,
         };
         let file = |title: &str, length| (title.to_owned(), Some(length));
+        // One song alone has to be close.
         let single = [file("One", 200_000)];
-        assert!(fits_files(&single, &[song("One", Some(210_000))]));
-        // As many songs says nothing of a single, and unknown is not enough.
-        assert!(!fits_files(&single, &[song("One", Some(260_000))]));
-        assert!(!fits_files(&single, &[song("One", None)]));
+        assert!(sung(&single, &[song("One", Some(204_000))]));
+        assert!(!sung(&single, &[song("One", Some(210_000))]));
+        assert!(!sung(&single, &[song("One", None)]));
+        let both = [file("One", 200_000), file("Two", 100_000)];
+        assert!(sung(
+            &both,
+            &[song("One", Some(215_000)), song("Two", Some(100_000))]
+        ));
+        assert!(!sung(&both, &[song("One", Some(200_000))]));
         // A romanised title and the original one: the length decides.
         let romanised = [file("Nomad", 232_000)];
-        assert!(fits_files(&romanised, &[song("ノマド", Some(233_000))]));
-        assert!(!fits_files(&romanised, &[song("ノマド", Some(240_000))]));
-        assert!(!fits_files(&romanised, &[song("Other", Some(232_000))]));
-        let album: Vec<_> = (0..10).map(|n| file(&n.to_string(), 100_000)).collect();
-        let songs = |count| (0..count).map(|_| song("x", None)).collect::<Vec<_>>();
-        assert!(fits_files(&album, &songs(11)));
-        assert!(!fits_files(&album, &songs(12)));
+        assert!(sung(&romanised, &[song("ノマド", Some(233_000))]));
+        assert!(!sung(&romanised, &[song("ノマド", Some(240_000))]));
+        assert!(!sung(&romanised, &[song("Other", Some(232_000))]));
     }
 
     #[test]
