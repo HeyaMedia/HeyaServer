@@ -199,6 +199,13 @@ pub struct Record {
     pub original_title: Option<String>,
     pub overview: Option<String>,
     pub aliases: Vec<String>,
+    /// The names of an artist: its title, aliases and translations, without
+    /// the search hints of MusicBrainz, which are misspellings and other
+    /// things that people type. A search hint that a credit or a legal name
+    /// also gives is a name. Only artists have this list. A record without it
+    /// says nothing about which of its aliases are names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<Vec<String>>,
     pub date: Option<String>,
     pub genres: Vec<String>,
     #[serde(default)]

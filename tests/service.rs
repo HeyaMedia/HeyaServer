@@ -8,6 +8,8 @@ mod admin;
 mod ages;
 #[path = "service/api_tokens.rs"]
 mod api_tokens;
+#[path = "service/artist_join.rs"]
+mod artist_join;
 #[path = "service/artwork.rs"]
 mod artwork;
 #[path = "service/browse.rs"]

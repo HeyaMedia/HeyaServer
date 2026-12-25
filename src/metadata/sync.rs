@@ -434,7 +434,7 @@ pub async fn consume(pool: &PgPool) -> Result<()> {
         guarded("unlisted songs", || items::seed_unlisted_songs(pool)),
         guarded("second search", || second_try::run(pool)),
         guarded("artist entries", || crate::library::join_artist_entries(
-            pool
+            pool, &client
         )),
         guarded("age ratings", || ratings::run(pool)),
         guarded("album editions", || album_editions::run(pool, &client)),

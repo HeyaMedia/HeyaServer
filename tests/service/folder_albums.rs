@@ -277,6 +277,19 @@ async fn two_entries_of_one_record_are_joined() {
         .await
         .unwrap();
     }
+    // Albums of their own join only when more than the name ties them to the
+    // record, as a credit of the provider does.
+    sqlx::query(
+        "INSERT INTO music_contributors
+             (entity_id,source,ordinal,role,label,name,artist_id,musicbrainz_key)
+         SELECT t.id,'provider',0,'performer','artist',r.title,r.id,m.provider_entity_key
+         FROM entities r JOIN entity_metadata m ON m.entity_id=r.id
+         JOIN entities a ON a.parent_id=r.id JOIN entities t ON t.parent_id=a.id
+         WHERE r.kind='artist'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     service.setting("HEYA_METADATA_URL", "http://127.0.0.1:1");
     service.setting("HEYA_METADATA_TOKEN", "join-fixture");
     let _running = service.start("worker").await;

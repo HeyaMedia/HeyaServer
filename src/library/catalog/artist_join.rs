@@ -1,18 +1,33 @@
-//! Two artist entries of one library that hold the same record and are one
-//! name after the fold are one artist. They are joined.
+//! Two artist entries of one library that hold the same record are one artist
+//! when the names prove it as well: the record knows both names, or they are
+//! one name after the fold. Every entry also needs proof that its match does
+//! not rest on the name: its files carry the artist's ID, or a credit of the
+//! provider on one of its albums or songs, or of the entry itself, does. Such
+//! entries are joined. The same rule keeps a new folder with the artist that
+//! is there.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
+use heya_metadata_client::{Client, Read};
 use sqlx::{Acquire, PgConnection, PgPool, postgres::PgAdvisoryLock};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
-
-use crate::metadata::name_key;
 
 const PAUSE: Duration = Duration::from_secs(600);
 /// What a join removed is kept this long, so that a wrong record can be
 /// taken apart by hand.
 const KEPT: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+/// How long a record that lists no names is not asked for again.
+const ASK_AGAIN: Duration = Duration::from_secs(3600);
+
+/// The names of records, as the service gave them. None where it lists none.
+type Names = HashMap<Uuid, (Instant, Option<HashSet<String>>)>;
 
 struct Entry {
     id: Uuid,
@@ -21,31 +36,85 @@ struct Entry {
     songs: i64,
 }
 
-pub(crate) async fn run(pool: &PgPool) {
+/// A name without accents, punctuation, case and a leading "The".
+fn fold(name: &str) -> String {
+    let lower = name
+        .nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .replace('&', " and ");
+    let lower = lower.trim();
+    lower
+        .strip_prefix("the ")
+        .unwrap_or(lower)
+        // Only the accents of European scripts: other marks tell letters apart.
+        .nfd()
+        .filter(|c| !is_combining_mark(*c) || !('\u{300}'..='\u{36f}').contains(c))
+        .nfc()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+pub(crate) async fn run(pool: &PgPool, client: &Client) {
+    let mut names = Names::new();
     loop {
-        if let Err(error) = pass(pool).await {
+        if let Err(error) = pass(pool, client, &mut names).await {
             tracing::warn!(%error, "could not join the artist entries of one record");
         }
         tokio::time::sleep(PAUSE).await;
     }
 }
 
-async fn pass(pool: &PgPool) -> Result<()> {
+async fn pass(pool: &PgPool, client: &Client, names: &mut Names) -> Result<()> {
     let lock = PgAdvisoryLock::new("heya:metadata:artist-join");
     let Some(mut held) = lock.try_acquire(pool.acquire().await?).await?.left() else {
         return Ok(());
     };
-    let result = join_all(&mut held, &crate::storage::dir("artist-joins")).await;
+    let result = join_all(
+        &mut held,
+        client,
+        names,
+        &crate::storage::dir("artist-joins"),
+    )
+    .await;
     held.release_now().await?;
     result
 }
 
-async fn join_all(conn: &mut PgConnection, saved: &Path) -> Result<()> {
+/// The names that the record itself lists. A record that lists none proves no
+/// name: its aliases hold misspellings too.
+async fn known(client: &Client, names: &mut Names, record: Uuid) -> Option<HashSet<String>> {
+    if let Some((read, found)) = names.get(&record)
+        && (found.is_some() || read.elapsed() < ASK_AGAIN)
+    {
+        return found.clone();
+    }
+    let found = match client.record(record, None, None).await {
+        Ok(Read::Found { value, .. }) => value
+            .record
+            .names
+            .map(|list| list.iter().map(|name| fold(name)).collect()),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::debug!(%error, %record, "could not read the names of an artist");
+            None
+        }
+    };
+    names.insert(record, (Instant::now(), found.clone()));
+    found
+}
+
+async fn join_all(
+    conn: &mut PgConnection,
+    client: &Client,
+    names: &mut Names,
+    saved: &Path,
+) -> Result<()> {
     forget_old(saved);
-    type Row = (Uuid, String, Uuid, String, bool, i64);
+    type Row = (Uuid, Uuid, Uuid, String, bool, i64, bool);
     let rows: Vec<Row> = sqlx::query_as(
-        "WITH matched AS (
-             SELECT e.library_id,m.provider_entity_key::text AS record,e.id,e.title,
+        "WITH matched AS MATERIALIZED (
+             SELECT e.library_id,m.provider_entity_key AS record,e.id,e.title,
                  m.review_choice_key IS NOT NULL AS by_hand
              FROM entities e JOIN entity_metadata m ON m.entity_id=e.id
              WHERE e.kind='artist' AND e.available AND m.match_state='ready'
@@ -53,52 +122,82 @@ async fn join_all(conn: &mut PgConnection, saved: &Path) -> Result<()> {
          ), twice AS (
              SELECT library_id,record FROM matched GROUP BY 1,2 HAVING count(*)>1
          )
-         SELECT library_id,record,id,title,by_hand,
+         SELECT library_id,record::uuid,id,title,by_hand,
              (SELECT count(*) FROM entities a JOIN entities t ON t.parent_id=a.id AND t.available
+                 WHERE a.parent_id=matched.id),
+             -- Whether more than its name ties the entry to the record.
+             EXISTS (SELECT FROM music_contributors c WHERE c.artist_id=matched.id
+                     AND c.source='provider' AND c.musicbrainz_key::text=matched.record::text)
+             OR EXISTS (SELECT FROM entities a
+                 JOIN entities t ON t.id=a.id OR t.parent_id=a.id
+                 JOIN music_contributors c ON c.entity_id=t.id AND c.source='provider'
+                     AND c.musicbrainz_key::text=matched.record::text
                  WHERE a.parent_id=matched.id)
+             OR EXISTS (SELECT FROM entities a JOIN entities t ON t.parent_id=a.id
+                 JOIN entity_files x ON x.entity_id=t.id
+                 JOIN library_files_details d ON d.file_id=x.file_id AND d.key IN
+                     ('probe_music_tag_musicbrainz_artistid',
+                      'probe_music_tag_musicbrainz_albumartistid')
+                 WHERE a.parent_id=matched.id AND strpos(lower(d.value),matched.record::text)>0)
          FROM matched JOIN twice USING (library_id,record)",
     )
     .fetch_all(&mut *conn)
     .await?;
-    let mut groups = BTreeMap::<(Uuid, String, String), Vec<Entry>>::new();
-    for (library, record, id, title, by_hand, songs) in rows {
-        let fold = name_key(&title);
-        if !fold.is_empty() {
-            groups
-                .entry((library, record, fold))
-                .or_default()
-                .push(Entry {
-                    id,
-                    title,
-                    by_hand,
-                    songs,
-                });
+    let mut records = BTreeMap::<(Uuid, Uuid), Vec<Entry>>::new();
+    for (library, record, id, title, by_hand, songs, proven) in rows {
+        if proven {
+            records.entry((library, record)).or_default().push(Entry {
+                id,
+                title,
+                by_hand,
+                songs,
+            });
         }
     }
     let mut joined = 0;
-    for ((library, record, _), mut entries) in groups {
-        // A match made by hand joins only another made by hand.
-        if entries.len() < 2 || entries.iter().any(|e| e.by_hand != entries[0].by_hand) {
+    for ((library, record), entries) in records {
+        if entries.len() < 2 {
             continue;
         }
-        // The entry with the most songs stays.
-        entries.sort_by_key(|e| (std::cmp::Reverse(e.songs), e.id));
-        let keep = entries[0].id;
-        let gone: Vec<Uuid> = entries[1..].iter().map(|e| e.id).collect();
-        // One artist that cannot be joined now does not hold back the others.
-        match join(conn, library, &record, keep, &gone, saved).await {
-            Ok(true) => {
-                joined += 1;
-                tracing::info!(
-                    name = %entries[0].title,
-                    kept = %keep,
-                    joined = ?gone,
-                    "joined artist entries of one record"
-                );
+        // The names that the record knows are one artist, and so are two
+        // spellings of one name that it does not know.
+        let known = known(client, names, record).await.unwrap_or_default();
+        let mut artists = BTreeMap::<String, Vec<Entry>>::new();
+        for entry in entries {
+            let name = fold(&entry.title);
+            if name.is_empty() {
+                continue;
             }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%error, kept = %keep, "could not join artist entries");
+            let name = if known.contains(&name) {
+                String::new()
+            } else {
+                name
+            };
+            artists.entry(name).or_default().push(entry);
+        }
+        for mut entries in artists.into_values() {
+            if entries.len() < 2 {
+                continue;
+            }
+            // A match made by hand stays, then the entry with the most songs.
+            entries.sort_by_key(|e| (!e.by_hand, std::cmp::Reverse(e.songs), e.id));
+            let keep = entries[0].id;
+            let gone: Vec<Uuid> = entries[1..].iter().map(|e| e.id).collect();
+            // One artist that cannot be joined now does not hold back the others.
+            match join(conn, library, &record.to_string(), keep, &gone, saved).await {
+                Ok(true) => {
+                    joined += 1;
+                    tracing::info!(
+                        name = %entries[0].title,
+                        kept = %keep,
+                        joined = ?gone,
+                        "joined artist entries of one record"
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, kept = %keep, "could not join artist entries");
+                }
             }
         }
     }
@@ -174,7 +273,8 @@ async fn join(
              'albums',(SELECT jsonb_agg(jsonb_build_object('album',id,'artist',parent_id))
                  FROM entities WHERE parent_id=ANY($1)),
              'progress',(SELECT jsonb_agg(to_jsonb(p)) FROM entity_progress p WHERE entity_id=ANY($1)),
-             'lists',(SELECT jsonb_agg(to_jsonb(i)) FROM list_items i WHERE entity_id=ANY($1))
+             'lists',(SELECT jsonb_agg(to_jsonb(i)) FROM list_items i WHERE entity_id=ANY($1)),
+             'plays',(SELECT jsonb_agg(to_jsonb(p)) FROM play_events p WHERE entity_id=ANY($1))
          )::text",
     )
     .bind(&artists)
@@ -223,6 +323,9 @@ async fn join(
             "DELETE FROM list_items i WHERE i.entity_id=$2 AND EXISTS (
                  SELECT FROM list_items k WHERE k.list_id=i.list_id AND k.entity_id=$1)",
             "UPDATE list_items SET entity_id=$1 WHERE entity_id=$2",
+            "UPDATE play_events SET entity_id=$1 WHERE entity_id=$2",
+            "UPDATE playback_sessions SET entity_id=$1 WHERE entity_id=$2",
+            "UPDATE playback_sessions SET next_entity_id=$1 WHERE next_entity_id=$2",
             "UPDATE lists SET queue_page_entity_id=$1 WHERE queue_page_entity_id=$2",
             "UPDATE lists SET queue_music_seed_id=$1 WHERE queue_music_seed_id=$2",
             "UPDATE entities k SET added_at=least(k.added_at,g.added_at) FROM entities g

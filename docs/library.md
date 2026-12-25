@@ -334,7 +334,14 @@ A move keeps the album and song IDs, so plays, ratings, playlists and lyric edit
 
 #### Two entries of one record
 
-Every 10 minutes the server joins two artist entries of one library that hold the same accepted record and have one name, apart from case, spaces and punctuation. The entry with the most songs stays. A match made by hand joins only another made by hand, and a song under inspection makes the pair wait. What the join removed is kept for 90 days in `artist-joins` in the data directory.
+Every 10 minutes the server joins artist entries of one library that hold the same accepted record, when their names prove it too:
+
+- The record lists both names. It lists its title, aliases and translations, without MusicBrainz search hints.
+- Or they are one name, apart from case, accents, punctuation, `&` for `and` and a leading `The`.
+
+Every entry also needs proof that its match does not rest on the name. Its files carry the artist's ID, or a provider credit on one of its albums or songs does, or a provider credit of the entry itself names the record. An entry with none of these stays apart. A new folder joins the artist that is there by the same rule.
+
+A match made by hand stays, then the entry with the most songs. A song under inspection makes the entries wait. What the join removed is kept for 90 days in `artist-joins` in the data directory.
 
 ### Review matches
 
