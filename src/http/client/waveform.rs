@@ -128,10 +128,7 @@ pub(in crate::http) async fn audible(
     stamp: &str,
     duration_ms: i64,
 ) -> sqlx::Result<Audible> {
-    if duration_ms <= 0 {
-        return Ok(Audible::default());
-    }
-    let analyzed: Option<(i64, i64, i64, Vec<f32>)> = sqlx::query_as(
+    let analyzed: Option<Shape> = sqlx::query_as(
         "SELECT analyzed_ms,active_start_ms,active_end_ms,waveform_summary FROM sonic_analysis
          WHERE file_id=$1 AND analyzed_ms IS NOT NULL AND active_start_ms IS NOT NULL
            AND active_end_ms IS NOT NULL AND cardinality(waveform_summary)>0",
@@ -139,12 +136,29 @@ pub(in crate::http) async fn audible(
     .bind(file_id)
     .fetch_optional(pool)
     .await?;
+    Ok(audible_of(analyzed, file_id, stamp, duration_ms).await)
+}
+
+/// What analysis stored of a file: the length it read, where the sound starts
+/// and stops, and the shape.
+pub(in crate::http) type Shape = (i64, i64, i64, Vec<f32>);
+
+/// As `audible`, from a row that was read already.
+pub(in crate::http) async fn audible_of(
+    analyzed: Option<Shape>,
+    file_id: Uuid,
+    stamp: &str,
+    duration_ms: i64,
+) -> Audible {
+    if duration_ms <= 0 {
+        return Audible::default();
+    }
     if let Some((analyzed, start, stop, shape)) = analyzed {
         // Analysis keeps the loudest 10 ms of equal parts, and reads at most
         // ten minutes.
         let part = analyzed.div_euclid(10).max(1).unsigned_abs().div_ceil(256) * 10;
         let whole = analyzed >= duration_ms - 2000;
-        return Ok(Audible {
+        return Audible {
             start_ms: Some(start.min(TRIM)),
             end_ms: whole
                 .then(|| last_loud(&shape, part as i64))
@@ -153,18 +167,18 @@ pub(in crate::http) async fn audible(
                     end.min(stop)
                         .clamp((duration_ms - TRIM).max(0), duration_ms)
                 }),
-        });
+        };
     }
     // A song without analysis has a shape once its seek bar was shown.
     let Ok(peaks) = tokio::fs::read(cache(file_id, stamp)).await else {
-        return Ok(Audible::default());
+        return Audible::default();
     };
     if peaks.is_empty() || duration_ms > LONGEST as i64 * 1000 {
-        return Ok(Audible::default());
+        return Audible::default();
     }
     let shape: Vec<f32> = peaks.iter().map(|&peak| f32::from(peak)).collect();
     let at = |index: usize| index as i64 * duration_ms / shape.len() as i64;
-    Ok(Audible {
+    Audible {
         start_ms: peaks
             .iter()
             .position(|&peak| peak > 0)
@@ -173,7 +187,7 @@ pub(in crate::http) async fn audible(
             .iter()
             .rposition(|&peak| peak >= ENDED * 255.0)
             .map(|last| at(last + 1).max((duration_ms - TRIM).max(0))),
-    })
+    }
 }
 
 /// The end of the last part that reaches [`ENDED`].

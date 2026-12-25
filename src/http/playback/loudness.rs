@@ -45,13 +45,22 @@ impl Loudness {
         stamp: &str,
         probe: &Value,
     ) -> sqlx::Result<()> {
-        if !one_mix(probe) {
-            return Ok(());
-        }
         let measured = crate::sonic::mix_for_file(pool, file_id, stamp).await?;
         let album = crate::sonic::album::level_for_file(pool, file_id).await?;
-        self.apply(measured, album);
+        self.with_stored(probe, measured, album);
         Ok(())
+    }
+
+    /// Stored levels, where the file has one mix that they describe.
+    pub(super) fn with_stored(
+        &mut self,
+        probe: &Value,
+        track: Option<crate::sonic::Mix>,
+        album: Option<crate::sonic::Mix>,
+    ) {
+        if one_mix(probe) {
+            self.apply(track, album);
+        }
     }
 
     pub(super) fn unity(&mut self) {

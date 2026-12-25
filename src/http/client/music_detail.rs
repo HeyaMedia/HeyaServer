@@ -165,6 +165,27 @@ impl MusicDetail {
 
 /// The file of `track` in the edition that its album page lists first for this
 /// account. `album` is the copy that the listener opened, if any.
+/// As `preferred_file`, for several tracks of one album.
+pub(in crate::http) async fn preferred_files(
+    pool: &PgPool,
+    account: Uuid,
+    album: Uuid,
+    tracks: &[Uuid],
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    sqlx::query_as(concat!(
+        "SELECT (t.value->>'track_id')::uuid, (t.value->>'file_id')::uuid FROM (",
+        include_str!("music_editions.sql"),
+        "\n) e CROSS JOIN LATERAL jsonb_array_elements(e.tracks) t
+         WHERE e.preferred AND (t.value->>'track_id')::uuid = ANY($3)
+           AND t.value->>'file_id' IS NOT NULL"
+    ))
+    .bind(account)
+    .bind(album)
+    .bind(tracks)
+    .fetch_all(pool)
+    .await
+}
+
 pub(in crate::http) async fn preferred_file(
     pool: &PgPool,
     account: Uuid,

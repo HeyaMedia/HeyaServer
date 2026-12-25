@@ -195,20 +195,32 @@ pub(super) async fn refresh(pool: &PgPool, file: Uuid) -> Result<()> {
 
 /// The album level of the song in this file, if it still describes the album.
 pub(crate) async fn level_for_file(pool: &PgPool, file: Uuid) -> sqlx::Result<Option<super::Mix>> {
-    let row: Option<(Option<f32>, Option<f32>)> = sqlx::query_as(concat!(
-        "SELECT a.loudness_lufs, a.true_peak_dbtp FROM entity_files s
+    Ok(level_for_files(pool, &[file]).await?.remove(&file))
+}
+
+/// The level of the album that holds each of these files, where one is known.
+pub(crate) async fn level_for_files(
+    pool: &PgPool,
+    files: &[Uuid],
+) -> sqlx::Result<std::collections::HashMap<Uuid, super::Mix>> {
+    let rows: Vec<(Uuid, Option<f32>, Option<f32>)> = sqlx::query_as(concat!(
+        "SELECT DISTINCT ON (s.file_id) s.file_id, a.loudness_lufs, a.true_peak_dbtp
+         FROM entity_files s
          JOIN entities x ON x.id = s.entity_id AND x.kind = 'track'
          JOIN music_albums a ON a.id = x.parent_id
-         WHERE s.file_id = $1 AND a.loudness_key = (SELECT ",
+         WHERE s.file_id = ANY($1) AND a.loudness_key = (SELECT ",
         key!(),
         " FROM (",
         members!(),
-        " AND t.parent_id = a.id) m) LIMIT 1"
+        " AND t.parent_id = a.id) m) ORDER BY s.file_id"
     ))
-    .bind(file)
-    .fetch_optional(pool)
+    .bind(files)
+    .fetch_all(pool)
     .await?;
-    Ok(row.and_then(|(loudness, peak)| super::Mix::from_levels(loudness, peak)))
+    Ok(rows
+        .into_iter()
+        .filter_map(|(file, loudness, peak)| Some((file, super::Mix::from_levels(loudness, peak)?)))
+        .collect())
 }
 
 #[cfg(test)]

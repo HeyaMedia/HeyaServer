@@ -100,6 +100,25 @@ pub(in crate::http) async fn picked_file(
     .await
 }
 
+/// The songs among these for which the account stored a pick. Few have one,
+/// and `picked_file` then says whether it can still be played.
+pub(in crate::http) async fn with_pick(
+    pool: &PgPool,
+    account: Uuid,
+    tracks: &[Uuid],
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT w.id FROM unnest($2::uuid[]) w(id) WHERE EXISTS (
+             SELECT FROM config WHERE account_id=$1 AND key='track_file_'||replace(coalesce(
+                 (SELECT provider_entity_key FROM entity_metadata
+                  WHERE entity_id=w.id AND match_state='ready'),w.id)::text,'-',''))",
+    )
+    .bind(account)
+    .bind(tracks)
+    .fetch_all(pool)
+    .await
+}
+
 /// A copy that differs more than this from the song's own files can be another
 /// version under the same match. It plays only when picked.
 const SAME_LENGTH_MS: i64 = 3000;

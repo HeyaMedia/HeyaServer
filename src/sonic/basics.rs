@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgAdvisoryLock};
 use uuid::Uuid;
 
-pub(super) const VERSION: &str = "measurements-v1";
+pub(crate) const VERSION: &str = "measurements-v1";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Task {

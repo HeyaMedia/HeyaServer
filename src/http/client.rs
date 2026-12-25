@@ -56,9 +56,9 @@ mod music_detail;
 mod music_files;
 mod music_lookup;
 mod waveform;
-pub(in crate::http) use music_detail::preferred_file;
-pub(in crate::http) use music_files::{copy_files, picked_file, same_recording};
-pub(in crate::http) use waveform::{Audible, audible};
+pub(in crate::http) use music_detail::{preferred_file, preferred_files};
+pub(in crate::http) use music_files::{copy_files, picked_file, same_recording, with_pick};
+pub(in crate::http) use waveform::{Audible, Shape, audible, audible_of};
 mod music_people;
 pub(crate) use music_people::lists::{edited as credits_edited, follow as list_credits};
 mod recording;
@@ -841,6 +841,20 @@ pub(crate) use display::art_address as artwork_address;
 pub(crate) use display::choose as choose_artwork;
 mod progress;
 pub(in crate::http) mod reading;
+
+/// The songs among these that the account may see, each with its album.
+pub(in crate::http) async fn seen_songs(
+    pool: &PgPool,
+    account: Uuid,
+    ids: &[Uuid],
+) -> sqlx::Result<Vec<(Uuid, Option<Uuid>)>> {
+    let rows: Vec<Item> = sqlx::query_as(visible!("AND i.id=ANY($2) AND i.kind='track'"))
+        .bind(account)
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().map(|row| (row.id, row.parent_id)).collect())
+}
 
 pub(in crate::http) async fn audio_item(
     pool: &PgPool,

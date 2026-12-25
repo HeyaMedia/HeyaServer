@@ -256,7 +256,14 @@ struct Source {
 }
 
 macro_rules! source_access {
+    // The same rights for a list of files in `$1`.
+    (many $select:literal, $joins:literal) => {
+        source_access!(@"f.id=ANY($1)", $select, "", $joins)
+    };
     ($select:literal, $filter:literal $(, $joins:literal)?) => {
+        source_access!(@"f.id=$1", $select, $filter $(, $joins)?)
+    };
+    (@$which:literal, $select:literal, $filter:literal $(, $joins:literal)?) => {
         concat!(
             $select,
             " FROM library_files f JOIN library_paths root ON root.id=f.library_path_id
@@ -264,7 +271,9 @@ macro_rules! source_access {
             JOIN library_access g ON g.library_id=l.id
             JOIN account_sessions s ON s.account_id=g.account_id JOIN accounts a ON a.id=s.account_id ",
             $($joins,)?
-            " WHERE f.id=$1 AND s.id=$2 AND s.token_hash=$3 AND s.revoked_at IS NULL
+            " WHERE ",
+            $which,
+            " AND s.id=$2 AND s.token_hash=$3 AND s.revoked_at IS NULL
               AND s.expires_at>clock_timestamp() AND NOT a.disabled AND l.removed_at IS NULL
               AND f.status='ok' AND f.class IN ('primary','extra')
               AND (a.max_age IS NULL OR age_allows_file(a.id,f.id)) ",

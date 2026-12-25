@@ -164,6 +164,24 @@ async fn songs_that_are_about_to_play_are_analyzed() {
     assert!(ask(&outsider, &[first]).await.is_empty());
     assert_eq!(waiting(&db, "sonic_levels").await, 0);
 
+    // Neither does a file of a song that the account may not see.
+    let file: Uuid = sqlx::query_scalar("SELECT file_id FROM entity_files WHERE entity_id=$1")
+        .bind(hidden)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let borrowed = viewer
+        .request(
+            Method::POST,
+            "/v1/songs/analyze",
+            Some(&json!({"items":[{"id":first,"file_id":file}]})),
+            200,
+        )
+        .await;
+    assert_eq!(borrowed["songs"], json!([]));
+    assert_eq!(waiting(&db, "sonic_levels").await, 0);
+    assert_eq!(waiting(&db, "sonic_now").await, 0);
+
     let songs = ask(&viewer, &[first, hidden]).await;
     assert_eq!(songs.len(), 1, "{songs:?}");
     assert_eq!(songs[0]["id"], json!(first));

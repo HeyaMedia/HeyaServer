@@ -302,6 +302,11 @@ async fn analyze(
     })
 }
 
+/// The level that a stored row states.
+pub(crate) fn mix_of(loudness: Option<f32>, peak: Option<f32>) -> Option<Mix> {
+    Mix::from_levels(loudness, peak)
+}
+
 pub(crate) async fn mix_for_file(
     pool: &PgPool,
     file_id: Uuid,

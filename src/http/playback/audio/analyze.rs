@@ -1,7 +1,14 @@
 //! Songs that a client is about to play, so that what they lack is measured
 //! first. A play asks for its own song by the way.
 use super::*;
-use crate::{http::events, sonic::now};
+use crate::{
+    http::{
+        client::{audible_of, preferred_files, seen_songs, with_pick},
+        events,
+    },
+    sonic::now,
+};
+use std::collections::HashMap;
 
 const MAX: usize = 20;
 /// The most songs of one account that wait for their levels. More are dropped.
@@ -56,13 +63,7 @@ pub(super) async fn analyze_songs(
     if req.items.len() > MAX {
         return Err(bad("too_many_items"));
     }
-    let mut found = Vec::with_capacity(req.items.len());
-    for song in &req.items {
-        // A song that the account may not play is left out, as if it were gone.
-        if let Ok(song) = read(&pool, &session, song).await {
-            found.push(song);
-        }
-    }
+    let found = read(&pool, &session, &req.items).await?;
     let waiting = events::asked(session.user);
     let still = now::still_waiting(&pool, &waiting).await?;
     let done: Vec<_> = waiting
@@ -117,77 +118,167 @@ pub(super) async fn analyze_songs(
     Ok(Json(AnalyzedSongs { songs }))
 }
 
-async fn read(pool: &PgPool, session: &Session, song: &Song) -> Result<Found> {
-    let (item, _) = audio_item(pool, session.user, song.id, None, false).await?;
-    if !item.is_track() {
-        return Err(bad("not_a_track"));
-    }
-    let own: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT f.id FROM entity_files link JOIN entities i ON i.id=link.entity_id
-         JOIN library_files f ON f.id=link.file_id
-         WHERE i.id=$1 AND i.available AND f.class='primary' AND f.status='ok'
-         ORDER BY link.part_number,f.id",
+/// One row of a chosen file, with what analysis stored of it.
+#[derive(sqlx::FromRow)]
+struct Stored {
+    id: Uuid,
+    stamp: String,
+    duration_ms: Option<i64>,
+    loudness_lufs: Option<f32>,
+    true_peak_dbtp: Option<f32>,
+    analyzed_ms: Option<i64>,
+    active_start_ms: Option<i64>,
+    active_end_ms: Option<i64>,
+    waveform_summary: Option<Vec<f32>>,
+}
+
+/// The songs that the account may play, each with its file and what is stored.
+/// The others are left out, as if they were gone. A few statements read the
+/// whole list. Only a pick and a file of a copy are looked up song by song.
+async fn read(pool: &PgPool, session: &Session, songs: &[Song]) -> Result<Vec<Found>> {
+    let ids: Vec<_> = songs.iter().map(|song| song.id).collect();
+    let seen: HashMap<_, _> = seen_songs(pool, session.user, &ids)
+        .await?
+        .into_iter()
+        .collect();
+    let mut own = HashMap::<Uuid, Vec<Uuid>>::new();
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT link.entity_id,f.id FROM entity_files link JOIN library_files f ON f.id=link.file_id
+         WHERE link.entity_id=ANY($1) AND f.class='primary' AND f.status='ok'
+         ORDER BY link.entity_id,link.part_number,f.id",
     )
-    .bind(song.id)
+    .bind(&ids)
     .fetch_all(pool)
     .await?;
-    let picked = picked_file(pool, session.user, song.id).await?;
-    let file_id = match song.file_id {
-        Some(asked) => {
-            let copy = async || -> sqlx::Result<bool> {
-                let copies = copy_files(pool, session.user, song.id).await?;
-                Ok(copies.iter().any(|copy| copy.file_id == asked))
-            };
-            let allowed = own.contains(&asked)
-                || picked.as_ref().is_some_and(|p| p.file_id == asked)
-                || copy().await?;
-            allowed.then_some(asked)
-        }
-        None => match picked {
-            Some(picked) => Some(picked.file_id),
-            None => preferred_file(pool, session.user, song.id, item.parent())
-                .await?
-                .or(own.first().copied()),
-        },
+    for (song, file) in rows {
+        own.entry(song).or_default().push(file);
     }
-    .ok_or_else(hidden)?;
-    // The grant of the file's library and the account's limits apply here too.
-    let source = source(pool, session, file_id).await?;
-    let streams = source.probe["streams"].as_array();
-    let mut audio = streams
-        .into_iter()
-        .flatten()
-        .filter(|stream| stream["codec_type"] == "audio");
-    let stream = audio.next().ok_or_else(hidden)?;
-    let one_mix = audio.next().is_none();
-    let (mut loudness, _) = loudness::describe(&source.probe, stream, false);
-    let tagged = loudness.known();
-    let stamp = source.file.stamp.clone();
-    loudness
-        .stored(pool, file_id, &stamp, &source.probe)
-        .await?;
-    let length: Option<i64> =
-        sqlx::query_scalar("SELECT duration_ms FROM library_files WHERE id=$1")
-            .bind(file_id)
-            .fetch_one(pool)
-            .await?;
-    let audible = if one_mix {
-        audible(pool, file_id, &stamp, length.unwrap_or_default()).await?
-    } else {
-        Audible::default()
-    };
-    Ok(Found {
-        answer: AnalyzedSong {
-            id: song.id,
-            file_id,
-            loudness,
-            audible,
-            pending: false,
-        },
-        stamp,
-        one_mix,
-        tagged,
-    })
+    let picks = with_pick(pool, session.user, &ids).await?;
+    // The preferred edition of each album in the list, read once per album.
+    let mut unnamed = HashMap::<Uuid, Vec<Uuid>>::new();
+    for song in songs.iter().filter(|song| song.file_id.is_none()) {
+        if let Some(Some(album)) = seen.get(&song.id) {
+            unnamed.entry(*album).or_default().push(song.id);
+        }
+    }
+    let mut preferred = HashMap::<Uuid, Uuid>::new();
+    for (album, tracks) in unnamed {
+        preferred.extend(preferred_files(pool, session.user, album, &tracks).await?);
+    }
+    let mut chosen = Vec::with_capacity(songs.len());
+    for song in songs {
+        if !seen.contains_key(&song.id) {
+            continue;
+        }
+        let own = own.get(&song.id).map(Vec::as_slice).unwrap_or_default();
+        let picked = if picks.contains(&song.id) && !song.file_id.is_some_and(|f| own.contains(&f))
+        {
+            picked_file(pool, session.user, song.id).await?
+        } else {
+            None
+        };
+        let file = match song.file_id {
+            Some(asked) if own.contains(&asked) => Some(asked),
+            Some(asked) if picked.as_ref().is_some_and(|p| p.file_id == asked) => Some(asked),
+            Some(asked) => copy_files(pool, session.user, song.id)
+                .await?
+                .iter()
+                .any(|copy| copy.file_id == asked)
+                .then_some(asked),
+            None => picked
+                .map(|picked| picked.file_id)
+                .or_else(|| preferred.get(&song.id).copied())
+                .or_else(|| own.first().copied()),
+        };
+        if let Some(file) = file {
+            chosen.push((song.id, file));
+        }
+    }
+    let files: Vec<_> = chosen.iter().map(|&(_, file)| file).collect();
+    // The grant of each file's library and the account's limits apply here.
+    let stored: Vec<Stored> = sqlx::query_as(source_access!(
+        many "SELECT f.id,f.content_stamp AS stamp,f.duration_ms,
+            p.analyzed_ms,p.active_start_ms,p.active_end_ms,p.waveform_summary,
+            CASE WHEN p.model_version IN ($4,$5) AND f.class='primary' AND NOT f.inspection_pending
+                AND NOT f.rescan_needed AND NOT f.verification_needed
+                THEN p.loudness_lufs END AS loudness_lufs,
+            CASE WHEN p.model_version IN ($4,$5) AND f.class='primary' AND NOT f.inspection_pending
+                AND NOT f.rescan_needed AND NOT f.verification_needed
+                THEN p.true_peak_dbtp END AS true_peak_dbtp",
+        "LEFT JOIN sonic_analysis p ON p.file_id=f.id"
+    ))
+    .bind(&files)
+    .bind(session.id)
+    .bind(&session.digest)
+    .bind(crate::sonic::VERSION)
+    .bind(crate::sonic::basics::VERSION)
+    .fetch_all(pool)
+    .await?;
+    let stored: HashMap<_, _> = stored.into_iter().map(|row| (row.id, row)).collect();
+    let mut conn = pool.acquire().await?;
+    let facts = crate::library::inventory::facts::load(&mut conn, &files)
+        .await
+        .map_err(ApiError::unavailable)?;
+    drop(conn);
+    let albums = crate::sonic::album::level_for_files(pool, &files).await?;
+    let mut found = Vec::with_capacity(chosen.len());
+    for (id, file_id) in chosen {
+        let (Some(row), Some(facts)) = (stored.get(&file_id), facts.get(&file_id)) else {
+            continue;
+        };
+        // A file that was never read is read now, as playing it would.
+        let probe = if facts.probe["pending"] == true {
+            match source(pool, session, file_id).await {
+                Ok(source) => source.probe,
+                Err(_) => continue,
+            }
+        } else {
+            facts.probe.clone()
+        };
+        let mut audio = probe["streams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|stream| stream["codec_type"] == "audio");
+        let Some(stream) = audio.next() else {
+            continue;
+        };
+        let one_mix = audio.next().is_none();
+        let (mut loudness, _) = loudness::describe(&probe, stream, false);
+        let tagged = loudness.known();
+        let measured = crate::sonic::mix_of(row.loudness_lufs, row.true_peak_dbtp);
+        loudness.with_stored(&probe, measured, albums.get(&file_id).copied());
+        let audible = if one_mix {
+            let shape = match (
+                row.analyzed_ms,
+                row.active_start_ms,
+                row.active_end_ms,
+                row.waveform_summary.clone(),
+            ) {
+                (Some(analyzed), Some(start), Some(stop), Some(shape)) if !shape.is_empty() => {
+                    Some((analyzed, start, stop, shape))
+                }
+                _ => None,
+            };
+            let length = row.duration_ms.unwrap_or_default();
+            audible_of(shape, file_id, &row.stamp, length).await
+        } else {
+            Audible::default()
+        };
+        found.push(Found {
+            answer: AnalyzedSong {
+                id,
+                file_id,
+                loudness,
+                audible,
+                pending: false,
+            },
+            stamp: row.stamp.clone(),
+            one_mix,
+            tagged,
+        });
+    }
+    Ok(found)
 }
 
 /// Put the song of a play ahead of everything else, without waiting for it.
