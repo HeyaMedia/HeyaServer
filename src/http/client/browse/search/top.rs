@@ -102,6 +102,8 @@ pub(super) struct TopHit {
 #[derive(Default)]
 pub(super) struct Ranking {
     hits: Vec<TopHit>,
+    /// One or two letters start far too many names to say which is meant.
+    short: bool,
 }
 
 impl Ranking {
@@ -111,7 +113,9 @@ impl Ranking {
 
     /// The best of all. Of two alike, the group that was added first.
     pub(super) fn top(&self) -> Option<TopHit> {
-        self.hits.iter().rev().max_by_key(|hit| hit.score).cloned()
+        let best = self.hits.iter().rev().max_by_key(|hit| hit.score)?;
+        let whole = best.score >= Fit::Equal as i32 * 1000;
+        (whole || !self.short).then(|| best.clone())
     }
 
     fn add(&mut self, group: &'static str, id: String, score: i32) {
@@ -188,7 +192,10 @@ pub(super) async fn rank(
     let named: HashMap<Uuid, Named> = named.into_iter().map(|row| (row.id, row)).collect();
     let mut folded = folded.into_iter();
     let question = folded.next().unwrap_or_default();
-    let mut ranking = Ranking::default();
+    let mut ranking = Ranking {
+        short: words(&question).concat().chars().count() < 3,
+        ..Ranking::default()
+    };
     for (group, candidate) in candidates {
         let (id, name, known) = match candidate {
             Candidate::Item(id) => {
@@ -269,6 +276,18 @@ mod tests {
         assert_eq!(fit("p!nk", "p!nk"), Some(Fit::Equal));
         assert_eq!(fit("queen", "queens of the stone age"), Some(Fit::Starts));
         assert_eq!(fit("heist", "ocean's eleven"), None);
+    }
+
+    #[test]
+    fn one_or_two_letters_lead_only_to_a_name_that_is_them() {
+        let mut ranking = Ranking {
+            short: true,
+            ..Ranking::default()
+        };
+        ranking.add("episodes", "a".into(), score(Fit::Words, Known::default()));
+        assert!(ranking.top().is_none());
+        ranking.add("music", "b".into(), score(Fit::Equal, Known::default()));
+        assert_eq!(ranking.top().map(|hit| hit.id), Some("b".into()));
     }
 
     #[test]
