@@ -136,23 +136,9 @@ impl<'name> Key<'name> {
             (Path, "smb_credential_scheme") => CredentialScheme,
             (
                 Entity,
-                "genre"
-                | "keyword"
-                | "tagline"
-                | "network"
-                | "content_rating"
-                | "certification"
-                | "publisher"
-                | "label"
-                | "language"
-                | "lyrics"
-                | "lyrics_lrclib"
-                | "lyrics_lrclib_result"
-                | "overview"
-                | "original_title"
-                | "country"
-                | "studio"
-                | "creator",
+                "genre" | "keyword" | "tagline" | "network" | "content_rating" | "certification"
+                | "publisher" | "label" | "language" | "lyrics" | "overview" | "original_title"
+                | "country" | "studio" | "creator",
             ) => Text,
             (
                 Entity,
