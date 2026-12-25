@@ -1,12 +1,17 @@
 use super::net;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use futures_util::{StreamExt, stream};
 use reqwest::Url;
 use roxmltree::{Document, Node, ParsingOptions};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
-const MAX_ENTRIES: usize = 200;
+/// The newest episodes, which a usual reading takes.
+const NEWEST: usize = 300;
+const MAX_ENTRIES: usize = 5000;
 const MAX_MEDIA_HOSTS: usize = 12;
 
 #[derive(Debug)]
@@ -20,8 +25,11 @@ pub(super) struct Feed {
     pub title: String,
     pub publisher: String,
     pub summary: String,
+    pub website: Option<Url>,
     pub image_url: Option<Url>,
     pub language: Option<String>,
+    pub categories: Vec<String>,
+    pub explicit: Option<bool>,
     pub episodes: Vec<Entry>,
 }
 
@@ -33,10 +41,20 @@ pub(super) struct Entry {
     pub published_at: Option<DateTime<Utc>>,
     pub duration_seconds: Option<i32>,
     pub audio_url: String,
+    pub explicit: Option<bool>,
 }
 
 pub(super) async fn import(url: Url) -> Result<Feed, Error> {
-    let (base, bytes) = net::fetch_feed(url, MAX_ENTRIES)
+    read(url, NEWEST, net::TIMEOUT).await
+}
+
+/// Read every episode of a feed, which can take a while.
+pub(super) async fn import_whole(url: Url) -> Result<Feed, Error> {
+    read(url, MAX_ENTRIES, Duration::from_secs(90)).await
+}
+
+async fn read(url: Url, episodes: usize, patience: Duration) -> Result<Feed, Error> {
+    let (base, bytes) = net::fetch_feed(url, episodes, patience)
         .await
         .map_err(Error::Fetch)?;
     let mut feed = parse(&base, &bytes)?;
@@ -216,6 +234,43 @@ fn image(base: &Url, node: Node<'_, '_>) -> Option<Url> {
         .or_else(|| media(base, field(node, "logo")?))
 }
 
+/// The show's page, which a person opens in a browser.
+fn website(node: Node<'_, '_>) -> Option<Url> {
+    node.children()
+        .filter(|n| n.has_tag_name("link"))
+        .filter(|n| n.attribute("rel").is_none_or(|rel| rel == "alternate"))
+        .filter_map(|n| n.attribute("href").or_else(|| n.text()))
+        .filter_map(|address| Url::parse(address.trim()).ok())
+        .find(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.as_str().len() <= 2048
+        })
+}
+
+/// Apple's main categories, which nearly every feed names.
+fn categories(node: Node<'_, '_>) -> Vec<String> {
+    let mut found = Vec::new();
+    for category in node.children().filter(|n| n.has_tag_name("category")) {
+        if let Some(name) = category.attribute("text").and_then(|text| plain(text, 80))
+            && !found.contains(&name)
+            && found.len() < 10
+        {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// What a show or an episode says of its language. Older feeds say "yes".
+fn explicit(node: Node<'_, '_>) -> Option<bool> {
+    match field(node, "explicit")?.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "explicit" => Some(true),
+        "no" | "false" | "clean" => Some(false),
+        _ => None,
+    }
+}
+
 fn date(value: &str) -> Option<DateTime<Utc>> {
     if value.len() > 128 {
         return None;
@@ -228,6 +283,7 @@ fn date(value: &str) -> Option<DateTime<Utc>> {
             let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
             Some(date.and_hms_opt(0, 0, 0)?.and_utc())
         })
+        .filter(|date| (1990..2100).contains(&date.year()))
 }
 
 fn duration(value: &str) -> Option<i32> {
@@ -256,7 +312,7 @@ fn parse(base: &Url, bytes: &[u8]) -> Result<Feed, Error> {
         xml,
         ParsingOptions {
             allow_dtd: false,
-            nodes_limit: 200_000,
+            nodes_limit: 1_000_000,
             ..Default::default()
         },
     )
@@ -297,6 +353,7 @@ fn parse(base: &Url, bytes: &[u8]) -> Result<Feed, Error> {
                     .iter()
                     .find_map(|name| field(item, name).and_then(date)),
                 duration_seconds: field(item, "duration").and_then(duration),
+                explicit: explicit(item),
             })
         })
         .take(MAX_ENTRIES)
@@ -309,6 +366,9 @@ fn parse(base: &Url, bytes: &[u8]) -> Result<Feed, Error> {
             .or_else(|| display(node, &["author", "managingEditor"], 240))
             .unwrap_or_default(),
         summary: display(node, &["description", "subtitle", "summary"], 4000).unwrap_or_default(),
+        website: website(node),
+        categories: categories(node),
+        explicit: explicit(node),
         image_url: image(base, node),
         language: display(node, &["language"], 32).or_else(|| {
             node.attribute(("http://www.w3.org/XML/1998/namespace", "lang"))
@@ -327,9 +387,13 @@ mod tests {
         let base = net::url("https://8.8.8.8/podcasts/feed.xml").unwrap();
         let raw = br#"<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
           <title>The Feed</title><description><![CDATA[<p>A show.</p>]]></description>
-          <itunes:author>Heya</itunes:author><language>en</language>
-          <itunes:image href="/cover.png"/>
+          <itunes:author>Heya</itunes:author>
+          <atom:link xmlns:atom="http://www.w3.org/2005/Atom" rel="self" href="https://8.8.8.8/f"/>
+          <link>https://show.example.com/</link><itunes:category text="Society &amp; Culture">
+          <itunes:category text="Places"/></itunes:category><language>en</language>
+          <itunes:image href="/cover.png"/><itunes:explicit>false</itunes:explicit>
           <item><guid>stable</guid><title>Pilot</title><itunes:duration>1:34</itunes:duration>
+            <itunes:explicit>yes</itunes:explicit>
             <pubDate>Sat, 19 Dec 2026 10:00:00 +0000</pubDate>
             <enclosure url="audio.mp3" type="audio/mpeg"/></item>
           <item><guid>stable</guid><title>Duplicate</title><enclosure url="/dup.mp3"/></item>
@@ -340,6 +404,17 @@ mod tests {
         feed.check_media().await;
         assert_eq!(feed.summary, "A show.");
         assert_eq!(feed.publisher, "Heya");
+        assert_eq!(
+            feed.website.as_ref().unwrap().host_str(),
+            Some("show.example.com")
+        );
+        assert_eq!(feed.explicit, Some(false));
+        assert_eq!(feed.episodes[0].explicit, Some(true));
+        assert_eq!(feed.categories, ["Society & Culture"]);
+        assert_eq!(
+            feed.website.as_ref().unwrap().as_str(),
+            "https://show.example.com/"
+        );
         assert_eq!(feed.episodes.len(), 1);
         assert_eq!(
             feed.episodes[0].audio_url,
@@ -374,7 +449,7 @@ mod tests {
     #[test]
     fn limits_episode_count_and_xml_nodes() {
         let base = net::url("https://8.8.8.8/feed").unwrap();
-        let items: String = (0..300)
+        let items: String = (0..5100)
             .map(|n| {
                 format!("<item><title>Episode {n}</title><enclosure url=\"/{n}.mp3\"/></item>")
             })
@@ -386,37 +461,8 @@ mod tests {
         );
         let too_many = format!(
             "<rss><channel><title>Feed</title>{}</channel></rss>",
-            "<p/>".repeat(200_001)
+            "<p/>".repeat(1_000_001)
         );
         assert!(parse(&base, too_many.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn synthetic_feed_refresh_keeps_identity_in_the_snapshot() {
-        use super::super::{cache, store};
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("feed.xml.gz");
-        let base = net::url("https://8.8.8.8/feed").unwrap();
-        let key = store::feed_key(base.as_str());
-        let xml = r#"<rss><channel><title>Feed &amp; More</title><item><guid>stable</guid>
-          <title>Pilot</title><enclosure url="/pilot.mp3"/></item></channel></rss>"#;
-        cache::write_file(&path, parse(&base, xml.as_bytes()).unwrap()).unwrap();
-        let initial = cache::read_file(&path).unwrap().feed;
-        let episode = store::episode_id(&key, &initial.episodes[0].source_key);
-
-        let next = xml.replace("pilot.mp3", "remastered.mp3");
-        cache::write_file(&path, parse(&base, next.as_bytes()).unwrap()).unwrap();
-        let updated = cache::read_file(&path).unwrap().feed;
-        assert_eq!(updated.title, "Feed & More");
-        assert_eq!(updated.episodes.len(), 1);
-        assert_eq!(
-            store::episode_id(&key, &updated.episodes[0].source_key),
-            episode
-        );
-        assert_eq!(
-            updated.episodes[0].audio_url,
-            "https://8.8.8.8/remastered.mp3"
-        );
     }
 }

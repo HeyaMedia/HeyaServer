@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream};
 use reqwest::{StatusCode, Url, header};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -350,9 +350,10 @@ async fn save(pool: &PgPool, entries: &[Entry]) -> sqlx::Result<()> {
 }
 
 async fn other_names(pool: &PgPool) -> sqlx::Result<HashMap<Uuid, Vec<String>>> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT station_id,name FROM radio_names")
-        .fetch_all(pool)
-        .await?;
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT station_id,name FROM radio_names ORDER BY name")
+            .fetch_all(pool)
+            .await?;
     let mut names = HashMap::<_, Vec<_>>::new();
     for (id, name) in rows {
         names.entry(id).or_default().push(name);
@@ -759,35 +760,62 @@ pub(crate) async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> 
     }
 }
 
-/// Give a station another name that a search finds. Answers whether it exists.
-pub(super) async fn add_name(pool: &PgPool, station: Uuid, name: &str) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
-    let new = sqlx::query(
-        "INSERT INTO radio_names(station_id,name)
-         SELECT id,$2 FROM radio_catalog WHERE id=$1 ON CONFLICT DO NOTHING",
+/// The names that people gave a station. None when there is no such station.
+pub(super) async fn names(
+    db: &mut PgConnection,
+    station: Uuid,
+) -> sqlx::Result<Option<Vec<String>>> {
+    sqlx::query_scalar(
+        "SELECT ARRAY(SELECT name FROM radio_names WHERE station_id=r.id ORDER BY name)
+         FROM radio_catalog r WHERE id=$1",
     )
     .bind(station)
-    .bind(name)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
-    if new {
-        // The next reading writes the whole text in this order too.
-        sqlx::query(
-            "UPDATE radio_catalog SET search=regexp_replace(search,E'\n',' '||$2||E'\n') WHERE id=$1",
-        )
+    .fetch_optional(db)
+    .await
+}
+
+/// Give a station another name that a search finds, or take one away. Answers
+/// whether the station exists.
+pub(super) async fn set_name(
+    pool: &PgPool,
+    station: Uuid,
+    name: &str,
+    wanted: bool,
+) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let own: Option<String> =
+        sqlx::query_scalar("SELECT name FROM radio_catalog WHERE id=$1 FOR UPDATE")
+            .bind(station)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(own) = own else {
+        return Ok(false);
+    };
+    let change = if wanted {
+        "INSERT INTO radio_names(station_id,name) VALUES ($1,$2) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM radio_names WHERE station_id=$1 AND name=$2"
+    };
+    sqlx::query(change)
         .bind(station)
-        .bind(both(name))
+        .bind(name)
         .execute(&mut *tx)
         .await?;
-    }
-    let known = sqlx::query_scalar("SELECT EXISTS(SELECT FROM radio_catalog WHERE id=$1)")
-        .bind(station)
-        .fetch_one(&mut *tx)
-        .await?;
+    // The first line of the text, as a reading of the directory writes it.
+    let others = names(&mut tx, station).await?.unwrap_or_default();
+    let line: Vec<_> = std::iter::once(&own)
+        .chain(&others)
+        .map(|n| both(n))
+        .collect();
+    sqlx::query(
+        "UPDATE radio_catalog SET search=$2||substr(search,strpos(search,E'\n')) WHERE id=$1",
+    )
+    .bind(station)
+    .bind(line.join(" "))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(known)
+    Ok(true)
 }
 
 #[cfg(test)]

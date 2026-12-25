@@ -1,8 +1,6 @@
-use std::{fs, io::Write, path::Path};
-
-use flate2::{Compression, write::GzEncoder};
 use reqwest::Method;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -13,9 +11,7 @@ use super::support::{Api, Postgres, Service};
 async fn private_radio_and_podcasts() {
     let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
-    let cache = tempfile::tempdir().unwrap();
     let mut service = Service::new(url);
-    service.setting("HEYA_DATA_DIR", cache.path().to_str().unwrap());
     service.cli(&["migrate"]).await;
     let alice = service.create_account("alice", false).await;
     let bob = service.create_account("bob", false).await;
@@ -28,7 +24,7 @@ async fn private_radio_and_podcasts() {
     let bob = Api::login(&service, &server, &bob).await;
     radio(&alice, &bob, &db).await;
     directory(&alice, &db).await;
-    podcast(&alice, &bob, &db, cache.path()).await;
+    podcast(&alice, &bob, &db).await;
     server.stop().await;
 }
 
@@ -184,31 +180,93 @@ async fn directory(api: &Api<'_>, db: &PgPool) {
     let other = json!({"name":"Aalborg Nærradio"});
     let refused = api.request(Method::POST, &names, Some(&other), 403).await;
     assert_eq!(refused["code"], "admin_required");
+    api.request(Method::GET, &names, None, 403).await;
+
+    let administrator = async |value: bool| {
+        sqlx::query("UPDATE accounts SET is_admin=$1 WHERE username='alice'")
+            .bind(value)
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    administrator(true).await;
+    let found = format!("{route}?q=naerradio");
+    let before = api.get(&found).await["total"].as_i64().unwrap();
+    for _ in 0..2 {
+        api.request(Method::POST, &names, Some(&other), 204).await;
+        assert_eq!(api.get(&names).await, json!(["Aalborg Nærradio"]));
+        assert_eq!(api.get(&found).await["total"], json!(before + 1));
+    }
+    let removed = format!("{names}?name=Aalborg%20N%C3%A6rradio");
+    api.request(Method::DELETE, &removed, None, 204).await;
+    assert_eq!(api.get(&names).await, json!([]));
+    assert_eq!(api.get(&found).await["total"], json!(before));
+    let unknown = format!("{route}/{}/names", Uuid::new_v4());
+    api.request(Method::GET, &unknown, None, 404).await;
+    administrator(false).await;
 }
 
 const ALICE_FEED: &str = "https://8.8.8.8/feed.xml";
 const BOB_FEED: &str = "https://8.8.8.8/other.xml";
 
-pub(super) fn episode(key: u32, title: &str, published: &str, seconds: u32) -> String {
-    format!(
-        "<entry><key>{key:064x}</key><title>{title}</title><audio>https://8.8.8.8/placeholder.mp3</audio><date>{published}</date><duration>{seconds}</duration></entry>"
+/// A key, title, date and length in seconds.
+pub(super) type Fixture = (u32, String, &'static str, i32);
+
+pub(super) fn episode(key: u32, title: &str, published: &'static str, seconds: i32) -> Fixture {
+    (key, title.into(), published, seconds)
+}
+
+/// The ID that the server gives an episode.
+fn episode_id(feed: &str, episode: &str) -> Uuid {
+    let mut hash = Sha256::new();
+    hash.update(b"heya:podcast-episode:");
+    hash.update((feed.len() as u64).to_be_bytes());
+    hash.update(feed.as_bytes());
+    hash.update(episode.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash.finalize()[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// A feed that was just read, so nothing asks its host.
+pub(super) async fn snapshot(db: &PgPool, key: u32, url: &str, title: &str, episodes: &[Fixture]) {
+    let feed = format!("{key:064x}");
+    sqlx::query(
+        "INSERT INTO podcast_feeds(feed_key,feed_url,title,publisher,summary,categories,website,
+             checked_at,whole_at,due_at)
+         VALUES ($1,$2,$3,'Fixture','Synthetic feed','{News}','https://show.example.com/',now(),
+             now(),now()+interval '1 day')
+         ON CONFLICT DO NOTHING",
     )
-}
-
-pub(super) fn snapshot(data: &Path, key: u32, title: &str, episodes: &[String]) {
-    let dir = data.join("listen/feeds/v1");
-    fs::create_dir_all(&dir).unwrap();
-    let file = fs::File::create(dir.join(format!("{key:064x}.xml.gz"))).unwrap();
-    let mut archive = GzEncoder::new(file, Compression::fast());
-    write!(archive, "<feed><title>{title}</title><publisher>Fixture</publisher><summary>Synthetic feed</summary>").unwrap();
-    for episode in episodes {
-        archive.write_all(episode.as_bytes()).unwrap();
+    .bind(&feed)
+    .bind(url)
+    .bind(title)
+    .execute(db)
+    .await
+    .unwrap();
+    for (key, title, published, seconds) in episodes {
+        let key = format!("{key:064x}");
+        sqlx::query(
+            "INSERT INTO podcast_episodes(id,feed_key,episode_key,title,published_at,
+                 duration_seconds,audio_url)
+             VALUES ($1,$2,$3,$4,$5::text::timestamptz,$6,'https://8.8.8.8/placeholder.mp3')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(episode_id(&feed, &key))
+        .bind(&feed)
+        .bind(&key)
+        .bind(title)
+        .bind(published)
+        .bind(seconds)
+        .execute(db)
+        .await
+        .unwrap();
     }
-    archive.write_all(b"</feed>").unwrap();
-    archive.finish().unwrap();
 }
 
-async fn podcast(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool, data: &Path) {
+async fn podcast(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
     for (user, key, feed) in [("alice", 1, ALICE_FEED), ("bob", 2, BOB_FEED)] {
         sqlx::query(
             "INSERT INTO podcast_state(account_id,feed_key,feed_url,subscribed)
@@ -225,13 +283,15 @@ async fn podcast(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool, data: &Path) {
         episode(1, "Newest", "2026-07-12T12:00:00Z", 300),
         episode(2, "Oldest", "2026-07-11T12:00:00Z", 60),
     ];
-    snapshot(data, 1, "Alice Feed", &fixture);
+    snapshot(db, 1, ALICE_FEED, "Alice Feed", &fixture).await;
     snapshot(
-        data,
+        db,
         2,
+        BOB_FEED,
         "Bob Feed",
         &[episode(3, "Private", "2026-07-10T12:00:00Z", 80)],
-    );
+    )
+    .await;
     let route = "/v1/podcasts";
     let show: Uuid =
         serde_json::from_value(alice.get(route).await["items"][0]["id"].clone()).unwrap();
@@ -279,7 +339,7 @@ async fn podcast(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool, data: &Path) {
     }
     assert_eq!(
         alice
-            .request(Method::GET, &format!("{episodes}?offset=501"), None, 400)
+            .request(Method::GET, &format!("{episodes}?offset=100001"), None, 400)
             .await["code"],
         "invalid_page"
     );
@@ -328,11 +388,13 @@ async fn podcast(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool, data: &Path) {
     )
     .await;
 
+    browse(alice, bob, show, newest, oldest).await;
+
     // Bulk updates include multiple pages. Undo preserves the device's newer position.
     fixture.extend(
         (10..=120).map(|key| episode(key, &format!("Extra {key}"), "2026-07-01T12:00:00Z", 60)),
     );
-    snapshot(data, 1, "Alice Feed", &fixture);
+    snapshot(db, 1, ALICE_FEED, "Alice Feed", &fixture).await;
     let bulk = format!("{path}/played");
     let bulk_detailed = format!("{bulk}?return_item=true");
     let undo_path = format!("{bulk}/undo");
@@ -454,6 +516,7 @@ async fn podcast(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool, data: &Path) {
         .await["code"],
         "invalid_source_url"
     );
+    preview(alice, bob, db).await;
     // All reads use cached fixtures. Importing an uncached feed would contact its origin.
     alice.request(Method::DELETE, &path, None, 204).await;
     alice.request(Method::GET, &episodes, None, 404).await;
@@ -467,4 +530,169 @@ async fn podcast(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool, data: &Path) {
         bob.get(&format!("{route}/{other}/episodes")).await["items"][0]["id"],
         json!(private)
     );
+    closed(alice, bob, db).await;
+}
+
+/// Categories, search, order, and episodes of every show at once.
+async fn browse(alice: &Api<'_>, bob: &Api<'_>, show: Uuid, newest: Uuid, oldest: Uuid) {
+    let shows = alice.get("/v1/podcasts?category=news").await;
+    let first = &shows["items"][0];
+    assert_eq!(first["id"], json!(show));
+    assert_eq!(first["categories"], json!(["News"]));
+    assert_eq!(first["website"], "https://show.example.com/");
+    assert!(first["last_checked"].is_string());
+    let none = alice.get("/v1/podcasts?category=comedy").await;
+    assert_eq!(none["items"], json!([]));
+    let categories = alice.get("/v1/podcasts/categories").await;
+    let news = categories.as_array().unwrap().iter();
+    let news: Vec<_> = news.filter(|c| c["podcasts"] == 1).collect();
+    assert_eq!(news, [&json!({"id":"news","name":"News","podcasts":1})]);
+
+    let route = format!("/v1/podcasts/{show}/episodes");
+    let ids = |page: &Value| -> Vec<Value> {
+        let items = page["items"].as_array().unwrap();
+        items.iter().map(|item| item["id"].clone()).collect()
+    };
+    let found = alice.get(&format!("{route}?q=new")).await;
+    assert_eq!(
+        (ids(&found), &found["total"]),
+        (vec![json!(newest)], &json!(1))
+    );
+    let nothing = alice.get(&format!("{route}?q=%25")).await;
+    assert_eq!(nothing["total"], 0);
+    let reversed = alice.get(&format!("{route}?order=oldest")).await;
+    assert_eq!(ids(&reversed), [json!(oldest), json!(newest)]);
+
+    // The newest one is played, and a followed show of another account is not here.
+    let unplayed = alice.get("/v1/podcasts/episodes?filter=unplayed").await;
+    assert_eq!(ids(&unplayed), [json!(oldest)]);
+    assert_eq!(unplayed["items"][0]["podcast"]["title"], "Alice Feed");
+    assert_eq!(unplayed["items"][0]["podcast"]["id"], json!(show));
+    let started = alice.get("/v1/podcasts/episodes?filter=in_progress").await;
+    assert_eq!(started["total"], 0);
+    assert_eq!(bob.get("/v1/podcasts/episodes").await["total"], 1);
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap()
+}
+
+/// What another account follows stays its own, and an account with an age limit
+/// gets nothing explicit.
+async fn closed(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
+    let all = "/v1/podcasts/episodes";
+    let shows = bob.get("/v1/podcasts").await;
+    let bobs = shows["items"].as_array().unwrap().iter();
+    let bobs = bobs
+        .clone()
+        .find(|show| show["title"] == "Bob Feed")
+        .unwrap();
+    let route = format!("/v1/podcasts/{}/episodes", text(&bobs["id"]));
+    let episode = bob.get(&route).await["items"][0].clone();
+    let title = text(&episode["title"]).split(' ').next_back().unwrap();
+    assert_ne!(bob.get(&format!("{all}?q={title}")).await["total"], 0);
+    for item in alice.get(&format!("{all}?q={title}")).await["items"]
+        .as_array()
+        .unwrap()
+    {
+        assert_ne!(item["id"], episode["id"]);
+    }
+    alice.request(Method::GET, &route, None, 404).await;
+
+    let limit = async |age: Option<i16>, unrated: bool| {
+        sqlx::query("UPDATE accounts SET max_age=$1,show_unrated=$2 WHERE username='bob'")
+            .bind(age)
+            .bind(unrated)
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    let explicit = async |value: Option<bool>| {
+        sqlx::query("UPDATE podcast_feeds SET explicit=$1 WHERE feed_url=$2")
+            .bind(value)
+            .bind(BOB_FEED)
+            .execute(db)
+            .await
+            .unwrap();
+    };
+    let progress = format!("{route}/{}/progress", text(&episode["id"]));
+    let position = json!({"position_ms":1000,"finished":false});
+    for (value, unrated, open) in [
+        (None, false, false),
+        (None, true, true),
+        (Some(true), true, false),
+        (Some(false), false, true),
+    ] {
+        limit(Some(12), unrated).await;
+        explicit(value).await;
+        let status = if open { 200 } else { 404 };
+        bob.request(Method::GET, &route, None, status).await;
+        bob.request(Method::PUT, &progress, Some(&position), status)
+            .await;
+        let listed = bob.get("/v1/podcasts?limit=100").await;
+        let listed = listed["items"].as_array().unwrap();
+        assert_eq!(listed.iter().any(|show| show["id"] == bobs["id"]), open);
+        let found = bob.get(all).await;
+        let found = found["items"].as_array().unwrap();
+        assert_eq!(found.iter().any(|item| item["id"] == episode["id"]), open);
+    }
+    // One explicit episode of a show that is not.
+    sqlx::query("UPDATE podcast_episodes SET explicit=true WHERE id=$1::text::uuid")
+        .bind(text(&episode["id"]))
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(bob.get(&route).await["total"], 0);
+    bob.request(Method::PUT, &progress, Some(&position), 404)
+        .await;
+    limit(None, false).await;
+    assert_eq!(bob.get(&route).await["total"], 1);
+}
+
+/// A show that the account does not follow has the same shape as one it does.
+async fn preview(alice: &Api<'_>, bob: &Api<'_>, db: &PgPool) {
+    let url = "https://8.8.8.8/preview.xml";
+    let key = hex::encode(Sha256::digest(url.as_bytes()));
+    sqlx::query(
+        "INSERT INTO podcast_feeds(feed_key,feed_url,title,checked_at,whole_at,due_at)
+         VALUES ($1,$2,'Preview',now(),now(),now()+interval '1 day')",
+    )
+    .bind(&key)
+    .bind(url)
+    .execute(db)
+    .await
+    .unwrap();
+    for number in 1..=3 {
+        let episode = format!("{number:064x}");
+        sqlx::query(
+            "INSERT INTO podcast_episodes(id,feed_key,episode_key,title,audio_url)
+             VALUES ($1,$2,$3,'Episode','https://8.8.8.8/a.mp3')",
+        )
+        .bind(episode_id(&key, &episode))
+        .bind(&key)
+        .bind(episode)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+    let route = "/v1/podcasts/preview?feed_url=https%3A%2F%2F8.8.8.8%2Fpreview.xml";
+    let page = alice.get(&format!("{route}&limit=2")).await;
+    assert_eq!(page["title"], "Preview");
+    assert_eq!(page["saved"], Value::Null);
+    assert_eq!(page["subscribed"], false);
+    assert_eq!(
+        (&page["total"], &page["next_offset"]),
+        (&json!(3), &json!(2))
+    );
+    assert_eq!(page["episodes"].as_array().unwrap().len(), 2);
+    let followed = write(
+        bob,
+        "/v1/podcasts",
+        Method::POST,
+        json!({"feed_url":url}),
+        200,
+    )
+    .await;
+    assert_eq!(followed["id"], page["id"]);
+    assert_eq!(bob.get(route).await["saved"], page["id"]);
 }

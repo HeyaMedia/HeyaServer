@@ -227,6 +227,13 @@ async fn run(
             })
             .await
         });
+        let (own, end) = (pool.clone(), stop.clone());
+        tasks.spawn(async move {
+            runtime::guarded("podcast feeds", || {
+                http::keep_podcasts(own.clone(), end.clone())
+            })
+            .await
+        });
     }
     tasks.spawn(runtime::heartbeat(
         pool.clone(),

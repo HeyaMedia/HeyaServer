@@ -1,24 +1,20 @@
 use super::{
-    ApiError, EpisodeFilter, Result, cache,
-    feed::{Entry, Feed},
-    hidden,
+    ApiError, EpisodeFilter, EpisodeOrder, Result, directory::PodcastCategory, feeds, hidden,
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use futures_util::{StreamExt, stream};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, QueryBuilder};
 use std::{
-    cmp::Reverse,
     collections::HashMap,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-const PODCAST_LIMIT: i64 = 64;
+const PODCAST_LIMIT: i64 = 500;
 const IMPORT_INTERVAL: Duration = Duration::from_secs(10);
 static IMPORT_SLOT: LazyLock<Mutex<HashMap<Uuid, Instant>>> = LazyLock::new(Default::default);
 
@@ -29,9 +25,17 @@ pub(super) struct Podcast {
     pub feed_url: String,
     publisher: String,
     summary: String,
+    /// The show's own page.
+    website: Option<String>,
     #[serde(serialize_with = "crate::http::cover_address")]
     image_url: Option<String>,
     language: Option<String>,
+    /// The categories that the feed names, such as "Society & Culture".
+    categories: Vec<String>,
+    /// Whether the feed calls itself explicit. Null when it says nothing.
+    explicit: Option<bool>,
+    /// When the server last read the feed.
+    last_checked: Option<DateTime<Utc>>,
     subscribed: bool,
 }
 
@@ -44,6 +48,7 @@ pub(super) struct Episode {
     published_at: Option<DateTime<Utc>>,
     duration_seconds: Option<i32>,
     audio_url: String,
+    explicit: Option<bool>,
     progress: Option<Progress>,
 }
 
@@ -93,52 +98,193 @@ pub(super) struct FeedState {
     subscribed: bool,
 }
 
-impl FeedState {
-    fn podcast(&self, feed: Option<&Feed>) -> Podcast {
-        Podcast {
-            id: podcast_id(&self.feed_key),
-            title: feed.map_or_else(|| self.feed_url.clone(), |feed| feed.title.clone()),
-            feed_url: self.feed_url.clone(),
-            publisher: feed.map(|feed| feed.publisher.clone()).unwrap_or_default(),
-            summary: feed.map(|feed| feed.summary.clone()).unwrap_or_default(),
-            image_url: feed.and_then(|feed| feed.image_url.as_ref().map(ToString::to_string)),
-            language: feed.and_then(|feed| feed.language.clone()),
-            subscribed: self.subscribed,
+#[derive(sqlx::FromRow)]
+struct PodcastRow {
+    feed_key: String,
+    feed_url: String,
+    title: Option<String>,
+    publisher: Option<String>,
+    summary: Option<String>,
+    website: Option<String>,
+    image_url: Option<String>,
+    language: Option<String>,
+    categories: Option<Vec<String>>,
+    explicit: Option<bool>,
+    checked_at: Option<DateTime<Utc>>,
+    subscribed: bool,
+}
+
+impl From<PodcastRow> for Podcast {
+    fn from(row: PodcastRow) -> Self {
+        Self {
+            id: podcast_id(&row.feed_key),
+            title: row.title.unwrap_or_else(|| row.feed_url.clone()),
+            feed_url: row.feed_url,
+            publisher: row.publisher.unwrap_or_default(),
+            summary: row.summary.unwrap_or_default(),
+            website: row.website,
+            image_url: row.image_url,
+            language: row.language,
+            categories: row.categories.unwrap_or_default(),
+            explicit: row.explicit,
+            last_checked: row.checked_at,
+            subscribed: row.subscribed,
         }
     }
 }
 
-impl Episode {
-    fn new(feed: &FeedState, entry: Entry, progress: Option<Progress>) -> Self {
+/// Keeps a query to the shows that the account's age limit lets through. The
+/// account is `$1` and the feed `f`. It starts with `AND`.
+macro_rules! show_open {
+    () => {
+        " AND CASE WHEN f.explicit THEN 2 WHEN f.explicit IS NULL THEN 1 ELSE 0 END
+            <=(SELECT podcast_ceiling($1)) "
+    };
+}
+/// The same for an episode `e`, which is explicit when its show is.
+const EPISODE_OPEN: &str = " AND CASE WHEN f.explicit OR e.explicit THEN 2
+        WHEN coalesce(e.explicit,f.explicit) IS NULL THEN 1 ELSE 0 END
+    <=(SELECT podcast_ceiling($1)) ";
+
+macro_rules! podcast_sql {
+    ($after:literal) => {
+        concat!(
+            "SELECT s.feed_key,s.feed_url,f.title,f.publisher,f.summary,f.website,f.image_url,
+                    f.language,f.categories,f.explicit,f.checked_at,s.subscribed
+             FROM podcast_state s LEFT JOIN podcast_feeds f ON f.feed_key=s.feed_key
+             WHERE s.account_id=$1 AND s.episode_key IS NULL ",
+            show_open!(),
+            $after
+        )
+    };
+}
+
+/// An episode with the account's progress in it.
+#[derive(sqlx::FromRow)]
+struct EpisodeRow {
+    id: Uuid,
+    feed_key: String,
+    title: String,
+    summary: String,
+    published_at: Option<DateTime<Utc>>,
+    duration_seconds: Option<i32>,
+    audio_url: String,
+    explicit: Option<bool>,
+    position_ms: Option<i64>,
+    finished: Option<bool>,
+    updated_at: Option<DateTime<Utc>>,
+}
+
+impl From<EpisodeRow> for Episode {
+    fn from(row: EpisodeRow) -> Self {
+        let progress = match (row.position_ms, row.finished, row.updated_at) {
+            (Some(position_ms), Some(finished), Some(updated_at)) => Some(Progress {
+                position_ms,
+                finished,
+                updated_at,
+            }),
+            _ => None,
+        };
         Self {
-            id: episode_id(&feed.feed_key, &entry.source_key),
-            title: entry.title,
-            summary: entry.summary,
-            published_at: entry.published_at,
-            duration_seconds: entry.duration_seconds,
-            audio_url: entry.audio_url,
+            id: row.id,
+            title: row.title,
+            summary: row.summary,
+            published_at: row.published_at,
+            duration_seconds: row.duration_seconds,
+            audio_url: row.audio_url,
+            explicit: row.explicit,
             progress,
         }
     }
+}
 
-    fn finished(&self) -> bool {
-        self.progress.as_ref().is_some_and(|p| p.finished)
+// The first bound value is the account, wherever these are used.
+const EPISODE: &str = "SELECT e.id,e.feed_key,e.title,e.summary,e.published_at,e.duration_seconds,
+    e.audio_url,e.explicit,p.position_ms,p.played AS finished,p.updated_at";
+/// A mark that only holds bookmarks is no progress.
+const PROGRESS: &str = " AND (p.position_ms>0 OR p.played OR p.last_played_at IS NOT NULL
+    OR p.undo_token IS NOT NULL)";
+const STARTED: &str = "p.position_ms>0 AND NOT p.played";
+const UNPLAYED: &str = "p.played IS NOT TRUE";
+const NEWEST: &str = "e.published_at DESC NULLS LAST,e.id";
+
+/// Which episodes a page holds.
+#[derive(Default)]
+pub(super) struct Wanted {
+    pub offset: i64,
+    pub limit: i64,
+    pub filter: EpisodeFilter,
+    pub order: EpisodeOrder,
+    pub words: Vec<String>,
+}
+
+impl Wanted {
+    fn conditions(&self, sql: &mut QueryBuilder<Postgres>) {
+        match self.filter {
+            EpisodeFilter::All => {}
+            EpisodeFilter::Played => {
+                sql.push(" AND p.played");
+            }
+            EpisodeFilter::Unplayed => {
+                sql.push(" AND ").push(UNPLAYED);
+            }
+            EpisodeFilter::InProgress => {
+                sql.push(" AND ").push(STARTED);
+            }
+        }
+        for word in &self.words {
+            let word = word
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            sql.push(" AND e.title||' '||e.summary ILIKE ")
+                .push_bind(format!("%{word}%"));
+        }
     }
 
-    fn started(&self) -> Option<DateTime<Utc>> {
-        self.progress
-            .as_ref()
-            .filter(|p| !p.finished && p.position_ms > 0)
-            .map(|p| p.updated_at)
+    fn order(&self) -> &'static str {
+        match self.order {
+            EpisodeOrder::Newest => NEWEST,
+            EpisodeOrder::Oldest => "e.published_at NULLS LAST,e.id",
+            EpisodeOrder::Recent => "p.updated_at DESC NULLS LAST,e.id",
+        }
+    }
+
+    fn page(&self, sql: &mut QueryBuilder<Postgres>) {
+        sql.push(" ORDER BY ").push(self.order());
+        sql.push(" LIMIT ").push_bind(self.limit);
+        sql.push(" OFFSET ").push_bind(self.offset);
     }
 }
 
-#[derive(sqlx::FromRow)]
-struct EpisodeState {
-    feed_url: String,
-    episode_key: String,
-    #[sqlx(flatten)]
-    progress: Progress,
+/// The feed of an account's show and what the account played of it.
+fn of_show(sql: &mut QueryBuilder<Postgres>, owner: Uuid, key: &str, url: &str) {
+    sql.push(
+        " FROM podcast_episodes e JOIN podcast_feeds f ON f.feed_key=e.feed_key
+        LEFT JOIN podcast_state p ON p.account_id=",
+    )
+    .push_bind(owner)
+    .push(" AND p.feed_url=")
+    .push_bind(url.to_owned())
+    .push(" AND p.episode_key=e.episode_key")
+    .push(PROGRESS)
+    .push(" WHERE e.feed_key=")
+    .push_bind(key.to_owned())
+    .push(EPISODE_OPEN);
+}
+
+/// The same for every show that the account follows.
+fn of_all(sql: &mut QueryBuilder<Postgres>, owner: Uuid) {
+    sql.push(
+        " FROM podcast_state s JOIN podcast_feeds f ON f.feed_key=s.feed_key
+        JOIN podcast_episodes e ON e.feed_key=s.feed_key
+        LEFT JOIN podcast_state p ON p.account_id=s.account_id AND p.feed_url=s.feed_url
+            AND p.episode_key=e.episode_key",
+    )
+    .push(PROGRESS)
+    .push(" WHERE s.episode_key IS NULL AND s.subscribed AND s.account_id=")
+    .push_bind(owner)
+    .push(EPISODE_OPEN);
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -190,9 +336,15 @@ pub(super) async fn lock(conn: &mut PgConnection, owner: Uuid) -> Result<()> {
 }
 
 async fn feeds<'e>(db: impl PgExecutor<'e>, owner: Uuid) -> Result<Vec<FeedState>> {
-    Ok(sqlx::query_as(
-        "SELECT feed_key,feed_url,subscribed FROM podcast_state WHERE account_id=$1 AND episode_key IS NULL",
-    ).bind(owner).fetch_all(db).await?)
+    Ok(sqlx::query_as(concat!(
+        "SELECT s.feed_key,s.feed_url,s.subscribed FROM podcast_state s
+             LEFT JOIN podcast_feeds f ON f.feed_key=s.feed_key
+             WHERE s.account_id=$1 AND s.episode_key IS NULL",
+        show_open!()
+    ))
+    .bind(owner)
+    .fetch_all(db)
+    .await?)
 }
 
 pub(super) async fn owned_feed<'e>(
@@ -212,170 +364,248 @@ pub(in crate::http) async fn episode_ref(
     user: Uuid,
     episode: Uuid,
 ) -> Result<Option<EpisodeRef>> {
-    // A saved bookmark or position may outlive that episode's public snapshot.
-    let saved: Vec<EpisodeRef> = sqlx::query_as(
-        "SELECT f.feed_key,p.feed_url,p.episode_key FROM podcast_state p
-         JOIN podcast_state f ON f.account_id=p.account_id AND f.feed_url=p.feed_url AND f.episode_key IS NULL
-         WHERE p.account_id=$1 AND p.episode_key IS NOT NULL",
-    )
+    let known = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT s.feed_key,s.feed_url,e.episode_key FROM podcast_episodes e
+         JOIN podcast_feeds f ON f.feed_key=e.feed_key
+         JOIN podcast_state s ON s.feed_key=e.feed_key AND s.account_id=$1 AND s.episode_key IS NULL
+         WHERE e.id=$2 {EPISODE_OPEN}",
+    )))
     .bind(user)
-    .fetch_all(&mut *conn)
+    .bind(episode)
+    .fetch_optional(&mut *conn)
     .await?;
-    if let Some(found) = saved
-        .into_iter()
-        .find(|saved| episode_id(&saved.feed_key, &saved.episode_key) == episode)
-    {
-        return Ok(Some(found));
+    if known.is_some() {
+        return Ok(known);
     }
-    for feed in feeds(conn, user).await? {
-        if let Some(snapshot) = cache::read(&feed.feed_key).await
-            && let Some(entry) = snapshot
-                .feed
-                .episodes
-                .into_iter()
-                .find(|entry| episode_id(&feed.feed_key, &entry.source_key) == episode)
-        {
-            return Ok(Some(EpisodeRef {
-                feed_key: feed.feed_key,
-                feed_url: feed.feed_url,
-                episode_key: entry.source_key,
-            }));
-        }
-    }
-    Ok(None)
-}
-
-async fn catalog(pool: &PgPool, owner: Uuid) -> Result<Vec<(FeedState, Option<Feed>)>> {
-    Ok(stream::iter(feeds(pool, owner).await?)
-        .map(|state| async move {
-            let feed = cache::read(&state.feed_key)
-                .await
-                .map(|snapshot| snapshot.feed);
-            (state, feed)
-        })
-        .buffered(8)
-        .collect()
-        .await)
-}
-
-async fn progress_rows(pool: &PgPool, owner: Uuid, url: Option<&str>) -> Result<Vec<EpisodeState>> {
-    Ok(sqlx::query_as(
-        "SELECT feed_url,episode_key,position_ms,played AS finished,updated_at FROM podcast_state
-         WHERE account_id=$1 AND episode_key IS NOT NULL AND ($2::text IS NULL OR feed_url=$2)
-           AND (position_ms>0 OR played OR last_played_at IS NOT NULL OR undo_token IS NOT NULL)",
-    )
-    .bind(owner)
-    .bind(url)
-    .fetch_all(pool)
-    .await?)
-}
-
-fn episodes(
-    state: &FeedState,
-    feed: Feed,
-    mut progress: HashMap<String, Progress>,
-) -> Vec<Episode> {
-    let mut episodes: Vec<_> = feed
-        .episodes
+    // A saved bookmark or position may have no such episode in the tables.
+    let saved: Vec<EpisodeRef> = sqlx::query_as(concat!(
+        "SELECT s.feed_key,p.feed_url,p.episode_key FROM podcast_state p
+         JOIN podcast_state s ON s.account_id=p.account_id AND s.feed_url=p.feed_url AND s.episode_key IS NULL
+         LEFT JOIN podcast_feeds f ON f.feed_key=s.feed_key
+         WHERE p.account_id=$1 AND p.episode_key IS NOT NULL AND NOT EXISTS (
+             SELECT FROM podcast_episodes e
+             WHERE e.feed_key=s.feed_key AND e.episode_key=p.episode_key)",
+        show_open!()
+    ))
+    .bind(user)
+    .fetch_all(conn)
+    .await?;
+    Ok(saved
         .into_iter()
-        .map(|entry| {
-            let saved = progress.remove(&entry.source_key);
-            Episode::new(state, entry, saved)
-        })
-        .collect();
-    episodes.sort_by_key(|episode| Reverse(episode.published_at));
-    episodes
+        .find(|saved| episode_id(&saved.feed_key, &saved.episode_key) == episode))
 }
 
 pub(super) async fn podcast_browse(pool: &PgPool, user: Uuid) -> Result<PodcastBrowse> {
-    let mut catalog = catalog(pool, user).await?;
-    let total = catalog.len() as i64;
-    catalog.retain(|(state, _)| state.subscribed);
-    catalog.sort_by_key(|(state, feed)| {
-        (
-            feed.as_ref().map_or_else(
-                || state.feed_url.to_lowercase(),
-                |feed| feed.title.to_lowercase(),
-            ),
-            podcast_id(&state.feed_key),
-        )
-    });
-    let subscriptions = catalog
-        .iter()
-        .map(|(state, _)| podcast_id(&state.feed_key))
-        .collect();
-    let mut progress = HashMap::<_, HashMap<_, _>>::new();
-    for row in progress_rows(pool, user, None).await? {
-        progress
-            .entry(row.feed_url)
-            .or_default()
-            .insert(row.episode_key, row.progress);
-    }
-    let mut unplayed = Vec::new();
-    for (state, feed) in catalog {
-        if let Some(feed) = feed {
-            let saved = progress.remove(&state.feed_url).unwrap_or_default();
-            let podcast_id = podcast_id(&state.feed_key);
-            unplayed.extend(
-                episodes(&state, feed, saved)
-                    .into_iter()
-                    .filter(|e| !e.finished())
-                    .map(|episode| PodcastPreview {
-                        podcast_id,
-                        episode,
-                    }),
-            );
-        }
-    }
-    let in_progress = unplayed
-        .iter()
-        .filter(|r| r.episode.started().is_some())
-        .count() as i64;
-    let unplayed_count = unplayed.len() as i64;
-    let mut continuing: Vec<_> = unplayed
-        .iter()
-        .filter(|r| r.episode.started().is_some())
-        .collect();
-    continuing.sort_by_key(|r| (Reverse(r.episode.started()), r.episode.id));
-    let continuing = continuing.into_iter().take(12).cloned().collect();
-    unplayed.sort_by_key(|r| Reverse(r.episode.published_at));
-    unplayed.truncate(6);
+    let shows: Vec<(String, bool)> = sqlx::query_as(concat!(
+        "SELECT s.feed_key,s.subscribed FROM podcast_state s
+         LEFT JOIN podcast_feeds f ON f.feed_key=s.feed_key
+         WHERE s.account_id=$1 AND s.episode_key IS NULL",
+        show_open!(),
+        "ORDER BY lower(coalesce(f.title,s.feed_url)),s.feed_key"
+    ))
+    .bind(user)
+    .fetch_all(pool)
+    .await?;
+    let wanted = |filter, order, limit| Wanted {
+        limit,
+        filter,
+        order,
+        ..Default::default()
+    };
+    let started = wanted(EpisodeFilter::InProgress, EpisodeOrder::Recent, 12);
+    let latest = wanted(EpisodeFilter::Unplayed, EpisodeOrder::Newest, 6);
+    let ((continuing, in_progress), (latest, unplayed)) =
+        tokio::try_join!(all(pool, user, &started), all(pool, user, &latest))?;
+    let previews = |found: Vec<EpisodeRow>| -> Vec<PodcastPreview> {
+        found
+            .into_iter()
+            .map(|row| PodcastPreview {
+                podcast_id: podcast_id(&row.feed_key),
+                episode: row.into(),
+            })
+            .collect()
+    };
     Ok(PodcastBrowse {
-        total,
-        subscriptions,
+        total: shows.len() as i64,
+        subscriptions: shows
+            .into_iter()
+            .filter(|(_, subscribed)| *subscribed)
+            .map(|(key, _)| podcast_id(&key))
+            .collect(),
         in_progress,
-        unplayed: unplayed_count,
-        continuing,
-        latest: unplayed,
+        unplayed,
+        continuing: previews(continuing),
+        latest: previews(latest),
     })
 }
 
+async fn all(pool: &PgPool, owner: Uuid, wanted: &Wanted) -> Result<(Vec<EpisodeRow>, i64)> {
+    let mut count = QueryBuilder::new("SELECT count(*)");
+    of_all(&mut count, owner);
+    wanted.conditions(&mut count);
+    let mut sql = QueryBuilder::new("");
+    if wanted.words.is_empty() && !matches!(wanted.order, EpisodeOrder::Recent) {
+        // No show can add more to the page than its own first ones, which the
+        // index gives in this order.
+        sql.push(
+            "SELECT e.* FROM podcast_state s JOIN podcast_feeds f ON f.feed_key=s.feed_key
+             CROSS JOIN LATERAL (",
+        )
+        .push(EPISODE)
+        .push(
+            " FROM podcast_episodes e LEFT JOIN podcast_state p ON p.account_id=s.account_id
+              AND p.feed_url=s.feed_url AND p.episode_key=e.episode_key",
+        )
+        .push(PROGRESS)
+        .push(" WHERE e.feed_key=s.feed_key AND s.account_id=")
+        .push_bind(owner)
+        .push(EPISODE_OPEN);
+        wanted.conditions(&mut sql);
+        sql.push(" ORDER BY ").push(wanted.order());
+        sql.push(" LIMIT ").push_bind(wanted.offset + wanted.limit);
+        sql.push(") e WHERE s.episode_key IS NULL AND s.subscribed AND s.account_id=$1");
+    } else {
+        sql.push(EPISODE);
+        of_all(&mut sql, owner);
+        wanted.conditions(&mut sql);
+    }
+    wanted.page(&mut sql);
+    let (total, rows) = tokio::try_join!(
+        count.build_query_scalar().fetch_one(pool),
+        sql.build_query_as().fetch_all(pool),
+    )?;
+    Ok((rows, total))
+}
+
+/// An episode with what a list shows of its podcast.
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "PodcastListedEpisode")]
+pub(super) struct Listed {
+    podcast: Named,
+    #[serde(flatten)]
+    episode: Episode,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+#[schemars(rename = "PodcastName")]
+struct Named {
+    id: Uuid,
+    title: String,
+    #[serde(serialize_with = "crate::http::cover_address")]
+    image_url: Option<String>,
+}
+
+/// Episodes of every show that the account follows.
+pub(super) async fn listed(
+    pool: &PgPool,
+    owner: Uuid,
+    wanted: &Wanted,
+) -> Result<(Vec<Listed>, i64)> {
+    let (rows, total) = all(pool, owner, wanted).await?;
+    let keys: Vec<_> = rows.iter().map(|row| row.feed_key.as_str()).collect();
+    let feeds: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT feed_key,title,image_url FROM podcast_feeds WHERE feed_key=ANY($1)")
+            .bind(keys)
+            .fetch_all(pool)
+            .await?;
+    let named: HashMap<_, _> = feeds
+        .into_iter()
+        .map(|(key, title, image_url)| {
+            let id = podcast_id(&key);
+            (
+                key,
+                Named {
+                    id,
+                    title,
+                    image_url,
+                },
+            )
+        })
+        .collect();
+    let items = rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(Listed {
+                podcast: named.get(&row.feed_key)?.clone(),
+                episode: row.into(),
+            })
+        })
+        .collect();
+    Ok((items, total))
+}
+
+/// The account's shows, all or those of one category.
 pub(super) async fn podcast_page(
     pool: &PgPool,
     owner: Uuid,
     offset: i64,
     size: i64,
+    category: Option<PodcastCategory>,
 ) -> Result<Vec<Podcast>> {
-    let mut shows: Vec<_> = catalog(pool, owner)
-        .await?
-        .into_iter()
-        .map(|(state, feed)| state.podcast(feed.as_ref()))
-        .collect();
-    shows.sort_by_cached_key(|show| (Reverse(show.subscribed), show.title.to_lowercase(), show.id));
-    Ok(shows
-        .into_iter()
-        .skip(offset as usize)
-        .take(size as usize)
-        .collect())
+    let rows: Vec<PodcastRow> = sqlx::query_as(podcast_sql!(
+        "AND ($4::text IS NULL OR $4=ANY(f.categories))
+         ORDER BY s.subscribed DESC,lower(coalesce(f.title,s.feed_url)),s.feed_key LIMIT $2 OFFSET $3"
+    ))
+    .bind(owner)
+    .bind(size)
+    .bind(offset)
+    .bind(category.map(PodcastCategory::name))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(Podcast::from).collect())
+}
+
+/// How many shows the account has in each category that a feed names.
+pub(super) async fn categories(pool: &PgPool, owner: Uuid) -> Result<HashMap<String, i64>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
+        "SELECT name,count(*) FROM podcast_state s JOIN podcast_feeds f ON f.feed_key=s.feed_key
+         CROSS JOIN LATERAL unnest(f.categories) AS name
+         WHERE s.account_id=$1 AND s.episode_key IS NULL",
+        show_open!(),
+        "GROUP BY name"
+    ))
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// A feed as a podcast, whether the account has it or not.
+pub(super) async fn podcast(pool: &PgPool, owner: Uuid, key: &str) -> Result<Podcast> {
+    let row: PodcastRow = sqlx::query_as(concat!(
+        "SELECT f.feed_key,f.feed_url,f.title,f.publisher,f.summary,f.website,f.image_url,
+                f.language,f.categories,f.explicit,f.checked_at,EXISTS(
+                    SELECT FROM podcast_state s WHERE s.account_id=$1 AND s.feed_key=f.feed_key
+                      AND s.episode_key IS NULL AND s.subscribed) AS subscribed
+         FROM podcast_feeds f WHERE f.feed_key=$2",
+        show_open!()
+    ))
+    .bind(owner)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(hidden)?;
+    Ok(row.into())
 }
 
 pub(super) async fn existing(pool: &PgPool, owner: Uuid, url: &str) -> Result<Option<Podcast>> {
-    let state: Option<FeedState> = sqlx::query_as(
-        "SELECT feed_key,feed_url,subscribed FROM podcast_state WHERE account_id=$1 AND feed_url=$2 AND episode_key IS NULL",
-    ).bind(owner).bind(url).fetch_optional(pool).await?;
-    let Some(state) = state else { return Ok(None) };
-    let snapshot = cache::read(&state.feed_key).await;
-    Ok(Some(state.podcast(snapshot.as_ref().map(|s| &s.feed))))
+    let row: Option<PodcastRow> = sqlx::query_as(podcast_sql!("AND s.feed_url=$2"))
+        .bind(owner)
+        .bind(url)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(Podcast::from))
+}
+
+/// One of the account's shows after a change.
+async fn owned(pool: &PgPool, owner: Uuid, key: &str) -> Result<Podcast> {
+    let row: PodcastRow = sqlx::query_as(podcast_sql!("AND s.feed_key=$2"))
+        .bind(owner)
+        .bind(key)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(hidden)?;
+    Ok(row.into())
 }
 
 pub(super) async fn subscription(
@@ -386,7 +616,7 @@ pub(super) async fn subscription(
 ) -> Result<Podcast> {
     let mut tx = pool.begin().await?;
     lock(&mut tx, owner).await?;
-    let mut state = owned_feed(&mut *tx, owner, id).await?;
+    let state = owned_feed(&mut *tx, owner, id).await?;
     if state.subscribed != value {
         sqlx::query(
             "UPDATE podcast_state SET subscribed=$3,updated_at=statement_timestamp()
@@ -400,9 +630,7 @@ pub(super) async fn subscription(
         crate::http::profile::subscriptions_changed(&mut tx, owner).await?;
     }
     tx.commit().await?;
-    state.subscribed = value;
-    let snapshot = cache::read(&state.feed_key).await;
-    Ok(state.podcast(snapshot.as_ref().map(|s| &s.feed)))
+    owned(pool, owner, &state.feed_key).await
 }
 
 pub(super) async fn remove_podcast(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<()> {
@@ -419,18 +647,15 @@ pub(super) async fn remove_podcast(pool: &PgPool, owner: Uuid, id: Uuid) -> Resu
     Ok(())
 }
 
-pub(super) async fn refresh_url(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<String> {
+pub(super) async fn refresh_state(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<FeedState> {
     let state = owned_feed(pool, owner, id).await?;
-    if cache::read(&state.feed_key)
-        .await
-        .is_some_and(|snapshot| snapshot.recent)
-    {
+    if feeds::recent(pool, &state.feed_key, Duration::from_secs(60)).await? {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "feed_recently_fetched",
         ));
     }
-    Ok(state.feed_url)
+    Ok(state)
 }
 
 pub(super) async fn allow_new_podcast(pool: &PgPool, owner: Uuid) -> Result<()> {
@@ -448,7 +673,7 @@ pub(super) async fn allow_new_podcast(pool: &PgPool, owner: Uuid) -> Result<()> 
 
 pub(super) fn consume_import_slot(owner: Uuid) -> Result<()> {
     let now = Instant::now();
-    let mut import_slots = IMPORT_SLOT.lock().map_err(|_| cache::unavailable())?;
+    let mut import_slots = IMPORT_SLOT.lock().unwrap_or_else(|e| e.into_inner());
     import_slots.retain(|_, expires| *expires > now);
     if import_slots.contains_key(&owner) || import_slots.len() >= 4096 {
         return Err(ApiError::new(
@@ -466,7 +691,6 @@ pub(super) async fn save_podcast(
     id: Option<Uuid>,
     url: &str,
     subscribed: Option<bool>,
-    feed: Option<Feed>,
 ) -> Result<Podcast> {
     let mut tx = pool.begin().await?;
     lock(&mut tx, owner).await?;
@@ -496,56 +720,30 @@ pub(super) async fn save_podcast(
             subscribed,
         }
     };
-    let feed = if let Some(feed) = feed {
-        cache::save(&state.feed_key, feed).await?
-    } else {
-        cache::read(&state.feed_key)
-            .await
-            .ok_or_else(cache::unavailable)?
-            .feed
-    };
     tx.commit().await?;
-    Ok(state.podcast(Some(&feed)))
+    owned(pool, owner, &state.feed_key).await
 }
 
-async fn episode_records(
-    pool: &PgPool,
-    owner: Uuid,
-    state: &FeedState,
-) -> Result<(Feed, HashMap<String, Progress>)> {
-    let feed = cache::read(&state.feed_key)
-        .await
-        .ok_or_else(cache::unavailable)?
-        .feed;
-    let progress = progress_rows(pool, owner, Some(&state.feed_url))
-        .await?
-        .into_iter()
-        .map(|row| (row.episode_key, row.progress))
-        .collect();
-    Ok((feed, progress))
-}
-
+/// A page of a feed's episodes, and how many the filter lets through.
 pub(super) async fn episode_page(
     pool: &PgPool,
     owner: Uuid,
-    id: Uuid,
-    offset: i64,
-    size: i64,
-    filter: EpisodeFilter,
-) -> Result<Vec<Episode>> {
-    let state = owned_feed(pool, owner, id).await?;
-    let (feed, progress) = episode_records(pool, owner, &state).await?;
-    Ok(episodes(&state, feed, progress)
-        .into_iter()
-        .filter(|episode| match filter {
-            EpisodeFilter::All => true,
-            EpisodeFilter::Played => episode.finished(),
-            EpisodeFilter::Unplayed => !episode.finished(),
-            EpisodeFilter::InProgress => episode.started().is_some(),
-        })
-        .skip(offset as usize)
-        .take(size as usize)
-        .collect())
+    key: &str,
+    url: &str,
+    wanted: &Wanted,
+) -> Result<(Vec<Episode>, i64)> {
+    let mut count = QueryBuilder::new("SELECT count(*)");
+    of_show(&mut count, owner, key, url);
+    wanted.conditions(&mut count);
+    let mut sql = QueryBuilder::new(EPISODE);
+    of_show(&mut sql, owner, key, url);
+    wanted.conditions(&mut sql);
+    wanted.page(&mut sql);
+    let (total, rows) = tokio::try_join!(
+        count.build_query_scalar().fetch_one(pool),
+        sql.build_query_as::<EpisodeRow>().fetch_all(pool),
+    )?;
+    Ok((rows.into_iter().map(Episode::from).collect(), total))
 }
 
 pub(super) async fn progress(
@@ -559,14 +757,11 @@ pub(super) async fn progress(
     let mut tx = pool.begin().await?;
     lock(&mut tx, owner).await?;
     let state = owned_feed(&mut *tx, owner, show).await?;
-    let saved = cache::read(&state.feed_key)
-        .await
-        .ok_or_else(cache::unavailable)?
-        .feed
-        .episodes
-        .into_iter()
-        .find(|entry| episode_id(&state.feed_key, &entry.source_key) == episode)
-        .ok_or_else(hidden)?;
+    let key = episode_ref(&mut tx, owner, episode)
+        .await?
+        .filter(|known| known.feed_key == state.feed_key)
+        .ok_or_else(hidden)?
+        .episode_key;
     let progress = sqlx::query_as(
         "INSERT INTO podcast_state(account_id,feed_key,feed_url,episode_key,position_ms,played,updated_at,last_played_at)
          VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp(),statement_timestamp())
@@ -575,7 +770,7 @@ pub(super) async fn progress(
            last_played_at=excluded.last_played_at,undo_token=NULL,undo_expires_at=NULL,undo_total=NULL,
            previous_position_ms=NULL,previous_played=NULL,previous_updated_at=NULL,previous_last_played_at=NULL
          RETURNING position_ms,played AS finished,updated_at",
-    ).bind(owner).bind(state.feed_key).bind(state.feed_url).bind(saved.source_key).bind(position).bind(finished)
+    ).bind(owner).bind(state.feed_key).bind(state.feed_url).bind(key).bind(position).bind(finished)
      .fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(progress)
@@ -583,24 +778,28 @@ pub(super) async fn progress(
 
 pub(super) async fn summary(pool: &PgPool, user: Uuid, show: Uuid) -> Result<ProgressSummary> {
     let state = owned_feed(pool, user, show).await?;
-    let (feed, progress) = episode_records(pool, user, &state).await?;
-    let podcast = state.podcast(Some(&feed));
-    let mut episodes = episodes(&state, feed, progress);
-    let total_count = episodes.len() as i64;
-    let watched_count = episodes.iter().filter(|e| e.finished()).count() as i64;
-    let started_count = episodes.iter().filter(|e| e.started().is_some()).count() as i64;
-    episodes.retain(|e| !e.finished());
-    episodes.sort_by_key(|e| Reverse(e.started()));
-    let next_episode = episodes.into_iter().next();
+    let mut counts = QueryBuilder::new(format!(
+        "SELECT count(*),count(*) FILTER (WHERE p.played),count(*) FILTER (WHERE {STARTED})"
+    ));
+    of_show(&mut counts, user, &state.feed_key, &state.feed_url);
+    // The one in progress that was played last, else the newest unplayed.
+    let mut next = QueryBuilder::new(EPISODE);
+    of_show(&mut next, user, &state.feed_key, &state.feed_url);
+    next.push(format!(
+        " AND {UNPLAYED} ORDER BY CASE WHEN {STARTED} THEN p.updated_at END DESC NULLS LAST,{NEWEST} LIMIT 1"
+    ));
+    let ((total_count, watched_count, started_count), next) = tokio::try_join!(
+        counts.build_query_as::<(i64, i64, i64)>().fetch_one(pool),
+        next.build_query_as::<EpisodeRow>().fetch_optional(pool),
+    )?;
+    let next_episode = next.map(Episode::from);
     let primary = next_episode.as_ref().map(|e| {
-        if e.started().is_some() {
-            "resume"
-        } else {
-            "play"
-        }
-        .to_owned()
+        let started = e
+            .progress
+            .as_ref()
+            .is_some_and(|p| !p.finished && p.position_ms > 0);
+        if started { "resume" } else { "play" }.to_owned()
     });
-    let next = next_episode.as_ref().map(|e| e.id);
     let watch_state = if total_count > 0 && total_count == watched_count {
         "watched"
     } else if started_count + watched_count > 0 {
@@ -610,14 +809,14 @@ pub(super) async fn summary(pool: &PgPool, user: Uuid, show: Uuid) -> Result<Pro
     }
     .to_owned();
     Ok(ProgressSummary {
-        podcast,
+        podcast: owned(pool, user, &state.feed_key).await?,
         total_count,
         watched_count,
         started_count,
         unplayed_count: total_count - watched_count,
         primary,
         watch_state,
-        next,
+        next: next_episode.as_ref().map(|e| e.id),
         next_episode,
     })
 }

@@ -111,7 +111,7 @@ fn search(query: Option<&String>) -> Result<Option<&str>> {
 }
 
 /// Apple's main podcast categories.
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum PodcastCategory {
     Arts,
@@ -135,6 +135,51 @@ pub(super) enum PodcastCategory {
 }
 
 impl PodcastCategory {
+    pub(super) const ALL: [Self; 18] = [
+        Self::Arts,
+        Self::Business,
+        Self::Comedy,
+        Self::Education,
+        Self::Fiction,
+        Self::Health,
+        Self::History,
+        Self::Kids,
+        Self::Leisure,
+        Self::Music,
+        Self::News,
+        Self::Religion,
+        Self::Science,
+        Self::Society,
+        Self::Sports,
+        Self::Technology,
+        Self::TrueCrime,
+        Self::TvAndFilm,
+    ];
+
+    /// As feeds write it.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Arts => "Arts",
+            Self::Business => "Business",
+            Self::Comedy => "Comedy",
+            Self::Education => "Education",
+            Self::Fiction => "Fiction",
+            Self::Health => "Health & Fitness",
+            Self::History => "History",
+            Self::Kids => "Kids & Family",
+            Self::Leisure => "Leisure",
+            Self::Music => "Music",
+            Self::News => "News",
+            Self::Religion => "Religion & Spirituality",
+            Self::Science => "Science",
+            Self::Society => "Society & Culture",
+            Self::Sports => "Sports",
+            Self::Technology => "Technology",
+            Self::TrueCrime => "True Crime",
+            Self::TvAndFilm => "TV & Film",
+        }
+    }
+
     fn genre(self) -> u16 {
         match self {
             Self::Arts => 1301,
@@ -159,6 +204,32 @@ impl PodcastCategory {
     }
 }
 
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "PodcastCategoryCount")]
+pub(super) struct Category {
+    id: PodcastCategory,
+    name: &'static str,
+    /// The account's shows in it.
+    podcasts: i64,
+}
+
+pub(super) async fn categories(
+    session: Session,
+    State(pool): State<PgPool>,
+) -> Result<Json<Vec<Category>>> {
+    let own = store::categories(&pool, session.user).await?;
+    Ok(Json(
+        PodcastCategory::ALL
+            .into_iter()
+            .map(|id| Category {
+                id,
+                name: id.name(),
+                podcasts: own.get(id.name()).copied().unwrap_or_default(),
+            })
+            .collect(),
+    ))
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct PodcastQuery {
     /// Words from a show's title or publisher. Without them the answer is the chart.
@@ -178,6 +249,8 @@ pub(super) struct DirectoryPodcast {
     image_url: Option<String>,
     genre: Option<String>,
     episodes: Option<u32>,
+    /// Whether the directory calls it explicit. Null when it says nothing.
+    explicit: Option<bool>,
     /// The account's show with the same feed.
     saved: Option<Uuid>,
 }
@@ -199,6 +272,11 @@ fn podcast_rows(value: &Value) -> Vec<DirectoryPodcast> {
                     .as_u64()
                     .and_then(|count| u32::try_from(count).ok())
                     .filter(|count| *count > 0),
+                explicit: match row["collectionExplicitness"].as_str() {
+                    Some("explicit") => Some(true),
+                    Some("notExplicit" | "cleaned") => Some(false),
+                    _ => None,
+                },
                 saved: None,
                 feed_url,
             })
@@ -259,6 +337,13 @@ pub(super) async fn podcasts(
         .await?
     };
     let mut items = podcast_rows(&answer);
+    // The same rule as `podcast_ceiling` in the database.
+    let age = session.rights.age;
+    items.retain(|item| match (age.max_age, item.explicit) {
+        (None, _) | (_, Some(false)) => true,
+        (_, Some(true)) => false,
+        (_, None) => age.show_unrated,
+    });
     let urls: Vec<_> = items.iter().map(|item| item.feed_url.as_str()).collect();
     let saved: HashMap<String, String> = sqlx::query_as(
         "SELECT feed_url,feed_key FROM podcast_state
@@ -317,12 +402,14 @@ mod tests {
     fn reads_podcast_results_and_charts() {
         let rows = podcast_rows(&json!({"results": [
             {"collectionName": "History", "artistName": "Someone", "trackCount": 12,
+             "collectionExplicitness": "explicit",
              "feedUrl": "https://feeds.example.com/history", "primaryGenreName": "History",
              "artworkUrl600": "https://images.example.com/600.jpg"},
             {"collectionName": "No feed"}
         ]}));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].episodes, Some(12));
+        assert_eq!(rows[0].explicit, Some(true));
         let entry = |id: &str| json!({"id": {"attributes": {"im:id": id}}});
         assert_eq!(
             chart_ids(&json!({"feed": {"entry": [entry("12"), entry("x"), entry("34")]}})),

@@ -290,19 +290,48 @@ pub(super) struct StationPath {
     id: Uuid,
 }
 
-/// Give a station another name that a search finds, for every account.
+/// Other names of a station are the same for every account.
+fn administrator(session: &Session) -> Result<()> {
+    if !session.admin {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "admin_required"));
+    }
+    Ok(())
+}
+
+async fn set_name(pool: &PgPool, id: Uuid, input: NameInput, wanted: bool) -> Result<StatusCode> {
+    let name = text(input.name, 240)?;
+    if !catalog::set_name(pool, id, &name, wanted).await? {
+        return Err(hidden());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn names(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(StationPath { id }): Path<StationPath>,
+) -> Result<Json<Vec<String>>> {
+    administrator(&session)?;
+    let names = catalog::names(&mut *pool.acquire().await?, id).await?;
+    Ok(Json(names.ok_or_else(hidden)?))
+}
+
 pub(super) async fn add_name(
     session: Session,
     State(pool): State<PgPool>,
     Path(StationPath { id }): Path<StationPath>,
     Json(input): Json<NameInput>,
 ) -> Result<StatusCode> {
-    if !session.admin {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "admin_required"));
-    }
-    let name = text(input.name, 240)?;
-    if !catalog::add_name(&pool, id, &name).await? {
-        return Err(hidden());
-    }
-    Ok(StatusCode::NO_CONTENT)
+    administrator(&session)?;
+    set_name(&pool, id, input, true).await
+}
+
+pub(super) async fn remove_name(
+    session: Session,
+    State(pool): State<PgPool>,
+    Path(StationPath { id }): Path<StationPath>,
+    Query(input): Query<NameInput>,
+) -> Result<StatusCode> {
+    administrator(&session)?;
+    set_name(&pool, id, input, false).await
 }

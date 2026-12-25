@@ -118,8 +118,9 @@ macro_rules! columns {
     };
 }
 
-/// The oldest audience whose films and shows an account may see. Music, books
-/// and podcasts carry no rating, and the limit does not apply to them.
+/// The oldest audience whose films and shows an account may see. Music and
+/// books carry no rating, and the limit does not apply to them. Of podcasts it
+/// closes the explicit ones.
 #[derive(
     Clone,
     Copy,

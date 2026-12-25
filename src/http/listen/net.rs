@@ -246,7 +246,7 @@ pub(super) async fn open(
     target: Url,
     headers: &[(header::HeaderName, &str)],
 ) -> Result<(Url, Response), Error> {
-    travel(target, headers, true).await
+    travel(target, headers, true, TIMEOUT).await
 }
 
 /// The same for the address of a radio stream.
@@ -254,13 +254,14 @@ pub(super) async fn open_stream(
     target: Url,
     headers: &[(header::HeaderName, &str)],
 ) -> Result<(Url, Response), Error> {
-    travel(target, headers, false).await
+    travel(target, headers, false, TIMEOUT).await
 }
 
 async fn travel(
     mut target: Url,
     headers: &[(header::HeaderName, &str)],
     secure: bool,
+    patience: Duration,
 ) -> Result<(Url, Response), Error> {
     let accept = if secure { url } else { stream };
     for hop in 0..=MAX_REDIRECTS {
@@ -278,7 +279,7 @@ async fn travel(
             .retry(reqwest::retry::never())
             .dns_resolver(Arc::new(pinned))
             .connect_timeout(Duration::from_secs(3))
-            .timeout(TIMEOUT)
+            .timeout(patience)
             .build()
             .map_err(|_| Error::Unreachable)?;
         let mut request = client.get(target.clone());
@@ -384,18 +385,23 @@ impl Cut {
 }
 
 /// Read a feed up to its first `episodes` episodes, or all of a shorter one.
-pub(super) async fn fetch_feed(target: Url, episodes: usize) -> Result<(Url, Vec<u8>), Error> {
-    download(target, MAX_FEED_BYTES, Some(episodes)).await
+pub(super) async fn fetch_feed(
+    target: Url,
+    episodes: usize,
+    patience: Duration,
+) -> Result<(Url, Vec<u8>), Error> {
+    download(target, MAX_FEED_BYTES, Some(episodes), patience).await
 }
 
 pub(super) async fn fetch(target: Url) -> Result<(Url, Vec<u8>), Error> {
-    download(target, MAX_BYTES, None).await
+    download(target, MAX_BYTES, None, TIMEOUT).await
 }
 
 async fn download(
     target: Url,
     max: usize,
     episodes: Option<usize>,
+    patience: Duration,
 ) -> Result<(Url, Vec<u8>), Error> {
     let headers = [
         (
@@ -404,7 +410,7 @@ async fn download(
         ),
         (header::ACCEPT_ENCODING, "identity"),
     ];
-    let (target, mut response) = open(target, &headers).await?;
+    let (target, mut response) = travel(target, &headers, true, patience).await?;
     if response.status() == StatusCode::TOO_MANY_REQUESTS || response.status().is_server_error() {
         return Err(Error::Refused);
     }

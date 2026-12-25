@@ -1,4 +1,4 @@
-use super::{Result, cache, store::owned_feed};
+use super::{Result, store::owned_feed};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -12,22 +12,13 @@ pub(in crate::http) async fn bulk_mark(
     token: Uuid,
 ) -> Result<i64> {
     let state = owned_feed(&mut *conn, user, show).await?;
-    let feed = cache::read(&state.feed_key)
-        .await
-        .ok_or_else(cache::unavailable)?
-        .feed;
-    let keys: Vec<_> = feed
-        .episodes
-        .into_iter()
-        .map(|entry| entry.source_key)
-        .collect();
     let changed = sqlx::query_scalar(
         "WITH changed AS (
             INSERT INTO podcast_state AS p(account_id,feed_key,feed_url,episode_key,played,updated_at,undo_token,undo_expires_at)
             SELECT $1,$2,$3,episode_key,$4,statement_timestamp(),$5,statement_timestamp()+interval '10 minutes'
-            FROM unnest($6::text[]) AS e(episode_key)
-            WHERE $4 OR EXISTS (SELECT FROM podcast_state s WHERE s.account_id=$1 AND s.feed_url=$3
-                                 AND s.episode_key=e.episode_key)
+            FROM podcast_episodes e
+            WHERE e.feed_key=$2 AND ($4 OR EXISTS (SELECT FROM podcast_state s WHERE s.account_id=$1 AND s.feed_url=$3
+                                 AND s.episode_key=e.episode_key))
             ORDER BY episode_key
             ON CONFLICT(account_id,feed_url,episode_key) DO UPDATE SET
               previous_position_ms=p.position_ms,previous_played=p.played,
@@ -41,7 +32,7 @@ pub(in crate::http) async fn bulk_mark(
              undo_total=totals.total
          FROM totals WHERE account_id=$1 AND feed_url=$3 AND episode_key IS NULL AND totals.total>0
          RETURNING totals.total::bigint",
-    ).bind(user).bind(state.feed_key).bind(state.feed_url).bind(finished).bind(token).bind(keys)
+    ).bind(user).bind(state.feed_key).bind(state.feed_url).bind(finished).bind(token)
      .fetch_optional(conn).await?;
     Ok(changed.unwrap_or_default())
 }

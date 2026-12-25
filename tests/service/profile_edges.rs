@@ -207,11 +207,13 @@ async fn podcast_bookmarks_are_account_owned_and_survive_other_media_changes() {
         SELECT id,$1,'https://8.8.8.8/fixture.xml',true FROM accounts WHERE username='bookmark-owner'")
         .bind(format!("{:064x}",1)).execute(&db).await.unwrap();
     snapshot(
-        data.path(),
+        &db,
         1,
+        "https://8.8.8.8/fixture.xml",
         "Test podcast",
         &[episode(1, "Episode one", "2026-07-12T12:00:00Z", 60)],
-    );
+    )
+    .await;
     let server = service.start("serve").await;
     let alice = Profile {
         api: Api::login(&service, &server, &owner).await,

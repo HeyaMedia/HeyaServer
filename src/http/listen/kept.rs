@@ -37,11 +37,6 @@ impl<T> Kept<T> {
             .map(|(_, value)| value.clone())
     }
 
-    /// The copy that is here, if it is still fresh.
-    pub(super) fn get(&self, key: &str) -> Option<Arc<T>> {
-        self.fresh(&self.slots().as_ref()?.get(key)?.cell)
-    }
-
     /// The kept copy, or the answer of `read`. A failed read keeps nothing.
     pub(super) async fn read<E>(
         &self,

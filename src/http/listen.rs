@@ -1,8 +1,9 @@
 //! Personal internet radio and podcast sources.
-mod cache;
 mod catalog;
 mod directory;
 mod feed;
+mod feeds;
+mod files;
 mod kept;
 mod net;
 mod nowplaying;
@@ -33,6 +34,7 @@ use super::{
     client::{Identity, Session, address_source, hidden, protected},
 };
 pub(crate) use catalog::follow as keep_stations;
+pub(crate) use feeds::follow as keep_podcasts;
 pub(super) use net::{picture, picture_host};
 use radio::Station;
 use store::{Episode, Podcast, Progress};
@@ -123,7 +125,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                 protected(op)
                     .id("previewPodcast")
                     .tag("Listen")
-                    .summary("Read a public feed without saving it")
+                    .summary("Read a public feed without following it")
                     .response::<200, Json<preview::PreviewFeed>>()
             }),
         )
@@ -169,11 +171,25 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         )
         .api_route(
             "/v1/radio/directory/{id}/names",
-            post_with(stations::add_name, |op| {
+            get_with(stations::names, |op| {
+                protected(op)
+                    .id("listRadioStationNames")
+                    .tag("Listen")
+                    .summary("List the names that administrators gave a station")
+                    .response::<200, Json<Vec<String>>>()
+            })
+            .post_with(stations::add_name, |op| {
                 protected(op)
                     .id("addRadioStationName")
                     .tag("Listen")
                     .summary("Give a station another name that a search finds")
+                    .response::<204, ()>()
+            })
+            .delete_with(stations::remove_name, |op| {
+                protected(op)
+                    .id("removeRadioStationName")
+                    .tag("Listen")
+                    .summary("Take a name away that an administrator gave a station")
                     .response::<204, ()>()
             }),
         )
@@ -202,6 +218,26 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .tag("Listen")
                     .summary("Import a public HTTPS podcast feed")
                     .response::<200, Json<Podcast>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/categories",
+            get_with(directory::categories, |op| {
+                protected(op)
+                    .id("listPodcastCategories")
+                    .tag("Listen")
+                    .summary("List the podcast categories with the account's shows in each")
+                    .response::<200, Json<Vec<directory::Category>>>()
+            }),
+        )
+        .api_route(
+            "/v1/podcasts/episodes",
+            get_with(all_episodes, |op| {
+                protected(op)
+                    .id("listAllPodcastEpisodes")
+                    .tag("Listen")
+                    .summary("List episodes of all podcasts that the account follows")
+                    .response::<200, Json<Page<store::Listed>>>()
             }),
         )
         .api_route(
@@ -292,26 +328,77 @@ struct Paging {
     limit: Option<i64>,
     offset: Option<i64>,
     browse: Option<bool>,
-    filter: Option<EpisodeFilter>,
 }
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
+struct PodcastPaging {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    browse: Option<bool>,
+    /// Only the shows whose feed names this category.
+    category: Option<directory::PodcastCategory>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EpisodePaging {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    filter: Option<EpisodeFilter>,
+    /// The default is `recent` for episodes in progress, and `newest` for others.
+    order: Option<EpisodeOrder>,
+    /// Words from the title or the text.
+    q: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum EpisodeOrder {
+    #[default]
+    Newest,
+    Oldest,
+    /// The last played first.
+    Recent,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum EpisodeFilter {
+    #[default]
     All,
     Played,
     Unplayed,
     InProgress,
 }
 
-impl Paging {
-    fn limits(self) -> Result<(i64, i64)> {
-        let limit = self.limit.unwrap_or(50);
-        let offset = self.offset.unwrap_or_default();
-        if !(1..=100).contains(&limit) || !(0..=500).contains(&offset) {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_page"));
+/// The first item of a page and how many it holds.
+fn limits(offset: Option<i64>, limit: Option<i64>) -> Result<(i64, i64)> {
+    let limit = limit.unwrap_or(50);
+    let offset = offset.unwrap_or_default();
+    if !(1..=100).contains(&limit) || !(0..=100_000).contains(&offset) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_page"));
+    }
+    Ok((offset, limit))
+}
+
+impl EpisodePaging {
+    fn wanted(self, usual: EpisodeOrder) -> Result<store::Wanted> {
+        let (offset, limit) = limits(self.offset, self.limit)?;
+        let words: Vec<_> = self
+            .q
+            .iter()
+            .flat_map(|q| q.split_whitespace())
+            .map(str::to_owned)
+            .collect();
+        if words.len() > 8 || words.iter().any(|word| word.len() > 120) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_input"));
         }
-        Ok((offset, limit))
+        Ok(store::Wanted {
+            offset,
+            limit,
+            filter: self.filter.unwrap_or_default(),
+            order: self.order.unwrap_or(usual),
+            words,
+        })
     }
 }
 
@@ -320,6 +407,9 @@ impl Paging {
 struct Page<T> {
     items: Vec<T>,
     next_offset: Option<i64>,
+    /// How many items all pages hold. Only episodes have it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     radio: Option<radio::RadioBrowse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -333,6 +423,18 @@ impl<T> Page<T> {
         Json(Self {
             items,
             next_offset,
+            total: None,
+            radio: None,
+            podcasts: None,
+        })
+    }
+
+    fn counted((items, total): (Vec<T>, i64), wanted: &store::Wanted) -> Json<Self> {
+        let next = wanted.offset + wanted.limit;
+        Json(Self {
+            items,
+            next_offset: (next < total).then_some(next),
+            total: Some(total),
             radio: None,
             podcasts: None,
         })
@@ -457,7 +559,7 @@ async fn stations(
     Query(page): Query<Paging>,
 ) -> Result<Json<Page<Station>>> {
     let browse = page.browse.unwrap_or(false);
-    let (offset, limit) = page.limits()?;
+    let (offset, limit) = limits(page.offset, page.limit)?;
     let mut result = Page::new(
         radio::station_page(&pool, session.user, offset, limit + 1).await?,
         offset,
@@ -523,12 +625,12 @@ async fn remove_station(
 async fn podcasts(
     session: Session,
     State(pool): State<PgPool>,
-    Query(page): Query<Paging>,
+    Query(page): Query<PodcastPaging>,
 ) -> Result<Json<Page<Podcast>>> {
     let browse = page.browse.unwrap_or(false);
-    let (offset, limit) = page.limits()?;
+    let (offset, limit) = limits(page.offset, page.limit)?;
     let mut result = Page::new(
-        store::podcast_page(&pool, session.user, offset, limit + 1).await?,
+        store::podcast_page(&pool, session.user, offset, limit + 1, page.category).await?,
         offset,
         limit,
     );
@@ -551,23 +653,15 @@ async fn add_podcast(
         }));
     }
     store::allow_new_podcast(&pool, session.user).await?;
-    let feed = match cache::read(&store::feed_key(url.as_str())).await {
-        Some(snapshot) if snapshot.recent => None,
-        _ => Some(match preview::copy(&url) {
-            Some(feed) => feed,
-            None => load_feed(session.user, url.clone()).await?,
-        }),
-    };
+    let key = feeds::key(&url);
+    if !feeds::recent(&pool, &key, std::time::Duration::from_secs(600)).await? {
+        let feed = load_feed(session.user, url.clone()).await?;
+        feeds::save(&pool, &key, url.as_str(), feed, false).await?;
+    }
+    // The age limit may close it.
+    store::podcast(&pool, session.user, &key).await?;
     Ok(Json(
-        store::save_podcast(
-            &pool,
-            session.user,
-            None,
-            url.as_str(),
-            input.subscribed,
-            feed,
-        )
-        .await?,
+        store::save_podcast(&pool, session.user, None, url.as_str(), input.subscribed).await?,
     ))
 }
 
@@ -596,18 +690,12 @@ async fn refresh(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
 ) -> Result<Json<Podcast>> {
-    let url = source_url(&store::refresh_url(&pool, session.user, id).await?)?;
-    let feed = load_feed(session.user, url.clone()).await?;
+    let state = store::refresh_state(&pool, session.user, id).await?;
+    let url = source_url(&state.feed_url)?;
+    let feed = load_feed(session.user, url).await?;
+    feeds::save(&pool, &state.feed_key, &state.feed_url, feed, false).await?;
     Ok(Json(
-        store::save_podcast(
-            &pool,
-            session.user,
-            Some(id),
-            url.as_str(),
-            None,
-            Some(feed),
-        )
-        .await?,
+        store::save_podcast(&pool, session.user, Some(id), &state.feed_url, None).await?,
     ))
 }
 
@@ -615,15 +703,27 @@ async fn episodes(
     session: Session,
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
-    Query(page): Query<Paging>,
+    Query(page): Query<EpisodePaging>,
 ) -> Result<Json<Page<Episode>>> {
-    let filter = page.filter.unwrap_or(EpisodeFilter::All);
-    let (offset, limit) = page.limits()?;
-    Ok(Page::new(
-        store::episode_page(&pool, session.user, id, offset, limit + 1, filter).await?,
-        offset,
-        limit,
-    ))
+    let wanted = page.wanted(EpisodeOrder::Newest)?;
+    let show = store::owned_feed(&pool, session.user, id).await?;
+    let page =
+        store::episode_page(&pool, session.user, &show.feed_key, &show.feed_url, &wanted).await?;
+    Ok(Page::counted(page, &wanted))
+}
+
+async fn all_episodes(
+    session: Session,
+    State(pool): State<PgPool>,
+    Query(page): Query<EpisodePaging>,
+) -> Result<Json<Page<store::Listed>>> {
+    let usual = match page.filter {
+        Some(EpisodeFilter::InProgress) => EpisodeOrder::Recent,
+        _ => EpisodeOrder::Newest,
+    };
+    let wanted = page.wanted(usual)?;
+    let page = store::listed(&pool, session.user, &wanted).await?;
+    Ok(Page::counted(page, &wanted))
 }
 
 async fn progress(
