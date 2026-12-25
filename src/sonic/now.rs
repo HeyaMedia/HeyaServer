@@ -25,11 +25,14 @@ struct Lacks {
     file_id: Uuid,
     stamp: String,
     library_id: Uuid,
+    loudness: bool,
     levels: bool,
-    /// A job ended without them: this file cannot be measured.
-    hopeless: bool,
     models: bool,
+    loudness_queued: bool,
     levels_queued: bool,
+    /// A job ended without them: this file cannot be measured.
+    loudness_hopeless: bool,
+    levels_hopeless: bool,
     models_queued: bool,
 }
 
@@ -63,17 +66,30 @@ pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> 
         .await?;
     let found: Vec<Lacks> = sqlx::query_as(
         "SELECT f.id AS file_id, f.content_stamp AS stamp, f.library_id,
-             p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL OR p.analyzed_ms IS NULL AS levels,
+             p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL AS loudness,
+             p.analyzed_ms IS NULL AS levels,
              p.model_version IS DISTINCT FROM $2 OR p.embedding IS NULL
                  OR p.clap_version IS DISTINCT FROM $3 AS models,
              EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $4
                  AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')
-                 AND j.args @> jsonb_build_object('target', jsonb_build_object('file_id', f.id))
+                 AND j.args @> jsonb_build_object('target',
+                     jsonb_build_object('scope', 'loudness', 'file_id', f.id))
+                 AND j.args#>>'{target,stamp}' = f.content_stamp) AS loudness_queued,
+             EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $4
+                 AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending')
+                 AND j.args @> jsonb_build_object('target',
+                     jsonb_build_object('scope', 'levels', 'file_id', f.id))
                  AND j.args#>>'{target,stamp}' = f.content_stamp) AS levels_queued,
              EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $4
                  AND j.state IN ('completed', 'discarded')
-                 AND j.args @> jsonb_build_object('target', jsonb_build_object('file_id', f.id))
-                 AND j.args#>>'{target,stamp}' = f.content_stamp) AS hopeless,
+                 AND j.args @> jsonb_build_object('target',
+                     jsonb_build_object('scope', 'loudness', 'file_id', f.id))
+                 AND j.args#>>'{target,stamp}' = f.content_stamp) AS loudness_hopeless,
+             EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $4
+                 AND j.state IN ('completed', 'discarded')
+                 AND j.args @> jsonb_build_object('target',
+                     jsonb_build_object('scope', 'levels', 'file_id', f.id))
+                 AND j.args#>>'{target,stamp}' = f.content_stamp) AS levels_hopeless,
              EXISTS (SELECT FROM river_job j WHERE j.kind = 'sonic_analysis' AND j.queue = $5
                  AND j.state IN ('available', 'scheduled', 'running', 'retryable', 'pending',
                      'discarded')
@@ -95,11 +111,12 @@ pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> 
     // A song that starts now moves to the front, in one statement.
     if !playing.is_empty() {
         sqlx::query(
-            "UPDATE river_job SET priority = CASE queue WHEN $2 THEN 1 ELSE 3 END
+            "UPDATE river_job SET priority =
+                 CASE WHEN args#>>'{target,scope}' = 'loudness' THEN 1 ELSE 3 END
              WHERE kind = 'sonic_analysis' AND queue IN ($2, $3)
                AND state IN ('available', 'scheduled', 'retryable', 'pending')
                AND args#>>'{target,file_id}' = ANY($1::uuid[]::text[])
-               AND priority > CASE queue WHEN $2 THEN 1 ELSE 3 END",
+               AND priority > CASE WHEN args#>>'{target,scope}' = 'loudness' THEN 1 ELSE 3 END",
         )
         .bind(&playing)
         .bind(LEVELS)
@@ -116,20 +133,28 @@ pub(crate) async fn want(pool: &PgPool, wanted: &[Wanted]) -> Result<Vec<Uuid>> 
         else {
             continue;
         };
-        let needs_levels = found.levels && !found.hopeless;
-        if needs_levels {
+        let needs_loudness = found.loudness && !found.loudness_hopeless;
+        let needs_levels = found.levels && !found.levels_hopeless;
+        if needs_loudness || needs_levels {
             waiting.push(found.file_id);
         }
-        let levels = match (wanted.playing, wanted.tagged) {
+        // Loudness of every song comes before the other steps of any song.
+        let loudness = match (wanted.playing, wanted.tagged) {
             (true, _) => 1,
             (false, false) => 2,
             (false, true) => 3,
         };
         let jobs = [
             (
+                needs_loudness && !found.loudness_queued,
+                LEVELS,
+                loudness,
+                Analyze::loudness(found.library_id, found.file_id, found.stamp.clone()),
+            ),
+            (
                 needs_levels && !found.levels_queued,
                 LEVELS,
-                levels,
+                if wanted.playing { 3 } else { 4 },
                 Analyze::levels(found.library_id, found.file_id, found.stamp.clone()),
             ),
             (

@@ -171,7 +171,14 @@ async fn songs_that_are_about_to_play_are_analyzed() {
     assert!(songs[0]["loudness"]["gain_db"].is_null());
     // Asked again, nothing is queued twice.
     ask(&viewer, &[first]).await;
-    assert_eq!(waiting(&db, "sonic_levels").await, 1);
+    let steps: Vec<String> = sqlx::query_scalar(
+        "SELECT (args#>>'{target,scope}') || ' ' || priority FROM river_job
+         WHERE queue='sonic_levels' ORDER BY priority",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(steps, ["loudness 2", "levels 4"]);
     assert_eq!(waiting(&db, "sonic_now").await, 1);
 
     let worker = service.start("worker").await;

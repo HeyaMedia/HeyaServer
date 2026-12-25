@@ -37,7 +37,12 @@ enum Target {
         file_id: Uuid,
         stamp: String,
     },
-    /// The part of the analysis that needs no model.
+    /// Loudness alone, which a song that starts needs.
+    Loudness {
+        file_id: Uuid,
+        stamp: String,
+    },
+    /// The audible part, tempo, key and the shape. No model.
     Levels {
         file_id: Uuid,
         stamp: String,
@@ -59,6 +64,14 @@ impl Analyze {
             id,
             version: VERSION.into(),
             target: Target::Now { file_id, stamp },
+        }
+    }
+
+    pub(super) fn loudness(id: Uuid, file_id: Uuid, stamp: String) -> Self {
+        Self {
+            id,
+            version: VERSION.into(),
+            target: Target::Loudness { file_id, stamp },
         }
     }
 
@@ -446,16 +459,28 @@ async fn store(
     Ok(())
 }
 
-/// Loudness first, because a song that is about to start needs it. Then the
-/// audible part, tempo, key and the shape, which one short decode gives.
+async fn loudness(pool: &PgPool, file_id: Uuid, stamp: &str) -> Result<WorkOutcome> {
+    let started = Instant::now();
+    super::basics::prepare(pool, file_id, stamp, super::basics::Task::Loudness).await?;
+    let done: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM sonic_analysis WHERE file_id=$1 AND analyzed_ms IS NOT NULL)",
+    )
+    .bind(file_id)
+    .fetch_one(pool)
+    .await?;
+    crate::http::notify_measured(pool, file_id, done).await?;
+    tracing::info!(%file_id, ms = started.elapsed().as_millis() as u64, "measured loudness");
+    Ok(WorkOutcome::Complete)
+}
+
+/// The audible part, tempo, key and the shape, which one short decode gives.
 async fn levels(
     pool: &PgPool,
     library_id: Uuid,
     file_id: Uuid,
     stamp: &str,
 ) -> Result<WorkOutcome> {
-    super::basics::prepare(pool, file_id, stamp, super::basics::Task::Loudness).await?;
-    crate::http::notify_measured(pool, file_id, false).await?;
+    let started = Instant::now();
     let source = {
         let mut conn = pool.acquire().await?;
         let known: bool = sqlx::query_scalar(
@@ -476,6 +501,7 @@ async fn levels(
             .await
             .context("source_unavailable")?;
         let found = super::levels(&file).await?;
+        tracing::info!(%file_id, ms = started.elapsed().as_millis() as u64, "measured levels");
         let data: Levels = serde_json::from_value(found)?;
         let mut tx = pool.begin().await?;
         let current: Option<String> =
@@ -528,7 +554,10 @@ async fn now(pool: &PgPool, library_id: Uuid, file_id: Uuid, stamp: &str) -> Res
         tx.commit().await?;
         return Ok(WorkOutcome::Complete);
     }
-    process(pool, library_id, file_id, stamp).await
+    let started = Instant::now();
+    let outcome = process(pool, library_id, file_id, stamp).await;
+    tracing::info!(%file_id, ms = started.elapsed().as_millis() as u64, "ran the models");
+    outcome
 }
 
 #[derive(Deserialize)]
@@ -546,7 +575,10 @@ struct Levels {
 /// For the jobs of a song that somebody plays. An unmounted local folder gives
 /// "not found", which would spend the attempts of every song asked for.
 async fn folder_is_away(pool: &PgPool, target: &Target) -> bool {
-    let (Target::Now { file_id, .. } | Target::Levels { file_id, .. }) = target else {
+    let (Target::Now { file_id, .. }
+    | Target::Loudness { file_id, .. }
+    | Target::Levels { file_id, .. }) = target
+    else {
         return false;
     };
     let folder: sqlx::Result<Option<String>> = sqlx::query_scalar(
@@ -721,6 +753,7 @@ impl Worker<Analyze> for Analyzer {
                     process(&self.0, job.args.id, *file_id, stamp).await
                 }
                 Target::Now { file_id, stamp } => now(&self.0, job.args.id, *file_id, stamp).await,
+                Target::Loudness { file_id, stamp } => loudness(&self.0, *file_id, stamp).await,
                 Target::Levels { file_id, stamp } => {
                     levels(&self.0, job.args.id, *file_id, stamp).await
                 }
@@ -730,8 +763,20 @@ impl Worker<Analyze> for Analyzer {
                     .context("model_setup_failed"),
             }
         };
+        // A server that stops must not end the job of a song somebody waits
+        // for. A cancel by an administrator still ends it.
+        let waited_for = matches!(
+            job.args.target,
+            Target::Now { .. } | Target::Loudness { .. } | Target::Levels { .. }
+        );
         let result = tokio::select! {
-            _ = ctx.cancellation_token().cancelled() => return Ok(WorkOutcome::Cancel),
+            _ = ctx.cancellation_token().cancelled() => {
+                return Ok(if waited_for {
+                    WorkOutcome::Snooze(Duration::from_secs(1))
+                } else {
+                    WorkOutcome::Cancel
+                });
+            }
             result = run => result,
         };
         match result {
