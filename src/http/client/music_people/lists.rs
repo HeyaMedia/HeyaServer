@@ -658,7 +658,9 @@ const PEOPLE_INPUT: [&str; 2] = [
     ),
     "ANALYZE c_credit_people",
 ];
-const WORKS_INPUT: [&str; 5] = [
+/// Both temp tables hold only what names a composer. A statement cannot guess
+/// how many rows such a step inside it returns, and nests the joins around it.
+const WORKS_INPUT: [&str; 7] = [
     "CREATE TEMP TABLE c_work ON COMMIT DROP AS
      SELECT entity_id AS track_id,album_id,library_id,mbid,title,folded,movement,number,
          0 AS priority,n AS ordinal
@@ -666,9 +668,12 @@ const WORKS_INPUT: [&str; 5] = [
      WHERE folded=ANY(ARRAY(SELECT folded FROM c_work_titles))
          OR mbid=ANY(ARRAY(SELECT mbid FROM c_work_ids))",
     "ANALYZE c_work",
+    // Who composed these works: their rows on them, and for a name without an
+    // ID there one row for each ID that it is known by elsewhere.
     concat!(
         "CREATE TEMP TABLE c_credit ON COMMIT DROP AS
-     SELECT entity_id,library_id,role,name,folded,coalesce(mbid,",
+     WITH own AS MATERIALIZED (
+         SELECT entity_id,library_id,role,name,folded,coalesce(mbid,",
         derived_id!(
             "c.library_id",
             "c.album_id",
@@ -677,12 +682,57 @@ const WORKS_INPUT: [&str; 5] = [
             "c.artist_id"
         ),
         ") AS mbid FROM music_person_credits c
-     WHERE folded=ANY(ARRAY(SELECT folded FROM music_person_credits
          WHERE role='composer' AND entity_id=ANY(ARRAY(
-             SELECT track_id FROM c_work UNION SELECT album_id FROM c_work))))"
+             SELECT track_id FROM c_work UNION SELECT album_id FROM c_work)))
+     SELECT * FROM own
+     UNION ALL
+     SELECT DISTINCT NULL::uuid,library_id,role,NULL::text,folded,coalesce(mbid,",
+        derived_id!(
+            "c.library_id",
+            "c.album_id",
+            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
+            "c.folded",
+            "c.artist_id"
+        ),
+        ") AS mbid FROM music_person_credits c
+     WHERE folded=ANY(ARRAY(SELECT folded FROM own WHERE mbid IS NULL))"
     ),
     "CREATE INDEX ON c_credit(entity_id)",
     "ANALYZE c_credit",
+    // How these composers are spelled: the most used name on any work, under
+    // any spelling of their ID, not only on the works that are counted here.
+    concat!(
+        "CREATE TEMP TABLE c_their_credit ON COMMIT DROP AS
+     WITH own AS MATERIALIZED (
+         SELECT entity_id,library_id,role,name,folded,coalesce(mbid,",
+        derived_id!(
+            "c.library_id",
+            "c.album_id",
+            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
+            "c.folded",
+            "c.artist_id"
+        ),
+        ") AS mbid FROM music_person_credits c
+         WHERE role='composer' AND folded=ANY(ARRAY(
+                 SELECT folded FROM c_credit WHERE role='composer' AND entity_id IS NOT NULL
+                 UNION SELECT folded FROM music_person_credits
+                     WHERE mbid=ANY(ARRAY(SELECT mbid FROM c_credit WHERE mbid IS NOT NULL))))
+             AND (EXISTS (SELECT FROM music_work_credits w WHERE w.entity_id=c.entity_id)
+                 OR EXISTS (SELECT FROM music_work_credits w WHERE w.album_id=c.entity_id)))
+     SELECT * FROM own
+     UNION ALL
+     SELECT DISTINCT NULL::uuid,library_id,'',NULL::text,folded,coalesce(mbid,",
+        derived_id!(
+            "c.library_id",
+            "c.album_id",
+            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
+            "c.folded",
+            "c.artist_id"
+        ),
+        ") AS mbid FROM music_person_credits c
+     WHERE folded=ANY(ARRAY(SELECT folded FROM own WHERE mbid IS NULL))"
+    ),
+    "ANALYZE c_their_credit",
 ];
 
 /// Compute the people of the keys in `c_keys`.
@@ -712,22 +762,8 @@ async fn count_works(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
         credit AS NOT MATERIALIZED (SELECT * FROM c_credit),
         ",
         works_from!(),
-        // The name of a composer is the one most of all their works use, not
-        // only of the works that are counted here.
         ",
-        theirs AS MATERIALIZED (
-            SELECT entity_id,library_id,role,name,folded,coalesce(mbid,",
-        derived_id!(
-            "c.library_id",
-            "c.album_id",
-            "(SELECT parent_id FROM entities WHERE id=c.album_id)",
-            "c.folded",
-            "c.artist_id"
-        ),
-        ") AS mbid FROM music_person_credits c
-            WHERE folded=ANY(ARRAY(SELECT folded FROM composer UNION
-                SELECT folded FROM music_person_credits WHERE mbid=ANY(ARRAY(
-                    SELECT substr(key,6)::uuid FROM composed WHERE key LIKE 'mbid:%'))))),
+        theirs AS NOT MATERIALIZED (SELECT * FROM c_their_credit),
         their_alias AS (
             SELECT library_id,folded,min(mbid::text)::uuid AS mbid FROM theirs
             WHERE mbid IS NOT NULL GROUP BY library_id,folded HAVING count(DISTINCT mbid)=1),
