@@ -1328,74 +1328,95 @@ pub(super) async fn decorate_selection(
         return Ok(());
     }
     let pictures = matches!(wanted, Facts::Pictures);
-    if !pictures {
-        super::progress::decorate(pool, user, items).await?;
-        super::reading::decorate(pool, user, items, selection).await?;
-    }
     let ids: Vec<_> = items.iter().map(|i| i.id).collect();
-    let mut index: HashMap<_, _> = items.iter_mut().map(|i| (i.id, i)).collect();
-    let parents: Vec<_> = index
-        .values_mut()
-        .filter(|row| matches!(row.kind.as_str(), "artist" | "album"))
-        .map(|row| {
-            row.play_count = Some(0);
-            row.id
-        })
-        .collect();
-    if !parents.is_empty() {
-        let rows = sqlx::query_as::<_, (Uuid, i64, Option<chrono::DateTime<chrono::Utc>>)>(
-            include_str!("music_counts_asked.sql"),
-        )
+    let of = |wanted: &[&str]| -> Vec<Uuid> {
+        items
+            .iter()
+            .filter(|i| wanted.contains(&i.kind.as_str()))
+            .map(|i| i.id)
+            .collect()
+    };
+    let parents = of(&["artist", "album"]);
+    let episodes = if pictures {
+        Vec::new()
+    } else {
+        of(&["episode"])
+    };
+    let tracks = of(&["track"]);
+    // What needs only the IDs is read beside the reads that fill in the items
+    // one after another.
+    let filled = async {
+        if !pictures {
+            super::progress::decorate(pool, user, items).await?;
+            super::reading::decorate(pool, user, items, selection).await?;
+        }
+        let mut index: HashMap<_, _> = items.iter_mut().map(|i| (i.id, i)).collect();
+        if !pictures {
+            catalog_fields(pool, &mut index).await?;
+        }
+        let downloaded = catalog_details(pool, &mut index).await?;
+        book_credits(pool, &mut index).await?;
+        music_creators(pool, &mut index).await?;
+        Ok::<_, sqlx::Error>((index, downloaded))
+    };
+    let counts = async {
+        if parents.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, (Uuid, i64, Option<chrono::DateTime<chrono::Utc>>)>(include_str!(
+            "music_counts_asked.sql"
+        ))
         .bind(user)
         .bind(&parents)
         .fetch_all(pool)
-        .await?;
-        for (id, count, last) in rows {
-            if let Some(row) = index.get_mut(&id) {
-                row.play_count = Some(count);
-                row.last_played_at = last;
-            }
+        .await
+    };
+    let numbers = async {
+        if episodes.is_empty() {
+            return Ok(Vec::new());
         }
-    }
-    let episodes: Vec<_> = index
-        .values()
-        .filter(|i| i.kind == "episode")
-        .map(|i| i.id)
-        .collect();
-    if !pictures && !episodes.is_empty() {
-        let numbers: Vec<(Uuid, i32)> = sqlx::query_as(
+        sqlx::query_as::<_, (Uuid, i32)>(
             "SELECT id,absolute_number FROM tv_episodes
              WHERE id=ANY($1) AND absolute_number IS NOT NULL",
         )
         .bind(&episodes)
         .fetch_all(pool)
-        .await?;
-        for (id, number) in numbers {
-            if let Some(row) = index.get_mut(&id) {
-                row.absolute_number = Some(number);
-            }
+        .await
+    };
+    let lyrics = async {
+        if tracks.is_empty() {
+            return Ok(Vec::new());
+        }
+        super::lyrics::available(pool, &tracks).await
+    };
+    let pictured = async {
+        let sources = display_sources(pool, &ids).await?;
+        let (art, identities) = local_artwork(pool, &sources).await?;
+        Ok::<_, sqlx::Error>((sources, art, identities))
+    };
+    let ((mut index, downloaded), counts, numbers, lyrics, (sources, art, identities)) =
+        tokio::try_join!(filled, counts, numbers, lyrics, pictured)?;
+    for row in index.values_mut() {
+        if matches!(row.kind.as_str(), "artist" | "album") {
+            row.play_count = Some(0);
         }
     }
-    if !pictures {
-        catalog_fields(pool, &mut index).await?;
-    }
-    let downloaded = catalog_details(pool, &mut index).await?;
-    book_credits(pool, &mut index).await?;
-    music_creators(pool, &mut index).await?;
-    let tracks: Vec<_> = index
-        .values()
-        .filter(|i| i.kind == "track")
-        .map(|i| i.id)
-        .collect();
-    if !tracks.is_empty() {
-        for id in super::lyrics::available(pool, &tracks).await? {
-            if let Some(track) = index.get_mut(&id) {
-                track.display.has_lyrics = true;
-            }
+    for (id, count, last) in counts {
+        if let Some(row) = index.get_mut(&id) {
+            row.play_count = Some(count);
+            row.last_played_at = last;
         }
     }
-    let sources = display_sources(pool, &ids).await?;
-    let (art, identities) = local_artwork(pool, &sources).await?;
+    for (id, number) in numbers {
+        if let Some(row) = index.get_mut(&id) {
+            row.absolute_number = Some(number);
+        }
+    }
+    for id in lyrics {
+        if let Some(track) = index.get_mut(&id) {
+            track.display.has_lyrics = true;
+        }
+    }
     let (mut whole, mut cards) = (BTreeSet::new(), BTreeSet::new());
     for src in &sources {
         let Some(item) = index.get(&src.item_id) else {
