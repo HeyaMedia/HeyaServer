@@ -136,19 +136,19 @@ pub(super) async fn more_in_genre(
     .fetch_all(pool)
     .await?;
     for genre in genres.drain(..) {
-        // The genre test lets the lookup index serve both branches.
+        // The albums in the day's order, asked one by one until the shelf is
+        // full. A favorite genre is on many, so few are asked.
         let ids: Vec<Uuid> = sqlx::query_scalar(
-            "WITH tagged AS (
-                SELECT entity_id FROM entities_details
-                WHERE key='genre' AND key IN ('genre','tmdb','imdb') AND value=$1
-                    AND octet_length(value)<=2500
-             ), albums AS (
-                SELECT a.id FROM tagged JOIN entities a ON a.id=tagged.entity_id
+            "SELECT x.id FROM (
+                SELECT a.id,a.parent_id FROM entities a
                 WHERE a.kind='album' AND a.available AND a.library_id=ANY($2)
-                UNION
-                SELECT a.id FROM tagged JOIN entities a ON a.parent_id=tagged.entity_id
-                WHERE a.kind='album' AND a.available AND a.library_id=ANY($2)
-             ) SELECT id FROM albums ORDER BY hashtextextended(id::text,$3) LIMIT $4",
+                ORDER BY hashtextextended(a.id::text,$3) OFFSET 0
+             ) x CROSS JOIN LATERAL (
+                SELECT FROM entities_details d
+                WHERE d.entity_id IN (x.id,x.parent_id) AND d.key='genre'
+                    AND octet_length(d.value)<=2500 AND d.value=$1
+                LIMIT 1
+             ) tagged LIMIT $4",
         )
         .bind(&genre)
         .bind(libs)

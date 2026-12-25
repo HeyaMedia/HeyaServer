@@ -1340,16 +1340,13 @@ pub(super) async fn decorate_selection(
         })
         .collect();
     if !parents.is_empty() {
-        let rows =
-            sqlx::query_as::<_, (Uuid, i64, Option<chrono::DateTime<chrono::Utc>>)>(concat!(
-                "WITH viewer AS (SELECT $1::uuid AS account_id), counts AS (",
-                include_str!("music_counts.sql"),
-                ") SELECT id,plays,last_played_at FROM counts WHERE id=ANY($2)",
-            ))
-            .bind(user)
-            .bind(&parents)
-            .fetch_all(pool)
-            .await?;
+        let rows = sqlx::query_as::<_, (Uuid, i64, Option<chrono::DateTime<chrono::Utc>>)>(
+            include_str!("music_counts_asked.sql"),
+        )
+        .bind(user)
+        .bind(&parents)
+        .fetch_all(pool)
+        .await?;
         for (id, count, last) in rows {
             if let Some(row) = index.get_mut(&id) {
                 row.play_count = Some(count);
