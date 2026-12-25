@@ -542,22 +542,34 @@ fn version(bound: Uuid, songs: &[(Uuid, Option<i64>)]) -> String {
 /// day all are read, for what no change time showed.
 async fn enqueue(pool: &PgPool) -> sqlx::Result<()> {
     let round = rounds::since(pool, "album_editions").await?;
-    sqlx::query(
+    // Albums never compared. A match writes the album, so a round reads those
+    // changed since the one before; once a day all are read.
+    let from = match round.since {
+        Some(_) => {
+            "libraries l JOIN entities e ON e.library_id=l.id AND e.changed_at>=$3
+             JOIN entity_metadata m ON m.entity_id=e.id
+             WHERE l.removed_at IS NULL AND l.kind='music' AND"
+        }
+        None => "entity_metadata m JOIN entities e ON e.id=m.entity_id WHERE",
+    };
+    let sql = format!(
         "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
-         SELECT $1,e.id,'',now()+make_interval(secs=>$2),$2 FROM entity_metadata m
-         JOIN entities e ON e.id=m.entity_id
-         WHERE e.kind='album' AND e.available AND m.match_state='ready'
+         SELECT $1,e.id,'',now()+make_interval(secs=>$2),$2 FROM {from}
+             e.kind='album' AND e.available AND m.match_state='ready'
              AND m.provider_entity_key IS NOT NULL AND m.review_choice_key IS NULL
              AND m.dismissed_fingerprint IS NULL
              AND NOT EXISTS (SELECT FROM album_editions a WHERE a.album_id=e.id)
              AND NOT EXISTS (SELECT FROM background_checks c
                  WHERE c.job=$1 AND c.entity_id=e.id)
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(JOB)
-    .bind(SETTLING.as_secs() as i64)
-    .execute(pool)
-    .await?;
+         ON CONFLICT DO NOTHING"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(JOB)
+        .bind(SETTLING.as_secs() as i64);
+    if let Some(since) = round.since {
+        query = query.bind(since);
+    }
+    query.execute(pool).await?;
     let albums: Vec<Uuid> = match round.since {
         Some(since) => {
             sqlx::query_scalar(
