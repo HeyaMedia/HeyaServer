@@ -108,7 +108,7 @@ async fn seed(db: &PgPool) -> BTreeMap<String, String> {
           FROM entities i CROSS JOIN accounts a WHERE a.username='first'
           AND (i.library_id=(SELECT id FROM libraries WHERE name='Library') OR i.entity_key='e1')
         ) INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,updated_at,last_played_at,shelf_changed_at)
-          SELECT account_id,entity_id,3000,'ms',entity_key='e1',played,played,played FROM histories;
+          SELECT account_id,entity_id,40000,'ms',entity_key='e1',played,played,played FROM histories;
     "#).execute(db).await.unwrap();
     sqlx::query_as::<_, (String, String)>("SELECT entity_key,id::text FROM entities")
         .fetch_all(db)

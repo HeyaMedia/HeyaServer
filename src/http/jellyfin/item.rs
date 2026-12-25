@@ -320,7 +320,13 @@ pub(super) async fn read(
     let server = server::id()?;
     let codes = address::Pictures::of(caller.session)?;
     let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
+    for mut row in rows {
+        // A place too early to resume is shown as none.
+        if matches!(row.kind.as_str(), "movie" | "episode")
+            && row.position < client::resume_floor_ms(row.duration_ms)
+        {
+            row.position = 0;
+        }
         let Some(kind) = kind(&row.kind) else {
             continue;
         };

@@ -12,6 +12,8 @@ season_scope AS (
 ), members AS (
     SELECT s.root, e.id, s.number AS season, te.episode_number AS number, e.duration_ms AS duration,
            coalesce(p.finished,false) AS done, coalesce(p.position,0) AS ms,
+           -- A place to resume: see `resume_floor` in client.rs.
+           coalesce(p.position,0)>=least(30000,coalesce(nullif(e.duration_ms,0)/20,30000)) AS placed,
            p.updated_at, p.continue_hidden
     FROM season_scope s
     JOIN entities e ON e.parent_id=s.id AND e.library_id=s.library_id AND e.kind='episode' AND e.available
@@ -34,11 +36,11 @@ season_scope AS (
            avg(CASE WHEN done THEN 1.0::float8 WHEN duration>0 THEN least(1.0,ms::float8/duration)
                ELSE 0.0 END) AS fraction,
            max(updated_at) FILTER (WHERE done OR ms>0) AS viewed,
-           max(updated_at) FILTER (WHERE done OR ms>=1000) AS shelf_time,
+           max(updated_at) FILTER (WHERE done OR placed) AS shelf_time,
            (array_agg(continue_hidden ORDER BY updated_at DESC,id)
-               FILTER (WHERE done OR ms>=1000))[1] AS hidden,
+               FILTER (WHERE done OR placed))[1] AS hidden,
            (array_agg(id ORDER BY done,
-               CASE WHEN NOT done AND ms>=1000 THEN updated_at END DESC NULLS LAST,
+               CASE WHEN NOT done AND placed THEN updated_at END DESC NULLS LAST,
                (NOT done AND has_finished AND id=after_latest) DESC NULLS LAST,
                season, number, id))[1] AS next_id
     FROM ranked_members GROUP BY root

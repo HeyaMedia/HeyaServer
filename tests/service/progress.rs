@@ -191,7 +191,15 @@ async fn watch_progress_across_devices() {
     assert_eq!(device.item("show").await["total_count"], 202);
     assert_eq!(device.item("specials").await["next"]["id"], ids["special"]);
     assert_eq!(device.item("1").await["season"], 1);
-    assert_eq!(viewer.update("201", 500).await["resume_position"], 0);
+    // Below 5 % of this short episode, which is less than 30 s, there is no
+    // place to resume. The stored place stays.
+    let early = viewer.update("201", 4_999).await;
+    assert_eq!(early["resume_position"], Value::Null);
+    assert_eq!(early["position"], 4_999);
+    assert_eq!(device.home().await, empty);
+    assert_eq!(viewer.update("201", 5_000).await["resume_position"], 5_000);
+    assert_eq!(device.home().await, (json!([ids["201"]]), 1));
+    viewer.update("201", 500).await;
     assert_eq!(device.home().await, empty);
     let played = viewer.update("201", 50_000).await;
     assert_eq!(played["progress_fraction"], 0.5);
@@ -357,5 +365,100 @@ async fn watch_progress_across_devices() {
         )
         .await;
     assert_eq!(device.home().await, empty);
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_place_in_the_first_seconds_is_not_resumed() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().to_str().unwrap();
+    service
+        .cli(&["library", "add", "films", "movies", path])
+        .await;
+    let books = tempfile::tempdir().unwrap();
+    service
+        .cli(&[
+            "library",
+            "add",
+            "heard",
+            "audiobooks",
+            books.path().to_str().unwrap(),
+        ])
+        .await;
+    let viewer = service.account("viewer", "films").await;
+    service.cli(&["user", "grant", "viewer", "heard"]).await;
+    sqlx::raw_sql(
+        "INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,duration_ms)
+          SELECT md5(t.key)::uuid,l.id,t.key,t.key,t.key,t.key,t.kind,t.ms
+          FROM (VALUES ('film','movie',7200000),('clip','movie',60000),('tale','audiobook',7200000))
+              t(key,kind,ms)
+          JOIN libraries l ON l.name=CASE t.kind WHEN 'movie' THEN 'films' ELSE 'heard' END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO library_files(id,library_path_id,path,class,size_bytes,modified_at,content_stamp,duration_ms,probed_at,library_id)
+          SELECT e.id,p.id,e.entity_key||'.mkv','primary',123,now(),e.entity_key,e.duration_ms,now(),e.library_id
+          FROM entities e JOIN library_paths p ON p.library_id=e.library_id;
+        INSERT INTO file_streams(file_id,kind,codec) SELECT id,'video','h264' FROM entities;
+        INSERT INTO entity_files(entity_id,file_id,part_number,library_id) SELECT id,id,1,library_id FROM entities;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let ids: Items =
+        sqlx::query_as::<_, (String, String)>("SELECT entity_key,id::text FROM entities")
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    let server = service.start("serve").await;
+    let viewer = Progress {
+        api: Api::login(&service, &server, &viewer).await,
+        ids: &ids,
+    };
+    let continuing = async || {
+        let mut home = viewer.api.get("/v1/browse?view=home").await;
+        home["shelves"]["continuing"].take()
+    };
+    for (position, resumed) in [(2_000, false), (29_000, false), (31_000, true)] {
+        let item = viewer.update("film", position).await;
+        assert_eq!(item["position"], position, "the stored place stays");
+        let expected = if resumed {
+            json!(position)
+        } else {
+            Value::Null
+        };
+        assert_eq!(item["resume_position"], expected, "{position}");
+        let expected = if resumed {
+            json!([ids["film"]])
+        } else {
+            json!([])
+        };
+        assert_eq!(continuing().await, expected, "{position}");
+    }
+    viewer.update("film", 0).await;
+    // A clip of one minute: its floor is 5 %, three seconds.
+    assert_eq!(
+        viewer.update("clip", 2_999).await["resume_position"],
+        Value::Null
+    );
+    assert_eq!(continuing().await, json!([]));
+    assert_eq!(viewer.update("clip", 3_000).await["resume_position"], 3_000);
+    assert_eq!(continuing().await, json!([ids["clip"]]));
+    viewer.update("clip", 0).await;
+    // Audiobooks are resumed from the first seconds.
+    assert_eq!(
+        viewer.update("tale", 10_000).await["resume_position"],
+        10_000
+    );
+    assert_eq!(continuing().await, json!([ids["tale"]]));
     server.stop().await;
 }

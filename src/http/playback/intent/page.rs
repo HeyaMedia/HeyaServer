@@ -2,6 +2,7 @@
 //! the tracks of one of them, and those that would play. Playback's own rules
 //! pick them, so the page and the player cannot differ.
 use super::*;
+use crate::http::client::resume_floor;
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(rename = "ItemTracksQuery")]
@@ -186,13 +187,15 @@ async fn answer(
 ) -> Result<ItemTracks> {
     // Not the whole item: its card costs more than all of this. Choosing the
     // versions refuses an item that this account cannot see.
-    let (version, resume): (bool, i64) = sqlx::query_as(
+    let (version, resume): (bool, i64) = sqlx::query_as(concat!(
         "SELECT p.preferred_file_id IS NOT NULL,
-                coalesce(p.position,0) FROM entities e
+                coalesce(CASE WHEN p.position>=",
+        resume_floor!("e.duration_ms"),
+        " THEN p.position END,0) FROM entities e
          LEFT JOIN entity_progress p ON p.account_id=$1 AND p.entity_id=e.id
              AND p.position_unit='ms' AND NOT p.finished
-         WHERE e.id=$2 AND e.kind IN ('movie','episode')",
-    )
+         WHERE e.id=$2 AND e.kind IN ('movie','episode')"
+    ))
     .bind(session.user)
     .bind(id)
     .fetch_optional(pool)

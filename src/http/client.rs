@@ -14,6 +14,24 @@ macro_rules! available_source {
     };
 }
 
+/// The place in a film or an episode, in milliseconds, below which there is
+/// nothing to resume: it starts from the beginning and does not stand in
+/// Continue watching for it. 30 s, or 5 % of a video where that is less. The
+/// stored place stays as it is. `episode_progress.sql` holds the same rule.
+macro_rules! resume_floor {
+    ($duration:literal) => {
+        concat!("least(30000,coalesce(nullif(", $duration, ",0)/20,30000))")
+    };
+}
+pub(in crate::http) use resume_floor;
+
+/// [`resume_floor`] for a row that has been read.
+pub(in crate::http) fn resume_floor_ms(duration: Option<i64>) -> i64 {
+    duration
+        .filter(|ms| *ms > 0)
+        .map_or(30_000, |ms| (ms / 20).min(30_000))
+}
+
 mod artwork;
 use artwork::extra_pictures;
 pub(crate) use artwork::sweep_uploads;
@@ -720,7 +738,7 @@ pub(in crate::http) struct Item {
 use crate::rights::age_open;
 
 macro_rules! visible {
-    ($filter:literal) => {concat!("SELECT i.id,i.library_id,i.parent_id,
+    ($($filter:tt)+) => {concat!("SELECT i.id,i.library_id,i.parent_id,
     CASE WHEN i.kind='series' THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END AS kind,
     i.display_title AS title,
     CASE WHEN i.kind='album' THEN parent.display_title WHEN i.kind='track' THEN artist.display_title END AS creator,
@@ -774,7 +792,7 @@ macro_rules! visible {
         AND ",available_source!("i.kind"),"
       ORDER BY s.part_number,(f.probed_at IS NOT NULL) DESC,f.id LIMIT 1
     ) source ON true
-    WHERE i.available ", crate::rights::age_open!("i", "$1"), $filter)};
+    WHERE i.available ", crate::rights::age_open!("i", "$1"), $($filter)+)};
 }
 
 /// The display records of songs, their albums and their artists, as
@@ -937,7 +955,9 @@ async fn items(
             THEN CASE WHEN tv.anime THEN 'anime' ELSE 'tv' END ELSE i.kind END=$5)
         AND (NOT $6 OR ((p.position>0 OR p.reading_progression>0) AND i.kind<>'track'
             AND NOT p.finished AND NOT p.continue_hidden
-            AND (i.kind NOT IN ('movie','episode') OR p.position>=1000)))
+            AND (i.kind NOT IN ('movie','episode') OR p.position>=",
+            resume_floor!("coalesce(source.duration_ms,i.duration_ms)"),
+            ")))
         ORDER BY CASE WHEN $6 THEN p.updated_at END DESC NULLS LAST,
             CASE WHEN $3 IS NOT NULL AND i.kind='album' THEN i.year END DESC NULLS LAST,
             CASE WHEN $3 IS NOT NULL THEN tr.disc_number END,

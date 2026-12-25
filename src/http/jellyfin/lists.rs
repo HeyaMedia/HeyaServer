@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
+use crate::http::client::resume_floor;
+
 use super::{
     address,
     answer::{Answer, Refusal, id},
@@ -411,8 +413,11 @@ impl Filter {
         if self.resumable {
             sql.push(
                 " AND EXISTS (SELECT FROM entity_progress w WHERE w.entity_id=e.id
-                    AND w.account_id=viewer.id AND NOT w.finished AND w.position>0) AND e.kind<>'track'",
+                    AND w.account_id=viewer.id AND NOT w.finished
+                    AND w.position>=CASE WHEN e.kind IN ('movie','episode') THEN ",
             );
+            sql.push(resume_floor!("e.duration_ms"));
+            sql.push(" ELSE 1 END) AND e.kind<>'track'");
         }
         // Apps see the network of a show as its studio.
         for (keys, digest, values) in [
@@ -1090,7 +1095,9 @@ pub(super) async fn resume(
     let found: Vec<(Uuid, i64)> = sqlx::query_as(concat!(
         "SELECT e.id,count(*) OVER () FROM entity_progress w JOIN entities e ON e.id=w.entity_id
          WHERE w.account_id=$1 AND NOT w.continue_hidden AND NOT w.finished
-           AND w.last_played_at IS NOT NULL AND w.position_unit='ms' AND w.position>=1000
+           AND w.last_played_at IS NOT NULL AND w.position_unit='ms' AND w.position>=",
+        resume_floor!("e.duration_ms"),
+        "
            AND e.available AND e.kind IN ('movie','episode') AND e.library_id=ANY($2)",
         age_open!("e", "$1"),
         " ORDER BY w.last_played_at DESC,e.id OFFSET $3 LIMIT $4"

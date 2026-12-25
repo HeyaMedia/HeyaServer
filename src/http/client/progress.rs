@@ -66,14 +66,14 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
             row.resume_position = if unknown && !done {
                 None
             } else {
-                Some(
-                    if done || (matches!(row.kind.as_str(), "movie" | "episode") && position < 1000)
-                    {
-                        0
-                    } else {
-                        position
-                    },
-                )
+                let short = matches!(row.kind.as_str(), "movie" | "episode")
+                    && position > 0
+                    && position < resume_floor_ms(row.duration_ms);
+                if done {
+                    Some(0)
+                } else {
+                    (!short).then_some(position)
+                }
             };
             row.progress_fraction = if done {
                 Some(1.0)
@@ -110,7 +110,7 @@ pub(super) async fn decorate(pool: &PgPool, user: Uuid, items: &mut [Item]) -> s
         available_source!("i.kind"),
         ") AS playable,
             m.duration AS duration_ms,
-            CASE WHEN NOT m.done AND m.ms>=1000 THEN m.ms ELSE 0 END AS position
+            CASE WHEN NOT m.done AND m.ms>=",resume_floor!("m.duration")," THEN m.ms ELSE 0 END AS position
         FROM episode_summary g JOIN entities i ON i.id=g.next_id
         JOIN members m ON m.root=g.root AND m.id=g.next_id"
     );
@@ -168,7 +168,7 @@ pub(super) async fn continuing(
             AND (finished OR position>0 OR reading_progression>0)
         ), activity AS (
           SELECT i.id,i.kind,i.parent_id,i.library_id,p.updated_at,
-            p.finished,p.continue_hidden,p.position,p.reading_progression>0 AS reading_active
+            p.finished,p.continue_hidden,p.position,p.reading_progression>0 AS reading_active,i.duration_ms
           FROM mine p JOIN entities i ON i.id=p.entity_id JOIN library_access a USING(library_id)
           JOIN libraries l ON l.id=i.library_id AND l.removed_at IS NULL
           WHERE a.account_id=$1 AND i.library_id=ANY($2) AND i.available
@@ -181,7 +181,8 @@ pub(super) async fn continuing(
         ), ",include_str!("episode_progress.sql"),", shelf AS (
           SELECT id,kind,updated_at FROM activity WHERE kind<>'episode' AND NOT finished AND NOT continue_hidden
             AND updated_at IS NOT NULL
-            AND (position>=CASE WHEN kind='movie' THEN 1000 ELSE 1 END OR reading_active)
+            AND (position>=CASE WHEN kind='movie' THEN ",resume_floor!("duration_ms")," ELSE 1 END
+              OR reading_active)
           UNION ALL SELECT next_id,'tv',shelf_time FROM episode_summary
             WHERE watched<total AND shelf_time IS NOT NULL AND NOT hidden
         ), results AS (SELECT id,updated_at,row_number() OVER (ORDER BY updated_at DESC,id) AS n FROM shelf)

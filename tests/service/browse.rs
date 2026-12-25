@@ -248,11 +248,13 @@ async fn music(
     assert_eq!(rows(&songs["search"]["sections"]).len(), 1);
     let section = &songs["search"]["sections"][0];
     assert_eq!(section["id"], "songs");
-    assert_eq!(section["total"], count);
+    // Every song starts with the word, so a first page stops counting at 500.
+    assert_eq!(section["total"], 500);
+    assert_eq!(section["total_capped"], true);
     assert_eq!(rows(&songs["shelves"][text(&section["shelf"])]).len(), 12);
     assert_eq!(rows(&songs["items"]).len(), 14);
     let batch = page(api, &more(&section["more"])).await;
-    assert_eq!(batch["total"], count);
+    assert_eq!(batch["total"], 500);
     assert_eq!(batch["next_offset"], 60);
     assert_eq!(
         &rows(&batch["shelves"]["results"])[..12],
@@ -408,7 +410,7 @@ async fn credits_and_progress(
     };
     progress(250).await;
     assert!(rows(&page(api, "").await["shelves"]["continuing"]).is_empty());
-    progress(1500).await;
+    progress(31_500).await;
     let state = page(api, "").await;
     assert_eq!(state["shelves"]["continuing"], json!([film]));
     let section = &state["home"]["sections"][0];
@@ -440,7 +442,7 @@ async fn credits_and_progress(
     );
     let hidden = api.get(&item).await;
     assert_eq!(hidden["item"]["continue_hidden"], true);
-    assert_eq!(hidden["item"]["position"], 1500);
+    assert_eq!(hidden["item"]["position"], 31_500);
     assert_eq!(hidden["item"]["finished"], false);
     assert_eq!(
         hidden["item"]["progress_at"],
@@ -449,7 +451,7 @@ async fn credits_and_progress(
     hide(false).await;
     assert_eq!(page(api, "").await["shelves"]["continuing"], json!([film]));
     hide(true).await;
-    progress(2000).await;
+    progress(32_000).await;
     assert_eq!(page(api, "").await["shelves"]["continuing"], json!([film]));
     patch(
         api,
