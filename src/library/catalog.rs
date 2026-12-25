@@ -54,15 +54,6 @@ struct Previous {
     number: Option<i32>,
 }
 
-async fn lock_library(conn: &mut PgConnection, library_id: Uuid) -> Result<Kind> {
-    Ok(sqlx::query_scalar(
-        "SELECT kind FROM libraries WHERE id=$1 AND removed_at IS NULL FOR NO KEY UPDATE",
-    )
-    .bind(library_id)
-    .fetch_one(conn)
-    .await?)
-}
-
 async fn metadata_enabled(conn: &mut PgConnection, library_id: Uuid) -> Result<bool> {
     let value: Option<String> = sqlx::query_scalar(
         "SELECT value FROM libraries_config
@@ -90,7 +81,7 @@ pub(super) async fn apply_entries(
         return Ok(());
     }
     let mut tx = conn.begin().await?;
-    let kind = lock_library(&mut tx, library_id).await?;
+    let kind = super::lock_live(&mut tx, library_id).await?;
     let enrich = if metadata_enabled(&mut tx, library_id).await? {
         Enrich::On
     } else {
@@ -129,7 +120,7 @@ pub(super) async fn split_artist(
     entries: &[(Uuid, Option<Entry>)],
 ) -> Result<()> {
     let mut tx = conn.begin().await?;
-    let kind = lock_library(&mut tx, library_id).await?;
+    let kind = super::lock_live(&mut tx, library_id).await?;
     let enrich = if metadata_enabled(&mut tx, library_id).await? {
         Enrich::New
     } else {
@@ -153,7 +144,7 @@ pub(super) async fn republish(
     entries: &[(Uuid, Option<Entry>)],
 ) -> Result<()> {
     let mut tx = conn.begin().await?;
-    let kind = lock_library(&mut tx, library_id).await?;
+    let kind = super::lock_live(&mut tx, library_id).await?;
     let enrich = if metadata_enabled(&mut tx, library_id).await? {
         Enrich::New
     } else {
@@ -604,7 +595,7 @@ pub(super) async fn reconcile_availability(
         return Ok(());
     }
     let mut tx = conn.begin().await?;
-    lock_library(&mut tx, library_id).await?;
+    super::lock_live(&mut tx, library_id).await?;
     let before = visible(&mut tx, library_id, items).await?;
     project::refresh(&mut tx, library_id, items).await?;
     let after = visible(&mut tx, library_id, items).await?;

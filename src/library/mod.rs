@@ -16,7 +16,7 @@ mod scan;
 mod standstill;
 pub(crate) use scan::{
     Confirmation, Held, Refused, Unread, confirm as confirm_held, held as held_files,
-    unread as unread_paths,
+    sweep_reports, unread as unread_paths,
 };
 pub(crate) mod short_songs;
 pub(crate) use catalog::{
@@ -93,14 +93,16 @@ pub(crate) struct Library {
     pub(crate) kind: Kind,
 }
 
-pub(crate) async fn lock_live(conn: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<()> {
+/// Lock a library that is not removed, for a write of it, and say its kind.
+pub(crate) async fn lock_live(conn: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<Kind> {
     // Writers of the library exclude each other and those who read it FOR
     // SHARE, but not rows that refer to it. Only removal needs more.
-    sqlx::query("SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR NO KEY UPDATE")
-        .bind(id)
-        .fetch_one(conn)
-        .await?;
-    Ok(())
+    sqlx::query_scalar(
+        "SELECT kind FROM libraries WHERE id=$1 AND removed_at IS NULL FOR NO KEY UPDATE",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await
 }
 
 pub(crate) async fn audit(
@@ -905,7 +907,7 @@ pub async fn request(
 }
 
 impl Scan {
-    /// The scan an administrator asks for through the API.
+    /// A scan with nothing but what may be asked through the API.
     pub(crate) fn asked(id: Uuid, reprobe: bool, verify: bool) -> Self {
         Self {
             id,
@@ -963,17 +965,7 @@ pub async fn scheduled(pool: &PgPool, requested: bool) -> Result<i64> {
     .await?;
     let jobs = Client::builder(pool.clone()).build()?;
     for &id in &ids {
-        let job = enqueue(
-            &jobs,
-            Scan {
-                id,
-                reprobe: false,
-                verify: false,
-                allow_empty: false,
-                probe_limit: None,
-            },
-        )
-        .await?;
+        let job = enqueue(&jobs, Scan::asked(id, false, false)).await?;
         if requested {
             crate::scheduler::window::request(pool, job).await?;
         }
@@ -1054,13 +1046,7 @@ impl Worker<Scan> for Scanner {
 /// Rebuild the catalog from the current configured paths and file observations.
 pub async fn reindex(pool: &PgPool, name: &str) -> Result<()> {
     let library = get(pool, name).await?;
-    let job = Scan {
-        id: library.id,
-        reprobe: true,
-        verify: false,
-        allow_empty: false,
-        probe_limit: None,
-    };
+    let job = Scan::asked(library.id, true, false);
     scan::run(pool, &job, None, None).await?;
     Ok(())
 }

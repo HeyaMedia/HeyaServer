@@ -24,7 +24,9 @@ use super::{
 };
 
 mod folders;
-pub(crate) use folders::{Confirmation, Held, Refused, Unread, confirm, held, unread};
+pub(crate) use folders::{
+    Confirmation, Held, Refused, Unread, confirm, held, sweep_reports, unread,
+};
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "ScanReport")]
@@ -576,7 +578,7 @@ impl Progressive<'_> {
             None
         };
         let mut tx = conn.begin().await?;
-        lock_library(&mut tx, library.id).await?;
+        super::lock_live(&mut tx, library.id).await?;
         write_changes(&mut tx, library.id, self.path_id, changes).await?;
         write_companions(&mut tx, library, self.path_id, changes, companions).await?;
         add_counts(&mut tx, self.run_id, changes.len(), 0, 0).await?;
@@ -687,12 +689,10 @@ async fn scan_path(
         index.insert(&file.path, &file.stamp, file.class, file.asset);
     }
     let seen: HashSet<_> = snapshot.files.iter().map(|file| &file.path).collect();
-    let mut old_assets = companions::Index::default();
     let mut old: Vec<_> = prior.values().filter(|row| row.current()).collect();
     old.sort_unstable_by_key(|row| &row.path);
     for row in old {
         if let Some((class, asset)) = inventory::classify(library.kind, Path::new(&row.path)) {
-            old_assets.insert(&row.path, &row.stamp, class, asset);
             // A second spelling is not observed. Its saved row stays in use.
             if inventory::under_skipped(&row.path, &snapshot.skipped)
                 || inventory::under_skipped(&row.path, &snapshot.unstable)
@@ -757,7 +757,7 @@ async fn scan_path(
         confirm_local(volume, identity).await?;
     }
     let mut tx = conn.begin().await?;
-    lock_library(&mut tx, library.id).await?;
+    super::lock_live(&mut tx, library.id).await?;
     apply(&mut tx, pool, library, root.id, &plan, run.local).await?;
     // Missing files are decided on after the commit, like on network storage.
     // A file that stays missing keeps the time at which it was first found so.
@@ -818,16 +818,6 @@ fn collided(error: &anyhow::Error) -> bool {
         .and_then(|error| error.as_database_error())
         .and_then(|error| error.code())
         .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01"))
-}
-
-pub(super) async fn lock_library(conn: &mut PgConnection, id: Uuid) -> Result<()> {
-    let _: Uuid = sqlx::query_scalar(
-        "SELECT id FROM libraries WHERE id=$1 AND removed_at IS NULL FOR NO KEY UPDATE",
-    )
-    .bind(id)
-    .fetch_one(conn)
-    .await?;
-    Ok(())
 }
 
 fn revision(

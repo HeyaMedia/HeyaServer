@@ -989,50 +989,6 @@ impl BranchDigest {
     }
 }
 
-#[cfg(test)]
-#[derive(Serialize, Deserialize)]
-struct StagedFile {
-    path: String,
-    size_bytes: i64,
-    modified_ns: i64,
-    stamp: String,
-    object_key: Option<String>,
-}
-
-#[cfg(test)]
-impl StagedFile {
-    pub(super) fn stage(file: &File) -> Self {
-        Self {
-            path: file.path.clone(),
-            size_bytes: file.size_bytes,
-            modified_ns: file.modified_ns,
-            stamp: file.stamp.clone(),
-            object_key: file.object_key.clone(),
-        }
-    }
-
-    pub(super) fn restore(self, kind: Kind) -> Result<File> {
-        let path = Path::new(&self.path);
-        ensure!(
-            !self.path.is_empty()
-                && path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "invalid staged file path"
-        );
-        let (class, asset) = classify(kind, path).context("unknown staged file class")?;
-        Ok(File {
-            path: self.path,
-            class,
-            asset,
-            size_bytes: self.size_bytes,
-            modified_ns: self.modified_ns,
-            stamp: self.stamp,
-            object_key: self.object_key,
-        })
-    }
-}
-
 pub(super) fn under_skipped(path: &str, skipped: &HashMap<String, SkipReason>) -> bool {
     !skipped.is_empty()
         && Path::new(path)
@@ -1239,35 +1195,6 @@ mod tests {
             visited,
             prove_directories: false,
         }
-    }
-
-    #[tokio::test]
-    async fn checkpoint_uses_only_stat_data_and_ignores_legacy_hints() {
-        let (_temp, root) = scratch();
-        let volume = Volume::fixture(&root);
-        fs::write(
-            root.join("Show.nfo"),
-            "<tvshow><title>Saved show</title></tvshow>",
-        )
-        .unwrap();
-        let path = Path::new("Show.nfo");
-        let stat = volume.stat(path).await.unwrap();
-        let file = observe_file(
-            &volume,
-            "Show.nfo".into(),
-            path,
-            ("nfo", None),
-            &stat,
-            &stat,
-        )
-        .unwrap();
-        let staged = StagedFile::stage(&file);
-        let mut encoded = serde_json::to_value(&staged).unwrap();
-        assert!(encoded.get("hints").is_none());
-        encoded["hints"] = serde_json::json!({"title":"Untrusted legacy title"});
-        fs::remove_file(root.join(path)).unwrap();
-        let saved: StagedFile = serde_json::from_value(encoded).unwrap();
-        assert_eq!(saved.restore(Kind::Tv).unwrap(), file);
     }
 
     /// Invented folders whose names differ only in case, which the file system

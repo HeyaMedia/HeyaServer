@@ -202,7 +202,7 @@ async fn removing_missing_files_deletes_only_what_is_known_to_be_gone() {
             while !sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT FROM pg_stat_activity
                      WHERE datname=current_database() AND wait_event_type='Lock'
-                       AND query LIKE 'SELECT id FROM libraries%')",
+                       AND query LIKE 'SELECT kind FROM libraries%')",
             )
             .fetch_one(&db)
             .await

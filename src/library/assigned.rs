@@ -15,7 +15,6 @@ use super::{
     catalog::{self, artist_key, namesake_key},
     deferred, inventory,
     parse::{self, Entry},
-    scan,
     sidecar::Ids,
 };
 
@@ -194,7 +193,7 @@ pub(crate) async fn assign(
     choices: &[(Uuid, Choice)],
 ) -> Result<()> {
     let mut tx = conn.begin().await?;
-    scan::lock_library(&mut tx, library).await?;
+    super::lock_live(&mut tx, library).await?;
     for (file, choice) in choices {
         sqlx::query(
             "INSERT INTO library_files_details(file_id,key,ordinal,value) VALUES($1,$2,0,$3)
@@ -220,7 +219,7 @@ pub(crate) async fn unassign(
     files: &[Uuid],
 ) -> Result<Vec<Uuid>> {
     let mut tx = conn.begin().await?;
-    scan::lock_library(&mut tx, library).await?;
+    super::lock_live(&mut tx, library).await?;
     let kind: Kind = sqlx::query_scalar("SELECT kind FROM libraries WHERE id=$1")
         .bind(library)
         .fetch_one(&mut *tx)

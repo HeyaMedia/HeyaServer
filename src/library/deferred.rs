@@ -22,7 +22,7 @@ use super::{
     inventory::{self, facts},
     parse, probe,
     progress::{self, Phase, Progress, Task},
-    scan, sidecar,
+    sidecar,
     volume::{self, Root, Volume},
 };
 
@@ -450,7 +450,7 @@ async fn apply(
     }
     let saved = save_facts(conn, library.kind, &results).await?;
     let mut tx = conn.begin().await?;
-    scan::lock_library(&mut tx, library.id).await?;
+    super::lock_live(&mut tx, library.id).await?;
     let ids: Vec<_> = results.iter().map(|result| result.work.id).collect();
     let current: HashMap<_, _> = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT id,xmin::text FROM library_files WHERE id=ANY($1) AND status<>'missing' FOR UPDATE",
@@ -795,11 +795,11 @@ impl Worker<Process> for Processor {
             let roots = Root::for_library(&mut *conn, id).await?;
             let mut stats = Report::default();
             let started = Instant::now();
-            let mut delay;
+            // Hard links share one read for as long as the job goes on.
+            let mut seen = Probes::new();
+            let mut pause;
             loop {
-                delay = None;
-                // A file that has to be tried later ends the job, so that it waits.
-                let mut wait_asked = false;
+                pause = Pause::default();
                 for root in &roots {
                     match step(
                         &mut conn,
@@ -811,32 +811,28 @@ impl Worker<Process> for Processor {
                         },
                         &mut stats,
                         false,
-                        &mut Probes::new(),
+                        &mut seen,
                     )
                     .await
                     {
-                        Ok(step) if step.processed => {
-                            wait_asked |= step.delay.is_some();
-                            let wait = step.delay.unwrap_or(Duration::from_millis(10));
-                            delay = Some(delay.map_or(wait, |old: Duration| old.min(wait)));
-                        }
+                        Ok(step) if step.processed => pause.worked(step.delay),
                         Ok(_) => (),
                         Err(error) if volume::unreachable(&error) => {
-                            wait_asked = true;
-                            delay.get_or_insert(Duration::from_secs(15));
+                            pause.worked(Some(Duration::from_secs(15)));
                         }
                         Err(error) => return Err(error),
                     }
                     if started.elapsed() >= JOB_WINDOW {
-                        delay.get_or_insert(Duration::from_millis(10));
+                        pause.worked(None);
                         break;
                     }
                 }
-                if delay.is_none() || wait_asked || started.elapsed() >= JOB_WINDOW {
+                // A file that has to be tried later ends the job, so that it waits.
+                if !pause.more || pause.asked.is_some() || started.elapsed() >= JOB_WINDOW {
                     break;
                 }
             }
-            if let Some(delay) = delay {
+            if let Some(delay) = pause.delay() {
                 return Ok(WorkOutcome::Snooze(delay));
             }
             ctx.record_output(&stats)?;
@@ -846,6 +842,31 @@ impl Worker<Process> for Processor {
             result = result => result,
             _ = token.cancelled() => Err(super::interrupted()),
         }
+    }
+}
+
+/// How long a job that did not finish waits.
+#[derive(Default)]
+struct Pause {
+    /// The shortest wait that a file or a share asked for.
+    asked: Option<Duration>,
+    /// Some path may have more to do.
+    more: bool,
+}
+
+impl Pause {
+    fn worked(&mut self, asked: Option<Duration>) {
+        self.more = true;
+        if let Some(asked) = asked {
+            self.asked = Some(self.asked.map_or(asked, |old| old.min(asked)));
+        }
+    }
+
+    /// A wait that was asked for is kept: that another path has more to do must
+    /// not bring the failed file back at once.
+    fn delay(&self) -> Option<Duration> {
+        self.asked
+            .or(self.more.then_some(Duration::from_millis(10)))
     }
 }
 
@@ -873,7 +894,7 @@ pub(super) async fn run(pool: &PgPool, library_id: Uuid, limit: u32) -> Result<R
     );
     let roots = Root::for_library(&mut *conn, library_id).await?;
     let mut tx = conn.begin().await?;
-    scan::lock_library(&mut tx, library_id).await?;
+    super::lock_live(&mut tx, library_id).await?;
     // Limit each root's ordered index scan before combining roots in path order.
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "WITH picked AS (
@@ -928,5 +949,25 @@ impl Worker<ProbeFiles> for Prober {
         };
         ctx.record_output(&report)?;
         Ok(WorkOutcome::Complete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_with_more_to_do_does_not_cut_a_retry_wait_short() {
+        let wait = Duration::from_secs(20);
+        let mut pause = Pause::default();
+        assert_eq!(pause.delay(), None);
+        pause.worked(None);
+        assert_eq!(pause.delay(), Some(Duration::from_millis(10)));
+        for asked in [Some(wait), None] {
+            pause.worked(asked);
+        }
+        assert_eq!(pause.delay(), Some(wait));
+        pause.worked(Some(Duration::from_secs(15)));
+        assert_eq!(pause.delay(), Some(Duration::from_secs(15)));
     }
 }

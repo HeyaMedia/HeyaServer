@@ -678,3 +678,54 @@ async fn inventory_processing_recovery_and_automation() {
     scanner.retries(&url).await;
     scanner.music().await;
 }
+
+/// Each path is read in a step of its own, and the steps of a job share what
+/// they read.
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, and FFmpeg"]
+async fn hard_links_on_two_paths_are_read_once() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let (first, second) = (scratch.path().join("first"), scratch.path().join("second"));
+    let film = first.join("Twice (2000)/Twice (2000).mp4");
+    let link = second.join("Twice (2000)/Twice (2000).mp4");
+    for file in [&film, &link] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x48:r=2:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &film,
+    )
+    .await;
+    fs::hard_link(&film, &link).unwrap();
+    let tools = scratch.path().join("tools");
+    wrap_tools(&mut service, &tools);
+    let id = add(&service, "twice", "movies", &first).await;
+    service
+        .cli(&["library", "add-path", "twice", path(&second)])
+        .await;
+    processing(&db, true).await;
+    let queued = library(&service, &["scan", "twice", "--queue"]).await;
+    let worker = service.start("worker").await;
+    completed(&db, &queued["job_id"]).await;
+    processing(&db, false).await;
+    processed(&db, id).await;
+    worker.stop().await;
+    let probes = reads(&tools)
+        .iter()
+        .filter(|tool| *tool == "ffprobe")
+        .count();
+    assert_eq!(probes, 1, "{:?}", reads(&tools));
+}

@@ -4,8 +4,8 @@
 //! of the scan decides about them all.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::Path,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Result, ensure};
@@ -17,8 +17,10 @@ use uuid::Uuid;
 use super::*;
 use crate::library::inventory::{BootstrapRoot, Snapshot};
 
-/// While set, a scan settles folders and adds files but marks nothing missing.
-/// It writes what it would mark, per top folder, to the data directory.
+/// A scan settles folders and adds files but marks nothing missing: nothing is
+/// to be marked missing by itself, only by an administrator. What a scan would
+/// mark, it writes per top folder to the data directory. The limits and the
+/// marking below are kept for the day this changes.
 const HOLD_MISSING: bool = true;
 /// One scan marks no more than this, nor more than 5 % of the library, without
 /// an administrator. A small library may always lose a few.
@@ -462,7 +464,7 @@ async fn publish(
     let mut tx = conn.begin().await?;
     // A folder where nothing changed takes no lock and queues nothing.
     if changes {
-        lock_library(&mut tx, folder.library.id).await?;
+        crate::library::lock_live(&mut tx, folder.library.id).await?;
         apply(&mut tx, pool, folder.library, folder.path_id, &plan, false).await?;
         add_counts(&mut tx, run.id, added, changed, 0).await?;
     }
@@ -698,7 +700,7 @@ async fn mark(
     path_id: Uuid,
     ids: &[Uuid],
 ) -> Result<()> {
-    lock_library(tx, library_id).await?;
+    crate::library::lock_live(tx, library_id).await?;
     // Asked before any link changes.
     let items = catalog::items_of(tx, library_id, ids).await?;
     retire(tx, ids).await?;
@@ -949,6 +951,9 @@ async fn write_held(conn: &mut PgConnection, library: &Library, job: i64) -> Res
     .fetch_all(conn)
     .await?;
     let total: i64 = rows.iter().map(|row| row.1).sum();
+    if total == 0 {
+        return Ok(());
+    }
     let mut text = format!("total\t{total}\nfiles\treason\ttop folder\n");
     for (folder, count, reason) in rows {
         text.push_str(&format!("{count}\t{reason}\t{folder}\n"));
@@ -961,6 +966,52 @@ async fn write_held(conn: &mut PgConnection, library: &Library, job: i64) -> Res
     )
     .await?;
     Ok(())
+}
+
+/// How long a report of held files stays when a newer one of its library exists.
+const REPORT_DAYS: u64 = 14;
+
+/// Remove old reports of held files. The newest of each library stays.
+pub(crate) async fn sweep_reports() -> Result<usize> {
+    sweep(&crate::storage::dir("scan-reports"), SystemTime::now()).await
+}
+
+async fn sweep(directory: &Path, now: SystemTime) -> Result<usize> {
+    let mut entries = match tokio::fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut reports = HashMap::<Uuid, Vec<(SystemTime, PathBuf)>>::new();
+    while let Some(entry) = entries.next_entry().await? {
+        // Only files named as `write_held` names them.
+        let name = entry.file_name();
+        let Some(library) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("missing-")?.strip_suffix(".tsv"))
+            .and_then(|name| Uuid::try_parse(name.get(..36)?).ok())
+        else {
+            continue;
+        };
+        let written = entry.metadata().await?.modified()?;
+        reports
+            .entry(library)
+            .or_default()
+            .push((written, entry.path()));
+    }
+    let keep = Duration::from_secs(REPORT_DAYS * 24 * 60 * 60);
+    let mut removed = 0;
+    for mut files in reports.into_values() {
+        files.sort();
+        files.pop();
+        for (written, file) in files {
+            if now.duration_since(written).is_ok_and(|age| age > keep) {
+                tokio::fs::remove_file(file).await?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -1032,6 +1083,35 @@ mod tests {
         ) -> futures_util::future::BoxFuture<'_, Result<volume::Identity, volume::Error>> {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn old_reports_of_held_files_are_removed() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let report = |library: u128, job: u32, days: u32| {
+            let file = folder
+                .path()
+                .join(format!("missing-{}-{job}.tsv", Uuid::from_u128(library)));
+            let handle = fs::File::create(&file).unwrap();
+            handle.set_modified(now - day * days).unwrap();
+            file
+        };
+        // The newest of a library stays however old it is.
+        let only = report(1, 1, 90);
+        let (old, recent, newest) = (report(2, 2, 30), report(2, 3, 5), report(2, 4, 1));
+        let other = folder.path().join("notes.tsv");
+        fs::write(&other, "kept")?;
+        assert_eq!(sweep(folder.path(), now).await?, 1);
+        assert!(!old.exists());
+        assert!(
+            [only, recent, newest, other]
+                .iter()
+                .all(|file| file.exists())
+        );
+        assert_eq!(sweep(&folder.path().join("none"), now).await?, 0);
+        Ok(())
     }
 
     #[tokio::test]

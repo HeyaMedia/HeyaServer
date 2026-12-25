@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     assigned::{self, Anchor, Choice},
-    catalog, scan,
+    catalog,
 };
 use crate::metadata::{set_edit, set_title};
 
@@ -466,7 +466,7 @@ pub(crate) async fn apply(
     moves: &[Move],
 ) -> Result<Outcome> {
     let mut tx = conn.begin().await?;
-    scan::lock_library(&mut tx, season.library_id).await?;
+    super::lock_live(&mut tx, season.library_id).await?;
     let before = layout(&mut tx, season.series_id).await?;
 
     let mut wanted = Vec::new();
@@ -769,7 +769,7 @@ pub(crate) async fn undoable(conn: &mut PgConnection, season: &Season) -> Result
 /// Undo the latest move made from this season, in the caller's transaction.
 pub(crate) async fn undo(conn: &mut PgConnection, season: &Season) -> Result<Outcome> {
     let mut tx = conn.begin().await?;
-    scan::lock_library(&mut tx, season.library_id).await?;
+    super::lock_live(&mut tx, season.library_id).await?;
     let record = latest(&mut tx, season)
         .await?
         .ok_or(Error::Refused("nothing_to_undo"))?;

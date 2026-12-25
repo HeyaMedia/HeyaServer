@@ -158,6 +158,52 @@ impl Publisher {
     }
 }
 
+/// How long a watch that could not start waits before it is tried again.
+const RETRY_WATCH: Duration = Duration::from_secs(300);
+
+/// A watch that could not start, for these folders.
+struct Failed {
+    roots: Vec<PathBuf>,
+    failure: Failure,
+    at: Instant,
+}
+
+/// Start a watch, or say why there is none. A failed start is not repeated
+/// before `RETRY_WATCH` is over, unless the folders changed.
+fn start<T>(
+    failed: &mut HashMap<Uuid, Failed>,
+    id: Uuid,
+    roots: Vec<PathBuf>,
+    now: Instant,
+    watch: impl FnOnce(Vec<PathBuf>) -> Result<T>,
+) -> Result<T, Failure> {
+    if let Some(last) = failed.get(&id)
+        && last.roots == roots
+        && now.duration_since(last.at) < RETRY_WATCH
+    {
+        return Err(last.failure);
+    }
+    match watch(roots.clone()) {
+        Ok(watch) => {
+            failed.remove(&id);
+            Ok(watch)
+        }
+        Err(error) => {
+            let failure = Failure::of(&error);
+            tracing::warn!(%id,%error,"cannot watch library, use scheduled scans");
+            failed.insert(
+                id,
+                Failed {
+                    roots,
+                    failure,
+                    at: now,
+                },
+            );
+            Err(failure)
+        }
+    }
+}
+
 struct Watch {
     _handle: RecommendedWatcher,
     changed: Arc<AtomicBool>,
@@ -190,6 +236,7 @@ impl Watch {
 async fn refresh(
     pool: &PgPool,
     watches: &mut HashMap<Uuid, Watch>,
+    failed: &mut HashMap<Uuid, Failed>,
     publisher: &mut Publisher,
 ) -> Result<()> {
     use crate::keys::{Key, Scope};
@@ -226,18 +273,18 @@ async fn refresh(
         }
     }
     watches.retain(|id, _| by_library.contains_key(id));
+    failed.retain(|id, _| by_library.contains_key(id));
     for (id, roots) in by_library {
         if watches.get(&id).is_some_and(|w| w.roots == roots) {
             continue;
         }
-        match Watch::new(roots) {
+        match start(failed, id, roots, Instant::now(), Watch::new) {
             Ok(watch) => {
                 watches.insert(id, watch);
             }
-            Err(error) => {
+            Err(failure) => {
                 watches.remove(&id);
-                failures.insert(id, Failure::of(&error));
-                tracing::warn!(%id,%error,"cannot watch library, use scheduled scans");
+                failures.insert(id, failure);
             }
         }
     }
@@ -257,12 +304,13 @@ async fn refresh(
 pub async fn run(pool: &PgPool) -> Result<()> {
     let jobs = Client::builder(pool.clone()).build()?;
     let mut watches = HashMap::new();
+    let mut failed = HashMap::new();
     let mut publisher = Publisher::default();
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
-            _=poll.tick()=>if let Err(error)=refresh(pool,&mut watches,&mut publisher).await {
+            _=poll.tick()=>if let Err(error)=refresh(pool,&mut watches,&mut failed,&mut publisher).await {
                 tracing::warn!(%error,"could not refresh library watches");
             },
             _=tick.tick()=>{}
@@ -286,18 +334,7 @@ pub async fn run(pool: &PgPool) -> Result<()> {
                 watch.due = Some(Instant::now() + Duration::from_secs(3));
                 continue;
             }
-            match enqueue(
-                &jobs,
-                Scan {
-                    id,
-                    reprobe: false,
-                    verify: false,
-                    allow_empty: false,
-                    probe_limit: None,
-                },
-            )
-            .await
-            {
+            match enqueue(&jobs, Scan::asked(id, false, false)).await {
                 Ok(_) => watch.due = None,
                 Err(error) => {
                     tracing::warn!(%id,%error,"could not queue library change");
@@ -305,5 +342,40 @@ pub async fn run(pool: &PgPool) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_watch_that_cannot_start_waits_before_the_next_try() {
+        let mut failed = HashMap::new();
+        let (id, now) = (Uuid::from_u128(1), Instant::now());
+        let tries = std::cell::Cell::new(0);
+        let attempt = |failed: &mut HashMap<Uuid, Failed>, root: &str, after: u64, works: bool| {
+            start(
+                failed,
+                id,
+                vec![PathBuf::from(root)],
+                now + Duration::from_secs(after),
+                |_| {
+                    tries.set(tries.get() + 1);
+                    anyhow::ensure!(works, "no more watches");
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(attempt(&mut failed, "/a", 0, false), Err(Failure::Other));
+        // The reason stays published, and nothing is tried.
+        assert_eq!(attempt(&mut failed, "/a", 5, true), Err(Failure::Other));
+        assert_eq!(tries.get(), 1);
+        // Other folders are tried at once.
+        assert_eq!(attempt(&mut failed, "/b", 10, false), Err(Failure::Other));
+        assert_eq!(tries.get(), 2);
+        assert_eq!(attempt(&mut failed, "/b", 10 + 300, true), Ok(()));
+        assert_eq!(tries.get(), 3);
+        assert!(failed.is_empty());
     }
 }
