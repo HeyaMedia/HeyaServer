@@ -209,7 +209,12 @@ A connected account can add its past listens to Heya.
 The server matches a listen by recording ID. Otherwise it matches artist and title, and the lengths
 must differ by 5 seconds or less when both are known.
 A listen near a play of this server is that play. Near means within the song length plus one minute.
-An imported play has the device name `ListenBrainz`. The server never sends it back.
+A listen of a song that is in none of your libraries stays in your history with its names only.
+It becomes a play, with the same ID, when the song arrives. The server looks at songs an hour after
+they are added, and at all songs when your libraries or your age limit change. It does not look again
+at a song that was renamed later. Start the import again for that.
+
+An imported play names its service in `source`. The server never sends it back.
 It raises the play count and the time of the last play.
 To continue after a failure or a restart, start the import again. It adds only what is missing.
 
@@ -644,6 +649,11 @@ Send `next` as `before` to read older progress. Positions use milliseconds. Writ
 Set `days` to a number from 1 to 3650, or omit it for everything. Set `group` to count one kind of title.
 Send `utc_offset` in minutes, so days and hours follow the reader's clock.
 
+Set `year` in place of `days` for one year. `years` lists every year with plays. Listens of songs that
+are not in your libraries count too: `plays_outside` says how many. An entry of `top` that is not in
+a library has a null `id`, with `title` and, for an album or a song, `artist_title`.
+Set `part` to `numbers` for all but the sound labels, or to `labels` for those alone.
+
 ### Play history
 
 The play history has one entry for each play of the signed-in account.
@@ -651,6 +661,7 @@ The play history has one entry for each play of the signed-in account.
 | Request | Behavior |
 | --- | --- |
 | `GET /v1/profile/plays` | Lists plays, newest first |
+| `GET /v1/profile/plays/months` | Counts plays by month and by source. It takes `kind`, `q`, `source` and `utc_offset`. |
 | `DELETE /v1/profile/plays/{id}` | Removes one play. Returns HTTP 204. |
 | `DELETE /v1/profile/plays` | Removes all plays, or those that started before `before`. Returns HTTP 204. |
 
@@ -661,12 +672,15 @@ The play history has one entry for each play of the signed-in account.
 | `kind` | `video` for movies and episodes, `music` for songs, or `all`. The default is `all`. |
 | `q` | Part of a title, series, artist or album name, ignoring case |
 | `before` | The `next` value of the page before |
+| `source` | `heya`, `listenbrainz`, `lastfm` or `plex`. Omit it for all. |
+| `until` | Only plays that started before this UTC time, to begin at a month |
 | `limit` | From 1 to 100. The default is 50. |
 
 The response has `entries` and `next`. A `null` value of `next` marks the last page.
 The list omits plays of items that the account cannot see.
 
-Each entry has `id`, `item_id`, `kind`, `title`, `started_at`, `played_ms`, `duration_ms`, `completed` and `device`.
+Each entry has `id`, `item_id`, `kind`, `title`, `started_at`, `played_ms`, `duration_ms`, `completed`, `device` and `source`.
+A listen of a song that is not in your libraries has a null `item_id` and text names only.
 It also has `artwork`, like other browse answers.
 A song uses album artwork that it lacks. An episode uses series artwork that it lacks.
 The following fields appear when they apply.
@@ -716,7 +730,7 @@ The `before` parameter of `DELETE` is a UTC timestamp, not a page cursor.
 - Watched marks and resume positions stay.
 - Listens that ListenBrainz or Last.fm already received stay there.
 - A removed play that still waits for one of those services is not sent.
-- A later ListenBrainz history import can add a removed listen again.
+- A later history import can add a removed listen again.
 - A title that is still playing starts a new play with its next report.
 
 A removal raises the profile revision, so the event stream tells other devices.
