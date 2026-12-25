@@ -86,6 +86,16 @@ async fn tempo_counts(api: &Api<'_>, db: &PgPool) {
           VALUES(md5('3b')::uuid,'probe_music_tag_bpm',0,'90')")
     .await;
     assert_eq!(bands().await, [band("30-99"), band("140-159")]);
+    // A broken file and a hidden song are not counted.
+    run("UPDATE library_files SET status='error' WHERE id=md5('3b')::uuid").await;
+    assert_eq!(bands().await, [band("140-159")]);
+    run("UPDATE entities SET available=false WHERE id IN
+            (SELECT entity_id FROM entity_files WHERE file_id=md5('3')::uuid)")
+    .await;
+    assert_eq!(bands().await, []);
+    run("UPDATE entities SET available=true WHERE id IN
+            (SELECT entity_id FROM entity_files WHERE file_id=md5('3')::uuid)")
+    .await;
     run("DELETE FROM library_files WHERE id=md5('3b')::uuid").await;
     assert_eq!(bands().await, [band("140-159")]);
     run("DELETE FROM library_files_details WHERE key='probe_music_tag_bpm'").await;

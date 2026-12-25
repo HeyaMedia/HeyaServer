@@ -66,10 +66,12 @@ pub(super) fn tempo_condition(
 ) {
     // `file_tempo` is the whole BPM of the file's tags. The tempo that analysis
     // estimates is often half or two thirds of the real one, so it takes no part.
+    // The songs of the range are found once, from the files that have a tempo.
     sql.push(
-        "EXISTS (SELECT FROM entity_files s JOIN library_files f ON f.id=s.file_id AND f.status='ok'
-            JOIN file_tempo t ON t.file_id=s.file_id
-            WHERE s.entity_id=b.id AND t.bpm BETWEEN ",
+        "b.id IN (SELECT s.entity_id FROM file_tempo t
+            JOIN entity_files s ON s.file_id=t.file_id
+            WHERE NOT EXISTS (SELECT FROM library_files f WHERE f.id=s.file_id AND f.status<>'ok')
+                AND t.bpm BETWEEN ",
     )
     .push_bind(from.unwrap_or(SLOWEST).max(SLOWEST))
     .push(" AND ")
@@ -116,23 +118,31 @@ pub(super) async fn facets(
         "WITH files AS MATERIALIZED (SELECT coalesce(c.shown,s.entity_id) AS id,",
     );
     // The files with a tempo are few among all, and the count starts from them.
+    // For the tempo, what is broken or gone is asked of the small indexes that
+    // hold just that, so that no file and no song is read for each.
     sql.push(if tempo {
-        "t.bpm FROM file_tempo t JOIN entity_files s ON s.file_id=t.file_id"
+        "t.bpm FROM file_tempo t JOIN entity_files s ON s.file_id=t.file_id
+            JOIN entities e ON e.id=s.entity_id AND e.kind='track'"
     } else {
-        "s.file_id FROM entity_files s"
+        "s.file_id FROM entity_files s
+            JOIN library_files f ON f.id=s.file_id AND f.status='ok'
+            JOIN entities e ON e.id=s.entity_id AND e.kind='track' AND e.available"
     })
-    .push(
-        " JOIN library_files f ON f.id=s.file_id AND f.status='ok'
-            JOIN entities e ON e.id=s.entity_id AND e.kind='track' AND e.available
-                AND e.library_id=ANY(",
-    );
+    // The library of a file's row is that of its song.
+    .push(" AND s.library_id=ANY(");
     sql.push_bind(libs)
         .push(") LEFT JOIN unnest(")
         .push_bind(copies)
         .push("::uuid[],")
         .push_bind(shown)
         .push("::uuid[]) c(copy,shown) ON c.copy=s.entity_id WHERE ");
-    if !tempo {
+    if tempo {
+        sql.push(
+            "NOT EXISTS (SELECT FROM library_files f WHERE f.id=s.file_id AND f.status<>'ok')
+                AND NOT EXISTS (SELECT FROM entities u WHERE u.id=s.entity_id
+                    AND u.kind='track' AND NOT u.available) AND ",
+        );
+    } else {
         sql.push(
             "s.file_id IN (SELECT file_id FROM sonic_analysis
                 WHERE tags IS NOT NULL AND model_version=",
