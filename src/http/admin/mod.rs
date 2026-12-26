@@ -15,6 +15,7 @@ pub(crate) use system::measure_folders;
 mod operations;
 pub(crate) use libraries::latest_scans;
 pub(crate) use operations::queue_states;
+mod sample;
 mod short_songs;
 mod subtitles;
 mod support;
@@ -311,6 +312,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(history::routes())
         .merge(libraries::routes())
         .merge(operations::routes())
+        .merge(sample::routes())
         .merge(short_songs::routes())
         .merge(subtitles::routes())
         .merge(support::routes())

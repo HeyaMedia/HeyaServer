@@ -840,3 +840,71 @@ async fn an_nfo_with_the_id_of_the_record_asks_nothing() {
         (&json!("pending"), &json!(false))
     );
 }
+
+/// A song that nobody could match is heard, and nothing remembers it.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_sample_is_heard_without_a_title() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    service.setting("HEYA_LIBRARY_ROOTS", root.to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let made = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=440", "-t", "90"])
+        .arg(root.join("unknown.flac"))
+        .status()
+        .await
+        .unwrap();
+    assert!(made.success());
+    let path = root.to_str().unwrap();
+    service
+        .cli(&["library", "add", "songs", "music", path])
+        .await;
+    service.cli(&["library", "scan", "songs"]).await;
+    sqlx::query("DELETE FROM entities")
+        .execute(&db)
+        .await
+        .unwrap();
+    let file: Uuid = sqlx::query_scalar(
+        "UPDATE library_files SET duration_ms=90000 WHERE class='primary' RETURNING id",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+
+    let viewer = service.account("viewer", "songs").await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let other = Api::login(&service, &server, &viewer).await;
+    let path = format!("/v1/admin/files/{file}/sample");
+    other.request(Method::POST, &path, None, 403).await;
+    let sample = api.request(Method::POST, &path, None, 200).await;
+    assert_eq!(sample["start_ms"], 30_000, "{sample}");
+    let url = sample["url"].as_str().unwrap();
+
+    let open = Api::public(&service, &server);
+    let bytes = open.media(url).await;
+    // The sync word of AAC in ADTS.
+    assert_eq!((bytes[0], bytes[1] & 0xf0), (0xff, 0xf0));
+    assert!(bytes.len() > 100_000, "{} bytes", bytes.len());
+    assert_eq!(open.range(url, "bytes=0-9").await, bytes[..10]);
+    let wrong = format!("/v1/files/{file}/sample?ticket=none");
+    assert_eq!(open.answer(Method::GET, &wrong).await.0, 404);
+    let plays: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_sessions")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(plays, 0);
+
+    sqlx::query("UPDATE account_sessions SET revoked_at=now()")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(open.answer(Method::GET, url).await.0, 401);
+}

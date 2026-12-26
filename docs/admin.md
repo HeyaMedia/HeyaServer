@@ -547,6 +547,7 @@ The server keeps edits in `entity_overrides`. It moves the replaced detail rows 
 | `GET /v1/admin/libraries/{id}/review` | List the review items with their files and candidates |
 | `POST /v1/admin/libraries/{id}/review/approve` | Accept the items that have one candidate |
 | `POST /v1/admin/libraries/{id}/review/select` | Accept the chosen candidates of up to 200 items |
+| `POST /v1/admin/files/{id}/sample` | Make 30 seconds of a file to listen to |
 | `GET /v1/admin/libraries/{id}/files` | List unrecognized or assigned files |
 | `GET /v1/admin/libraries/{id}/files/matches?q=` | Search movies, series or albums |
 | `GET /v1/admin/libraries/{id}/files/matches/{record}/parts` | List seasons, episodes, editions or songs |
@@ -554,6 +555,11 @@ The server keeps edits in `entity_overrides`. It moves the replaced detail rows 
 | `POST /v1/admin/libraries/{id}/files/unassign` | Undo assignments |
 
 Assigning works in movie, TV, anime and music libraries.
+
+A sample begins about a third into the file, and works for a file without a title too.
+The answer has a `url` that a player can open for 10 minutes without another sign-in. It sends AAC.
+Listening to it is no playback: it leaves no session or history and counts as no play.
+A file without sound returns `409` with `no_sound`.
 
 #### Review rows
 

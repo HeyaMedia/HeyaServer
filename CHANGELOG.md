@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- An administrator can listen to 30 seconds of a file while matching it. It counts as no play.
 - Music candidates in the review of matches have a cover, and the songs of the album with their lengths. A mark shows which of them are here.
 - The seek bar uses ready-made pictures beside a video, such as those that Jellyfin saved. Heya makes only those that are missing, in the same form.
 - `heya library save-beside` lists the NFO files, pictures and seek-bar pictures that Heya would write beside the media of one title, and writes them with `--write`. It replaces `export-sidecar`.
