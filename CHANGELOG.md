@@ -8,7 +8,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
-- An album whose songs have other lengths than every edition of its record is no longer in the review of matches when the title agrees and the record has all its songs. Its edition stays open.
+- An album whose songs have other lengths than every edition of its record is no longer in the review of matches when the record is right and has all its songs. The title or the ID must agree, or every song has its match when the title is in another script. The edition stays open.
+- The review of matches says so when an album has more songs than its record.
 
 ## 0.1.6 - 2026-12-26
 

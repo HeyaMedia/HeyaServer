@@ -1215,7 +1215,19 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
         let rows = page["rows"].as_array().unwrap();
         rows.iter().map(|row| row["id"].clone()).collect()
     };
-    assert!(asked().await.contains(&json!(matched)));
+    sqlx::query("UPDATE album_editions SET record_songs=2")
+        .execute(&db)
+        .await
+        .unwrap();
+    let page = api
+        .request(Method::GET, &format!("{base}/review?kind=album"), None, 200)
+        .await;
+    let rows = page["rows"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["id"] == json!(matched)).unwrap();
+    assert_eq!(
+        row["reason_text"],
+        "3 songs here, 2 on the record: probably several singles in one album."
+    );
     sqlx::query("UPDATE album_editions SET record_songs=3")
         .execute(&db)
         .await
@@ -1223,4 +1235,26 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
     let left = asked().await;
     assert!(!left.contains(&json!(matched)));
     assert!(left.contains(&json!(renamed)));
+    // Guests in the title are no other title. One in another script cannot be
+    // compared, and the only song of this album has its match.
+    let song = item(&db, library, "track", Some(renamed), "Three").await;
+    sqlx::query(
+        "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key,refreshed_at)
+         VALUES($1,'ready',gen_random_uuid(),now())
+         ON CONFLICT (entity_id) DO UPDATE SET match_state='ready',
+             provider_entity_key=excluded.provider_entity_key,refreshed_at=now()",
+    )
+    .bind(song)
+    .execute(&db)
+    .await
+    .unwrap();
+    for title in ["Renamed (feat. Guest) - Single", "革命前線"] {
+        sqlx::query("UPDATE album_editions SET record_title=$2 WHERE album_id=$1")
+            .bind(renamed)
+            .bind(title)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!asked().await.contains(&json!(renamed)), "{title}");
+    }
 }

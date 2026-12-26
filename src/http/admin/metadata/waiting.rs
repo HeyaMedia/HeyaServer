@@ -115,16 +115,23 @@ async fn editions(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    let found: Vec<(Uuid, Option<String>, i32, i32)> = sqlx::query_as(
-        "SELECT album_id,record_title,fitting,songs FROM album_editions WHERE album_id=ANY($1)",
+    let found: Vec<(Uuid, Option<String>, i32, i32, Option<i32>)> = sqlx::query_as(
+        "SELECT album_id,record_title,fitting,songs,record_songs FROM album_editions WHERE album_id=ANY($1)",
     )
     .bind(&ids)
     .fetch_all(pool)
     .await?;
     for row in rows {
-        let Some((_, title, fitting, songs)) = found.iter().find(|(id, ..)| *id == row.id) else {
+        let Some((_, title, fitting, songs, record)) = found.iter().find(|(id, ..)| *id == row.id)
+        else {
             continue;
         };
+        if let Some(record) = record.filter(|record| record < songs) {
+            row.reason_text = format!(
+                "{songs} songs here, {record} on the record: probably several singles in one album."
+            );
+            continue;
+        }
         row.reason_text = "No edition of this album has songs of these lengths.".to_owned();
         if let Some(title) = title {
             row.reason_text +=

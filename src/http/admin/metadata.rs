@@ -346,22 +346,45 @@ const CATALOG: &str = r#"
                           AND ($2::uuid IS NULL OR e.id = $2)
     )"#;
 
-/// Whether an album `x` of `album_editions` that no edition fits is a question
-/// for a person. With the title of its record and no more songs than that has,
-/// the record is right: only its edition stays open, and nobody has to act.
-macro_rules! edition_asks {
+/// A title to compare: without "- Single" and the guests, and only letters and
+/// digits.
+macro_rules! plain_title {
     ($title:literal) => {
         concat!(
-            "x.state = 'none_fits' AND NOT coalesce(x.songs <= x.record_songs
-                AND regexp_replace(lower(normalize(",
+            "regexp_replace(regexp_replace(lower(normalize(",
             $title,
-            ", NFKC)), '[^[:alnum:]]', '', 'g')
-                  = regexp_replace(regexp_replace(lower(normalize(x.record_title, NFKC)),
-                        ' - (single|ep)$', ''), '[^[:alnum:]]', '', 'g'), false)"
+            r", NFKC)), '( - (single|ep)|\s*[(\[]?\m(feat|ft|featuring)\M.*)$', ''), '[^[:alnum:]]', '', 'g')"
         )
     };
 }
-use edition_asks;
+
+/// Whether an album `x` of `album_editions` that no edition fits is a question
+/// for a person. It is none when the record is right and has no fewer songs:
+/// then only the edition stays open, and nobody has to act. The record is right
+/// when it has the title or the ID that the files name. A title in another
+/// script cannot be compared. There, a match of every song speaks for it.
+macro_rules! edition_asks {
+    ($title:literal) => {
+        concat!(
+            "x.state = 'none_fits' AND NOT coalesce(x.songs <= x.record_songs AND (lower(",
+            $title,
+            ") = lower(x.record_title) OR ",
+            plain_title!($title),
+            " = ",
+            plain_title!("x.record_title"),
+            " OR EXISTS (SELECT FROM entities_details o JOIN entities_details r
+                    ON r.entity_id = o.entity_id AND r.key = o.key AND r.value = o.value AND r.ordinal >= 10000
+                WHERE o.entity_id = x.album_id AND o.key = 'musicbrainz' AND o.ordinal < 10000)
+             OR ((",
+            $title,
+            r" ~ '[\u0370-\u1dff\u2e80-\uffff]') <> (x.record_title ~ '[\u0370-\u1dff\u2e80-\uffff]')
+                AND (SELECT bool_and(coalesce(cm.match_state = 'ready', false))
+                    FROM entities c LEFT JOIN entity_metadata cm ON cm.entity_id = c.id
+                    WHERE c.parent_id = x.album_id AND c.kind = 'track' AND c.available))), false)"
+        )
+    };
+}
+use {edition_asks, plain_title};
 
 // Keep the classification identical for the counts, displayed rows and the
 // optimistic concurrency check on a submitted decision. It reads
@@ -431,7 +454,9 @@ const REVIEW_OPEN: &str = concat!(
           AND f.last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
         UNION SELECT unnest($4::uuid[])
         UNION SELECT e.id FROM album_editions x
-        JOIN entities e ON e.id = x.album_id AND e.library_id = $1
+        -- One album at a time: these are few, the titles are many.
+        CROSS JOIN LATERAL (SELECT id, title FROM entities
+                            WHERE id = x.album_id AND library_id = $1 OFFSET 0) e
         WHERE "#,
     edition_asks!("e.title"),
     r#"
