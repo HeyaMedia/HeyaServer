@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.12 - 2026-12-26
+
 ### Added
 
 - The match review, season numbering, local folders of shares, scans, failed jobs and the watch orders of collections give the parts of their English sentences as codes and values, for clients in other languages.
