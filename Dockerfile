@@ -13,7 +13,7 @@ ARG WEB_DIR=""
 FROM scratch AS web
 COPY LICENSES.md /
 
-FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS build
+FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS base
 ARG TARGETARCH
 ARG HEYA_ORT
 RUN case "$TARGETARCH:$HEYA_ORT" in amd64:|arm64:|amd64:cuda|amd64:openvino) ;; \
@@ -23,20 +23,41 @@ RUN case "$TARGETARCH:$HEYA_ORT" in amd64:|arm64:|amd64:cuda|amd64:openvino) ;; 
     && apt-get update && apt-get install -y --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock build.rs ./
+# The ONNX Runtime download stays beside the build output that links to it.
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0 ORT_CACHE_DIR=/src/target/ort-cache
+
+# The checked inputs of the dependencies, without what only a new version of
+# Heya changes: its number, and the checksum of Cargo.lock.
+FROM base AS manifests
+COPY Cargo.toml Cargo.lock ./
 COPY vendor/ vendor/
 RUN sha256sum --check vendor/metadata/SHA256SUMS \
     && sha256sum --check vendor/smb2/SHA256SUMS \
-    && mkdir src && touch src/main.rs \
-    && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+    && rm vendor/metadata/SHA256SUMS vendor/smb2/SHA256SUMS \
+    && sed -i '0,/^version = /s/^version = .*/version = "0.0.0"/' Cargo.toml \
+    && sed -i '/^name = "heya"$/{n;s/.*/version = "0.0.0"/}' Cargo.lock
+
+# Every dependency, compiled for an empty program. The release workflow keeps
+# this layer in the registry, so it is built again only when one of them changes.
+FROM base AS dependencies
+ARG TARGETARCH
+ARG HEYA_ORT
+COPY --from=manifests /src/ ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && if [ -n "$HEYA_ORT" ]; then export RUSTFLAGS="--cfg heya_ort=\"$HEYA_ORT\""; fi \
+    && cargo build --locked --release --bin heya \
+    && cargo clean --locked --release -p heya \
+    && rm -rf src Cargo.toml Cargo.lock
+
+FROM dependencies AS build
+ARG TARGETARCH
+ARG HEYA_ORT
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
 COPY migrations/ migrations/
-# The ONNX Runtime download stays beside the build output that links to it.
-ENV CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0 ORT_CACHE_DIR=/src/target/ort-cache
 # WebGPU's library is linked at start. ONNX Runtime looks for its CUDA and
 # OpenVINO providers beside the executable.
-RUN --mount=type=cache,target=/src/target,id=heya-${TARGETARCH}-${HEYA_ORT}-1.100.1,sharing=locked \
-    if [ -n "$HEYA_ORT" ]; then export RUSTFLAGS="--cfg heya_ort=\"$HEYA_ORT\""; fi \
+RUN if [ -n "$HEYA_ORT" ]; then export RUSTFLAGS="--cfg heya_ort=\"$HEYA_ORT\""; fi \
     && cargo build --locked --release --bin heya \
     && install -Dm755 target/release/heya /out/bin/heya \
     && mkdir -p /out/lib \
@@ -45,6 +66,11 @@ RUN --mount=type=cache,target=/src/target,id=heya-${TARGETARCH}-${HEYA_ORT}-1.10
         amd64:*) cp -L target/release/libonnxruntime_providers_shared.so \
                        "target/release/libonnxruntime_providers_$HEYA_ORT.so" /out/bin/ ;; \
     esac
+
+# The compiled program alone. The release workflow compiles it in a job of its
+# own and hands it to the image with `--build-context program=DIR`.
+FROM scratch AS program
+COPY --from=build /out/ /
 
 # jellyfin-ffmpeg (GPL 3) carries its own VA-API, Quick Sync and Vulkan drivers.
 FROM scratch AS ffmpeg-amd64
@@ -57,9 +83,9 @@ FROM ffmpeg-${TARGETARCH} AS ffmpeg
 
 # mesa-vulkan-drivers gives WebGPU inference its Intel and AMD devices.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
-COPY --from=build /etc/apt/sources.list /etc/apt/sources.list
 COPY --from=ffmpeg /ffmpeg.deb /tmp/ffmpeg.deb
 RUN rm -f /etc/apt/sources.list.d/debian.sources \
+    && echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261215T000000Z/ trixie main' > /etc/apt/sources.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libarchive-tools libgomp1 libvulkan1 mesa-vulkan-drivers /tmp/ffmpeg.deb \
     && ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ \
@@ -112,7 +138,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends /tmp/intel/*.de
 
 FROM libs-${HEYA_ORT:-cpu}
 ARG WEB_DIR
-COPY --from=build /out/ /usr/local/
+COPY --from=program / /usr/local/
 COPY --from=web / /usr/share/heya/web/
 COPY LICENSE LICENSES.md /usr/share/doc/heya/
 # Fail the build on a missing library. The NVIDIA driver supplies libcuda.
