@@ -63,6 +63,35 @@ pub(crate) async fn remember_rule(
     keep(conn, batch, None, item, format!("rule:{choice}")).await
 }
 
+/// Accept that no edition of an album's record has songs of these lengths, and
+/// keep the way back. False when that is no question any more.
+pub(super) async fn keep_edition(
+    conn: &mut PgConnection,
+    batch: Uuid,
+    account: Option<Uuid>,
+    album: Uuid,
+) -> Result<bool> {
+    let kept = sqlx::query(
+        "UPDATE album_editions SET state='kept' WHERE album_id=$1 AND state='none_fits'",
+    )
+    .bind(album)
+    .execute(&mut *conn)
+    .await?;
+    if kept.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO metadata_undo(batch_id,root_id,entity_id,account_id,choice_key,had_row)
+         VALUES ($1,$2,$2,$3,'keep',true)",
+    )
+    .bind(batch)
+    .bind(album)
+    .bind(account)
+    .execute(conn)
+    .await?;
+    Ok(true)
+}
+
 async fn keep(
     conn: &mut PgConnection,
     batch: Uuid,
@@ -257,6 +286,28 @@ pub(super) async fn take_back(
         .bind(root)
         .fetch_optional(&mut **tx)
         .await?;
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM metadata_undo WHERE batch_id=$1 AND root_id=$2
+             AND entity_id=$2 AND choice_key='keep' AND undone_at IS NULL)",
+    )
+    .bind(batch)
+    .bind(root)
+    .fetch_one(&mut **tx)
+    .await?;
+    if kept {
+        // The match itself never changed.
+        let asked = sqlx::query(
+            "UPDATE album_editions SET state='none_fits' WHERE album_id=$1 AND state='kept'",
+        )
+        .bind(root)
+        .execute(&mut **tx)
+        .await?;
+        if asked.rows_affected() == 0 {
+            return Ok(Some("changed_since"));
+        }
+        finish(tx, batch, root).await?;
+        return Ok(None);
+    }
     // A choice keeps its key until another choice, a rejection or a failed
     // lookup takes it. The rules that choose from an album's list leave none,
     // so there the record says whether the choice still stands.

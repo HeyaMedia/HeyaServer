@@ -392,6 +392,7 @@ const GOES: &[&str] = &[
     // an import left, and its undo would pass the title by.
     "play_import_items.entity_id",
     // The row stays without its title. A song never has one.
+    "review_fix_items.entity_id",
     "saved_files.entity_id",
     "music_works.entity_id",
     "tv_episodes.id,kind",

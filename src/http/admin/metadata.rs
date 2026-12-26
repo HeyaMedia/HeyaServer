@@ -5,6 +5,7 @@ mod choose;
 mod editor;
 mod fields;
 mod files;
+mod fix;
 mod grouping;
 mod item_files;
 mod notes;
@@ -40,6 +41,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(review::routes())
         .merge(tree::routes())
         .merge(undo::routes())
+        .merge(fix::routes())
         .api_route(
             "/v1/admin/metadata/providers",
             get_with(stopped_providers, |op| {

@@ -14,7 +14,7 @@ use sqlx::postgres::PgAdvisoryLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{cache, grouping::unattended_client, review, settles::settles, undo, *};
+use super::{cache, fix, grouping::unattended_client, review, settles::settles, undo, *};
 use crate::metadata::{checks, sure_album::on_release};
 
 /// The undo of everything that was accepted here.
@@ -31,7 +31,7 @@ const AGAIN: Duration = Duration::from_secs(3600);
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 pub(crate) async fn accept_sure(pool: PgPool, stop: CancellationToken) -> anyhow::Result<()> {
-    let work = async {
+    let sure = async {
         let mut later: HashMap<Uuid, Instant> = HashMap::new();
         loop {
             if let Err(error) = again(&pool).await {
@@ -48,7 +48,9 @@ pub(crate) async fn accept_sure(pool: PgPool, stop: CancellationToken) -> anyhow
             tokio::time::sleep(pause).await;
         }
     };
-    stop.run_until_cancelled(work).await;
+    // The runs that an administrator starts share the task.
+    stop.run_until_cancelled(async { tokio::join!(sure, fix::run(&pool)) })
+        .await;
     Ok(())
 }
 

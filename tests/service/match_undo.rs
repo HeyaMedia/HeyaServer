@@ -908,3 +908,303 @@ async fn a_sample_is_heard_without_a_title() {
         .unwrap();
     assert_eq!(open.answer(Method::GET, url).await.0, 401);
 }
+
+/// A metadata service with two albums "Record" by "Band". Only the second has
+/// the songs that the files are, but it is of another year.
+async fn two_records(receipt: Uuid, artist: Uuid, records: [Uuid; 2]) -> String {
+    let record = |id: Uuid, title: &str, kind: &str, data: Value, date: &str| {
+        json!({"revision":1,"record":{
+            "id":id,"title":title,"language":"en-US","detail":{"kind":kind,"data":data},
+            "ids":{},"aliases":[],"genres":[],"ratings":[],"artwork":[],
+            "counts":{},"evidence":{},"policy":1,"date":date
+        }})
+    };
+    let group = json!({"secondary_types":[]});
+    let known = Arc::new([
+        (
+            records[0],
+            record(records[0], "Record", "release_group", group.clone(), "2001"),
+        ),
+        (
+            records[1],
+            record(records[1], "Record", "release_group", group, "2010"),
+        ),
+        (artist, record(artist, "Band", "artist", json!({}), "1990")),
+    ]);
+    let hit =
+        |id: Uuid, date: &str| json!({"id":id,"kind":"release_group","title":"Record","date":date});
+    let waiting = json!({"request_id":receipt,"state":"needs_selection",
+        "candidates":[hit(records[0], "2001"), hit(records[1], "2010")]});
+    let asked = waiting.clone();
+    let song = |n: i64, title: &str| json!({"title":title,"disc":1,"position":n,"duration_ms":n * 100_000});
+    let editions = move |id: Uuid| {
+        let titles = if id == records[1] {
+            ["One", "Two"]
+        } else {
+            ["Other", "Else"]
+        };
+        json!({"more":false,"editions":[{"id":Uuid::new_v4(),"group":id,"title":"Record",
+            "songs":[song(1, titles[0]), song(2, titles[1])]}]})
+    };
+    use axum::extract::Path;
+    let app = Router::new()
+        .route(
+            "/v1/exchange",
+            routing::post(move |Json(sent): Json<Value>| async move {
+                let count = |key: &str| sent[key].as_array().map_or(0, Vec::len);
+                // What is chosen is looked up later than this test looks.
+                let chosen = records[1].to_string();
+                let matcher = sent["records"]
+                    .as_array()
+                    .is_some_and(|asked| asked.iter().any(|record| record["language"].is_string()));
+                if matcher || sent["lookups"].to_string().contains(&chosen) {
+                    std::future::pending::<()>().await;
+                }
+                let lookups = sent["lookups"].as_array().cloned().unwrap_or_default();
+                let answers = lookups.iter().map(|lookup| {
+                    let album = lookup["evidence"]["kind"]
+                        .as_str()
+                        .is_some_and(|kind| kind.starts_with("release"));
+                    let nothing =
+                        json!({"request_id":Uuid::new_v4(),"state":"no_match","candidates":[]});
+                    json!({"status":200,"result":if album { asked.clone() } else { nothing }})
+                });
+                Json(json!({
+                    "receipts":vec![json!({"status":200,"result":asked}); count("receipts")],
+                    "lookups":answers.collect::<Vec<_>>(),
+                    // Too large: the client reads these one by one.
+                    "records":vec![json!({"status":413}); count("records")],
+                }))
+            }),
+        )
+        .route(
+            "/v1/lookups/{id}",
+            routing::get(move || async move { Json(waiting) }),
+        )
+        .route(
+            "/v1/catalog/{id}",
+            routing::get(move |Path(id): Path<Uuid>| async move {
+                match known.iter().find(|known| known.0 == id) {
+                    Some((_, record)) => Ok((
+                        [("etag", "\"fixture\""), ("x-heya-freshness", "fresh")],
+                        Json(record.clone()),
+                    )),
+                    None => Err(axum::http::StatusCode::NOT_FOUND),
+                }
+            }),
+        )
+        .route(
+            "/v1/catalog/{id}/links",
+            routing::get(move || async move {
+                Json(
+                    json!({"revision":1,"next":null,"links":[{"entity_id":artist,"title":"Band",
+                    "relation":"artist_credit","credits":[]}]}),
+                )
+            }),
+        )
+        .route(
+            "/v1/catalog/{id}/editions",
+            routing::get(move |Path(id): Path<Uuid>| async move { Json(editions(id)) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let receipt = Uuid::new_v4();
+    let records = [Uuid::new_v4(), Uuid::new_v4()];
+    let origin = two_records(receipt, Uuid::new_v4(), records).await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_METADATA_URL", &origin);
+    service.setting("HEYA_METADATA_TOKEN", "fixture-fix");
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap();
+    service.setting("HEYA_LIBRARY_ROOTS", folder.to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let library = api
+        .request(
+            Method::POST,
+            "/v1/admin/libraries",
+            Some(&json!({"name":"music","kind":"music",
+                "paths":[{"storage":"local","path":folder}]})),
+            201,
+        )
+        .await["id"]
+        .take();
+    let library = Uuid::parse_str(library.as_str().unwrap()).unwrap();
+    let base = format!("/v1/admin/libraries/{library}");
+    api.request(Method::PATCH, &base, Some(&json!({"enrich":true})), 204)
+        .await;
+
+    let artist = item(&db, library, "artist", None, "Band").await;
+    sqlx::query("INSERT INTO music_artists(id) VALUES($1)")
+        .bind(artist)
+        .execute(&db)
+        .await
+        .unwrap();
+    // The title of an item is its key here, and the last two stand for others.
+    let mut albums = Vec::new();
+    for title in ["Record", "Refused", "Matched", "Renamed"] {
+        let album = item(&db, library, "album", Some(artist), title).await;
+        sqlx::query("INSERT INTO music_albums(id,primary_artist_id) VALUES($1,$2)")
+            .bind(album)
+            .bind(artist)
+            .execute(&db)
+            .await
+            .unwrap();
+        albums.push(album);
+    }
+    let [record, refused, matched, renamed] = albums[..] else {
+        unreachable!()
+    };
+    for (n, title) in [(1, "One"), (2, "Two")] {
+        let song = item(&db, library, "track", Some(record), title).await;
+        sqlx::query("UPDATE entities SET duration_ms=$2 WHERE id=$1")
+            .bind(song)
+            .bind(i64::from(n) * 100_000)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO music_tracks(id,disc_number,track_number) VALUES($1,1,$2)")
+            .bind(song)
+            .bind(n)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    // The matcher searches unmatched music once more by itself. Not now.
+    sqlx::query(
+        "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
+         SELECT 'second_try:1',id,'',now()+interval '1 day',1 FROM entities",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    // The worker brings every album to the choice between the two records.
+    let _worker = service.start("worker").await;
+    for album in &albums {
+        sqlx::query("INSERT INTO entity_metadata(entity_id,match_state,next_retry_at) VALUES($1,'queued',now())
+                     ON CONFLICT DO NOTHING")
+            .bind(album)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    eventually("albums wait for a choice", async || {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM entity_metadata
+             WHERE entity_id=ANY($1) AND match_state='needs_review' AND lookup_request_key=$2",
+        )
+        .bind(&albums)
+        .bind(receipt)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        (waiting == 4).then_some(())
+    })
+    .await;
+    sqlx::query("UPDATE entity_metadata SET dismissed_fingerprint='no' WHERE entity_id=$1")
+        .bind(refused)
+        .execute(&db)
+        .await
+        .unwrap();
+    for (album, title) in [(matched, "Matched"), (renamed, "Something Else")] {
+        sqlx::query(
+            "UPDATE entity_metadata SET match_state='ready',provider_entity_key=gen_random_uuid(),
+                 lookup_request_key=NULL,refreshed_at=now() WHERE entity_id=$1",
+        )
+        .bind(album)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO album_editions(album_id,record_title,songs,fitting,state,files_version)
+             VALUES($1,$2,3,1,'none_fits','x')",
+        )
+        .bind(album)
+        .bind(title)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let edition = async |album: Uuid| -> String {
+        sqlx::query_scalar("SELECT state FROM album_editions WHERE album_id=$1")
+            .bind(album)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let path = format!("{base}/review/fix");
+    let until = async |state: &str| -> Value {
+        for _ in 0..240 {
+            let mut answer = api.request(Method::GET, &path, None, 200).await;
+            if answer["fix"]["state"] == state {
+                return answer["fix"].take();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        panic!(
+            "{state}: {}",
+            api.request(Method::GET, &path, None, 200).await
+        );
+    };
+
+    let before = row(&db, record).await;
+    api.request(Method::POST, &path, Some(&json!({"dry_run":false})), 400)
+        .await;
+    api.request(Method::POST, &path, Some(&json!({"dry_run":true})), 202)
+        .await;
+    let found = until("found").await;
+    // What a person refused is no part of it.
+    assert_eq!(
+        (&found["total"], &found["fixable"]),
+        (&json!(3), &json!(2)),
+        "{found}"
+    );
+    let codes = |part: &str| -> Vec<Value> {
+        let parts = found[part].as_array().unwrap();
+        parts.iter().map(|part| part["code"].clone()).collect()
+    };
+    assert_eq!(codes("rules"), ["songs", "edition"], "{found}");
+    assert_eq!(codes("left"), ["title_differs"], "{found}");
+    let example = &found["rules"][0]["examples"][0];
+    assert_eq!(example["id"], json!(record));
+    assert_eq!(example["record_year"], 2010, "{found}");
+    assert_eq!(row(&db, record).await, before);
+    assert_eq!(edition(matched).await, "none_fits");
+
+    let run = &found["run"];
+    let go = json!({"dry_run":false,"run":run});
+    api.request(Method::POST, &path, Some(&go), 202).await;
+    let done = until("done").await;
+    assert_eq!(done["fixed"], 2, "{done}");
+    api.request(Method::POST, &path, Some(&go), 409).await;
+    let choice = row(&db, record).await.unwrap().1;
+    assert_eq!(choice, Some(format!("select:{}", records[1])));
+    assert_eq!(edition(matched).await, "kept");
+    assert_eq!(edition(renamed).await, "none_fits");
+
+    let undo = format!("{base}/review/undo");
+    let report = api
+        .request(Method::POST, &undo, Some(&json!({"undo":run})), 200)
+        .await;
+    assert_eq!(report["restored"].as_array().unwrap().len(), 2, "{report}");
+    assert_eq!(row(&db, record).await, before);
+    assert_eq!(edition(matched).await, "none_fits");
+
+    // What was taken back is not proposed again.
+    api.request(Method::POST, &path, Some(&json!({"dry_run":true})), 202)
+        .await;
+    assert_eq!(until("found").await["fixable"], 0);
+}

@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- Heya can fix the open matches of a library as best it can. It first shows what it would do and why, with examples. An administrator then starts it, and can take the whole run back for 30 days.
 - An administrator can listen to 30 seconds of a file while matching it. It counts as no play.
 - Music candidates in the review of matches have a cover, and the songs of the album with their lengths. A mark shows which of them are here.
 - The seek bar uses ready-made pictures beside a video, such as those that Jellyfin saved. Heya makes only those that are missing, in the same form.

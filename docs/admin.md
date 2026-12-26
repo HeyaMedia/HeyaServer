@@ -779,6 +779,33 @@ The server sorts waiting items in the background, only while matching leaves the
 `POST .../review/select` takes `choices`, each with an item `id` and a candidate's `choice`.
 Each entry in `results` has `selected`, `review_changed` or `not_found`. One item that fails doesn't stop the others.
 
+#### Fix it as best you can
+
+| Route | Purpose |
+| --- | --- |
+| `POST /v1/admin/libraries/{id}/review/fix` | Look at what could be fixed, or fix it |
+| `GET /v1/admin/libraries/{id}/review/fix` | Read the newest run |
+| `PATCH /v1/admin/libraries/{id}/review/fix` | `pause`, `resume` or `cancel` a `run` |
+
+1. Send `{"dry_run":true}`, with a `kind` if you want only albums or songs. This changes nothing. The run goes on after the answer.
+2. Read the run until its `state` is `found`. `rules` and `left` have a count for each reason and kind, with up to 20 examples.
+3. Show that to the person. Then send `{"dry_run":false,"run":"…"}`. The run takes only what it showed, and leaves out what changed since.
+4. Send the `run` as `undo` to the library's `review/undo` to take it back. This works for 30 days. Repeat the call while `remaining` is above zero.
+
+For an album or song, title and artist must agree, or no rule but `only` takes it. The year decides only between equals.
+
+| Rule | What speaks for the record |
+| --- | --- |
+| `songs` | Every file is a song of one edition, by title and length |
+| `length` | The song has the same length. The nearest one is taken. |
+| `most_songs` | More than half of the files are songs of one edition, by title and length |
+| `song_count` | An edition has as many songs as the album here, and more than one |
+| `edition` | The album is matched already and has the title of the record. Only the lengths fit no edition. It keeps its record. |
+| `only` | It is the only candidate, and what is known agrees. `review/approve` accepts the same ones. |
+
+A run never touches a title that a person chose, rejected or took back, or an album with a file that a person assigned. It doesn't look at titles that no provider knows. A title that changed while the run looked is left alone as `changed`.
+Only one run at a time goes on in a library. It gives way to the normal matching.
+
 ## Short songs
 
 The list shows songs whose file is much shorter than the matched record: at least 15% and 20 seconds. A song whose title or version differs from the record is left out. The server only lists. It changes no media file.
