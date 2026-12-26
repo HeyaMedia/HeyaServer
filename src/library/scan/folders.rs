@@ -1578,19 +1578,21 @@ mod tests {
         assert_eq!(tokio::time::timeout(look, claim(4)).await??, (1, 0));
         // Another file under the name of a video is another video. Details that
         // are written anew are the same file as before.
-        let nfo = folder.join("Alpha/tvshow.nfo");
+        let nfo = folder.join("Gamma/tvshow.nfo");
         fs::write(&nfo, "<tvshow/>")?;
-        assert_eq!(tokio::time::timeout(look, claim(5)).await??, (1, 0));
-        let details = "SELECT id FROM library_files WHERE path='Alpha/tvshow.nfo'";
+        // The videos beside it are read anew. The four of Alpha have to stay as
+        // they are, because they prove the folder.
+        assert_eq!(tokio::time::timeout(look, claim(5)).await??.0, 1);
+        let details = "SELECT id FROM library_files WHERE path='Gamma/tvshow.nfo'";
         let before: Uuid = sqlx::query_scalar(details).fetch_one(&pool).await?;
-        let fresh = folder.join("Alpha/.heya-1.part");
-        fs::write(&fresh, "<tvshow><title>Alpha</title></tvshow>")?;
+        let fresh = folder.join("Gamma/.heya-1.part");
+        fs::write(&fresh, "<tvshow><title>Gamma</title></tvshow>")?;
         fs::rename(&fresh, &nfo)?;
         assert_eq!(tokio::time::timeout(look, claim(6)).await??.0, 0);
         let after: Vec<Uuid> = sqlx::query_scalar(details).fetch_all(&pool).await?;
         assert_eq!(after, [before]);
         let kept: i64 = sqlx::query_scalar(
-            "SELECT size_bytes FROM library_files WHERE path='Alpha/tvshow.nfo' AND status='ok'",
+            "SELECT size_bytes FROM library_files WHERE path='Gamma/tvshow.nfo' AND status='ok'",
         )
         .fetch_one(&pool)
         .await?;

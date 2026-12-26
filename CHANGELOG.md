@@ -23,6 +23,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- Details and pictures that are written anew beside the media keep their entry. Before, each of them left an old one behind among the missing files.
 - Titles have the day on which their file came to the storage. 0.1.11 took the oldest time that a network share names, which is often the day of airing, so an old episode that arrived today did not count as new. The next scan of each library sets the days. Where the storage does not know the day, it is the one on which Heya found the title.
 - "Recently added" puts shows in the order of their newest file. Since titles have the day of their file, some shows had the day of another episode.
 - Watching passes over new rights and owners of files. A server that sets them for all files each hour started a scan of whole libraries each time.
