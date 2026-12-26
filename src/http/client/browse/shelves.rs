@@ -272,9 +272,26 @@ pub(super) fn start_history(
     libs: &[Uuid],
     kinds: &[&str],
 ) {
-    let series = kinds.iter().any(|k| matches!(*k, "tv" | "anime"));
-    sql.push("WITH viewer AS (SELECT ").push_bind(user).push("::uuid account_id),
-        activity AS (SELECT p.entity_id AS item_id, b.parent_id,b.kind,b.library_id,
+    const SHOWS: &str = "SELECT root,CASE WHEN watched=total THEN 'watched' ELSE 'in_progress' END,
+            fraction,viewed FROM episode_summary WHERE viewed IS NOT NULL";
+    let show = |kind: &&str| matches!(*kind, "tv" | "anime");
+    let series = kinds.iter().any(show);
+    sql.push("WITH viewer AS (SELECT ")
+        .push_bind(user)
+        .push("::uuid account_id,")
+        .push_bind(libs)
+        .push("::uuid[] AS libraries), ");
+    if series {
+        sql.push(include_str!("shows_watched.sql")).push(", ");
+    }
+    // A list of shows alone needs no episode for itself.
+    if series && kinds.iter().all(show) {
+        sql.push("history(item_id,state,progress,viewed) AS (")
+            .push(SHOWS)
+            .push(") ");
+        return;
+    }
+    sql.push("activity AS (SELECT p.entity_id AS item_id, b.parent_id,b.kind,b.library_id,
         CASE WHEN p.finished OR b.kind='track' THEN 'watched' ELSE 'in_progress' END state,
         CASE WHEN p.finished OR b.kind='track' THEN 1.0
         WHEN p.position_unit='percent' THEN p.position::double precision/100
@@ -302,16 +319,9 @@ pub(super) fn start_history(
         // Said as the index `entity_progress_watched` says it.
         sql.push(" AND NOT p.of_song AND (p.finished OR p.position>0 OR p.reading_progression>0)");
     }
-    sql.push("), ");
+    sql.push("), history AS (SELECT item_id,state,progress,viewed FROM activity");
     if series {
-        sql.push(include_str!("shows_watched.sql")).push(", ");
-    }
-    sql.push("history AS (SELECT item_id,state,progress,viewed FROM activity");
-    if series {
-        sql.push(
-            " UNION ALL SELECT root,CASE WHEN watched=total THEN 'watched' ELSE 'in_progress' END,
-            fraction,viewed FROM episode_summary WHERE viewed IS NOT NULL",
-        );
+        sql.push(" UNION ALL ").push(SHOWS);
     }
     if kinds.contains(&"season") {
         sql.push(

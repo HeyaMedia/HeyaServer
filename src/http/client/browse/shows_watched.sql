@@ -1,30 +1,37 @@
 -- How far the account is in each show that it began. The caller supplies
--- viewer(account_id) and activity. The counters are those of
+-- viewer(account_id,libraries). The counters are those of
 -- `episode_progress.sql`, without the next episode: that needs every episode
 -- in order, this only counts them.
 -- The planner expects a few places where there can be tens of thousands, so
 -- each is looked up on its own and nothing is compared row by row.
-shows_begun AS MATERIALIZED (
-    SELECT r.id,r.library_id FROM (
-        SELECT DISTINCT s.parent_id AS id
-        FROM (SELECT DISTINCT parent_id FROM activity WHERE kind='episode') a
-        CROSS JOIN LATERAL (SELECT parent_id FROM entities
-            WHERE id=a.parent_id AND available AND kind='season' OFFSET 0) s) b
-    CROSS JOIN LATERAL (SELECT e.id,e.library_id FROM entities e JOIN tv_series t ON t.id=e.id
-        WHERE e.id=b.id AND e.available OFFSET 0) r
-), shows_places AS MATERIALIZED (
+shows_places AS MATERIALIZED (
     -- The condition is that of the index `entity_progress_watched`.
     SELECT e.parent_id,e.library_id,count(*) FILTER (WHERE p.finished) AS done,
            max(p.updated_at) AS viewed,
+           -- Whether the account may see an episode that it began here.
+           bool_or(e.seen) AS seen,
            sum(CASE WHEN p.finished THEN 1.0::float8
                     WHEN e.duration_ms>0 THEN least(1.0,p.position::float8/e.duration_ms)
                     ELSE 0.0 END) AS part
     FROM entity_progress p
-    CROSS JOIN LATERAL (SELECT parent_id,library_id,duration_ms FROM entities
+    CROSS JOIN LATERAL (SELECT parent_id,library_id,duration_ms,
+            library_id=ANY((SELECT libraries FROM viewer)::uuid[])
+            -- The age limit, as `rights::age_open!` states it.
+            AND coalesce(min_age,(SELECT age_unrated((SELECT account_id FROM viewer))))
+                <=(SELECT age_ceiling((SELECT account_id FROM viewer))) AS seen
+        FROM entities
         WHERE id=p.entity_id AND kind='episode' AND available OFFSET 0) e
     WHERE p.account_id=(SELECT account_id FROM viewer) AND p.position_unit='ms' AND NOT p.of_song
       AND (p.finished OR p.position>0 OR p.reading_progression>0)
     GROUP BY e.parent_id,e.library_id
+), shows_begun AS MATERIALIZED (
+    SELECT r.id,r.library_id FROM (
+        SELECT DISTINCT s.parent_id AS id
+        FROM (SELECT DISTINCT parent_id FROM shows_places WHERE seen) a
+        CROSS JOIN LATERAL (SELECT parent_id FROM entities
+            WHERE id=a.parent_id AND available AND kind='season' OFFSET 0) s) b
+    CROSS JOIN LATERAL (SELECT e.id,e.library_id FROM entities e JOIN tv_series t ON t.id=e.id
+        WHERE e.id=b.id AND e.available OFFSET 0) r
 ), shows_counted AS MATERIALIZED (
     SELECT r.id AS root,s.id,s.library_id,s.number,s.total FROM shows_begun r
     CROSS JOIN LATERAL (

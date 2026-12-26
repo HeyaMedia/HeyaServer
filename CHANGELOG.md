@@ -12,6 +12,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- The list of shows by last watched, and with only watched, begun or unwatched shows, opens faster again.
 - Films, TV and their recommendations open a little faster for an account with a long history.
 
 ### Fixed
