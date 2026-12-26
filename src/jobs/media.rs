@@ -2,7 +2,10 @@
 //! their results. Neither a scan nor a playback request waits for the queue.
 pub(super) mod artwork;
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, ensure};
 use riverqueue::{
@@ -238,7 +241,10 @@ impl Task {
             ).bind(after).bind(library).bind(item).bind(limit).fetch_all(pool).await?);
         }
         let video = matches!(self, Self::Keyframes | Self::Trickplay);
-        let remote = library.is_some() || !video || super::settings::prepare_all();
+        // One choice for all libraries, wherever their files are.
+        if video && library.is_none() && !super::settings::prepare_all() {
+            return Ok(Vec::new());
+        }
         let mut tx = pool.begin().await?;
         // The planner expects few files and would sort every unfinished one.
         // Walk them in ID order and stop at the limit. A read of all of them
@@ -257,30 +263,28 @@ impl Task {
                AND c.key='share_type' AND c.library_path_id IS NOT NULL
              CROSS JOIN LATERAL (
                SELECT f.library_id,f.id item_id,f.content_stamp stamp
-               FROM library_files f LEFT JOIN sonic_analysis a ON NOT $6 AND a.file_id=f.id
+               FROM library_files f LEFT JOIN sonic_analysis a ON NOT $5 AND a.file_id=f.id
                WHERE f.library_id=l.id AND f.library_path_id=c.library_path_id AND f.id>$1
                  AND ($3::uuid IS NULL OR f.id=$3) AND f.status='ok' AND f.class='primary'
                  AND f.probed_at IS NOT NULL AND NOT f.rescan_needed
                  AND NOT f.inspection_pending AND NOT f.verification_needed
-                 AND CASE WHEN $6 THEN f.duration_ms>0
-                     ELSE $2::uuid IS NOT NULL OR CASE WHEN $7 THEN
+                 AND CASE WHEN $5 THEN f.duration_ms>0
+                     ELSE $2::uuid IS NOT NULL OR CASE WHEN $6 THEN
                        a.loudness_lufs IS NULL OR a.true_peak_dbtp IS NULL
                          OR a.loudness_blocks IS NULL
                        ELSE coalesce(octet_length(a.fingerprint),0)=0 END END
                  AND EXISTS (SELECT FROM file_streams s WHERE s.file_id=f.id AND s.source='embedded'
-                       AND s.kind=CASE WHEN $6 THEN 'video' ELSE 'audio' END)
+                       AND s.kind=CASE WHEN $5 THEN 'video' ELSE 'audio' END)
                ORDER BY f.id LIMIT $4
              ) candidate
              WHERE l.removed_at IS NULL AND ($2 IS NULL OR l.id=$2)
-               AND ($5 OR c.value IN ('file','local'))
-               AND CASE WHEN $6 THEN l.kind IN ('movies','tv','anime') ELSE l.kind='music' END
+               AND CASE WHEN $5 THEN l.kind IN ('movies','tv','anime') ELSE l.kind='music' END
              ORDER BY candidate.item_id LIMIT $4",
         )
         .bind(after)
         .bind(library)
         .bind(item)
         .bind(limit)
-        .bind(remote)
         .bind(video)
         .bind(self == Self::Loudness)
         .fetch_all(&mut *tx)
@@ -308,7 +312,7 @@ pub(crate) async fn queue_fingerprints(
     Ok(())
 }
 
-/// A played file gets both indexes even on a remote library. Hand the work
+/// A played file gets both indexes, whatever is prepared ahead. Hand the work
 /// to River after the ticket commits without delaying the response.
 pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
     // A server without a worker reads the engine settings from here on.
@@ -353,20 +357,59 @@ pub(crate) fn played(pool: &PgPool, id: Uuid, stamp: &str) {
     });
 }
 
-/// Preview pictures of one video library.
-#[derive(Default)]
+/// Trickplay pictures of one video library. A file with sheets beside it and
+/// others that Heya made counts as `beside`.
+#[derive(Default, sqlx::FromRow)]
 pub(crate) struct Previews {
-    pub ready: u64,
+    #[sqlx(try_from = "i64")]
     pub eligible: u64,
+    /// Sheets lie beside the video.
+    #[sqlx(try_from = "i64")]
+    pub beside: u64,
+    /// Heya made them and has them now.
+    #[sqlx(try_from = "i64")]
+    pub made: u64,
     /// Made once, and since then dropped by the cache.
+    #[sqlx(try_from = "i64")]
     pub dropped: u64,
     /// The file itself could not be prepared.
+    #[sqlx(try_from = "i64")]
     pub failed: u64,
     /// Files whose picture name is still to be worked out, in no other number.
+    #[sqlx(default, try_from = "i64")]
     pub uncounted: u64,
-    /// Eligible files without pictures.
-    missing: Vec<Target>,
 }
+
+/// The files that the trickplay task accepts, without those that playback
+/// cannot plan. Read from the kept names, so no file is planned here.
+///
+/// The scan gives each sheet its video, by the same names that playback goes
+/// by, so its rows say which videos have sheets. Nobody has looked into most of
+/// them. A set that was judged at a play and does not fit counts as none.
+const PREVIEWS: &str = "
+    WITH sheets AS MATERIALIZED (
+        SELECT DISTINCT primary_file_id AS id FROM library_files
+        WHERE class='sidecar' AND status='ok' AND path LIKE '%.trickplay/%/0.jpg'
+          AND primary_file_id IS NOT NULL
+    ), found AS (
+        SELECT f.library_id,f.id AS item_id,f.content_stamp AS stamp,m.outcome,
+               s.id IS NOT NULL AND t.pictures IS DISTINCT FROM 0 AS beside,
+               p.name IN (SELECT unnest($2::text[])) AS made
+        FROM library_files f
+        JOIN preview_names p ON p.file_id=f.id AND p.stamp=f.content_stamp
+        LEFT JOIN sheets s ON s.id=f.id
+        LEFT JOIN trickplay_sets t ON t.file_id=f.id AND t.video_stamp=f.content_stamp
+        LEFT JOIN video_made m ON m.file_id=f.id AND m.kind='trickplay'
+          AND m.stamp=$3||':'||f.content_stamp
+        WHERE f.library_id=ANY($1) AND f.status='ok' AND f.class='primary'
+          AND f.probed_at IS NOT NULL AND NOT f.rescan_needed AND NOT f.inspection_pending
+          AND NOT f.verification_needed AND f.duration_ms>0 AND p.name IS NOT NULL
+          AND EXISTS (SELECT FROM libraries l WHERE l.id=f.library_id AND l.removed_at IS NULL
+                      AND l.kind IN ('movies','tv','anime'))
+          AND EXISTS (SELECT FROM libraries_config c WHERE c.library_id=f.library_id
+                      AND c.library_path_id=f.library_path_id AND c.key='share_type')
+          AND NOT EXISTS (SELECT FROM preview_names_due d WHERE d.file_id=f.id)
+    )";
 
 /// Work out up to two batches of the picture names that are due, unless
 /// somebody else is at it.
@@ -380,67 +423,82 @@ pub(crate) async fn name_some_previews(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-/// The same files that the trickplay task accepts, without those that playback
-/// cannot plan. Read from the kept names, so no file is planned here. A file
-/// whose name is still due is not counted but told in `uncounted`.
-pub(crate) async fn previews(pool: &PgPool, library: Uuid) -> Result<Previews> {
-    let mut result = Previews::default();
-    result.uncounted = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*)
+/// These statements read every video. The planner expects a handful and would
+/// look up one by one what it can read at once.
+async fn read_all(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('enable_nestloop','off',true)")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// Count the pictures of these video libraries. A file whose name is still due
+/// is in no number but `uncounted`.
+pub(crate) async fn previews(pool: &PgPool, libraries: &[Uuid]) -> Result<HashMap<Uuid, Previews>> {
+    let names: Vec<_> = http::prepared::preview_names().await?.into_iter().collect();
+    let mut tx = read_all(pool).await?;
+    let counted: Vec<Counted> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{PREVIEWS} SELECT library_id,count(*) AS eligible,
+             count(*) FILTER (WHERE beside) AS beside,
+             count(*) FILTER (WHERE made AND NOT beside) AS made,
+             count(*) FILTER (WHERE NOT made AND NOT beside AND outcome='made') AS dropped,
+             count(*) FILTER (WHERE NOT made AND NOT beside AND outcome='failed') AS failed
+         FROM found GROUP BY library_id"
+    )))
+    .bind(libraries)
+    .bind(names)
+    .bind(http::prepared::FORMAT)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let uncounted: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT l.id,count(*)
          FROM preview_names_due d
          JOIN library_files f ON f.id=d.file_id
          JOIN libraries l ON l.id=f.library_id
          JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id=f.library_path_id
            AND c.key='share_type'
-         WHERE l.id=$1 AND l.removed_at IS NULL AND l.kind IN ('movies','tv','anime')
+         WHERE l.id=ANY($1) AND l.removed_at IS NULL AND l.kind IN ('movies','tv','anime')
            AND f.status='ok' AND f.class='primary' AND f.probed_at IS NOT NULL
            AND NOT f.rescan_needed AND NOT f.inspection_pending
-           AND NOT f.verification_needed AND f.duration_ms>0",
+           AND NOT f.verification_needed AND f.duration_ms>0 GROUP BY l.id",
     )
-    .bind(library)
-    .fetch_one(pool)
-    .await? as u64;
-    let found: Vec<(Uuid, String, String, Option<String>, bool)> = sqlx::query_as(
-        "SELECT f.id,f.content_stamp,p.name,m.outcome,
-                EXISTS(SELECT FROM trickplay_sets t WHERE t.file_id=f.id
-                       AND t.video_stamp=f.content_stamp AND t.pictures>0)
-         FROM libraries l
-         JOIN library_files f ON f.library_id=l.id
-         JOIN libraries_config c ON c.library_id=l.id AND c.library_path_id=f.library_path_id
-           AND c.key='share_type'
-         JOIN preview_names p ON p.file_id=f.id AND p.stamp=f.content_stamp
-         LEFT JOIN video_made m ON m.file_id=f.id AND m.kind='trickplay'
-           AND m.stamp=$2||':'||f.content_stamp
-         WHERE l.id=$1 AND l.removed_at IS NULL AND l.kind IN ('movies','tv','anime')
-           AND f.status='ok' AND f.class='primary' AND f.probed_at IS NOT NULL
-           AND NOT f.rescan_needed AND NOT f.inspection_pending
-           AND NOT f.verification_needed AND f.duration_ms>0 AND p.name IS NOT NULL
-           AND NOT EXISTS (SELECT FROM preview_names_due d WHERE d.file_id=f.id)
-         ORDER BY f.id",
-    )
-    .bind(library)
-    .bind(http::prepared::FORMAT)
+    .bind(libraries)
     .fetch_all(pool)
     .await?;
-    let ready = http::prepared::preview_names().await?;
-    for (item_id, stamp, name, outcome, beside) in found {
-        result.eligible += 1;
-        if beside || ready.contains(&name) {
-            result.ready += 1;
-            continue;
-        }
-        match outcome.as_deref() {
-            Some("made") => result.dropped += 1,
-            Some("failed") => result.failed += 1,
-            _ => {}
-        }
-        result.missing.push(Target {
-            library_id: library,
-            item_id,
-            stamp,
-        });
+    let mut found: HashMap<_, _> = counted
+        .into_iter()
+        .map(|row| (row.library_id, row.previews))
+        .collect();
+    for (library, files) in uncounted {
+        found.entry(library).or_default().uncounted = files as u64;
     }
-    Ok(result)
+    Ok(found)
+}
+
+#[derive(sqlx::FromRow)]
+struct Counted {
+    library_id: Uuid,
+    #[sqlx(flatten)]
+    previews: Previews,
+}
+
+/// The videos of a library that have no pictures of any kind.
+async fn without_previews(pool: &PgPool, library: Uuid) -> Result<Vec<Target>> {
+    let names: Vec<_> = http::prepared::preview_names().await?.into_iter().collect();
+    let mut tx = read_all(pool).await?;
+    let missing = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{PREVIEWS} SELECT library_id,item_id,stamp FROM found
+         WHERE NOT beside AND NOT made ORDER BY item_id"
+    )))
+    .bind([library])
+    .bind(names)
+    .bind(http::prepared::FORMAT)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(missing)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -457,7 +515,7 @@ pub(crate) async fn queue_previews(pool: &PgPool, library: Uuid) -> Result<Queue
     http::prepared::mark_old_names(pool).await?;
     // Every file is queued, so every name is needed first.
     while http::prepared::name_due(pool, true).await? {}
-    let missing = previews(pool, library).await?.missing;
+    let missing = without_previews(pool, library).await?;
     let outstanding: std::collections::HashSet<(String, String)> = sqlx::query_as(
         "SELECT args->>'item_id',args->>'stamp' FROM river_job
          WHERE kind='video_trickplay' AND args->>'library_id'=$1

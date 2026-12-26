@@ -61,6 +61,15 @@ async fn state(admin: &Api<'_>) -> (u64, u64, u64) {
     (of("ready"), of("dropped"), of("failed"))
 }
 
+/// Eligible, beside the video, made by Heya, missing.
+async fn numbers(admin: &Api<'_>) -> (u64, u64, u64, u64) {
+    let found: Value = admin.get(ADMIN).await;
+    let library = &found["libraries"][0];
+    let of = |key: &str| library[key].as_u64().expect("a number");
+    assert_eq!(of("ready"), of("beside") + of("made"));
+    (of("eligible"), of("beside"), of("made"), of("missing"))
+}
+
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
 async fn a_video_is_prepared_once_and_only_its_own_fault_is_kept() {
@@ -157,6 +166,8 @@ async fn a_video_is_prepared_once_and_only_its_own_fault_is_kept() {
         .execute(&db)
         .await
         .unwrap();
+    // Without this choice nothing is prepared ahead, in a local folder either.
+    workers.setting("HEYA_VIDEO_PREPARE", "all");
     let worker = workers.start("worker").await;
     eventually("the walk has run", async || {
         let found: bool =
@@ -221,10 +232,11 @@ async fn pictures_beside_a_video_are_used_while_they_belong_to_it() {
         .cli(&["library", "add", "films", "movies", root])
         .await;
     service.cli(&["library", "scan", "films"]).await;
-    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM library_files WHERE class='primary'")
-        .fetch_one(&db)
-        .await
-        .unwrap();
+    let (id, library): (uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT id,library_id FROM library_files WHERE class='primary'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
     let owner = service.create_account("owner", true).await;
     service.cli(&["user", "grant", "owner", "films"]).await;
     let server = service.start("serve").await;
@@ -238,10 +250,15 @@ async fn pictures_beside_a_video_are_used_while_they_belong_to_it() {
         let [red, _, blue] = picture.get_pixel(160, 90).0;
         if red > blue { "red" } else { "blue" }
     };
+    // They count before anybody has played the video, and nothing is queued.
+    assert_eq!(numbers(&admin).await, (1, 1, 0, 0));
+    let queue = format!("/v1/admin/libraries/{library}/previews");
+    let queued = admin.request(Method::POST, &queue, None, 202).await;
+    assert_eq!(queued["queued"], 0);
     for at in [0, 9_000, 11_500] {
         assert_eq!(color(at).await, "red", "{at}");
     }
-    assert_eq!(state(&admin).await, (1, 0, 0));
+    assert_eq!(numbers(&admin).await, (1, 1, 0, 0));
 
     // Pictures from before the video show something else.
     let earlier = std::time::SystemTime::now() - Duration::from_secs(3600);
@@ -253,7 +270,16 @@ async fn pictures_beside_a_video_are_used_while_they_belong_to_it() {
         .unwrap();
     service.cli(&["library", "scan", "films"]).await;
     assert_eq!(color(0).await, "blue");
-    assert_eq!(state(&admin).await, (0, 0, 0));
+    assert_eq!(numbers(&admin).await, (1, 0, 0, 1));
     assert_eq!(fs::read(&sheet).unwrap(), before);
+    // Heya makes its own instead of those.
+    let queued = admin.request(Method::POST, &queue, None, 202).await;
+    assert_eq!(queued["queued"], 1);
+    let worker = service.start("worker").await;
+    eventually("the pictures are made", async || {
+        (numbers(&admin).await == (1, 0, 1, 0)).then_some(())
+    })
+    .await;
+    worker.stop().await;
     server.stop().await;
 }

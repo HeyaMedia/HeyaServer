@@ -102,8 +102,8 @@ The dispatcher submits up to eight items per task per pass and stops when the qu
 Music measurements run independently of Sonic model inference. Fingerprints stay on the media server.
 Artwork uses the same provider restrictions and local fallbacks as the authenticated artwork endpoint.
 
-By default, the worker prepares local video libraries and videos selected for playback, including SMB files.
-Set `HEYA_VIDEO_PREPARE=all` on the worker to include unplayed SMB videos in the automatic pass.
+By default, the worker prepares a video when somebody plays it. This is the same for local folders and SMB shares.
+Set `HEYA_VIDEO_PREPARE=all` on the worker to prepare every video library ahead of time.
 Both video tasks can read the entire source. Use `--item` or `--limit` to prepare a smaller batch first.
 `HEYA_VIDEO_CACHE_BYTES` limits generated seek indexes and seek-bar pictures under `HEYA_DATA_DIR/video`. The default is 5 GiB.
 When space runs out for a video that somebody plays, Heya removes the oldest generated files. Work ahead stops instead, so it never removes what it has just made. Library files stay untouched.

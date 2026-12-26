@@ -8,7 +8,7 @@ use crate::{
     accelerator::{self, Device, Engine},
     jobs::{media, settings},
     keys::{Key, Scope},
-    library::markers::online,
+    library::markers::{Coverage, coverage, online},
     sonic,
 };
 
@@ -129,12 +129,12 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/previews",
             get_with(previews, |op| {
                 admin(op, "adminPreviews")
-                    .summary("Read timeline preview coverage of each video library")
+                    .summary("Count the videos with trickplay pictures in each library")
                     .response::<200, Json<Previews>>()
             })
             .put_with(set_previews, |op| {
                 admin(op, "adminSetPreviews")
-                    .summary("Choose when timeline previews are prepared")
+                    .summary("Choose when trickplay pictures are made")
                     .response::<204, ()>()
             }),
         )
@@ -142,7 +142,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
             "/v1/admin/libraries/{id}/previews",
             post_with(queue_previews, |op| {
                 let op = admin(op, "adminQueuePreviews")
-                    .summary("Queue the missing timeline previews of a video library");
+                    .summary("Make the missing trickplay pictures of a video library");
                 let op = errors::<400>(op, &["video_library_required"]);
                 errors::<404>(op, &["not_found"]).response::<202, Json<media::QueuedPreviews>>()
             }),
@@ -214,9 +214,21 @@ struct OnlineMarkers {
     online_markers: bool,
 }
 
-async fn markers(_: Admin, State(pool): State<PgPool>) -> Result<Json<OnlineMarkers>> {
-    Ok(Json(OnlineMarkers {
-        online_markers: online::enabled(&pool).await?,
+#[derive(Serialize, JsonSchema)]
+struct SkipMarkers {
+    #[serde(flatten)]
+    setting: OnlineMarkers,
+    /// The movie, TV and anime libraries.
+    libraries: Vec<Coverage>,
+}
+
+async fn markers(_: Admin, State(pool): State<PgPool>) -> Result<Json<SkipMarkers>> {
+    let (enabled, libraries) = tokio::try_join!(online::enabled(&pool), coverage(&pool))?;
+    Ok(Json(SkipMarkers {
+        setting: OnlineMarkers {
+            online_markers: enabled,
+        },
+        libraries,
     }))
 }
 
@@ -614,7 +626,7 @@ async fn set_runtime_limits(
 #[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Generation {
-    /// Local folders in the background. Network folders when a file plays.
+    /// When somebody plays the video, or an administrator asks.
     OnDemand,
     /// Every video library in the background.
     All,
@@ -625,10 +637,17 @@ struct LibraryPreviews {
     library_id: Uuid,
     name: String,
     kind: String,
-    /// Files with preview pictures.
-    ready: u64,
-    /// Files that can have preview pictures.
+    /// Files that can have trickplay pictures: `beside`, `made` and `missing`.
     eligible: u64,
+    /// Files with pictures: `beside` and `made`.
+    ready: u64,
+    /// Files with pictures beside the video.
+    beside: u64,
+    /// Files whose pictures Heya made and keeps in its own folder.
+    made: u64,
+    /// Files without pictures, also when those beside the video do not fit it.
+    /// A request to queue takes exactly these.
+    missing: u64,
     /// Files whose pictures were made and then dropped by the cache. They are
     /// made again when the file is played or an administrator asks.
     dropped: u64,
@@ -662,22 +681,30 @@ async fn previews(_: Admin, State(pool): State<PgPool>) -> Result<Json<Previews>
     media::name_some_previews(&pool)
         .await
         .map_err(ApiError::unavailable)?;
-    let mut libraries = Vec::new();
-    for (library_id, name, kind) in found {
-        let coverage = media::previews(&pool, library_id)
-            .await
-            .map_err(ApiError::unavailable)?;
-        libraries.push(LibraryPreviews {
-            library_id,
-            name,
-            kind,
-            ready: coverage.ready,
-            eligible: coverage.eligible,
-            dropped: coverage.dropped,
-            failed: coverage.failed,
-            uncounted: coverage.uncounted,
-        });
-    }
+    let ids: Vec<_> = found.iter().map(|(id, ..)| *id).collect();
+    let mut counted = media::previews(&pool, &ids)
+        .await
+        .map_err(ApiError::unavailable)?;
+    let libraries = found
+        .into_iter()
+        .map(|(library_id, name, kind)| {
+            let coverage = counted.remove(&library_id).unwrap_or_default();
+            let ready = coverage.beside + coverage.made;
+            LibraryPreviews {
+                library_id,
+                name,
+                kind,
+                eligible: coverage.eligible,
+                ready,
+                beside: coverage.beside,
+                made: coverage.made,
+                missing: coverage.eligible - ready,
+                dropped: coverage.dropped,
+                failed: coverage.failed,
+                uncounted: coverage.uncounted,
+            }
+        })
+        .collect();
     Ok(Json(Previews {
         generation,
         libraries,
