@@ -11,6 +11,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- Home opens fast again for an account with many watched episodes. After an import of 15,000 plays it took up to ten seconds.
 - A film, an episode or a song that plays goes on when the server is restarted or updated. Before, the player had to start it anew, and Jellyfin apps stopped.
 
 ## 0.1.8 - 2026-12-26
