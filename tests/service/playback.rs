@@ -802,6 +802,8 @@ async fn engine_controls_for_cache_conversions_and_previews() {
         (admin.get(previews).await["libraries"][0]["ready"] == 2).then_some(())
     })
     .await;
+    // It would write again between the clearing and the count.
+    worker.stop().await;
     let filled = admin.get(cache).await;
     assert!(filled["files"].as_u64().unwrap() >= 2);
     // A file with an open playback session keeps its cache entries.
@@ -838,7 +840,6 @@ async fn engine_controls_for_cache_conversions_and_previews() {
     ] {
         assert!(audited.iter().any(|row| row == action), "{action}");
     }
-    worker.stop().await;
     server.stop().await;
 }
 
