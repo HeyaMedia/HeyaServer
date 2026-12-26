@@ -5,11 +5,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
-### Fixed
-
-- The analysis of a large music library no longer stands still between groups of 64 songs. Finding the next ones took more than a minute there, and it began only when the last song had ended.
-
-## 0.1.12 - 2026-12-26
+## 0.1.12 - 2026-12-27
 
 ### Added
 
@@ -35,6 +31,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - "Recently added" puts shows in the order of their newest file. Since titles have the day of their file, some shows had the day of another episode.
 - Watching passes over new rights and owners of files. A server that sets them for all files each hour started a scan of whole libraries each time.
 - A server that is told to stop no longer ends with an error because a job did not finish in time. The job goes back to its queue, as before.
+- The analysis of a large music library no longer stands still between groups of 64 songs. Finding the next ones took more than a minute there, and it began only when the last song had ended.
 
 ## 0.1.11 - 2026-12-26
 
