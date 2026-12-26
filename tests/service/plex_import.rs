@@ -68,6 +68,10 @@ struct Plex {
     listed: usize,
     /// Each change takes a while.
     slow: bool,
+    /// The history of the owner, as title and time, newest first.
+    history: Vec<(String, i64)>,
+    /// The filters for watched titles are not honoured.
+    unfiltered: bool,
     /// The change of this number is made and never answered.
     hang_at: Option<usize>,
     /// Where it listens, and the machine ID it gives when it is another.
@@ -363,6 +367,29 @@ async fn sections(headers: HeaderMap) -> Response {
     .into_response()
 }
 
+async fn history(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let plex = shared.lock().unwrap();
+    if token(&headers) != SERVER_TOKEN {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Plays of another user come too: they are never taken.
+    let mine = plex
+        .history
+        .iter()
+        .map(|(item, at)| json!({"ratingKey": item, "viewedAt": at, "accountID": 1}));
+    let other = json!({"ratingKey": "901", "viewedAt": 1_500_000_000, "accountID": 2});
+    let rows: Vec<Value> = if query.get("accountID").map(String::as_str) == Some("1") {
+        mine.chain([other]).collect()
+    } else {
+        Vec::new()
+    };
+    Json(json!({"MediaContainer": {"totalSize": rows.len(), "Metadata": rows}})).into_response()
+}
+
 async fn search(
     State(shared): State<Shared>,
     headers: HeaderMap,
@@ -372,6 +399,23 @@ async fn search(
     let plex = shared.lock().unwrap();
     if token(&headers) != SERVER_TOKEN {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // The state of the user: one section holds the songs, the other films.
+    let state = ["viewCount>>", "viewOffset>>"]
+        .into_iter()
+        .find(|name| query.contains_key(*name));
+    if let Some(filter) = state {
+        let kind = if key == 1 { "track" } else { "movie" };
+        let rows: Vec<&Value> = plex
+            .catalog
+            .iter()
+            .filter(|row| {
+                row["type"] == kind
+                    && (plex.unfiltered || row[filter.trim_end_matches(">>")].is_i64())
+            })
+            .collect();
+        return Json(json!({"MediaContainer": {"totalSize": rows.len(), "Metadata": rows}}))
+            .into_response();
     }
     let rows: Vec<&Value> = plex
         .catalog
@@ -404,6 +448,7 @@ async fn stand_in(shared: Shared) -> (String, Arc<AtomicUsize>) {
         .route("/playlists/{id}/items/{entry}/move", put(move_item))
         .route("/library/sections", get(sections))
         .route("/library/sections/{key}/all", get(search))
+        .route("/status/sessions/history/all", get(history))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let (running, most) = (running.clone(), worst.clone());
             let watched = watched.clone();
@@ -2061,5 +2106,339 @@ async fn plex_reads_the_songs_once_for_a_run() {
         (row().await.1.as_deref() == Some("interrupted")).then_some(())
     })
     .await;
+    server.stop().await;
+}
+
+/// What the user watched and listened to, brought over once, against the
+/// stand-in only.
+#[tokio::test]
+#[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
+async fn plex_play_state() {
+    let shared = Shared::default();
+    let (plex_url, _) = stand_in(shared.clone()).await;
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.setting("HEYA_PLEX_TV_URL", plex_url.clone());
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner_login = service.create_account("owner", true).await;
+    let listener_login = service.create_account("listener", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_login).await;
+    let api = Api::login(&service, &server, &listener_login).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (music, films) = (base.join("Music"), base.join("Films"));
+    for number in 1..=4 {
+        song(&music, number).await;
+    }
+    fs::create_dir_all(films.join("Harbor (2001)")).unwrap();
+    let film = films.join("Harbor (2001)/Harbor (2001).mkv");
+    ffmpeg(
+        &["-f", "lavfi", "-i", "testsrc=size=64x64:duration=30"],
+        &film,
+    )
+    .await;
+    let worker = service.start("worker").await;
+    for (name, kind, path) in [("music", "music", &music), ("films", "movies", &films)] {
+        let library = owner
+            .request(
+                Method::POST,
+                "/v1/admin/libraries",
+                Some(&json!({"name":name,"kind":kind,
+                    "paths":[{"storage":"local","path":path}]})),
+                201,
+            )
+            .await["id"]
+            .take();
+        service.cli(&["user", "grant", "listener", name]).await;
+        owner
+            .request(
+                Method::POST,
+                &format!("/v1/admin/libraries/{}/scans", library.as_str().unwrap()),
+                Some(&json!({})),
+                202,
+            )
+            .await;
+    }
+    visible_tracks(&db, 4).await;
+    eventually("the film is there", async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM entity_files m JOIN entities e ON e.id=m.entity_id
+             WHERE e.kind='movie' AND e.available",
+        )
+        .fetch_one(&db)
+        .await
+        .ok()
+        .filter(|&n| n == 1)
+    })
+    .await;
+    worker.stop().await;
+
+    owner
+        .request(
+            Method::POST,
+            "/v1/admin/service-servers",
+            Some(&json!({"service":"plex","name":"Home","url":plex_url})),
+            201,
+        )
+        .await;
+    shared.lock().unwrap().allowed = true;
+    let sign_in = api
+        .request(
+            Method::POST,
+            "/v1/services/plex/sign-in",
+            Some(&json!({})),
+            200,
+        )
+        .await;
+    let path = format!(
+        "/v1/services/plex/sign-in/{}",
+        sign_in["id"].as_str().unwrap()
+    );
+    choose(&api, &path, MACHINE).await;
+    eventually("signed in", async || {
+        (api.get(&path).await["state"] == "done").then_some(())
+    })
+    .await;
+
+    // Song 1: three plays, two with a date. Song 2: one play, and it was
+    // played here later. Song 3: a count alone. Song 4: never played. One
+    // title is not here. The film was stopped halfway in 2020.
+    const LAST: i64 = 1_700_000_000;
+    let there = |number: u8, count: i64| {
+        let found = file(&music, number);
+        let mut row = entry(0, number, Some(&found.0), found.1);
+        row["viewCount"] = json!(count);
+        row["lastViewedAt"] = json!(LAST);
+        row
+    };
+    let mut gone = entry(0, 8, None, 0);
+    gone["title"] = json!("Elsewhere");
+    gone["viewCount"] = json!(1);
+    let size = fs::metadata(&film).unwrap().len();
+    let film_there = json!({
+        "type": "movie", "ratingKey": "700", "title": "Harbor", "duration": 30_000,
+        "viewOffset": 12_000, "lastViewedAt": 1_600_000_000,
+        "Media": [{"Part": [{"file": "/plex/media/Harbor (2001)/Harbor (2001).mkv",
+            "size": size}]}],
+    });
+    {
+        let mut plex = shared.lock().unwrap();
+        plex.catalog = vec![there(1, 3), there(2, 1), there(3, 2), gone, film_there];
+        plex.history = vec![
+            ("901".into(), LAST),
+            ("902".into(), LAST),
+            ("901".into(), LAST - 5_000),
+        ];
+    }
+    let account: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE username='listener'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    // Song 1 was also heard by ListenBrainz, which keeps the start.
+    sqlx::query(
+        "INSERT INTO play_events(account_id,entity_id,started_at,last_at,completed,
+             device_name,source,scrobbled_at,lastfm_sent_at)
+         SELECT $1,id,to_timestamp($2),to_timestamp($2),true,'ListenBrainz','listenbrainz',
+             now(),now() FROM entities WHERE kind='track' AND display_title='Song 1'",
+    )
+    .bind(account)
+    .bind((LAST - 5_012) as f64)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,finished,
+             last_played_at)
+         SELECT $1,id,'ms',1,true,to_timestamp($2) FROM entities
+         WHERE kind='track' AND display_title='Song 1'",
+    )
+    .bind(account)
+    .bind((LAST - 5_012) as f64)
+    .execute(&db)
+    .await
+    .unwrap();
+    // Song 2 was marked unwatched here after its last play in Plex.
+    sqlx::query(
+        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count,finished)
+         SELECT $1,id,'ms',0,false FROM entities WHERE kind='track' AND display_title='Song 2'",
+    )
+    .bind(account)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let state = async || {
+        sqlx::query_as::<_, (String, i64, bool, i32)>(
+            "SELECT e.display_title,p.position,p.finished,p.play_count
+             FROM entity_progress p JOIN entities e ON e.id=p.entity_id
+             WHERE p.account_id=$1 ORDER BY 1",
+        )
+        .bind(account)
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    let plays = async || -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT e.display_title,p.source FROM play_events p
+             JOIN entities e ON e.id=p.entity_id WHERE p.account_id=$1 ORDER BY 1,2",
+        )
+        .bind(account)
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+    let before = state().await;
+    let preview = async || {
+        let started = api
+            .request(Method::POST, "/v1/services/plex/plays/preview", None, 202)
+            .await;
+        let path = format!(
+            "/v1/services/plex/plays/preview/{}",
+            started["id"].as_str().unwrap()
+        );
+        let done = eventually("read", async || {
+            let job = api.get(&path).await;
+            (job["state"] == "ready" || job["state"] == "failed").then_some(job)
+        })
+        .await;
+        (path, done)
+    };
+    // A preview locks nothing: it is read while a place is being saved.
+    let mut saving = db.begin().await.unwrap();
+    sqlx::query("SELECT FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut *saving)
+        .await
+        .unwrap();
+    sqlx::query("SELECT FROM entity_progress WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut *saving)
+        .await
+        .unwrap();
+    let (job, read) = preview().await;
+    saving.rollback().await.unwrap();
+    assert_eq!(read["state"], "ready", "{read}");
+    assert_eq!(read["history"], true, "{read}");
+    let movie = &read["kinds"][0];
+    let songs = &read["kinds"][1];
+    assert_eq!(
+        (movie["found"].as_i64(), movie["resume"].as_i64()),
+        (Some(1), Some(1))
+    );
+    for (name, number) in [
+        ("found", 3),
+        ("missing", 1),
+        ("watched", 1),
+        // Song 1's other date and Song 2's one.
+        ("plays_dated", 2),
+        // Three in Plex, two here with a date; two counted alone for Song 3.
+        ("plays_only_counted", 3),
+        ("newer_here", 1),
+        ("resume", 0),
+    ] {
+        assert_eq!(songs[name], number, "{name} {read}");
+    }
+    // The preview wrote nothing.
+    assert_eq!(state().await, before);
+    assert_eq!(plays().await.len(), 1);
+    let rows = api.get(&format!("{job}/items?filter=missing")).await;
+    assert_eq!(rows["total"], 1, "{rows}");
+
+    let import = async |job: &str| {
+        api.request(
+            Method::POST,
+            &format!("{job}/import"),
+            Some(&json!({"kinds":["movie","track"]})),
+            202,
+        )
+        .await;
+        eventually("imported", async || {
+            let job = api.get(job).await;
+            (job["state"] == "done").then_some(job)
+        })
+        .await
+    };
+    let imported = import(&job).await;
+    // The import does what the preview said.
+    assert_eq!(imported["kinds"][0], read["kinds"][0]);
+    assert_eq!(imported["kinds"][1], read["kinds"][1]);
+    let after = state().await;
+    let expected = [
+        ("Harbor", 12_000, false, 0),
+        ("Song 1", 0, true, 3),
+        ("Song 2", 0, false, 1),
+        ("Song 3", 0, true, 2),
+    ]
+    .map(|(title, position, finished, count)| (title.to_owned(), position, finished, count));
+    assert_eq!(after, expected);
+    let brought = plays().await;
+    assert_eq!(
+        brought,
+        [
+            ("Song 1", "listenbrainz"),
+            ("Song 1", "plex"),
+            ("Song 2", "plex")
+        ]
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+    );
+    // The resume point keeps the date of Plex.
+    let dated: i64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM p.updated_at)::bigint FROM entity_progress p
+         JOIN entities e ON e.id=p.entity_id WHERE e.kind='movie' AND p.account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(dated, 1_600_000_000);
+
+    // Again: nothing twice.
+    let (job, _) = preview().await;
+    import(&job).await;
+    assert_eq!(state().await, after);
+    assert_eq!(plays().await, brought);
+    let cards = api.get("/v1/services").await;
+    assert_eq!(cards["services"][0]["plays"]["undo"], true, "{cards}");
+
+    // A title that was changed here since keeps its state.
+    sqlx::query(
+        "UPDATE entity_progress p SET play_count=play_count+1 FROM entities e
+         WHERE e.id=p.entity_id AND e.display_title='Song 3' AND p.account_id=$1",
+    )
+    .bind(account)
+    .execute(&db)
+    .await
+    .unwrap();
+    let undone = api
+        .request(Method::DELETE, "/v1/services/plex/plays", None, 200)
+        .await;
+    assert_eq!(undone, json!({"plays":2,"marks":3,"changed_since":1}));
+    let mut left = before.clone();
+    left.push(("Song 3".into(), 0, true, 3));
+    assert_eq!(state().await, left);
+    assert_eq!(plays().await.len(), 1);
+
+    // A server that ignores the filter is not read through.
+    shared.lock().unwrap().unfiltered = true;
+    shared.lock().unwrap().catalog.push(entry(0, 4, None, 0));
+    let (_, failed) = preview().await;
+    assert_eq!(failed["error_code"], "filter_ignored", "{failed}");
+    // An account with a limit gets numbers, never names.
+    shared.lock().unwrap().unfiltered = false;
+    sqlx::query("UPDATE accounts SET max_age=12 WHERE id=$1")
+        .bind(account)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (job, read) = preview().await;
+    assert_eq!(read["state"], "ready", "{read}");
+    let rows = api.get(&format!("{job}/items?filter=missing")).await;
+    assert_eq!(rows["total"], 0, "{rows}");
     server.stop().await;
 }

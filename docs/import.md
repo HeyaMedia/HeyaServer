@@ -77,3 +77,20 @@ rules, or one that the account may not change in Plex, is never written.
 `cargo test -p heya --test service -- --ignored plex_` runs the import against
 an imitation of Plex. `HEYA_PLEX_TV_URL` points the sign-in at an imitation of
 plex.tv and accepts an address on this computer only.
+
+## What was watched and listened to
+
+A person brings over, once and by hand, what their Plex user watched and
+listened to: watched marks, resume points of films and episodes, play counts,
+and the dated history where Plex shows that it is this user's. Heya only reads
+Plex for it.
+
+A preview runs the whole import and takes it back, so its numbers are those of
+the import. The import never makes anything less watched and never sets a resume
+point back. A mark that is newer in Heya stays. A play within its length and a
+minute of a play in Heya is the same play. A count without dates stays a count:
+it raises the play count to Plex's and adds nothing to the history.
+
+One undo takes back what imports brought: their plays, and each title that is
+still as the last import left it. An account with an age limit, or without every
+library, gets numbers for the titles that were not found, without their names.

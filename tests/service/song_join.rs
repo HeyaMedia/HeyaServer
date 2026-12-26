@@ -294,6 +294,9 @@ const GOES: &[&str] = &[
     "music_tracks.id,kind",
     "music_work_credits.album_id",
     "music_work_credits.entity_id",
+    // The progress of the two songs is put together, so it is no longer what
+    // an import left, and its undo would pass the title by.
+    "play_import_items.entity_id",
     "music_works.entity_id",
     "tv_episodes.id,kind",
     "tv_seasons.id,kind",

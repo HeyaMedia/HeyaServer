@@ -12,6 +12,7 @@ pub(crate) mod links;
 pub(crate) mod matching;
 mod merge;
 mod plan;
+pub(crate) mod plays;
 pub(crate) mod plex;
 pub(crate) mod runs;
 pub(crate) mod write;

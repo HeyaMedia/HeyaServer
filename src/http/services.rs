@@ -28,7 +28,7 @@ use crate::{
     services::{
         self, connect,
         links::{self, Choice, Filter},
-        plex, runs, write,
+        plays, plex, runs, write,
     },
 };
 
@@ -99,6 +99,10 @@ struct Card {
     connection: Option<connect::Connection>,
     /// The newest run of this account that the server still knows.
     run: Option<runs::View>,
+    /// The preview or import of plays that the server still knows.
+    play_preview: Option<plays::View>,
+    /// The last import of plays.
+    plays: Option<plays::Last>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -133,6 +137,8 @@ async fn cards(
                 .await
                 .map_err(database)?,
             run: runs::latest(session.user),
+            play_preview: plays::latest(session.user),
+            plays: plays::last(&pool, session.user).await.map_err(failed)?,
         }],
     }))
 }
@@ -142,6 +148,7 @@ async fn disconnect(
     State(pool): State<PgPool>,
 ) -> Result<StatusCode, ApiError> {
     runs::forget(&pool, session.user).await.map_err(database)?;
+    plays::forget(session.user);
     connect::disconnect(&pool, session.user)
         .await
         .map_err(database)?;
@@ -418,6 +425,105 @@ async fn choose_in_run(
     .await
     .map(Json)
     .map_err(failed)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "PlayImportPath")]
+struct PlayPath {
+    id: Uuid,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "PlayImportRowPath")]
+struct PlayRowPath {
+    id: Uuid,
+    position: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "PlayImportWanted")]
+struct PlaysWanted {
+    kinds: Vec<plays::Kind>,
+}
+
+async fn start_plays(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+) -> Result<(StatusCode, Json<plays::View>), ApiError> {
+    let view = plays::start(&pool, session.user).await.map_err(failed)?;
+    Ok((StatusCode::ACCEPTED, Json(view)))
+}
+
+async fn read_plays(
+    SignedIn(session): SignedIn,
+    Path(path): Path<PlayPath>,
+) -> Result<Json<plays::View>, ApiError> {
+    plays::view(session.user, path.id)
+        .map(Json)
+        .map_err(|stop| failed(stop.into()))
+}
+
+async fn stop_plays(
+    SignedIn(session): SignedIn,
+    Path(path): Path<PlayPath>,
+) -> Result<Json<plays::View>, ApiError> {
+    plays::stop(session.user, path.id)
+        .map(Json)
+        .map_err(|stop| failed(stop.into()))
+}
+
+async fn play_rows(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<PlayPath>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<links::Rows>, ApiError> {
+    plays::rows(
+        &pool,
+        session.user,
+        path.id,
+        query.filter.unwrap_or(Filter::Unsure),
+        query.offset,
+        query.limit(),
+    )
+    .await
+    .map(Json)
+    .map_err(failed)
+}
+
+async fn choose_play(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<PlayRowPath>,
+    Json(choice): Json<Choice>,
+) -> Result<Json<plays::View>, ApiError> {
+    plays::choose(&pool, session.user, path.id, path.position, choice)
+        .await
+        .map(Json)
+        .map_err(failed)
+}
+
+async fn import_plays(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+    Path(path): Path<PlayPath>,
+    Json(input): Json<PlaysWanted>,
+) -> Result<(StatusCode, Json<plays::View>), ApiError> {
+    let view = plays::import(&pool, session.user, path.id, input.kinds)
+        .await
+        .map_err(failed)?;
+    Ok((StatusCode::ACCEPTED, Json(view)))
+}
+
+async fn undo_plays(
+    SignedIn(session): SignedIn,
+    State(pool): State<PgPool>,
+) -> Result<Json<plays::Undone>, ApiError> {
+    plays::undo(&pool, session.user)
+        .await
+        .map(Json)
+        .map_err(failed)
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -958,6 +1064,69 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
                     .id("choosePlexPreviewItem")
                     .summary("Choose a title for a previewed entry, leave it out or undo that")
                     .response::<200, Json<links::Row>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/plex/plays",
+            delete_with(undo_plays, |op| {
+                signed_in(op)
+                    .id("undoPlexPlays")
+                    .summary("Take back what imports of plays brought and what is still so")
+                    .response::<200, Json<plays::Undone>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/plex/plays/preview",
+            post_with(start_plays, |op| {
+                errors::<409>(signed_in(op), &["not_connected", "busy"])
+                    .id("startPlexPlays")
+                    .summary("Read what Plex says was watched and listened to, and preview it")
+                    .response::<202, Json<plays::View>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/plex/plays/preview/{id}",
+            get_with(read_plays, |op| {
+                errors::<404>(signed_in(op), &["not_found"])
+                    .id("readPlexPlays")
+                    .summary("Read the progress and the numbers of a preview of plays")
+                    .response::<200, Json<plays::View>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/plex/plays/preview/{id}/stop",
+            post_with(stop_plays, |op| {
+                errors::<404>(signed_in(op), &["not_found"])
+                    .id("stopPlexPlays")
+                    .summary("Stop reading")
+                    .response::<200, Json<plays::View>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/plex/plays/preview/{id}/items",
+            get_with(play_rows, |op| {
+                errors::<404>(signed_in(op), &["not_found"])
+                    .id("listPlexPlayItems")
+                    .summary("Read a page of the unsure or missing titles of a preview")
+                    .response::<200, Json<links::Rows>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/plex/plays/preview/{id}/items/{position}",
+            put_with(choose_play, |op| {
+                errors::<404>(signed_in(op), &["not_found"])
+                    .id("choosePlexPlayItem")
+                    .summary("Choose a title for an unsure entry or leave it out")
+                    .response::<200, Json<plays::View>>()
+            }),
+        )
+        .api_route(
+            "/v1/services/plex/plays/preview/{id}/import",
+            post_with(import_plays, |op| {
+                errors::<409>(signed_in(op), &["preview_gone", "not_connected"])
+                    .id("importPlexPlays")
+                    .summary("Import the ticked kinds of a preview")
+                    .response::<202, Json<plays::View>>()
             }),
         )
         .api_route(

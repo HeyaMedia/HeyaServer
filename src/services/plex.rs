@@ -597,6 +597,21 @@ pub(crate) struct Entry {
     pub(crate) tvdb: Option<String>,
 }
 
+/// A title with what the user of the token watched of it.
+pub(crate) struct Watched {
+    pub(crate) entry: Entry,
+    pub(crate) view_count: i32,
+    pub(crate) offset_ms: i64,
+    pub(crate) viewed_at: Option<DateTime<Utc>>,
+}
+
+fn time(value: &Value) -> Option<DateTime<Utc>> {
+    value
+        .as_i64()
+        .filter(|&at| at > 0)
+        .and_then(|at| DateTime::from_timestamp(at, 0))
+}
+
 fn playlist(value: &Value) -> Option<Playlist> {
     let kind = match value["playlistType"].as_str()? {
         "audio" => "audio",
@@ -784,6 +799,112 @@ impl Server {
             &format!("/playlists/{list}/items/{entry}/move{after}"),
         )
         .await
+    }
+
+    /// The sections that hold films, shows or music, with the kind of their
+    /// titles.
+    pub(crate) async fn sections(&self) -> Result<Vec<(String, &'static str)>, Stop> {
+        let sections = self.get("/library/sections").await?;
+        Ok(sections["Directory"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|directory| {
+                let kind = match directory["type"].as_str()? {
+                    "movie" => "movie",
+                    "show" => "episode",
+                    "artist" => "track",
+                    _ => return None,
+                };
+                Some((id(&directory["key"]).filter(|key| digits(key))?, kind))
+            })
+            .collect())
+    }
+
+    /// One page of the titles of a section that have a `viewCount` or a
+    /// `viewOffset`, and how many there are.
+    pub(crate) async fn watched(
+        &self,
+        section: &str,
+        kind: &str,
+        filter: &str,
+        offset: usize,
+    ) -> Result<(usize, Vec<Watched>), Stop> {
+        let number = match kind {
+            "track" => "10",
+            "episode" => "4",
+            _ => "1",
+        };
+        // Plex writes "greater than" as `>>=`.
+        let mut page = self
+            .get(&format!(
+                "/library/sections/{section}/all?type={number}&{filter}%3E%3E=0&includeGuids=1\
+                 &X-Plex-Container-Start={offset}&X-Plex-Container-Size={PAGE}"
+            ))
+            .await?;
+        let rows = match page["Metadata"].take() {
+            Value::Array(rows) => rows,
+            Value::Null => Vec::new(),
+            _ => return Err(Stop("unreadable")),
+        };
+        let total = page["totalSize"]
+            .as_u64()
+            .map(|n| n as usize)
+            .ok_or(Stop("incomplete"))?;
+        let mut titles = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let title = Watched {
+                entry: entry(row)?,
+                view_count: row["viewCount"]
+                    .as_i64()
+                    .map_or(0, |n| n.clamp(0, i64::from(i32::MAX)) as i32),
+                offset_ms: row["viewOffset"].as_i64().unwrap_or(0).max(0),
+                viewed_at: time(&row["lastViewedAt"]),
+            };
+            // A server that ignores the filter gives every title, and the
+            // whole song list is never read.
+            if title.view_count == 0 && title.offset_ms == 0 && title.viewed_at.is_none() {
+                return Err(Stop("filter_ignored"));
+            }
+            titles.push(title);
+        }
+        Ok((total, titles))
+    }
+
+    /// One page of the history of an account of this server, newest first, as
+    /// title and time. Nothing where this user may not read it.
+    pub(crate) async fn history(
+        &self,
+        account: &str,
+        offset: usize,
+    ) -> Result<Option<(usize, Vec<(String, DateTime<Utc>)>)>, Stop> {
+        if !digits(account) {
+            return Ok(None);
+        }
+        let page = self
+            .get(&format!(
+                "/status/sessions/history/all?accountID={account}&sort=viewedAt%3Adesc\
+                 &X-Plex-Container-Start={offset}&X-Plex-Container-Size={PAGE}"
+            ))
+            .await;
+        let page = match page {
+            Ok(page) => page,
+            Err(Stop("server_unreachable")) => return Err(Stop("server_unreachable")),
+            Err(_) => return Ok(None),
+        };
+        let total = page["totalSize"]
+            .as_u64()
+            .or_else(|| page["size"].as_u64())
+            .map_or(0, |n| n as usize);
+        let rows = page["Metadata"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            // Never the plays of another user, whatever the server answers.
+            .filter(|row| id(&row["accountID"]).as_deref() == Some(account))
+            .filter_map(|row| Some((id(&row["ratingKey"])?, time(&row["viewedAt"])?)))
+            .collect::<Vec<_>>();
+        Ok(Some((total, rows)))
     }
 
     /// The titles of one kind that carry this title, from every section that
