@@ -1419,7 +1419,7 @@ async fn measure(
             complete = false;
             break;
         };
-        if cooling {
+        if cooling || cards(&sample).iter().any(|card| at_fault(key, card)) {
             // Revisit a skipped path after expiry without recording a fake
             // failed probe or invalidating successful samples.
             complete = false;
@@ -1625,6 +1625,28 @@ fn cards(m: &Measurement) -> Vec<String> {
     cards
 }
 
+/// Whether two paths of this card failed within minutes. One card has up to
+/// three, and nobody should wait for the last one then. A failed sample counts
+/// like a failed segment.
+fn at_fault(key: &str, card: &str) -> bool {
+    let state = STATE.lock().unwrap();
+    let failed = state.failures.iter().filter(|((workload, d, e), when)| {
+        workload == key && (d == card || e == card) && when.elapsed() < cooldown(d, e)
+    });
+    failed.count() > 1
+}
+
+/// Let every path of such a card rest.
+async fn rest(key: &str, samples: &mut Vec<Measurement>) {
+    let (resting, others) = std::mem::take(samples)
+        .into_iter()
+        .partition::<Vec<_>, _>(|m| cards(m).iter().any(|card| at_fault(key, card)));
+    *samples = others;
+    for m in resting {
+        failed(key.to_owned(), m).await;
+    }
+}
+
 /// `patience` is how long a graphics card may take for this work. It gets
 /// [`PATIENCE`] in any case.
 pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
@@ -1639,6 +1661,7 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
     let devices = devices().await;
     let mut tried = Vec::new();
     let mut samples = measure(key, encode, hardware_decode, &build, &tried, &devices).await;
+    rest(key, &mut samples).await;
     let preference = preference();
     samples.retain(|m| allowed(&preference, &m.decoder, &m.encoder));
     // A real short segment can succeed even when a longer CPU benchmark
@@ -1653,7 +1676,6 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
         fallback.elapsed_ms = u64::MAX;
     }
     prefer(&preference, &mut samples);
-    let mut suspects: Vec<String> = Vec::new();
     // Reserve the last attempt for software on multi-adapter systems.
     for retries in 0..3 {
         if retries == 2 {
@@ -1695,20 +1717,7 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
         } else {
             failed(key.to_owned(), selected.clone()).await;
         }
-        // One card has up to three paths. When two of them fail, the card is
-        // at fault, and the next segment must not wait for the third.
-        for card in cards(&selected).into_iter().filter(|_| !late) {
-            if !suspects.contains(&card) {
-                suspects.push(card);
-                continue;
-            }
-            let (resting, others): (Vec<_>, Vec<_>) =
-                samples.into_iter().partition(|m| cards(m).contains(&card));
-            samples = others;
-            for m in resting {
-                failed(key.to_owned(), m).await;
-            }
-        }
+        rest(key, &mut samples).await;
         // The others can be unmeasured, because this one was enough.
         if retries == 0 && !samples.iter().any(|m| m.usable && hardware(m)) {
             let more = measure(key, encode, hardware_decode, &build, &tried, &devices).await;
@@ -1717,6 +1726,7 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
                     && allowed(&preference, &m.decoder, &m.encoder)
                     && !tried.contains(&path(m))
             }));
+            rest(key, &mut samples).await;
         }
     }
     bail!(NO_PIPELINE_LEFT)
@@ -2021,6 +2031,14 @@ mod tests {
             measured(bad, 2, &[first], &[]).await,
             [first, "mock:11>mock:11"]
         );
+
+        // After two failed paths the card is at fault, and its third is not
+        // asked. The next film does not ask it either.
+        let dead = &key("dead");
+        let two = [first, "cpu>mock:10"];
+        let left = [first, "cpu>mock:10", "cpu>cpu"];
+        assert_eq!(measured(dead, 1, &two, &[]).await, left);
+        assert_eq!(measured(dead, 1, &two, &[]).await, left);
 
         // Too much to do on the first card: the second one is measured then.
         let busy = &key("busy");
