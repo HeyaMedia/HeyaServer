@@ -210,7 +210,7 @@ Run `make database-test` to check [scan resume](../src/library/scan/folders.rs) 
 
 An administrator can move unwanted files into the folder `.heya-trash` of their library folder.
 Each removal has a folder of its own there, with the old paths inside: `.heya-trash/<removal>/<old path>`.
-The files stay on the same file system, so a removal copies nothing and frees no room.
+The files stay on the same file system, so a removal copies nothing. It frees room only when you delete it from the trash.
 
 Subtitles, lyrics and extras go with their file. The pictures and details that Heya knows in a folder go when no media file stays in it.
 Files that Heya does not know stay. Folders that are empty afterwards are removed.
@@ -218,7 +218,11 @@ A file that changed since the last scan does not move.
 
 The titles leave the library. Their plays, marks and playlists stay, and they work again when the files are back.
 A file goes back only if nothing is at its old place.
-After 30 days the list calls a removal old. Heya deletes nothing from the trash, also not then.
+After 30 days the list calls a removal old. Heya deletes nothing from the trash by itself, also not then.
+
+An administrator can delete single removals for good, or all that are older than a number of days.
+Heya shows the files and their size first. A file that was changed in the trash stays.
+The plays and marks of the titles stay. The files then count as [missing](#missing-files).
 
 The scan and the watching pass over the trash, like over every name that starts with a dot.
 The folder must be writable for Heya. A share needs a [local path](admin.md#a-local-path-for-a-share) for this.

@@ -223,4 +223,52 @@ async fn unwanted_files_go_to_the_trash_and_come_back() {
     assert_eq!(files(&root), all);
     assert_eq!(api.get(TRASH).await, json!([]));
     api.request(Method::POST, &restore, None, 404).await;
+    until(&db, DONE, 0).await;
+
+    // Deleting for good takes what the preview showed and nothing else.
+    let chosen = json!({"items":[alpha]});
+    let shown = api
+        .request(Method::POST, &preview, Some(&chosen), 200)
+        .await;
+    let confirm = json!({"items":[alpha],"count":shown["count"],"size_bytes":shown["size_bytes"]});
+    let removed = api.request(Method::POST, TRASH, Some(&confirm), 200).await;
+    assert_eq!(removed["files"], 3);
+    let removal = removed["id"].as_str().unwrap();
+    let (delete, list) = (format!("{TRASH}/delete"), format!("{TRASH}/delete/preview"));
+    let older = json!({"older_than_days":30});
+    let none = api.request(Method::POST, &list, Some(&older), 200).await;
+    assert_eq!(none["count"], 0, "it is not old yet");
+    sqlx::query("UPDATE trashed_files SET removed_at=removed_at-interval '31 days'")
+        .execute(&db)
+        .await
+        .unwrap();
+    other.request(Method::POST, &list, Some(&older), 403).await;
+    let shown = api.request(Method::POST, &list, Some(&older), 200).await;
+    assert_eq!(shown["count"], 3);
+    assert_eq!(shown["removals"], json!([removal]));
+    let confirm =
+        |count: i64| json!({"removals":[removal],"count":count,"size_bytes":shown["size_bytes"]});
+    other
+        .request(Method::POST, &delete, Some(&confirm(3)), 403)
+        .await;
+    let before = files(&root);
+    api.request(Method::POST, &delete, Some(&confirm(2)), 409)
+        .await;
+    assert_eq!(files(&root), before);
+    // Somebody changed one of them in the trash. It stays.
+    let changed = format!(".heya-trash/{removal}/Alpha (2001)/poster.jpg");
+    fs::write(root.join(&changed), "painted over").unwrap();
+    let deleted = api
+        .request(Method::POST, &delete, Some(&confirm(3)), 200)
+        .await;
+    assert_eq!(deleted["files"], 2);
+    assert_eq!(deleted["failed"][0]["path"], "Alpha (2001)/poster.jpg");
+    let left: BTreeSet<String> = before
+        .into_iter()
+        .filter(|path| !path.starts_with(".heya-trash") || *path == changed)
+        .collect();
+    assert_eq!(files(&root), left);
+    assert_eq!(api.get(TRASH).await[0]["files"], 1);
+    let plays = "SELECT count(*) FROM entity_progress WHERE play_count=3";
+    assert_eq!(number(&db, plays).await, 1);
 }

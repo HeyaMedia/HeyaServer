@@ -4,7 +4,8 @@
 //! over by the scan and the watcher, and a move within the folder neither
 //! copies data nor needs room. The rows of the files stay and count as missing,
 //! so the plays, marks and playlists of their titles stay as well. Heya
-//! deletes nothing from the trash.
+//! deletes nothing from the trash by itself, only when an administrator has seen
+//! the list and confirms it.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -302,14 +303,14 @@ async fn arrived(
 }
 
 #[derive(sqlx::FromRow)]
-struct Lying {
+pub(crate) struct Lying {
     id: Uuid,
-    removal_id: Uuid,
+    pub(crate) removal_id: Uuid,
     library_id: Uuid,
-    library_path_id: Uuid,
+    pub(crate) library_path_id: Uuid,
     file_id: Option<Uuid>,
-    path: String,
-    size_bytes: i64,
+    pub(crate) path: String,
+    pub(crate) size_bytes: i64,
     modified_us: i64,
 }
 
@@ -429,6 +430,123 @@ pub(crate) async fn restore(pool: &PgPool, by: Uuid, removal: Uuid) -> Result<Op
     Ok(Some(outcome))
 }
 
+/// The files in the trash of these removals, and of all that are older than
+/// so many days.
+pub(crate) async fn lying(
+    pool: &PgPool,
+    removals: &[Uuid],
+    older_than_days: Option<i32>,
+) -> Result<Vec<Lying>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{LYING} WHERE t.moved_at IS NOT NULL AND (t.removal_id=ANY($1) OR t.removal_id IN (
+             SELECT removal_id FROM trashed_files GROUP BY removal_id
+             HAVING max(removed_at)<now()-make_interval(days=>$2)))
+         ORDER BY t.removal_id,t.library_path_id,t.path"
+    )))
+    .bind(removals)
+    .bind(older_than_days)
+    .fetch_all(pool)
+    .await?)
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[schemars(rename = "TrashDeleted")]
+pub(crate) struct Deleted {
+    pub(crate) files: u64,
+    /// The room that these files took.
+    pub(crate) size_bytes: i64,
+    /// What stays in the trash.
+    pub(crate) failed: Vec<Failure>,
+}
+
+/// Delete these files from the trash for good. The caller has shown them. A
+/// file that changed in the trash stays. The rows of the files stay as missing,
+/// with the plays and marks of their titles.
+pub(crate) async fn delete(pool: &PgPool, by: Uuid, rows: Vec<Lying>) -> Result<Deleted> {
+    crate::runtime::keeps_files()?;
+    let mut outcome = Deleted {
+        files: 0,
+        size_bytes: 0,
+        failed: Vec::new(),
+    };
+    let mut groups = BTreeMap::<(Uuid, Uuid), Vec<Lying>>::new();
+    for row in rows {
+        let key = (row.library_id, row.library_path_id);
+        groups.entry(key).or_default().push(row);
+    }
+    for ((library, path_id), rows) in groups {
+        let roots = Root::for_library(pool, library).await?;
+        let Some(root) = roots.iter().find(|root| root.id == path_id) else {
+            continue;
+        };
+        // Out of reach says nothing about the files.
+        let folder = match volume::writable(pool, root).await? {
+            Ok(folder) => folder,
+            Err(reason) => {
+                outcome.failed.extend(rows.into_iter().map(|row| Failure {
+                    path: row.path,
+                    reason: reason.clone(),
+                }));
+                continue;
+            }
+        };
+        let mut tx = pool.begin().await?;
+        // Nobody puts them back meanwhile.
+        paths::lock(&mut tx, library).await?;
+        let (gone, files, size_bytes, failed) = tokio::task::spawn_blocking(move || {
+            let (mut gone, mut files, mut size_bytes) = (Vec::new(), 0, 0);
+            let mut failed = Vec::new();
+            for row in rows {
+                let at = place(row.removal_id, &row.path);
+                match write::discard(&folder, Path::new(FOLDER), &at, row.seen()) {
+                    Ok(there) => {
+                        if there {
+                            files += 1;
+                            size_bytes += row.size_bytes;
+                        }
+                        if let Err(error) = write::remove_empty(&folder, &at) {
+                            tracing::debug!(%error, "an empty folder stays in the trash");
+                        }
+                        gone.push((row.id, row.removal_id));
+                    }
+                    Err(error) => failed.push(Failure {
+                        path: row.path,
+                        reason: match error {
+                            write::Refused::Foreign => {
+                                "the file was changed in the trash".to_owned()
+                            }
+                            error => error.to_string(),
+                        },
+                    }),
+                }
+            }
+            (gone, files, size_bytes, failed)
+        })
+        .await?;
+        let ids: Vec<Uuid> = gone.iter().map(|(id, _)| *id).collect();
+        sqlx::query("DELETE FROM trashed_files WHERE id=ANY($1)")
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
+        let removals: BTreeSet<Uuid> = gone.into_iter().map(|(_, removal)| removal).collect();
+        for removal in removals {
+            audit_by(
+                &mut tx,
+                By::Account(by),
+                "files.deleted",
+                "removal",
+                removal,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        outcome.files += files;
+        outcome.size_bytes += size_bytes;
+        outcome.failed.extend(failed);
+    }
+    Ok(outcome)
+}
+
 /// A scan of the top folders that hold these files.
 fn scan_of(library: Uuid, path_id: Uuid, files: &[Lying]) -> Scan {
     let tops: BTreeSet<&str> = files
@@ -510,7 +628,7 @@ pub(crate) struct Removal {
     folders: Vec<String>,
     /// The first old paths.
     examples: Vec<String>,
-    /// More than 30 days ago. Heya still keeps the files.
+    /// More than 30 days ago. Heya keeps the files until somebody deletes them.
     old: bool,
 }
 

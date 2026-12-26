@@ -11,7 +11,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 - A television can sign in to the API for Jellyfin apps with a code of six digits ("Quick Connect"). Somebody who is signed in to Heya types the code and allows the device.
 - A client can also look at scans, task runs, the overview, hardware, the video cache, sign-ins, log counts and the file lists of a library over its open WebSocket.
 - An app for Jellyfin can send its log after a failure. Heya keeps the newest 20 in `app-reports` in its data directory.
-- An administrator can move unwanted files into a trash and put them back, under `/v1/admin/trash`. A preview shows the files, their size, and the plays, marks and playlists of each title. Heya never empties the trash.
+- An administrator can move unwanted files into a trash and put them back, under `/v1/admin/trash`. A preview shows the files, their size, and the plays, marks and playlists of each title. What lies there can be deleted for good, one removal or all older than some days, after a list with the size. Heya never does that by itself.
 
 ### Changed
 

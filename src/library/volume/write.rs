@@ -1,6 +1,7 @@
 //! The only place that writes into a library. It adds files, and it replaces,
 //! moves and removes those that still are as Heya wrote them. A file of
-//! somebody else is only ever moved, into the trash of its library and back.
+//! somebody else is only ever moved, into the trash of its library and back,
+//! and removed only from there.
 //!
 //! Every folder on the way is opened from the one above it without following a
 //! link, so a name can never lead out of the library. A file is complete under
@@ -405,6 +406,28 @@ pub(crate) fn relocate(root: &Path, from: &Path, to: &Path, seen: Seen) -> Resul
     Ok(true)
 }
 
+/// Delete a file of somebody else for good, below the folder `trash` only.
+/// `false` when it is not there any more.
+pub(crate) fn discard(root: &Path, trash: &Path, path: &Path, seen: Seen) -> Result<bool, Refused> {
+    if trash.as_os_str().is_empty() || !path.starts_with(trash) {
+        return Err(Refused::Outside);
+    }
+    let (folder, at) = match Folder::of(root, path, None) {
+        Err(Refused::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        found => found?,
+    };
+    let at = name(at)?;
+    let Some(stat) = folder.stat(&at)? else {
+        return Ok(false);
+    };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG || !seen.is(&stat) {
+        return Err(Refused::Foreign);
+    }
+    folder.unlink(&at, false)?;
+    folder.0.sync_all()?;
+    Ok(true)
+}
+
 /// Whether a file of this size and time is there.
 pub(crate) fn is_there(root: &Path, path: &Path, seen: Seen) -> Result<bool, Refused> {
     let (folder, at) = match Folder::of(root, path, None) {
@@ -569,6 +592,20 @@ mod tests {
         ));
         assert_eq!(fs::read(root.join(old)).unwrap(), b"other");
         assert!(is_there(&root, new, seen).unwrap());
+        // Only what lies in the trash and is unchanged can be deleted.
+        let bin = Path::new(".bin");
+        let out = Path::new(".bin/../Band/Album/1.flac");
+        for (trash, path) in [(bin, old), (bin, out), (Path::new(""), old)] {
+            assert!(matches!(
+                discard(&root, trash, path, Seen { size: 5, ..seen }),
+                Err(Refused::Outside)
+            ));
+        }
+        assert!(matches!(
+            discard(&root, bin, new, changed[0]),
+            Err(Refused::Foreign)
+        ));
+        assert!(root.join(old).exists() && root.join(new).exists());
         fs::remove_file(root.join(old)).unwrap();
         assert!(relocate(&root, new, old, seen).unwrap());
         assert_eq!(fs::read(root.join(old)).unwrap(), b"song");
@@ -577,6 +614,11 @@ mod tests {
         let link = Path::new("link.flac");
         assert!(relocate(&root, link, new, seen).is_err());
         assert!(relocate(&root, old, Path::new("../1.flac"), seen).is_err());
+        assert!(relocate(&root, old, new, seen).unwrap());
+        symlink(root.join(new), root.join(".bin/link.flac")).unwrap();
+        assert!(discard(&root, bin, Path::new(".bin/link.flac"), seen).is_err());
+        assert!(discard(&root, bin, new, seen).unwrap());
+        assert!(!discard(&root, bin, new, seen).unwrap());
     }
 
     #[test]
