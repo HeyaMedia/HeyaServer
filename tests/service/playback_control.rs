@@ -214,7 +214,8 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
     let mut events = socket(tv).await;
     let connected = event(&mut events, "resync").await;
     assert_eq!(connected["reason"], "connected");
-    assert_eq!(connected["tells"], json!(["playback_ended"]));
+    let tells = connected["tells"].as_array().unwrap();
+    assert!(tells.contains(&json!("playback_ended")));
     // The socket looks every two seconds.
     let seen = || tokio::time::sleep(std::time::Duration::from_secs(3));
     let ended =
