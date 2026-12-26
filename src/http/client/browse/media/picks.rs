@@ -79,12 +79,19 @@ pub(super) async fn more_by(
         "WITH played AS (
             SELECT * FROM unnest($1::uuid[],$6::float8[]) AS p(id,n)
          ), top AS (
-            SELECT artist.id,artist.display_title AS name FROM played
-            JOIN entities artist ON artist.id=played.id AND artist.available AND artist.kind='artist'
-            WHERE (SELECT count(*) FROM (
-                SELECT 1 FROM entities a WHERE a.parent_id=artist.id AND a.kind='album'
-                    AND a.available AND a.library_id=ANY($2) LIMIT $4) enough)>=$4
-            ORDER BY played.n DESC,artist.id LIMIT 10
+            -- The artists in their order, each tried until ten have enough
+            -- albums. A nested loop keeps the order of its outer rows.
+            SELECT artist.id,artist.name
+            FROM (SELECT id,n FROM played ORDER BY n DESC,id OFFSET 0) played
+            CROSS JOIN LATERAL (
+                SELECT a.id,a.display_title AS name FROM entities a
+                WHERE a.id=played.id AND a.available AND a.kind='artist'
+                    AND (SELECT count(*) FROM (
+                        SELECT 1 FROM entities b WHERE b.parent_id=a.id AND b.kind='album'
+                            AND b.available AND b.library_id=ANY($2) LIMIT $4) enough)>=$4
+                OFFSET 0
+            ) artist
+            LIMIT 10
          ), chosen AS (
             SELECT id,name FROM top ORDER BY hashtextextended(id::text,$3) LIMIT 1
          ) SELECT name,ARRAY(SELECT a.id FROM entities a
@@ -121,26 +128,30 @@ pub(super) async fn more_in_genre(
     copies: &copies::Copies,
 ) -> sqlx::Result<Option<Pick>> {
     let heard = listened(pool, user, libs, copies).await?;
-    let played = heard.iter().filter(|heard| heard.plays > 0);
-    let albums: Vec<Uuid> = played.clone().map(|heard| heard.album).collect();
-    let artists: Vec<Option<Uuid>> = played.clone().map(|heard| heard.artist).collect();
-    let taste: Vec<f64> = played.map(|heard| heard.taste).collect();
+    // An artist's genres count once for each played album, so its taste is
+    // summed first and they are looked up once.
+    let mut taste = HashMap::new();
+    for heard in heard.iter().filter(|heard| heard.plays > 0) {
+        for id in [Some(heard.album), heard.artist].into_iter().flatten() {
+            *taste.entry(id).or_insert(0.0) += heard.taste;
+        }
+    }
+    let (ids, taste): (Vec<Uuid>, Vec<f64>) = taste.into_iter().unzip();
     let mut genres: Vec<String> = sqlx::query_scalar(
         "WITH played AS (
-            SELECT * FROM unnest($1::uuid[],$2::uuid[],$3::float8[]) AS p(id,artist,n)
+            SELECT * FROM unnest($1::uuid[],$2::float8[]) AS p(id,n)
          ), top AS (
             SELECT g.value FROM played
             -- The length lets the small index of genres answer alone.
-            JOIN entities_details g ON g.entity_id IN (played.id,played.artist) AND g.key='genre'
+            JOIN entities_details g ON g.entity_id=played.id AND g.key='genre'
                 AND octet_length(g.value)<=2500
             -- Listeners also file years and decades as genres.
             WHERE g.value !~ '^[0-9]+s?$'
               AND g.value NOT IN ('unknown','misc','miscellaneous','other','seen live')
             GROUP BY g.value ORDER BY sum(played.n) DESC,g.value LIMIT 5
-         ) SELECT value FROM top ORDER BY hashtextextended(value,$4)",
+         ) SELECT value FROM top ORDER BY hashtextextended(value,$3)",
     )
-    .bind(albums)
-    .bind(artists)
+    .bind(ids)
     .bind(taste)
     .bind(today() as i64)
     .fetch_all(pool)
