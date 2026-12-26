@@ -2,7 +2,7 @@
 [package]
 name = "heya-metadata-api"
 description = "Shared Heya metadata HTTP types"
-version = "0.1.15"
+version = "0.1.16"
 edition = "2024"
 publish = false
 [dependencies]

@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-26
+
 The first public version of the new Heya Server.
 
 ### Libraries
