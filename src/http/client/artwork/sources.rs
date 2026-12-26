@@ -75,6 +75,11 @@ impl Source {
         (self.file.library_path_id, self.file.path.clone())
     }
 
+    /// Whether the file can be opened now.
+    pub(super) async fn opens(&self, pool: &PgPool) -> bool {
+        files::open(pool, &self.file).await.is_ok()
+    }
+
     /// Read a sidecar in place, or extract an embedded cover to keep as the original.
     pub(super) async fn original(&self, pool: &PgPool, role: Role, width: u32) -> Option<Original> {
         let file = files::open(pool, &self.file).await.ok()?;

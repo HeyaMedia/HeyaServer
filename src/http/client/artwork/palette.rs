@@ -52,7 +52,7 @@ pub struct ArtworkPalette {
 /// A picture whose colors are asked for.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Asked {
+struct AskedPicture {
     id: Uuid,
     role: Role,
 }
@@ -62,7 +62,7 @@ struct Asked {
 struct PalettesBody {
     /// At most 100 pictures.
     #[schemars(length(max = 100))]
-    items: Vec<Asked>,
+    items: Vec<AskedPicture>,
 }
 
 /// The main colors of one of the pictures that were asked for.
@@ -153,7 +153,7 @@ async fn palettes(
     let ids: Vec<Uuid> = body.items.iter().map(|asked| asked.id).collect();
     // Only what the account may see has a version here.
     let versions = versions(&pool, session.user, &ids).await?;
-    let version = |asked: &Asked| versions.get(&(asked.id, asked.role.name()));
+    let version = |asked: &AskedPicture| versions.get(&(asked.id, asked.role.name()));
     let wanted: Vec<String> = body.items.iter().filter_map(version).cloned().collect();
     let mut found = known(&pool, &wanted).await?;
     let mut missing = Vec::new();
@@ -166,8 +166,12 @@ async fn palettes(
         }
     }
     let mut made = make(pool, session.user, missing);
+    let mut without = HashSet::new();
     while let Ok(Some((version, colors))) = tokio::time::timeout_at(end, made.recv()).await {
-        found.insert(version, colors);
+        match colors {
+            Some(colors) => _ = found.insert(version, colors),
+            None => _ = without.insert(version),
+        }
     }
     let palettes = body
         .items
@@ -177,7 +181,7 @@ async fn palettes(
             Some(version) => {
                 let colors = found.get(version).cloned();
                 KnownPalette {
-                    later: colors.is_none(),
+                    later: colors.is_none() && !without.contains(version),
                     colors,
                 }
             }
@@ -254,6 +258,25 @@ async fn read(
     Ok(Some((colors, !stale)))
 }
 
+/// Whether the item has no such picture, and not only one that cannot be read
+/// now. A provider's picture can always come later.
+async fn without_picture(
+    pool: &PgPool,
+    item: &sources::Item,
+    id: Uuid,
+    role: Role,
+) -> sqlx::Result<bool> {
+    if item.provider(role).is_some() {
+        return Ok(false);
+    }
+    for source in item.local_sources(pool, id, role).await? {
+        if !source.opens(pool).await {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Note that the colors of this version are being found. False when they are
 /// already, or when enough others wait.
 fn begin(version: &str) -> bool {
@@ -273,13 +296,14 @@ impl Drop for Running {
     }
 }
 
-/// Find and keep the colors of these pictures. The work goes on when nobody
-/// waits for the results any more.
+/// Find and keep the colors of these pictures. A result without colors is a
+/// picture that does not exist. That is not kept, because one can come under
+/// the same version. The work goes on when nobody waits for the results.
 fn make(
     pool: PgPool,
     account: Uuid,
     missing: Vec<(Uuid, Role, String)>,
-) -> mpsc::Receiver<(String, Vec<String>)> {
+) -> mpsc::Receiver<(String, Option<Vec<String>>)> {
     let (done, results) = mpsc::channel(MAX_ASKED);
     for (id, role, version) in missing {
         let (pool, done) = (pool.clone(), done.clone());
@@ -293,11 +317,16 @@ fn make(
                 let Some(item) = sources::Item::get(&pool, id, account).await? else {
                     return Ok(None);
                 };
-                let Some((colors, true)) = read(&pool, &item, id, role).await? else {
-                    return Ok(None);
-                };
-                keep(&pool, version, &colors).await?;
-                Ok::<_, sqlx::Error>(Some(colors))
+                match read(&pool, &item, id, role).await? {
+                    Some((colors, true)) => {
+                        keep(&pool, version, &colors).await?;
+                        Ok::<_, sqlx::Error>(Some(Some(colors)))
+                    }
+                    Some((_, false)) => Ok(None),
+                    None => Ok(without_picture(&pool, &item, id, role)
+                        .await?
+                        .then_some(None)),
+                }
             };
             match work.await {
                 Ok(Some(colors)) => _ = done.send((version.clone(), colors)).await,

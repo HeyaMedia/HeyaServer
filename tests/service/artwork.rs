@@ -1011,6 +1011,45 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
         .await
         .unwrap();
     assert_eq!(choices, 0);
+
+    // An album without a picture has an address, from the file that could hold
+    // one. No picture is an answer, and a file that is away is none.
+    let bare = directory.join("Music/Bare Band/Silent/01 Quiet.mp3");
+    fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    fs::copy(directory.join("sine.mp3"), &bare).unwrap();
+    service.cli(&["library", "scan", "songs"]).await;
+    let silent = media_id(
+        db,
+        "SELECT a.id FROM entities a JOIN entities p ON p.id=a.parent_id
+         WHERE a.kind='album' AND p.title='Bare Band'",
+    )
+    .await;
+    let shown = http
+        .get(&format!("/v1/items/{silent}"), 200, token, None)
+        .await
+        .0;
+    address(shown);
+    let asked = json!({"items":[{"id":silent,"role":"cover"}]});
+    let missing = directory.join("quiet.away");
+    fs::rename(&bare, &missing).unwrap();
+    let away = alice
+        .request(Method::POST, palettes, Some(&asked), 200)
+        .await;
+    assert_eq!(away["palettes"], json!([{"colors":null,"later":true}]));
+    fs::rename(&missing, &bare).unwrap();
+    // The move changed its times, so it counts as another file until a scan.
+    service.cli(&["library", "scan", "songs"]).await;
+    let none = alice
+        .request(Method::POST, palettes, Some(&asked), 200)
+        .await;
+    assert_eq!(none["palettes"], json!([nothing]));
+    sqlx::query(
+        "DELETE FROM entities WHERE id=$1 OR id=(SELECT parent_id FROM entities WHERE id=$1)",
+    )
+    .bind(silent)
+    .execute(db)
+    .await
+    .unwrap();
     server.stop().await;
 }
 
