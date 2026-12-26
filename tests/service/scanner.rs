@@ -113,7 +113,7 @@ fn wrap_tools(service: &mut Service, tools: &Path) {
             &format!(
                 r#"#!/bin/sh
 # A question about what the tool can do reads no file.
-case "$*" in *"-h filter="*) exec "${env}" "$@";; esac
+case "$*" in *"-h filter="*|"-hide_banner -filters") exec "${env}" "$@";; esac
 printf '%s\n' '{name}' >>"$SCAN_TEST_TOOLS/reads"
 for target; do :; done
 case "$target" in *"A Change (2020).mp4")
@@ -223,7 +223,7 @@ impl Scanner<'_> {
             scanned[0]["summary"],
             "12 files observed, 5 awaiting processing"
         );
-        assert!(reads(tools).is_empty());
+        assert_eq!(reads(tools), [""; 0]);
         assert_eq!(
             count(
                 db,

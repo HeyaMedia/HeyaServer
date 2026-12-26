@@ -938,12 +938,21 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
         {"id":album,"role":"logo"},
     ]});
     let palettes = "/v1/artwork/palettes";
-    let first = alice
-        .request(Method::POST, palettes, Some(&asked), 200)
-        .await;
     let nothing = json!({"colors":null});
-    assert_eq!(first["palettes"][0], json!({"colors":null,"later":true}));
-    let poster = first["palettes"][1]["colors"].as_array().unwrap();
+    let later = json!({"colors":null,"later":true});
+    // An answer takes about a second, and a slow machine may need more for the
+    // colors of the poster. They say so until they are there.
+    let first = eventually("the colors of the poster", async || {
+        let answer = alice
+            .request(Method::POST, palettes, Some(&asked), 200)
+            .await;
+        assert_eq!(answer["palettes"][0], later, "{answer}");
+        (answer["palettes"][1] != later).then_some(answer)
+    })
+    .await;
+    let poster = first["palettes"][1]["colors"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{first}"));
     assert!((1..=5).contains(&poster.len()), "{first}");
     assert_eq!(first["palettes"][2], nothing);
     assert_eq!(first["palettes"][3], nothing);
@@ -966,18 +975,13 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
     let (own, headers) = http.get(&chosen, 200, token, None).await;
     assert_ne!(headers[header::CACHE_CONTROL], "private, max-age=60");
     assert_ne!(own, stand_in);
-    let mut second = alice
-        .request(Method::POST, palettes, Some(&asked), 200)
-        .await;
-    for _ in 0..20 {
-        if second["palettes"][0]["later"].is_null() {
-            break;
-        }
-        sleep(Duration::from_millis(200)).await;
-        second = alice
+    let second = eventually("the colors of the cover", async || {
+        let answer = alice
             .request(Method::POST, palettes, Some(&asked), 200)
             .await;
-    }
+        answer["palettes"][0]["later"].is_null().then_some(answer)
+    })
+    .await;
     assert_eq!(second["palettes"][0]["colors"].as_array().unwrap().len(), 1);
     assert_eq!(second["palettes"][1], first["palettes"][1]);
     // The answer for one picture is the same, from the same table.
