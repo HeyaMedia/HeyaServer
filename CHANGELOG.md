@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- A search for music by its sound says the parts of its reason one by one in `reason_say`, for clients in other languages.
 - The credit of lyrics, the name of a listening party and the playback summary say the name or number inside them on its own, for clients in other languages.
 - A mix says what its English title and description are about, in `title_say` and `description_say`, so that a client in another language can write them itself. Mixes from before say it once they are made anew.
 

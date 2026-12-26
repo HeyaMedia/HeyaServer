@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use sqlx::PgConnection;
 
 use super::*;
+use crate::http::say::Say;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -12,6 +15,8 @@ pub(super) struct QueryText {
 pub(super) struct Matches {
     ids: Vec<Uuid>,
     reason: String,
+    /// The parts of the reason, in its order, for other languages.
+    reason_say: Vec<Say>,
     approximate: bool,
 }
 
@@ -104,7 +109,7 @@ impl Features {
                 _ => filters.styles.push(word.to_owned()),
             }
         }
-        if filters.description().is_empty()
+        if filters.terms().is_empty()
             || filters
                 .lower
                 .zip(filters.upper)
@@ -145,26 +150,47 @@ impl Features {
         sonic::text::embed(prompt.trim()).await
     }
 
-    fn description(&self) -> String {
-        let mut terms = self.styles.clone();
-        terms.extend(
-            self.tags
-                .iter()
-                .map(|tag| tag.trim_start_matches("mood_").to_owned()),
-        );
+    /// What was understood, each part in English and as a code.
+    fn terms(&self) -> Vec<(String, Say)> {
+        let mut terms: Vec<_> = self
+            .styles
+            .iter()
+            .map(|word| (word.clone(), Say::one("word", "word", word.as_str())))
+            .collect();
+        terms.extend(self.tags.iter().map(|tag| {
+            let sound = tag.trim_start_matches("mood_");
+            (sound.to_owned(), Say::one("sound", "sound", sound))
+        }));
         if self.instrumental {
-            terms.push("instrumental".into());
+            let sound = "instrumental";
+            terms.push((sound.into(), Say::one("sound", "sound", sound)));
         }
         if let Some(key) = &self.key {
-            terms.push(key.clone());
+            terms.push((key.clone(), Say::one("key", "key", key.as_str())));
         }
+        // Tempos are read as whole numbers.
         match (self.lower, self.upper) {
-            (Some(lo), Some(hi)) => terms.push(format!("{lo}–{hi} BPM")),
-            (Some(lo), None) => terms.push(format!("{lo}+ BPM")),
-            (None, Some(hi)) => terms.push(format!("up to {hi} BPM")),
+            (Some(lo), Some(hi)) => terms.push((
+                format!("{lo}–{hi} BPM"),
+                Say {
+                    code: "tempo_between",
+                    values: BTreeMap::from([
+                        ("from", (lo as i64).into()),
+                        ("to", (hi as i64).into()),
+                    ]),
+                },
+            )),
+            (Some(lo), None) => terms.push((
+                format!("{lo}+ BPM"),
+                Say::one("tempo_from", "from", lo as i64),
+            )),
+            (None, Some(hi)) => terms.push((
+                format!("up to {hi} BPM"),
+                Say::one("tempo_to", "to", hi as i64),
+            )),
             _ => {}
         }
-        terms.join(" · ")
+        terms
     }
 }
 
@@ -281,6 +307,41 @@ fn keep_matches(ranked: &mut Vec<(Uuid, f32)>) {
 
 #[cfg(test)]
 #[test]
+fn a_reason_says_its_parts() {
+    let said = |text| {
+        let (words, codes): (Vec<_>, Vec<_>) = Features::parse(text)
+            .ok()
+            .unwrap()
+            .terms()
+            .into_iter()
+            .unzip();
+        (words.join(" · "), serde_json::json!(codes))
+    };
+    assert_eq!(
+        said("calm instrumental jazz under 100 bpm in A minor"),
+        (
+            "jazz · relaxed · instrumental · a minor · up to 100 BPM".to_owned(),
+            serde_json::json!([
+                {"code": "word", "values": {"word": "jazz"}},
+                {"code": "sound", "values": {"sound": "relaxed"}},
+                {"code": "sound", "values": {"sound": "instrumental"}},
+                {"code": "key", "values": {"key": "a minor"}},
+                {"code": "tempo_to", "values": {"to": 100}},
+            ])
+        )
+    );
+    assert_eq!(
+        said("120 bpm"),
+        (
+            "115–125 BPM".to_owned(),
+            serde_json::json!([{"code": "tempo_between", "values": {"from": 115, "to": 125}}])
+        )
+    );
+    assert_eq!(said("fast").0, "125+ BPM");
+}
+
+#[cfg(test)]
+#[test]
 fn description_filters_and_similarity_floor() {
     let filters = Features::parse("rainy night drive instrumental jazz under 100 BPM in A minor")
         .ok()
@@ -340,9 +401,11 @@ pub(super) async fn query(
         .collect();
     let ids = mixes::feature_matches(&mut tx, session.user, &scores).await?;
     tx.commit().await?;
+    let (reason, reason_say): (Vec<_>, Vec<_>) = filters.terms().into_iter().unzip();
     Ok(Json(Matches {
         ids,
-        reason: filters.description(),
+        reason: reason.join(" · "),
+        reason_say,
         approximate: true,
     }))
 }
