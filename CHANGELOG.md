@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- The list of shows opens faster by last watched, and when only watched or unwatched shows are asked for.
+
 ## 0.1.9 - 2026-12-26
 
 ### Changed

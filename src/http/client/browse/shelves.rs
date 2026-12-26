@@ -288,7 +288,8 @@ pub(super) fn start_history(
             ELSE p.updated_at END viewed
         FROM entity_progress p JOIN entities b ON b.id=p.entity_id CROSS JOIN viewer v
         WHERE p.account_id=v.account_id AND b.available AND b.kind<>'series'")
-        .push(crate::rights::age_open!("b", "v.account_id"))
+        // Asked once, not for each place.
+        .push(crate::rights::age_open!("b", "(SELECT account_id FROM viewer)"))
         .push("
         -- A song has no place; its history is that it was played.
         AND (p.finished OR p.reading_progression>0
@@ -303,17 +304,7 @@ pub(super) fn start_history(
     }
     sql.push("), ");
     if series {
-        sql.push(
-            "roots AS (
-            SELECT DISTINCT r.id,r.library_id,
-                CASE WHEN t.anime THEN 'anime' ELSE 'tv' END AS kind FROM activity a
-            JOIN entities s ON s.id=a.parent_id AND s.available AND s.kind='season'
-            JOIN entities r ON r.id=s.parent_id AND r.available
-            JOIN tv_series t ON t.id=r.id
-            WHERE a.kind='episode'), ",
-        )
-        .push(progress::EPISODES)
-        .push(", ");
+        sql.push(include_str!("shows_watched.sql")).push(", ");
     }
     sql.push("history AS (SELECT item_id,state,progress,viewed FROM activity");
     if series {

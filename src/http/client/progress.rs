@@ -10,8 +10,6 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
 
-pub(super) const EPISODES: &str = include_str!("episode_progress.sql");
-
 #[derive(Serialize, JsonSchema)]
 #[serde(untagged)]
 pub(super) enum NextItem {
