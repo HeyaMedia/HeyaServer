@@ -12,7 +12,9 @@ use uuid::Uuid;
 use super::play_tracks::ffmpeg;
 use super::support::{Api, Postgres, Service, eventually, eventually_within};
 
-const WAIT: Duration = Duration::from_secs(60);
+// A queue that a test resumes in the database is seen at the next look of the
+// worker, up to a minute later.
+const WAIT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(100);
 const SIDECARS: [&str; 7] = [
     "Batman Returns (1992).en.forced.srt",
