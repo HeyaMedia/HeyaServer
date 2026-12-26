@@ -1997,6 +1997,21 @@ mod tests {
             .collect()
     }
 
+    /// Other tests can hold the one place for measuring. A film then goes on with
+    /// what is known and its next piece measures, so ask again for a while.
+    #[cfg(unix)]
+    async fn measures(key: &str, cards: u32, broken: &[&str], tried: &[Path], want: &[&str]) {
+        let mut found = Vec::new();
+        for _ in 0..200 {
+            found = measured(key, cards, broken, tried).await;
+            if found == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(found, want);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn measuring_ends_with_the_first_path_that_keeps_up() {
@@ -2005,30 +2020,24 @@ mod tests {
         let first = "mock:10>mock:10";
 
         let good = &key("first");
-        assert_eq!(measured(good, 2, &[], &[]).await, [first]);
+        measures(good, 2, &[], &[], &[first]).await;
         // Held for the next film, and not measured again.
-        assert_eq!(measured(good, 2, &[], &[]).await, [first]);
+        measures(good, 2, &[], &[], &[first]).await;
         // A path that just failed a real segment leads to the next one.
         let tried = [("mock:10".to_owned(), "mock:10".to_owned())];
-        assert_eq!(
-            measured(good, 2, &[], &tried).await,
-            [first, "mock:11>mock:11"]
-        );
+        measures(good, 2, &[], &tried, &[first, "mock:11>mock:11"]).await;
 
         // A path that cannot do it is no reason to stop.
         let bad = &key("broken");
-        assert_eq!(
-            measured(bad, 2, &[first], &[]).await,
-            [first, "mock:11>mock:11"]
-        );
+        measures(bad, 2, &[first], &[], &[first, "mock:11>mock:11"]).await;
 
         // After two failed paths the card is at fault, and its third is not
         // asked. The next film does not ask it either.
         let dead = &key("dead");
         let two = [first, "cpu>mock:10"];
         let left = [first, "cpu>mock:10", "cpu>cpu"];
-        assert_eq!(measured(dead, 1, &two, &[]).await, left);
-        assert_eq!(measured(dead, 1, &two, &[]).await, left);
+        measures(dead, 1, &two, &[], &left).await;
+        measures(dead, 1, &two, &[], &left).await;
 
         // Asking again does not make the rest longer, and after it the card has
         // its turn, also with the path that was never asked.
@@ -2049,7 +2058,7 @@ mod tests {
         for _ in 0..3 {
             let chosen = STATE.lock().unwrap().choose(dead, &samples).unwrap();
             assert_eq!(chosen.0.decoder, processor);
-            assert_eq!(measured(dead, 1, &two, &[]).await, left);
+            measures(dead, 1, &two, &[], &left).await;
         }
         let after = STATE.lock().unwrap().failures.clone();
         for (path, when) in before.iter().filter(|((w, ..), _)| w == dead) {
@@ -2063,16 +2072,16 @@ mod tests {
 
         // Too much to do on the first card: the second one is measured then.
         let busy = &key("busy");
-        assert_eq!(measured(busy, 2, &[], &[]).await, [first]);
+        measures(busy, 2, &[], &[], &[first]).await;
         let load = workload_resources(busy, &candidate("mock:10", 1));
         for id in &load {
             STATE.lock().unwrap().loads.insert(id.clone(), 1_000_000);
         }
-        let both = measured(busy, 2, &[], &[]).await;
+        let both = [first, "mock:11>mock:11"];
+        measures(busy, 2, &[], &[], &both).await;
         for id in &load {
             STATE.lock().unwrap().loads.remove(id);
         }
-        assert_eq!(both, [first, "mock:11>mock:11"]);
     }
 
     #[tokio::test]

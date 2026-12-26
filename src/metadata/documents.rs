@@ -34,11 +34,21 @@ fn path(key: &str) -> PathBuf {
     root().join(shard(key)).join(format!("{key}.json.gz"))
 }
 
+/// The same file in an older copy of the data folder, for a development server
+/// that has the later ones only. Nothing is written there.
+fn elsewhere(path: &Path) -> Option<File> {
+    let copy = std::env::var_os("HEYA_DEVELOPMENT_RECORDS")?;
+    let name = path.strip_prefix(root()).ok()?;
+    File::open(Path::new(&copy).join(name)).ok()
+}
+
 pub(crate) async fn document(key: &str) -> Result<Value> {
     ensure!(valid_key(key), "invalid metadata document key");
     let path = path(key);
     tokio::task::spawn_blocking(move || {
-        let file = File::open(path).context("open metadata document")?;
+        let file = File::open(&path)
+            .or_else(|error| elsewhere(&path).ok_or(error))
+            .context("open metadata document")?;
         let mut bytes = Vec::new();
         GzDecoder::new(file)
             .take(MAX_DOCUMENT_BYTES + 1)
@@ -71,6 +81,7 @@ async fn share(conn: &mut PgConnection) -> sqlx::Result<()> {
 
 /// The caller must commit the pointer using the same transaction.
 pub(super) async fn write(tx: &mut super::Tx<'_>, value: Value) -> Result<String> {
+    crate::runtime::keeps_files()?;
     share(tx).await?;
     let key = Uuid::now_v7().simple().to_string();
     let path = path(&key);

@@ -33,11 +33,13 @@ fn limit(variable: &str, default: u32) -> Result<u32> {
     let Ok(text) = env::var(variable) else {
         return Ok(default);
     };
+    // A development server has no background work.
+    let least = if crate::runtime::development() { 2 } else { 8 };
     text.trim()
         .parse()
         .ok()
-        .filter(|most| (8..=200).contains(most))
-        .with_context(|| format!("{variable} must be a number from 8 to 200"))
+        .filter(|most| (least..=200).contains(most))
+        .with_context(|| format!("{variable} must be a number from {least} to 200"))
 }
 
 async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool> {
@@ -58,7 +60,7 @@ async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool
         .max_connections(most)
         // A new connection has planned nothing, and the first pages on it are
         // slow. Pages keep a few open, and none is replaced every half hour.
-        .min_connections(open)
+        .min_connections(open.min(most))
         .idle_timeout(Duration::from_secs(60 * 60))
         .max_lifetime(Duration::from_secs(6 * 60 * 60))
         .acquire_timeout(Duration::from_secs(5))
@@ -70,7 +72,7 @@ async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool
 /// Check that a development server leaves the running one enough connections,
 /// and say in the log whose database it uses.
 pub(crate) async fn share(pool: &PgPool) -> Result<()> {
-    const ROOM: i64 = 20;
+    const ROOM: i64 = 12;
     let free: i64 = sqlx::query_scalar(
         "SELECT current_setting('max_connections')::bigint-count(*)
          FROM pg_stat_activity WHERE backend_type='client backend'",
@@ -172,6 +174,22 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
     } else {
         HashMap::new()
     };
+    if crate::runtime::development() {
+        // One that is still being written would become final.
+        let last: i64 = env::var("HEYA_DEVELOPMENT_MIGRATIONS")
+            .ok()
+            .and_then(|number| number.parse().ok())
+            .context("set HEYA_DEVELOPMENT_MIGRATIONS to the last committed migration")?;
+        let open = MIGRATIONS
+            .iter()
+            .find(|m| m.version > last && !before.contains_key(&m.version));
+        if let Some(open) = open {
+            anyhow::bail!(
+                "migration {:04} is not committed: commit it and start again",
+                open.version
+            );
+        }
+    }
     // SQLx keeps its lock on the connection when it refuses a migration, so the
     // connection ends here and does not go back to the pool.
     let mut own = pool.acquire().await?.detach();

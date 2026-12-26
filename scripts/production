@@ -49,6 +49,34 @@ until nc -z 127.0.0.1 "$port" 2>/dev/null; do
     sleep 1
 done
 
+# The records of the titles are files on the NAS that never change. The copy in
+# .data from before the move has most of them and is only read. Fetch those that
+# came later. The rows name them, so the disks there need no search.
+old=$root/.data/metadata
+records() {
+    on_nas exec deploy/heya-server -c postgres -- psql -U heya -d heya -XAtc \
+        'SELECT document_key FROM entity_metadata WHERE document_key IS NOT NULL' \
+        </dev/null | LC_ALL=C sort -u >"$data/records.wanted"
+    LC_ALL=C comm -23 "$data/records.wanted" "$data/records.here" >"$data/records.missing"
+    [ -s "$data/records.missing" ] || return 0
+    sed -E 's#^(.{30})(..)$#metadata/\2/\1\2.json.gz#' "$data/records.missing" |
+        on_nas exec -i deploy/heya-server -c heya-server -- \
+            tar -C /var/lib/heya --ignore-failed-read -cf - -T - 2>/dev/null |
+        tar -C "$data" -xf - || return 1
+    LC_ALL=C sort -u "$data/records.here" "$data/records.missing" >"$data/records.new"
+    mv "$data/records.new" "$data/records.here"
+}
+mkdir -p "$data/metadata"
+if [ ! -s "$data/records.here" ]; then
+    taskpolicy -b find "$old" "$data/metadata" -name '*.json.gz' | sed -E 's#.*/##; s#\.json\.gz$##' |
+        LC_ALL=C sort -u >"$data/records.first"
+    mv "$data/records.first" "$data/records.here"
+fi
+records || echo 'Some records of titles are missing. Their pages do not open yet.' >&2
+(while sleep 60; do records || true; done) &
+records=$!
+trap 'kill "$forward" "$records" 2>/dev/null || true' EXIT
+
 # Kept in the environment of the server only.
 HEYA_METADATA_TOKEN=$(on_nas get secret heya-server-secrets \
     -o 'go-template={{index .data "HEYA_METADATA_TOKEN" | base64decode}}')
@@ -57,8 +85,13 @@ export HEYA_METADATA_URL=http://kmininas-heya-metadata.drum-ray.ts.net:3071
 export HEYA_DATABASE_URL="postgres://heya@127.0.0.1:$port/heya"
 export HEYA_DATA_DIR="$data"
 export HEYA_DEVELOPMENT=true HEYA_WORKER=false HEYA_CRON=false
+export HEYA_DEVELOPMENT_RECORDS="$old"
+# One that is written after the check above stays out as well.
+HEYA_DEVELOPMENT_MIGRATIONS=$(git -C backend ls-tree --name-only HEAD migrations/ |
+    sed -nE 's#^migrations/0*([0-9]+)_.*#\1#p' | sort -n | tail -n 1)
+export HEYA_DEVELOPMENT_MIGRATIONS
 # The server on the NAS holds up to 80 of 100 connections.
-export HEYA_DB_MAX_CONNS=8 HEYA_DB_PAGE_CONNS=8
+export HEYA_DB_MAX_CONNS=4 HEYA_DB_PAGE_CONNS=4
 export CARGO_BUILD_JOBS=4
 nice -n 10 sh metadata/scripts/dev "$root/metadata/Cargo.toml" "$root/target" \
     --workspace "$root" --auto-cleanup backend
