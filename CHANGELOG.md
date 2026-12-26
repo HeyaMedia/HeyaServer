@@ -15,6 +15,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Video with burned-in picture subtitles stalled, above all in HDR. Intel and AMD graphics cards under Linux now do all of it.
 - Dolby Vision video with an HDR10 layer is converted on the graphics card too, when it has an OpenCL driver.
 - Burned-in Blu-ray subtitles are no longer stretched in films without black bars.
+- The load of the server, repeated background checks and the place of a playing song no longer wait for a busy disk.
+- The load of the server shows disk traffic in a container too.
 
 ## 0.1.1 - 2026-12-26
 

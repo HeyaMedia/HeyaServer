@@ -71,6 +71,15 @@ pub(crate) async fn begin_unsynced(
         .await
 }
 
+/// Let the commit of a transaction that began in the usual way not wait for the
+/// disk, once it shows that it holds only signs of life.
+pub(crate) async fn unsynced(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+    sqlx::query("SET LOCAL synchronous_commit=off")
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// Refresh what PostgreSQL knows about the tables that changed since the last
 /// time, and give back the space of deleted rows. PostgreSQL does this by itself
 /// only after a tenth of a table has changed, so a big import can plan with old

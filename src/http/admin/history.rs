@@ -1,11 +1,13 @@
 //! The load of the server over days, kept in `server_history`, and the jobs it
 //! finished, in `server_job_hours`. Only numbers are stored.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use super::*;
 use crate::http::traffic;
 use chrono::DurationRound;
-use sysinfo::{Disks, Networks};
+use sysinfo::Networks;
+
+mod disks;
 
 /// Minutes in one row, and how many days such rows are kept.
 const STEPS: [(i16, i32); 3] = [(1, 1), (15, 7), (60, 31)];
@@ -106,7 +108,7 @@ pub(super) struct Recorder {
     pool: PgPool,
     /// None where the host does not tell.
     networks: Option<Networks>,
-    disks: Option<Disks>,
+    disks: Option<disks::Counters>,
     minute: i64,
     since: std::time::Instant,
     looks: Vec<Look>,
@@ -117,7 +119,7 @@ impl Recorder {
         Self {
             pool,
             networks: Networks::new_with_refreshed_list().ok(),
-            disks: Disks::new_with_refreshed_list().ok(),
+            disks: disks::Counters::new(),
             minute: chrono::Utc::now().timestamp().div_euclid(60),
             since: std::time::Instant::now(),
             looks: Vec::new(),
@@ -154,15 +156,7 @@ impl Recorder {
         }
         let (mut read, mut written) = (0, 0);
         if let Some(disks) = &mut self.disks {
-            disks.refresh(true);
-            // Volumes of one device report the same counters.
-            let mut devices = HashSet::new();
-            for usage in disks.iter().map(|disk| disk.usage()) {
-                if devices.insert((usage.total_read_bytes, usage.total_written_bytes)) {
-                    read += usage.read_bytes;
-                    written += usage.written_bytes;
-                }
-            }
+            (read, written) = disks.moved();
         }
         let Some(at) = chrono::DateTime::from_timestamp(self.minute * 60, 0) else {
             return Ok(());
@@ -191,13 +185,14 @@ impl Recorder {
         };
         row.requests = requests as i64;
         row.answer_steps = answer_steps;
-        save(&self.pool, 1, &row).await?;
+        let mut tx = crate::db::begin_unsynced(&self.pool).await?;
+        save(&mut tx, 1, &row).await?;
         for (step, _) in &STEPS[1..] {
             let length = chrono::Duration::minutes(i64::from(*step));
             let from = at.duration_trunc(length).unwrap_or(at);
-            let rows = rows(&self.pool, 1, from, from + length).await?;
+            let rows = rows(&mut *tx, 1, from, from + length).await?;
             if let Some(row) = merge(from, &rows) {
-                save(&self.pool, *step, &row).await?;
+                save(&mut tx, *step, &row).await?;
             }
         }
         for (step, days) in STEPS {
@@ -207,14 +202,15 @@ impl Recorder {
             )
             .bind(step)
             .bind(days)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         }
-        count_jobs(&self.pool).await
+        count_jobs(&mut tx).await?;
+        tx.commit().await
     }
 }
 
-async fn save(pool: &PgPool, step: i16, row: &Row) -> sqlx::Result<()> {
+async fn save(tx: &mut sqlx::PgConnection, step: i16, row: &Row) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO server_history(step_minutes,at,cpu_percent,memory_used_bytes,
              memory_total_bytes,network_in_rate,network_out_rate,disk_read_rate,disk_write_rate,
@@ -241,13 +237,13 @@ async fn save(pool: &PgPool, step: i16, row: &Row) -> sqlx::Result<()> {
     .bind(row.conversions)
     .bind(row.requests)
     .bind(&row.answer_steps)
-    .execute(pool)
+    .execute(tx)
     .await?;
     Ok(())
 }
 
 async fn rows(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     step: i16,
     from: crate::Timestamp,
     to: crate::Timestamp,
@@ -261,13 +257,13 @@ async fn rows(
     .bind(step)
     .bind(from)
     .bind(to)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
 }
 
 /// Count the jobs of this hour and the one before it again, and of the whole
 /// day when nothing is kept yet.
-async fn count_jobs(pool: &PgPool) -> sqlx::Result<()> {
+async fn count_jobs(tx: &mut sqlx::PgConnection) -> sqlx::Result<()> {
     sqlx::query(
         "WITH back AS (
              SELECT date_trunc('hour',now())-CASE
@@ -282,10 +278,10 @@ async fn count_jobs(pool: &PgPool) -> sqlx::Result<()> {
          GROUP BY 1,2
          ON CONFLICT(hour,queue) DO UPDATE SET done=excluded.done,failed=excluded.failed",
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM server_job_hours WHERE hour<now()-interval '7 days'")
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }

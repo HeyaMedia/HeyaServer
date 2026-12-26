@@ -91,6 +91,8 @@ pub(crate) async fn save(
     // One row for each item, the newest.
     let items: HashMap<Uuid, &str> = items.iter().map(|(id, s)| (*id, s.as_str())).collect();
     let (ids, states): (Vec<Uuid>, Vec<&str>) = items.into_iter().unzip();
+    // A state that a crash loses is only looked up again.
+    let mut tx = crate::db::begin_unsynced(pool).await?;
     sqlx::query(
         "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
          SELECT $1,e.id,i.state,now()+make_interval(secs=>$4),$4
@@ -102,7 +104,7 @@ pub(crate) async fn save(
     .bind(ids)
     .bind(states)
     .bind(wait.as_secs() as i64)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await
 }

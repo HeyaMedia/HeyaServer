@@ -96,6 +96,9 @@ pub(super) async fn save(
         .bind(at)
         .execute(&mut *tx)
         .await?;
+    } else if !input.finished {
+        // The next report of this song brings all of it again.
+        crate::db::unsynced(&mut tx).await?;
     }
     tx.commit().await?;
     if started {

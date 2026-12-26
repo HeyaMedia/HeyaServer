@@ -100,6 +100,7 @@ async fn pass(pool: &PgPool, client: &Client) -> Result<bool> {
 /// Queue the songs of a judged album whose record has another length than the
 /// file. One that was queued before keeps its turn.
 pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
+    let mut tx = crate::db::begin_unsynced(pool).await?;
     sqlx::query(
         "INSERT INTO background_checks(job,entity_id,state,due_at,waited)
          SELECT $1,t.id,'',now(),0 FROM album_editions a
@@ -113,9 +114,9 @@ pub(super) async fn enqueue(pool: &PgPool, album: Uuid) -> sqlx::Result<()> {
     )
     .bind(JOB)
     .bind(album)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    tx.commit().await
 }
 
 /// Queue songs matched in the last day whose record has another length than the

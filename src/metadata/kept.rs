@@ -112,7 +112,7 @@ impl<T: Clone> Kept<T> {
     /// Save the mark of this round and the groups that still wait, which a
     /// start reads again. A group that did not wait before is due at once.
     pub(super) async fn keep(&self, pool: &PgPool, job: &str, open: &[Uuid]) -> sqlx::Result<()> {
-        let mut tx = pool.begin().await?;
+        let mut tx = crate::db::begin_unsynced(pool).await?;
         sqlx::query(
             "DELETE FROM background_checks
              WHERE job=$1 AND entity_id NOT IN (SELECT unnest($2::uuid[]))",

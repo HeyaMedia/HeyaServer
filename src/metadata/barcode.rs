@@ -41,7 +41,7 @@ const TAKEN: i64 = 5_000;
 /// edited or probed since the one before; once a day all are read.
 async fn enqueue(pool: &PgPool) -> sqlx::Result<()> {
     let round = rounds::since(pool, "barcode_albums").await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::db::begin_unsynced(pool).await?;
     // What is deleted here is looked at below, in the same transaction.
     let mut albums: Vec<Uuid> = sqlx::query_scalar(
         "DELETE FROM barcode_due WHERE entity_id IN (
