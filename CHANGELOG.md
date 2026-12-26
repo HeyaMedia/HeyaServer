@@ -14,6 +14,9 @@ A release moves them under its version, and its GitHub release shows that sectio
 - An album whose songs have other lengths than every edition of its record is no longer in the review of matches when the record is right and has all its songs. The title or the ID must agree, or every song has its match when the title is in another script. The edition stays open.
 - The review of matches says so when an album has more songs than its record.
 - An album and a song are of the year of their first release, also when the tags of the files name the year of a later edition. A year that a person set stays.
+- Lists of songs, albums and artists open faster for an account with a long listening history.
+- Songs with several filters at once, such as a genre, an audio format and years, answer in a second or less. Some took more than twenty seconds.
+- The next episode of each show is found faster, on Home, on the TV page and in the list of series.
 
 ## 0.1.6 - 2026-12-26
 

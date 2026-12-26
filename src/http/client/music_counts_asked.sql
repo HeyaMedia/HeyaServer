@@ -16,13 +16,18 @@ member AS (
 )
 SELECT h.member AS id,sum(h.play_count) AS plays,max(h.last_played_at) AS last_played_at
 FROM heard h
-JOIN entities track ON track.id=h.entity_id AND track.kind='track' AND track.available
-JOIN library_access grant_row ON grant_row.library_id=track.library_id AND grant_row.account_id=$1
-JOIN libraries lib ON lib.id=track.library_id AND lib.removed_at IS NULL
-LEFT JOIN entities album ON album.id=track.parent_id AND album.library_id=track.library_id
-    AND album.kind='album' AND album.available
-LEFT JOIN entities artist ON artist.id=album.parent_id AND artist.library_id=track.library_id
-    AND artist.kind='artist' AND artist.available
+-- One song at a time. A join would read every album and artist for a few songs.
+CROSS JOIN LATERAL (
+    SELECT track.id,album.id AS album,artist.id AS artist
+    FROM entities track
+    JOIN library_access grant_row ON grant_row.library_id=track.library_id AND grant_row.account_id=$1
+    JOIN libraries lib ON lib.id=track.library_id AND lib.removed_at IS NULL
+    LEFT JOIN entities album ON album.id=track.parent_id AND album.library_id=track.library_id
+        AND album.kind='album' AND album.available
+    LEFT JOIN entities artist ON artist.id=album.parent_id AND artist.library_id=track.library_id
+        AND artist.kind='artist' AND artist.available
+    WHERE track.id=h.entity_id AND track.kind='track' AND track.available OFFSET 0
+) way
 -- A title counts for an album or artist only while the way up to it is visible.
-WHERE h.member=track.id OR h.member=album.id OR h.member=artist.id
+WHERE h.member IN (way.id,way.album,way.artist)
 GROUP BY h.member

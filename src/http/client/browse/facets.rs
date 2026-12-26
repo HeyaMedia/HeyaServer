@@ -556,6 +556,30 @@ pub(super) struct LibraryAvailability {
     pub(super) genres: Vec<String>,
 }
 
+/// How many of these songs the account has played, and with a known time. The
+/// history of a listener is long, so read it once and not for each question.
+fn songs_played(
+    sql: &mut QueryBuilder<Postgres>,
+    user: Uuid,
+    libs: &[Uuid],
+    kinds: &[&str],
+    copies: &copies::Copies,
+) {
+    sql.push("WITH viewer AS (SELECT ").push_bind(user).push(
+        "::uuid account_id),
+        songs AS (SELECT count(*) AS played,count(coalesce(p.last_played_at,p.updated_at)) AS dated FROM ",
+    );
+    if kinds.contains(&"track") {
+        sql.push("entity_progress p JOIN entities b ON b.id=p.entity_id");
+        scope(sql, libs, &["track"], copies);
+        sql.push(crate::rights::age_open!("b", "(SELECT account_id FROM viewer)"))
+            .push(" AND p.account_id=(SELECT account_id FROM viewer) AND p.of_song AND (p.finished OR p.play_count>0 OR p.reading_progression>0)");
+    } else {
+        sql.push("(SELECT NULL::timestamptz AS last_played_at,NULL::timestamptz AS updated_at WHERE false) p");
+    }
+    sql.push(")");
+}
+
 pub(super) async fn library_options(
     pool: &PgPool,
     user: Uuid,
@@ -564,12 +588,16 @@ pub(super) async fn library_options(
     copies: &copies::Copies,
 ) -> Result<(LibraryOptions, Vec<String>), ApiError> {
     let mut sql = QueryBuilder::new("");
-    start_history(&mut sql, user, libs, kinds);
-    sql.push(", ");
     // Songs, albums and artists have no credits, picture, studio or network.
     let music = kinds
         .iter()
         .all(|kind| matches!(*kind, "track" | "album" | "artist"));
+    if music {
+        songs_played(&mut sql, user, libs, kinds, copies);
+    } else {
+        start_history(&mut sql, user, libs, kinds);
+    }
+    sql.push(", ");
     // Only songs hold files in music, and Atmos is all they can have of these.
     media_flags(&mut sql, libs, music);
     // Each question has a query of its own. A count starts from the few items
@@ -601,8 +629,15 @@ pub(super) async fn library_options(
             sql.push(",");
         }
         let from = match *id {
-            "unwatched" | "uhd" | "hdr" | "dolby_vision" | "hdr10_plus" if music => {
+            // A song has no place in it, so none is in progress.
+            "unwatched" | "in_progress" | "uhd" | "hdr" | "dolby_vision" | "hdr10_plus"
+                if music =>
+            {
                 sql.push("0::bigint");
+                continue;
+            }
+            "watched" if music => {
+                sql.push("(SELECT played FROM songs)");
                 continue;
             }
             "atmos" if music && !kinds.contains(&"track") => {
@@ -688,6 +723,13 @@ pub(super) async fn library_options(
                 };
                 stream_sort_option(&mut sql, libs, kinds, sources, "found", copies);
                 sql.push(") THEN ").push_bind(*id).push(" END,");
+            }
+            "progress" | "viewed" if music => {
+                sql.push("CASE WHEN (SELECT ")
+                    .push(if *id == "viewed" { "dated" } else { "played" })
+                    .push(" FROM songs)>0 THEN ")
+                    .push_bind(*id)
+                    .push(" END,");
             }
             "year" => any(&mut sql, id, "entities b", HAS_YEAR),
             "content_rating" => any(&mut sql, id, "entities b", HAS_CONTENT_RATING),
