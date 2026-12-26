@@ -9,6 +9,13 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - Songs and audiobook chapters that a browser cannot read, such as ALAC or WMA, arrive as an AAC copy.
 
+### Fixed
+
+- HDR video converted on an Intel or AMD graphics card was much too dark.
+- Video with burned-in picture subtitles stalled, above all in HDR. Intel and AMD graphics cards under Linux now do all of it.
+- Dolby Vision video with an HDR10 layer is converted on the graphics card too, when it has an OpenCL driver.
+- Burned-in Blu-ray subtitles are no longer stretched in films without black bars.
+
 ## 0.1.1 - 2026-12-26
 
 ### Fixed

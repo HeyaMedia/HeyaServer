@@ -34,6 +34,10 @@ pub struct Device {
     pub name: String,
     pub decode: bool,
     pub encode: bool,
+    /// OpenCL can tone map this card's VA-API frames.
+    #[serde(skip)]
+    #[schemars(skip)]
+    opencl: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +54,7 @@ impl Device {
             name: "CPU".into(),
             decode: true,
             encode: true,
+            opencl: false,
         }
     }
     fn init(&self, cmd: &mut Command, name: &str) {
@@ -77,11 +82,12 @@ impl Route {
         }
     }
     #[cfg(test)]
-    pub fn vaapi() -> Self {
+    pub fn vaapi(opencl: bool) -> Self {
         let card = Device {
             id: "render:128".into(),
             engine: Engine::Vaapi,
             index: 128,
+            opencl,
             ..Device::cpu()
         };
         Self {
@@ -108,8 +114,12 @@ impl Route {
         }
     }
 
-    pub fn native_hdr(&self) -> Option<(&'static str, &'static str)> {
+    pub fn native_vaapi(&self) -> Option<(&'static str, &'static str)> {
         self.native_scale().filter(|(format, _)| *format == "vaapi")
+    }
+
+    pub fn opencl(&self) -> bool {
+        self.encode.as_ref().is_some_and(|device| device.opencl)
     }
 
     pub fn input(&self, cmd: &mut Command) {
@@ -226,6 +236,50 @@ async fn listing(binary: &str, args: &[&str]) -> String {
     }
 }
 
+/// Tone maps HDR frames of a VA-API card with OpenCL, without a copy to memory.
+/// Of Dolby Vision it takes the HDR10 base layer, as the processor does. The
+/// format at the end is needed: a filter that takes frames of any card would
+/// otherwise be given those of OpenCL, which the way back refuses.
+pub const OPENCL_TONE_MAP: &str = "hwmap=derive_device=opencl,tonemap_opencl=tonemap=bt2390:format=nv12:p=bt709:t=bt709:m=bt709:r=tv:apply_dovi=0,hwmap=derive_device=vaapi:reverse=1,format=vaapi";
+
+/// Whether that works on this card: it needs the filter, the card's OpenCL
+/// driver and frames that both share. One small picture tells.
+async fn tone_maps_with_opencl(node: u32) -> bool {
+    static WORKS: LazyLock<Mutex<std::collections::HashSet<u32>>> = LazyLock::new(Default::default);
+    if WORKS.lock().unwrap().contains(&node) {
+        return true;
+    }
+    let frames = listing(
+        "ffmpeg",
+        &[
+            "-nostdin",
+            "-v",
+            "error",
+            "-init_hw_device",
+            &format!("vaapi=card:/dev/dri/renderD{node}"),
+            "-filter_hw_device",
+            "card",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=gray:s=256x256:r=1:d=1,format=p010,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+            "-vf",
+            &format!("hwupload,{OPENCL_TONE_MAP},hwdownload,format=nv12"),
+            "-f",
+            "framecrc",
+            "-",
+        ],
+    )
+    .await;
+    let works = frames
+        .lines()
+        .any(|line| !line.is_empty() && !line.starts_with('#'));
+    if works {
+        WORKS.lock().unwrap().insert(node);
+    }
+    works
+}
+
 /// An FFmpeg that can apply Dolby Vision reshaping, which profile 5 needs for
 /// correct colors. It has jellyfin-ffmpeg's `tonemapx` filter.
 #[derive(Clone, Debug)]
@@ -332,6 +386,7 @@ async fn discover(enc: &str, dec: &str) -> Vec<Device> {
                 name,
                 decode,
                 encode,
+                opencl: false,
             });
         }
     };
@@ -494,6 +549,9 @@ async fn discover(enc: &str, dec: &str) -> Vec<Device> {
                 );
             }
         }
+    }
+    for device in devices.iter_mut().filter(|d| d.engine == Vaapi && d.encode) {
+        device.opencl = tone_maps_with_opencl(device.index).await;
     }
     devices
 }
@@ -1482,6 +1540,7 @@ mod tests {
             name: id.into(),
             decode: true,
             encode: true,
+            opencl: false,
         }
     }
 

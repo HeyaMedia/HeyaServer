@@ -500,11 +500,15 @@ Each run converts two seconds. The time counts from when FFmpeg has opened the s
 For a source on a network share, the server first reads that part of the file once.
 It tests software, same-device processing, mixed software and hardware, and transfers between adapters.
 For compatible PQ sources, Heya can measure hardware tone mapping on a Video Acceleration API (VAAPI) device.
+It uses OpenCL there when the card's OpenCL driver and `tonemap_opencl` of jellyfin-ffmpeg are present, as in the OpenVINO image.
+Otherwise it uses `tonemap_vaapi`, whose shadows are a little darker.
 On macOS, with [jellyfin-ffmpeg](#dolby-vision-profile-5) installed, the VideoToolbox path for an HDR10 source
 tone maps with Metal. Without the program, that path tone maps on the processor.
-Dolby Vision sources with an HDR10 base layer keep the processor tone map.
+The HDR10 base layer of a Dolby Vision source is tone mapped with OpenCL or on the processor.
+The processor uses `tonemapx` when FFmpeg has it.
 Other routes can use software tone mapping with hardware decoding or encoding.
-Bitmap overlays use software decoding and composition. The encoder can still use hardware.
+VAAPI devices also place bitmap subtitles. Other devices use software decoding and composition, and can still encode.
+Blu-ray subtitles keep their shape when the file leaves out the black bars.
 The measurements include scaling and any required video filters.
 The server can continue a long calibration on later segments.
 Workloads separate the input format, frame rate, filters, audio, output size, target bitrate and transport.

@@ -36,7 +36,10 @@ pub(super) static COPIES: Semaphore = Semaphore::const_new(4);
 #[derive(Clone, Copy, Default)]
 struct Filters {
     zscale: bool,
+    /// jellyfin-ffmpeg's fast tone map on the processor.
+    tonemapx: bool,
     vaapi: bool,
+    overlay_vaapi: bool,
     scale_bitmap: bool,
 }
 
@@ -67,7 +70,9 @@ async fn filters(plan: &Plan) -> Filters {
     };
     let filters = Filters {
         zscale: has("zscale") && has("tonemap"),
-        vaapi: has("tonemap_vaapi") && has("scale_vaapi"),
+        tonemapx: has("tonemapx"),
+        vaapi: has("tonemap_vaapi") && has("scale_vaapi") && has("procamp_vaapi"),
+        overlay_vaapi: has("overlay_vaapi") && has("scale_vaapi"),
         scale_bitmap: has("scale2ref"),
     };
     let ttl = if bytes.is_empty() { 30 } else { 300 };
@@ -190,25 +195,32 @@ impl Segment<'_> {
         };
         let audio = if p.copy_audio { "copy" } else { "aac" };
         format!(
-            "{}/{mux}/h264/{}x{}/{}/{filter}/zscale={}/vaapi-hdr={}/metal-hdr={}/{audio}-{}ch",
+            "{}/{mux}/h264/{}x{}/{}/{filter}/zscale={}/tonemapx={}/vaapi-tone={}/vaapi-sub={}/metal-hdr={}/{audio}-{}ch",
             p.workload,
             r.width,
             r.height,
             r.kbps,
             self.filters.zscale,
+            self.filters.tonemapx,
             self.filters.vaapi,
+            self.filters.overlay_vaapi,
             metal_hdr(p).is_some(),
             p.channels
         )
     }
 }
 
-/// HDR10 that a hardware tone map may convert.
-fn plain_hdr10(plan: &Plan) -> bool {
+/// HDR10, also as the base layer of Dolby Vision.
+fn hdr10_layer(plan: &Plan) -> bool {
     plan.tone_map
         && plan.workload.contains("/smpte2084/")
-        && plan.source_dynamic_range != Some(DynamicRange::DolbyVision)
+        && !plan.reshapes_dolby_vision()
         && !plan.reasons.iter().any(|r| r == "dolby_vision")
+}
+
+/// HDR10 that any hardware tone map may convert.
+fn plain_hdr10(plan: &Plan) -> bool {
+    hdr10_layer(plan) && plan.source_dynamic_range != Some(DynamicRange::DolbyVision)
 }
 
 /// The FFmpeg with a Metal tone map, when it is installed and the source is HDR10.
@@ -246,7 +258,11 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     let hdr10 = plain_hdr10(plan);
     let metal = metal_hdr(plan);
     let native = route
-        .filter(|_| !plan.deinterlace && !plan.burn_subtitle && rendition.width > 0)
+        .filter(|_| !plan.deinterlace && rendition.width > 0)
+        .filter(|route| {
+            !plan.burn_subtitle
+                || available.overlay_vaapi && reshaper.is_none() && route.native_vaapi().is_some()
+        })
         .and_then(|route| {
             let videotoolbox = || {
                 route
@@ -259,8 +275,8 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 route.native_scale()
             } else if metal.is_some() && videotoolbox().is_some() {
                 videotoolbox()
-            } else if available.vaapi && hdr10 {
-                route.native_hdr()
+            } else if available.vaapi && (hdr10 || route.opencl() && hdr10_layer(plan)) {
+                route.native_vaapi()
             } else {
                 None
             }
@@ -298,10 +314,18 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
             if plan.deinterlace {
                 filters.push("yadif".to_string());
             }
-            // Scale high-bit-depth frames before the RGB float conversion.
-            // Bitmap overlays still need the source's full coordinates.
+            // Scale high-bit-depth frames before the tone map, and any frames
+            // before bitmap subtitles, which are fitted to the final size.
             let early_scale =
-                plan.tone_map && native.is_none() && !plan.burn_subtitle && rendition.width > 0;
+                native.is_none() && (plan.tone_map || plan.burn_subtitle) && rendition.width > 0;
+            let on_card = native.is_some_and(|(format, _)| format == "vaapi");
+            let opencl = on_card && plan.tone_map && route.opencl();
+            if opencl {
+                filters.push(format!(
+                    "scale_vaapi=w={}:h={}:format=p010,setsar=1",
+                    rendition.width, rendition.height
+                ));
+            }
             if early_scale {
                 filters.push(format!(
                     "scale={}:{},setsar=1",
@@ -316,8 +340,13 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     } else {
                         "tonemapx=tonemap=bt2390:t=bt709:m=bt709:p=bt709:r=tv:format=yuv420p"
                     }
+                } else if opencl {
+                    accelerator::OPENCL_TONE_MAP
                 } else if native.is_some() {
-                    "tonemap_vaapi=format=nv12:p=bt709:t=bt709:m=bt709"
+                    // This filter alone turns shadows black.
+                    "procamp_vaapi=b=16:c=1,tonemap_vaapi=format=nv12:p=bt709:t=bt709:m=bt709"
+                } else if available.tonemapx {
+                    "tonemapx=tonemap=bt2390:t=bt709:m=bt709:p=bt709:r=tv:format=yuv420p:apply_dovi=0"
                 } else if available.zscale {
                     "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=2,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
                 } else {
@@ -341,7 +370,43 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     cmd.args(["-colorspace", "bt709"]);
                 }
             }
-            let prefix = if let Some(subtitle) = plan.subtitle.filter(|_| plan.burn_subtitle) {
+            if on_card && !opencl {
+                // H.264 encoders on a graphics card refuse 10-bit frames.
+                filters.push(format!(
+                    "scale_vaapi=w={}:h={}:format=nv12,setsar=1",
+                    rendition.width, rendition.height
+                ));
+            }
+            let burned = plan.subtitle.filter(|_| plan.burn_subtitle);
+            let prefix = if let Some(subtitle) = burned
+                && rendition.width > 0
+            {
+                let (w, h) = (rendition.width, rendition.height);
+                // DVD and DVB bitmaps cover the coded picture. Those of a
+                // Blu-ray cover its whole screen, also when the file leaves out
+                // the black bars: keep their shape, at the bottom.
+                let fit = if plan.workload.contains("/sub=dvd_subtitle/")
+                    || plan.workload.contains("/sub=dvb_subtitle/")
+                {
+                    format!("scale={w}:{h},format=bgra")
+                } else {
+                    format!(
+                        "scale={w}:{h}:force_original_aspect_ratio=decrease,format=bgra,pad={w}:{h}:(ow-iw)/2:oh-ih:color=black@0:eval=frame"
+                    )
+                };
+                let (upload, overlay) = if on_card {
+                    (",hwupload", "overlay_vaapi")
+                } else {
+                    ("", "overlay")
+                };
+                let prefix = format!(
+                    "[0:{video}]{}[base];[0:{subtitle}]{fit}{upload}[bitmap];[base][bitmap]",
+                    filters.join(",")
+                );
+                filters.clear();
+                filters.push(format!("{overlay}=eof_action=pass:shortest=0:repeatlast=0"));
+                Some(prefix)
+            } else if let Some(subtitle) = burned {
                 if filters.is_empty() {
                     filters.push("null".into());
                 }
@@ -364,9 +429,10 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
             } else {
                 None
             };
-            if let Some((_, filter)) = native {
-                // H.264 encoders on a graphics card refuse 10-bit frames.
-                let eight_bit = if matches!(filter, "scale_vaapi" | "scale_cuda") {
+            if on_card {
+                // Scaled above.
+            } else if let Some((_, filter)) = native {
+                let eight_bit = if filter == "scale_cuda" {
                     ":format=nv12"
                 } else {
                     ""
@@ -1331,12 +1397,13 @@ mod tests {
     /// Either one makes FFmpeg fail, and the processor then converts the film.
     #[test]
     fn a_card_gets_no_option_that_its_frames_refuse() {
-        let arguments = |tone_map: bool| {
+        let arguments = |tone_map: bool, burn: bool, opencl: bool| {
             let plan: Plan = serde_json::from_value(serde_json::json!({
                 "action": "transcode", "reasons": [], "duration_ms": 8000,
                 "container": "mpegts", "video_codec": "h264", "audio_codec": "aac",
                 "copy_audio": false, "width": 1920, "height": 800, "kbps": 6000,
                 "channels": 2, "video": 0, "tone_map": tone_map, "deinterlace": false,
+                "subtitle": 4, "burn_subtitle": burn,
                 "workload": "video/hevc/yuv420p10le/1920x800/smpte2084/",
             }))
             .unwrap();
@@ -1350,11 +1417,13 @@ mod tests {
                 cut: false,
                 filters: Filters {
                     zscale: true,
+                    tonemapx: true,
+                    overlay_vaapi: true,
                     vaapi: true,
                     scale_bitmap: true,
                 },
             };
-            let route = Route::vaapi();
+            let route = Route::vaapi(opencl);
             let command = segment(
                 &MediaInput::Path("film.mkv".into()),
                 work,
@@ -1367,15 +1436,30 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
-        for tone_map in [true, false] {
-            let arguments = arguments(tone_map);
+        for case in 0..8 {
+            let [tone_map, burn, opencl] = [1, 2, 4].map(|bit| case & bit != 0);
+            let arguments = arguments(tone_map, burn, opencl);
             assert!(!arguments.iter().any(|a| a == "-colorspace"));
             let filters = arguments
                 .iter()
                 .find(|a| a.contains("scale_vaapi"))
                 .expect("the card scales");
-            assert!(filters.contains("scale_vaapi=w=1920:h=800:format=nv12"));
-            assert_eq!(filters.contains("tonemap_vaapi"), tone_map);
+            let on_opencl = tone_map && opencl;
+            assert_eq!(filters.contains("tonemap_opencl"), on_opencl);
+            assert_eq!(
+                filters.contains("procamp_vaapi=b=16:c=1,tonemap_vaapi"),
+                tone_map && !opencl
+            );
+            // The encoder and the overlay take 8-bit frames.
+            let scale = "scale_vaapi=w=1920:h=800:format=";
+            let format = if on_opencl { "p010" } else { "nv12" };
+            assert_eq!(filters.matches(scale).count(), 1);
+            assert!(filters.contains(&format!("{scale}{format}")), "{filters}");
+            // Subtitles keep their shape and never bring frames back to memory.
+            assert_eq!(filters.contains(",hwupload[bitmap]"), burn);
+            assert_eq!(filters.contains("[base][bitmap]overlay_vaapi="), burn);
+            assert_eq!(filters.contains("force_original_aspect_ratio"), burn);
+            assert!(!filters.contains("hwdownload"));
         }
     }
 
