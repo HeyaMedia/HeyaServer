@@ -14,6 +14,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - Films, TV and their recommendations open a little faster for an account with a long history.
 
+### Fixed
+
+- A server that is told to stop no longer ends with an error because a job did not finish in time. The job goes back to its queue, as before.
+
 ## 0.1.11 - 2026-12-26
 
 ### Added

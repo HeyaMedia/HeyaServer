@@ -296,10 +296,10 @@ async fn run(
             cron,
         ));
     }
-    let mut result = tokio::select! {
-        _ = shutdown() => Ok(()),
-        _ = runtime::restart_requested() => Ok(()),
-        Some(joined) = tasks.join_next() => joined.unwrap_or_else(|error| Err(error.into())),
+    let (ordered, mut result) = tokio::select! {
+        _ = shutdown() => (true, Ok(())),
+        _ = runtime::restart_requested() => (true, Ok(())),
+        Some(joined) = tasks.join_next() => (false, joined.unwrap_or_else(|error| Err(error.into()))),
     };
     stop.cancel();
     // Drain every role even if one of them failed or panicked.
@@ -322,6 +322,12 @@ async fn run(
         .is_err()
     {
         tracing::info!("stopping with connections or jobs still open");
+    }
+    // Jobs that were cut short go back to their queue, so an ordered stop is
+    // no failure of the server.
+    if ordered && let Err(error) = result {
+        tracing::warn!(%error, "a service did not stop in order");
+        return Ok(());
     }
     result
 }
