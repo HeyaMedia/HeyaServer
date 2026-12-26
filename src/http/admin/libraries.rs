@@ -899,7 +899,7 @@ const GONE: &str = "SELECT e.id,e.changed_at,
         OR EXISTS(SELECT FROM entity_overrides o WHERE o.entity_id=e.id) AS used
     FROM entities e WHERE e.library_id=$1
       AND e.id IN (SELECT m.entity_id FROM library_files f JOIN entity_files m ON m.file_id=f.id
-                   WHERE f.library_id=$1 AND f.status='missing')
+                   WHERE f.library_id=$1 AND f.status='missing' AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id))
       AND NOT EXISTS (SELECT FROM entity_files m JOIN library_files f ON f.id=m.file_id
                       WHERE m.entity_id=e.id AND f.status<>'missing')";
 
@@ -911,7 +911,8 @@ async fn missing(
     live(&pool, id).await?;
     let row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH gone AS ({GONE})
-         SELECT (SELECT count(*) FROM library_files WHERE library_id=$1 AND status='missing') AS files,
+         SELECT (SELECT count(*) FROM library_files f WHERE library_id=$1 AND status='missing'
+             AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)) AS files,
              count(*) AS titles,count(*) FILTER(WHERE used) AS kept_titles,min(changed_at) AS since
          FROM gone"
     )))
@@ -1031,7 +1032,8 @@ async fn remove_missing(
     sqlx::query(
         "UPDATE list_items i SET bookmark_file_id=NULL FROM entities e, library_files f
          WHERE e.id=i.entity_id AND e.kind='track' AND f.id=i.bookmark_file_id
-           AND f.library_id=$1 AND f.status='missing'",
+           AND f.library_id=$1 AND f.status='missing'
+           AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)",
     )
     .bind(id)
     .execute(&mut *tx)
@@ -1039,6 +1041,8 @@ async fn remove_missing(
     // Deleting a bookmarked file or chapter would cascade into the account's list.
     let removed_files = sqlx::query(
         "DELETE FROM library_files f WHERE f.library_id=$1 AND f.status='missing'
+           -- What lies in the trash can still come back.
+           AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)
            AND NOT EXISTS (SELECT FROM list_items i WHERE i.bookmark_file_id=f.id)
            AND NOT EXISTS (SELECT FROM file_segments s JOIN list_items i
                            ON i.bookmark_chapter_id=s.chapter_ref WHERE s.file_id=f.id)",
@@ -1048,7 +1052,8 @@ async fn remove_missing(
     .await?
     .rows_affected();
     let kept_files = sqlx::query_scalar(
-        "SELECT count(*) FROM library_files WHERE library_id=$1 AND status='missing'",
+        "SELECT count(*) FROM library_files f WHERE library_id=$1 AND status='missing'
+           AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)",
     )
     .bind(id)
     .fetch_one(&mut *tx)

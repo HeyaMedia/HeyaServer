@@ -21,6 +21,8 @@ mod subtitles;
 mod support;
 mod system;
 mod translation;
+#[cfg(unix)]
+mod trash;
 
 use aide::{
     OperationInput,
@@ -293,7 +295,7 @@ fn limit(size: Option<i64>) -> i64 {
 }
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new()
+    let routes = ApiRouter::new()
         .api_route(
             "/v1/admin/hardware",
             get_with(hardware, |op| {
@@ -318,7 +320,10 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(support::routes())
         .merge(metadata::routes())
         .merge(system::routes())
-        .merge(translation::routes())
+        .merge(translation::routes());
+    #[cfg(unix)]
+    let routes = routes.merge(trash::routes());
+    routes
 }
 
 async fn hardware(_: Admin) -> Json<crate::accelerator::Diagnostics> {

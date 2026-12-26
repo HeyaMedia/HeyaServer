@@ -154,6 +154,10 @@ A separate worker or scheduler process keeps its own log, which the bundle does 
 | `POST /libraries/{id}/scans` | Accepts `{}` or optional `reprobe` and `verify` booleans. Returns a River job ID. |
 | `POST /libraries/{id}/sonic` | Queue missing [audio analyses](sonic.md). Send `{}` or optional `scheduled` and `retry` booleans. |
 | `GET /libraries/{id}/issues` | Lists relative paths with missing files, unresolved names, or inspection errors. Accepts `limit` and `offset`. |
+| `POST /trash/preview` | Shows which files a removal would move, with `items`, `files` or both. Tells the plays, marks and playlists of each title. Changes nothing. |
+| `POST /trash` | Moves the files into the [trash](library.md#trash). Needs `count` and `size_bytes` of the preview. Other numbers return HTTP 409 with `list_changed`. |
+| `GET /trash` | Lists the removals with their folders, newest first. Accepts `limit` and `offset`. |
+| `POST /trash/{id}/restore` | Moves the files of a removal back and scans their folders. Files whose place is taken stay and are listed in `failed`. |
 | `GET /scans` | Lists scan attempts. Filters include `library_id`, `job_id`, `active`, `before`, and `limit`. |
 
 Set `metadata_refresh_days` to `30`, `60`, or `90` for periodic checks after the last successful metadata read.

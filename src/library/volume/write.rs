@@ -1,5 +1,6 @@
 //! The only place that writes into a library. It adds files, and it replaces,
-//! moves and removes those that still are as Heya wrote them.
+//! moves and removes those that still are as Heya wrote them. A file of
+//! somebody else is only ever moved, into the trash of its library and back.
 //!
 //! Every folder on the way is opened from the one above it without following a
 //! link, so a name can never lead out of the library. A file is complete under
@@ -228,6 +229,54 @@ impl Folder {
         done(unsafe { libc::unlinkat(self.0.as_raw_fd(), at.as_ptr(), flags) }).map(|_| ())
     }
 
+    fn stat(&self, at: &CStr) -> io::Result<Option<libc::stat>> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the folder is open, `at` ends with a zero and `stat` is large
+        // enough.
+        let found = done(unsafe {
+            libc::fstatat(
+                self.0.as_raw_fd(),
+                at.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        });
+        match found {
+            // SAFETY: the call succeeded, so it filled `stat`.
+            Ok(_) => Ok(Some(unsafe { stat.assume_init() })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Give a file another name. Fails when that name is taken.
+    ///
+    /// Linux allows a second name only for a file of the same owner, so the
+    /// file is renamed at once where the file system can do that.
+    fn shift(&self, from: &CStr, to: &Self, at: &CStr) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let (here, there) = (self.0.as_raw_fd(), to.0.as_raw_fd());
+            // SAFETY: both folders are open and both names end with a zero.
+            let moved = done(unsafe {
+                libc::renameat2(
+                    here,
+                    from.as_ptr(),
+                    there,
+                    at.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            });
+            match moved {
+                Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+                }
+                done => return done.map(|_| ()),
+            }
+        }
+        self.link(from, to, at)?;
+        self.unlink(from, false)
+    }
+
     /// A second name for a file. Fails when the name is taken.
     fn link(&self, from: &CStr, to: &Self, at: &CStr) -> io::Result<()> {
         let (here, there) = (self.0.as_raw_fd(), to.0.as_raw_fd());
@@ -317,6 +366,68 @@ pub(crate) fn remove(root: &Path, path: &Path, known: Mark) -> Result<bool, Refu
     folder.unlink(&at, false)?;
     folder.0.sync_all()?;
     Ok(true)
+}
+
+/// A file as the scan saw it. Heya did not write it, and it can be large, so
+/// its content is not compared.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    pub(crate) size: u64,
+    pub(crate) modified_us: i64,
+}
+
+impl Seen {
+    fn is(&self, stat: &libc::stat) -> bool {
+        let modified = stat.st_mtime * 1_000_000 + stat.st_mtime_nsec / 1_000;
+        // A share and a local folder round the time in different ways.
+        stat.st_size as u64 == self.size && modified.abs_diff(self.modified_us) <= 1_000
+    }
+}
+
+/// Move a file of somebody else within the library. `false` when it is not
+/// there any more. Nothing at the new place is ever replaced.
+pub(crate) fn relocate(root: &Path, from: &Path, to: &Path, seen: Seen) -> Result<bool, Refused> {
+    let (old, name_old) = match Folder::of(root, from, None) {
+        Err(Refused::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        found => found?,
+    };
+    let name_old = name(name_old)?;
+    let Some(stat) = old.stat(&name_old)? else {
+        return Ok(false);
+    };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG || !seen.is(&stat) {
+        return Err(Refused::Foreign);
+    }
+    let (new, name_new) = Folder::of(root, to, Some(Path::new("")))?;
+    old.shift(&name_old, &new, &name(name_new)?)?;
+    new.0.sync_all()?;
+    old.0.sync_all()?;
+    Ok(true)
+}
+
+/// Whether a file of this size and time is there.
+pub(crate) fn is_there(root: &Path, path: &Path, seen: Seen) -> Result<bool, Refused> {
+    let (folder, at) = match Folder::of(root, path, None) {
+        Err(Refused::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        found => found?,
+    };
+    Ok(folder.stat(&name(at)?)?.is_some_and(|stat| seen.is(&stat)))
+}
+
+/// Remove the folders above a file that has left, as long as they are empty.
+pub(crate) fn remove_empty(root: &Path, file: &Path) -> Result<(), Refused> {
+    for folder in file.ancestors().skip(1) {
+        if folder.as_os_str().is_empty() {
+            break;
+        }
+        match remove_folder(root, folder) {
+            Ok(true) => {}
+            Err(Refused::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(false) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Remove a folder that Heya made, when nothing is left in it.
@@ -412,6 +523,60 @@ mod tests {
         assert_eq!(fs::read(root.join(path)).unwrap(), b"by hand");
         // Nothing half made stays behind.
         assert_eq!(names(&root.join("Film (2024)")), ["movie.nfo"]);
+    }
+
+    #[test]
+    fn a_file_of_somebody_else_moves_only_as_it_was_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("Band/Album")).unwrap();
+        let (old, new) = (
+            Path::new("Band/Album/1.flac"),
+            Path::new(".bin/a/Band/1.flac"),
+        );
+        fs::write(root.join(old), "song").unwrap();
+        let meta = fs::metadata(root.join(old)).unwrap();
+        let seen = Seen {
+            size: 4,
+            modified_us: meta.mtime() * 1_000_000 + meta.mtime_nsec() / 1_000,
+        };
+        let changed = [
+            Seen { size: 5, ..seen },
+            Seen {
+                modified_us: seen.modified_us - 2_000_000,
+                ..seen
+            },
+        ];
+        for other in changed {
+            assert!(matches!(
+                relocate(&root, old, new, other),
+                Err(Refused::Foreign)
+            ));
+        }
+        assert!(!root.join(".bin").exists());
+        assert!(relocate(&root, old, new, seen).unwrap());
+        remove_empty(&root, old).unwrap();
+        assert_eq!(names(&root), [".bin"]);
+        assert!(is_there(&root, new, seen).unwrap());
+        assert!(!relocate(&root, old, new, seen).unwrap());
+
+        // Another file has the place meanwhile.
+        fs::create_dir_all(root.join("Band/Album")).unwrap();
+        fs::write(root.join(old), "other").unwrap();
+        assert!(matches!(
+            relocate(&root, new, old, seen),
+            Err(Refused::Foreign)
+        ));
+        assert_eq!(fs::read(root.join(old)).unwrap(), b"other");
+        assert!(is_there(&root, new, seen).unwrap());
+        fs::remove_file(root.join(old)).unwrap();
+        assert!(relocate(&root, new, old, seen).unwrap());
+        assert_eq!(fs::read(root.join(old)).unwrap(), b"song");
+
+        symlink(root.join(old), root.join("link.flac")).unwrap();
+        let link = Path::new("link.flac");
+        assert!(relocate(&root, link, new, seen).is_err());
+        assert!(relocate(&root, old, Path::new("../1.flac"), seen).is_err());
     }
 
     #[test]

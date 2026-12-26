@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- An administrator can move unwanted files into a trash and put them back, under `/v1/admin/trash`. A preview shows the files, their size, and the plays, marks and playlists of each title. Heya never empties the trash.
+
 ## 0.1.10 - 2026-12-26
 
 ### Added

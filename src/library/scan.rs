@@ -24,6 +24,8 @@ use super::{
 };
 
 mod folders;
+#[cfg(unix)]
+pub(super) use folders::mark as mark_missing;
 pub(crate) use folders::{
     Confirmation, Held, Refused, Unread, confirm, held, sweep_reports, unread,
 };

@@ -55,6 +55,8 @@ mod nfo;
 #[cfg(unix)]
 mod save;
 #[cfg(unix)]
+pub(crate) mod trash;
+#[cfg(unix)]
 pub(crate) use save::{Saver, look_again, look_again_at_file, maintain as maintain_saved};
 #[cfg(not(unix))]
 pub(crate) async fn maintain_saved(_: &sqlx::PgPool) -> anyhow::Result<()> {

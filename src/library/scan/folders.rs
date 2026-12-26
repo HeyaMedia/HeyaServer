@@ -746,7 +746,7 @@ async fn same_root(conn: &mut PgConnection, path_id: Uuid, volume: &Volume) -> R
 }
 
 /// Mark files missing. Their records, matches, ratings and plays stay.
-async fn mark(
+pub(in crate::library) async fn mark(
     tx: &mut Transaction<'_, Postgres>,
     library_id: Uuid,
     path_id: Uuid,

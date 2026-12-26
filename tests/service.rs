@@ -148,6 +148,8 @@ mod storage;
 mod subtitles;
 #[path = "service/support.rs"]
 mod support;
+#[path = "service/trash.rs"]
+mod trash;
 #[path = "service/upcoming.rs"]
 mod upcoming;
 #[path = "service/video_made.rs"]

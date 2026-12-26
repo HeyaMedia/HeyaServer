@@ -206,6 +206,23 @@ heya library scan Foreign --batch-size 128 --restart-bootstrap
 The worker checks the saved root identity before processing and publication.
 Run `make database-test` to check [scan resume](../src/library/scan/folders.rs) with a synthetic tree and disposable PostgreSQL.
 
+### Trash
+
+An administrator can move unwanted files into the folder `.heya-trash` of their library folder.
+Each removal has a folder of its own there, with the old paths inside: `.heya-trash/<removal>/<old path>`.
+The files stay on the same file system, so a removal copies nothing and frees no room.
+
+Subtitles, lyrics and extras go with their file. The pictures and details that Heya knows in a folder go when no media file stays in it.
+Files that Heya does not know stay. Folders that are empty afterwards are removed.
+A file that changed since the last scan does not move.
+
+The titles leave the library. Their plays, marks and playlists stay, and they work again when the files are back.
+A file goes back only if nothing is at its old place.
+After 30 days the list calls a removal old. Heya deletes nothing from the trash, also not then.
+
+The scan and the watching pass over the trash, like over every name that starts with a dot.
+The folder must be writable for Heya. A share needs a [local path](admin.md#a-local-path-for-a-share) for this.
+
 ### Recover a scan
 
 1. Open **Libraries** and select the library.

@@ -188,6 +188,11 @@ pub(crate) async fn maintain(pool: &PgPool) -> Result<()> {
         if let Err(error) = fill(pool, &client, minute.is_multiple_of(60)).await {
             tracing::warn!(%error, "could not queue files to save beside the media");
         }
+        if minute.is_multiple_of(10)
+            && let Err(error) = crate::library::trash::settle(pool).await
+        {
+            tracing::warn!(%error, "could not finish a removal that was cut off");
+        }
         minute += 1;
     }
 }
