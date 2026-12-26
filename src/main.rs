@@ -92,6 +92,14 @@ async fn start() -> Result<()> {
     db::ready(&pool)
         .await
         .context("check the database and run `migrate`")?;
+    let changes = matches!(
+        cli.command,
+        Command::Setup
+            | Command::Session { .. }
+            | Command::User { .. }
+            | Command::Library { .. }
+            | Command::Cron { action: Some(_) }
+    );
     match cli.command {
         Command::Doctor | Command::Ready { .. } => unreachable!(),
         Command::Setup => operations::setup(&pool).await?,
@@ -137,6 +145,10 @@ async fn start() -> Result<()> {
         | Command::Metadata(_) => {
             unreachable!()
         }
+    }
+    if changes {
+        // The open clients of administrators read again what they show.
+        http::tell_administrators(&pool, "/v1/admin").await;
     }
     tokio::time::timeout(Duration::from_secs(5), pool.close()).await?;
     Ok(())

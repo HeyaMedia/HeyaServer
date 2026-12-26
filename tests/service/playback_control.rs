@@ -245,6 +245,30 @@ async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&st
         ended(&withdrawn, "revoked")
     );
 
+    // A library that the account may no longer open ends its playbacks.
+    let closed = play(tv, files[0]).await;
+    seen().await;
+    let access: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+        "DELETE FROM library_access g USING playback_sessions p
+         WHERE p.id=$1::uuid AND g.account_id=p.account_id RETURNING g.account_id,g.library_id",
+    )
+    .bind(&closed)
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        event(&mut events, "playback_ended").await,
+        ended(&closed, "revoked")
+    );
+    for (account, library) in access {
+        sqlx::query("INSERT INTO library_access(account_id,library_id) VALUES($1,$2)")
+            .bind(account)
+            .bind(library)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
     // The end of the sign-in is told before the socket closes.
     let last = play(tv, files[0]).await;
     seen().await;

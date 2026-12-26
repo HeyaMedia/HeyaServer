@@ -488,6 +488,7 @@ pub(super) async fn gather(
         None => Some(Ok(Arc::new(Vec::new()))),
         Some(receipt) => cache::hits(*item, *receipt).map(|hits| hits.ok_or(())),
     };
+    let mut open = keys;
     // Records first, then what they leave open.
     for _ in 0..2 {
         let mut missing = Vec::new();
@@ -502,6 +503,10 @@ pub(super) async fn gather(
             cache::want(pool, key.clone());
         }
         cache::wait(&missing, until).await;
+        open.extend(missing);
+    }
+    if let Some((item, _)) = wanted.first() {
+        cache::tell_later(pool, *item, open);
     }
     Ok(wanted.iter().map(|(item, _)| found(item)).collect())
 }

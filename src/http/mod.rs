@@ -71,7 +71,8 @@ pub(crate) use client::{
 use client::{cover_address, poster_address, slot_address, still_address, still_text_address};
 use error::{ApiError, Problem};
 pub(crate) use events::{
-    CatalogEntity, notify_catalog_batch, notify_catalog_reset, notify_measured,
+    CatalogEntity, note_change, notify_catalog_batch, notify_catalog_reset, notify_measured,
+    tell_administrators,
 };
 pub(crate) use playback::{prepared, styled_name, sweep_subtitles};
 pub(crate) use web::Web;
@@ -178,6 +179,7 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
             "showDeveloperTools": "never", "agent": { "disabled": true },
         }),
     );
+    let told = pool.clone();
     api.with_state(pool.clone())
         .route("/openapi.json", description(&spec))
         .merge(docs)
@@ -188,7 +190,9 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
         .layer(middleware::from_fn(|request: Request, next: Next| {
             limit_changes(Duration::from_secs(55), request, next)
         }))
-        .layer(middleware::from_fn(events::note_changes))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            events::note_changes(told.clone(), request, next)
+        }))
         .layer(middleware::from_fn(access_log))
         .layer(compression::layer())
 }

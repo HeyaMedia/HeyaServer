@@ -2,7 +2,7 @@
 //! through the normal API, so rights and answers are the same as over HTTP.
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -11,14 +11,12 @@ use axum::{
     body::{Body, to_bytes},
     extract::Request,
     http::{HeaderValue, Method, StatusCode, header},
-    middleware::Next,
-    response::Response,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::mpsc,
     task::JoinSet,
     time::{Instant, timeout},
 };
@@ -70,8 +68,11 @@ fn pace(address: &str) -> Option<Pace> {
         "scans" => (2, 30),
         "clean-up" | "clean-up/questions" => (3, 30),
         "work" | "queues" | "jobs" | "libraries" | "runs" => (5, 30),
+        // Looked at while one of them works.
+        "database" | "database/indexes" | "discovery" => (3, 3),
         "overview" | "hardware" | "video-cache" | "sessions" => (10, 30),
-        _ if of_library(path) => (10, 60),
+        _ if of_library(path, &["review/fix"]) => (2, 3),
+        _ if of_library(path, &["missing", "missing/held", "unread"]) => (10, 60),
         "previews" | "markers" | "library-cards" | "sonic" | "music-analysis" => (30, 120),
         _ => return None,
     };
@@ -81,13 +82,11 @@ fn pace(address: &str) -> Option<Pace> {
     })
 }
 
-/// The lists of files that a library misses, holds back or cannot read.
-fn of_library(path: &str) -> bool {
+/// One of these addresses under a library.
+fn of_library(path: &str, lists: &[&str]) -> bool {
     path.strip_prefix("libraries/")
         .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(id, list)| {
-            matches!(list, "missing" | "missing/held" | "unread") && id.parse::<Uuid>().is_ok()
-        })
+        .is_some_and(|(id, list)| lists.contains(&list) && id.parse::<Uuid>().is_ok())
 }
 
 /// Whether a client may report this over the socket.
@@ -391,27 +390,6 @@ impl Tells {
     }
 }
 
-static WRITTEN: LazyLock<broadcast::Sender<Arc<str>>> = LazyLock::new(|| broadcast::channel(64).0);
-
-/// The addresses under `/v1/admin` that somebody changed.
-pub(super) fn written() -> broadcast::Receiver<Arc<str>> {
-    WRITTEN.subscribe()
-}
-
-/// Tell the administrators' clients what a request changed.
-pub(in crate::http) async fn note_changes(request: Request, next: Next) -> Response {
-    let path = request.uri().path();
-    let path: Option<Arc<str>> =
-        (!request.method().is_safe() && path.starts_with("/v1/admin/")).then(|| path.into());
-    let response = next.run(request).await;
-    if let Some(path) = path
-        && response.status().is_success()
-    {
-        let _ = WRITTEN.send(path);
-    }
-    response
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +409,8 @@ mod tests {
         assert!(pace("/v1/admin/clean-up/questions").is_some());
         let missing = format!("/v1/admin/libraries/{}/missing", Uuid::nil());
         assert!(pace(&missing).is_some() && pace(&format!("{missing}/held?limit=20")).is_some());
+        let fix = format!("/v1/admin/libraries/{}/review/fix", Uuid::nil());
+        assert!(pace(&fix).is_some() && pace("/v1/admin/database/indexes").is_some());
         for other in [
             "/v1/admin/users",
             "/v1/admin/jobs/1",

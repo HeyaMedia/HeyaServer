@@ -92,7 +92,9 @@ pub(super) async fn run(pool: &PgPool, name: &str, job: i64) -> Result<i64> {
             .fetch_one(pool)
             .await?;
         // A person asked for this part alone: it takes the young files too.
-        return part(pool, name, id, Rows::All).await;
+        let done = part(pool, name, id, Rows::All).await;
+        tell(pool).await;
+        return done;
     }
     let days = days(pool).await?;
     let rows = if days == 0 {
@@ -137,7 +139,12 @@ pub(super) async fn run(pool: &PgPool, name: &str, job: i64) -> Result<i64> {
             }
         }
     }
+    tell(pool).await;
     failed.map_or(Ok(changed), Err)
+}
+
+async fn tell(pool: &PgPool) {
+    crate::http::tell_administrators(pool, "/v1/admin/clean-up").await;
 }
 
 async fn part(pool: &PgPool, name: &str, run: Uuid, rows: Rows) -> Result<i64> {

@@ -5,7 +5,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_ha
 use clap::Subcommand;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::db::By;
@@ -495,8 +495,12 @@ pub(crate) async fn login(
     if let Some(app) = app {
         end_left_behind(&mut tx, id, app, client_name.as_deref()).await?;
     }
+    let added = result.rows_affected() == 1;
+    if added {
+        tell_of_sign_in(&mut tx, id).await?;
+    }
     tx.commit().await?;
-    Ok((result.rows_affected() == 1).then_some(token))
+    Ok(added.then_some(token))
 }
 
 /// Sign an app in without a password, because `by`, a sign-in of the same
@@ -525,8 +529,19 @@ pub(crate) async fn admit(
     .execute(&mut *tx)
     .await?;
     end_left_behind(&mut tx, account, app, client_name.as_deref()).await?;
+    let added = added.rows_affected() == 1;
+    if added {
+        tell_of_sign_in(&mut tx, account).await?;
+    }
     tx.commit().await?;
-    Ok((added.rows_affected() == 1).then_some(token))
+    Ok(added.then_some(token))
+}
+
+/// Let the open clients of the account and of administrators read the list of
+/// sign-ins again.
+async fn tell_of_sign_in(conn: &mut PgConnection, account: Uuid) -> sqlx::Result<()> {
+    crate::http::note_change(&mut *conn, Some(account), "/v1/sessions").await?;
+    crate::http::note_change(conn, None, "/v1/admin/sessions").await
 }
 
 #[cfg(test)]

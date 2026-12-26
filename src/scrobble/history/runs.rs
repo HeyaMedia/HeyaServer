@@ -234,16 +234,31 @@ fn spawn(pool: PgPool, account: Uuid, source: &'static str, id: Uuid) {
 }
 
 pub(crate) async fn end(pool: &PgPool, id: Uuid, error: Option<&str>) -> sqlx::Result<()> {
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    let ended: Option<(Uuid, String)> = sqlx::query_as(
         "UPDATE account_imports SET state=CASE WHEN $2::text IS NULL THEN 'done' ELSE 'failed' END,
              error=$2,place=NULL,updated_at=now()
-         WHERE id=$1 AND state='running'",
+         WHERE id=$1 AND state='running' RETURNING account_id,source",
     )
     .bind(id)
     .bind(error)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(())
+    if let Some((account, source)) = ended {
+        tell(&mut tx, account, &source).await?;
+    }
+    tx.commit().await
+}
+
+/// Let the open clients of the account read the state of an import again. Last
+/// in a transaction, since it holds the counter of the account until the end.
+async fn tell(conn: &mut PgConnection, account: Uuid, source: &str) -> sqlx::Result<()> {
+    // Imports from other services have messages of their own.
+    if !SOURCES.iter().any(|(row, _)| *row == source) {
+        return Ok(());
+    }
+    let of = format!("/v1/account/scrobbling/{source}/import");
+    crate::http::note_change(conn, Some(account), &of).await
 }
 
 async fn run(pool: &PgPool, account: Uuid, source: &str, id: Uuid) -> Result<()> {
@@ -401,6 +416,7 @@ async fn pages(
             .bind(serde_json::to_string(&pages)?)
             .execute(&mut *page)
             .await?;
+        tell(&mut page, account, source).await?;
         page.commit().await?;
         if !more {
             return Ok(());

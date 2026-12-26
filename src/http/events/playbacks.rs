@@ -1,7 +1,7 @@
 //! Tell a client that a playback of its sign-in ended without its doing.
 //!
 //! Many places can delete a playback, also the command line and the database
-//! itself. So each socket compares the playbacks that this server holds for its
+//! itself. A right to the file can go as well. So each socket compares the playbacks that this server holds for its
 //! sign-in with the saved ones, beside its other samples.
 use std::collections::{HashMap, HashSet};
 
@@ -39,10 +39,18 @@ impl Playbacks {
         let saved: Vec<Uuid> = if ids.is_empty() {
             Vec::new()
         } else {
-            sqlx::query_scalar("SELECT id FROM playback_sessions WHERE id=ANY($1)")
-                .bind(ids)
-                .fetch_all(conn)
-                .await?
+            // One whose file the account may no longer open is as good as gone.
+            sqlx::query_scalar(
+                "SELECT p.id FROM playback_sessions p JOIN accounts a ON a.id=p.account_id
+                 JOIN library_files f ON f.id=p.file_id
+                 JOIN library_paths root ON root.id=f.library_path_id
+                 JOIN libraries l ON l.id=root.library_id AND l.removed_at IS NULL
+                 JOIN library_access g ON g.library_id=l.id AND g.account_id=a.id
+                 WHERE p.id=ANY($1) AND (a.max_age IS NULL OR age_allows_file(a.id,f.id))",
+            )
+            .bind(ids)
+            .fetch_all(conn)
+            .await?
         };
         Ok(self.compare(open, &saved, why_ended, chrono::Utc::now()))
     }

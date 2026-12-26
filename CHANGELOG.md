@@ -7,6 +7,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- A client that was away learns whether it missed anything: the socket gives marks for the titles, the profile, the own settings, podcasts, jobs and the administration, and only what differs has to be read again. An open client also hears what another device of the account changed, what the command line, the night and an import did, and when a right to a running playback ends.
 - The music analysis has two limits: songs at the same time, up to 32, and the memory that they may hold together. Whichever is reached first keeps new songs waiting, in their order. A song that somebody plays does not wait. Without a setting, Heya takes one song for each processor core and a quarter of the free memory, up to 4 GB.
 - Heya cleans up every night. It removes the entries of files that are gone for 30 days, counts data that nothing needs and optimizes the database. An administrator sees what each part did last and can start it, under `/v1/admin/clean-up`.
 

@@ -180,3 +180,144 @@ async fn an_open_socket_takes_reports_and_tells_what_changed() {
     );
     server.stop().await;
 }
+
+/// Wait until the server hears what other processes tell.
+async fn hears(db: &PgPool) {
+    for _ in 0..100 {
+        let listens: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM pg_stat_activity
+             WHERE datname=current_database() AND state='idle' AND query LIKE 'LISTEN%heya_changed%')",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if listens {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the server does not listen");
+}
+
+/// The marks of a new connection.
+async fn marks(api: &Api<'_>) -> Value {
+    let mut line = socket(api).await;
+    let first = event(&mut line, "resync").await;
+    assert_eq!(first["reason"], "connected");
+    first["marks"].clone()
+}
+
+/// The names of the marks that differ.
+fn moved(before: &Value, after: &Value) -> Vec<String> {
+    let (before, after) = (before.as_object().unwrap(), after.as_object().unwrap());
+    assert!(before.keys().eq(after.keys()), "{before:?} {after:?}");
+    let mut names: Vec<_> = before.keys().cloned().collect();
+    // The server starts jobs by itself.
+    names.retain(|name| name != "jobs" && before[name] != after[name]);
+    names
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn marks_tell_a_client_what_it_missed() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    let ids = catalog(&db, root.path()).await;
+    let owner = service.create_account(ALICE, true).await;
+    grant(&service, ALICE, "music", true).await;
+    let reader = service.account("reader", "music").await;
+    let server = service.start("serve").await;
+    let alice = Api::login(&service, &server, &owner).await;
+    let phone = Api::login(&service, &server, &reader).await;
+    let desk = Api::login(&service, &server, &reader).await;
+    drop(socket(&phone).await);
+    hears(&db).await;
+
+    // Nothing happened, so nothing differs. A reader has no marks of the
+    // administration.
+    let (reads, manages) = (marks(&phone).await, marks(&alice).await);
+    let names = |marks: &Value| {
+        marks
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&reads), ["catalog", "own", "podcasts", "profile"]);
+    assert_eq!(names(&manages).len(), 6);
+    assert_eq!(moved(&reads, &marks(&phone).await), [""; 0]);
+    assert_eq!(moved(&manages, &marks(&alice).await), [""; 0]);
+
+    // A change of the own account reaches its other device, with a mark after it.
+    let mut line = socket(&phone).await;
+    let mut admins = socket(&alice).await;
+    event(&mut line, "resync").await;
+    event(&mut admins, "resync").await;
+    desk.request(
+        Method::POST,
+        "/v1/account/tokens",
+        Some(&json!({"name":"kitchen"})),
+        201,
+    )
+    .await;
+    assert_eq!(
+        event(&mut line, "changed").await,
+        json!({"type":"changed","of":["/v1/account/tokens"]})
+    );
+    let after = event(&mut line, "marks").await["marks"].take();
+    assert_eq!(moved(&reads, &after), ["own"]);
+    assert_eq!(moved(&after, &marks(&phone).await), [""; 0]);
+
+    // A new sign-in changes a list of the account and one of the administration.
+    // The first shows also that the token was not told to the administrator.
+    Api::login(&service, &server, &reader).await;
+    assert_eq!(
+        event(&mut line, "changed").await["of"],
+        json!(["/v1/sessions"])
+    );
+    assert_eq!(
+        event(&mut admins, "changed").await["of"],
+        json!(["/v1/admin/sessions"])
+    );
+
+    // Without a connection, the marks show it later, also after a restart.
+    drop((line, admins));
+    let (reads, manages) = (marks(&phone).await, marks(&alice).await);
+    alice
+        .request(
+            Method::PUT,
+            "/v1/admin/log-level",
+            Some(&json!({"level":"debug"})),
+            200,
+        )
+        .await;
+    sqlx::query(
+        "INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title)
+         VALUES($1,'new','artist','new','new','new')",
+    )
+    .bind(ids.id("music"))
+    .execute(&db)
+    .await
+    .unwrap();
+    let tokens = [&alice, &phone].map(|api| api.session_token().to_owned());
+    server.stop().await;
+    let server = service.start("serve").await;
+    let [alice, phone] = tokens.map(|token| Api::bearer(&service, &server, &token));
+    assert_eq!(moved(&reads, &marks(&phone).await), ["catalog"]);
+    assert_eq!(moved(&manages, &marks(&alice).await), ["admin", "catalog"]);
+
+    // The command line is another process, and its changes are told as well.
+    let mut admins = socket(&alice).await;
+    event(&mut admins, "resync").await;
+    hears(&db).await;
+    service.create_account("guest", false).await;
+    assert_eq!(
+        event(&mut admins, "changed").await["of"],
+        json!(["/v1/admin"])
+    );
+    server.stop().await;
+}

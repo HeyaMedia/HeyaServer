@@ -150,6 +150,9 @@ impl FromRequestParts<PgPool> for Session {
             .await
             .map_err(ApiError::unavailable)?
             .ok_or_else(unauthorized)?;
+        if let Some(asker) = parts.extensions.get::<super::events::Asker>() {
+            asker.is(bearer.rights.account);
+        }
         Ok(Self {
             id: bearer.session,
             user: bearer.rights.account,

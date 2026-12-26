@@ -170,6 +170,38 @@ pub(super) async fn wait(keys: &[Key], until: Instant) {
     }
 }
 
+/// Tell the clients of administrators when the reads that a page did not wait
+/// for are over. Without anything new nothing is told, or a client that reads
+/// again would never stop.
+pub(super) fn tell_later(pool: &PgPool, item: Uuid, mut keys: Vec<Key>) {
+    if UNATTENDED.try_with(|v| *v).unwrap_or(false) {
+        return;
+    }
+    {
+        let running = lock(&RUNNING);
+        keys.retain(|key| running.contains(key));
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        wait(&keys, Instant::now() + Duration::from_secs(20)).await;
+        if keys.iter().all(|key| get(key).is_none()) {
+            return;
+        }
+        let library: Result<Option<Uuid>, _> =
+            sqlx::query_scalar("SELECT library_id FROM entities WHERE id=$1")
+                .bind(item)
+                .fetch_optional(&pool)
+                .await;
+        if let Ok(Some(library)) = library {
+            let of = format!("/v1/admin/libraries/{library}/review");
+            crate::http::tell_administrators(&pool, &of).await;
+        }
+    });
+}
+
 pub(super) fn hits(item: Uuid, receipt: Uuid) -> Option<Option<Arc<Vec<Hit>>>> {
     get(&Key::Hits(item, receipt)).map(|value| match value {
         Some(Value::Hits(hits)) => Some(hits),

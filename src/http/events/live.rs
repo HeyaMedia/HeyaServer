@@ -28,8 +28,9 @@ use super::{
     ApiError, PAUSE_BETWEEN, Problem, Session, Slot, activity,
     catalog::{self, Bus, DELTA_LIMIT, Notice},
     look::{self, Caller, Incoming, Inside, Looks, Tells},
-    only_playing,
+    newest_changes, only_playing,
     playbacks::Playbacks,
+    told::{Marks, Written, mark},
     unauthorized, watch,
 };
 use crate::http::{listen, playback::Ended, players, rooms};
@@ -40,14 +41,21 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// What lets a client ask less often: messages that it gets, and those that it
 /// can send.
-const TELLS: [&str; 4] = ["playback_ended", "look", "tell", "changed"];
+const TELLS: [&str; 6] = [
+    "playback_ended",
+    "look",
+    "tell",
+    "changed",
+    "changed_own",
+    "marks",
+];
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route("/v1/events/ws", get_with(open, |op| {
             op.id("liveEvents").tag("Library").security_requirement("session")
                 .summary("Open the authenticated WebSocket event stream")
-                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended, playback_ended, state, told, or admin-only activity and changed). A client can send look and tell. Refresh authorized resources on connect and resync.")
+                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended, playback_ended, state, told, changed, marks, or admin-only activity). A client can send look and tell. Refresh authorized resources on connect and resync, except those whose part of the marks is the same as before.")
                 .response::<101, ()>()
                 .response::<401, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -114,7 +122,7 @@ async fn open(
         pool: pool.clone(),
         inside,
     };
-    let incoming = bus.subscribe(&pool);
+    let (incoming, written) = bus.subscribe(&pool);
     Ok(ws
         .protocols([PROTOCOL])
         .max_message_size(look::MAX_MESSAGE)
@@ -122,7 +130,7 @@ async fn open(
         .on_upgrade(move |mut socket| async move {
             let _slot = slot;
             let _arrival = rooms::Arrival::new(&pool, session.user);
-            serve(&mut socket, &pool, &session, caller, incoming).await;
+            serve(&mut socket, &pool, &session, caller, incoming, written).await;
             players::leave(session.user, session.id);
         }))
 }
@@ -137,21 +145,48 @@ struct Scope {
     /// The counters and the edit revision of the own profile.
     sections: Stored<BTreeMap<String, i64>>,
     edit_revision: String,
+    /// The names of the libraries, to notice that one changed.
+    names: String,
+    /// The newest changes of the libraries, as one text.
+    newest: String,
+    /// The counters of what the account and the administrators changed.
+    own_changes: i64,
+    admin_changes: i64,
+    /// Since when PostgreSQL runs. A crash can lose the last counts.
+    database_since: DateTime<Utc>,
+    /// When the newest episode of the shows that the account follows was found.
+    episode_found: Option<DateTime<Utc>>,
+    newest_jobs: Option<String>,
     observed_at: DateTime<Utc>,
 }
 
 async fn scope(conn: &mut PgConnection, session: &Session) -> sqlx::Result<Option<Scope>> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT a.is_admin AS admin,statement_timestamp() AS observed_at,
                 concat_ws(',',a.max_age,a.show_unrated) AS age,a.max_age IS NOT NULL AS limited,
                 coalesce((SELECT jsonb_object_agg(m.section,m.revision) FROM profile_marks m
                           WHERE m.account_id=a.id),'{}'::jsonb) AS sections,
                 a.profile_revision::text AS edit_revision,
+                pg_postmaster_start_time() AS database_since,
+                coalesce((SELECT m.revision FROM change_marks m WHERE m.account_id=a.id),0) AS own_changes,
+                coalesce((SELECT m.revision FROM change_marks m WHERE m.account_id IS NULL),0) AS admin_changes,
+                (SELECT max(n.found_at) FROM podcast_state p CROSS JOIN LATERAL (
+                     SELECT max(e.found_at) AS found_at FROM podcast_episodes e
+                     WHERE e.feed_key=p.feed_key AND e.found_at IS NOT NULL) n
+                 WHERE p.account_id=a.id AND p.episode_key IS NULL) AS episode_found,
+                CASE WHEN a.is_admin THEN concat_ws('/',(SELECT id FROM task_runs ORDER BY id DESC LIMIT 1),
+                    (SELECT max(id) FROM river_job)) END AS newest_jobs,
+                coalesce(o.names,'') AS names,coalesce(o.newest,'') AS newest,
                 ARRAY(SELECT l.id FROM library_access g JOIN libraries l ON l.id=g.library_id
                       WHERE g.account_id=a.id AND l.removed_at IS NULL ORDER BY l.id) AS libraries
          FROM accounts a JOIN account_sessions s ON s.account_id=a.id
-         WHERE a.id=$1 AND s.id=$2 AND NOT a.disabled AND s.revoked_at IS NULL AND s.expires_at>now()",
-    ).bind(session.user).bind(session.id).fetch_optional(conn).await
+         CROSS JOIN LATERAL (
+             SELECT string_agg(l.name,'/' ORDER BY l.id) AS names,
+                    string_agg(", newest_changes!("l.id"), ",'/' ORDER BY l.id) AS newest
+             FROM library_access g JOIN libraries l ON l.id=g.library_id
+             WHERE g.account_id=a.id AND l.removed_at IS NULL) o
+         WHERE a.id=$1 AND s.id=$2 AND NOT a.disabled AND s.revoked_at IS NULL AND s.expires_at>now()"
+    )).bind(session.user).bind(session.id).fetch_optional(conn).await
 }
 
 #[derive(Serialize)]
@@ -165,6 +200,13 @@ enum Event<'a> {
         /// What was missed, when it was not everything.
         #[serde(skip_serializing_if = "<[_]>::is_empty")]
         only: &'static [&'static str],
+        /// The state now, unless `only` names what to read.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marks: Option<&'a Marks>,
+    },
+    /// The state that the messages before this one lead to.
+    Marks {
+        marks: &'a Marks,
     },
     Catalog {
         changes: Vec<catalog::Change>,
@@ -181,9 +223,10 @@ enum Event<'a> {
         #[serde(flatten)]
         snapshot: &'a activity::Snapshot,
     },
-    /// An administrator changed something at these addresses.
+    /// The account changed something at these addresses, or an administrator
+    /// did, which only administrators hear.
     Changed {
-        of: Vec<Arc<str>>,
+        of: Vec<String>,
     },
     /// The account's players changed.
     Players {
@@ -245,6 +288,16 @@ struct StreamState {
     /// When a change that playback alone made was last told.
     held: Option<Instant>,
     playbacks: Playbacks,
+    /// What the client was told of: the counters, and the newest episode.
+    own_changes: i64,
+    admin_changes: i64,
+    episode_found: Option<DateTime<Utc>>,
+    /// The marks of what the client was told, and those that it has.
+    marks: Marks,
+    marks_sent: Marks,
+    marked: Option<Instant>,
+    /// Messages about changes were lost here.
+    lost: bool,
 }
 
 impl StreamState {
@@ -260,7 +313,71 @@ impl StreamState {
             profile: None,
             held: None,
             playbacks: Playbacks::default(),
+            own_changes: 0,
+            admin_changes: 0,
+            episode_found: None,
+            marks: Marks::default(),
+            marks_sent: Marks::default(),
+            marked: None,
+            lost: false,
         }
+    }
+
+    /// Bring the marks up to what the messages of this sample tell. A part with
+    /// a change that the client is not told of yet keeps its mark, so that the
+    /// client reads too much after a gap and never too little.
+    fn mark(&mut self, sample: &Sample) {
+        let scope = &sample.scope;
+        let all = sample.resync.is_some();
+        if all {
+            self.own_changes = self.own_changes.max(scope.own_changes);
+            self.admin_changes = self.admin_changes.max(scope.admin_changes);
+            self.episode_found = self.episode_found.max(scope.episode_found);
+        }
+        let marks = &mut self.marks;
+        if all || (!self.titles_lost && (sample.titles || !sample.catalog.is_empty())) {
+            marks.catalog = mark(&(
+                scope.admin,
+                &scope.libraries,
+                &scope.age,
+                &scope.names,
+                &scope.newest,
+            ));
+        }
+        marks.profile = mark(&self.profile);
+        if scope.own_changes <= self.own_changes {
+            marks.own = mark(&(scope.own_changes, scope.database_since));
+        }
+        if scope.episode_found <= self.episode_found {
+            marks.podcasts = mark(&scope.episode_found);
+        }
+        if !scope.admin {
+            (marks.admin, marks.jobs) = (None, None);
+            return;
+        }
+        if scope.admin_changes <= self.admin_changes {
+            marks.admin = Some(mark(&(scope.admin_changes, scope.database_since)));
+        }
+        if all || self.activity != sample.activity {
+            marks.jobs = Some(mark(&(&sample.activity, &scope.newest_jobs)));
+        }
+    }
+
+    /// The marks, when the client does not have them yet.
+    fn marks_due(&mut self) -> Option<&Marks> {
+        if self.marks == self.marks_sent
+            || (self.marks.can_wait(&self.marks_sent)
+                && self.marked.is_some_and(|at| at.elapsed() < PAUSE_BETWEEN))
+        {
+            return None;
+        }
+        Some(self.marks_are_sent())
+    }
+
+    fn marks_are_sent(&mut self) -> &Marks {
+        self.marked = Some(Instant::now());
+        self.marks_sent = self.marks.clone();
+        &self.marks_sent
     }
 
     /// The profile message that is due now, if one is.
@@ -308,7 +425,7 @@ async fn sample(
 ) -> sqlx::Result<Option<Sample>> {
     // Take only the buffered notifications. Slow clients receive an explicit gap.
     let mut notices = Vec::new();
-    let mut gap = false;
+    let mut gap = std::mem::take(&mut previous.lost);
     for _ in 0..256 {
         match incoming.try_recv() {
             Ok(notice) => notices.push(notice),
@@ -328,7 +445,8 @@ async fn sample(
         Some(before)
             if before.admin != scope.admin
                 || before.libraries != scope.libraries
-                || before.age != scope.age =>
+                || before.age != scope.age
+                || before.names != scope.names =>
         {
             previous.activity = None;
             Some("scope_changed")
@@ -356,6 +474,12 @@ async fn sample(
             Notice::Watch { account_id, id } if *account_id == session.user => {
                 hints.insert(*id);
                 gap |= hints.len() > DELTA_LIMIT;
+            }
+            // Titles and watch states are found by their times. The rest is not.
+            Notice::Started => {
+                gap |= scope.own_changes > previous.own_changes
+                    || (scope.admin && scope.admin_changes > previous.admin_changes)
+                    || scope.episode_found > previous.episode_found
             }
             Notice::Gap => gap = true,
             _ => {}
@@ -422,6 +546,7 @@ async fn sample(
     for notice in &notices {
         if let Notice::Podcast { feed_key, found_at } = notice.as_ref() {
             podcasts.extend(listen::arrival(&mut tx, session.user, feed_key, *found_at).await?);
+            previous.episode_found = previous.episode_found.max(Some(*found_at));
         }
     }
     let activity = if scope.admin {
@@ -453,11 +578,11 @@ async fn serve(
     session: &Session,
     caller: Caller,
     mut incoming: broadcast::Receiver<Arc<Notice>>,
+    mut written: broadcast::Receiver<Written>,
 ) {
     let mut state = StreamState::new();
     let mut looks = Looks::default();
     let mut tells = Tells::new(caller.clone());
-    let mut written = look::written();
     let mut signals = players::subscribe();
     let mut parties = rooms::subscribe();
     let mut imports = crate::services::runs::events();
@@ -501,7 +626,7 @@ async fn serve(
                         _ => false,
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) =>
-                        send(socket, Event::Resync { reason: "gap", tells: &[], only: &[] }).await,
+                        send(socket, Event::Resync { reason: "gap", tells: &[], only: &[], marks: None }).await,
                     Err(_) => true,
                 };
                 if !sent { break; }
@@ -520,14 +645,25 @@ async fn serve(
             message = tells.next() => {
                 if !send_message(socket, Message::Text(message.into())).await { break; }
             }
-            path = written.recv(), if state.scope.as_ref().is_some_and(|scope| scope.admin) => {
-                let path = match path {
-                    Ok(path) => path,
-                    // Some were missed, so all of it may have changed.
-                    Err(_) => "/v1/admin".into(),
+            change = written.recv(), if state.scope.is_some() => {
+                let admin = state.scope.as_ref().is_some_and(|scope| scope.admin);
+                let of = match change {
+                    Ok(Written { account: None, revision, of }) if admin => {
+                        state.admin_changes = state.admin_changes.max(revision);
+                        looks.changed();
+                        Some(of)
+                    }
+                    Ok(Written { account, revision, of }) if account == Some(session.user) => {
+                        state.own_changes = state.own_changes.max(revision);
+                        Some(of)
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        state.lost = true;
+                        None
+                    }
+                    _ => None,
                 };
-                looks.changed();
-                if !send(socket, Event::Changed { of: vec![path] }).await { break; }
+                if let Some(of) = of && !send(socket, Event::Changed { of: vec![of] }).await { break; }
             }
             _ = ticks.tick() => {
                 players::alive(session.user, session.id);
@@ -544,13 +680,15 @@ async fn serve(
                     _ => break,
                 };
                 let profile = state.profile_due(&sample.scope, players::resting(session.user));
+                state.mark(&sample);
                 state.scope = Some(sample.scope);
                 if let Some(reason) = sample.resync {
                     let tells: &[_] = if reason == "connected" { &TELLS } else { &[] };
-                    if !send(socket, Event::Resync { reason, tells, only: &[] }).await { break; }
+                    let marks = Some(state.marks_are_sent());
+                    if !send(socket, Event::Resync { reason, tells, only: &[], marks }).await { break; }
                 }
                 if sample.titles
-                    && !send(socket, Event::Resync { reason: "gap", tells: &[], only: &["catalog"] }).await
+                    && !send(socket, Event::Resync { reason: "gap", tells: &[], only: &["catalog"], marks: None }).await
                 { break; }
                 if sample.resync == Some("connected") && !send(socket, players()).await { break; }
                 if profile
@@ -583,6 +721,9 @@ async fn serve(
                     }
                     state.activity = sample.activity;
                 }
+                if let Some(marks) = state.marks_due()
+                    && !send(socket, Event::Marks { marks }).await
+                { break; }
             }
             _ = ping.tick() => {
                 if last_pong.elapsed() >= Duration::from_secs(45)

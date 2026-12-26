@@ -11,6 +11,7 @@ use sqlx::{PgConnection, PgPool, postgres::PgListener};
 use tokio::{sync::broadcast, time::sleep};
 use uuid::Uuid;
 
+use super::told::{self, Written};
 use crate::library::progress;
 
 pub(super) const DELTA_LIMIT: usize = 64;
@@ -53,6 +54,8 @@ pub(super) enum Notice {
         #[serde(default)]
         to: Vec<(Uuid, Uuid)>,
     },
+    /// The server hears messages from now on.
+    Started,
     Gap,
 }
 
@@ -175,35 +178,61 @@ pub(in crate::http) async fn notify_podcast(
 
 /// Each HTTP router shares one listener and a bounded ring across its sockets.
 #[derive(Clone, Default)]
-pub(super) struct Bus(Arc<OnceLock<broadcast::Sender<Arc<Notice>>>>);
+pub(super) struct Bus(Arc<OnceLock<Lines>>);
+
+#[derive(Clone)]
+struct Lines {
+    notices: broadcast::Sender<Arc<Notice>>,
+    written: broadcast::Sender<Written>,
+}
 
 impl Bus {
-    pub(super) fn subscribe(&self, pool: &PgPool) -> broadcast::Receiver<Arc<Notice>> {
-        self.0
-            .get_or_init(|| {
-                let (send, _) = broadcast::channel(256);
-                tokio::spawn(listen(pool.clone(), send.clone()));
-                send
-            })
-            .subscribe()
+    pub(super) fn subscribe(
+        &self,
+        pool: &PgPool,
+    ) -> (
+        broadcast::Receiver<Arc<Notice>>,
+        broadcast::Receiver<Written>,
+    ) {
+        let lines = self.0.get_or_init(|| {
+            let lines = Lines {
+                notices: broadcast::channel(256).0,
+                written: broadcast::channel(64).0,
+            };
+            tokio::spawn(listen(pool.clone(), lines.clone()));
+            lines
+        });
+        (lines.notices.subscribe(), lines.written.subscribe())
     }
 }
 
-async fn listen(pool: PgPool, send: broadcast::Sender<Arc<Notice>>) {
+async fn listen(pool: PgPool, lines: Lines) {
+    let send = &lines.notices;
+    // The sockets that opened while the server began to listen are up to date
+    // but for a moment. After a lost connection all may be missing.
+    let mut first = true;
     while !pool.is_closed() {
         if let Ok(mut listener) = PgListener::connect_with(&pool).await
             && listener
-                .listen_all([CHANNEL, progress::CHANNEL])
+                .listen_all([CHANNEL, told::CHANNEL, progress::CHANNEL])
                 .await
                 .is_ok()
         {
-            // Covers startup and any change committed while LISTEN was disconnected.
-            let _ = send.send(Arc::new(Notice::Gap));
+            let start = if first { Notice::Started } else { Notice::Gap };
+            first = false;
+            let _ = send.send(Arc::new(start));
             listener.eager_reconnect(false);
             while let Ok(Some(message)) = listener.try_recv().await {
                 // Worker progress feeds the administrator activity snapshot, not the sockets.
                 if message.channel() == progress::CHANNEL {
                     progress::record(message.payload());
+                    continue;
+                }
+                if message.channel() == told::CHANNEL {
+                    match serde_json::from_str(message.payload()) {
+                        Ok(change) => drop(lines.written.send(change)),
+                        Err(_) => drop(send.send(Arc::new(Notice::Gap))),
+                    }
                     continue;
                 }
                 let mut notice = serde_json::from_str(message.payload()).unwrap_or(Notice::Gap);
@@ -280,6 +309,10 @@ impl Changes {
         let closed: std::collections::HashSet<Uuid> = closed.into_iter().collect();
         self.0.retain(|key, _| !closed.contains(&key.1));
         Ok(())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub(super) fn overflow(&self) -> bool {
