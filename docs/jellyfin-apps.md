@@ -42,13 +42,13 @@ Live TV and watching together are missing.
 | [jftui](https://github.com/Aanok/jftui) 0.7.7, for a terminal | Films and series: signing in, browsing, search, playing, seeking, a subtitle file, resuming, marks and the next episode work |
 | [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) 12.4, in Chrome | Films and shows work: signing in, the home page, search, watched marks, favorites, playing a file as it is and a converted one, seeking, resuming, the next episode, another audio track, both kinds of subtitle and a lower quality. Three people with different rights played at once. Pictures show, and music does not appear |
 | [Feishin](https://github.com/jeffvli/feishin) 1.17.0, its web version | Music works: signing in, browsing, search, playing, seeking, the next song, lyrics, favorites and playlists. Some covers are missing. Its desktop version was not tried |
+| [Infuse](https://firecore.com/infuse) 8.5.13, on a Mac and an Apple TV | Shows work: signing in, browsing, pictures, playing an episode as the file is, and skipping the intro that Heya knows. An episode stopped on the Mac went on at the same place on the Apple TV. Films and subtitles were not looked at |
 
 Feishin plays songs through the address for downloads. So the account needs the right to download.
-Infuse was not tried yet. By what is known of it, it plays a film only when the account has this right.
 The browser stops web apps that run on another address, such as Feishin's web version. Apps for a computer or a phone are not affected.
 
 After a change from a text subtitle to a picture subtitle, Jellyfin Web can show the old line once more.
-No app for a phone or a television was tried yet.
+No app for a phone was tried yet, and for a television only Infuse.
 Dolby Vision, and HEVC video that an app gets without conversion of the picture, were not tried with an app either.
 Text subtitles from inside a file were tried with a slow source, and not with a large film.
 

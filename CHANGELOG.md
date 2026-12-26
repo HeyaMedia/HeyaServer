@@ -13,6 +13,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - A share with a proven local path is no longer asked over the network where the disk shows the same numbers as the share. The local path then also tells what is new, changed or gone.
 - The list of shows opens faster by last watched, and when only watched or unwatched shows are asked for.
+- "Next up" in Jellyfin apps leaves out begun episodes, because the apps show them under "Continue watching" already.
 
 ### Fixed
 

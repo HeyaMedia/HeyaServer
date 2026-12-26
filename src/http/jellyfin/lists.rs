@@ -1132,14 +1132,41 @@ pub(super) async fn next_up(
         }
     }
     let one = params.id("seriesid")?;
-    // One show is looked for among all of them.
-    let (offset, take) = if one.is_some() {
+    // Apps show the begun episodes in a list of their own, and not all of them
+    // say so. The page of one show has no such list.
+    let unbegun = match params.get("enableresumable") {
+        Some(value) => value.eq_ignore_ascii_case("false"),
+        None => one.is_none(),
+    };
+    // One show, and shows without a begun episode, are looked for among all.
+    let (offset, take) = if one.is_some() || unbegun {
         (0, MOST)
     } else {
         (start, limit)
     };
-    let (ids, mut total) =
+    let (mut ids, mut total) =
         client::next_episodes(&pool, caller.rights.account, &libraries, offset, take).await?;
+    if unbegun {
+        let begun: Vec<Uuid> = sqlx::query_scalar(concat!(
+            "SELECT w.entity_id FROM entity_progress w JOIN entities e ON e.id=w.entity_id
+             WHERE w.account_id=$1 AND w.entity_id=ANY($2) AND NOT w.finished
+               AND w.position_unit='ms' AND w.position>=",
+            resume_floor!("e.duration_ms"),
+        ))
+        .bind(caller.rights.account)
+        .bind(&ids)
+        .fetch_all(&pool)
+        .await?;
+        ids.retain(|id| !begun.contains(id));
+        total = ids.len() as i64;
+        if one.is_none() {
+            ids = ids
+                .into_iter()
+                .skip(start as usize)
+                .take(limit as usize)
+                .collect();
+        }
+    }
     let mut items = item::read(&pool, &caller, &ids, parts(&params)).await?;
     if let Some(series) = one {
         let series = id(series);

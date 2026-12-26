@@ -221,5 +221,48 @@ async fn a_choice_follows_the_show_by_every_way_in() {
         .unwrap();
     assert_eq!(title["CanDownload"], true, "{title}");
     assert_eq!(ask("/InfuseSync/Test".into()).await.status().as_u16(), 404);
+
+    // The episode after a watched one is next. Once it is begun, it stands
+    // among the begun ones, unless an app asks for it here too.
+    let next_up = async |query: &str| {
+        let page: Value = ask(format!("/Shows/NextUp{query}"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        let count = page["TotalRecordCount"].as_u64().unwrap();
+        assert_eq!(
+            count as usize,
+            page["Items"].as_array().unwrap().len(),
+            "{page}"
+        );
+        count
+    };
+    sqlx::query("UPDATE entities SET duration_ms=1400000 WHERE id=ANY($1)")
+        .bind([first, next])
+        .execute(&db)
+        .await
+        .unwrap();
+    let account = Uuid::parse_str(signed["User"]["Id"].as_str().unwrap()).unwrap();
+    for (item, position, finished) in [(first, 0_i64, true), (next, 600_000, false)] {
+        sqlx::query(
+            "INSERT INTO entity_progress(account_id,entity_id,position,position_unit,finished,
+                 play_count,last_played_at,updated_at)
+             VALUES($1,$2,$3,'ms',$4,1,now(),now())
+             ON CONFLICT(account_id,entity_id) DO UPDATE SET position=excluded.position,
+                 finished=excluded.finished,updated_at=excluded.updated_at",
+        )
+        .bind(account)
+        .bind(item)
+        .bind(position)
+        .bind(finished)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(next_up("?enableResumable=true").await, 1);
+        for query in ["", "?enableResumable=false"] {
+            assert_eq!(next_up(query).await, u64::from(finished), "{query}");
+        }
+    }
     running.stop().await;
 }
