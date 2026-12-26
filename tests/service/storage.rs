@@ -462,12 +462,12 @@ exit 1
         };
         let release_probe = async {
             eventually("inventory holds the library lock", async || {
-                let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event='PgSleep' AND query LIKE '%probe-lock%')").fetch_one(db).await.unwrap();
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND query LIKE '%probe-lock%')").fetch_one(db).await.unwrap();
                 waiting.then_some(())
             }).await;
             fs::write(&release, "").unwrap();
             eventually("playback waits on the library lock", async || {
-                let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FOR UPDATE OF l%')").fetch_one(db).await.unwrap();
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%FOR UPDATE OF l%')").fetch_one(db).await.unwrap();
                 waiting.then_some(())
             }).await;
         };

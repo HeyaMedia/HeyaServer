@@ -643,7 +643,7 @@ impl Scanner<'_> {
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn inventory_processing_recovery_and_automation() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url.clone());
     service.cli(&["migrate"]).await;

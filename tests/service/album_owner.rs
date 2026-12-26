@@ -51,7 +51,7 @@ async fn read(service: &Service) {
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn a_folder_and_its_tags_name_the_album_artist() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;

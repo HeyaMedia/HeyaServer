@@ -169,7 +169,7 @@ async fn unauthenticated_without_database(db: &PgPool, signed_in: &Api<'_>, gues
     };
     let verify = async {
         eventually_within(Duration::from_secs(4),Duration::from_millis(20),"profile requests waiting on session rows",async || {
-            let count:i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%FROM account_sessions%'").fetch_one(db).await.unwrap();
+            let count:i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%FROM account_sessions%'").fetch_one(db).await.unwrap();
             (count>=12).then_some(())
         }).await;
         tokio::time::timeout(Duration::from_secs(2), async {

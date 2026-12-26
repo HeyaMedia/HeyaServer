@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Run a part of the compiled tests: `unit`, `alone`, or part N of M of the
+# service tests. `target/tests` holds the test programs.
+set -euo pipefail
+
+# These measure, or wait for conversions in real time. Nothing runs beside them.
+alone=(
+    playback::playback_hls_delivery_and_seeking
+    inventory_scale::inventory_and_processing_scale
+    sonic::real_sonic_models
+)
+# These need what a runner lacks, or fill the disk for a measurement.
+left_out=(
+    # Pictures and songs in testdata/library that the repository leaves out.
+    library::library_inventory_and_scan_lifecycle
+    browse::large_music_browse
+    browse_video::large_video_browse
+    hierarchy::unmatched_music_hierarchy_scale
+    sonic_recommendations::ranked_music_scale
+)
+
+part=${1:?usage: test-part unit | alone | N M}
+export LD_LIBRARY_PATH="$PWD/target/debug${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+log=$(mktemp)
+failed=0
+
+run() {
+    "$@" 2>&1 | tee -a "$log" || failed=1
+}
+
+if [[ "$part" == unit ]]; then
+    # It compares with recordings and a reference that are not public.
+    run target/tests/unit --include-ignored --skip compare_clap_reference
+else
+    mapfile -t all < <(target/tests/service --list --format terse | sed -n 's/: test$//p' | sort)
+    for name in "${alone[@]}" "${left_out[@]}"; do
+        grep -qxF -- "$name" <<< "$(printf "%s\n" "${all[@]}")" || { echo "There is no test $name." >&2; exit 1; }
+    done
+    if [[ "$part" == alone ]]; then
+        for name in "${alone[@]}"; do
+            run target/tests/service --include-ignored --exact "$name"
+        done
+    else
+        mapfile -t mine < <(printf '%s\n' "${all[@]}" |
+            grep -vxF -f <(printf '%s\n' "${alone[@]}" "${left_out[@]}") |
+            awk -v part="$part" -v parts="${2:?number of parts}" 'NR % parts == part % parts')
+        echo "${#mine[@]} of ${#all[@]} tests. Left out: ${left_out[*]}"
+        run target/tests/service --include-ignored --exact "${mine[@]}"
+    fi
+fi
+
+# The database ends with the tests.
+for _ in {1..20}; do
+    left=$(docker ps -aq --filter name=heya-rust-test)
+    [[ -z "$left" ]] && break
+    sleep 1
+done
+if [[ -n "$left" ]]; then
+    echo 'A test left its database container behind.' >&2
+    failed=1
+fi
+
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    {
+        echo "### Tests, part $*"
+        echo '```'
+        grep -E '^test result|^test .* FAILED$' "$log" | sort -u || true
+        sed -n '/^failures:$/,/^test result/p' "$log" | head -c 60000
+        echo '```'
+    } >> "$GITHUB_STEP_SUMMARY"
+fi
+exit "$failed"

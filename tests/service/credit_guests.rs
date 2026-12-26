@@ -127,7 +127,7 @@ async fn waiting(db: &PgPool) -> Vec<(String, bool)> {
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn a_guest_is_linked_when_one_artist_has_the_name() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("music");

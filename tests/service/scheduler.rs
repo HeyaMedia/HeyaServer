@@ -7,7 +7,7 @@ use super::support::{Postgres, Service, eventually, framework};
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn scheduler_roles() {
     let postgres = Postgres::start().await;
-    let (url, db) = postgres.database("backend").await;
+    let (url, db) = postgres.empty_database("backend").await;
     let mut service = Service::new(url);
     framework(&service, &db).await;
 

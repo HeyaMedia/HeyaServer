@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Compare the migrations with the last release: a released one never changes,
+# and a new one has a number of its own above them.
+set -euo pipefail
+
+last=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*')
+changed=$(git diff --name-status --no-renames "$last" -- migrations | awk '$1 != "A"')
+if [[ -n "$changed" ]]; then
+    printf 'Migrations of %s changed:\n%s\n' "$last" "$changed" >&2
+    exit 1
+fi
+numbers() { sed -nE 's#^migrations/0*([0-9]+)_.*\.sql$#\1#p' | sort -n; }
+twice=$(git ls-files migrations | numbers | uniq -d)
+if [[ -n "$twice" ]]; then
+    echo "Two migrations share a number: $twice" >&2
+    exit 1
+fi
+highest=$(git ls-tree --name-only "$last" migrations/ | numbers | tail -n 1)
+new=$(git diff --name-only --diff-filter=A "$last" -- migrations | numbers)
+for number in $new; do
+    if ((number <= highest)); then
+        echo "Migration $number is not above $highest, the last one of $last." >&2
+        exit 1
+    fi
+done
+echo "Migrations up to $highest are those of $last. New: ${new//$'\n'/ }"

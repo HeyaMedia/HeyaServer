@@ -685,13 +685,13 @@ async fn inventory_lock(
     };
     let checks = async {
         eventually("scan attempt table locked",async || {
-            let count:i64=sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE relation='task_runs'::regclass AND mode='AccessExclusiveLock' AND granted").fetch_one(db).await.unwrap();
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='task_runs'::regclass AND mode='AccessExclusiveLock' AND granted").fetch_one(db).await.unwrap();
             (count==1).then_some(())
         }).await;
         let worker = service.start("worker").await;
         eventually("worker waiting on attempt table", async || {
             let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_locks WHERE relation='task_runs'::regclass AND NOT granted",
+                "SELECT count(*) FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='task_runs'::regclass AND NOT granted",
             )
             .fetch_one(db)
             .await

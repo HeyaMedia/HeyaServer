@@ -1,0 +1,138 @@
+name: Server tests
+# Clippy, unit tests, service tests, the API types of the client and the
+# migrations, on pushes to main and by hand. Pull requests run nothing, so code
+# from outside never reaches a runner. The tests of VideoToolbox and of a
+# network share exist only on macOS.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked -p heya --bin heya --test service
+
+  build:
+    name: Compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # ONNX Runtime's download, which the compiled dependencies link to.
+          cache-directories: ~/.cache/ort.pyke.io
+      - name: Compile the server and its tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p heya --bin heya --test service --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+          mkdir -p target/tests
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | "\(.target.name) \(.executable)"' \
+            "$RUNNER_TEMP/build.json" | while read -r name program; do
+              case "$name" in heya) name=unit ;; esac
+              cp "$program" "target/tests/$name"
+            done
+          ls -lL target/tests target/debug/heya target/debug/*.so*
+          # The tests start the server at the path it was compiled to.
+          tar --zstd -chf "$RUNNER_TEMP/tests.tar.zst" target/tests target/debug/heya target/debug/*.so*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-tests
+          path: ${{ runner.temp }}/tests.tar.zst
+          if-no-files-found: error
+          retention-days: 3
+
+  test:
+    name: Tests (${{ matrix.part }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [alone, unit, 1 4, 2 4, 3 4, 4 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-tests
+          path: ${{ runner.temp }}
+      - run: tar -xf "$RUNNER_TEMP/tests.tar.zst"
+      - run: scripts/test-tools
+      - run: scripts/test-part ${{ matrix.part }}
+
+  release:
+    name: API types and migrations
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: scripts/check-migrations
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-tests
+          path: ${{ runner.temp }}
+      - run: tar -xf "$RUNNER_TEMP/tests.tar.zst"
+      - id: client
+        run: echo "ref=$(grep -vE '^[[:space:]]*(#|$)' web-client.ref | head -n 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: HeyaMedia/HeyaClient
+          ref: ${{ steps.client.outputs.ref }}
+          path: client
+          persist-credentials: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.8
+      - name: Compare the API with the types of the client
+        run: LD_LIBRARY_PATH="$PWD/target/debug" make -C client api-check HEYA="$PWD/target/debug/heya"
+      - name: Migrate a database of the last release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          last=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*')
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18-alpine
+          for _ in {1..60}; do docker exec db pg_isready -qh 127.0.0.1 -U postgres && break; sleep 1; done
+          export HEYA_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres
+          docker run --rm --network host -e HEYA_DATABASE_URL "ghcr.io/heyamedia/heya-server:$last" migrate
+          LD_LIBRARY_PATH="$PWD/target/debug" target/debug/heya migrate

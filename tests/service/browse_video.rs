@@ -94,17 +94,16 @@ impl Films<'_> {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn bounded_video_browse() {
-    run("256m", 6).await;
+    run(Postgres::start().await, 6).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL; creates 50,000 synthetic films"]
 async fn large_video_browse() {
-    run("1g", 50_000).await;
+    run(Postgres::with_storage("1g").await, 50_000).await;
 }
 
-async fn run(storage: &str, count: i32) {
-    let pg = Postgres::with_storage(storage).await;
+async fn run(pg: Postgres, count: i32) {
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;

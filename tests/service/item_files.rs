@@ -12,7 +12,7 @@ use crate::{
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn a_show_is_read_by_season_and_a_season_by_episode() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;

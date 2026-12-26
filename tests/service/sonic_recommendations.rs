@@ -455,17 +455,16 @@ async fn distractors(db: &PgPool, visible: Uuid, count: i64) {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn ranked_music_queues_and_grants() {
-    run("256m", 640).await;
+    run(Postgres::start().await, 640).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL; populates 400,000 synthetic analyzed tracks"]
 async fn ranked_music_scale() {
-    run("3g", 400_000).await;
+    run(Postgres::with_storage("3g").await, 400_000).await;
 }
 
-async fn run(storage: &str, count: i64) {
-    let pg = Postgres::with_storage(storage).await;
+async fn run(pg: Postgres, count: i64) {
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;

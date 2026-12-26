@@ -62,7 +62,7 @@ async fn event(response: &mut reqwest::Response, wait: u64) -> Option<Value> {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn every_part_of_a_profile_tells_of_its_changes() {
-    let pg = Postgres::with_storage("1g").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;

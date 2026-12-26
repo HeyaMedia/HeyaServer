@@ -2067,7 +2067,8 @@ async fn plex_reads_the_songs_once_for_a_run() {
         async || {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_locks
-             WHERE NOT granted AND relation='account_imports'::regclass",
+             WHERE NOT granted AND relation='account_imports'::regclass
+               AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
             )
             .fetch_one(&db)
             .await
@@ -2081,7 +2082,8 @@ async fn plex_reads_the_songs_once_for_a_run() {
     // The statement that waits would still be kept by the database.
     sqlx::query(
         "SELECT pg_terminate_backend(pid) FROM pg_locks
-         WHERE NOT granted AND relation='account_imports'::regclass",
+         WHERE NOT granted AND relation='account_imports'::regclass
+           AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
     )
     .execute(&db)
     .await

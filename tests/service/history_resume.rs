@@ -176,7 +176,8 @@ async fn history_import_goes_on_after_a_kill() {
     eventually("a page waits for the table", async || {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks
-             WHERE NOT granted AND relation='outside_listens'::regclass",
+             WHERE NOT granted AND relation='outside_listens'::regclass
+               AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
         )
         .fetch_one(&db)
         .await

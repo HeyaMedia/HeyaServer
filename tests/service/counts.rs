@@ -176,3 +176,66 @@ async fn the_library_numbers_of_the_dashboard_are_kept_up_with_the_files() {
         .unwrap();
     assert_eq!(numbers().await, expected(15, 1, 1, 1, 1));
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn titles_without_a_row_and_files_without_a_title_are_listed() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let run = |sql: &'static str| {
+        let db = db.clone();
+        async move { sqlx::raw_sql(sql).execute(&db).await.unwrap() }
+    };
+    let listed = || async {
+        let titles: Vec<String> = sqlx::query_scalar(
+            "SELECT e.title FROM entities_unlisted u JOIN entities e ON e.id=u.entity_id ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        let files: Vec<String> = sqlx::query_scalar(
+            "SELECT f.path FROM library_files_untitled u JOIN library_files f ON f.id=u.file_id
+             ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        (titles.join(" "), files.join(" "))
+    };
+    let lists = |titles: &str, files: &str| (titles.to_owned(), files.to_owned());
+    run("INSERT INTO libraries(name,kind) VALUES('films','movies');
+         INSERT INTO library_paths(library_id,path) SELECT id,'/nowhere' FROM libraries;
+         INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,
+             class,status,content_stamp)
+           SELECT md5(f.path)::uuid,p.library_id,p.id,f.path,1,now(),f.class,'ok','s'
+           FROM library_paths p CROSS JOIN (VALUES
+               ('one','primary'),('two','primary'),('extra','extra')) AS f(path,class);
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+           SELECT md5(k)::uuid,id,k,k,k,k,'movie' FROM libraries
+           CROSS JOIN (VALUES ('a'),('b'),('c')) AS s(k);")
+    .await;
+    assert_eq!(listed().await, lists("a b c", "one two"));
+
+    // A title that gets a row and a file that gets a title are no longer named.
+    run("INSERT INTO entity_metadata(entity_id,match_state)
+           VALUES (md5('a')::uuid,'no_match'),(md5('b')::uuid,'no_match');
+         INSERT INTO entity_files(entity_id,file_id,library_id)
+           SELECT md5('a')::uuid,md5('one')::uuid,id FROM libraries;")
+    .await;
+    assert_eq!(listed().await, lists("c", "two"));
+
+    // Without them they are named again.
+    run("DELETE FROM entity_metadata WHERE entity_id=md5('b')::uuid;
+         DELETE FROM entity_files;
+         UPDATE library_files SET class='primary' WHERE path='extra';")
+    .await;
+    assert_eq!(listed().await, lists("b c", "extra one two"));
+
+    // What is gone is in no list.
+    run("DELETE FROM entities WHERE title IN ('a','b');
+         DELETE FROM library_files WHERE path='one';")
+    .await;
+    assert_eq!(listed().await, lists("c", "extra two"));
+}

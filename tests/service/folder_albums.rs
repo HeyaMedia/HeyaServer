@@ -52,7 +52,7 @@ async fn albums(db: &PgPool) -> Vec<(String, i64)> {
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn one_folder_is_one_album() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;
@@ -142,7 +142,7 @@ async fn one_folder_is_one_album() {
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn a_name_written_in_two_ways_is_one_artist() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;
@@ -194,7 +194,7 @@ async fn a_name_written_in_two_ways_is_one_artist() {
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn an_album_joined_from_two_folders_stays_one() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;
@@ -241,7 +241,7 @@ async fn an_album_joined_from_two_folders_stays_one() {
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn two_entries_of_one_record_are_joined() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let mut service = Service::new(url);
     service.cli(&["migrate"]).await;

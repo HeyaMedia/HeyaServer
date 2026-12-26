@@ -43,7 +43,7 @@ async fn composers(db: &PgPool, title: &str) -> Vec<(String, Option<String>)> {
 #[tokio::test]
 #[ignore = "requires Docker, disposable PostgreSQL and FFmpeg"]
 async fn joined_names_are_split_by_the_scan_and_by_the_command() {
-    let pg = Postgres::with_storage("512m").await;
+    let pg = Postgres::start().await;
     let (url, db) = pg.database("backend").await;
     let scratch = tempfile::tempdir().unwrap();
     let mut service = Service::new(url);

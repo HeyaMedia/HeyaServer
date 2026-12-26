@@ -541,8 +541,7 @@ async fn credits_and_progress(
     (film, person)
 }
 
-async fn explore(count: i32, storage: &str) {
-    let pg = Postgres::with_storage(storage).await;
+async fn explore(count: i32, pg: Postgres) {
     let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     service.cli(&["migrate"]).await;
@@ -709,11 +708,11 @@ async fn the_picks_of_the_day_follow_the_taste_of_today() {
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
 async fn bounded_music_browse_and_private_catalog() {
-    explore(600, "256m").await;
+    explore(600, Postgres::start().await).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Docker and 3 GiB of disposable PostgreSQL storage"]
 async fn large_music_browse() {
-    explore(400_000, "3g").await;
+    explore(400_000, Postgres::with_storage("3g").await).await;
 }
