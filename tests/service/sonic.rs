@@ -232,6 +232,7 @@ async fn run(real: bool) {
         queue_capacity(&check, &first).await;
         stop_and_cancel(&check).await;
         played_first(&check).await;
+        whole_folders(&check, &music).await;
     }
     running.stop().await;
 }
@@ -287,6 +288,65 @@ async fn played_first(check: &Check<'_>) {
     all.sort();
     all.dedup();
     assert_eq!(all.len(), queued().await.len());
+}
+
+/// The dispatcher takes songs folder by folder, also where the scan found them
+/// at different times.
+async fn whole_folders(check: &Check<'_>, music: &Path) {
+    for n in 2..5 {
+        for artist in ["Beta", "Gamma"] {
+            let folder = music.join(artist).join("2024 - Demo");
+            let first = fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+            fs::copy(first.path(), folder.join(format!("0{n} - Later {n}.flac"))).unwrap();
+        }
+        // One scan each, so that the IDs of the two folders alternate.
+        check.service.cli(&["library", "scan", "music"]).await;
+    }
+    for sql in [
+        "DELETE FROM river_job WHERE queue='sonic'",
+        "DELETE FROM entity_progress WHERE play_count>0",
+    ] {
+        sqlx::query(sql).execute(check.db).await.unwrap();
+    }
+    check.queue(json!({})).await;
+    sqlx::query("DELETE FROM river_job WHERE queue='sonic' AND args#>>'{target,scope}'='file'")
+        .execute(check.db)
+        .await
+        .unwrap();
+    let pause = async |paused: bool| {
+        let body = json!({"paused":paused});
+        let path = "/v1/admin/queues/sonic";
+        check
+            .admin
+            .request(Method::PUT, path, Some(&body), 204)
+            .await;
+    };
+    let worker = check.service.start("worker").await;
+    pause(false).await;
+    let paths: Vec<String> = eventually("songs of whole folders", async || {
+        let paths: Vec<String> = sqlx::query_scalar(
+            "SELECT f.path FROM river_job j JOIN library_files f ON f.id::text=j.args#>>'{target,file_id}'
+             WHERE j.queue='sonic' AND j.args#>>'{target,scope}'='file' ORDER BY j.id",
+        )
+        .fetch_all(check.db)
+        .await
+        .unwrap();
+        (!paths.is_empty()).then_some(paths)
+    })
+    .await;
+    pause(true).await;
+    worker.stop().await;
+    let mut folders: Vec<&str> = paths
+        .iter()
+        .map(|path| path.rsplit_once('/').unwrap().0)
+        .collect();
+    // More than the window, because the folders are taken whole.
+    assert!(paths.len() > 64, "{}", paths.len());
+    folders.dedup();
+    let runs = folders.len();
+    folders.sort();
+    folders.dedup();
+    assert_eq!(runs, folders.len(), "{paths:?}");
 }
 
 /// A server that stops leaves the analysis of a library waiting for the next

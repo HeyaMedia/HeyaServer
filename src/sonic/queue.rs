@@ -182,16 +182,24 @@ async fn enroll(
             .await?;
         (job.id(), retry)
     };
-    let (queued, _) = fill(pool, tx, id, retry.then_some(dispatch_id)).await?;
+    let (queued, _) = fill(pool, tx, id, retry.then_some(dispatch_id), false).await?;
     Ok(queued)
 }
 
+/// Queue the next songs of a library, up to the window. With `folders`, take
+/// the other open songs in their folders along and go over the window for them:
+/// a disk reads neighbours much faster than songs from all over the library.
 async fn fill(
     pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     retry_before: Option<i64>,
+    folders: bool,
 ) -> Result<(i64, bool)> {
+    // Where the last search in whole folders ended. Their songs have IDs from
+    // all over the library, so the jobs do not tell it.
+    static NEXT: Mutex<BTreeMap<Uuid, Uuid>> = Mutex::new(BTreeMap::new());
+    let reached = || NEXT.lock().unwrap_or_else(PoisonError::into_inner);
     let (busy, last): (i64, Option<String>) = sqlx::query_as(
         "SELECT count(*), max((args#>>'{target,file_id}') COLLATE \"C\")
              FILTER (WHERE args->>'id'=$1 AND args->>'version'=$2)
@@ -242,9 +250,12 @@ async fn fill(
     );
     // Active jobs are only a seek hint. Wrap before declaring the library
     // drained so new files, replacements and older retry candidates are seen.
-    let mut lower = last
-        .and_then(|key| Uuid::parse_str(&key).ok())
-        .unwrap_or_default();
+    let mut lower = if folders {
+        reached().get(&id).copied()
+    } else {
+        last.and_then(|key| Uuid::parse_str(&key).ok())
+    }
+    .unwrap_or_default();
     let mut from_start = lower.is_nil();
     let mut files = Vec::new();
     while files.len() as i64 <= room {
@@ -279,6 +290,17 @@ async fn fill(
     }
     let count = files.len() as i64;
     files.truncate(room as usize);
+    if folders && !files.is_empty() {
+        let seeds: Vec<Uuid> = files.iter().map(|(file, _)| *file).collect();
+        let found = neighbours(tx, id, &seeds).await?;
+        if let Some((.., seed)) = found.last() {
+            reached().insert(id, seeds[*seed as usize - 1]);
+            let count = found.len() as i64;
+            let files = found.into_iter().map(|(file, stamp, _)| (file, stamp));
+            insert(pool, tx, id, files.collect()).await?;
+            return Ok((count, true));
+        }
+    }
     insert(pool, tx, id, files).await?;
     Ok((count.min(room), count > room))
 }
@@ -310,6 +332,57 @@ async fn insert(
             .await?;
     }
     Ok(())
+}
+
+/// The given songs and the open ones beside them, folder by folder, each with
+/// the position of the first given song in its folder. It ends with a whole
+/// folder, unless one alone is huge.
+async fn neighbours(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    seeds: &[Uuid],
+) -> Result<Vec<(Uuid, String, i64)>> {
+    const ENOUGH: i64 = 192;
+    const MOST: i64 = 512;
+    const NEAR: &str = concat!(
+        "WITH folders AS MATERIALIZED (
+             SELECT b.library_path_id,regexp_replace(b.path,'/[^/]*$','') AS folder,min(s.n) AS n
+             FROM unnest($4::uuid[]) WITH ORDINALITY s(id,n) JOIN library_files b ON b.id=s.id
+             GROUP BY 1,2
+         ), near AS MATERIALIZED (
+             SELECT b.id,b.path,d.n FROM folders d
+             JOIN library_files b ON b.library_path_id=d.library_path_id
+               AND regexp_replace(b.path,'/[^/]*$','')=d.folder
+               AND b.class='primary' AND b.status='ok'
+         ), eligible AS NOT MATERIALIZED (",
+        eligible_files!(),
+        "), open AS (
+             SELECT f.file_id,f.content_stamp,w.n,
+                 row_number() OVER (ORDER BY w.n,w.path) AS place,
+                 row_number() OVER (PARTITION BY w.n ORDER BY w.path) AS track
+             FROM near w JOIN eligible f ON f.file_id=w.id
+             WHERE f.library_id=$1 AND (w.id=ANY($4) OR NOT EXISTS (
+                 SELECT FROM sonic_analysis p WHERE p.file_id=w.id AND p.model_version=$2
+                   AND p.clap_version=$3 AND p.clap_embedding IS NOT NULL
+             ) AND NOT EXISTS (
+                 SELECT FROM river_job WHERE queue='sonic' AND kind='sonic_analysis'
+                   AND args->>'id'=$1::uuid::text AND args->>'version'=$2
+                   AND args#>>'{target,scope}'='file'
+                   AND args @> jsonb_build_object('target',jsonb_build_object('file_id',w.id))
+                   AND args#>>'{target,stamp}'=f.content_stamp
+             ))
+         )
+         SELECT file_id,content_stamp,n FROM open WHERE place-track<$5 ORDER BY place LIMIT $6"
+    );
+    Ok(sqlx::query_as(NEAR)
+        .bind(id)
+        .bind(VERSION)
+        .bind(CLAP_VERSION)
+        .bind(seeds)
+        .bind(ENOUGH)
+        .bind(MOST)
+        .fetch_all(&mut **tx)
+        .await?)
 }
 
 /// Songs that somebody played or loves, the latest first: mixes and similar
@@ -398,7 +471,7 @@ async fn dispatch(pool: &PgPool, job: &Job<Analyze>, retry: bool) -> Result<Work
         return Ok(WorkOutcome::Complete);
     }
     lock_dispatch(&mut tx).await?;
-    let (_, more) = fill(pool, &mut tx, job.args.id, retry.then_some(job.id())).await?;
+    let (_, more) = fill(pool, &mut tx, job.args.id, retry.then_some(job.id()), true).await?;
     // The tracks of a requested analysis do not wait for a window either.
     if crate::scheduler::window::requested(&mut *tx, job.id()).await? {
         crate::scheduler::window::request_analysis(&mut *tx, job.args.id).await?;

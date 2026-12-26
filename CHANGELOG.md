@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- The music analysis takes the songs of a folder together, after those that somebody played or loves. A disk reads them much faster than songs from all over the library.
+
 ### Fixed
 
 - A nightly task that a stop of the server interrupts goes on after the start. Before, it waited for the next night.
