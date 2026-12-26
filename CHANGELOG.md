@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.13 - 2026-12-27
+
 ### Added
 
 - A client that was away learns whether it missed anything: the socket gives marks for the titles, the profile, the own settings, podcasts, jobs and the administration, and only what differs has to be read again. An open client also hears what another device of the account changed, what the command line, the night and an import did, and when a right to a running playback ends.
