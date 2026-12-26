@@ -304,16 +304,21 @@ async fn a_title_arrives_with_its_file_and_a_season_has_a_number() {
 
     // Another program sets the change to the day of airing. That is no arrival,
     // and a title that was dated by it goes forward again. macOS moves the
-    // birth of the file along with an older change.
-    if cfg!(target_os = "linux") {
-        let aired = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        fs::File::options()
-            .write(true)
-            .open(season.join("Aoi (2020) - S01E01.mkv"))
-            .unwrap()
-            .set_modified(aired)
-            .unwrap();
-    }
+    // birth of the file along with an older change, so the change is later there.
+    let changed = if cfg!(target_os = "linux") {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+    } else {
+        std::time::SystemTime::now() + std::time::Duration::from_secs(3600)
+    };
+    fs::File::options()
+        .write(true)
+        .open(season.join("Aoi (2020) - S01E01.mkv"))
+        .unwrap()
+        .set_modified(changed)
+        .unwrap();
+    // A changed file is a replacement, whose title keeps its day. Only the next
+    // scans see an unchanged file without an arrival.
+    service.cli(&["library", "scan", "tv"]).await;
     sqlx::query("UPDATE entities SET added_at='1970-01-02'")
         .execute(&db)
         .await
