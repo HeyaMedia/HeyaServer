@@ -751,7 +751,7 @@ async fn music_takes_several_filters_at_once() {
     };
     let titles = async |group: &str, filters: Value| -> Vec<String> {
         let found = api.get(&path(group, filters)).await;
-        let names: Vec<String> = rows(&found["results"])
+        let names: Vec<String> = rows(&found["shelves"]["results"])
             .iter()
             .map(|id| {
                 let item = rows(&found["items"]).iter().find(|item| item["id"] == *id);
