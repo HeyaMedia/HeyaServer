@@ -1,13 +1,13 @@
 # Changelog
 
 What changed in Heya Server, newest first. Put new entries under **Unreleased**.
-
-### Fixed
-
-- Convert HDR and 10-bit video on Intel and AMD graphics cards. Both fell back to the processor.
 A release moves them under its version, and its GitHub release shows that section.
 
 ## Unreleased
+
+### Fixed
+
+- Convert HDR and 10-bit video on Intel and AMD graphics cards under Linux. Both fell back to the processor.
 
 ## 0.1.0 - 2026-12-26
 
