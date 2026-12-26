@@ -8,6 +8,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Added
 
 - A client can ask for the main colors of up to 100 pictures in one request.
+- The event socket tells a client when a playback of its sign-in was stopped, expired or was withdrawn.
 - `heya library album-artists` lists albums that their folder and tags give to one artist, and `--apply` puts them together.
 
 ### Changed

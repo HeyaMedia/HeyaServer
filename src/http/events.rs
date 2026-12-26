@@ -2,6 +2,7 @@
 mod activity;
 mod catalog;
 mod live;
+mod playbacks;
 mod watch;
 
 pub(crate) use catalog::notify_measured;

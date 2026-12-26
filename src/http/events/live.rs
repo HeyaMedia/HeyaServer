@@ -27,21 +27,25 @@ use uuid::Uuid;
 use super::{
     ApiError, PAUSE_BETWEEN, Problem, Session, Slot, activity,
     catalog::{self, Bus, DELTA_LIMIT, Notice},
-    only_playing, unauthorized, watch,
+    only_playing,
+    playbacks::Playbacks,
+    unauthorized, watch,
 };
-use crate::http::{listen, players, rooms};
+use crate::http::{listen, playback::Ended, players, rooms};
 
 const PROTOCOL: &str = "heya.events.v1";
 const CREDENTIAL_PREFIX: &str = "heya.bearer.";
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+/// The messages that let a client ask less often.
+const TELLS: [&str; 1] = ["playback_ended"];
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route("/v1/events/ws", get_with(open, |op| {
             op.id("liveEvents").tag("Library").security_requirement("session")
                 .summary("Open the read-only authenticated WebSocket event stream")
-                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended or admin-only activity). Refresh authorized resources on connect and resync.")
+                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended, playback_ended or admin-only activity). Refresh authorized resources on connect and resync.")
                 .response::<101, ()>()
                 .response::<401, Json<Problem>>()
                 .response::<429, Json<Problem>>()
@@ -140,6 +144,9 @@ async fn scope(conn: &mut PgConnection, session: &Session) -> sqlx::Result<Optio
 enum Event<'a> {
     Resync {
         reason: &'static str,
+        /// The messages that a client need not ask for, in the first resync.
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        tells: &'static [&'static str],
     },
     Catalog {
         changes: Vec<catalog::Change>,
@@ -178,6 +185,11 @@ enum Event<'a> {
         #[serde(flatten)]
         progress: crate::services::runs::Event,
     },
+    /// A playback of this sign-in ended, and not because its client ended it.
+    PlaybackEnded {
+        playback_id: Uuid,
+        reason: Ended,
+    },
     /// Another client or an administrator controls this session's player.
     Command {
         #[serde(flatten)]
@@ -206,6 +218,7 @@ struct StreamState {
     profile: Option<(BTreeMap<String, i64>, String)>,
     /// When a change that playback alone made was last told.
     held: Option<Instant>,
+    playbacks: Playbacks,
 }
 
 impl StreamState {
@@ -218,6 +231,7 @@ impl StreamState {
             activity: None,
             profile: None,
             held: None,
+            playbacks: Playbacks::default(),
         }
     }
 
@@ -253,6 +267,7 @@ struct Sample {
     /// Item and file of each measured song that the account asked for.
     measured: Vec<(Uuid, Uuid)>,
     activity: Option<activity::Snapshot>,
+    ended: Vec<(Uuid, Ended)>,
 }
 
 async fn sample(
@@ -369,6 +384,7 @@ async fn sample(
     } else {
         None
     };
+    let ended = previous.playbacks.ended(&mut tx, session.id).await?;
     if scope.limited {
         catalog.drop_closed(&mut tx, session.user).await?;
     }
@@ -381,6 +397,7 @@ async fn sample(
         podcasts,
         measured,
         activity,
+        ended,
     }))
 }
 
@@ -434,7 +451,7 @@ async fn serve(
                         _ => false,
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) =>
-                        send(socket, Event::Resync { reason: "gap" }).await,
+                        send(socket, Event::Resync { reason: "gap", tells: &[] }).await,
                     Err(_) => true,
                 };
                 if !sent { break; }
@@ -449,13 +466,22 @@ async fn serve(
             }
             _ = ticks.tick() => {
                 players::expire(session.user);
-                let Ok(Ok(Some(sample))) = timeout(IO_TIMEOUT, sample(pool, session, &mut state, &mut incoming)).await else {
-                    break;
+                let sample = match timeout(IO_TIMEOUT, sample(pool, session, &mut state, &mut incoming)).await {
+                    Ok(Ok(Some(sample))) => sample,
+                    Ok(Ok(None)) => {
+                        for playback_id in state.playbacks.all() {
+                            let reason = Ended::Revoked;
+                            if !send(socket, Event::PlaybackEnded { playback_id, reason }).await { break; }
+                        }
+                        break;
+                    }
+                    _ => break,
                 };
                 let profile = state.profile_due(&sample.scope, players::resting(session.user));
                 state.scope = Some(sample.scope);
-                if let Some(reason) = sample.resync && !send(socket, Event::Resync { reason }).await {
-                    break;
+                if let Some(reason) = sample.resync {
+                    let tells: &[_] = if reason == "connected" { &TELLS } else { &[] };
+                    if !send(socket, Event::Resync { reason, tells }).await { break; }
                 }
                 if sample.resync == Some("connected") && !send(socket, players()).await { break; }
                 if profile
@@ -468,6 +494,9 @@ async fn serve(
                     Event::Watch { changes: sample.watch.rows, up_next: sample.watch.up_next },
                 ).await { break; }
                 let mut open = true;
+                for (playback_id, reason) in sample.ended {
+                    open = open && send(socket, Event::PlaybackEnded { playback_id, reason }).await;
+                }
                 for (item_id, file_id) in sample.measured {
                     open = open && send(socket, Event::SongMeasured { item_id, file_id }).await;
                 }

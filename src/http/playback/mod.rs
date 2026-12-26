@@ -933,6 +933,8 @@ fn playback_changed() -> ApiError {
     ApiError::new(StatusCode::CONFLICT, "playback_changed")
 }
 
+pub(in crate::http) use live::{Ended, open_playbacks, why_ended};
+
 fn clear(id: Uuid) {
     live::remove(id);
     intent::discard(id);
@@ -1157,6 +1159,7 @@ async fn segment(
         return Err(error);
     }
     if !touch(&pool, id, &account::digest(&key.ticket)).await? {
+        live::ended(id, live::Ended::Revoked);
         clear(id);
         return Err(hidden());
     }
@@ -1275,6 +1278,9 @@ async fn end(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
+    if admin.is_some() {
+        live::ended(id, live::Ended::Stopped);
+    }
     clear(id);
     if let Some((account, session)) = player {
         let stop = players::Instruction::Control(players::Command::Stop {});

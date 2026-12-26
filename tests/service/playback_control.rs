@@ -204,8 +204,62 @@ async fn administrator_playback_control() {
         .await;
     assert_eq!(refused["code"], "player_unreachable");
     end(&owner, &session).await;
+    ended_playbacks(&owner, &tv, &db, [&film, &second]).await;
     worker.stop().await;
     server.stop().await;
+}
+
+/// A client hears of each playback that it did not end itself.
+async fn ended_playbacks(owner: &Api<'_>, tv: &Api<'_>, db: &PgPool, files: [&str; 2]) {
+    let mut events = socket(tv).await;
+    let connected = event(&mut events, "resync").await;
+    assert_eq!(connected["reason"], "connected");
+    assert_eq!(connected["tells"], json!(["playback_ended"]));
+    // The socket looks every two seconds.
+    let seen = || tokio::time::sleep(std::time::Duration::from_secs(3));
+    let ended =
+        |id: &str, why: &str| json!({"type":"playback_ended","playback_id":id,"reason":why});
+
+    let stopped = play(tv, files[0]).await;
+    seen().await;
+    end(owner, &stopped).await;
+    assert_eq!(
+        event(&mut events, "playback_ended").await,
+        ended(&stopped, "stopped")
+    );
+
+    // Its own end is no news. A row that something else deletes is.
+    let own = play(tv, files[0]).await;
+    let withdrawn = play(tv, files[1]).await;
+    seen().await;
+    tv.request(Method::DELETE, &format!("/v1/playback/{own}"), None, 204)
+        .await;
+    sqlx::query("DELETE FROM playback_sessions WHERE id=$1::uuid")
+        .bind(&withdrawn)
+        .execute(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        event(&mut events, "playback_ended").await,
+        ended(&withdrawn, "revoked")
+    );
+
+    // The end of the sign-in is told before the socket closes.
+    let last = play(tv, files[0]).await;
+    seen().await;
+    sqlx::query(
+        "UPDATE account_sessions SET revoked_at=now()
+         WHERE id=(SELECT account_session_id FROM playback_sessions WHERE id=$1::uuid)",
+    )
+    .bind(&last)
+    .execute(db)
+    .await
+    .unwrap();
+    // The withdrawn one is still in memory, and is not told of twice.
+    assert_eq!(
+        event(&mut events, "playback_ended").await,
+        ended(&last, "revoked")
+    );
 }
 
 /// The title's ID and its file, once the scan shows it.

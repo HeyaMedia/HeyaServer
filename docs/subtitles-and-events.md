@@ -79,13 +79,14 @@ Each text frame contains one JSON object. Use its `type` field to select the mes
 
 | `type` | Fields | Client action |
 | --- | --- | --- |
-| `resync` | `reason` is `connected`, `gap`, or `scope_changed`. | Refresh authorized resources. On `scope_changed`, clear activity and refresh the current session and grants. |
+| `resync` | `reason` is `connected`, `gap`, or `scope_changed`. With `connected`, `tells` lists the messages that let a client ask less often, such as `playback_ended`. | Refresh authorized resources. On `scope_changed`, clear activity and refresh the current session and grants. |
 | `catalog` | `changes` is an array of catalog entries. | Refresh affected sections and both parents of a moved item. |
 | `watch` | `changes` contains the account's progress. `up_next` contains the affected series decisions. | Refresh the account's watch state and apply the series decisions. |
 | `activity` | `active` and `recent` are replacement arrays. Only administrators receive these messages. | Replace both activity lists. |
 | `queue` | — | Read the profile's queue section again. |
 | `profile` | `sections` and `edit_revision` say [what changed](profile.md#change-feed). Sent after `connected`, then after each change. While something plays, a change of progress and history alone comes at most every 10 seconds. | Use `GET /v1/profile/changes` with the last accepted `since` cursor. |
 | `players` | `players` lists the account's players: `id`, `name`, `this`, `item`, `position_ms`, `duration_ms`, `paused` and `volume`. | Replace the list. Advance the position of a playing entry locally. |
+| `playback_ended` | `playback_id`, and `reason`: `stopped` by an administrator, `expired`, or `revoked` because the sign-in or the right to play ended. Sent to the sign-in that plays, within about five seconds. Not sent when the client itself ends or replaces a playback. | Stop this playback. |
 | `command` | `command` names the action, with its value. | Apply it to this session's player. |
 
 A catalog entry includes `op`, `id`, `library_id`, `parent_id`, `previous_parent_id`, `kind`, and `sections`. The operation is `add`, `update`, or `remove`. The parent fields are UUIDs or `null`. Kinds are `movie`, `series`, `season`, `episode`, `artist`, `album`, `track`, `book`, and `audiobook`. Sections are `home`, `movies`, `tv`, `anime`, `music`, `books`, and `audiobooks`.

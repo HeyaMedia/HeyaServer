@@ -12,6 +12,8 @@ static PLANS: LazyLock<Mutex<HashMap<Uuid, Arc<Runtime>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 // A replacement briefly holds both entries. Expired entries release their slots on the next access.
 static SLOTS: Semaphore = Semaphore::const_new(1024);
+static REASONS: LazyLock<Mutex<HashMap<Uuid, (Ended, std::time::Instant)>>> =
+    LazyLock::new(Default::default);
 
 /// Whom a playback was issued to, and for what.
 #[derive(Clone, Copy)]
@@ -179,6 +181,41 @@ pub(super) fn full_file(id: Uuid) -> Result<Arc<Runtime>> {
         return Err(super::hidden());
     }
     Ok(runtime)
+}
+
+/// Why a playback ended that its client did not end.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::http) enum Ended {
+    /// An administrator stopped it.
+    Stopped,
+    Expired,
+    /// The sign-in is over, or the title is no longer the account's to play.
+    Revoked,
+}
+
+/// Remember for a while why a playback ended, for the sockets of its sign-in.
+pub(super) fn ended(id: Uuid, why: Ended) {
+    let mut reasons = REASONS.lock().unwrap();
+    reasons.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(60));
+    reasons.insert(id, (why, std::time::Instant::now()));
+}
+
+pub(in crate::http) fn why_ended(id: Uuid) -> Option<Ended> {
+    REASONS.lock().unwrap().get(&id).map(|(why, _)| *why)
+}
+
+/// The playbacks that a sign-in has open, with the time each ends.
+pub(in crate::http) fn open_playbacks(session: Uuid) -> HashMap<Uuid, crate::Timestamp> {
+    let now = chrono::Utc::now();
+    PLANS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, entry)| entry.issued.session == session)
+        .map(|(id, entry)| (*id, entry.expires()))
+        .filter(|(_, expires)| *expires > now)
+        .collect()
 }
 
 pub(super) fn remove(id: Uuid) {
