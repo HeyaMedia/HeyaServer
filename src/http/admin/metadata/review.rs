@@ -458,6 +458,7 @@ struct Local {
     library_kind: Kind,
     first: Option<String>,
     last: Option<String>,
+    file_id: Option<Uuid>,
     files: i64,
     title: String,
     year: Option<i32>,
@@ -497,12 +498,13 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow], songs: bool)
              UNION ALL
              SELECT t.root,e.id FROM tree t JOIN entities e ON e.parent_id=t.id
          ), held AS (
-             SELECT t.root,min(f.path) AS first,max(f.path) AS last,count(DISTINCT f.id) AS files
+             SELECT t.root,min(f.path) AS first,max(f.path) AS last,count(DISTINCT f.id) AS files,
+                 (array_agg(f.id ORDER BY f.path))[1] AS file_id
              FROM tree t JOIN entity_files ef ON ef.entity_id=t.id
              JOIN library_files f ON f.id=ef.file_id AND f.status<>'missing'
              GROUP BY t.root
          )
-         SELECT e.id,l.kind AS library_kind,h.first,h.last,coalesce(h.files,0) AS files,
+         SELECT e.id,l.kind AS library_kind,h.first,h.last,h.file_id,coalesce(h.files,0) AS files,
                 CASE e.kind WHEN 'episode' THEN g.title ELSE e.title END AS title,
                 CASE e.kind WHEN 'episode' THEN g.year ELSE e.year END AS year,
                 coalesce(s.season_number,ps.season_number) AS season,
@@ -603,6 +605,7 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow], songs: bool)
             row.folder = Some(common_folder(first, last));
         }
         row.files = local.files;
+        row.file_id = local.file_id;
         let name = local
             .first
             .as_deref()

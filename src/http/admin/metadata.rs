@@ -285,6 +285,9 @@ struct ReviewRow {
     folder: Option<String>,
     #[sqlx(skip)]
     files: i64,
+    /// The first file of the item, to listen to a sample of it.
+    #[sqlx(skip)]
+    file_id: Option<Uuid>,
     /// The title, year and numbers that the names and tags gave.
     #[sqlx(skip)]
     parsed: crate::library::assigned::Parsed,

@@ -569,6 +569,7 @@ Each row also has these fields:
 | --- | --- |
 | `path` | The file, for an item with one file |
 | `folder`, `files` | The folder that holds the files of the item, and their number |
+| `file_id` | The first of these files, to make a sample of it |
 | `parsed` | `title`, `year`, `season`, `episodes`, `absolute`, `disc`, `track` |
 | `reason_text` | The reason in words |
 | `candidates` | The choices of an item that waits for a selection |
