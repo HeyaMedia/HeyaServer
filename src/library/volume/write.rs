@@ -309,10 +309,6 @@ pub(crate) fn rename(
 }
 
 /// Remove a file that Heya wrote. `false` when it is not there any more.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "moved videos come with the queue")
-)]
 pub(crate) fn remove(root: &Path, path: &Path, known: Mark) -> Result<bool, Refused> {
     let (folder, at) = match Folder::of(root, path, None) {
         Err(Refused::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -328,10 +324,6 @@ pub(crate) fn remove(root: &Path, path: &Path, known: Mark) -> Result<bool, Refu
 }
 
 /// Remove a folder that Heya made, when nothing is left in it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "moved videos come with the queue")
-)]
 pub(crate) fn remove_folder(root: &Path, path: &Path) -> Result<bool, Refused> {
     let (folder, at) = Folder::of(root, path, None)?;
     match folder.unlink(&name(at)?, true) {

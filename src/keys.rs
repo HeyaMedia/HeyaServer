@@ -127,7 +127,8 @@ impl<'name> Key<'name> {
             (
                 Library,
                 "scheduled_scans" | "metadata_lookups" | "sonic_scheduled" | "watch"
-                | "marker_detection" | "use_local_data" | "auto_collections",
+                | "marker_detection" | "use_local_data" | "auto_collections" | "save_pictures"
+                | "save_nfo",
             ) => Bool,
             (Library, "metadata_refresh_days") => MetadataRefreshDays,
             (Library, "metadata_language") => Text,

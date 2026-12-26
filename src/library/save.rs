@@ -10,6 +10,9 @@ use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+mod queue;
+pub(crate) use queue::{Saver, look_again, maintain};
+
 use super::{
     nfo::{self, Nfo},
     parse, sidecar,
@@ -101,6 +104,25 @@ impl Side {
         file.take(most + 1).read_to_end(&mut data).await?;
         ensure!(data.len() as u64 <= most, "the file is too large");
         Ok(Some(data))
+    }
+}
+
+/// What a plan is for.
+#[derive(Clone, Copy)]
+struct Wanted {
+    pictures: bool,
+    nfo: bool,
+    /// Write the files as well.
+    write: bool,
+}
+
+impl Wanted {
+    const fn all(write: bool) -> Self {
+        Self {
+            pictures: true,
+            nfo: true,
+            write,
+        }
     }
 }
 
@@ -359,7 +381,7 @@ fn decide(there: Option<&[u8]>, own: bool, parts: &[Nfo]) -> Result<(Action, Vec
     let [nfo] = parts else {
         anyhow::bail!("another program wrote it for several episodes");
     };
-    Ok(match nfo.complete(text)? {
+    Ok(match nfo.shared(text)? {
         Some(text) => (Action::Add, text.into_bytes()),
         None => (Action::Nothing, Vec::new()),
     })
@@ -683,7 +705,7 @@ pub(super) async fn title(pool: &PgPool, library: Uuid, id: Uuid, write: bool) -
     }
     let mut notes = Vec::new();
     let sides = sides(pool, library, write, &mut notes).await?;
-    let (steps, refused) = plan(pool, &sides, library, id, write).await?;
+    let (steps, refused) = plan(pool, &sides, library, id, Wanted::all(write)).await?;
     crate::cli::json(&serde_json::json!({
         "item_id": id, "dry_run": !write, "notes": notes, "files": steps, "left_out": refused,
     }))
@@ -725,7 +747,7 @@ pub(super) async fn library(pool: &PgPool, library: Uuid) -> Result<()> {
     .await?;
     let count = titles.len();
     let mut plans = futures_util::stream::iter(titles)
-        .map(|id| async move { (id, plan(pool, sides, library, id, false).await) })
+        .map(|id| async move { (id, plan(pool, sides, library, id, Wanted::all(false)).await) })
         .buffer_unordered(4);
     let mut files: BTreeMap<String, Group> = BTreeMap::new();
     let mut left_out: BTreeMap<String, Group> = BTreeMap::new();
@@ -773,8 +795,9 @@ async fn plan(
     sides: &HashMap<Uuid, Side>,
     library: Uuid,
     id: Uuid,
-    write: bool,
+    wanted: Wanted,
 ) -> Result<(Vec<Step>, Vec<String>)> {
+    let write = wanted.write;
     // The kept original of another program's file has to lie where the server
     // that scans the library finds it.
     if write {
@@ -807,8 +830,13 @@ async fn plan(
             .cloned()
             .collect();
         for target in targets(pool, path_id, &held, id, &mut refused).await? {
-            for step in pictures(pool, side, path_id, &target).await? {
-                steps.push(finish(pool, side, step, write).await);
+            if wanted.pictures {
+                for step in pictures(pool, side, path_id, &target).await? {
+                    steps.push(finish(pool, side, step, write).await);
+                }
+            }
+            if !wanted.nfo {
+                continue;
             }
             let mut parts = Vec::new();
             for about in &target.about {
@@ -856,7 +884,7 @@ async fn plan(
             steps.push(finish(pool, side, step, write).await);
         }
         let mut videos: Vec<Uuid> = Vec::new();
-        for file in &held {
+        for file in held.iter().filter(|_| wanted.pictures) {
             // A video with two episodes is listed for both.
             if !matches!(&file.kind[..], "movie" | "episode") || videos.contains(&file.file_id) {
                 continue;

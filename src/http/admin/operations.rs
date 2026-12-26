@@ -192,7 +192,7 @@ struct Pause {
     paused: bool,
 }
 
-const QUEUES: [&str; 11] = [
+const QUEUES: [&str; 12] = [
     "default",
     "library",
     "library_processing",
@@ -204,6 +204,7 @@ const QUEUES: [&str; 11] = [
     "audio_preparation",
     "video_preparation",
     "artwork",
+    "beside",
 ];
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -491,7 +492,7 @@ struct WorkWindows {
 
 #[derive(Serialize, JsonSchema)]
 struct WorkKind {
-    #[schemars(extend("enum" = ["library_scans","maintenance","music_analysis","skip_markers","audio_preparation","video_preparation","artwork"]))]
+    #[schemars(extend("enum" = ["library_scans","maintenance","music_analysis","skip_markers","audio_preparation","video_preparation","artwork","saving"]))]
     kind: &'static str,
     /// The River queue of this kind.
     queue: &'static str,

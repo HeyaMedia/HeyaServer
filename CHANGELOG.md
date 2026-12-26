@@ -5,11 +5,15 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Heya can save pictures, seek-bar pictures and NFO files beside the media by itself. Each library has a setting for pictures (`save_pictures`) and one for NFO files (`save_nfo`). Both are off until you turn them on.
 
 ### Changed
 
 - An album whose songs have other lengths than every edition of its record is no longer in the review of matches when the record is right and has all its songs. The title or the ID must agree, or every song has its match when the title is in another script. The edition stays open.
 - The review of matches says so when an album has more songs than its record.
+- An album and a song are of the year of their first release, also when the tags of the files name the year of a later edition. A year that a person set stays.
 
 ## 0.1.6 - 2026-12-26
 

@@ -157,7 +157,12 @@ async fn set_year(conn: &mut PgConnection, id: Uuid, value: Option<&str>) -> sql
         .await?;
     }
     sqlx::query(
-        "UPDATE entities e SET year=(CASE WHEN $2 THEN o.value ELSE o.original END)::integer
+        "UPDATE entities e SET year=CASE WHEN $2 THEN o.value::integer
+             WHEN e.kind IN ('album','track') AND e.release_date IS NOT NULL
+             THEN least(o.original::integer,extract(year FROM e.release_date)::integer,
+                 (SELECT extract(year FROM a.release_date)::integer FROM entities a
+                  WHERE a.id=e.parent_id AND e.kind='track'))
+             ELSE o.original::integer END
          FROM entity_overrides o WHERE e.id=$1 AND o.entity_id=e.id AND o.key='year'",
     )
     .bind(id)
@@ -181,6 +186,7 @@ pub(crate) async fn set_edit(
     name: &str,
     value: Option<&str>,
 ) -> Result<()> {
+    crate::library::look_again(conn, id).await?;
     if name == "year" {
         return Ok(set_year(conn, id, value).await?);
     }

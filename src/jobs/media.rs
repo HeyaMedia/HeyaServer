@@ -107,7 +107,7 @@ macro_rules! worker {
 
 /// The error chain for River and the log, without addresses or paths. Those
 /// can name files, hosts, accounts and access tokens.
-fn cause(error: &anyhow::Error) -> String {
+pub(crate) fn cause(error: &anyhow::Error) -> String {
     format!("{error:#}")
         .split_whitespace()
         .map(|word| {

@@ -43,6 +43,8 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
     workers.add(crate::library::deferred::Prober(pool.clone()))?;
     workers.add(crate::library::deferred::Processor(pool.clone()))?;
     workers.add(crate::library::deferred::identify::Identifier(pool.clone()))?;
+    #[cfg(unix)]
+    workers.add(crate::library::Saver(pool.clone()))?;
     workers.add(crate::scheduler::Maintenance(pool.clone()))?;
     workers.add(crate::scheduler::Reindexer(pool.clone()))?;
     workers.add(crate::scrobble::Sender(pool.clone()))?;
@@ -94,6 +96,7 @@ pub async fn work(pool: PgPool, stop: CancellationToken) -> Result<()> {
         result = guarded("library markers auto maintain", || crate::library::markers::auto::maintain(&pool)) => result,
         result = guarded("library deferred maintain", || crate::library::deferred::maintain(&pool)) => result,
         result = guarded("scrobble maintain", || crate::scrobble::maintain(&pool)) => result,
+        result = guarded("library save maintain", || crate::library::maintain_saved(&pool)) => result,
         result = guarded("services maintain", || crate::services::maintain(&pool)) => result,
         _ = stop.cancelled() => Ok(()),
     };

@@ -80,6 +80,7 @@ async fn title(
                           AND e.title !~* '^episode [0-9]+$' AND btrim(e.title)<>''
                         THEN e.title ELSE $2 END, e.title) AS display,
                    coalesce(creator.display_title,parent.display_title) AS creator,
+                   extract(year FROM parent.release_date)::integer AS album_year,
                    ordering.value AS ordering, original.value AS original
             FROM entities e LEFT JOIN entity_overrides o ON o.entity_id=e.id AND o.key='title'
             LEFT JOIN entity_overrides ordering ON ordering.entity_id=e.id AND ordering.key='sort_title'
@@ -87,12 +88,18 @@ async fn title(
             LEFT JOIN entities parent ON parent.id=e.parent_id
             LEFT JOIN entities creator ON creator.id=parent.parent_id WHERE e.id=$1
          ), projection AS (
-            SELECT id,display,
+            SELECT id,display,album_year,
                    coalesce(nullif(heya_search_fold(ordering),''),heya_search_fold(display)) AS sort,
                    heya_search_fold(concat_ws(' ',display,title,creator,original,$3::text)) AS search
             FROM chosen
          ) UPDATE entities e SET display_title=p.display,sort_title=p.sort,search_terms=p.search,
-            year=coalesce(e.year,$4),
+            -- Tags of music name the year of the edition at hand. The first
+            -- release counts, unless a person set the year. No song came out
+            -- after its album. A later year than that of the tags proves nothing.
+            year=CASE WHEN e.kind IN ('album','track') AND $4 IS NOT NULL AND NOT EXISTS (
+                     SELECT FROM entity_overrides y WHERE y.entity_id=e.id AND y.key='year')
+                 THEN least(e.year,$4,CASE WHEN e.kind='track' THEN p.album_year END)
+                 ELSE coalesce(e.year,$4) END,
             release_date=CASE WHEN $9 THEN $5 ELSE e.release_date END,
             rating=CASE WHEN $9 THEN $6 ELSE e.rating END,
             critic_rating=CASE WHEN $9 THEN $7 ELSE e.critic_rating END,
@@ -396,6 +403,7 @@ pub(crate) async fn set_title(
             != 0
     };
     if changed {
+        crate::library::look_again(conn, id).await?;
         refresh_title(conn, id).await?;
     }
     Ok(changed)

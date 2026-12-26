@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 use serde_json::Value;
 use sqlx::PgPool;
 
-use super::support::{Postgres, Service};
+use super::support::{Postgres, Service, eventually};
 
 /// The action for each file, by its path.
 fn actions(plan: &Value) -> BTreeMap<String, String> {
@@ -143,4 +143,94 @@ async fn details_beside_a_film_are_written_and_never_confirm_themselves() {
     scan().await;
     assert_eq!(plan(&red, true).await, BTreeMap::new());
     assert_eq!(text(shared), other);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_library_that_asks_for_it_is_saved_beside_and_files_follow_their_video() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("save_queue").await;
+    let mut service = Service::new(url);
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().canonicalize().unwrap();
+    service.setting("HEYA_DATA_DIR", base.join("data").to_str().unwrap());
+    let root = base.join("films");
+    let folder = root.join("Quiet Hill (2021)");
+    fs::create_dir_all(&folder).unwrap();
+    let old = folder.join("Quiet Hill (2021).mkv");
+    fs::write(&old, "not a real video").unwrap();
+    service.cli(&["migrate"]).await;
+    service
+        .json(&["library", "add", "films", "movies", root.to_str().unwrap()])
+        .await;
+    let scan = async || {
+        service
+            .json(&["library", "scan", "films", "--probe-limit", "0"])
+            .await;
+    };
+    let ready = async || {
+        sqlx::raw_sql(
+            "INSERT INTO entity_metadata(entity_id,match_state,provider_entity_key)
+             SELECT id,'ready',gen_random_uuid() FROM entities WHERE kind='movie'
+             ON CONFLICT (entity_id) DO UPDATE SET match_state='ready',
+                 provider_entity_key=excluded.provider_entity_key",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+    };
+    scan().await;
+    ready().await;
+    let first = folder.join("Quiet Hill (2021).nfo");
+    let looked = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM saved_titles")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+
+    // Both settings are off, so nothing is even queued.
+    let worker = service.start("worker").await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    worker.stop().await;
+    assert_eq!(looked().await, 0);
+    assert!(!first.exists());
+
+    sqlx::query(
+        "INSERT INTO libraries_config(library_id,key,value) SELECT id,'save_nfo','true' FROM libraries",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let worker = service.start("worker").await;
+    eventually("the film is saved", async || {
+        (looked().await == 1).then_some(())
+    })
+    .await;
+    worker.stop().await;
+    assert!(fs::read_to_string(&first).unwrap().contains("Quiet Hill"));
+
+    // Another program gives the video a new name.
+    fs::rename(&old, folder.join("Quiet Hill (2021) [1080p].mkv")).unwrap();
+    scan().await;
+    let videos: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM library_files WHERE class='primary' AND status<>'missing'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(videos, ["Quiet Hill (2021)/Quiet Hill (2021) [1080p].mkv"]);
+    ready().await;
+    sqlx::query("DELETE FROM saved_titles")
+        .execute(&db)
+        .await
+        .unwrap();
+    let worker = service.start("worker").await;
+    eventually("the film is saved again", async || {
+        (looked().await == 1).then_some(())
+    })
+    .await;
+    worker.stop().await;
+    assert!(folder.join("Quiet Hill (2021) [1080p].nfo").exists());
+    assert!(!first.exists());
 }

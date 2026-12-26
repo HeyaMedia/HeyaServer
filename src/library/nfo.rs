@@ -117,7 +117,6 @@ impl Field {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "edits come with the queue"))]
     fn matches(&self, node: roxmltree::Node<'_, '_>) -> bool {
         node.has_tag_name(self.name)
             && self.id.is_none_or(|id| {
@@ -222,9 +221,52 @@ pub(crate) fn document(parts: &[Nfo]) -> String {
 }
 
 impl Nfo {
+    /// The elements that a person decided in Heya, by an edit or a match. Only
+    /// these change a value that another program wrote.
+    fn decided(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for key in &self.edited {
+            names.extend_from_slice(match &key[..] {
+                "title" => &["title", "name"][..],
+                "original_title" => &["originaltitle"],
+                "year" => &["year"],
+                "release_date" => &["premiered", "aired", "releasedate"],
+                "overview" => &["plot", "biography", "review"],
+                "tagline" => &["tagline"],
+                "content_rating" => &["mpaa"],
+                "genre" => &["genre"],
+                "keyword" => &["tag"],
+                "country" => &["country"],
+                "studio" | "network" => &["studio"],
+                "label" => &["label"],
+                _ => &[],
+            });
+        }
+        if self.confirmed {
+            names.extend([
+                "uniqueid",
+                "musicBrainzArtistID",
+                "musicbrainzreleasegroupid",
+            ]);
+        }
+        names
+    }
+
+    /// What a file of another program should say: its own values, those that
+    /// a person decided in Heya, and what is missing. `None` when it does.
+    pub(crate) fn shared(&self, text: &str) -> Result<Option<String>> {
+        let decided = self.decided();
+        let set = if decided.is_empty() {
+            text.to_owned()
+        } else {
+            self.merge(text, &decided)?
+        };
+        let done = self.complete(&set)?.unwrap_or(set);
+        Ok((done != text).then_some(done))
+    }
+
     /// Put these fields into an NFO that somebody else wrote. Everything else
     /// in it stays as it is, byte for byte. `only` names the elements to set.
-    #[cfg_attr(not(test), expect(dead_code, reason = "edits come with the queue"))]
     pub(crate) fn merge(&self, text: &str, only: &[&str]) -> Result<String> {
         let doc = roxmltree::Document::parse(text).context("the NFO is not valid XML")?;
         let root = doc.root_element();
@@ -696,6 +738,23 @@ mod tests {
         // A file about another film is left alone.
         let other = theirs.replace("<tmdbid>42<", "<tmdbid>43<");
         assert!(nfo.complete(&other).is_err());
+    }
+
+    #[test]
+    fn an_edit_and_a_confirmed_match_change_a_shared_file() {
+        let theirs = "<movie>\n  <title>Their title</title>\n  <genre>Music</genre>\n  <uniqueid type=\"tmdb\">7</uniqueid>\n  <own>stays</own>\n</movie>\n";
+        let mut nfo = row("movie")
+            .nfo(&details(&[("genre", "Drama"), ("tmdb", "42")]))
+            .unwrap();
+        // Another match is no reason to touch the file.
+        assert!(nfo.shared(theirs).is_err());
+        nfo.confirmed = true;
+        nfo.edited = vec!["genre".into()];
+        let text = nfo.shared(theirs).unwrap().unwrap();
+        assert!(text.contains("<genre>Drama</genre>") && !text.contains("Music"));
+        assert!(text.contains(">42<") && !text.contains(">7<"));
+        assert!(text.contains("<title>Their title</title>") && text.contains("<own>stays</own>"));
+        assert_eq!(nfo.shared(&text).unwrap(), None);
     }
 
     #[test]

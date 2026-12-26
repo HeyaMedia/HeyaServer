@@ -314,6 +314,7 @@ A work window limits one kind of background work to a daily time span. No kind h
 | `audio_preparation` | `audio_preparation` | Loudness and fingerprints |
 | `video_preparation` | `video_preparation` | Seek indexes and previews |
 | `artwork` | `artwork` | Artwork warming |
+| `saving` | `beside` | Saving pictures and NFO files beside the media |
 
 Times are the server's local time as `HH:MM`. The window includes `start` and excludes `end`.
 If `end` is earlier than `start`, the window crosses midnight.

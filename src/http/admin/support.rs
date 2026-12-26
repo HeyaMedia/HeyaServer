@@ -45,6 +45,7 @@ const SERVER_SETTINGS: &[&str] = &[
     "workers_audio_preparation",
     "workers_video_preparation",
     "workers_artwork",
+    "workers_beside",
     "workers_sonic_levels",
     "workers_sonic_now",
     "workers_maintenance",
@@ -58,6 +59,8 @@ const LIBRARY_SETTINGS: &[&str] = &[
     "marker_detection",
     "use_local_data",
     "auto_collections",
+    "save_pictures",
+    "save_nfo",
     "metadata_refresh_days",
     "metadata_language",
 ];

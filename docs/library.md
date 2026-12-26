@@ -427,7 +427,7 @@ Add `--write` to write the files of one title. The server needs write access to 
 | --- | --- |
 | `create` | No file is there yet. |
 | `replace` | Heya wrote the file, and its details have changed. |
-| `add` | Another program wrote the file. Heya adds missing fields and changes no value. |
+| `add` | Another program wrote the file. Heya adds missing fields. It changes a value only after an edit or a match that a person confirmed. |
 | `nothing` | The file is complete. |
 | `leave` | The file stays as it is. `reason` says why. |
 
@@ -438,6 +438,14 @@ It uses originals that it has stored and downloads nothing for this command.
 Seek-bar pictures go beside a video in the form of Jellyfin, once Heya has made them.
 
 `adds` holds the lines of an NFO file that are not there yet.
+
+Heya can also do this by itself. Turn it on for each library:
+
+- `save_pictures`: save pictures and seek-bar pictures beside the media. Off unless turned on.
+- `save_nfo`: save details in NFO files beside the media. Off unless turned on.
+
+The queue `beside` then looks at each title once, and again when something changes, at most once a day. An edit in Heya counts at once.
+When a video gets another name or folder, Heya saves the files at the new place and removes its own at the old one. It never removes a file that somebody else wrote or changed.
 `left_out` lists titles without a file, such as a season without its own folder.
 Before the first change to a file of another program, Heya keeps a copy in `replaced` in its data directory.
 

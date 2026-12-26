@@ -226,6 +226,10 @@ struct Library {
     use_local_data: bool,
     /// Build collections from provider data. On unless turned off.
     auto_collections: bool,
+    /// Save pictures and seek-bar pictures beside the media. Off unless turned on.
+    save_pictures: bool,
+    /// Save details in NFO files beside the media. Off unless turned on.
+    save_nfo: bool,
     watch_status: WatchStatus,
     scanned_at: Option<crate::Timestamp>,
     last_scan: Option<Attempt>,
@@ -269,6 +273,8 @@ struct LibraryRow {
     detect_markers: bool,
     use_local_data: bool,
     auto_collections: bool,
+    save_pictures: bool,
+    save_nfo: bool,
     local: bool,
     scanned_at: Option<crate::Timestamp>,
 }
@@ -293,6 +299,10 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
                 AND c.key='use_local_data' AND c.value='false') use_local_data,
             NOT EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
                 AND c.key='auto_collections' AND c.value='false') auto_collections,
+            EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
+                AND c.key='save_pictures' AND c.value='true') save_pictures,
+            EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
+                AND c.key='save_nfo' AND c.value='true') save_nfo,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NOT NULL
                 AND c.key='share_type' AND c.value='file') AS local,
             (SELECT r.finished_at FROM task_runs r WHERE r.library_id=l.id
@@ -311,6 +321,8 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
             detect_markers: row.detect_markers,
             use_local_data: row.use_local_data,
             auto_collections: row.auto_collections,
+            save_pictures: row.save_pictures,
+            save_nfo: row.save_nfo,
             watch_status: watch_status.into(),
             id: row.id,
             name: row.name,
@@ -455,6 +467,12 @@ struct Settings {
     use_local_data: Option<bool>,
     /// Add newly matched titles to provider collections.
     auto_collections: Option<bool>,
+    /// Save pictures and seek-bar pictures beside the media. Needs write
+    /// access to the folder, and a local folder for an SMB path.
+    save_pictures: Option<bool>,
+    /// Save details in NFO files beside the media. Adds what is missing in the
+    /// files of other programs.
+    save_nfo: Option<bool>,
     /// A language such as `de-DE`. `default` returns to the server's language.
     /// Omit to keep the current one.
     metadata_language: Option<String>,
@@ -538,6 +556,8 @@ async fn configure(
     for (key, enabled) in [
         ("use_local_data", data.use_local_data),
         ("auto_collections", data.auto_collections),
+        ("save_pictures", data.save_pictures),
+        ("save_nfo", data.save_nfo),
     ] {
         if let Some(enabled) = enabled {
             paths::set(

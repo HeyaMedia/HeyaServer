@@ -54,6 +54,16 @@ pub(crate) use remove::{Remover, remove};
 mod nfo;
 #[cfg(unix)]
 mod save;
+#[cfg(unix)]
+pub(crate) use save::{Saver, look_again, maintain as maintain_saved};
+#[cfg(not(unix))]
+pub(crate) async fn maintain_saved(_: &sqlx::PgPool) -> anyhow::Result<()> {
+    std::future::pending().await
+}
+#[cfg(not(unix))]
+pub(crate) async fn look_again(_: &mut sqlx::PgConnection, _: uuid::Uuid) -> sqlx::Result<()> {
+    Ok(())
+}
 mod sidecar;
 pub(crate) mod volume;
 pub mod watch;

@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// The kinds of work that take a window, and the queue that holds each.
-pub(crate) const KINDS: [(&str, &str); 7] = [
+pub(crate) const KINDS: [(&str, &str); 8] = [
     ("library_scans", "library"),
     ("maintenance", "maintenance"),
     ("music_analysis", "sonic"),
@@ -29,6 +29,7 @@ pub(crate) const KINDS: [(&str, &str); 7] = [
     ("audio_preparation", "audio_preparation"),
     ("video_preparation", "video_preparation"),
     ("artwork", "artwork"),
+    ("saving", "beside"),
 ];
 
 const PREFIX: &str = "window_";
