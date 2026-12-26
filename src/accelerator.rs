@@ -572,7 +572,8 @@ async fn discover(enc: &str, dec: &str) -> Vec<Device> {
 pub enum Choice {
     /// Every step runs on the graphics card.
     OnCard,
-    /// Of the paths that keep up, it leaves the fewest steps to the processor.
+    /// Of the paths that keep up, or of those about as fast when none does, it
+    /// leaves the fewest steps to the processor.
     LeastProcessor,
     /// No path keeps up with room to spare, and this one is the fastest.
     Fastest,
@@ -601,6 +602,8 @@ struct State {
     samples: HashMap<String, (Instant, Vec<Measurement>, bool)>,
     loads: HashMap<String, u32>,
     failures: HashMap<(String, String, String), Instant>,
+    /// When a path last ran out of time.
+    late: HashMap<(String, String, String), Instant>,
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 static CALIBRATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -989,8 +992,9 @@ impl State {
         Some((best, Reservation(keys, None)))
     }
 
-    /// The path to use, and whether it keeps up. Speed decides between equals,
-    /// and alone when nothing keeps up.
+    /// The path to use, and whether it keeps up. Speed decides between equals.
+    /// When nothing keeps up, the processor still gets the least work, but not
+    /// from a path that takes more than twice as long as the fastest.
     fn best<'a>(
         &self,
         key: &str,
@@ -998,7 +1002,7 @@ impl State {
         host: Option<&host::Snapshot>,
         busy: bool,
     ) -> Option<(&'a Measurement, bool)> {
-        samples
+        let timed: Vec<_> = samples
             .iter()
             .filter(|m| {
                 m.usable
@@ -1024,17 +1028,27 @@ impl State {
                     .filter(|_| busy)
                     .unwrap_or_default();
                 let time = m.elapsed_ms.max(1).saturating_mul(1 + u64::from(load));
-                let keeps_up = time <= KEEPS_UP_MS;
-                let effort = keeps_up.then(|| effort(m.processor_steps, &m.decoder, &m.encoder));
-                (m, (!keeps_up, effort, time), keeps_up)
+                (m, time)
             })
-            .min_by(|(a, first, _), (b, second, _)| {
-                first
-                    .cmp(second)
-                    .then_with(|| a.decoder.cmp(&b.decoder))
-                    .then_with(|| a.encoder.cmp(&b.encoder))
+            .collect();
+        let fastest = timed.iter().map(|(_, time)| *time).min()?;
+        let limit = KEEPS_UP_MS.max(fastest.saturating_mul(2));
+        timed
+            .into_iter()
+            .min_by_key(|&(m, time)| {
+                let effort =
+                    (time <= limit).then(|| effort(m.processor_steps, &m.decoder, &m.encoder));
+                // A path that keeps up goes before every other one.
+                (
+                    time > KEEPS_UP_MS,
+                    effort.is_none(),
+                    effort,
+                    time,
+                    &m.decoder,
+                    &m.encoder,
+                )
             })
-            .map(|(m, _, keeps_up)| (m, keeps_up))
+            .map(|(m, time)| (m, time <= KEEPS_UP_MS))
     }
 
     /// Mark the path that an idle server uses for this workload.
@@ -1044,7 +1058,13 @@ impl State {
         if let Some((best, keeps_up)) = self.best(key, &allowed, None, false) {
             let choice = match best.processor_steps {
                 _ if !hardware(best) => Choice::Processor,
-                _ if !keeps_up => Choice::Fastest,
+                _ if !keeps_up
+                    && !allowed
+                        .iter()
+                        .any(|m| m.usable && m.elapsed_ms < best.elapsed_ms) =>
+                {
+                    Choice::Fastest
+                }
                 0 => Choice::OnCard,
                 _ => Choice::LeastProcessor,
             };
@@ -1355,18 +1375,32 @@ async fn measure(
                 .max(Duration::from_secs(3)),
             sample_time(build(&route, true)),
         )
-        .await
-        .ok()
-        .flatten();
+        .await;
+        let card = hardware(&sample);
+        if result.is_err() && card && !too_late(key, &sample).await {
+            // Measure it again with a later segment.
+            complete = false;
+            continue;
+        }
+        let failure = matches!(result, Ok(None));
+        let result = result.ok().flatten();
         sample.usable = result.is_some();
         sample.elapsed_ms = result.unwrap_or_else(|| start.elapsed().as_millis() as u64);
-        if !sample.usable && (route.decode.is_some() || route.encode.is_some()) {
+        if failure && card {
             failed(key.to_owned(), sample.clone()).await;
         }
         samples.push(sample);
     }
     if !samples.is_empty() {
         let mut state = STATE.lock().unwrap();
+        if complete {
+            // The workload names formats and sizes, never the file.
+            for m in state.mark(key, samples.clone(), &preference) {
+                tracing::info!(workload = key, decoder = m.decoder, encoder = m.encoder,
+                    ms = m.elapsed_ms, usable = m.usable, processor_steps = m.processor_steps,
+                    chosen = ?m.chosen, "measured a video path");
+            }
+        }
         if state.samples.len() >= 64 {
             if let Some(oldest) = state
                 .samples
@@ -1394,7 +1428,7 @@ pub async fn run(
     valid: impl Fn(&[u8]) -> bool,
 ) -> Result<(Vec<u8>, Measurement)> {
     let (bytes, selected, _) =
-        run_report(key, encode, hardware_decode, limit, build, valid).await?;
+        run_report(key, encode, hardware_decode, limit, PATIENCE, build, valid).await?;
     Ok((bytes, selected))
 }
 
@@ -1403,10 +1437,11 @@ pub(crate) async fn run_report(
     encode: bool,
     hardware_decode: bool,
     limit: u64,
+    patience: Duration,
     build: impl Fn(&Route, bool) -> Command,
     valid: impl Fn(&[u8]) -> bool,
 ) -> Result<(Vec<u8>, Measurement, usize)> {
-    let (bytes, selected, lease) = launch(key, encode, hardware_decode, build, |cmd| {
+    let (bytes, selected, lease) = launch(key, encode, hardware_decode, patience, build, |cmd| {
         let valid = &valid;
         async move {
             let bytes = crate::library::probe::output(cmd, limit).await.ok()??;
@@ -1431,6 +1466,27 @@ impl Lease {
     pub async fn failed(&self) {
         failed(self.workload.clone(), self.selected.clone()).await;
     }
+}
+
+/// A path ran out of time. That can be the load of the moment, so only the
+/// second time within a few minutes counts as a failure. Says whether it did.
+async fn too_late(key: &str, m: &Measurement) -> bool {
+    let path = (key.to_owned(), m.decoder.clone(), m.encoder.clone());
+    let again = {
+        let mut state = STATE.lock().unwrap();
+        state
+            .late
+            .retain(|(_, d, e), when| when.elapsed() < cooldown(d, e));
+        let again = state.late.remove(&path).is_some();
+        if !again {
+            state.late.insert(path, Instant::now());
+        }
+        again
+    };
+    if again {
+        failed(key.to_owned(), m.clone()).await;
+    }
+    again
 }
 
 async fn failed(key: String, selected: Measurement) {
@@ -1495,6 +1551,9 @@ pub fn calibrated(key: &str) -> bool {
 /// say that the server could not try.
 pub(crate) const NO_PIPELINE_LEFT: &str = "media pipeline retry limit reached";
 
+/// What a path on a graphics card gets at least before another one is tried.
+const PATIENCE: Duration = Duration::from_secs(8);
+
 /// The cards that a path uses, each once. Quick Sync and VA-API of one card
 /// count apart: the driver of one can fail while the other works.
 fn cards(m: &Measurement) -> Vec<String> {
@@ -1507,10 +1566,13 @@ fn cards(m: &Measurement) -> Vec<String> {
     cards
 }
 
+/// `patience` is how long a graphics card may take for this work. It gets
+/// [`PATIENCE`] in any case.
 pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
     key: &str,
     encode: bool,
     hardware_decode: bool,
+    patience: Duration,
     build: impl Fn(&Route, bool) -> Command,
     start: impl Fn(Command) -> F,
 ) -> Result<(T, Measurement, Lease)> {
@@ -1544,11 +1606,11 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
             tokio::task::spawn_blocking(move || reserve(&workload, &available)).await??;
         let route = selected.route.as_ref().expect("measured route");
         let attempt = start(build(route, false));
+        let mut late = false;
         let output = if !cpu(&selected) && samples.len() > 1 {
-            tokio::time::timeout(Duration::from_secs(8), attempt)
-                .await
-                .ok()
-                .flatten()
+            let output = tokio::time::timeout(patience.max(PATIENCE), attempt).await;
+            late = output.is_err();
+            output.ok().flatten()
         } else {
             attempt.await
         };
@@ -1565,8 +1627,12 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
                 },
             ));
         }
-        failed(key.to_owned(), selected.clone()).await;
         samples.retain(|m| m.decoder != selected.decoder || m.encoder != selected.encoder);
+        if late {
+            too_late(key, &selected).await;
+            continue;
+        }
+        failed(key.to_owned(), selected.clone()).await;
         // One card has up to three paths. When two of them fail, the card is
         // at fault, and the next segment must not wait for the third.
         for card in cards(&selected) {
@@ -1708,8 +1774,18 @@ mod tests {
             is("cpu", "vaapi:128", Choice::LeastProcessor)
         );
         assert_eq!(
-            choice(&[slow, path("cpu", "cpu", 3, 9_000)]),
+            choice(&[slow.clone(), path("cpu", "cpu", 3, 9_000)]),
             is("vaapi:128", "vaapi:128", Choice::Fastest)
+        );
+        // Nothing keeps up: the card stays unless it takes twice as long.
+        assert_eq!(
+            choice(&[slow.clone(), path("cpu", "cpu", 3, 1_600)]),
+            is("vaapi:128", "vaapi:128", Choice::OnCard)
+        );
+        let slower = path("vaapi:128", "vaapi:128", 0, 3_300);
+        assert_eq!(
+            choice(&[slower, path("cpu", "vaapi:128", 2, 1_600)]),
+            is("cpu", "vaapi:128", Choice::Fastest)
         );
         assert_eq!(
             choice(&[path("cpu", "cpu", 3, 9_000)]),
@@ -1825,6 +1901,26 @@ mod tests {
         }
         assert_eq!(*calls.lock().unwrap(), ["mock:0", "mock:1", "cpu", "cpu"]);
         assert!(STATE.lock().unwrap().loads.values().all(|n| *n == 0));
+    }
+
+    #[tokio::test]
+    async fn a_card_that_ran_out_of_time_once_does_not_rest() {
+        let _whole = WHOLE.lock().await;
+        let key = &format!("synthetic-late/{}", uuid::Uuid::now_v7());
+        let slow = Measurement {
+            decoder: "mock:3".into(),
+            encoder: "mock:3".into(),
+            ..candidate("", 100)
+        };
+        let resting = || {
+            let state = STATE.lock().unwrap();
+            let path = (key.clone(), slow.decoder.clone(), slow.encoder.clone());
+            state.failures.contains_key(&path)
+        };
+        assert!(!too_late(key, &slow).await);
+        assert!(!resting());
+        assert!(too_late(key, &slow).await);
+        assert!(resting());
     }
 
     #[tokio::test]

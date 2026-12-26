@@ -17,6 +17,9 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- A film in Dolby Vision with an HDR10 picture is converted on the graphics card, as 0.1.2 already promised.
+- A picture subtitle no longer makes the server convert up to 12 extra seconds of film for each segment.
+- A graphics card that runs out of time once under load is not left out for three minutes.
 - An album whose songs name no album artist, only different guests, is one album of the artist that its folder and tags name.
 - A credit such as "Artist, Guest, Writer" on an album by that artist is no longer an artist of its own. A guest is linked when the name can only mean one artist, and an unproven name is looked at again later.
 

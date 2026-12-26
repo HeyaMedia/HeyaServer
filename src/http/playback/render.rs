@@ -26,6 +26,8 @@ const DROP_HDR_METADATA: [&str; 2] = [
     "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA",
     "sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL",
 ];
+/// How long before a segment a picture subtitle can begin and still show in it.
+const SUBTITLE_PREROLL: u64 = 12_000;
 const MAX_CACHE: usize = 128 << 20;
 /// Copied video keeps the source rate, so its segments need more room.
 const MAX_COPY_CHUNK: u64 = 128 << 20;
@@ -131,10 +133,6 @@ fn input(
         &threads,
         "-threads",
         "2",
-        "-protocol_whitelist",
-        path.protocols(),
-        "-format_whitelist",
-        probe::FORMATS,
     ]);
     if let Some(route) = route {
         route.input(&mut cmd, native.is_some());
@@ -142,9 +140,22 @@ fn input(
     if let Some((format, _)) = native {
         cmd.args(["-hwaccel_output_format", format]);
     }
-    cmd.args(["-ss", &format!("{:.3}", start as f64 / 1000.), "-i"])
-        .arg(path);
+    source(&mut cmd, path, start);
     cmd
+}
+
+/// Read the file from `start` milliseconds on.
+fn source(cmd: &mut Command, path: &MediaInput, start: u64) {
+    cmd.args([
+        "-protocol_whitelist",
+        path.protocols(),
+        "-format_whitelist",
+        probe::FORMATS,
+        "-ss",
+        &format!("{:.3}", start as f64 / 1000.),
+        "-i",
+    ])
+    .arg(path);
 }
 
 /// Read what the calibration samples will read, without converting it. The
@@ -210,12 +221,10 @@ impl Segment<'_> {
     }
 }
 
-/// HDR10, also as the base layer of Dolby Vision.
+/// HDR10, also as the base layer of Dolby Vision. Why the plan converts the
+/// video does not matter: the tone map ignores the Dolby Vision data.
 fn hdr10_layer(plan: &Plan) -> bool {
-    plan.tone_map
-        && plan.workload.contains("/smpte2084/")
-        && !plan.reshapes_dolby_vision()
-        && !plan.reasons.iter().any(|r| r == "dolby_vision")
+    plan.tone_map && plan.workload.contains("/smpte2084/") && !plan.reshapes_dolby_vision()
 }
 
 /// HDR10 that any hardware tone map may convert.
@@ -281,30 +290,27 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 None
             }
         });
-    // Bitmap events can begin before this segment. Decode a bounded pre-roll to
-    // retain events that overlap the cut and trim the filtered output afterward.
-    let seek = if cut || resumed {
-        preroll
-    } else if plan.burn_subtitle {
-        start.saturating_sub(12_000)
-    } else {
-        start
-    };
+    let seek = if cut || resumed { preroll } else { start };
     // HDR10 moves to the other FFmpeg only for the path that tone maps on Metal.
     let other = reshaper.or_else(|| metal.filter(|_| native.is_some()));
     let program = other
         .as_ref()
         .map_or(Path::new("ffmpeg"), |r| r.program.as_path());
     let mut cmd = input(program, path, seek, route, native, plan.tone_map);
+    let burned = plan.subtitle.filter(|_| plan.burn_subtitle);
+    // Bitmap events can begin before this segment. Only they are read from
+    // earlier on, by an input of their own: the video converts nothing extra.
+    let early = start.min(SUBTITLE_PREROLL);
+    if burned.is_some() {
+        source(&mut cmd, path, start - early);
+    }
     if cut || resumed {
         // Keep source times, so separate processes share one timeline.
         cmd.args(["-copyts", "-start_at_zero"]);
     }
     // Input seeking rewinds to the preceding video keyframe. The decoder
     // discards pre-roll, but copied AAC packets otherwise start too early.
-    if seek < start && !cut && !resumed {
-        cmd.args(["-ss", &format!("{:.3}", (start - seek) as f64 / 1000.)]);
-    } else if start > 0 && route.is_some() && plan.audio.is_some() && plan.copy_audio && !cut {
+    if start > 0 && route.is_some() && plan.audio.is_some() && plan.copy_audio && !cut {
         cmd.args(["-ss", "0"]);
     }
     if let Some(video) = plan.video {
@@ -377,8 +383,11 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     rendition.width, rendition.height
                 ));
             }
-            let burned = plan.subtitle.filter(|_| plan.burn_subtitle);
-            let prefix = if let Some(subtitle) = burned
+            let bitmaps = burned.map(|subtitle| {
+                let early = early as f64 / 1000.;
+                format!("[1:{subtitle}]setpts=PTS-{early:.3}/TB")
+            });
+            let prefix = if let Some(bitmaps) = &bitmaps
                 && rendition.width > 0
             {
                 let (w, h) = (rendition.width, rendition.height);
@@ -400,13 +409,13 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     ("", "overlay")
                 };
                 let prefix = format!(
-                    "[0:{video}]{}[base];[0:{subtitle}]{fit}{upload}[bitmap];[base][bitmap]",
+                    "[0:{video}]{}[base];{bitmaps},{fit}{upload}[bitmap];[base][bitmap]",
                     filters.join(",")
                 );
                 filters.clear();
                 filters.push(format!("{overlay}=eof_action=pass:shortest=0:repeatlast=0"));
                 Some(prefix)
-            } else if let Some(subtitle) = burned {
+            } else if let Some(bitmaps) = &bitmaps {
                 if filters.is_empty() {
                     filters.push("null".into());
                 }
@@ -416,13 +425,14 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     && (plan.workload.contains("/sub=dvd_subtitle/")
                         || plan.workload.contains("/sub=dvb_subtitle/"))
                 {
-                    format!(
-                        "[0:{subtitle}][base]scale2ref=w=iw:h=ih[bitmap][picture];[picture][bitmap]"
-                    )
+                    "[raw][base]scale2ref=w=iw:h=ih[bitmap][picture];[picture][bitmap]"
                 } else {
-                    format!("[base][0:{subtitle}]")
+                    "[base][raw]"
                 };
-                let prefix = format!("[0:{video}]{}[base];{overlay}", filters.join(","));
+                let prefix = format!(
+                    "[0:{video}]{}[base];{bitmaps}[raw];{overlay}",
+                    filters.join(",")
+                );
                 filters.clear();
                 filters.push("overlay=eof_action=pass:shortest=0:repeatlast=0".into());
                 Some(prefix)
@@ -1111,6 +1121,7 @@ pub async fn chunk(
             true,
             true,
             MAX_CHUNK,
+            Duration::from_millis(3 * (work.end - work.start)),
             |r, sample| segment(path, work, Some(r), sample),
             transport,
         )
@@ -1236,6 +1247,7 @@ pub(super) async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
             &work.workload(),
             true,
             true,
+            Duration::ZERO,
             |r, sample| segment(path, work, Some(r), sample),
             start_pipe,
         )
@@ -1395,6 +1407,105 @@ pub async fn preview(path: &MediaInput, at: u64, video: u32, key: &str) -> Resul
 mod tests {
     use super::*;
     use crate::accelerator::Engine;
+
+    fn command(plan: &Plan, start: u64, route: &Route) -> Vec<String> {
+        let work = Segment {
+            plan,
+            rendition: plan.rendition(),
+            start,
+            end: start + 4000,
+            preroll: start,
+            last: false,
+            cut: false,
+            filters: Filters {
+                zscale: true,
+                tonemapx: true,
+                overlay_vaapi: true,
+                vaapi: true,
+                scale_bitmap: true,
+            },
+        };
+        let path = MediaInput::Path("film.mkv".into());
+        segment(&path, work, Some(route), false)
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The plan is the server's own, with the reasons that it gives.
+    #[test]
+    fn the_hdr10_layer_of_dolby_vision_stays_on_the_card() {
+        for profile in [7, 8] {
+            let probe = serde_json::json!({
+                "format":{"format_name":"matroska,webm","duration":"60","bit_rate":"40000000"},
+                "streams":[
+                    {"index":0,"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p10le",
+                     "width":3840,"height":1604,"color_transfer":"smpte2084",
+                     "color_primaries":"bt2020","color_space":"bt2020nc",
+                     "side_data_list":[{"side_data_type":"DOVI configuration record",
+                        "dv_profile":profile,"dv_bl_signal_compatibility_id":1}]},
+                    {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6},
+                    {"index":2,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"}]});
+            for subtitle in [None, Some(2)] {
+                let player: Profile =
+                    serde_json::from_value(serde_json::json!({"subtitle_stream":subtitle}))
+                        .unwrap();
+                let limits = crate::rights::Limits::NONE;
+                let plan = super::super::plan::decide(&probe, &player, "mkv", &limits).unwrap();
+                assert_eq!(plan.action, Action::Transcode);
+                assert!(plan.tone_map);
+                assert_eq!(plan.burn_subtitle, subtitle.is_some());
+                assert!(
+                    plan.reasons.iter().any(|r| r == "dolby_vision"),
+                    "{:?}",
+                    plan.reasons
+                );
+                for engine in [Engine::QuickSync, Engine::Vaapi] {
+                    let arguments = command(&plan, 16_000, &Route::card(engine, true));
+                    let all = arguments.join(" ");
+                    assert!(all.contains("tonemap_opencl"), "{all}");
+                    assert!(all.contains("-hwaccel_output_format vaapi"), "{all}");
+                    assert!(!all.contains("tonemapx"), "{all}");
+                }
+                // Without OpenCL, the other filter of the card refuses it.
+                let plain = command(&plan, 0, &Route::card(Engine::Vaapi, false)).join(" ");
+                assert!(plain.contains("tonemapx"), "{plain}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_picture_subtitle_is_read_from_before_its_segment() {
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "action": "transcode", "reasons": [], "duration_ms": 60000,
+            "container": "matroska", "video_codec": "h264", "audio_codec": "aac",
+            "copy_audio": false, "width": 1920, "height": 800, "kbps": 6000,
+            "channels": 2, "video": 0, "audio": 1, "tone_map": false, "deinterlace": false,
+            "subtitle": 4, "burn_subtitle": true, "workload": "video/hevc/",
+        }))
+        .unwrap();
+        for (start, [video, subtitle, early]) in [
+            (0, ["0.000", "0.000", "0.000"]),
+            (4_000, ["4.000", "0.000", "4.000"]),
+            (16_000, ["16.000", "4.000", "12.000"]),
+        ] {
+            let arguments = command(&plan, start, &Route::card(Engine::Vaapi, true));
+            let seeks: Vec<_> = arguments
+                .windows(2)
+                .filter(|pair| pair[0] == "-ss")
+                .map(|pair| pair[1].as_str())
+                .collect();
+            assert_eq!(seeks, [video, subtitle]);
+            assert_eq!(arguments.iter().filter(|a| *a == "-i").count(), 2);
+            let all = arguments.join(" ");
+            assert!(
+                all.contains(&format!("[1:4]setpts=PTS-{early}/TB,scale=")),
+                "{all}"
+            );
+            assert!(all.contains("[0:0]") && all.contains("-map 0:1"), "{all}");
+        }
+    }
 
     /// Either one makes FFmpeg fail, and the processor then converts the film.
     #[test]
