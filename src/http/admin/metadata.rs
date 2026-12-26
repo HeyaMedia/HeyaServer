@@ -346,11 +346,29 @@ const CATALOG: &str = r#"
                           AND ($2::uuid IS NULL OR e.id = $2)
     )"#;
 
+/// Whether an album `x` of `album_editions` that no edition fits is a question
+/// for a person. With the title of its record and no more songs than that has,
+/// the record is right: only its edition stays open, and nobody has to act.
+macro_rules! edition_asks {
+    ($title:literal) => {
+        concat!(
+            "x.state = 'none_fits' AND NOT coalesce(x.songs <= x.record_songs
+                AND regexp_replace(lower(normalize(",
+            $title,
+            ", NFKC)), '[^[:alnum:]]', '', 'g')
+                  = regexp_replace(regexp_replace(lower(normalize(x.record_title, NFKC)),
+                        ' - (single|ep)$', ''), '[^[:alnum:]]', '', 'g'), false)"
+        )
+    };
+}
+use edition_asks;
+
 // Keep the classification identical for the counts, displayed rows and the
 // optimistic concurrency check on a submitted decision. It reads
 // `review_issues`, which `notes` makes.
 const REVIEW_ONE: &str = ", selected AS (SELECT *,false AS part_conflict FROM catalog)";
-const REVIEW_QUEUE: &str = r#",
+const REVIEW_QUEUE: &str = concat!(
+    r#",
     review_facts AS (
         SELECT q.*, coalesce(s.season_number, ep.episode_number, t.track_number) AS number,
                q.state IS NOT NULL AS has_lookup,
@@ -358,7 +376,9 @@ const REVIEW_QUEUE: &str = r#",
                coalesce(q.season_order = 'absolute', false) AS absolute_order,
                -- Matched, but no edition of the record has songs of the files' lengths.
                q.state = 'ready' AND q.review_choice_key IS NULL AND EXISTS (SELECT FROM album_editions x
-                   WHERE x.album_id = q.id AND x.state = 'none_fits') AS no_edition,
+                   WHERE x.album_id = q.id AND "#,
+    edition_asks!("q.title"),
+    r#") AS no_edition,
                CASE WHEN q.state = 'ready' THEN q.last_error END AS refresh_error,
                CASE WHEN q.state IS DISTINCT FROM 'ready' THEN q.last_error END AS error_code,
                coalesce(f.issue, CASE WHEN q.part_conflict THEN 'embedded_title_conflict' END) AS issue,
@@ -388,11 +408,13 @@ const REVIEW_QUEUE: &str = r#",
             WHEN r.state IN ('failed', 'no_match') OR r.refresh_error IS NOT NULL THEN 'retryable'
             ELSE 'matched' END AS status
     FROM review_facts r
-    )"#;
+    )"#
+);
 
 // The items that can wait for anything: `review_queue` calls every other item
 // matched. Keep the condition as in the index `entity_metadata_open`.
-const REVIEW_OPEN: &str = r#",
+const REVIEW_OPEN: &str = concat!(
+    r#",
     open AS MATERIALIZED (
         SELECT m.entity_id AS id FROM entity_metadata m
         WHERE NOT (m.match_state = 'ready' AND m.last_error IS NULL
@@ -408,11 +430,16 @@ const REVIEW_OPEN: &str = r#",
         WHERE f.library_id = $1 AND f.status <> 'missing'
           AND f.last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
         UNION SELECT unnest($4::uuid[])
-        UNION SELECT album_id FROM album_editions WHERE state = 'none_fits'
+        UNION SELECT e.id FROM album_editions x
+        JOIN entities e ON e.id = x.album_id AND e.library_id = $1
+        WHERE "#,
+    edition_asks!("e.title"),
+    r#"
     ), selected AS (
         SELECT q.*, q.id = ANY($4::uuid[]) AS part_conflict FROM catalog q
         WHERE $3::text IS NULL AND q.id IN (SELECT id FROM open)
-    )"#;
+    )"#
+);
 
 const DUPLICATE_KEYS: &str = r#",
     duplicate_keys AS MATERIALIZED (

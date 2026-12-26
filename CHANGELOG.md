@@ -5,6 +5,11 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+
+### Changed
+
+- An album whose songs have other lengths than every edition of its record is no longer in the review of matches when the title agrees and the record has all its songs. Its edition stays open.
+
 ## 0.1.6 - 2026-12-26
 
 ### Added

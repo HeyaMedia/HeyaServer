@@ -349,10 +349,11 @@ async fn look(
          JOIN entities e ON e.id=x.album_id AND e.library_id=$2 AND e.available
          JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
              AND m.review_choice_key IS NULL AND m.dismissed_fingerprint IS NULL
-         WHERE x.state='none_fits' AND ($3::text IS NULL OR $3='album')
+         WHERE {} AND ($3::text IS NULL OR $3='album')
            AND NOT EXISTS (SELECT FROM metadata_undo u WHERE u.root_id=e.id
                AND u.entity_id=e.id AND u.choice_key='keep' AND u.undone_at IS NOT NULL)",
-        settles("e.id", "e.parent_id", "e.kind", "true")
+        settles("e.id", "e.parent_id", "e.kind", "true"),
+        edition_asks!("e.title")
     );
     sqlx::query("SET LOCAL jit=off").execute(&mut *conn).await?;
     sqlx::query(sqlx::AssertSqlSafe(sql))

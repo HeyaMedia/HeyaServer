@@ -1207,4 +1207,20 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
     api.request(Method::POST, &path, Some(&json!({"dry_run":true})), 202)
         .await;
     assert_eq!(until("found").await["fixable"], 0);
+
+    // The title of its record and no more songs: that is no question.
+    let asked = async || -> Vec<Value> {
+        let page = format!("{base}/review?kind=album");
+        let page = api.request(Method::GET, &page, None, 200).await;
+        let rows = page["rows"].as_array().unwrap();
+        rows.iter().map(|row| row["id"].clone()).collect()
+    };
+    assert!(asked().await.contains(&json!(matched)));
+    sqlx::query("UPDATE album_editions SET record_songs=3")
+        .execute(&db)
+        .await
+        .unwrap();
+    let left = asked().await;
+    assert!(!left.contains(&json!(matched)));
+    assert!(left.contains(&json!(renamed)));
 }
