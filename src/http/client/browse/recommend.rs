@@ -88,16 +88,25 @@ impl<'a> Recommend<'a> {
         .fetch_all(pool);
         // Activity on any episode counts for its series.
         let history = sqlx::query_as::<_, (Uuid, bool)>(
-            "WITH activity AS (
-                SELECT CASE WHEN b.kind='episode' THEN season.parent_id ELSE b.id END AS id,
+            "WITH places AS MATERIALIZED (
+                -- By season first, so that each season is looked up once.
+                SELECT CASE WHEN b.kind='episode' THEN b.parent_id END AS season,
+                       CASE WHEN b.kind='movie' THEN b.id END AS movie,
                        max(p.updated_at) FILTER(WHERE p.finished OR p.play_count>0) AS finished_at
                 FROM entity_progress p
-                JOIN entities b ON b.id=p.entity_id AND b.available
-                LEFT JOIN entities season ON b.kind='episode' AND season.id=b.parent_id
-                WHERE p.account_id=$1 AND b.library_id=ANY($2) AND b.kind IN ('movie','episode')
+                CROSS JOIN LATERAL (SELECT id,parent_id,kind FROM entities
+                    WHERE id=p.entity_id AND available AND library_id=ANY($2)
+                      AND kind IN ('movie','episode') OFFSET 0) b
+                WHERE p.account_id=$1
                   -- A long history is nearly all songs.
                   AND NOT p.of_song
                   AND (p.finished OR p.position>0 OR p.play_count>0)
+                GROUP BY 1,2
+             ), activity AS (
+                SELECT coalesce(p.movie,s.parent_id) AS id,max(p.finished_at) AS finished_at
+                FROM places p
+                LEFT JOIN LATERAL (SELECT parent_id FROM entities WHERE id=p.season OFFSET 0) s
+                    ON true
                 GROUP BY 1
              )
              SELECT id,finished_at IS NOT NULL FROM (

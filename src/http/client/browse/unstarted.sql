@@ -1,17 +1,20 @@
--- The account's history is usually much smaller than its library. Collapse
+-- An account can have tens of thousands of places. They are grouped by season
+-- first, so that each season is looked up once and not for each episode. Collapse
 -- activity from every season, including specials, before selecting titles.
 -- A null account ($1) counts every account's activity.
-WITH activity AS (
-    SELECT CASE WHEN b.kind='episode' THEN season.parent_id ELSE b.id END AS id,
-           max(p.updated_at) AS touched
-    FROM entity_progress p
-    JOIN entities b ON b.id=p.entity_id AND b.available
-    LEFT JOIN entities season ON b.kind='episode' AND season.id=b.parent_id
-        AND season.available AND season.kind='season'
-    WHERE ($1::uuid IS NULL OR p.account_id=$1) AND b.library_id=ANY($2)
-      AND NOT p.of_song
+WITH places AS MATERIALIZED (
+    SELECT CASE WHEN b.kind='episode' THEN b.parent_id END AS season,
+           CASE WHEN b.kind<>'episode' THEN b.id END AS title,max(p.updated_at) AS touched
+    FROM entity_progress p CROSS JOIN LATERAL (SELECT id,parent_id,kind FROM entities
+        WHERE id=p.entity_id AND available AND library_id=ANY($2)
+          AND kind IN ('movie','episode','book') OFFSET 0) b
+    WHERE ($1::uuid IS NULL OR p.account_id=$1) AND NOT p.of_song
       AND (p.finished OR p.position>0 OR p.reading_progression>0)
-      AND b.kind IN ('movie','episode','book')
+    GROUP BY 1,2
+), activity AS (
+    SELECT coalesce(p.title,s.parent_id) AS id,max(p.touched) AS touched
+    FROM places p LEFT JOIN LATERAL (SELECT parent_id FROM entities
+        WHERE id=p.season AND available AND kind='season' OFFSET 0) s ON true
     GROUP BY 1
 ), candidates AS (
     SELECT b.id,b.rating,b.added_at

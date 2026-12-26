@@ -9,6 +9,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - A mix says what its English title and description are about, in `title_say` and `description_say`, so that a client in another language can write them itself. Mixes from before say it once they are made anew.
 
+### Changed
+
+- Films, TV and their recommendations open a little faster for an account with a long history.
+
 ## 0.1.11 - 2026-12-26
 
 ### Added
