@@ -206,7 +206,6 @@ fn a_file_is_the_saved_one_by_inode_size_and_time() {
         changed_ns: Some(1),
         // Another creation time than the server keeps.
         created_ns: Some(123),
-        arrived_ns: Some(123),
         // The inode alone, without the word that the server puts above it.
         file_id: Some(7),
         device: Some(3),
