@@ -1,21 +1,43 @@
 //! Read the main colors of an item's artwork, which clients tint players with.
-use aide::axum::{ApiRouter, routing::get_with};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
+
+use aide::axum::{
+    ApiRouter,
+    routing::{get_with, post_with},
+};
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tokio::{
+    sync::{Semaphore, mpsc},
+    time::Instant,
+};
+use uuid::Uuid;
 
-use super::super::{Session, hidden, protected};
-use super::{ArtworkPath, image_for, sources};
+use super::super::{Session, artwork_of, hidden, protected};
+use super::{ArtworkPath, Role, image_for, note_browsing, sources};
 use crate::http::{ApiError, Problem};
 
 /// The smallest preview width: enough pixels for its colors.
 const SAMPLE_WIDTH: u32 = 96;
 const MAX_COLORS: usize = 5;
+/// Pictures in one request.
+const MAX_ASKED: usize = 100;
+/// How long a request for many pictures waits for colors that are not known.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// Pictures whose colors are being found, for all requests together.
+const MAX_RUNNING: usize = 400;
+static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+static MAKERS: Semaphore = Semaphore::const_new(4);
 /// Colors closer than this (squared RGB distance) count as one.
 const MIN_DISTANCE: u32 = 56 * 56;
 
@@ -27,19 +49,68 @@ pub struct ArtworkPalette {
     colors: Vec<String>,
 }
 
+/// A picture whose colors are asked for.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Asked {
+    id: Uuid,
+    role: Role,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PalettesBody {
+    /// At most 100 pictures.
+    #[schemars(length(max = 100))]
+    items: Vec<Asked>,
+}
+
+/// The main colors of one of the pictures that were asked for.
+#[derive(Clone, Default, Serialize, JsonSchema)]
+struct KnownPalette {
+    /// Up to five `#rrggbb` colors, the most prominent first. Empty when the
+    /// picture has no clear color. Null without such a picture, or with `later`.
+    colors: Option<Vec<String>>,
+    /// The colors are not known yet. Ask again in a few seconds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    later: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Palettes {
+    /// One entry for each picture, in the order of the request.
+    palettes: Vec<KnownPalette>,
+}
+
 pub fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().api_route(
-        "/v1/items/{id}/artwork/{role}/palette",
-        get_with(palette, |op| {
-            protected(op)
-                .id("itemArtworkPalette")
-                .tag("Library")
-                .summary("Read the main colors of an artwork from a granted library")
-                .response::<200, Json<ArtworkPalette>>()
-                .response::<400, Json<Problem>>()
-                .response::<503, Json<Problem>>()
-        }),
-    )
+    ApiRouter::new()
+        .api_route(
+            "/v1/items/{id}/artwork/{role}/palette",
+            get_with(palette, |op| {
+                protected(op)
+                    .id("itemArtworkPalette")
+                    .tag("Library")
+                    .summary("Read the main colors of an artwork from a granted library")
+                    .response::<200, Json<ArtworkPalette>>()
+                    .response::<400, Json<Problem>>()
+                    .response::<503, Json<Problem>>()
+            }),
+        )
+        .api_route(
+            "/v1/artwork/palettes",
+            post_with(palettes, |op| {
+                protected(op)
+                    .id("artworkPalettes")
+                    .tag("Library")
+                    .summary("Read the main colors of many artworks")
+                    .description(
+                        "Answers within about a second. Colors that are not known by then have `later` set, and the server goes on to find them.",
+                    )
+                    .response::<200, Json<Palettes>>()
+                    .response::<400, Json<Problem>>()
+                    .response::<503, Json<Problem>>()
+            }),
+        )
 }
 
 async fn palette(
@@ -47,17 +118,195 @@ async fn palette(
     State(pool): State<PgPool>,
     Path(ArtworkPath { id, role }): Path<ArtworkPath>,
 ) -> Result<Json<ArtworkPalette>, ApiError> {
+    let version = versions(&pool, session.user, &[id])
+        .await?
+        .remove(&(id, role.name()));
+    if let Some(version) = &version
+        && let Some(colors) = known(&pool, std::slice::from_ref(version))
+            .await?
+            .remove(version)
+    {
+        return Ok(Json(ArtworkPalette { colors }));
+    }
     let item = sources::Item::get(&pool, id, session.user)
         .await?
         .ok_or_else(hidden)?;
-    let (bytes, _) = image_for(&pool, &item, id, role, SAMPLE_WIDTH, &mut false)
+    let (colors, sure) = read(&pool, &item, id, role)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "artwork_missing"))?;
+    if let Some(version) = version.filter(|_| sure) {
+        keep(&pool, &version, &colors).await?;
+    }
+    Ok(Json(ArtworkPalette { colors }))
+}
+
+async fn palettes(
+    session: Session,
+    State(pool): State<PgPool>,
+    Json(body): Json<PalettesBody>,
+) -> Result<Json<Palettes>, ApiError> {
+    let end = Instant::now() + PATIENCE;
+    if body.items.len() > MAX_ASKED {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "too_many_items"));
+    }
+    note_browsing();
+    let ids: Vec<Uuid> = body.items.iter().map(|asked| asked.id).collect();
+    // Only what the account may see has a version here.
+    let versions = versions(&pool, session.user, &ids).await?;
+    let version = |asked: &Asked| versions.get(&(asked.id, asked.role.name()));
+    let wanted: Vec<String> = body.items.iter().filter_map(version).cloned().collect();
+    let mut found = known(&pool, &wanted).await?;
+    let mut missing = Vec::new();
+    for asked in &body.items {
+        if let Some(version) = version(asked)
+            && !found.contains_key(version)
+            && begin(version)
+        {
+            missing.push((asked.id, asked.role, version.clone()));
+        }
+    }
+    let mut made = make(pool, session.user, missing);
+    while let Ok(Some((version, colors))) = tokio::time::timeout_at(end, made.recv()).await {
+        found.insert(version, colors);
+    }
+    let palettes = body
+        .items
+        .iter()
+        .map(|asked| match version(asked) {
+            None => KnownPalette::default(),
+            Some(version) => {
+                let colors = found.get(version).cloned();
+                KnownPalette {
+                    later: colors.is_none(),
+                    colors,
+                }
+            }
+        })
+        .collect();
+    Ok(Json(Palettes { palettes }))
+}
+
+/// The versions of the pictures that these items show now, by item and role.
+async fn versions(
+    pool: &PgPool,
+    account: Uuid,
+    ids: &[Uuid],
+) -> sqlx::Result<HashMap<(Uuid, &'static str), String>> {
+    const ROLES: [Role; 6] = [
+        Role::Poster,
+        Role::Backdrop,
+        Role::Logo,
+        Role::Still,
+        Role::Cover,
+        Role::Portrait,
+    ];
+    let mut versions = HashMap::new();
+    for (id, addresses) in artwork_of(pool, account, ids).await? {
+        for role in ROLES {
+            let version = addresses
+                .get(role.name())
+                .and_then(|address| address.split_once('?'))
+                .and_then(|(_, query)| query.split('&').find_map(|part| part.strip_prefix("v=")));
+            if let Some(version) = version {
+                versions.insert((id, role.name()), version.to_owned());
+            }
+        }
+    }
+    Ok(versions)
+}
+
+async fn known(pool: &PgPool, versions: &[String]) -> sqlx::Result<HashMap<String, Vec<String>>> {
+    Ok(
+        sqlx::query_as("SELECT version,colors FROM artwork_colors WHERE version=ANY($1)")
+            .bind(versions)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+async fn keep(pool: &PgPool, version: &str, colors: &[String]) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO artwork_colors(version,colors) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(version)
+        .bind(colors)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The colors of a picture, and whether it is the one that the item shows and
+/// not a stand-in for one that cannot be read now.
+async fn read(
+    pool: &PgPool,
+    item: &sources::Item,
+    id: Uuid,
+    role: Role,
+) -> sqlx::Result<Option<(Vec<String>, bool)>> {
+    let mut stale = false;
+    let Some((bytes, _)) = image_for(pool, item, id, role, SAMPLE_WIDTH, &mut stale).await? else {
+        return Ok(None);
+    };
     let colors = colors(&bytes)
         .into_iter()
         .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
         .collect();
-    Ok(Json(ArtworkPalette { colors }))
+    Ok(Some((colors, !stale)))
+}
+
+/// Note that the colors of this version are being found. False when they are
+/// already, or when enough others wait.
+fn begin(version: &str) -> bool {
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.len() < MAX_RUNNING && running.insert(version.to_owned())
+}
+
+/// Ends the note of `begin`, also when the work stops early.
+struct Running(String);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Find and keep the colors of these pictures. The work goes on when nobody
+/// waits for the results any more.
+fn make(
+    pool: PgPool,
+    account: Uuid,
+    missing: Vec<(Uuid, Role, String)>,
+) -> mpsc::Receiver<(String, Vec<String>)> {
+    let (done, results) = mpsc::channel(MAX_ASKED);
+    for (id, role, version) in missing {
+        let (pool, done) = (pool.clone(), done.clone());
+        let running = Running(version);
+        tokio::spawn(async move {
+            let version = &running.0;
+            let Ok(_slot) = MAKERS.acquire().await else {
+                return;
+            };
+            let work = async {
+                let Some(item) = sources::Item::get(&pool, id, account).await? else {
+                    return Ok(None);
+                };
+                let Some((colors, true)) = read(&pool, &item, id, role).await? else {
+                    return Ok(None);
+                };
+                keep(&pool, version, &colors).await?;
+                Ok::<_, sqlx::Error>(Some(colors))
+            };
+            match work.await {
+                Ok(Some(colors)) => _ = done.send((version.clone(), colors)).await,
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "could not keep the colors of a picture"),
+            }
+        });
+    }
+    results
 }
 
 /// Group the pixels by color (4 bits a channel) and rank the groups by size,

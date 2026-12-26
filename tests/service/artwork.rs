@@ -11,8 +11,8 @@ use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
 use axum::{Router, serve::Listener};
 use image::{ImageBuffer, ImageFormat, Rgb, Rgba};
-use reqwest::{Client, header};
-use serde_json::Value;
+use reqwest::{Client, Method, header};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::net::{TcpListener, TcpStream};
@@ -930,6 +930,35 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
     fs::rename(&file, &away).unwrap();
     let (stand_in, headers) = http.get(&chosen, 200, token, None).await;
     assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=60");
+    // The colors of the stand-in are not those of the cover.
+    let asked = json!({"items":[
+        {"id":album,"role":"cover"},
+        {"id":ids.movie,"role":"poster"},
+        {"id":Uuid::new_v4(),"role":"cover"},
+        {"id":album,"role":"logo"},
+    ]});
+    let palettes = "/v1/artwork/palettes";
+    let first = alice
+        .request(Method::POST, palettes, Some(&asked), 200)
+        .await;
+    let nothing = json!({"colors":null});
+    assert_eq!(first["palettes"][0], json!({"colors":null,"later":true}));
+    let poster = first["palettes"][1]["colors"].as_array().unwrap();
+    assert!((1..=5).contains(&poster.len()), "{first}");
+    assert_eq!(first["palettes"][2], nothing);
+    assert_eq!(first["palettes"][3], nothing);
+    // An account without the library learns nothing.
+    let bob = Api::login(service, &server, &ids.bob).await;
+    let closed = bob.request(Method::POST, palettes, Some(&asked), 200).await;
+    assert_eq!(
+        closed["palettes"],
+        json!([nothing, nothing, nothing, nothing])
+    );
+    let many = json!({"items": vec![json!({"id":album,"role":"cover"}); 101]});
+    let refused = alice
+        .request(Method::POST, palettes, Some(&many), 400)
+        .await;
+    assert_eq!(refused["code"], "too_many_items");
     // Back, with the new time that a copy gives it.
     fs::rename(&away, &file).unwrap();
     fs::write(&file, png(901, 901)).unwrap();
@@ -937,6 +966,23 @@ async fn judged_cover(service: &Service, db: &PgPool, directory: &Path, ids: &It
     let (own, headers) = http.get(&chosen, 200, token, None).await;
     assert_ne!(headers[header::CACHE_CONTROL], "private, max-age=60");
     assert_ne!(own, stand_in);
+    let mut second = alice
+        .request(Method::POST, palettes, Some(&asked), 200)
+        .await;
+    for _ in 0..20 {
+        if second["palettes"][0]["later"].is_null() {
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+        second = alice
+            .request(Method::POST, palettes, Some(&asked), 200)
+            .await;
+    }
+    assert_eq!(second["palettes"][0]["colors"].as_array().unwrap().len(), 1);
+    assert_eq!(second["palettes"][1], first["palettes"][1]);
+    // The answer for one picture is the same, from the same table.
+    let one = alice.get(&format!("{item}/artwork/cover/palette")).await;
+    assert_eq!(one["colors"], second["palettes"][0]["colors"]);
 
     // A new provider cover is not shown before it has been judged. One that
     // cannot be fetched leaves the choice.
