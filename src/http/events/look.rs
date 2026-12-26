@@ -68,6 +68,7 @@ fn pace(address: &str) -> Option<Pace> {
         }
         // The progress of a scan, which somebody watches.
         "scans" => (2, 30),
+        "clean-up" | "clean-up/questions" => (3, 30),
         "work" | "queues" | "jobs" | "libraries" | "runs" => (5, 30),
         "overview" | "hardware" | "video-cache" | "sessions" => (10, 30),
         _ if of_library(path) => (10, 60),
@@ -427,6 +428,7 @@ mod tests {
     fn only_known_addresses_can_be_looked_at_and_reported_to() {
         assert!(pace("/v1/admin/jobs?limit=20").is_some());
         assert!(pace("/v1/admin/scans?active=true").is_some());
+        assert!(pace("/v1/admin/clean-up/questions").is_some());
         let missing = format!("/v1/admin/libraries/{}/missing", Uuid::nil());
         assert!(pace(&missing).is_some() && pace(&format!("{missing}/held?limit=20")).is_some());
         for other in [
