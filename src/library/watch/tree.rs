@@ -3,6 +3,8 @@
 //! Linux watches each folder by itself. Heya does that here to leave out the
 //! folders with the pictures of the seek bar, which are most of a library, and
 //! to be told of no reading: a scan opens every file and would fill the queue.
+//! New rights or owners say nothing of the media either. Some servers set them
+//! anew for all files each hour.
 use std::{
     io,
     path::{Path, PathBuf},
@@ -71,7 +73,7 @@ impl Tree {
         roots: &[PathBuf],
         mut tell: impl FnMut(News) + Send + 'static,
     ) -> io::Result<Self> {
-        use notify::{Error, ErrorKind, EventKind, RecursiveMode, Watcher};
+        use notify::{Error, ErrorKind, EventKind, RecursiveMode, Watcher, event::ModifyKind};
 
         let plain = |error: Error| match error.kind {
             ErrorKind::Io(error) => error,
@@ -81,7 +83,11 @@ impl Tree {
         };
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-                Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
+                Ok(event)
+                    if matches!(
+                        event.kind,
+                        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
+                    ) => {}
                 Ok(event) if !event.need_rescan() && !event.paths.is_empty() => event
                     .paths
                     .into_iter()
@@ -155,8 +161,7 @@ mod linux {
         }
 
         fn add(&mut self, folder: &Path, more: WatchMask) -> io::Result<WatchDescriptor> {
-            let mask = WatchMask::ATTRIB
-                | WatchMask::CREATE
+            let mask = WatchMask::CREATE
                 | WatchMask::MODIFY
                 | WatchMask::CLOSE_WRITE
                 | WatchMask::DELETE
@@ -342,6 +347,13 @@ mod tests {
         fs::read(root.join("A/a.mkv")).unwrap();
         assert_eq!(fs::read_dir(root.join("A")).unwrap().count(), 2);
         fs::write(sheets.join("0.jpg"), "sheet").unwrap();
+        assert_eq!(told(&news, &root), none);
+
+        // New rights and times leave the media as they are.
+        let open = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+        fs::set_permissions(root.join("A/a.mkv"), open).unwrap();
+        let open = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+        fs::set_permissions(root.join("A"), open).unwrap();
         assert_eq!(told(&news, &root), none);
 
         fs::write(root.join("A/a.nfo"), "text").unwrap();

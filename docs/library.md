@@ -638,6 +638,7 @@ It waits for two quiet seconds after filesystem events before queuing a scan.
 For the local folder of a share it waits for ten quiet seconds, but at most five minutes, and scans only the top folders that changed.
 A scan of the whole library follows when the system lost notifications.
 Files that Heya saved beside the media start no scan.
+New rights and owners of files start none either.
 A new watch on a share starts no scan either. A scheduled scan covers what changed while nothing was watched.
 An SMB library without a local folder has no filesystem watch. Use scheduled or manual scans for it.
 Only libraries with `scheduled` enabled participate in the `library_scan` schedule.
