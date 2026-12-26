@@ -1426,4 +1426,168 @@ mod tests {
         assert!(marked.is_ok_and(|result| result.marked == 2));
         Ok(())
     }
+
+    /// The share itself cannot be reached here, so its proven folder on this
+    /// computer has to be enough for all of it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_share_is_scanned_again_and_again_in_its_proven_folder() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("scan_proven_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let scratch = tempfile::tempdir()?;
+        let folder = scratch.path().canonicalize()?.join("Shows");
+        let library = Library {
+            id: Uuid::now_v7(),
+            name: "Synthetic share".into(),
+            kind: Kind::Tv,
+        };
+        sqlx::query("INSERT INTO libraries (id,name,kind) VALUES($1,$2,$3)")
+            .bind(library.id)
+            .bind(&library.name)
+            .bind(library.kind)
+            .execute(&mut *conn)
+            .await?;
+        let path_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO library_paths (id,library_id,path,local_path) VALUES($1,$2,'TV',$3)",
+        )
+        .bind(path_id)
+        .bind(library.id)
+        .bind(folder.to_str().unwrap())
+        .execute(&mut *conn)
+        .await?;
+        // What an earlier version saved from the share, also of a scan that was
+        // cut off.
+        let proof = "ab".repeat(32);
+        sqlx::query(
+            "INSERT INTO libraries_config (library_id,library_path_id,key,value)
+             SELECT $1,$2,key,value FROM (VALUES('share_type','smb'),('smb_host','127.0.0.1'),
+                 ('smb_port','1'),('smb_share','media'),('scan_root_identity',$3)) v(key,value)",
+        )
+        .bind(library.id)
+        .bind(path_id)
+        .bind(&proof)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO scan_checkpoints(library_path_id,branch_path,relative_path,branch_fingerprint)
+             VALUES($1,'','',$2)",
+        )
+        .bind(path_id)
+        .bind(&proof)
+        .execute(&mut *conn)
+        .await?;
+        for number in 1..=4 {
+            let path = episode(&folder, "Alpha", number);
+            let meta = fs::metadata(folder.join(&path))?;
+            let ns = |at: SystemTime| {
+                let ns = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+                ns.as_nanos() as i64 / 100 * 100
+            };
+            let modified = ns(meta.modified()?);
+            let oldest = [meta.accessed()?, meta.created()?]
+                .map(ns)
+                .into_iter()
+                .fold(modified, i64::min);
+            let (url, id) = ("smb://127.0.0.1:1/media", (53 << 32) | meta.ino());
+            sqlx::query(
+                "WITH file AS (INSERT INTO library_files
+                     (id,library_id,library_path_id,path,size_bytes,modified_at,probed_at,class,content_stamp)
+                     VALUES(uuidv7(),$1,$2,$3,$4,to_timestamp($5::bigint/1e9),now(),'primary',$6) RETURNING id)
+                 INSERT INTO library_files_details(file_id,key,value) SELECT id,'object_key',$7 FROM file",
+            )
+            .bind(library.id)
+            .bind(path_id)
+            .bind(&path)
+            .bind(meta.len() as i64)
+            .bind(modified)
+            .bind(format!("{url}:smb:{id}:{}:{modified}", meta.len()))
+            .bind(format!("{url}:{id}:{oldest}"))
+            .execute(&mut *conn)
+            .await?;
+        }
+        let root = Root::for_library(&mut *conn, library.id).await?.remove(0);
+        let args = serde_json::from_value(serde_json::json!({
+            "id": library.id, "reprobe": false, "allow_empty": false
+        }))?;
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let mut claim = async |job: i64| -> Result<(usize, usize)> {
+            let run = InventoryRun {
+                id: sqlx::query_scalar(
+                    "INSERT INTO task_runs(library_id,task,queued_at,manual)
+                     VALUES($1,'library_scan',now(),true) RETURNING id",
+                )
+                .bind(library.id)
+                .fetch_one(&mut *conn)
+                .await?,
+                job: Some(job),
+                cancelled: &cancelled,
+                bootstrap: None,
+                local: false,
+            };
+            let volume = Volume::open_for_scan(&pool, &mut conn, &root).await?;
+            let prior = previous(&mut conn, root.id).await?;
+            let mut report = Report::default();
+            let options = bootstrap::Options {
+                batch_size: 64,
+                restart: false,
+            };
+            scan(
+                &mut conn,
+                &pool,
+                &library,
+                &root,
+                &volume,
+                options,
+                &args,
+                &run,
+                &mut report,
+                &prior,
+            )
+            .await?;
+            settle_missing(
+                &mut conn,
+                &library,
+                &root,
+                &volume,
+                false,
+                &run,
+                &mut report,
+            )
+            .await?;
+            Ok((report.added, report.changed()))
+        };
+        // Waiting for the share would take an hour.
+        let look = Duration::from_secs(60);
+        assert_eq!(tokio::time::timeout(look, claim(1)).await??, (0, 0));
+        episode(&folder, "Beta", 1);
+        assert_eq!(tokio::time::timeout(look, claim(2)).await??, (1, 0));
+        // A finished scan leaves no proof behind, and the next one writes it.
+        sqlx::query("DELETE FROM scan_checkpoints")
+            .execute(&pool)
+            .await?;
+        episode(&folder, "Beta", 2);
+        assert_eq!(tokio::time::timeout(look, claim(3)).await??, (1, 0));
+        episode(&folder, "Gamma", 1);
+        assert_eq!(tokio::time::timeout(look, claim(4)).await??, (1, 0));
+        let saved: Vec<String> = sqlx::query_scalar(
+            "SELECT branch_fingerprint FROM scan_checkpoints WHERE branch_path=''",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(saved, [proof]);
+        let missing: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM scan_missing)
+                 +(SELECT count(*) FROM library_files WHERE status='missing')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(missing, 0);
+        Ok(())
+    }
 }

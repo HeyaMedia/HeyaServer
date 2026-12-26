@@ -54,6 +54,20 @@ pub(super) async fn reconnect<T, F: Future<Output = Result<T>>>(
 const MAX_ROUNDS: usize = 4;
 const CHUNK_FILES: usize = 256;
 
+fn digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+/// The saved proof of a root. A share and its proven local folder are the same
+/// root, and a scan can go on from one with the other.
+fn root_proof(identity: &str) -> String {
+    identity
+        .strip_prefix(super::volume::PROVEN)
+        .map_or_else(|| digest(identity), str::to_owned)
+}
+
 /// Check the root against the saved proof and read the saved fingerprints.
 pub(super) async fn begin(
     conn: &mut PgConnection,
@@ -61,10 +75,8 @@ pub(super) async fn begin(
     root_identity: &str,
     restart: bool,
 ) -> Result<HashMap<String, String>> {
-    use sha2::{Digest, Sha256};
-
     super::inventory::check_root_identity(conn, path_id, root_identity).await?;
-    let identity = hex::encode(Sha256::digest(root_identity.as_bytes()));
+    let identity = root_proof(root_identity);
     let mut tx = conn.begin().await?;
     if restart {
         sqlx::query("DELETE FROM scan_checkpoints WHERE library_path_id=$1")
@@ -84,7 +96,8 @@ pub(super) async fn begin(
     .fetch_one(&mut *tx)
     .await?;
     ensure!(
-        expected == identity,
+        // 0.1.10 saved a proven folder in the second form.
+        expected == identity || expected == digest(&format!("{}{identity}", super::volume::PROVEN)),
         "library changed during scan. The bootstrap root identity changed; confirm the root before using --restart-bootstrap"
     );
     tx.commit().await?;
@@ -196,6 +209,56 @@ mod tests {
     use super::*;
     use anyhow::Context;
     use std::io::{Error, ErrorKind};
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn a_scan_goes_on_when_its_folder_was_proven_meanwhile() -> Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("scan_proof_test").await;
+        crate::db::migrate(&pool).await?;
+        let mut conn = pool.acquire().await?;
+        let (library, path) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO libraries(id,name,kind) VALUES($1,'shows','tv')")
+            .bind(library)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO library_paths(id,library_id,path) VALUES($1,$2,'smb://nas/shows')",
+        )
+        .bind(path)
+        .bind(library)
+        .execute(&mut *conn)
+        .await?;
+        let share = "smb://nas/shows:7";
+        crate::library::inventory::save_root_identity(&mut conn, library, path, share).await?;
+        let proven = format!("{}{}", super::super::volume::PROVEN, digest(share));
+        // The scan stopped with the share and goes on with the disk, and back.
+        for identity in [share, &proven, share] {
+            begin(&mut conn, path, identity, false).await?;
+        }
+        // What 0.1.10 left behind.
+        sqlx::query("UPDATE scan_checkpoints SET branch_fingerprint=$1")
+            .bind(digest(&proven))
+            .execute(&mut *conn)
+            .await?;
+        for identity in [share, &proven] {
+            begin(&mut conn, path, identity, false).await?;
+        }
+        assert!(
+            begin(&mut conn, path, "smb://nas/other:9", false)
+                .await
+                .is_err()
+        );
+        sqlx::query("DELETE FROM libraries_config")
+            .execute(&mut *conn)
+            .await?;
+        assert!(
+            begin(&mut conn, path, "smb://nas/other:9", false)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn temporary_outages_have_a_finite_wait_and_short_retry_interval() {

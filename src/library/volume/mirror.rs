@@ -768,6 +768,10 @@ impl Remote for Mirror {
                     generation: self.share.stamp(Path::new(""), &stat),
                 });
             }
+            // A scan that began with the disk does not go on with the share.
+            if self.scan.is_some() && self.word.is_some() && self.root.is_some() {
+                return Err(gone("the local folder does not answer"));
+            }
             self.share.identity().await
         })
     }

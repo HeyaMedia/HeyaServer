@@ -21,6 +21,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 - "Recently added" goes by the day on which a file came to the storage. Before, it was the day of the scan, so a whole library had the same day. Titles that are here already get their day with the next scan of their library.
 - A season whose name only repeats its series is called by its number, such as "Season 2".
 
+### Fixed
+
+- A scan of a share that was cut off goes on when the server reads the local folder of the share meanwhile. In 0.1.10 every later scan of that library stopped at once.
+
 ## 0.1.10 - 2026-12-26
 
 ### Added
