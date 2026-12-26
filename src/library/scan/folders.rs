@@ -43,6 +43,17 @@ fn identity(object_key: Option<&str>, stamp: &str) -> String {
     object_key.map_or_else(|| format!("s:{stamp}"), |key| format!("o:{key}"))
 }
 
+/// The folders of this root that a scan was asked for. `None` for all.
+pub(super) fn only(args: &super::super::Scan, root: Uuid) -> Option<Vec<String>> {
+    (!args.folders.is_empty()).then(|| {
+        args.folders
+            .iter()
+            .filter(|(of, _)| *of == root)
+            .map(|(_, name)| name.clone())
+            .collect()
+    })
+}
+
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
@@ -105,6 +116,9 @@ pub(super) async fn scan(
     .bind(folder.job)
     .execute(&mut *conn)
     .await?;
+    let only: Option<HashSet<String>> =
+        only(args, root.id).map(|names| names.into_iter().collect());
+    let asked = |name: &str| only.as_ref().is_none_or(|only| only.contains(name));
     // Files of folders settled before a restart still count as found.
     let earlier: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM scan_checkpoints h JOIN scan_checkpoints f
@@ -142,11 +156,12 @@ pub(super) async fn scan(
         let mut pending: Vec<(usize, &String)> = names
             .iter()
             .enumerate()
-            .filter(|(_, name)| !done.contains(*name))
+            .filter(|(_, name)| asked(name) && !done.contains(*name))
             .collect();
         if pending.is_empty() {
             break;
         }
+        let total = only.as_ref().map_or(names.len(), HashSet::len);
         // Folders that the library has nothing from yet, or not all of, come first.
         pending.sort_by_key(|(_, name)| loaded.contains(name.as_str()) && !twins.contains(*name));
         // Where a slow scan spends its time: reading the storage or saving.
@@ -157,7 +172,7 @@ pub(super) async fn scan(
                 &mut *conn,
                 Progress::new(Task::LibraryScan, Some(library.id), Phase::Listing)
                     .named(group[0].1, None)
-                    .count(done.len(), names.len(), Unit::Folders)
+                    .count(done.len(), total, Unit::Folders)
                     .found(earlier as usize + report.files),
             )
             .await;
@@ -257,14 +272,14 @@ pub(super) async fn scan(
                 spent = (Duration::ZERO, Duration::ZERO, 0, report.files);
             }
         }
-        tracing::info!(library_id=%library.id, path_id=%root.id, completed=done.len(), total=names.len(), round, "settled folders");
+        tracing::info!(library_id=%library.id, path_id=%root.id, completed=done.len(), total, round, "settled folders");
         view = Arc::new(bootstrap::read_view(cancelled, || view.refresh()).await?);
     }
     // The end: the names once more.
     view = Arc::new(bootstrap::read_view(cancelled, || view.refresh()).await?);
     let names: HashSet<String> = view.names()?.into_iter().collect();
     for name in &names {
-        if !done.contains(name) && !left.contains_key(name) {
+        if asked(name) && !done.contains(name) && !left.contains_key(name) {
             left.insert(name.clone(), "appeared_late".into());
         }
     }
@@ -282,8 +297,9 @@ pub(super) async fn scan(
     .bind(folder.job)
     .fetch_one(&mut *conn)
     .await?;
+    // Some folders alone may well have no media left. The root is proven.
     ensure!(
-        args.allow_empty || !existing || seen_primary || settled_primary,
+        args.allow_empty || only.is_some() || !existing || seen_primary || settled_primary,
         "no primary media found, previous scan preserved. Check the library root or use --allow-empty"
     );
     // Loose files, and everything under a top name that is gone.
@@ -291,9 +307,10 @@ pub(super) async fn scan(
         .values()
         .filter(|row| row.current())
         .filter_map(|row| row.path.split_once('/').map(|(top, _)| top))
-        .filter(|top| !names.contains(*top))
+        .filter(|top| asked(top) && !names.contains(*top))
         .collect();
     let mut previous = loose_rows(conn, root.id).await?;
+    previous.retain(|path, _| asked(path));
     for top in gone {
         previous.extend(rows_under(conn, root.id, top).await?);
     }
@@ -332,12 +349,15 @@ pub(super) async fn note_absent(
     conn: &mut PgConnection,
     path_id: Uuid,
     kind: crate::library::Kind,
+    only: Option<&[String]>,
 ) -> Result<()> {
     let mut tx = conn.begin().await?;
     sqlx::query(
-        "DELETE FROM scan_checkpoints WHERE library_path_id=$1 AND skip_reason='not_in_library'",
+        "DELETE FROM scan_checkpoints WHERE library_path_id=$1 AND skip_reason='not_in_library'
+           AND ($2::text[] IS NULL OR branch_path=ANY($2))",
     )
     .bind(path_id)
+    .bind(only)
     .execute(&mut *tx)
     .await?;
     // Files at the top of the root are no folders.
@@ -345,12 +365,14 @@ pub(super) async fn note_absent(
         "SELECT c.branch_path,c.relative_path FROM scan_checkpoints h
          JOIN scan_checkpoints c ON c.library_path_id=h.library_path_id AND c.branch_path=h.branch_path
          WHERE h.library_path_id=$1 AND h.relative_path='' AND h.branch_path<>''
+           AND ($2::text[] IS NULL OR h.branch_path=ANY($2))
            AND c.size_bytes IS NOT NULL AND c.relative_path<>c.branch_path
            AND NOT EXISTS (SELECT FROM library_files f WHERE f.library_path_id=$1
                AND f.path>=h.branch_path||'/' AND f.path<h.branch_path||'0'
                AND f.class='primary' AND f.status<>'missing')",
     )
     .bind(path_id)
+    .bind(only)
     .fetch_all(&mut *tx)
     .await?;
     let absent: BTreeSet<String> = files
@@ -838,8 +860,8 @@ pub enum Refused {
 }
 
 /// Folders and files inside a library that the last scan did not read: they did
-/// not open, or differ only in case from another and the storage does not keep
-/// them apart. The rest was read, and what is saved under them stays as it was.
+/// not open, or the storage does not keep their name apart from another one.
+/// The rest was read, and what is saved under them stays as it was.
 #[derive(Serialize, schemars::JsonSchema)]
 #[schemars(rename = "UnreadPaths")]
 pub struct Unread {
@@ -851,8 +873,9 @@ pub struct Unread {
 #[derive(Serialize, schemars::JsonSchema, sqlx::FromRow)]
 pub struct UnreadPath {
     path: String,
-    /// `unopenable`, `case_collision`, or `not_in_library` for a folder with
-    /// media on the storage and none of it in the library.
+    /// `unopenable`; `case_collision` for a name that the storage does not keep
+    /// apart from another one in the same folder; or `not_in_library` for a
+    /// folder with media on the storage and none of it in the library.
     reason: String,
 }
 
@@ -1232,7 +1255,7 @@ mod tests {
             "id": library.id, "reprobe": false, "allow_empty": false
         }))?;
         let cancelled = tokio_util::sync::CancellationToken::new();
-        let claim = async |conn: &mut PgConnection, job: i64| -> Result<Report> {
+        let claim_of = async |conn: &mut PgConnection, job: i64, args: &_| -> Result<Report> {
             let run = InventoryRun {
                 id: sqlx::query_scalar(
                     "INSERT INTO task_runs(library_id,task,queued_at,manual)
@@ -1259,7 +1282,7 @@ mod tests {
                 &root,
                 &volume,
                 options,
-                &args,
+                args,
                 &run,
                 &mut report,
                 &prior,
@@ -1268,6 +1291,7 @@ mod tests {
             settle_missing(conn, &library, &root, &volume, false, &run, &mut report).await?;
             Ok(report)
         };
+        let claim = async |conn: &mut PgConnection, job: i64| claim_of(conn, job, &args).await;
         let settled = "SELECT count(*) FROM scan_checkpoints WHERE settled_job=$1";
         let missing = "SELECT count(*) FROM library_files WHERE status='missing'";
         let held = "SELECT coalesce(string_agg(f.path||':'||m.reason,',' ORDER BY f.path),'')
@@ -1282,6 +1306,34 @@ mod tests {
         // The same job does not list a settled folder again.
         episode(&root_path, "Alpha", 3);
         assert_eq!(claim(&mut conn, 1).await?.added, 0);
+
+        // The watcher asks for one folder. What changed in another waits, and
+        // nothing of it counts as gone.
+        let gamma = episode(&root_path, "Gamma", 1);
+        let hidden = root_path.with_file_name("Hidden");
+        fs::rename(root_path.join("Beta"), &hidden)?;
+        let asked = super::super::super::Scan {
+            folders: vec![(root.id, "Gamma".into())],
+            ..serde_json::from_value(serde_json::to_value(&args)?)?
+        };
+        let report = claim_of(&mut conn, 7, &asked).await?;
+        assert_eq!((report.added, report.folders_left), (1, 0));
+        let candidates = "SELECT count(*) FROM scan_missing";
+        let count: i64 = sqlx::query_scalar(candidates).fetch_one(&mut *conn).await?;
+        assert_eq!(count, 0);
+        fs::rename(&hidden, root_path.join("Beta"))?;
+        // Its last file goes. The folder is still looked at alone.
+        fs::remove_dir_all(root_path.join("Gamma"))?;
+        claim_of(&mut conn, 8, &asked).await?;
+        let gone: Vec<String> = sqlx::query_scalar(
+            "SELECT f.path FROM scan_missing m JOIN library_files f ON f.id=m.file_id",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        assert_eq!(gone, [gamma]);
+        sqlx::query("DELETE FROM library_files WHERE path LIKE 'Gamma/%'")
+            .execute(&mut *conn)
+            .await?;
 
         // A removed file, and a directory that is there but shows nothing.
         fs::remove_file(root_path.join(&removed))?;

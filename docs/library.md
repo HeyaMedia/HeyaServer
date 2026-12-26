@@ -166,7 +166,7 @@ Heya matches the URL to a saved server by host, port and share name. Share names
 The path must be a directory, not a link. Heya checks it through the scan connection before it saves the library.
 The library stores the canonical URL in `root_path`. Encoded and plain spellings of one directory give the same URL.
 
-SMB libraries have no link root and no filesystem watch. Use scheduled or manual scans.
+SMB libraries have no link root. They can be watched only through a [local folder](#automation).
 Scans and deferred processing use the scan connection of the share.
 File delivery, playback, loopback input and Sonic analysis use the playback connection.
 Stamps use the file ID, size and modification time. Heya does not use the change time.
@@ -614,8 +614,11 @@ It reads at most 4 MiB per archive metadata document.
 
 The worker checks watch settings every five seconds.
 It waits for two quiet seconds after filesystem events before queuing a scan.
-A scheduled scan covers missed notifications on network shares.
-SMB libraries have no filesystem watch. Use scheduled or manual scans for them.
+For the local folder of a share it waits for ten quiet seconds, but at most five minutes, and scans only the top folders that changed.
+A scan of the whole library follows when the system lost notifications.
+Files that Heya saved beside the media start no scan.
+A new watch on a share starts no scan either. A scheduled scan covers what changed while nothing was watched.
+An SMB library without a local folder has no filesystem watch. Use scheduled or manual scans for it.
 Only libraries with `scheduled` enabled participate in the `library_scan` schedule.
 The default schedule runs at minute 37 of each hour in UTC after you resume it.
 

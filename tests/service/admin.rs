@@ -1213,6 +1213,20 @@ async fn library_upkeep_jobs_database_and_own_password() {
         )
         .await;
     assert_eq!(refused["code"], "network_watch_unsupported");
+    // With a local folder it can, but only while that one is proven.
+    sqlx::query("UPDATE library_paths SET local_path=$2 WHERE library_id=$1")
+        .bind(network)
+        .bind(folder.to_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    api.request(
+        Method::PATCH,
+        &format!("/v1/admin/libraries/{network}"),
+        Some(&json!({"watch":true})),
+        204,
+    )
+    .await;
 
     // The watcher runs in another process and its state reaches the server.
     let worker = workers.start("worker").await;
@@ -1227,6 +1241,18 @@ async fn library_upkeep_jobs_database_and_own_password() {
         .await
     };
     wait_for("watching").await;
+    eventually("an unproven local folder", async || {
+        let current = watch_state(&api, "network").await;
+        (current["reason"] == "local_not_used").then_some(())
+    })
+    .await;
+    api.request(
+        Method::PATCH,
+        &format!("/v1/admin/libraries/{network}"),
+        Some(&json!({"watch":false})),
+        204,
+    )
+    .await;
     eventually("watch scan", async || {
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM river_job WHERE kind='library_scan'")

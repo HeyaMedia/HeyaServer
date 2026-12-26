@@ -301,7 +301,12 @@ async fn inventory(
         );
     }
     let mut failed = None;
-    for root in &roots {
+    let asked: HashSet<Uuid> = args.folders.iter().map(|(root, _)| *root).collect();
+    let roots: Vec<&Root> = roots
+        .iter()
+        .filter(|root| asked.is_empty() || asked.contains(&root.id))
+        .collect();
+    for root in roots.iter().copied() {
         ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
         let result = async {
             let volume = Volume::open_for_scan(pool, &mut *conn, root).await?;
@@ -332,24 +337,31 @@ async fn inventory(
         }
     }
     if failed.is_none() {
-        for root in &roots {
-            folders::note_absent(conn, root.id, library.kind).await?;
-            clear_checkpoints(conn, root.id).await?;
+        for root in roots {
+            let only = folders::only(args, root.id);
+            folders::note_absent(conn, root.id, library.kind, only.as_deref()).await?;
+            clear_checkpoints(conn, root.id, only.as_deref()).await?;
         }
     }
     failed.map_or(Ok(()), Err)
 }
 
 /// What did not open stays listed until a scan reads it, or no longer has its
-/// top folder.
-async fn clear_checkpoints(conn: &mut PgConnection, path_id: Uuid) -> Result<()> {
+/// top folder. A scan of some folders leaves the rest as it is.
+async fn clear_checkpoints(
+    conn: &mut PgConnection,
+    path_id: Uuid,
+    only: Option<&[String]>,
+) -> Result<()> {
     sqlx::query(
         "DELETE FROM scan_checkpoints c WHERE library_path_id=$1
+           AND ($2::text[] IS NULL OR branch_path='' OR branch_path=ANY($2))
            AND (coalesce(skip_reason,'') NOT IN ('unopenable','case_collision','not_in_library') OR NOT EXISTS (
                 SELECT FROM scan_checkpoints h WHERE h.library_path_id=c.library_path_id
                   AND h.branch_path=c.branch_path AND h.relative_path=''))",
     )
     .bind(path_id)
+    .bind(only)
     .execute(conn)
     .await?;
     Ok(())

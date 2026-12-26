@@ -218,7 +218,8 @@ struct Library {
     metadata_refresh_days: i32,
     /// Language of titles, descriptions and artwork.
     metadata_language: String,
-    /// Scan soon after files change in a local folder.
+    /// Scan soon after files change in a local folder, or in the local folder
+    /// of a share.
     watch: bool,
     /// New and changed episodes are queued for intro and credit detection.
     detect_markers: bool,
@@ -243,7 +244,7 @@ struct WatchStatus {
     #[schemars(extend("enum" = ["watching", "off", "unsupported", "failed"]))]
     state: &'static str,
     /// Set when the state is failed.
-    #[schemars(extend("enum" = ["folder_unavailable", "permission_denied", "watch_limit_reached", "watch_failed", "not_running", null]))]
+    #[schemars(extend("enum" = ["folder_unavailable", "permission_denied", "watch_limit_reached", "watch_failed", "local_not_used", "not_running", null]))]
     reason: Option<&'static str>,
 }
 
@@ -303,8 +304,9 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
                 AND c.key='save_pictures' AND c.value='true') save_pictures,
             EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NULL
                 AND c.key='save_nfo' AND c.value='true') save_nfo,
-            EXISTS(SELECT FROM libraries_config c WHERE c.library_id=l.id AND c.library_path_id IS NOT NULL
-                AND c.key='share_type' AND c.value='file') AS local,
+            EXISTS(SELECT FROM library_paths p LEFT JOIN libraries_config c
+                  ON c.library_id=l.id AND c.library_path_id=p.id AND c.key='share_type'
+                WHERE p.library_id=l.id AND (p.local_path IS NOT NULL OR c.value='file')) AS local,
             (SELECT r.finished_at FROM task_runs r WHERE r.library_id=l.id
                AND r.task='library_scan' AND r.outcome='completed' ORDER BY r.started_at DESC,r.id LIMIT 1) scanned_at
          FROM libraries l WHERE l.removed_at IS NULL ORDER BY l.name",
@@ -316,6 +318,8 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
     for row in rows {
         let last_scan = last_scan(&pool, row.id).await?;
         let watch_status = library::watch::status(&pool, row.id, row.watch, row.local).await?;
+        let mut paths = paths::list(&pool, row.id).await.map_err(mutation_error)?;
+        futures_util::future::join_all(paths.iter_mut().map(|path| local_side(&pool, path))).await;
         libraries.push(Library {
             watch: row.watch,
             detect_markers: row.detect_markers,
@@ -334,7 +338,7 @@ async fn libraries(_: Admin, State(pool): State<PgPool>) -> Result<Json<Vec<Libr
                 .metadata_language
                 .unwrap_or_else(|| library::DEFAULT_LANGUAGE.into()),
             scanned_at: row.scanned_at,
-            paths: paths::list(&pool, row.id).await.map_err(mutation_error)?,
+            paths,
             last_scan,
             shares_folders_with: shared.remove(&row.id).unwrap_or_default(),
         });
@@ -523,8 +527,9 @@ async fn configure(
     .map_err(mutation_error)?;
     if let Some(watch) = data.watch {
         let local: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM libraries_config WHERE library_id=$1
-                AND library_path_id IS NOT NULL AND key='share_type' AND value='file')",
+            "SELECT EXISTS(SELECT FROM library_paths p LEFT JOIN libraries_config c
+                  ON c.library_id=p.library_id AND c.library_path_id=p.id AND c.key='share_type'
+                WHERE p.library_id=$1 AND (p.local_path IS NOT NULL OR c.value='file'))",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -625,17 +630,20 @@ async fn get_path(
     Ok(Json(path))
 }
 
-/// Say which side of a folder is read now. Opening it proves the local folder,
-/// or takes the proof of the last minutes, and asks nothing of the share.
+/// Say which side of a folder is read now. This proves the local folder, or
+/// takes the proof of the last minutes, and asks nothing of the share.
 async fn local_side(pool: &PgPool, path: &mut paths::Registered) {
     if path.local_path.is_none() || path.storage != "smb" {
         return;
     }
-    let opened = volume::Volume::for_path(pool, path.id, volume::Purpose::Playback);
-    if tokio::time::timeout(std::time::Duration::from_secs(10), opened)
-        .await
-        .is_err()
-    {
+    let proof = async {
+        let root = volume::Root::load(pool, path.id).await?;
+        anyhow::Ok(volume::near(pool, &root).await?)
+    };
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), proof).await,
+        Ok(Ok(_))
+    ) {
         return;
     }
     path.local = volume::last_proof(path.id).map(|proof| paths::LocalSide {
@@ -693,6 +701,7 @@ async fn replace_path(
     .await?;
     tx.commit().await?;
     crate::smb::forget(path_id);
+    volume::forget(path_id);
     Ok(StatusCode::NO_CONTENT)
 }
 

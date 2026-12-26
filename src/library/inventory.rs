@@ -38,7 +38,7 @@ pub struct File {
     pub object_key: Option<String>,
 }
 
-fn visible(name: &OsStr) -> bool {
+pub(super) fn visible(name: &OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_lowercase();
     if name.starts_with('.') && name != ".plexmatch" {
         return false;

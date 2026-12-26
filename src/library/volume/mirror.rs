@@ -269,6 +269,11 @@ pub(crate) fn last_proof(path_id: Uuid) -> Option<Proof> {
     lock(&PROOFS).get(&path_id).cloned()
 }
 
+/// The settings of this folder changed, so the next reading proves it anew.
+pub(crate) fn forget(path_id: Uuid) {
+    lock(&PROOFS).remove(&path_id);
+}
+
 /// The proof of the last minutes, when no new one is due.
 pub(super) fn kept(path_id: Uuid, folder: &Path) -> Option<Proof> {
     last_proof(path_id).filter(|proof| proof.folder == folder && proof.at.elapsed() < AGAIN)

@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- A library on a share can be watched for changes when its folder has a local path on the server. Heya then scans only the folders that changed.
+
 ### Changed
 
 - An administrator can turn on the API for Jellyfin apps, with a plain switch like the one for Subsonic.
@@ -19,6 +23,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Fixed
 
 - The page of trickplay pictures counts the videos that have pictures beside them, also when nobody has played them yet. It says how many are beside the media, made by Heya and missing, and Heya makes only the missing ones.
+- The page of libraries says at once whether a folder is read from its local path. Before, it said "not checked yet" until somebody opened the folder.
 - The queue keeps the place in a song until its last ten seconds. Before, it lost the place once the song counted as played.
 - Seek-bar pictures that get ready while Heya saves a title are saved beside the video a minute later. Before, they could wait a month.
 - Heya adds its lines to an NFO file again when another program has written the file anew, at most once a day. Radarr does this to most films every day.

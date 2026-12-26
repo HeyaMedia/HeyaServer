@@ -1585,6 +1585,7 @@ dependencies = [
  "hmac",
  "image",
  "imagesize",
+ "inotify",
  "libc",
  "lindera",
  "lofty",

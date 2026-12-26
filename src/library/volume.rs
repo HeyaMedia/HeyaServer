@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 pub(crate) use crate::smb::Purpose;
 pub(crate) use local::{Local, Walked};
-pub(crate) use mirror::last_proof;
+pub(crate) use mirror::{forget, last_proof};
 pub(crate) use mount::{portable_key, portable_stamp};
 
 /// Where a library keeps its files.
@@ -334,6 +334,30 @@ async fn mirror(
         path_id: root.id,
     });
     Ok(mirror::Mirror::new(root.id, share, book, folder.to_owned(), scan).await)
+}
+
+/// The folder on this computer that shows the files of this library folder, or
+/// why there is none. For a share it is its proven local side.
+pub(crate) async fn near(
+    pool: &sqlx::PgPool,
+    root: &Root,
+) -> Result<Result<PathBuf, String>, Error> {
+    if root.storage == Storage::Local {
+        return Ok(Ok(PathBuf::from(&root.root_path)));
+    }
+    let Some(folder) = root.local_path.as_deref().map(Path::new) else {
+        return Ok(Err("This share has no local folder.".into()));
+    };
+    let result = match mirror::kept(root.id, folder) {
+        Some(proof) => proof.result,
+        None => {
+            let mut conn = pool.acquire().await.map_err(database)?;
+            let saved = Arc::new(witnesses(&mut conn, root.id).await.map_err(database)?);
+            drop(conn);
+            mirror::check(root.id, folder, saved, mirror::limit(false)).await
+        }
+    };
+    Ok(result.map(|_| folder.to_owned()))
 }
 
 /// Where on this computer the files of a library may be written. The local side

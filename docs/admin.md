@@ -175,7 +175,11 @@ The server must be saved first. Otherwise the request returns HTTP 400 with `smb
 Heya opens the directory through the scan connection before it saves the library.
 The response is HTTP 502 with `smb_unreachable`, `smb_denied`, `smb_not_found` or `smb_failed` when that fails.
 The library stores the canonical URL, `storage` set to `smb`, and the `smb_server_id`.
-SMB libraries cannot use `watch`. A request to enable it returns HTTP 409 with `network_watch_unsupported`.
+A share does not report changes, so an SMB library can use `watch` only when one of its folders has a `local_path`.
+Otherwise the request returns HTTP 409 with `network_watch_unsupported`.
+Heya watches the local folder while it is proven to be the scanned one. When the proof fails, the watch stops and its status is `failed` with the reason `local_not_used`.
+A change in a share scans only the top folders that changed. Files that Heya saved beside the media start no scan.
+Scheduled scans find what changed while nothing was watched.
 A library with `storage` set to `mount` cannot be read. Remove it and add the share again.
 
 A changed `root_path` must pass the same checks as a new library.

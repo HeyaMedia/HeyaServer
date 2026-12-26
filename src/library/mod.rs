@@ -728,6 +728,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
                 verify,
                 allow_empty,
                 probe_limit,
+                folders: Vec::new(),
             };
             let by = crate::db::By::CommandLine(&library.name);
             if queue {
@@ -937,6 +938,10 @@ pub struct Scan {
     allow_empty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     probe_limit: Option<usize>,
+    /// Only these top folders, each with the library folder that it is in.
+    /// Empty for all. A local library is always read whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<(Uuid, String)>,
 }
 
 pub struct Scanner(pub PgPool);
@@ -960,6 +965,15 @@ impl Scan {
             verify,
             allow_empty: false,
             probe_limit: None,
+            folders: Vec::new(),
+        }
+    }
+
+    /// The folders where the watcher saw a change.
+    fn of_folders(id: Uuid, folders: Vec<(Uuid, String)>) -> Self {
+        Self {
+            folders,
+            ..Self::asked(id, false, false)
         }
     }
 }
