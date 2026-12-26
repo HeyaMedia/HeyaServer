@@ -500,6 +500,7 @@ Each run converts two seconds. The time counts from when FFmpeg has opened the s
 For a source on a network share, the server first reads that part of the file once.
 It tests software, same-device processing, mixed software and hardware, and transfers between adapters.
 For compatible PQ sources, Heya can measure hardware tone mapping on a Video Acceleration API (VAAPI) device.
+Quick Sync under Linux uses the same filters and differs only in the encoder.
 It uses OpenCL there when the card's OpenCL driver and `tonemap_opencl` of jellyfin-ffmpeg are present, as in the OpenVINO image.
 Otherwise it uses `tonemap_vaapi`, whose shadows are a little darker.
 On macOS, with [jellyfin-ffmpeg](#dolby-vision-profile-5) installed, the VideoToolbox path for an HDR10 source
@@ -507,7 +508,7 @@ tone maps with Metal. Without the program, that path tone maps on the processor.
 The HDR10 base layer of a Dolby Vision source is tone mapped with OpenCL or on the processor.
 The processor uses `tonemapx` when FFmpeg has it.
 Other routes can use software tone mapping with hardware decoding or encoding.
-VAAPI devices also place bitmap subtitles. Other devices use software decoding and composition, and can still encode.
+VAAPI and Linux Quick Sync devices also place bitmap subtitles. Other devices use software composition, and can still decode and encode.
 Blu-ray subtitles keep their shape when the file leaves out the black bars.
 The measurements include scaling and any required video filters.
 The server can continue a long calibration on later segments.
@@ -516,7 +517,10 @@ The process keeps successful measurements for 30 minutes. Failed paths shorten t
 If all samples fail, measurement resumes after 30 seconds. Hardware cooldowns still apply.
 Device discovery refreshes after five minutes, or 30 seconds for an incomplete listing or a software-only host.
 
-The server ranks successful paths by elapsed time and active work, with device IDs breaking ties.
+The server uses the path that asks the least of the processor. A path has up to three steps there: decoding, filters and encoding.
+Between equals it prefers CUDA, then Quick Sync, then VA-API, then others, and one device for the whole path.
+The sample must show that a path keeps up: two seconds of video in at most 1.5 seconds, multiplied by one plus the active work on its busiest device.
+A path that does not keep up gives way to the next one. When none does, the fastest is used.
 It tries up to three paths if conversion fails or produces invalid output. The last attempt favors software.
 It can try a software segment after a software benchmark times out.
 A failed hardware path enters a three-minute cooldown for that workload. A failed software conversion waits 15 seconds.
@@ -530,9 +534,14 @@ Separate hosts or service accounts have independent capacity. Each process also 
 ### Administration
 
 Use `GET /v1/admin/hardware` for local timings and device candidates, shared load and cooldown counts.
-The fastest sample can lose to an idle device. The score multiplies elapsed milliseconds by one plus the highest resource load.
+In `benchmarks`, `processor_steps` counts the steps on the processor. `chosen` marks the path of an idle server and says why.
+Its values are `on_card`, `least_processor`, `fastest` and `processor`.
 Quick Sync and VAAPI on one render node share that load.
 Use `GET /v1/admin/playback` for current sessions, playback plans, segment positions, seeks, bytes, errors, decoders, and encoders.
+A song that a client requested with `preload` is listed once the client plays it.
+The server sees that from the client's player reports, or from the first progress of that playback.
+`position_ms` follows the player while it is connected.
+A client that plays a song from its own storage reads nothing, so `delivered_bytes` can stay 0.
 The plan's top-level codec and container names describe the source.
 Use `plan.output` for the delivered format and target rate.
 After a successful retry, the administration plan includes `pipeline_failover` and the session reports the final decoder and encoder.

@@ -137,7 +137,7 @@ fn input(
         probe::FORMATS,
     ]);
     if let Some(route) = route {
-        route.input(&mut cmd);
+        route.input(&mut cmd, native.is_some());
     }
     if let Some((format, _)) = native {
         cmd.args(["-hwaccel_output_format", format]);
@@ -544,7 +544,8 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
     cmd.args(["-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"]);
     if sample {
         // Long enough that decoding and filtering outweigh starting a device.
-        cmd.args(["-t", "2", "-f", "null", "-"]);
+        let seconds = accelerator::SAMPLE_SECONDS.to_string();
+        cmd.args(["-t", &seconds, "-f", "null", "-"]);
     } else if cut {
         // Read past the next boundary so the last fragment here is complete.
         if !last {
@@ -1108,7 +1109,7 @@ pub async fn chunk(
         let (data, chosen, retries) = accelerator::run_report(
             &work.workload(),
             true,
-            !plan.burn_subtitle,
+            true,
             MAX_CHUNK,
             |r, sample| segment(path, work, Some(r), sample),
             transport,
@@ -1234,7 +1235,7 @@ pub(super) async fn stream(path: &MediaInput, plan: &Plan) -> Result<Pipe> {
         let (mut pipe, selected, lease) = accelerator::launch(
             &work.workload(),
             true,
-            !plan.burn_subtitle,
+            true,
             |r, sample| segment(path, work, Some(r), sample),
             start_pipe,
         )
@@ -1393,11 +1394,12 @@ pub async fn preview(path: &MediaInput, at: u64, video: u32, key: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accelerator::Engine;
 
     /// Either one makes FFmpeg fail, and the processor then converts the film.
     #[test]
     fn a_card_gets_no_option_that_its_frames_refuse() {
-        let arguments = |tone_map: bool, burn: bool, opencl: bool| {
+        let arguments = |tone_map: bool, burn: bool, opencl: bool, engine: Engine| {
             let plan: Plan = serde_json::from_value(serde_json::json!({
                 "action": "transcode", "reasons": [], "duration_ms": 8000,
                 "container": "mpegts", "video_codec": "h264", "audio_codec": "aac",
@@ -1423,7 +1425,7 @@ mod tests {
                     scale_bitmap: true,
                 },
             };
-            let route = Route::vaapi(opencl);
+            let route = Route::card(engine, opencl);
             let command = segment(
                 &MediaInput::Path("film.mkv".into()),
                 work,
@@ -1436,9 +1438,14 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
-        for case in 0..8 {
-            let [tone_map, burn, opencl] = [1, 2, 4].map(|bit| case & bit != 0);
-            let arguments = arguments(tone_map, burn, opencl);
+        for case in 0..16 {
+            let [tone_map, burn, opencl, quick] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+            let engine = if quick {
+                Engine::QuickSync
+            } else {
+                Engine::Vaapi
+            };
+            let arguments = arguments(tone_map, burn, opencl, engine);
             assert!(!arguments.iter().any(|a| a == "-colorspace"));
             let filters = arguments
                 .iter()
@@ -1460,6 +1467,17 @@ mod tests {
             assert_eq!(filters.contains("[base][bitmap]overlay_vaapi="), burn);
             assert_eq!(filters.contains("force_original_aspect_ratio"), burn);
             assert!(!filters.contains("hwdownload"));
+            // The filters are those of VA-API. Quick Sync only encodes.
+            assert_eq!(
+                filters.contains(",hwmap=derive_device=qsv,format=qsv"),
+                quick,
+                "{filters}"
+            );
+            assert!(
+                arguments
+                    .windows(2)
+                    .any(|a| a == ["-filter_hw_device", "outdev"])
+            );
         }
     }
 

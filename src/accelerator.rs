@@ -60,7 +60,7 @@ impl Device {
     fn init(&self, cmd: &mut Command, name: &str) {
         let n = self.index;
         match self.engine {
-            Engine::Vaapi | Engine::QuickSync if cfg!(target_os = "linux") => {
+            Engine::Vaapi | Engine::QuickSync if !cfg!(windows) => {
                 cmd.args([
                     "-init_hw_device",
                     &format!("vaapi={name}:/dev/dri/renderD{n}"),
@@ -82,10 +82,10 @@ impl Route {
         }
     }
     #[cfg(test)]
-    pub fn vaapi(opencl: bool) -> Self {
+    pub fn card(engine: Engine, opencl: bool) -> Self {
         let card = Device {
-            id: "render:128".into(),
-            engine: Engine::Vaapi,
+            id: "card:128".into(),
+            engine,
             index: 128,
             opencl,
             ..Device::cpu()
@@ -110,6 +110,8 @@ impl Route {
             Engine::VideoToolbox => Some(("videotoolbox_vld", "scale_vt")),
             Engine::Nvidia => Some(("cuda", "scale_cuda")),
             Engine::Vaapi => Some(("vaapi", "scale_vaapi")),
+            // The same card under Linux: only its encoder is another one.
+            Engine::QuickSync if !cfg!(windows) => Some(("vaapi", "scale_vaapi")),
             _ => None,
         }
     }
@@ -122,7 +124,8 @@ impl Route {
         self.encode.as_ref().is_some_and(|device| device.opencl)
     }
 
-    pub fn input(&self, cmd: &mut Command) {
+    /// `native` says that the frames stay on the card, with filters of VA-API.
+    pub fn input(&self, cmd: &mut Command, native: bool) {
         use Engine::*;
         let same = self.decoder() == self.encoder();
         if let Some(device) = &self.encode {
@@ -133,7 +136,7 @@ impl Route {
                         "-init_hw_device",
                         "qsv=qs@outdev",
                         "-filter_hw_device",
-                        "qs",
+                        if native { "outdev" } else { "qs" },
                     ]);
                 }
                 Amf | Vaapi => {
@@ -150,7 +153,7 @@ impl Route {
             device.init(cmd, name);
         }
         match device.engine {
-            Vaapi | QuickSync if cfg!(target_os = "linux") => {
+            Vaapi | QuickSync if !cfg!(windows) => {
                 cmd.args(["-hwaccel", "vaapi", "-hwaccel_device", name]);
             }
             QuickSync | Amf => {
@@ -208,6 +211,8 @@ impl Route {
             Vaapi | QuickSync | Amf => {
                 if !native {
                     filters.push("format=nv12,hwupload=extra_hw_frames=32".into());
+                } else if engine == QuickSync {
+                    filters.push("hwmap=derive_device=qsv,format=qsv".into());
                 }
                 cmd.args([
                     "-c:v",
@@ -237,10 +242,12 @@ async fn listing(binary: &str, args: &[&str]) -> String {
 }
 
 /// Tone maps HDR frames of a VA-API card with OpenCL, without a copy to memory.
+/// The peak of 1,000 nits is what `tonemapx` takes. Without it, a film that names
+/// a higher one or none gets dark highlights.
 /// Of Dolby Vision it takes the HDR10 base layer, as the processor does. The
 /// format at the end is needed: a filter that takes frames of any card would
 /// otherwise be given those of OpenCL, which the way back refuses.
-pub const OPENCL_TONE_MAP: &str = "hwmap=derive_device=opencl,tonemap_opencl=tonemap=bt2390:format=nv12:p=bt709:t=bt709:m=bt709:r=tv:apply_dovi=0,hwmap=derive_device=vaapi:reverse=1,format=vaapi";
+pub const OPENCL_TONE_MAP: &str = "hwmap=derive_device=opencl,tonemap_opencl=tonemap=bt2390:peak=10:format=nv12:p=bt709:t=bt709:m=bt709:r=tv:apply_dovi=0,hwmap=derive_device=vaapi:reverse=1,format=vaapi";
 
 /// Whether that works on this card: it needs the filter, the card's OpenCL
 /// driver and frames that both share. One small picture tells.
@@ -550,10 +557,27 @@ async fn discover(enc: &str, dec: &str) -> Vec<Device> {
             }
         }
     }
-    for device in devices.iter_mut().filter(|d| d.engine == Vaapi && d.encode) {
+    for device in devices
+        .iter_mut()
+        .filter(|d| cfg!(target_os = "linux") && matches!(d.engine, Vaapi | QuickSync) && d.encode)
+    {
         device.opencl = tone_maps_with_opencl(device.index).await;
     }
     devices
+}
+
+/// Why a path is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    /// Every step runs on the graphics card.
+    OnCard,
+    /// Of the paths that keep up, it leaves the fewest steps to the processor.
+    LeastProcessor,
+    /// No path keeps up with room to spare, and this one is the fastest.
+    Fastest,
+    /// No graphics card can do the work, or the settings allow none.
+    Processor,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -563,6 +587,10 @@ pub struct Measurement {
     pub elapsed_ms: u64,
     /// The FFmpeg sample succeeded. Load and recent failures affect selection separately.
     pub usable: bool,
+    /// How many of decoding, filters and encoding the processor does.
+    pub processor_steps: u8,
+    /// Why this path is used while the server is idle. Null when another one is.
+    pub chosen: Option<Choice>,
     #[serde(skip)]
     #[schemars(skip)]
     route: Option<Route>,
@@ -578,7 +606,8 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 static CALIBRATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub const MAX_JOBS: usize = 16;
 pub const DEFAULT_JOBS: usize = 6;
-/// Choose by measurement among every engine.
+/// Choose among every engine: the path that keeps up and asks the least of the
+/// processor.
 pub const AUTO: &str = "auto";
 /// Use the processor for decode and encode.
 pub const SOFTWARE: &str = "software";
@@ -614,6 +643,43 @@ fn allowed(preference: &str, decoder: &str, encoder: &str) -> bool {
         || [decoder, encoder]
             .into_iter()
             .all(|id| matches!(id, "cpu" | "none") || id == preference)
+}
+
+/// The media time of a sample that is converted.
+pub const SAMPLE_SECONDS: u64 = 2;
+/// A path keeps up while its samples take at most this long, the work it shares
+/// a device with counted in. That leaves a quarter to spare.
+const KEEPS_UP_MS: u64 = SAMPLE_SECONDS * 1000 * 3 / 4;
+
+/// Fewer steps on the processor come first, then the engines in this order,
+/// then one card for the whole path.
+fn effort(steps: u8, decoder: &str, encoder: &str) -> (u8, u8, bool) {
+    let card = if matches!(encoder, "cpu" | "none") {
+        decoder
+    } else {
+        encoder
+    };
+    let engine = match card.split(':').next() {
+        Some("cuda") => 0,
+        Some("qsv") => 1,
+        Some("vaapi") => 2,
+        Some("cpu") => 4,
+        _ => 3,
+    };
+    let apart = decoder != encoder && !matches!(encoder, "cpu" | "none") && decoder != "cpu";
+    (steps, engine, apart)
+}
+
+/// The steps that a command leaves to the processor. Only frames that never
+/// come back to memory are filtered on the card.
+fn processor_steps(route: &Route, encode: bool, command: &Command) -> u8 {
+    let filtered = command
+        .as_std()
+        .get_args()
+        .any(|arg| arg == "-hwaccel_output_format");
+    u8::from(route.decode.is_none())
+        + u8::from(!filtered)
+        + u8::from(encode && route.encode.is_none())
 }
 
 fn hardware(sample: &Measurement) -> bool {
@@ -915,7 +981,24 @@ impl State {
     ) -> Option<(Measurement, Reservation)> {
         self.failures
             .retain(|(_, d, e), when| when.elapsed() < cooldown(d, e));
-        let best = samples
+        let best = self.best(key, samples, host, true)?.0.clone();
+        let keys = workload_resources(key, &best);
+        for id in &keys {
+            *self.loads.entry(id.clone()).or_default() += 1;
+        }
+        Some((best, Reservation(keys, None)))
+    }
+
+    /// The path to use, and whether it keeps up. Speed decides between equals,
+    /// and alone when nothing keeps up.
+    fn best<'a>(
+        &self,
+        key: &str,
+        samples: &'a [Measurement],
+        host: Option<&host::Snapshot>,
+        busy: bool,
+    ) -> Option<(&'a Measurement, bool)> {
+        samples
             .iter()
             .filter(|m| {
                 m.usable
@@ -926,40 +1009,59 @@ impl State {
                         m.encoder.clone(),
                     ))
             })
-            .min_by(|a, b| {
-                let score = |m: &Measurement| {
-                    let load = workload_resources(key, m)
-                        .iter()
-                        .map(|k| {
-                            let local = self.loads.get(k).copied().unwrap_or_default();
-                            local.max(
-                                host.and_then(|h| h.loads.get(k))
-                                    .copied()
-                                    .unwrap_or_default(),
-                            )
-                        })
-                        .max()
-                        .unwrap_or_default();
-                    m.elapsed_ms.max(1).saturating_mul(1 + u64::from(load))
-                };
-                score(a)
-                    .cmp(&score(b))
+            .map(|m| {
+                let load = workload_resources(key, m)
+                    .iter()
+                    .map(|k| {
+                        let local = self.loads.get(k).copied().unwrap_or_default();
+                        local.max(
+                            host.and_then(|h| h.loads.get(k))
+                                .copied()
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .max()
+                    .filter(|_| busy)
+                    .unwrap_or_default();
+                let time = m.elapsed_ms.max(1).saturating_mul(1 + u64::from(load));
+                let keeps_up = time <= KEEPS_UP_MS;
+                let effort = keeps_up.then(|| effort(m.processor_steps, &m.decoder, &m.encoder));
+                (m, (!keeps_up, effort, time), keeps_up)
+            })
+            .min_by(|(a, first, _), (b, second, _)| {
+                first
+                    .cmp(second)
                     .then_with(|| a.decoder.cmp(&b.decoder))
                     .then_with(|| a.encoder.cmp(&b.encoder))
-            })?
-            .clone();
-        let keys = workload_resources(key, &best);
-        for id in &keys {
-            *self.loads.entry(id.clone()).or_default() += 1;
+            })
+            .map(|(m, _, keeps_up)| (m, keeps_up))
+    }
+
+    /// Mark the path that an idle server uses for this workload.
+    fn mark(&self, key: &str, mut samples: Vec<Measurement>, preference: &str) -> Vec<Measurement> {
+        let mut allowed = samples.clone();
+        prefer(preference, &mut allowed);
+        if let Some((best, keeps_up)) = self.best(key, &allowed, None, false) {
+            let choice = match best.processor_steps {
+                _ if !hardware(best) => Choice::Processor,
+                _ if !keeps_up => Choice::Fastest,
+                0 => Choice::OnCard,
+                _ => Choice::LeastProcessor,
+            };
+            for sample in &mut samples {
+                if sample.decoder == best.decoder && sample.encoder == best.encoder {
+                    sample.chosen = Some(choice);
+                }
+            }
         }
-        Some((best, Reservation(keys, None)))
+        samples
     }
 }
 
 #[derive(Serialize, JsonSchema)]
 pub struct Diagnostics {
     pub devices: Vec<Device>,
-    /// Measured paths in probe order. Lower elapsed_ms is faster among usable paths.
+    /// Measured paths, the least work for the processor first. `chosen` marks the one in use.
     pub benchmarks: BTreeMap<String, Vec<Measurement>>,
     /// Active reservations by physical device. QSV, AMF and VAAPI share render:<index>.
     pub active: HashMap<String, u32>,
@@ -972,13 +1074,14 @@ pub async fn diagnostics() -> Diagnostics {
         .await
         .ok()
         .flatten();
+    let preference = preference();
     let state = STATE.lock().unwrap();
     Diagnostics {
         devices,
         benchmarks: state
             .samples
             .iter()
-            .map(|(k, (_, v, _))| (k.clone(), v.clone()))
+            .map(|(k, (_, v, _))| (k.clone(), state.mark(k, v.clone(), &preference)))
             .collect(),
         active: shared
             .as_ref()
@@ -1073,6 +1176,8 @@ fn unmeasured_cpu(encode: bool) -> Measurement {
         encoder: if encode { "cpu" } else { "none" }.into(),
         elapsed_ms: 0,
         usable: false,
+        processor_steps: 2 + u8::from(encode),
+        chosen: None,
         route: Some(Route::cpu()),
     }
 }
@@ -1185,9 +1290,11 @@ async fn measure(
     }
     let preference = preference();
     routes.retain(|route| allowed(&preference, route.decoder(), route.encoder()));
-    if routes.len() > 1 {
-        routes.swap(0, 1);
-    }
+    // The likely choice first: a slow probe leaves the others for later.
+    let steps = |route: &Route| processor_steps(route, encode, &build(route, true));
+    routes
+        .make_contiguous()
+        .sort_by_cached_key(|route| effort(steps(route), route.decoder(), route.encoder()));
     let mut probes = 0;
     while let Some(route) = routes.pop_front() {
         if samples
@@ -1210,6 +1317,8 @@ async fn measure(
             },
             elapsed_ms: 0,
             usable: false,
+            processor_steps: steps(&route),
+            chosen: None,
             route: Some(route.clone()),
         };
         let probe = sample.clone();
@@ -1397,12 +1506,13 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
     let mut samples = measure(key, encode, hardware_decode, &build).await;
     let preference = preference();
     samples.retain(|m| allowed(&preference, &m.decoder, &m.encoder));
-    if samples.is_empty() {
-        samples.push(unmeasured_cpu(encode));
-    }
     // A real short segment can succeed even when a longer CPU benchmark
     // times out. Retain the CPU as a last resort in that case.
-    let cpu = |m: &Measurement| m.decoder == "cpu" && matches!(m.encoder.as_str(), "cpu" | "none");
+    let cpu = |m: &Measurement| !hardware(m);
+    // It is measured last, so it can be missing here.
+    if !samples.iter().any(cpu) {
+        samples.push(unmeasured_cpu(encode));
+    }
     if let Some(fallback) = samples.iter_mut().find(|m| cpu(m) && !m.usable) {
         fallback.usable = true;
         fallback.elapsed_ms = u64::MAX;
@@ -1457,6 +1567,8 @@ mod tests {
             encoder: id.into(),
             elapsed_ms: ms,
             usable: true,
+            processor_steps: if id == "cpu" { 3 } else { 0 },
+            chosen: None,
             route: None,
         }
     }
@@ -1473,7 +1585,7 @@ mod tests {
             prefer(preference, samples);
             State::default().choose("hevc", samples).unwrap().0.encoder
         };
-        assert_eq!(choose(AUTO, &mut samples()), "cpu");
+        assert_eq!(choose(AUTO, &mut samples()), "cuda:0");
         assert_eq!(choose(SOFTWARE, &mut samples()), "cpu");
         let mut preferred = samples();
         assert_eq!(choose("cuda:0", &mut preferred), "cuda:0");
@@ -1500,35 +1612,77 @@ mod tests {
     }
 
     #[test]
-    fn three_cards_change_order_with_workload_and_contention() {
+    fn three_cards_share_the_work_while_they_keep_up() {
         let mut state = State::default();
         let routes = [
-            candidate("cuda:1", 35),
-            candidate("vaapi:129", 51),
-            candidate("cuda:0", 60),
-            candidate("cpu", 90),
+            candidate("cuda:1", 600),
+            candidate("vaapi:129", 400),
+            candidate("cuda:0", 1_100),
+            candidate("cpu", 300),
         ];
         let (first, _busy) = state.choose("hevc", &routes).unwrap();
         assert_eq!(first.encoder, "cuda:1");
-        assert_eq!(
-            state.choose("hevc", &routes).unwrap().0.encoder,
-            "vaapi:129"
-        );
+        let (second, _busy) = state.choose("hevc", &routes).unwrap();
+        assert_eq!(second.encoder, "cuda:0");
+        let (third, _busy) = state.choose("hevc", &routes).unwrap();
+        assert_eq!(third.encoder, "cuda:1");
+        // One more would leave no room on either of them.
+        let (fourth, _busy) = state.choose("hevc", &routes).unwrap();
+        assert_eq!(fourth.encoder, "vaapi:129");
         state.failures.insert(
             ("hevc".into(), "vaapi:129".into(), "vaapi:129".into()),
             Instant::now(),
         );
-        assert_eq!(state.choose("hevc", &routes).unwrap().0.encoder, "cuda:0");
+        assert_eq!(state.choose("hevc", &routes).unwrap().0.encoder, "cpu");
+    }
+
+    #[test]
+    fn the_least_work_for_the_processor_wins_over_speed() {
+        let path = |decoder: &str, encoder: &str, steps: u8, ms: u64| Measurement {
+            decoder: decoder.into(),
+            encoder: encoder.into(),
+            processor_steps: steps,
+            ..candidate("", ms)
+        };
+        let choice = |paths: &[Measurement]| {
+            let marked = State::default().mark("hevc", paths.to_vec(), AUTO);
+            let mut used = marked.into_iter().filter(|m| m.chosen.is_some());
+            let first = used.next().unwrap();
+            assert!(used.next().is_none());
+            (first.decoder, first.encoder, first.chosen.unwrap())
+        };
+        let is = |decoder: &str, encoder: &str, why| (decoder.to_owned(), encoder.to_owned(), why);
+        let cpu = path("cpu", "cpu", 3, 100);
+        let vaapi = path("vaapi:128", "vaapi:128", 0, 400);
+        // The engines take turns only when they leave the same work.
+        let qsv = |steps| path("qsv:128", "qsv:128", steps, 500);
         assert_eq!(
-            state
-                .choose(
-                    "av1",
-                    &[candidate("cuda:0", 100), candidate("vaapi:129", 14)]
-                )
-                .unwrap()
-                .0
-                .encoder,
-            "vaapi:129"
+            choice(&[cpu.clone(), vaapi.clone(), qsv(0)]),
+            is("qsv:128", "qsv:128", Choice::OnCard)
+        );
+        assert_eq!(
+            choice(&[cpu.clone(), qsv(1), vaapi.clone()]),
+            is("vaapi:128", "vaapi:128", Choice::OnCard)
+        );
+        let mixed = path("cpu", "vaapi:128", 2, 300);
+        let better = path("cuda:0", "vaapi:128", 1, 700);
+        assert_eq!(
+            choice(&[cpu.clone(), mixed.clone(), better]),
+            is("cuda:0", "vaapi:128", Choice::LeastProcessor)
+        );
+        // Too slow for playback: the next one that keeps up, or the fastest.
+        let slow = path("vaapi:128", "vaapi:128", 0, 1_900);
+        assert_eq!(
+            choice(&[slow.clone(), cpu, mixed]),
+            is("cpu", "vaapi:128", Choice::LeastProcessor)
+        );
+        assert_eq!(
+            choice(&[slow, path("cpu", "cpu", 3, 9_000)]),
+            is("vaapi:128", "vaapi:128", Choice::Fastest)
+        );
+        assert_eq!(
+            choice(&[path("cpu", "cpu", 3, 9_000)]),
+            is("cpu", "cpu", Choice::Processor)
         );
     }
 
@@ -1560,7 +1714,7 @@ mod tests {
             .unwrap();
         assert_eq!(route.native_scale(), None);
         let mut cmd = Command::new("ffmpeg");
-        route.input(&mut cmd);
+        route.input(&mut cmd, false);
         route.video(&mut cmd, &mut Vec::new(), false);
         let args: Vec<_> = cmd
             .as_std()
@@ -1577,7 +1731,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn failing_device_retries_and_cools_down() {
-        let key = "synthetic-failure";
+        // The cache of the user remembers failures for minutes, also after a test.
+        let key = &format!("synthetic-failure/{}", uuid::Uuid::now_v7());
         let routes = [
             Some(device("mock:0", Engine::Nvidia, 0)),
             Some(device("mock:1", Engine::Nvidia, 1)),
@@ -1596,6 +1751,8 @@ mod tests {
                     encoder: route.encoder().into(),
                     elapsed_ms: i as u64 + 1,
                     usable: true,
+                    processor_steps: if i == 2 { 3 } else { 0 },
+                    chosen: None,
                     route: Some(route),
                 }
             })
@@ -1604,7 +1761,7 @@ mod tests {
             .lock()
             .unwrap()
             .samples
-            .insert(key.into(), (Instant::now(), samples, true));
+            .insert(key.clone(), (Instant::now(), samples, true));
         let calls = std::sync::Mutex::new(Vec::new());
         for _ in 0..2 {
             let (body, selected) = run(

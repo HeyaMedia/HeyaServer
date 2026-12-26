@@ -9,8 +9,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - Songs and audiobook chapters that a browser cannot read, such as ALAC or WMA, arrive as an AAC copy.
 
+### Changed
+
+- Video conversions use the path that asks the least of the processor, not the fastest one. Between equals CUDA comes first, then Quick Sync, then VA-API. A path must still keep up with playback.
+- Quick Sync under Linux converts HDR and places picture subtitles without the processor.
+
 ### Fixed
 
+- The list of playing streams leaves out songs that a client only loaded ahead, and the number of streams counts what plays.
 - HDR video converted on an Intel or AMD graphics card was much too dark.
 - Video with burned-in picture subtitles stalled, above all in HDR. Intel and AMD graphics cards under Linux now do all of it.
 - Dolby Vision video with an HDR10 layer is converted on the graphics card too, when it has an OpenCL driver.
