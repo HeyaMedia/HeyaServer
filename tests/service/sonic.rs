@@ -348,6 +348,18 @@ async fn queue_capacity(check: &Check<'_>, first: &Path) {
         .unwrap(),
         67
     );
+    // A page may hold only songs that nobody asked to try again.
+    sqlx::query(
+        "UPDATE river_job SET state='cancelled',finalized_at=now()
+         WHERE queue='sonic' AND args#>>'{target,scope}'='file' AND state='available'",
+    )
+    .execute(check.db)
+    .await
+    .unwrap();
+    // The retry from the beginning still waits. It covers the three songs
+    // whose jobs are older than it, and a new one covers the rest.
+    assert_eq!(check.queue(json!({})).await, 3);
+    assert_eq!(check.queue(json!({"retry":true})).await, 61);
 
     // No model exists in this server's data directory. An existing vector
     // must not suppress the legacy measured-label path.

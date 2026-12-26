@@ -167,9 +167,11 @@ async fn enroll(
                 target: Target::Dispatch { retry },
             })
             .opts(
+                // Ahead of the songs, or it would find the next ones only
+                // after the last one has ended.
                 InsertOpts::default()
                     .with_queue("sonic")
-                    .with_priority(2)
+                    .with_priority(1)
                     .with_max_attempts(3),
             )
             .tx(&mut *tx)
@@ -201,13 +203,23 @@ async fn fill(
         return Ok((0, true));
     }
     let room = WINDOW - busy;
-    // Probe the latest job only for eligible files. River's args GIN index
-    // resolves the file ID without sorting the entire job history.
+    // Take a page of songs first and read only their jobs. In one step, the
+    // planner may read the jobs of every open song before it sorts them.
+    const PAGE: i64 = WINDOW + 1;
     const CANDIDATES: &str = concat!(
-        "WITH eligible AS NOT MATERIALIZED (", eligible_files!("$5"), ")
-         SELECT f.file_id,f.content_stamp FROM eligible f
-         LEFT JOIN sonic_analysis p ON p.file_id=f.file_id AND p.model_version=$2 AND p.file_id >= $5
-             AND p.clap_version = $6 AND p.clap_embedding IS NOT NULL
+        "WITH eligible AS NOT MATERIALIZED (", eligible_files!("$5"), "),
+         page AS MATERIALIZED (
+             SELECT f.file_id,f.content_stamp,p.file_id IS NULL AS unanalyzed FROM eligible f
+             LEFT JOIN sonic_analysis p ON p.file_id=f.file_id AND p.model_version=$2 AND p.file_id >= $5
+                 AND p.clap_version = $6 AND p.clap_embedding IS NOT NULL
+             WHERE f.library_id=$1
+               AND (p.file_id IS NULL OR ($3::bigint IS NOT NULL AND (p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL)))
+             ORDER BY f.file_id LIMIT $4
+         )
+         SELECT f.file_id,f.content_stamp,
+             j.id IS NULL OR (f.unanalyzed AND j.state='completed')
+             OR coalesce(j.id < $3 AND j.state IN ('completed','cancelled','discarded'),false)
+         FROM page f
          LEFT JOIN LATERAL (
              SELECT id,state FROM river_job WHERE queue='sonic' AND kind='sonic_analysis'
                AND args->>'id'=$1::uuid::text AND args->>'version'=$2
@@ -216,32 +228,45 @@ async fn fill(
                AND args#>>'{target,stamp}'=f.content_stamp
              ORDER BY id DESC LIMIT 1
          ) j ON true
-         WHERE f.library_id=$1
-           AND (p.file_id IS NULL OR ($3::bigint IS NOT NULL AND (p.loudness_lufs IS NULL OR p.true_peak_dbtp IS NULL)))
-           AND (j.id IS NULL OR (p.file_id IS NULL AND j.state='completed')
-                OR (j.id < $3 AND j.state IN ('completed','cancelled','discarded')))
-         ORDER BY f.file_id LIMIT $4"
+         ORDER BY f.file_id"
     );
     // Active jobs are only a seek hint. Wrap before declaring the library
     // drained so new files, replacements and older retry candidates are seen.
     let mut lower = last
         .and_then(|key| Uuid::parse_str(&key).ok())
         .unwrap_or_default();
-    let files = loop {
-        let files = sqlx::query_as::<_, (Uuid, String)>(CANDIDATES)
+    let mut from_start = lower.is_nil();
+    let mut files = Vec::new();
+    while files.len() as i64 <= room {
+        let page = sqlx::query_as::<_, (Uuid, String, bool)>(CANDIDATES)
             .bind(id)
             .bind(VERSION)
             .bind(retry_before)
-            .bind(room + 1)
+            .bind(PAGE)
             .bind(lower)
             .bind(CLAP_VERSION)
             .fetch_all(&mut **tx)
             .await?;
-        if lower.is_nil() || files.len() as i64 > room {
-            break files;
+        let next = page
+            .last()
+            .filter(|_| page.len() as i64 == PAGE)
+            .map(|(file_id, ..)| Uuid::from_u128(file_id.as_u128().saturating_add(1)));
+        files.extend(
+            page.into_iter()
+                .filter(|(.., free)| *free)
+                .map(|(file_id, stamp, _)| (file_id, stamp)),
+        );
+        match next {
+            Some(next) => lower = next,
+            None if from_start => break,
+            None if files.len() as i64 > room => break,
+            None => {
+                from_start = true;
+                lower = Uuid::nil();
+                files.clear();
+            }
         }
-        lower = Uuid::nil();
-    };
+    }
     let count = files.len() as i64;
     if room > 0 && count > 0 {
         let client = Client::builder(pool.clone()).build()?;
@@ -303,7 +328,8 @@ async fn dispatch(pool: &PgPool, job: &Job<Analyze>, retry: bool) -> Result<Work
     }
     tx.commit().await?;
     Ok(if more {
-        WorkOutcome::Snooze(Duration::from_secs(10))
+        // Several songs a second must not empty the window before it returns.
+        WorkOutcome::Snooze(Duration::from_secs(2))
     } else {
         WorkOutcome::Complete
     })
