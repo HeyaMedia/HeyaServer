@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::{
     ApiError, PAUSE_BETWEEN, Problem, Session, Slot, activity,
     catalog::{self, Bus, DELTA_LIMIT, Notice},
+    look::{self, Caller, Incoming, Inside, Looks, Tells},
     only_playing,
     playbacks::Playbacks,
     unauthorized, watch,
@@ -37,21 +38,23 @@ const PROTOCOL: &str = "heya.events.v1";
 const CREDENTIAL_PREFIX: &str = "heya.bearer.";
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
-/// The messages that let a client ask less often.
-const TELLS: [&str; 1] = ["playback_ended"];
+/// What lets a client ask less often: messages that it gets, and those that it
+/// can send.
+const TELLS: [&str; 4] = ["playback_ended", "look", "tell", "changed"];
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
     ApiRouter::new()
         .api_route("/v1/events/ws", get_with(open, |op| {
             op.id("liveEvents").tag("Library").security_requirement("session")
-                .summary("Open the read-only authenticated WebSocket event stream")
-                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended, playback_ended or admin-only activity). Refresh authorized resources on connect and resync.")
+                .summary("Open the authenticated WebSocket event stream")
+                .description("Use the session bearer header or offer heya.events.v1 and heya.bearer.<token> as WebSocket subprotocols. JSON messages are tagged by type (resync, catalog, watch, podcasts, queue, profile, players, command, room, room_member, room_items, room_message, room_message_removed, room_invitation, room_invitation_gone, room_ended, playback_ended, state, told, or admin-only activity and changed). A client can send look and tell. Refresh authorized resources on connect and resync.")
                 .response::<101, ()>()
                 .response::<401, Json<Problem>>()
                 .response::<429, Json<Problem>>()
                 .response::<503, Json<Problem>>()
         }))
         .layer(Extension(Bus::default()))
+        .layer(Extension(Inside::default()))
 }
 
 fn browser_credential(headers: &HeaderMap) -> Result<HeaderValue, ApiError> {
@@ -86,6 +89,7 @@ fn browser_credential(headers: &HeaderMap) -> Result<HeaderValue, ApiError> {
 async fn open(
     State(pool): State<PgPool>,
     Extension(bus): Extension<Bus>,
+    Extension(inside): Extension<Inside>,
     mut headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
@@ -99,15 +103,26 @@ async fn open(
         .await
         .map_err(ApiError::unavailable)??;
     let slot = Slot::take(session.user)?;
+    let caller = Caller {
+        account: session.user,
+        api_token: session.api_token,
+        credential: parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .cloned()
+            .ok_or_else(unauthorized)?,
+        pool: pool.clone(),
+        inside,
+    };
     let incoming = bus.subscribe(&pool);
     Ok(ws
         .protocols([PROTOCOL])
-        .max_message_size(1024)
-        .max_frame_size(1024)
+        .max_message_size(look::MAX_MESSAGE)
+        .max_frame_size(look::MAX_MESSAGE)
         .on_upgrade(move |mut socket| async move {
             let _slot = slot;
             let _arrival = rooms::Arrival::new(&pool, session.user);
-            serve(&mut socket, &pool, &session, incoming).await;
+            serve(&mut socket, &pool, &session, caller, incoming).await;
             players::leave(session.user, session.id);
         }))
 }
@@ -147,6 +162,9 @@ enum Event<'a> {
         /// The messages that a client need not ask for, in the first resync.
         #[serde(skip_serializing_if = "<[_]>::is_empty")]
         tells: &'static [&'static str],
+        /// What was missed, when it was not everything.
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        only: &'static [&'static str],
     },
     Catalog {
         changes: Vec<catalog::Change>,
@@ -162,6 +180,10 @@ enum Event<'a> {
     Activity {
         #[serde(flatten)]
         snapshot: &'a activity::Snapshot,
+    },
+    /// An administrator changed something at these addresses.
+    Changed {
+        of: Vec<Arc<str>>,
     },
     /// The account's players changed.
     Players {
@@ -212,6 +234,10 @@ struct StreamState {
     scope: Option<Scope>,
     floor: Option<DateTime<Utc>>,
     catalog_seen: HashMap<(Uuid, Uuid), String>,
+    /// More titles changed than one message names, and the client was not told.
+    titles_lost: bool,
+    /// When the client was last told so.
+    titles_told: Option<Instant>,
     watch_seen: HashMap<Uuid, String>,
     activity: Option<activity::Snapshot>,
     /// The counters and the edit revision that the client was last told.
@@ -227,6 +253,8 @@ impl StreamState {
             scope: None,
             floor: None,
             catalog_seen: HashMap::new(),
+            titles_lost: false,
+            titles_told: None,
             watch_seen: HashMap::new(),
             activity: None,
             profile: None,
@@ -261,6 +289,8 @@ impl StreamState {
 struct Sample {
     scope: Scope,
     resync: Option<&'static str>,
+    /// Only the lists of titles have to be read again.
+    titles: bool,
     catalog: catalog::Changes,
     watch: watch::Changes,
     podcasts: Vec<listen::Arrival>,
@@ -307,20 +337,21 @@ async fn sample(
         Some(_) => None,
     };
     let mut catalog = catalog::Changes::default();
+    let mut lost = false;
     let mut hints = BTreeSet::new();
     for notice in &notices {
         match notice.as_ref() {
             Notice::Catalog {
                 library_id,
                 changes,
-            } if scope.libraries.binary_search(library_id).is_ok() => {
+            } if !lost && scope.libraries.binary_search(library_id).is_ok() => {
                 for change in changes {
                     catalog.merge(*library_id, change.clone());
                 }
-                gap |= catalog.overflow();
+                lost = catalog.overflow();
             }
             Notice::Reset { library_id } if scope.libraries.binary_search(library_id).is_ok() => {
-                gap = true
+                lost = true
             }
             Notice::Watch { account_id, id } if *account_id == session.user => {
                 hints.insert(*id);
@@ -340,12 +371,10 @@ async fn sample(
     {
         // Overlap short transactions whose timestamps precede commit. Bound the version cache.
         let since = floor.max(before.observed_at - chrono::TimeDelta::seconds(4));
-        if catalog
-            .fallback(&mut tx, &scope.libraries, since, &mut previous.catalog_seen)
-            .await?
-        {
-            resync = Some("gap");
-        }
+        lost = lost
+            || catalog
+                .fallback(&mut tx, &scope.libraries, since, &mut previous.catalog_seen)
+                .await?;
         watch = watch::changes(
             &mut tx,
             session.user,
@@ -364,6 +393,22 @@ async fn sample(
         previous.catalog_seen.clear();
         previous.watch_seen.clear();
         catalog = catalog::Changes::default();
+        previous.titles_lost = false;
+        lost = false;
+    }
+    if lost {
+        previous.catalog_seen.clear();
+        catalog = catalog::Changes::default();
+        previous.titles_lost = true;
+    }
+    // A scan changes many titles for minutes. The lists follow now and then.
+    let titles = previous.titles_lost
+        && previous
+            .titles_told
+            .is_none_or(|at| at.elapsed() >= PAUSE_BETWEEN);
+    if titles {
+        previous.titles_lost = false;
+        previous.titles_told = Some(Instant::now());
     }
     // A gap may have hidden others, but these are known.
     let mut measured = Vec::new();
@@ -392,6 +437,7 @@ async fn sample(
     Ok(Some(Sample {
         scope,
         resync,
+        titles,
         catalog,
         watch,
         podcasts,
@@ -405,9 +451,13 @@ async fn serve(
     socket: &mut WebSocket,
     pool: &PgPool,
     session: &Session,
+    caller: Caller,
     mut incoming: broadcast::Receiver<Arc<Notice>>,
 ) {
     let mut state = StreamState::new();
+    let mut looks = Looks::default();
+    let mut tells = Tells::new(caller.clone());
+    let mut written = look::written();
     let mut signals = players::subscribe();
     let mut parties = rooms::subscribe();
     let mut imports = crate::services::runs::events();
@@ -451,7 +501,7 @@ async fn serve(
                         _ => false,
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) =>
-                        send(socket, Event::Resync { reason: "gap", tells: &[] }).await,
+                        send(socket, Event::Resync { reason: "gap", tells: &[], only: &[] }).await,
                     Err(_) => true,
                 };
                 if !sent { break; }
@@ -464,7 +514,23 @@ async fn serve(
                 };
                 if !sent { break; }
             }
+            message = looks.next() => {
+                if !send_message(socket, Message::Text(message.into())).await { break; }
+            }
+            message = tells.next() => {
+                if !send_message(socket, Message::Text(message.into())).await { break; }
+            }
+            path = written.recv(), if state.scope.as_ref().is_some_and(|scope| scope.admin) => {
+                let path = match path {
+                    Ok(path) => path,
+                    // Some were missed, so all of it may have changed.
+                    Err(_) => "/v1/admin".into(),
+                };
+                looks.changed();
+                if !send(socket, Event::Changed { of: vec![path] }).await { break; }
+            }
             _ = ticks.tick() => {
+                players::alive(session.user, session.id);
                 players::expire(session.user);
                 let sample = match timeout(IO_TIMEOUT, sample(pool, session, &mut state, &mut incoming)).await {
                     Ok(Ok(Some(sample))) => sample,
@@ -481,14 +547,21 @@ async fn serve(
                 state.scope = Some(sample.scope);
                 if let Some(reason) = sample.resync {
                     let tells: &[_] = if reason == "connected" { &TELLS } else { &[] };
-                    if !send(socket, Event::Resync { reason, tells }).await { break; }
+                    if !send(socket, Event::Resync { reason, tells, only: &[] }).await { break; }
                 }
+                if sample.titles
+                    && !send(socket, Event::Resync { reason: "gap", tells: &[], only: &["catalog"] }).await
+                { break; }
                 if sample.resync == Some("connected") && !send(socket, players()).await { break; }
                 if profile
                     && let Some((sections, edit_revision)) = &state.profile
                     && !send(socket, Event::Profile { sections, edit_revision }).await
                 { break; }
                 let changes = sample.catalog.into_wire();
+                if !changes.is_empty() || sample.titles || sample.resync.is_some() || state.activity != sample.activity {
+                    looks.changed();
+                }
+                looks.start(&caller);
                 if !changes.is_empty() && !send(socket, Event::Catalog { changes }).await { break; }
                 if (!sample.watch.rows.is_empty() || !sample.watch.up_next.is_empty()) && !send(socket,
                     Event::Watch { changes: sample.watch.rows, up_next: sample.watch.up_next },
@@ -519,6 +592,19 @@ async fn serve(
             message = socket.recv() => match message {
                 Some(Ok(Message::Pong(_))) => last_pong = Instant::now(),
                 Some(Ok(Message::Ping(_))) => {}, // Axum automatically replies.
+                // A newer client may send what this server does not know.
+                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                    Ok(Incoming::Look { at }) => {
+                        let mut open = true;
+                        for refused in looks.replace(at) {
+                            open = open && send_message(socket, Message::Text(refused.into())).await;
+                        }
+                        if !open { break; }
+                        looks.start(&caller);
+                    }
+                    Ok(Incoming::Tell { id, calls }) => tells.add(id, calls),
+                    Err(_) => {}
+                },
                 Some(Ok(Message::Close(_))) => {
                     // Flush the peer's close acknowledgement before dropping the socket.
                     let _ = timeout(IO_TIMEOUT, socket.flush()).await;

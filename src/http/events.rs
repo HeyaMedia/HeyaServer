@@ -2,12 +2,14 @@
 mod activity;
 mod catalog;
 mod live;
+mod look;
 mod playbacks;
 mod watch;
 
 pub(crate) use catalog::notify_measured;
 pub(crate) use catalog::{CatalogEntity, notify_catalog_batch, notify_catalog_reset};
 pub(super) use catalog::{ask, asked, forget, notify_podcast, notify_watch};
+pub(super) use look::note_changes;
 
 use std::{
     collections::{BTreeMap, HashMap},

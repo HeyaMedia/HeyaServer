@@ -181,6 +181,7 @@ pub fn router(pool: PgPool, web: Option<Web>) -> Router {
         .layer(middleware::from_fn(|request: Request, next: Next| {
             limit_changes(Duration::from_secs(55), request, next)
         }))
+        .layer(middleware::from_fn(events::note_changes))
         .layer(middleware::from_fn(access_log))
         .layer(compression::layer())
 }
@@ -240,6 +241,9 @@ async fn statistics(_: admin::Admin, State(pool): State<PgPool>) -> Result<Json<
         .map(Json)
         .map_err(ApiError::unavailable)
 }
+
+/// From here on a request that went well is worth a line in the log.
+const SLOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 async fn access_log(request: Request, next: Next) -> Response {
     let id = Uuid::new_v4().to_string();
@@ -302,8 +306,21 @@ async fn access_log(request: Request, next: Next) -> Response {
     response
         .headers_mut()
         .insert("x-request-id", id.parse().unwrap());
-    tracing::info!(%id, %method, route = path.as_ref().map_or("-", MatchedPath::as_str),
-        status = response.status().as_u16(), duration_ms = start.elapsed().as_millis(), "request");
+    // Clients ask all the time. What went well and fast is of use only to
+    // somebody who looks for a fault.
+    let (status, took) = (response.status(), start.elapsed());
+    let route = path.as_ref().map_or("-", MatchedPath::as_str);
+    macro_rules! line {
+        ($level:ident) => {
+            tracing::$level!(%id, %method, route, status = status.as_u16(),
+                duration_ms = took.as_millis(), "request")
+        };
+    }
+    if status.is_client_error() || status.is_server_error() || took >= SLOW {
+        line!(info);
+    } else {
+        line!(debug);
+    }
     response
 }
 

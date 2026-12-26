@@ -27,7 +27,7 @@ use super::{
     client::{Identity, Session, hidden, protected},
 };
 
-/// Clients report every 15 seconds. A player that misses three is gone.
+/// Clients that play report every 15 seconds. A player that misses three is gone.
 const STALE: Duration = Duration::from_secs(45);
 /// A report this far from the expected position is a seek.
 const DRIFT_MS: u64 = 2_000;
@@ -133,6 +133,18 @@ pub(super) fn queue_changed(account: Uuid) {
 
 fn changed(account: Uuid) {
     let _ = HUB.send.send(Signal::Changed { account });
+}
+
+/// The session's WebSocket is open, so a player that makes no sound is still
+/// there without a report.
+pub(super) fn alive(account: Uuid, session: Uuid) {
+    if let Some(player) = accounts()
+        .get_mut(&account)
+        .and_then(|players| players.get_mut(&session))
+        && !player.playing.sounds()
+    {
+        player.at = Instant::now();
+    }
 }
 
 /// Drop the players that stopped reporting.
@@ -289,7 +301,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .api_route("/v1/players/current", put_with(report, |op| {
             protected(op).id("reportPlayer").tag("Playback")
                 .summary("Report what this session's player does")
-                .description("Send a report when playback changes and every 15 seconds. The server forgets a player after 45 seconds without one, or when the session's WebSocket closes. A player that starts pauses the others.")
+                .description("Send a report when playback changes, and every 15 seconds while it runs or while no WebSocket is open. The server forgets a player after 45 seconds without one, or when the session's WebSocket closes. A silent player stays as long as its WebSocket is open. A player that starts pauses the others.")
                 .response::<204, ()>()
                 .response::<400, Json<Problem>>()
         }))

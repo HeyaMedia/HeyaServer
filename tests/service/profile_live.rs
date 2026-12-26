@@ -1,0 +1,164 @@
+//! What a client asks for and reports over its open WebSocket.
+use chrono::{TimeDelta, Utc};
+use tokio::io::AsyncWriteExt;
+
+use super::ops::{event, socket};
+use super::*;
+
+async fn say(socket: &mut reqwest::Upgraded, message: Value) {
+    let text = message.to_string();
+    let mut frame = vec![0x81];
+    if text.len() < 126 {
+        frame.push(0x80 | text.len() as u8);
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend((text.len() as u16).to_be_bytes());
+    }
+    // A mask of zeros leaves the text as it is.
+    frame.extend([0; 4]);
+    frame.extend(text.as_bytes());
+    socket.write_all(&frame).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_open_socket_takes_reports_and_tells_what_changed() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let root = tempfile::tempdir().unwrap();
+    let ids = catalog(&db, root.path()).await;
+    let song = ids.id("music_track");
+    let file = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO library_files(id,library_path_id,path,size_bytes,modified_at,class,content_stamp,library_id,status,probed_at,duration_ms)
+         SELECT $2,id,'song.mp3',100,now(),'primary','synthetic',library_id,'ok',now(),200000
+         FROM library_paths WHERE library_id=$1",
+    )
+    .bind(ids.id("music"))
+    .bind(file)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO entity_files(entity_id,file_id,part_number,library_id) SELECT id,$2,1,library_id FROM entities WHERE id=$1")
+        .bind(song)
+        .bind(file)
+        .execute(&db)
+        .await
+        .unwrap();
+    let owner = service.create_account(ALICE, true).await;
+    grant(&service, ALICE, "music", true).await;
+    let reader = service.account("reader", "music").await;
+    let server = service.start("serve").await;
+    let alice = Api::login(&service, &server, &owner).await;
+    let reader = Api::login(&service, &server, &reader).await;
+
+    let mut line = socket(&alice).await;
+    let tells = event(&mut line, "resync").await["tells"].take();
+    for name in ["look", "tell", "changed"] {
+        assert!(rows(&tells).contains(&json!(name)), "{tells}");
+    }
+
+    // One message carries the player and the play. It changes the same as PUT.
+    let play = Uuid::now_v7();
+    let started = Utc::now() - TimeDelta::seconds(180);
+    let listen = |seconds: i64| {
+        json!({"path":"/v1/listens","body":{"listens":[{
+            "id":play,"item_id":song,"file_id":file,"started_at":started,
+            "observed_at":started+TimeDelta::seconds(seconds),
+            "position_ms":seconds*1000,"listened_ms":seconds*1000,
+        }]}})
+    };
+    let playing = json!({"path":"/v1/players/current","body":{
+        "item":song,"position_ms":150_000,"duration_ms":200_000,"volume":0.5,
+    }});
+    say(
+        &mut line,
+        json!({"type":"tell","id":1,"calls":[playing,listen(150)]}),
+    )
+    .await;
+    let told = event(&mut line, "told").await;
+    assert_eq!(told["id"], 1);
+    assert_eq!(told["answers"][0], json!({"status":204}));
+    assert_eq!(
+        told["answers"][1],
+        json!({"status":200,"value":{"results":[{"id":play,"accepted":true}]}})
+    );
+    let players = alice.get("/v1/players").await;
+    assert_eq!(players["players"][0]["item"], json!(song));
+
+    // The same again and an older report that comes late change nothing.
+    let kept = "SELECT played_ms,last_position_ms,completed FROM play_events";
+    let before: Vec<(i64, i64, bool)> = sqlx::query_as(kept).fetch_all(&db).await.unwrap();
+    assert_eq!(before, [(150_000, 150_000, true)]);
+    say(
+        &mut line,
+        json!({"type":"tell","id":2,"calls":[
+            listen(150),listen(40),{"path":"/v1/admin/users","body":{}},
+        ]}),
+    )
+    .await;
+    let told = event(&mut line, "told").await;
+    let status = |at: usize| told["answers"][at]["status"].as_u64().unwrap();
+    assert_eq!([status(0), status(1), status(2)], [200, 200, 404]);
+    let after: Vec<(i64, i64, bool)> = sqlx::query_as(kept).fetch_all(&db).await.unwrap();
+    assert_eq!(after, before);
+
+    // A page is told at once, and only of what may be looked at.
+    say(&mut line, json!({"type":"unknown to this server"})).await;
+    say(
+        &mut line,
+        json!({"type":"look","at":["/v1/admin/users","/v1/admin/queues"]}),
+    )
+    .await;
+    assert_eq!(
+        event(&mut line, "state").await,
+        json!({"type":"state","of":"/v1/admin/users","status":404})
+    );
+    let queues = event(&mut line, "state").await;
+    assert_eq!(queues["of"], "/v1/admin/queues");
+    assert_eq!(queues["status"], 200);
+    assert!(!queues["value"].is_null());
+
+    // A scan changes more titles than the messages can name. Only the lists
+    // are read again then.
+    sqlx::query(
+        "INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title)
+         SELECT $1,'many '||n,'artist','many '||n,'many '||n,'many '||n FROM generate_series(1,100) n",
+    )
+    .bind(ids.id("music"))
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        event(&mut line, "resync").await,
+        json!({"type":"resync","reason":"gap","only":["catalog"]})
+    );
+
+    // What an administrator changes reaches the others, but no reader.
+    let mut others = socket(&reader).await;
+    event(&mut others, "resync").await;
+    say(
+        &mut others,
+        json!({"type":"look","at":["/v1/admin/queues"]}),
+    )
+    .await;
+    assert_eq!(
+        event(&mut others, "state").await,
+        json!({"type":"state","of":"/v1/admin/queues","status":403})
+    );
+    alice
+        .request(
+            Method::PUT,
+            "/v1/admin/log-level",
+            Some(&json!({"level":"debug"})),
+            200,
+        )
+        .await;
+    assert_eq!(
+        event(&mut line, "changed").await["of"],
+        json!(["/v1/admin/log-level"])
+    );
+    server.stop().await;
+}

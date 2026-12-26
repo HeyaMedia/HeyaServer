@@ -10,6 +10,8 @@ use super::support::{Api, Postgres, Service};
 
 #[path = "profile_edges.rs"]
 mod edges;
+#[path = "profile_live.rs"]
+mod live;
 #[path = "profile_ops.rs"]
 pub(super) mod ops;
 #[path = "profile_shuffle.rs"]

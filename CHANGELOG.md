@@ -14,6 +14,9 @@ A release moves them under its version, and its GitHub release shows that sectio
 - A share with a proven local path is no longer asked over the network where the disk shows the same numbers as the share. The local path then also tells what is new, changed or gone.
 - The list of shows opens faster by last watched, and when only watched or unwatched shows are asked for.
 - "Next up" in Jellyfin apps leaves out begun episodes, because the apps show them under "Continue watching" already.
+- A client can use its open WebSocket in place of many requests. It names the administration pages that it shows and gets a new answer only when something changed. It can report the player, the progress and the plays in one message. Administrators' clients hear at once what another administrator changed.
+- A player that is idle or paused stays in the list of players while its client is connected, without a report every 15 seconds.
+- The server log no longer has a line for each request that went well. It keeps those that were refused, failed or took a second or longer. The level `debug` shows all of them.
 
 ### Fixed
 

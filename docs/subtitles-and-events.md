@@ -73,13 +73,13 @@ The `cleanup` task removes files that remain.
 
 ### WebSocket events
 
-`GET /v1/events/ws` opens a read-only WebSocket. A browser offers `heya.events.v1` and `heya.bearer.<session-token>` as subprotocols. The server selects only `heya.events.v1`. Native clients can also send the session in the `Authorization` bearer header.
+`GET /v1/events/ws` opens a WebSocket. A browser offers `heya.events.v1` and `heya.bearer.<session-token>` as subprotocols. The server selects only `heya.events.v1`. Native clients can also send the session in the `Authorization` bearer header.
 
 Each text frame contains one JSON object. Use its `type` field to select the message.
 
 | `type` | Fields | Client action |
 | --- | --- | --- |
-| `resync` | `reason` is `connected`, `gap`, or `scope_changed`. With `connected`, `tells` lists the messages that let a client ask less often, such as `playback_ended`. | Refresh authorized resources. On `scope_changed`, clear activity and refresh the current session and grants. |
+| `resync` | `reason` is `connected`, `gap`, or `scope_changed`. With `connected`, `tells` lists what lets a client ask less often: `playback_ended`, `changed`, and the messages `look` and `tell` that it can send. With `gap`, `only` can hold `catalog`: more titles changed than the messages can name, as in a scan. It comes at most every 10 seconds. | Refresh authorized resources. With `only`, refresh just the lists of titles. On `scope_changed`, clear activity and refresh the current session and grants. |
 | `catalog` | `changes` is an array of catalog entries. | Refresh affected sections and both parents of a moved item. |
 | `watch` | `changes` contains the account's progress. `up_next` contains the affected series decisions. | Refresh the account's watch state and apply the series decisions. |
 | `activity` | `active` and `recent` are replacement arrays. Only administrators receive these messages. | Replace both activity lists. |
@@ -88,6 +88,9 @@ Each text frame contains one JSON object. Use its `type` field to select the mes
 | `players` | `players` lists the account's players: `id`, `name`, `this`, `item`, `position_ms`, `duration_ms`, `paused` and `volume`. | Replace the list. Advance the position of a playing entry locally. |
 | `playback_ended` | `playback_id`, and `reason`: `stopped` by an administrator, `expired`, or `revoked` because the sign-in or the right to play ended. Sent to the sign-in that plays, within about five seconds. Not sent when the client itself ends or replaces a playback. | Stop this playback. |
 | `command` | `command` names the action, with its value. | Apply it to this session's player. |
+| `changed` | `of` lists the addresses under `/v1/admin` that an administrator changed. Only administrators receive these messages. | Read an open page again when its address starts with one of these, or one of these starts with its address. |
+| `state` | `of`, `status` and `value`: the answer for an address that the client [looks at](#messages-from-the-client). | Replace what the page shows. |
+| `told` | `id` of the client's message, and `answers` with `status` and `value` for each call. | Treat each one as the answer to its request. |
 
 A catalog entry includes `op`, `id`, `library_id`, `parent_id`, `previous_parent_id`, `kind`, and `sections`. The operation is `add`, `update`, or `remove`. The parent fields are UUIDs or `null`. Kinds are `movie`, `series`, `season`, `episode`, `artist`, `album`, `track`, `book`, and `audiobook`. Sections are `home`, `movies`, `tv`, `anime`, `music`, `books`, and `audiobooks`.
 
@@ -103,10 +106,28 @@ The `counts` object reports `added`, `changed`, `missing`, `failed`, `processed`
 
 Every connection starts with `resync` and reason `connected`. Administrators then receive an activity snapshot. The server sends another snapshot when either activity list changes. It checks the session, grants, and administrator role before each sample. Reconnect and refresh to recover after disconnect. The stream has no replay cursor.
 
+#### Messages from the client
+
+A client sends these when `tells` in the first `resync` names them. The server ignores a message that it does not know. A message has at most 80 KiB.
+
+`{"type":"look","at":["/v1/admin/work","/v1/admin/jobs?limit=20"]}` names what the client shows now. It replaces the last list. Send an empty list when nothing is visible.
+The server answers each new address at once with a `state` message, and later when the answer differs. The value is the same as with `GET`.
+At most 16 addresses count. A status of 401, 403 or 404 ends that address.
+
+| Address under `/v1/admin` | Read again |
+| --- | --- |
+| `work`, `queues`, `jobs`, `libraries` | After a change, at most every 5 seconds. Without a known change every 30 seconds. |
+| `traffic`, `load`, `resources`, `conversions`, `playback`, `logs` | Every 5 seconds |
+| `previews`, `markers`, `library-cards`, `sonic`, `music-analysis` | After a change, at most every 30 seconds. Without a known change every 2 minutes. |
+
+`{"type":"tell","id":7,"calls":[{"path":"/v1/players/current","body":{}}]}` reports up to eight things in one message. The server applies them in this order, as with `PUT`.
+The paths are `/v1/players/current`, `/v1/listens` and `/v1/items/{id}/progress`, which can carry a query. Another path gets status 404.
+The `told` message has the same `id`. Send the calls over HTTP when it does not come within five seconds or the socket closes. The same report twice changes nothing.
+
 ### Players and remote control
 
-Each client that can play sends `PUT /v1/players/current` when its playback changes and every 15 seconds. An idle player leaves `item` out.
-The server keeps players in memory and drops one after 45 seconds without a report or when its WebSocket closes. `GET /v1/players` returns the current list.
+Each client that can play sends `PUT /v1/players/current` when its playback changes and every 15 seconds while it plays. An idle player leaves `item` out.
+The server keeps players in memory and drops one after 45 seconds without a report or when its WebSocket closes. A player that makes no sound stays without reports while its WebSocket is open. `GET /v1/players` returns the current list.
 A player that starts to play pauses the others. Send a command to another player of the same account with `POST /v1/players/{id}/commands`.
 
 | `command` | Value |
