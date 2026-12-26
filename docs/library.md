@@ -431,12 +431,13 @@ Add `--write` to write the files of one title. The server needs write access to 
 | `nothing` | The file is complete. |
 | `leave` | The file stays as it is. `reason` says why. |
 
-An NFO file holds the details, the IDs, the first 50 of the cast, the directors and the writers.
+An NFO file holds the details, the IDs, the first 30 of the cast, the directors and the writers.
 A comment at its end names the fields that were edited in Heya and says whether a person confirmed the match.
 Heya writes a picture only where none of that kind exists, and replaces only its own.
 It uses originals that it has stored and downloads nothing for this command.
 Seek-bar pictures go beside a video in the form of Jellyfin, once Heya has made them.
 
+`adds` holds the lines of an NFO file that are not there yet.
 `left_out` lists titles without a file, such as a season without its own folder.
 Before the first change to a file of another program, Heya keeps a copy in `replaced` in its data directory.
 

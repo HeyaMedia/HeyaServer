@@ -14,7 +14,7 @@ use super::sidecar;
 /// The hash is that of everything before the comment.
 const COMMENT: &str = "<!-- heya:1 ";
 /// The first of the cast. A series can credit thousands.
-const CAST: usize = 50;
+const CAST: usize = 30;
 
 /// One element of an NFO.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +140,10 @@ fn topic(name: &str, id: Option<&str>) -> String {
         other => sidecar::id_key(other).map_or(name, str::to_owned),
     }
 }
+
+/// Programs count the seasons of a show differently, and some give an episode
+/// the AniDB number of its show. These may differ when an ID agrees.
+const LOOSE: [&str; 4] = ["anidb", "season", "seasonnumber", "episode"];
 
 /// Topics that say which title a file is about. The release of an album is not
 /// one of them, because one album has several.
@@ -283,6 +287,7 @@ impl Nfo {
                 })
             });
         let mut missing = Vec::new();
+        let (mut agrees, mut differs) = (false, None);
         for field in &self.fields {
             let topic = topic(field.name, field.id);
             let theirs: Vec<_> = filled
@@ -297,13 +302,20 @@ impl Nfo {
                     _ => value.eq_ignore_ascii_case(ours),
                 }
             };
-            ensure!(
-                theirs.is_empty() || !IDENTITY.contains(&&topic[..]) || theirs.iter().any(same),
-                "the NFO names another title: {topic}"
-            );
+            if !theirs.is_empty() && IDENTITY.contains(&&topic[..]) {
+                let (same, loose) = (theirs.iter().any(same), LOOSE.contains(&&topic[..]));
+                ensure!(same || loose, "the NFO names another title: {topic}");
+                agrees |= same && !loose;
+                if !same {
+                    differs = Some(topic.clone());
+                }
+            }
             if !filled.iter().any(|node| about(*node) == topic) {
                 missing.push((topic, field));
             }
+        }
+        if let Some(topic) = differs {
+            ensure!(agrees, "the NFO names another title: {topic}");
         }
         let mut changes = Vec::new();
         let mut lines = String::new();
@@ -684,6 +696,28 @@ mod tests {
         // A file about another film is left alone.
         let other = theirs.replace("<tmdbid>42<", "<tmdbid>43<");
         assert!(nfo.complete(&other).is_err());
+    }
+
+    #[test]
+    fn an_episode_may_be_counted_differently_when_an_id_agrees() {
+        let mut episode = row("episode");
+        (episode.season, episode.episode) = (Some(2), Some(1));
+        let nfo = episode
+            .nfo(&details(&[
+                ("anidb", "900"),
+                ("tagline", "Loud"),
+                ("tvdb", "42"),
+            ]))
+            .unwrap();
+        let theirs = "<episodedetails>\n  <season>1</season>\n  <episode>12</episode>\n  <tvdbid>42</tvdbid>\n  <anidbid>7</anidbid>\n</episodedetails>\n";
+        let text = nfo.complete(theirs).unwrap().unwrap();
+        assert!(text.contains("<season>1</season>") && text.contains("<tagline>"));
+        // Without the ID, or with another one, it is another episode.
+        assert!(
+            nfo.complete(&theirs.replace("  <tvdbid>42</tvdbid>\n", ""))
+                .is_err()
+        );
+        assert!(nfo.complete(&theirs.replace(">42<", ">43<")).is_err());
     }
 
     #[test]

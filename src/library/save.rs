@@ -1,7 +1,7 @@
 //! Writes what Heya knows about a title beside its media, one title at a time.
 //! The plan is made first, and a dry run ends there.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -52,6 +52,9 @@ struct Step {
     bytes: usize,
     /// Set once the file is written.
     written: bool,
+    /// The lines of an NFO that are not there yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    adds: Vec<String>,
     /// The address that a picture came from.
     #[serde(skip)]
     source: Option<String>,
@@ -500,6 +503,7 @@ async fn pictures(pool: &PgPool, side: &Side, path_id: Uuid, target: &Target) ->
             reason: None,
             bytes: 0,
             written: false,
+            adds: Vec::new(),
             source: Some(shown.source),
             home,
             data: Vec::new(),
@@ -576,6 +580,7 @@ async fn sheet_step(
         reason: None,
         bytes: 0,
         written: false,
+        adds: Vec::new(),
         source: None,
         home: parent(&file.path).to_owned(),
         data: Vec::new(),
@@ -608,6 +613,22 @@ async fn compare(pool: &PgPool, side: &Side, step: &mut Step, data: Vec<u8>) -> 
     Ok(())
 }
 
+/// The lines of a text that the older one does not have, however far in they
+/// stand.
+fn lines(before: &[u8], after: &[u8]) -> Vec<String> {
+    let (before, after) = (
+        String::from_utf8_lossy(before),
+        String::from_utf8_lossy(after),
+    );
+    let known: HashSet<&str> = before.lines().map(str::trim).collect();
+    after
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !known.contains(line))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Write the file if asked to, and let its content go: a series has gigabytes.
 async fn finish(pool: &PgPool, side: &Side, mut step: Step, write: bool) -> Step {
     if write && !step.data.is_empty() {
@@ -615,6 +636,10 @@ async fn finish(pool: &PgPool, side: &Side, mut step: Step, write: bool) -> Step
             Ok(()) => step.written = true,
             Err(error) => step.reason = Some(format!("{error:#}")),
         }
+    }
+    if step.kind == "nfo" {
+        let before = step.before.as_deref().unwrap_or_default();
+        step.adds = lines(before, &step.data);
     }
     step.bytes = step.data.len();
     (step.data, step.before) = (Vec::new(), None);
@@ -813,6 +838,7 @@ async fn plan(
                 reason: None,
                 bytes: 0,
                 written: false,
+                adds: Vec::new(),
                 home: target.home,
                 data: Vec::new(),
                 before: None,
