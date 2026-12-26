@@ -493,6 +493,16 @@ impl Client {
         )
         .await
     }
+    /// The artists named `name` that share a credit with this artist.
+    pub async fn guests(&self, artist: Uuid, name: &str) -> Result<ArtistGuests> {
+        get(
+            self,
+            self.http
+                .get(self.url(&format!("artists/{artist}/guests")))
+                .query(&[("name", name)]),
+        )
+        .await
+    }
     /// Official videos of one artist, from the mirror.
     pub async fn videos(&self, artist: Uuid) -> Result<ArtistVideos> {
         get(

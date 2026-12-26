@@ -10,7 +10,7 @@ use crate::library::{
 use anyhow::Result;
 use futures_util::{StreamExt, stream};
 use heya_metadata_client::{
-    Client, Uuid,
+    Client, Error, Uuid,
     api::{LinkQuery, Search},
 };
 use sqlx::{PgPool, postgres::PgAdvisoryLock};
@@ -482,10 +482,22 @@ async fn featured(
     Ok(Some(result))
 }
 
+/// Whether `guest` is the one artist of this name that MusicBrainz credits
+/// together with `artist`.
+async fn shares_credit(client: &Client, artist: Uuid, name: &str, guest: Uuid) -> Result<bool> {
+    match client.guests(artist, name).await {
+        Ok(found) => Ok(found.guests == [guest]),
+        // The service does not know the artist, or is older than the question.
+        Err(Error::Service { status: 404, .. }) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The credit is a list that begins with the artist of every album it is on.
 /// A comma can stand before writers too, and a name alone can mean a namesake.
 /// So a guest is linked only as a matched artist of this library whose name one
-/// single artist has. The others stay in the join phrase.
+/// single artist has, or who alone of that name shares a credit with the first
+/// artist elsewhere. The others stay in the join phrase.
 async fn led(
     pool: &PgPool,
     client: &Client,
@@ -503,19 +515,26 @@ async fn led(
     let Some((name, rest)) = after_owner(credit, &owners) else {
         return Ok(None);
     };
+    let first = in_library(pool, library, name).await?.flatten();
     let mut result = vec![Credited {
         name: name.to_owned(),
         join: ", ".to_owned(),
-        mbid: in_library(pool, library, name).await?.flatten(),
+        mbid: first,
     }];
     for part in rest.split_inclusive(", ") {
         let name = part.strip_suffix(", ").unwrap_or(part);
         let join = &part[name.len()..];
         let repeated = result.iter().any(|saved| fold(&saved.name) == fold(name));
-        if !repeated
-            && let Some(Some(here)) = in_library(pool, library, name).await?
-            && named(client, name).await?.as_slice() == [Some(here)]
-        {
+        let mut guest = None;
+        if !repeated && let Some(Some(here)) = in_library(pool, library, name).await? {
+            let proven = match (named(client, name).await?.as_slice(), first) {
+                ([Some(only)], _) => *only == here,
+                (_, Some(first)) => shares_credit(client, first, name, here).await?,
+                _ => false,
+            };
+            guest = proven.then_some(here);
+        }
+        if let Some(here) = guest {
             result.push(Credited {
                 name: name.to_owned(),
                 join: join.to_owned(),

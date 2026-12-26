@@ -1,9 +1,19 @@
 //! Guests in a credit such as "N, X, Y" on an album by N: a name is linked only
-//! when it can mean one artist, and an unproven one is looked at again.
+//! when it can mean one artist, or when only one of the name shares a credit
+//! with N. An unproven one is looked at again.
 
-use std::{collections::HashMap, fs};
+use std::{
+    collections::HashMap,
+    fs,
+    sync::{Arc, Mutex},
+};
 
-use axum::{Json, Router, extract::Query, routing};
+use axum::{
+    Json, Router,
+    extract::{Path, Query},
+    http::StatusCode,
+    routing,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -29,8 +39,13 @@ fn hits(name: &str) -> Vec<Value> {
         .collect()
 }
 
-/// A metadata service that only answers searches and has no changes.
-async fn catalogue() -> String {
+/// The artists named "Tide" that share a credit with North. None: the service
+/// does not know the question yet.
+type Shared = Arc<Mutex<Option<Vec<&'static str>>>>;
+
+/// A metadata service that only answers searches and who is a guest, and has no
+/// changes.
+async fn catalogue(shared: Shared) -> String {
     let feed = |list: &'static str| {
         let stream = Uuid::new_v4();
         routing::get(move || async move {
@@ -42,7 +57,19 @@ async fn catalogue() -> String {
     let search = routing::get(|Query(sent): Query<HashMap<String, String>>| async move {
         Json(hits(&sent["q"]))
     });
+    let guests = routing::get(
+        move |Path(artist): Path<String>, Query(sent): Query<HashMap<String, String>>| async move {
+            assert_eq!((artist.as_str(), sent["name"].as_str()), (NORTH, "Tide"));
+            let found = shared
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(StatusCode::NOT_FOUND)?;
+            Ok::<_, StatusCode>(Json(json!({"artist_id":artist,"guests":found})))
+        },
+    );
     let app = Router::new()
+        .route("/v1/artists/{id}/guests", guests)
         .route("/v1/changes", feed("changes"))
         .route("/v1/completions", feed("completions"))
         .route("/v1/search", search);
@@ -106,7 +133,8 @@ async fn a_guest_is_linked_when_one_artist_has_the_name() {
     let root = data.path().join("music");
     let mut service = Service::new(url);
     service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
-    service.setting("HEYA_METADATA_URL", catalogue().await);
+    let shared = Shared::default();
+    service.setting("HEYA_METADATA_URL", catalogue(shared.clone()).await);
     service.setting("HEYA_METADATA_TOKEN", "guest-fixture");
     service.cli(&["migrate"]).await;
     // Tags without a track number are not trusted.
@@ -180,18 +208,45 @@ async fn a_guest_is_linked_when_one_artist_has_the_name() {
     let after: Uuid = sqlx::query_scalar(song).fetch_one(&db).await.unwrap();
     assert_eq!(after, before);
 
-    // Another look long after changes nothing, and its time is noted.
-    sqlx::query("UPDATE credit_guests SET checked_at=now()-interval '91 days'")
-        .execute(&db)
+    // Another look long after changes nothing, and its time is noted. Neither
+    // both artists of the name nor the other one prove the one we have.
+    let look = async || {
+        sqlx::query("UPDATE credit_guests SET checked_at='-infinity'")
+            .execute(&db)
+            .await
+            .unwrap();
+        service.cli(&["metadata", "sync"]).await;
+    };
+    for found in [
+        None,
+        Some(vec![TIDE, OTHER_TIDE]),
+        Some(vec![OTHER_TIDE]),
+        Some(vec![]),
+    ] {
+        *shared.lock().unwrap() = found.clone();
+        look().await;
+        assert_eq!(credit(&db).await, linked, "{found:?}");
+        let fresh: bool = sqlx::query_scalar(
+            "SELECT bool_and(checked_at>now()-interval '1 hour') FROM credit_guests",
+        )
+        .fetch_one(&db)
         .await
         .unwrap();
-    service.cli(&["metadata", "sync"]).await;
-    assert_eq!(credit(&db).await, linked);
-    let fresh: bool = sqlx::query_scalar(
-        "SELECT bool_and(checked_at>now()-interval '1 hour') FROM credit_guests",
-    )
-    .fetch_one(&db)
-    .await
-    .unwrap();
-    assert!(fresh);
+        assert!(fresh, "{found:?}");
+    }
+
+    // Only ours shares a credit with North.
+    *shared.lock().unwrap() = Some(vec![TIDE]);
+    look().await;
+    assert_eq!(
+        credit(&db).await,
+        [
+            part("North", ", ", id(NORTH)),
+            part("Harbour", ", ", id(HARBOUR)),
+            part("Tide", "", id(TIDE)),
+        ]
+    );
+    assert_eq!(waiting(&db).await, []);
+    let after: Uuid = sqlx::query_scalar(song).fetch_one(&db).await.unwrap();
+    assert_eq!(after, before);
 }

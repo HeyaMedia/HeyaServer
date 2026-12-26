@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Fixed
+
+- A guest in the credit of a song, such as "N, X", is linked to the right artist when several have that name and only one of them shares a credit with N elsewhere.
+
 ## 0.1.4 - 2026-12-26
 
 ### Changed

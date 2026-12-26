@@ -726,6 +726,15 @@ impl MoveProof {
     }
 }
 
+/// The artists of one name that share a credit with an artist. Exactly one is
+/// a proof of who the guest is.
+#[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
+pub struct ArtistGuests {
+    pub artist_id: Uuid,
+    /// MusicBrainz artists.
+    pub guests: Vec<Uuid>,
+}
+
 /// Who is or was in a band, and which groups a person belongs to.
 #[derive(Serialize, JsonSchema, Debug, Clone, Default, Deserialize)]
 pub struct ArtistMemberships {
