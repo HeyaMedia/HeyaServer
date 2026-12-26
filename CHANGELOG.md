@@ -24,6 +24,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Fixed
 
 - A scan of a share that was cut off goes on when the server reads the local folder of the share meanwhile. In 0.1.10 every later scan of that library stopped at once.
+- The server in a container keeps less freed memory. It could hold more than 6 GB after work on pictures and sound. Set `MALLOC_ARENA_MAX` to choose another limit than 4.
 
 ## 0.1.10 - 2026-12-26
 
