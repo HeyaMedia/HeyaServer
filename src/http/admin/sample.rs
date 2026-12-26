@@ -176,14 +176,14 @@ async fn encode(pool: &PgPool, file: &LocalFile, start_ms: i64) -> Result<Vec<u8
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct Access {
+struct SampleAccess {
     ticket: String,
 }
 
 async fn read(
     State(pool): State<PgPool>,
     Path(Identity { id }): Path<Identity>,
-    Query(Access { ticket }): Query<Access>,
+    Query(SampleAccess { ticket }): Query<SampleAccess>,
     headers: HeaderMap,
 ) -> Result<Response> {
     let (session, bytes) = {
