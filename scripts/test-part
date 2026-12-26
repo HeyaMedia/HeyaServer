@@ -9,6 +9,14 @@ alone=(
     inventory_scale::inventory_and_processing_scale
     sonic::real_sonic_models
 )
+# The slowest of the others, by the times that a run prints. They go to different
+# parts, the first to part 1, the second to part 2 and so on.
+slow=(
+    music_people::a_name_without_an_id_follows_the_credits_of_its_album_artist
+    video_made::a_video_is_prepared_once_and_only_its_own_fault_is_kept
+    plex_import::plex_reads_the_songs_once_for_a_run
+    scanner::hard_links_on_two_paths_are_read_once
+)
 # These need what a runner lacks, or fill the disk for a measurement.
 left_out=(
     # Pictures and songs in testdata/library that the repository leaves out.
@@ -22,6 +30,9 @@ left_out=(
 part=${1:?usage: test-part unit | alone | N M}
 export LD_LIBRARY_PATH="$PWD/target/debug${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 log=$(mktemp)
+# The time of each test. Rust's stable test programs show it only with this.
+export RUSTC_BOOTSTRAP=1
+timed=(-Z unstable-options --report-time)
 failed=0
 
 run() {
@@ -35,7 +46,7 @@ else
     mapfile -t all < <(target/tests/service --list --format terse | sed -n 's/: test$//p' | sort)
     # A test that was renamed must not slip out of this list, or into it.
     unknown=0
-    for name in "${alone[@]}" "${left_out[@]}"; do
+    for name in "${alone[@]}" "${slow[@]}" "${left_out[@]}"; do
         grep -qxF -- "$name" <<< "$(printf '%s\n' "${all[@]}")" && continue
         echo "There is no test $name. Close names:" >&2
         printf '%s\n' "${all[@]}" | grep -F -- "${name##*::}" >&2 || true
@@ -44,14 +55,16 @@ else
     [[ $unknown == 0 ]] || exit 1
     if [[ "$part" == alone ]]; then
         for name in "${alone[@]}"; do
-            run target/tests/service --include-ignored --exact "$name"
+            run target/tests/service "${timed[@]}" --include-ignored --exact "$name"
         done
     else
-        mapfile -t mine < <(printf '%s\n' "${all[@]}" |
-            grep -vxF -f <(printf '%s\n' "${alone[@]}" "${left_out[@]}") |
+        mapfile -t mine < <({
+            printf '%s\n' "${slow[@]}"
+            printf '%s\n' "${all[@]}" | grep -vxF -f <(printf '%s\n' "${alone[@]}" "${slow[@]}" "${left_out[@]}")
+        } |
             awk -v part="$part" -v parts="${2:?number of parts}" 'NR % parts == part % parts')
         echo "${#mine[@]} of ${#all[@]} tests. Left out: ${left_out[*]}"
-        run target/tests/service --include-ignored --exact "${mine[@]}"
+        run target/tests/service "${timed[@]}" --include-ignored --exact "${mine[@]}"
     fi
 fi
 
@@ -70,7 +83,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
         echo "### Tests, part $*"
         echo '```'
-        grep -E '^test result|^test .* FAILED$' "$log" | sort -u || true
+        grep -E '^test result|^test .* FAILED( <.*>)?$' "$log" | sort -u || true
         sed -n '/^failures:$/,/^test result/p' "$log" | head -c 60000
         echo '```'
     } >> "$GITHUB_STEP_SUMMARY"

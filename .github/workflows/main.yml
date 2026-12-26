@@ -4,6 +4,8 @@ name: Server checks
 on:
   push:
     branches: [main]
+  # The release starts it for a commit whose run was cancelled.
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:

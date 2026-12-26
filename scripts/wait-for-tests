@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Wait until every check of a commit on main passed. The release workflow asks
+# this before an image gets a name. A newer push cancels the checks of an older
+# commit, so a run that is missing or cancelled is started on the tag.
+#   usage: scripts/wait-for-tests COMMIT TAG
+set -euo pipefail
+
+commit=${1:?usage: wait-for-tests COMMIT TAG}
+tag=${2:?usage: wait-for-tests COMMIT TAG}
+workflows=(tests.yml main.yml)
+declare -A started passed
+
+# Only a push and this script count: a run by hand on main can use another
+# PostgreSQL.
+state() {
+    gh run list --repo "$GITHUB_REPOSITORY" --workflow "$1" --commit "$commit" --limit 20 \
+        --json event,headBranch,status,conclusion |
+        jq -r --arg tag "$tag" 'map(select(.event == "push" or .headBranch == $tag))
+            | if any(.conclusion == "success") then "passed"
+              elif any(.status != "completed") then "running"
+              elif any(.conclusion != "cancelled") then "failed"
+              else "missing" end'
+}
+
+# Name the commit, the jobs and the tests that stopped the release.
+report() {
+    local run url
+    run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$1" --commit "$commit" --limit 20 \
+        --json databaseId,conclusion -q 'map(select(.conclusion != "cancelled"))[0].databaseId')
+    url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run
+    echo "::error title=Nothing is published::$1 failed for commit $commit. See $url"
+    {
+        echo "### Nothing is published"
+        echo "\`$1\` failed for commit \`$commit\`: $url"
+        echo
+        gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs \
+            -q '.jobs[] | select(.conclusion == "failure") | "- " + .name' || true
+        echo '```'
+        gh run view "$run" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null |
+            grep -oE 'test [A-Za-z0-9_:]+ .*FAILED|panicked at .*|error(\[E[0-9]+\])?: .*' | sort -u | head -n 40 || true
+        echo '```'
+    } | tee -a "$GITHUB_STEP_SUMMARY"
+}
+
+begin=$SECONDS
+while ((SECONDS - begin < 2400)); do
+    for workflow in "${workflows[@]}"; do
+        [[ -z "${passed[$workflow]:-}" ]] || continue
+        # One answer that fails is asked again.
+        now=$(state "$workflow") || now=unknown
+        case "$now" in
+            passed)
+                echo "$workflow passed after $((SECONDS - begin)) s"
+                passed[$workflow]=1
+                ;;
+            failed)
+                report "$workflow"
+                exit 1
+                ;;
+            missing)
+                # A push needs a moment until its run is listed.
+                if ((SECONDS - begin > 60)) && [[ -z "${started[$workflow]:-}" ]]; then
+                    echo "$workflow has no run for $commit. Starting it on $tag."
+                    gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$tag"
+                    started[$workflow]=1
+                fi
+                ;;
+        esac
+    done
+    ((${#passed[@]} == ${#workflows[@]})) && exit
+    sleep 10
+done
+echo "The checks of $commit did not end in time." >&2
+exit 1

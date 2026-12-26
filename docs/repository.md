@@ -84,7 +84,7 @@ Exact fixture counts require the separate private fixture set. Do not copy exter
 
 ## Releases
 
-A push to `main` runs the fast checks only. Pull requests run nothing.
+A push to `main` runs the checks and all tests. Pull requests run nothing.
 A numeric tag, such as `0.1.0`, builds and publishes the [container images](install.md) and a GitHub release.
 The tag must equal the version in `Cargo.toml`, lie on `main` and have a section in [CHANGELOG.md](../CHANGELOG.md).
 
@@ -92,11 +92,13 @@ The tag must equal the version in `Cargo.toml`, lie on `main` and have a section
 2. Move the Unreleased entries in `CHANGELOG.md` under the new version.
 3. Set the version in `Cargo.toml` and update both lockfiles.
 4. Commit and push to `main`.
-5. Run the **Server images** workflow by hand to build and check without publishing.
-6. Push the tag.
+5. After a change to the images or the workflow, run **Server images** by hand. It builds and checks without publishing.
+6. Push the tag. There is no need to wait for the tests.
 
-Each image starts once against a throwaway database before the workflow gives any image a tag.
-The workflow does not run the Rust test suites.
+The images are built while the tests of the same commit run. No image gets a name before **Server tests** and **Server checks** passed for that commit.
+If one of them failed, nothing is published, and the job **Checks of the same commit** names the test. To try again, repeat the failed test jobs and then this job.
+Each kind of image starts once against a throwaway database and gets its name as soon as it is ready, so `-openvino` can appear before the others.
+The GitHub release appears after all of them.
 
 `make image` builds a local Linux AMD64 image without the browser client.
 Mount data outside the image. Keep models and private libraries outside the build context.
