@@ -577,7 +577,7 @@ Each row also has these fields:
 
 Send `choice` to `POST /v1/admin/metadata/{id}/select`.
 Poster, year, runtime and `note` come from the record. `note` tells candidates of one name apart, such as the type, country and disambiguation. Artists have no year.
-The list answers within a second. A candidate with `details_pending` still misses details, and a row with `candidates_pending` misses its candidates. Ask again after a few seconds.
+The list does not wait for candidates that are still being read. A candidate with `details_pending` still misses details, and a row with `candidates_pending` misses its candidates. Ask again after a few seconds.
 Many music candidates have no picture.
 
 #### Approve in bulk
@@ -759,6 +759,10 @@ Each row that waits for a selection has a `group`:
 
 `reason_text` says in plain words why the item waits, for example that its matched album lists no song of this length. Show it to the person as it is.
 The first entry of `candidates` is the best one, and its `why` lists what agrees and what doesn't.
+
+An NFO file that names another title or year than the file is no question when one of its IDs is that of the matched record. For an episode without such an ID, the same season and episode number is enough.
+What remains has a `conflict`: `about` says what differs (movie, series, season, episode, album or artist), and `sides` lists what the file, folder, tags, NFO and Heya say, with title, year, numbers and IDs.
+`POST /v1/admin/metadata/{id}/review` takes the decision with the row's `version`. `keep` says that the matched record is right: the row is `matched` with `kept`, until its files or record change. `reject` leaves an item without a match. `reopen` takes back either.
 
 `counts.kinds` counts the rows of the scope and group by kind. `counts.groups` counts the rows of the scope and kind by group. `counts.total` follows the scope, kind and group.
 The server sorts waiting items in the background, only while matching leaves the metadata service free places. It never accepts an item by itself.

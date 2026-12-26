@@ -7,6 +7,7 @@ mod fields;
 mod files;
 mod grouping;
 mod item_files;
+mod notes;
 mod numbering;
 mod order;
 mod review;
@@ -24,6 +25,7 @@ use crate::metadata::{
 use futures_util::{StreamExt, stream};
 pub(crate) use grouping::sort_reviews;
 use heya_metadata_client::api::{Hit, StoppedProvider};
+use notes::{ISSUES, PAGE_ISSUES};
 pub(super) use settles::settles;
 pub(crate) use sure::accept_sure;
 pub(crate) use undo::remember_rule;
@@ -266,6 +268,11 @@ struct ReviewRow {
     number: Option<i32>,
     latest: Option<String>,
     occurred_at: Option<crate::Timestamp>,
+    /// A person said that the record is right. `reopen` takes it back.
+    kept: bool,
+    /// The places that disagree, when the item waits because of an NFO file.
+    #[sqlx(skip)]
+    conflict: Option<notes::NoteConflict>,
     /// The file of an item that has one, relative to its library folder.
     #[sqlx(skip)]
     path: Option<String>,
@@ -333,20 +340,11 @@ const CATALOG: &str = r#"
     )"#;
 
 // Keep the classification identical for the counts, displayed rows and the
-// optimistic concurrency check on a submitted decision.
+// optimistic concurrency check on a submitted decision. It reads
+// `review_issues`, which `notes` makes.
 const REVIEW_ONE: &str = ", selected AS (SELECT *,false AS part_conflict FROM catalog)";
 const REVIEW_QUEUE: &str = r#",
-    review_issues AS MATERIALIZED (
-        SELECT DISTINCT ON (link.entity_id) link.entity_id, f.last_error AS issue, f.content_stamp
-        FROM (SELECT id, last_error, content_stamp FROM library_files
-              WHERE library_id=coalesce($1,(SELECT library_id FROM entities WHERE id=$2))
-                AND status <> 'missing'
-                AND last_error IN ('sidecar_conflict', 'sidecar_unverified', 'invalid_sidecar')
-              OFFSET 0) f
-        JOIN entity_files link ON link.file_id=f.id
-        WHERE ($2::uuid IS NULL OR link.entity_id=$2)
-        ORDER BY link.entity_id, f.last_error, f.id
-    ), review_facts AS (
+    review_facts AS (
         SELECT q.*, coalesce(s.season_number, ep.episode_number, t.track_number) AS number,
                q.state IS NOT NULL AS has_lookup,
                q.entity_id IS NOT NULL AND q.state IN ('queued', 'pending') AS replacing,
@@ -373,7 +371,9 @@ const REVIEW_QUEUE: &str = r#",
         SELECT r.*, CASE
             -- Hash a row only when there is a dismissal to compare.
             WHEN CASE WHEN r.dismissed_fingerprint IS NOT NULL
-                THEN r.dismissed_fingerprint = r.fingerprint END THEN 'rejected'
+                THEN r.dismissed_fingerprint = r.fingerprint END
+                -- Of an item with a record, a person said that it is right.
+                THEN CASE WHEN r.state = 'ready' AND r.entity_id IS NOT NULL THEN 'matched' ELSE 'rejected' END
             WHEN r.no_edition THEN 'pending'
             WHEN r.issue IS NOT NULL OR r.state IN ('needs_selection', 'queued', 'pending') THEN 'pending'
             WHEN NOT r.enabled AND r.state IS DISTINCT FROM 'ready' THEN 'blocked'
@@ -533,7 +533,7 @@ async fn review_page(
         None => "true",
     };
     let summary = format!(
-        "{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}, buckets AS MATERIALIZED (
+        "{CATALOG}{selected}{ISSUES}{REVIEW_QUEUE}{duplicates}, buckets AS MATERIALIZED (
             SELECT q.id, q.status, q.local_kind, q.review_group, {bucket} AS bucket,
                    coalesce(({scope}), false) AS scoped
             FROM review_queue q
@@ -635,7 +635,7 @@ async fn review_page(
         r#"{CATALOG}, selected AS (
             SELECT q.*, q.id = ANY($4::uuid[]) AS part_conflict FROM catalog q
             WHERE q.id = ANY($3::uuid[])
-        ){REVIEW_QUEUE}, page AS MATERIALIZED (
+        ){PAGE_ISSUES}{REVIEW_QUEUE}, page AS MATERIALIZED (
             SELECT q.*, chosen.bucket, chosen.place FROM review_queue q
             JOIN unnest($3::uuid[], $5::text[]) WITH ORDINALITY AS chosen(item, bucket, place)
                 ON chosen.item = q.id
@@ -683,7 +683,8 @@ async fn review_page(
                ARRAY(SELECT concat_ws(' · ', d.title, d.year::text, d.id::text)
                    FROM duplicate_rows d WHERE d.item = q.id AND d.position <= 5
                    ORDER BY d.position) AS duplicates,
-               a.action AS latest, a.created_at AS occurred_at
+               a.action AS latest, a.created_at AS occurred_at,
+               q.status = 'matched' AND coalesce(q.dismissed_fingerprint = q.fingerprint, false) AS kept
         FROM page q LEFT JOIN entities p ON p.id = q.parent_id AND p.library_id = q.library_id
         LEFT JOIN entities g ON g.id = p.parent_id AND g.library_id = q.library_id
         LEFT JOIN entity_metadata pm ON pm.entity_id = p.id
@@ -708,6 +709,7 @@ async fn review_page(
 
     review::describe(&pool, &mut rows).await?;
     waiting::explain(&pool, &mut rows).await?;
+    notes::describe(&pool, &mut rows).await?;
     if accepted.is_some() {
         sure::describe(&pool, &mut rows).await?;
     }
@@ -721,6 +723,9 @@ async fn review_page(
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ReviewAction {
+    /// The record of a matched item is right.
+    Keep,
+    /// Leave an item without a match.
     Reject,
     Reopen,
     EditTitle,
@@ -771,20 +776,24 @@ async fn decide(
         .fetch_optional(&mut *tx)
         .await?;
     let sql = format!(
-        "{CATALOG}{REVIEW_ONE}{REVIEW_QUEUE}
-        SELECT fingerprint, state, number FROM review_queue WHERE version = $3"
+        "{CATALOG}{REVIEW_ONE}{ISSUES}{REVIEW_QUEUE}
+        SELECT fingerprint, state, number, state = 'ready' AND entity_id IS NOT NULL
+        FROM review_queue WHERE version = $3"
     );
-    let Some((fingerprint, state, number)) =
-        sqlx::query_as::<_, (String, Option<String>, Option<i32>)>(sqlx::AssertSqlSafe(sql))
-            .bind(input.library_id)
-            .bind(id)
-            .bind(&input.version)
-            .fetch_optional(&mut *tx)
-            .await?
+    let Some((fingerprint, state, number, matched)) = sqlx::query_as::<
+        _,
+        (String, Option<String>, Option<i32>, Option<bool>),
+    >(sqlx::AssertSqlSafe(sql))
+    .bind(input.library_id)
+    .bind(id)
+    .bind(&input.version)
+    .fetch_optional(&mut *tx)
+    .await?
     else {
         return Err(conflict("review_changed"));
     };
     let operation = match &input.action {
+        Keep => "metadata.kept",
         Reject => "metadata.rejected",
         Reopen => "metadata.reopened",
         EditTitle => "metadata.title_edited",
@@ -801,9 +810,12 @@ async fn decide(
         Season => "metadata.season_order",
         Absolute => "metadata.absolute_order",
     };
+    if matches!(input.action, Keep) && matched != Some(true) {
+        return Err(conflict("match_required"));
+    }
     match input.action {
         // An album that fits no edition keeps the record that it has.
-        Reject
+        Keep | Reject
             if sqlx::query(
                 "UPDATE album_editions SET state='kept' WHERE album_id=$1 AND state='none_fits'",
             )
@@ -812,7 +824,7 @@ async fn decide(
             .await?
             .rows_affected()
                 != 0 => {}
-        Reject => {
+        Keep | Reject => {
             sqlx::query(
                 "INSERT INTO entity_metadata (entity_id, match_state, dismissed_fingerprint)
                  VALUES ($1, 'no_match', $2) ON CONFLICT (entity_id) DO UPDATE

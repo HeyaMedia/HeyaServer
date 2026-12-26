@@ -720,3 +720,122 @@ async fn an_accepted_album_comes_back_whole() {
         .unwrap();
     assert_eq!(year, 1999);
 }
+
+/// Three films on disk. The scanner notes the first two, because their NFO has
+/// another title. Only the ID says which of them is a question.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_nfo_with_the_id_of_the_record_asks_nothing() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    service.setting("HEYA_LIBRARY_ROOTS", root.to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    for (name, imdb) in [
+        ("Same (2001)", Some("tt0000001")),
+        ("Differs (2002)", Some("tt0000009")),
+        ("Loose (2003)", None),
+    ] {
+        let folder = root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::File::create(folder.join(format!("{name}.mkv"))).unwrap();
+        if let Some(imdb) = imdb {
+            let year = &name[name.len() - 5..name.len() - 1];
+            let nfo = format!(
+                "<movie><title>Another Name</title><year>{year}</year>\
+                 <uniqueid type='imdb'>{imdb}</uniqueid></movie>"
+            );
+            std::fs::write(folder.join("movie.nfo"), nfo).unwrap();
+        }
+    }
+    let path = root.to_str().unwrap();
+    service
+        .cli(&["library", "add", "films", "movies", path])
+        .await;
+    service.cli(&["library", "scan", "films"]).await;
+    // The files are empty, so the note is set here whatever the probe said.
+    sqlx::query(
+        "UPDATE library_files SET last_error=CASE WHEN path LIKE 'Loose%' THEN NULL ELSE 'sidecar_conflict' END,
+             inspection_pending=false,rescan_needed=false,verification_needed=false
+         WHERE class='primary'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let films: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT id,library_id,left(title,4) FROM entities WHERE kind='movie' ORDER BY year",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(films.len(), 3, "{films:?}");
+    let library = films[0].1;
+    for (film, imdb) in [(films[0].0, "tt0000001"), (films[1].0, "tt0000002")] {
+        state(&db, film, "ready", None).await;
+        sqlx::query(
+            "INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES($1,'imdb',10000,$2)",
+        )
+        .bind(film)
+        .bind(imdb)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &owner).await;
+    let review = async |scope: &str| {
+        let path = format!("/v1/admin/libraries/{library}/review?scope={scope}");
+        api.request(Method::GET, &path, None, 200).await
+    };
+    let decide = async |film: Uuid, row: &Value, action: &str, status: u16| {
+        let input = json!({"library_id":library,"version":row["version"],"action":action});
+        let path = format!("/v1/admin/metadata/{film}/review");
+        api.request(Method::POST, &path, Some(&input), status).await
+    };
+    let of = |page: &Value, film: Uuid| {
+        let rows = page["rows"].as_array().unwrap();
+        rows.iter().find(|row| row["id"] == json!(film)).cloned()
+    };
+
+    let page = review("attention").await;
+    assert_eq!(page["counts"]["pending"], 1, "{page}");
+    assert_eq!(page["counts"]["matched"], 1, "{page}");
+    assert!(of(&page, films[0].0).is_none(), "{page}");
+    let row = of(&page, films[1].0).unwrap();
+    assert_eq!(row["reason"], "sidecar_conflict");
+    assert_eq!(row["conflict"]["about"], "movie");
+    let sides = row["conflict"]["sides"].as_array().unwrap();
+    let from: Vec<_> = sides.iter().map(|side| &side["from"]).collect();
+    assert_eq!(from, ["file", "nfo", "heya"], "{row}");
+    assert_eq!(sides[0]["year"], 2002);
+    assert_eq!(sides[1]["title"], "Another Name");
+    let id = |value: &str| json!([{"scheme":"imdb","value":value}]);
+    assert_eq!(sides[1]["ids"], id("tt0000009"));
+    assert_eq!(sides[2]["ids"], id("tt0000002"));
+
+    // Nothing to keep without a record.
+    let loose = of(&page, films[2].0).unwrap();
+    decide(films[2].0, &loose, "keep", 409).await;
+
+    decide(films[1].0, &row, "keep", 204).await;
+    let page = review("all").await;
+    let row = of(&page, films[1].0).unwrap();
+    assert_eq!(row["status"], "matched", "{row}");
+    assert_eq!(row["kept"], true);
+    assert_eq!(row["latest"], "metadata.kept");
+    assert_eq!(page["counts"]["rejected"], 0, "{page}");
+    assert_eq!(of(&page, films[0].0).unwrap()["kept"], false);
+
+    decide(films[1].0, &row, "reopen", 204).await;
+    let row = of(&review("attention").await, films[1].0).unwrap();
+    assert_eq!(
+        (&row["status"], &row["kept"]),
+        (&json!("pending"), &json!(false))
+    );
+}

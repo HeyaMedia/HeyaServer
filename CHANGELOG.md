@@ -15,6 +15,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 - The songs of a library can no longer be sorted by `bitrate`, which took longer than a request may. Films and shows keep it.
 - Lists open sooner: their filters no longer look through the whole listening history or the titles of other kinds. Long lists read their total and letters from a kept count. The first start after the update makes these counts, which can take about 10 seconds.
 
+### Fixed
+
+- The review of matches no longer asks about titles whose NFO file and record have the same ID. A real contradiction shows both sides, and `keep` says that the match is right.
+
 ## 0.1.5 - 2026-12-26
 
 ### Changed
