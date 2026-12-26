@@ -95,6 +95,20 @@ async fn a_song_starts_at_zero_unless_the_queue_waits_in_it() {
     heard(&api, &db, one, true).await;
     assert_eq!(waiting().await, 3000);
     assert_eq!(queued(one).await, 3000);
+    // A song that counts as played but goes on keeps its place until its end.
+    for (place, waits) in [(140_000, 140_000), (175_000, 0)] {
+        sqlx::query(
+            "WITH song AS (UPDATE entities SET duration_ms=180000 WHERE id=$1 RETURNING id)
+             UPDATE play_events p SET completed=true,last_position_ms=$2 FROM song
+             WHERE p.entity_id=song.id",
+        )
+        .bind(one.parse::<Uuid>().unwrap())
+        .bind(place)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(waiting().await, waits);
+    }
     // Another song of the queue is not the waiting one.
     assert_eq!(queued(two).await, 0);
 

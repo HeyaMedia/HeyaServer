@@ -382,9 +382,10 @@ async fn snapshot(pool: &PgPool) -> Result<Transaction<'_, Postgres>, ApiError> 
 
 /// The queue's current song and the place where it waits. A song starts at 0
 /// from everywhere. The one exception is the queue's own current song, when the
-/// newest play of all songs is of it, was not completed, and is newer than the
-/// last choice of a song in the queue (the queue row's `updated_at`). None when
-/// the queue has no current song.
+/// newest play of all songs is of it, has not ended, and is newer than the last
+/// choice of a song in the queue (the queue row's `updated_at`). A play counts
+/// as completed long before its song ends, so ten seconds must be left then.
+/// None when the queue has no current song.
 pub(super) async fn queued_song(
     db: impl sqlx::PgExecutor<'_>,
     user: Uuid,
@@ -394,7 +395,8 @@ pub(super) async fn queued_song(
                 SELECT e.entity_id,e.completed,e.last_at,e.last_position_ms
                 FROM play_events e JOIN entities i ON i.id=e.entity_id AND i.kind='track'
                 WHERE e.account_id=$1 ORDER BY e.last_at DESC LIMIT 1) last
-            WHERE last.entity_id=m.entity_id AND NOT last.completed AND last.last_at>q.updated_at),0)
+            WHERE last.entity_id=m.entity_id AND last.last_at>q.updated_at
+              AND (NOT last.completed OR last.last_position_ms<song.duration_ms-10000)),0)
          FROM lists q JOIN list_items m ON m.id=q.current_item_id
          JOIN entities song ON song.id=m.entity_id AND song.kind='track'
          WHERE q.account_id=$1 AND q.type='queue'",
