@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.2 - 2026-12-26
+
 ### Added
 
 - Songs and audiobook chapters that a browser cannot read, such as ALAC or WMA, arrive as an AAC copy.
