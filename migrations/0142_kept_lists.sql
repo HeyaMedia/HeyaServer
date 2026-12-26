@@ -147,10 +147,6 @@ ANALYZE entities_unlisted;
 ANALYZE library_files_untitled;
 ANALYZE letter_counts;
 
--- The primary files that are there, counted without reading the files.
-CREATE INDEX library_files_primaries ON library_files (library_id)
-    WHERE class = 'primary' AND status <> 'missing';
-
 -- The copies of one title, group by group, without reading the table.
 CREATE INDEX entity_copies_grouped ON entity_copies (kind, group_id)
     INCLUDE (library_id, entity_id, lossless, documented) WHERE available;
