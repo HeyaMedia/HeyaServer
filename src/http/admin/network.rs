@@ -73,7 +73,7 @@ fn texts(ranges: &[Range]) -> Vec<String> {
 }
 
 /// A number that JavaScript holds exactly, and that changes with the lists.
-fn revision(rows: &[(String, String)]) -> u64 {
+pub(super) fn revision(rows: &[(String, String)]) -> u64 {
     let mut hash = Sha256::new();
     for (kind, range) in rows {
         hash.update(format!("{kind} {range}\n"));

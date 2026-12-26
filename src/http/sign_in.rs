@@ -45,7 +45,7 @@ impl<S: Sync> FromRequestParts<S> for Peer {
 }
 impl Peer {
     /// One IPv6 client usually has a whole /64 network.
-    fn key(&self) -> String {
+    pub(super) fn key(&self) -> String {
         match self.0 {
             Some(IpAddr::V6(ip)) => {
                 let network = u128::from(ip) >> 64 << 64;

@@ -169,3 +169,125 @@ async fn only_a_trusted_proxy_tells_who_asks() {
             .unwrap();
     assert_eq!(written, 2);
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_client_can_tell_that_another_address_is_the_same_server() {
+    use base64::{Engine, prelude::BASE64_STANDARD};
+    const OWN: &str = "/v1/admin/network/addresses";
+    const LIST: &str = "/v1/server/addresses";
+    let pg = Postgres::start().await;
+    let (url, _db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    let data = tempfile::tempdir().unwrap();
+    service.setting("HEYA_DATA_DIR", data.path().to_str().unwrap());
+    service.cli(&["migrate"]).await;
+    let owner_account = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_account).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    let http = reqwest::Client::new();
+
+    // The server of a test listens on this computer only.
+    let first = owner.get(OWN).await;
+    assert_eq!((&first["found"], &first["own"]), (&json!([]), &json!([])));
+    viewer.request(Method::GET, OWN, None, 403).await;
+    let start = &first["revision"];
+    let set = |own: Value, revision: &Value| json!({"own":own,"revision":revision});
+    let home = json!({"url":"http://192.168.1.5:3070","place":"home"});
+    let outside = json!({"url":"https://heya.example.com","place":"outside"});
+    for (own, code, value) in [
+        (
+            json!([{"url":"https://a.example.com/heya","place":"home"}]),
+            "invalid_address",
+            json!("https://a.example.com/heya"),
+        ),
+        (json!([home, home]), "invalid_address", home["url"].clone()),
+        (json!(vec![&home; 33]), "too_many", Value::Null),
+    ] {
+        let problem = owner
+            .request(Method::PUT, OWN, Some(&set(own, start)), 400)
+            .await;
+        assert_eq!(
+            (&problem["code"], &problem["value"]),
+            (&json!(code), &value)
+        );
+    }
+    let typed = json!([home, {"url":"https://Heya.example.com:443/","place":"outside"}]);
+    let saved = owner
+        .request(Method::PUT, OWN, Some(&set(typed.clone(), start)), 200)
+        .await;
+    assert_eq!(saved["own"], json!([home, outside]));
+    let stale = owner
+        .request(Method::PUT, OWN, Some(&set(typed, start)), 409)
+        .await;
+    assert_eq!(stale["code"], "changed_meanwhile");
+
+    let list = viewer.get(LIST).await;
+    assert_eq!(list["addresses"], json!([home, outside]));
+    let unknown = http.get(server.url(LIST)).send().await.unwrap();
+    assert_eq!(unknown.status(), 401);
+
+    // Without a sign-in, because a client must not show its token before.
+    let challenge = "0f".repeat(32);
+    let prove = async |url: &Value, challenge: &str, from: Option<&str>| {
+        let mut ask = http
+            .post(server.url("/v1/server/proof"))
+            .json(&json!({"challenge":challenge,"url":url}));
+        if let Some(from) = from {
+            ask = ask.header("x-forwarded-for", from);
+        }
+        let answer = ask.send().await.unwrap();
+        (
+            answer.status().as_u16(),
+            answer.json::<Value>().await.unwrap(),
+        )
+    };
+    let key = BASE64_STANDARD
+        .decode(list["key"].as_str().unwrap())
+        .unwrap();
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key);
+    let id = list["server_id"].as_str().unwrap();
+    for address in [&home, &outside] {
+        let url = address["url"].as_str().unwrap();
+        let (status, proof) = prove(&address["url"], &challenge, None).await;
+        assert_eq!((status, &proof["server_id"]), (200, &list["server_id"]));
+        let signature = BASE64_STANDARD
+            .decode(proof["signature"].as_str().unwrap())
+            .unwrap();
+        let text = format!("heya-server-proof-v1\n{id}\n{challenge}\n{url}");
+        key.verify(text.as_bytes(), &signature).unwrap();
+        let other = text
+            .replace("heya.example.com", "x.example.com")
+            .replace("192.", "193.");
+        key.verify(other.as_bytes(), &signature).unwrap_err();
+    }
+    let elsewhere = json!("https://other.example.com");
+    for (url, from) in [(&elsewhere, None), (&home["url"], Some("192.168.1.9"))] {
+        let (status, problem) = prove(url, &challenge, from).await;
+        assert_eq!((status, &problem["code"]), (403, &json!("not_here")));
+    }
+    assert_eq!(
+        prove(&outside["url"], &challenge, Some("8.8.8.8")).await.0,
+        200
+    );
+    assert_eq!(prove(&outside["url"], "0F", None).await.0, 400);
+
+    // Another start with the same data directory is the same server.
+    drop(server);
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_account).await;
+    let again = owner.get(LIST).await;
+    assert_eq!(
+        (&again["server_id"], &again["key"]),
+        (&list["server_id"], &list["key"])
+    );
+    drop(server);
+    service.clear_setting("HEYA_DATA_DIR");
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner_account).await;
+    let other = owner.get(LIST).await;
+    assert_ne!(other["server_id"], list["server_id"]);
+    assert_ne!(other["key"], list["key"]);
+}

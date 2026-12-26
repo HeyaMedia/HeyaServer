@@ -1,6 +1,7 @@
 //! Admin permissions never imply library access. Every operation authenticates
 //! an ordinary session first and checks the account's current role.
 mod accounts;
+mod addresses;
 mod apps;
 mod cards;
 mod dashboard;
@@ -183,6 +184,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             | "adminSupportBundle"
             | "adminJellyfin"
             | "adminNetwork"
+            | "adminServerAddresses"
     ) {
         op = errors::<400>(
             op,
@@ -194,6 +196,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
                 &["invalid_input", "admin_limit"]
             } else if id == "adminSetNetwork" {
                 &["invalid_input", "invalid_network", "too_many"]
+            } else if id == "adminSetServerAddresses" {
+                &["invalid_input", "invalid_address", "too_many"]
             } else {
                 &["invalid_input"]
             },
@@ -263,7 +267,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             "library_folder_empty",
         ],
         "adminVacuumDatabase" => &["vacuum_running"],
-        "adminSetNetwork" => &["changed_meanwhile"],
+        "adminSetNetwork" | "adminSetServerAddresses" => &["changed_meanwhile"],
         "adminJobAction" => &["run_schedule_again", "not_retryable", "job_finalized"],
         _ => &[],
     };
@@ -325,6 +329,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(support::routes())
         .merge(metadata::routes())
         .merge(network::routes())
+        .merge(addresses::routes())
         .merge(system::routes())
         .merge(translation::routes());
     #[cfg(unix)]

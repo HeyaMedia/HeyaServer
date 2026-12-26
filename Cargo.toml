@@ -34,6 +34,8 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "rustls"] }
 rustfft = "6.4"
 rusty-chromaprint = "0.3"
+# Signs for the server, and is in the build already because of rustls.
+ring = "0.17"
 riverqueue = { version = "=0.6.0", default-features = false, features = ["postgres"] }
 roxmltree = "0.21"
 rpassword = "7"

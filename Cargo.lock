@@ -1599,6 +1599,7 @@ dependencies = [
  "regex",
  "reqwest",
  "resvg",
+ "ring",
  "riverqueue",
  "roxmltree",
  "rpassword",

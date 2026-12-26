@@ -81,6 +81,16 @@ Behind a proxy that is not [trusted](#home-networks-and-trusted-proxies) every a
 
 Trust only addresses that a client cannot use itself. Whoever sends from one can name any address.
 
+### Addresses of the server
+
+`GET /network/addresses` shows the addresses that the server finds itself, and your own ones. `PUT /network/addresses` sets your own ones whole.
+
+- Each address has a `place`. Use `home` for one that only the home networks reach, and `outside` for the others.
+- Clients get the list after they sign in, with the best address for where they are first.
+- In a container the server finds no address that others can use. `container` is then true. Add the address that you type in the client.
+- A client moves to another address only after the server there proves that it is the same one.
+- The ID and the key of the server come from `keys` in `HEYA_DATA_DIR`. Back it up. With a new key, clients see another server.
+
 ### Restart
 
 `POST /v1/admin/restart` stops running work and starts the serving process again with the same arguments. It returns HTTP `202` before the process stops.
