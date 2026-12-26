@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-26
+
 ### Fixed
 
 - Convert HDR and 10-bit video on Intel and AMD graphics cards under Linux. Both fell back to the processor.
