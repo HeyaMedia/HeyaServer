@@ -34,14 +34,18 @@ pub(super) struct Sidecars<'a> {
 }
 
 /// True when a sidecar of this episode names that TVDB episode. The ID then
-/// outranks the season slot, which TMDB can number differently.
+/// outranks the season slot, which TMDB can number differently. Not when the
+/// sidecar's title is that of another episode of the show: such IDs were given
+/// by position.
 pub(in crate::metadata) async fn names(
+    client: &Client,
     pool: &sqlx::PgPool,
     episode: Uuid,
+    record: &Record,
     tvdb: &str,
     alone: bool,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
+) -> Result<bool> {
+    let stated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM entity_files ef
              JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status='ok'
              JOIN library_files x ON x.primary_file_id=f.id AND x.library_path_id=f.library_path_id
@@ -57,7 +61,129 @@ pub(in crate::metadata) async fn names(
     .bind(tvdb)
     .bind(alone)
     .fetch_one(pool)
-    .await
+    .await?;
+    Ok(stated && !titled_another(client, pool, episode, record).await?)
+}
+
+/// True when the sidecar's title is not the record's, and is that of another
+/// episode of the show.
+async fn titled_another(
+    client: &Client,
+    pool: &sqlx::PgPool,
+    episode: Uuid,
+    record: &Record,
+) -> Result<bool> {
+    let mut titles: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT d.value FROM entity_files ef
+         JOIN library_files f ON f.id=ef.file_id AND f.class='primary' AND f.status='ok'
+         JOIN library_files x ON x.primary_file_id=f.id AND x.library_path_id=f.library_path_id
+           AND x.path=left(f.path,length(f.path)-strpos(reverse(f.path),'.'))||'.nfo'
+           AND x.class='sidecar' AND x.status='ok'
+         JOIN library_files_details d ON d.file_id=x.id AND d.key='nfo_title'
+         WHERE ef.entity_id=$1",
+    )
+    .bind(episode)
+    .fetch_all(pool)
+    .await?;
+    titles.retain(|title| !alike(title, &record.title));
+    if titles.is_empty() {
+        return Ok(false);
+    }
+    let series: Option<Uuid> = sqlx::query_scalar(
+        "SELECT m.provider_entity_key FROM entities e
+         JOIN entities season ON season.id=e.parent_id
+         JOIN entity_metadata m ON m.entity_id=season.parent_id
+         WHERE e.id=$1",
+    )
+    .bind(episode)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(series) = series else {
+        return Ok(false);
+    };
+    for page in 0..MAX_PAGES {
+        let response = client
+            .links(
+                series,
+                &LinkQuery {
+                    language: Some(record.language.clone()),
+                    relation: Some("episode".into()),
+                    offset: Some(page * PAGE_SIZE),
+                    limit: Some(PAGE_SIZE),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let another = response
+            .links
+            .iter()
+            .filter(|link| link.entity_id != Some(record.id))
+            .any(|link| titles.iter().any(|title| alike(title, &link.title)));
+        if another {
+            return Ok(true);
+        }
+        if response.next.is_none() {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+/// Whether two titles name one episode: the numbers of parts are left out, and
+/// in a longer title one letter may differ.
+fn alike(left: &str, right: &str) -> bool {
+    fn key(title: &str) -> Vec<char> {
+        let lower = title.to_lowercase().replace('&', " and ");
+        let mut words = lower
+            .split(|c: char| !c.is_alphanumeric() && c != '(' && c != ')')
+            .filter(|word| !word.is_empty())
+            .peekable();
+        let number = |word: &str| {
+            matches!(word, "i" | "ii" | "iii" | "one" | "two" | "three")
+                || word.bytes().all(|b| b.is_ascii_digit())
+        };
+        let mut key = Vec::new();
+        while let Some(word) = words.next() {
+            if matches!(word, "part" | "pt" | "(part")
+                && words
+                    .peek()
+                    .is_some_and(|next| number(next.trim_end_matches(')')))
+            {
+                words.next();
+                continue;
+            }
+            if word
+                .strip_prefix('(')
+                .and_then(|word| word.strip_suffix(')'))
+                .is_some_and(number)
+            {
+                continue;
+            }
+            key.extend(word.chars().filter(|c| c.is_alphanumeric()));
+        }
+        key
+    }
+    let (left, right) = (key(left), key(right));
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let (short, long) = if left.len() <= right.len() {
+        (&left, &right)
+    } else {
+        (&right, &left)
+    };
+    let same = short.iter().zip(long).take_while(|(a, b)| a == b).count();
+    short == long
+        || (short.len() >= 8
+            && match long.len() - short.len() {
+                // One letter changed, or one added. Never a number.
+                0 if short[same].is_numeric() || long[same].is_numeric() => false,
+                1 if long[same].is_numeric() => false,
+                0 => short[same + 1..] == long[same + 1..],
+                1 => short[same..] == long[same + 1..],
+                _ => false,
+            })
 }
 
 async fn listed(client: &Client, season: Uuid, language: &str) -> Result<BTreeSet<Uuid>> {
@@ -448,5 +574,32 @@ impl Sidecars<'_> {
                         })
                     })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alike;
+
+    #[test]
+    fn titles_of_one_episode() {
+        for (left, right) in [
+            ("The Finale: Part 2", "The Finale"),
+            ("The Dummy Twins", "The Dummy Twins (2)"),
+            ("Sexual Harrassment", "Sexual Harassment"),
+            ("Caterham Seven", "Caterham Seven"),
+            ("The Dakota Boys", "The Dakota Boys!"),
+        ] {
+            assert!(alike(left, right), "{left} / {right}");
+        }
+        for (left, right) in [
+            ("Art", "Ant"),
+            ("Ma'ternal Affairs", "The Dummy Twins"),
+            ("Spanish Fly", "Sexual Harassment"),
+            ("Episode 1", "Episode 2"),
+            ("", ""),
+        ] {
+            assert!(!alike(left, right), "{left} / {right}");
+        }
     }
 }

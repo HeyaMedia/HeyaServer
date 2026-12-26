@@ -1324,7 +1324,17 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
     index.records.get_mut(&tv).unwrap()["record"]["ids"] = json!({"tmdb":"777"});
     let season = index.edition("season", "Season 1", json!({"series_id":"100","number":1}));
     index.link(tv, "season", season, json!({"position":1}));
-    for (title, number) in ["Alpha", "Beta", "Gamma", "Delta"].into_iter().zip(1..) {
+    for (title, number) in [
+        "Alpha",
+        "Beta",
+        "Gamma",
+        "Delta",
+        "Echo (1)",
+        "Foxtrot Harbor",
+    ]
+    .into_iter()
+    .zip(1..)
+    {
         let id = index.edition(
             "episode",
             title,
@@ -1335,12 +1345,13 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
         index.records.get_mut(&id).unwrap()["record"]["ids"] =
             json!({"tvdb":format!("2{number}"),"tmdb_order":format!("777/1/{slot}")});
         index.link(season, "episode", id, json!({"position":number}));
+        index.link(tv, "episode", id, json!({}));
     }
     let metadata = Metadata::start(index).await;
     metadata.configure(&mut service, cache.path());
     let folder = root.path().join("Red Harbor/Season 01");
     fs::create_dir_all(&folder).unwrap();
-    for number in 1..=4 {
+    for number in 1..=6 {
         File::create(folder.join(format!("Red Harbor - S01E0{number}.mkv"))).unwrap();
     }
     // The show's own TMDB ID, which the slot of an episode is made from.
@@ -1351,11 +1362,15 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
     .unwrap();
     // The second states its own ID, the third that of another record, the
     // fourth has no NFO.
-    for (number, id) in [(2, 22), (3, 99)] {
+    // The fifth and sixth state their own IDs. The title of the fifth is its
+    // own, that of the sixth is another episode's, so its ID was given by
+    // position.
+    for (number, id, title) in [(2, 22, ""), (3, 99, ""), (5, 99, ""), (6, 99, "")] {
         fs::write(
             folder.join(format!("Red Harbor - S01E0{number}.nfo")),
             format!(
-                "<episodedetails><season>1</season><episode>{number}</episode>\
+                "<episodedetails><title>{title}</title><season>1</season>\
+                 <episode>{number}</episode>\
                  <uniqueid type=\"tvdb\">{id}</uniqueid></episodedetails>"
             ),
         )
@@ -1388,7 +1403,9 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
         (1, None, true),
         (2, None, true),
         (3, refused.clone(), false),
-        (4, refused, false),
+        (4, refused.clone(), false),
+        (5, refused.clone(), false),
+        (6, refused.clone(), false),
     ];
     for _ in 0..60 {
         service.cli(&["metadata", "sync"]).await;
@@ -1398,6 +1415,45 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     assert_eq!(episodes().await, expected);
+
+    // Their own IDs and titles arrive, and they are read again. The fifth's
+    // title is its own, with its part. The sixth's is another episode's, so
+    // its ID was given by position: it stays refused.
+    for (number, id, title) in [(5, 25, "Echo: Part 1"), (6, 26, "Alpha")] {
+        fs::write(
+            folder.join(format!("Red Harbor - S01E0{number}.nfo")),
+            format!(
+                "<episodedetails><title>{title}</title><season>1</season>\
+                 <episode>{number}</episode>\
+                 <uniqueid type=\"tvdb\">{id}</uniqueid></episodedetails>"
+            ),
+        )
+        .unwrap();
+    }
+    scan(&service, "shows").await;
+    sqlx::query(
+        "UPDATE entity_metadata m SET next_retry_at=now(),attempts=0 FROM tv_episodes t
+         WHERE t.id=m.entity_id AND t.episode_number IN (5,6)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let after = vec![
+        (1, None, true),
+        (2, None, true),
+        (3, refused.clone(), false),
+        (4, refused.clone(), false),
+        (5, None, true),
+        (6, refused, false),
+    ];
+    for _ in 0..60 {
+        service.cli(&["metadata", "sync"]).await;
+        if episodes().await == after {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(episodes().await, after);
 }
 
 /// A refused episode gets one more try each time its season or its show is

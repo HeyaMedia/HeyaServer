@@ -1233,7 +1233,8 @@ async fn publish(
             if key == "tmdb_order"
                 && matches!(kind, "episode" | "anime_episode")
                 && let Some(tvdb) = record.ids.get("tvdb")
-                && hierarchy::sidecar_names(pool, job.id, tvdb, kind == "episode").await?
+                && hierarchy::sidecar_names(client, pool, job.id, record, tvdb, kind == "episode")
+                    .await?
             {
                 continue;
             }
