@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.11 - 2026-12-26
+
 ### Added
 
 - An administrator can name the home networks and the trusted proxies of the server, under `/v1/admin/network`. Behind a trusted proxy the server knows each client by its own address, so one wrong password no longer slows down everybody.
