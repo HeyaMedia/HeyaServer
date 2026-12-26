@@ -9,6 +9,20 @@ pub(super) async fn banner_choice(pool: &PgPool, user: Uuid) -> sqlx::Result<Opt
         .await
 }
 
+/// Whether a part of Home shows films and shows alone. The copies in music are
+/// many, and such a part need not read them.
+pub(super) async fn only_video(
+    pool: &PgPool,
+    user: Uuid,
+    part: Option<&str>,
+) -> sqlx::Result<bool> {
+    Ok(match part {
+        Some("watching" | "for-you" | "top-rated") => true,
+        Some("banner") => banner_choice(pool, user).await?.as_deref() != Some("music"),
+        _ => false,
+    })
+}
+
 /// The candidates for the banner in order, by the account's choice.
 pub(super) async fn banner(
     pool: &PgPool,

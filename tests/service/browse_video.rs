@@ -554,6 +554,26 @@ async fn details(
             .await["shelves"]["results"],
         json!([matrix])
     );
+    // A part of Home has the same titles as the whole page.
+    let home = page(api, "?view=home").await;
+    assert_eq!(home["shelves"]["continuing"], json!([matrix]));
+    for (part, shelf) in [
+        ("watching", "continuing"),
+        ("banner", "continuing"),
+        ("top-rated", "top"),
+    ] {
+        let alone = page(api, &format!("?view=home&part={part}")).await;
+        assert_eq!(alone["shelves"][shelf], home["shelves"][shelf], "{part}");
+        for item in rows(&alone["items"]) {
+            let whole = rows(&home["items"])
+                .iter()
+                .find(|whole| whole["id"] == item["id"]);
+            assert_eq!(
+                Some(&item["children"]),
+                whole.map(|whole| &whole["children"])
+            );
+        }
+    }
     for item in [matrix, &ids["episode1"], &ids["show"]] {
         api.request(
             Method::PUT,

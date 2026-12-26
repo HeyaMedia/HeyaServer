@@ -229,6 +229,12 @@ async fn browse(
         }
         page.smart = Some(rules);
     }
+    if matches!(f.view, View::Home)
+        && f.section.is_none()
+        && home::only_video(&pool, user, f.part.as_deref()).await?
+    {
+        f.group = Some("video".into());
+    }
     // What nobody has started tells what others have started.
     if matches!(f.view, View::Shuffle)
         && f.filter.as_deref() == Some("unwatched_everyone")
