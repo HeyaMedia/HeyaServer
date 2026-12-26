@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Compare the migrations with the last release: a released one never changes,
-# and a new one has a number of its own above them.
+# and a new one has a number of its own above them. With `--last`, only name it.
 set -euo pipefail
 
-last=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*')
+# The commit may have the tag of a new release itself, so its parent is asked.
+last=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' HEAD^)
+if [[ "${1:-}" == --last ]]; then
+    echo "$last"
+    exit
+fi
 changed=$(git diff --name-status --no-renames "$last" -- migrations | awk '$1 != "A"')
 if [[ -n "$changed" ]]; then
     printf 'Migrations of %s changed:\n%s\n' "$last" "$changed" >&2
