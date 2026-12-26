@@ -39,6 +39,10 @@ impl Params {
         )
     }
 
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(name, _)| name.as_str())
+    }
+
     /// The plain values of a JSON body, so that a body and an address are read
     /// alike. Some apps send no body at all.
     pub(super) fn body(body: &[u8]) -> Answer<Self> {

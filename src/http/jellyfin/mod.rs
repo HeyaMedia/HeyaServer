@@ -10,6 +10,7 @@ mod conversion;
 mod images;
 mod item;
 mod lists;
+mod log;
 mod marks;
 mod media;
 mod music;
@@ -249,6 +250,7 @@ fn routes() -> Router<PgPool> {
         )
         .method_not_allowed_fallback(unsupported)
         .fallback(unsupported)
+        .layer(middleware::from_fn(log::write))
 }
 
 /// Asked only of someone who is signed in, so that a stranger learns nothing.
@@ -280,6 +282,12 @@ async fn gate(State(gate): State<Gate>, mut request: Request, next: Next) -> Res
         None => None,
     };
     let Some(uri) = ours else {
+        // An app takes the page of the browser client for a broken answer, such
+        // as when Infuse looks for its plug-in.
+        if let Some(asked) = log::Asked::elsewhere(&request) {
+            asked.answered(StatusCode::NOT_FOUND, "not_for_apps");
+            return ApiError::new(StatusCode::NOT_FOUND, "route_not_found").into_response();
+        }
         return match gate.web {
             Some(web) => web.serve(request).await,
             None if request.uri().path() == "/" => Redirect::temporary("/docs").into_response(),

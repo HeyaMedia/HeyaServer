@@ -7,11 +7,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- The server log has a line for each request of a Jellyfin app: the route, the names of the parameters, the answer and the program. It holds no titles, names or tokens. This shows what an app needs that Heya does not have.
 - Home, the TV page and the list of series find the next episode of each show faster.
 
 ### Fixed
 
 - Home opens fast again for an account with many watched episodes. After an import of 15,000 plays it took up to ten seconds.
+- Jellyfin apps learn whether the account may download. Before, Heya always said no, and Infuse probably plays nothing then.
+- A Jellyfin app that asks for an address Heya does not have gets the answer "not found". Before, some addresses gave it the page of the browser client.
 - A film, an episode or a song that plays goes on when the server is restarted or updated. Before, the player had to start it anew, and Jellyfin apps stopped.
 
 ## 0.1.8 - 2026-12-26

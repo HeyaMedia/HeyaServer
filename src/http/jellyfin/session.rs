@@ -207,7 +207,16 @@ fn tokens(query: Option<&str>, headers: &HeaderMap) -> (Vec<String>, usize) {
 
 /// Whether a request has a token of any kind, also one that opens nothing.
 pub(super) fn says_token(parts: &Parts) -> bool {
-    !tokens(parts.uri.query(), &parts.headers).0.is_empty()
+    has_token(parts.uri.query(), &parts.headers)
+}
+
+pub(super) fn has_token(query: Option<&str>, headers: &HeaderMap) -> bool {
+    !tokens(query, headers).0.is_empty()
+}
+
+/// Whether a request names an app in the way of Jellyfin's apps.
+pub(super) fn names_app(headers: &HeaderMap) -> bool {
+    Device::headers(headers).any(|device| device.client.is_some())
 }
 
 /// The token of a request. None without one, and when two differ.
@@ -334,7 +343,7 @@ pub(super) async fn by_id(caller: Caller, Path(account): Path<String>) -> Answer
 
 /// Heya does not offer these to an app, or not yet. An administrator is an
 /// ordinary account here: no route changes the server.
-const NOT_ALLOWED: [&str; 17] = [
+const NOT_ALLOWED: [&str; 16] = [
     "IsAdministrator",
     "IsDisabled",
     "EnableCollectionManagement",
@@ -346,7 +355,6 @@ const NOT_ALLOWED: [&str; 17] = [
     "EnableLiveTvAccess",
     "ForceRemoteSourceTranscoding",
     "EnableContentDeletion",
-    "EnableContentDownloading",
     "EnableSyncTranscoding",
     "EnableMediaConversion",
     "EnableAllChannels",
@@ -376,6 +384,7 @@ fn policy(caller: &Caller) -> Value {
         // Apps offer a choice of quality by these.
         "EnableAudioPlaybackTranscoding": true,
         "EnablePlaybackRemuxing": true,
+        "EnableContentDownloading": caller.rights.permissions.may_download,
         "EnableVideoPlaybackTranscoding": caller.rights.limits.may_convert_video,
         "EnabledFolders": libraries,
         "InvalidLoginAttemptCount": 0,

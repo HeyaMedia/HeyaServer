@@ -203,5 +203,23 @@ async fn a_choice_follows_the_show_by_every_way_in() {
         let picture = picture.iter().find(|s| s["Type"] == "Video").unwrap();
         assert_eq!(picture["Width"], width, "{info}");
     }
+    // Infuse plays only what it may download, and looks for a plug-in that Heya
+    // does not have. The page of the browser client would be a broken answer.
+    assert_eq!(signed["User"]["Policy"]["EnableContentDownloading"], true);
+    let ask = async |path: String| {
+        let request = client.get(running.url(&path)).header("X-Emby-Token", token);
+        request
+            .header("User-Agent", "Infuse/8")
+            .send()
+            .await
+            .unwrap()
+    };
+    let title: Value = ask(format!("/Items/{}", next.simple()))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(title["CanDownload"], true, "{title}");
+    assert_eq!(ask("/InfuseSync/Test".into()).await.status().as_u16(), 404);
     running.stop().await;
 }

@@ -44,6 +44,7 @@ Live TV and watching together are missing.
 | [Feishin](https://github.com/jeffvli/feishin) 1.17.0, its web version | Music works: signing in, browsing, search, playing, seeking, the next song, lyrics, favorites and playlists. Some covers are missing. Its desktop version was not tried |
 
 Feishin plays songs through the address for downloads. So the account needs the right to download.
+Infuse was not tried yet. By what is known of it, it plays a film only when the account has this right.
 The browser stops web apps that run on another address, such as Feishin's web version. Apps for a computer or a phone are not affected.
 
 After a change from a text subtitle to a picture subtitle, Jellyfin Web can show the old line once more.

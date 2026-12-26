@@ -40,7 +40,11 @@ impl IntoResponse for Refusal {
         if let Self::Invalid(field) = self {
             body["errors"] = json!({field: ["The value is not valid."]});
         }
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Self::Invalid(field) = self {
+            response.extensions_mut().insert(super::log::Field(field));
+        }
+        response
     }
 }
 

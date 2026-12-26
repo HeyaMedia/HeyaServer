@@ -110,6 +110,8 @@ pub(super) struct Item {
     /// Only for a title with several versions.
     pub media_source_count: Option<usize>,
     pub media_sources: Option<Vec<MediaSource>>,
+    /// The download right of the account. Infuse plays a title only with it.
+    pub can_download: Option<bool>,
     /// The place in a playlist, by which an app moves or removes it.
     pub playlist_item_id: Option<String>,
     #[serde(flatten)]
@@ -123,7 +125,6 @@ pub(super) struct Item {
 #[serde(rename_all = "PascalCase")]
 pub(super) struct More {
     can_delete: bool,
-    can_download: bool,
     play_access: &'static str,
     enable_media_source_display: bool,
     display_preferences_id: String,
@@ -334,6 +335,10 @@ pub(super) async fn read(
         let pictures = pictures.remove(&row.id).unwrap_or_default();
         let sources = files.remove(&row.id);
         let mut item = card(row, kind, details, &pictures, &codes, sources, parts);
+        item.can_download = (parts != Parts::Card).then(|| {
+            caller.rights.permissions.may_download
+                && item.media_sources.as_ref().is_some_and(|s| !s.is_empty())
+        });
         item.server_id.clone_from(&server);
         items.push(item);
     }
