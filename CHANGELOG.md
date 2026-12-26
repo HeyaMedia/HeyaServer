@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.10 - 2026-12-26
+
 ### Added
 
 - The rows of Home, films, TV, books, Music and a title's page say what stands inside their English titles, such as the artist or the genre, in `title_say`. A client in another language can then make the title itself.
