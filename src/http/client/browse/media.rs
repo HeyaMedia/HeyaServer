@@ -55,7 +55,7 @@ pub(super) enum MusicAlbumShelf {
 pub(super) const HISTORY_MIN: i64 = 4;
 
 /// One album of the account's history, as the libraries now show it.
-#[derive(Clone, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
 pub(super) struct Heard {
     album: Uuid,
     artist: Option<Uuid>,
@@ -68,6 +68,40 @@ pub(super) struct Heard {
     last: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Past this many albums, reading every album and artist of the libraries costs
+/// less than looking up the ones that were played. Measured with 83,000 albums;
+/// the turning point grows with the library.
+const LONG_HISTORY: i64 = 4_000;
+
+/// `Heard` from `albums` and `artists`, which are the tables or a part of them.
+macro_rules! heard {
+    ($albums:literal, $artists:literal) => {
+        concat!(
+            "SELECT album.id AS album,album.parent_id AS artist,artist.id IS NOT NULL AS with_artist,
+                coalesce(album.kind='album' AND artist.kind='artist'
+                    AND artist.library_id=album.library_id,false) AS in_artists,
+                h.plays,h.taste,h.last_played_at AS last
+             FROM account_album_plays h JOIN ",
+            $albums,
+            " album ON album.id=h.album_id AND album.available AND album.library_id=ANY($2)
+             LEFT JOIN ",
+            $artists,
+            " artist ON artist.id=album.parent_id AND artist.available
+             WHERE h.account_id=$1"
+        )
+    };
+}
+const HEARD_FEW: &str = heard!("entities", "entities");
+/// The parts give `kind` and `available` as constants: asked for as columns, they
+/// would take every row from the table instead of the index.
+const HEARD_MANY: &str = concat!(
+    "WITH here AS MATERIALIZED (SELECT id,parent_id,library_id,'album' AS kind,true AS available FROM entities
+         WHERE kind='album' AND available AND library_id=ANY($2)),
+     performers AS MATERIALIZED (SELECT id,library_id,'artist' AS kind,true AS available FROM entities
+         WHERE kind='artist' AND available AND library_id=ANY($2)) ",
+    heard!("here", "performers")
+);
+
 /// What the account played in these libraries, read once for a request: a long
 /// history has thousands of albums, and every shelf of it needs the same ones.
 async fn listened<'a>(
@@ -78,21 +112,18 @@ async fn listened<'a>(
 ) -> sqlx::Result<Cow<'a, [Heard]>> {
     let read = async || {
         fold_plays(pool, user).await?;
-        sqlx::query_as::<_, Heard>(
-            "SELECT album.id AS album,album.parent_id AS artist,artist.id IS NOT NULL AS with_artist,
-                coalesce(album.kind='album' AND artist.kind='artist'
-                    AND artist.library_id=album.library_id,false) AS in_artists,
-                h.plays,h.taste,h.last_played_at AS last
-             FROM account_album_plays h
-             JOIN entities album ON album.id=h.album_id AND album.available
-                 AND album.library_id=ANY($2)
-             LEFT JOIN entities artist ON artist.id=album.parent_id AND artist.available
-             WHERE h.account_id=$1",
+        let long: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM account_album_plays WHERE account_id=$1 OFFSET $2)",
         )
         .bind(user)
-        .bind(libs)
-        .fetch_all(pool)
-        .await
+        .bind(LONG_HISTORY)
+        .fetch_one(pool)
+        .await?;
+        sqlx::query_as::<_, Heard>(if long { HEARD_MANY } else { HEARD_FEW })
+            .bind(user)
+            .bind(libs)
+            .fetch_all(pool)
+            .await
     };
     let (of, rows) = copies
         .listened
@@ -907,6 +938,25 @@ mod album_plays_tests {
                SELECT md5(a)::uuid,md5(t)::uuid,'ms',n,now()-n*interval '100 days'
                FROM (VALUES ('me','1',1),('me','3',3),('you','1',2),('you','4',5)) AS s(a,t,n);").await?;
         check(&pool, "new plays").await?;
+        // A long history is read another way, with the same rows.
+        let me: Uuid = sqlx::query_scalar("SELECT md5('me')::uuid")
+            .fetch_one(&pool)
+            .await?;
+        let libs: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM libraries")
+            .fetch_all(&pool)
+            .await?;
+        let mut both = Vec::new();
+        for sql in [HEARD_FEW, HEARD_MANY] {
+            let mut rows = sqlx::query_as::<_, Heard>(sql)
+                .bind(me)
+                .bind(&libs)
+                .fetch_all(&pool)
+                .await?;
+            rows.sort_by_key(|heard| heard.album);
+            both.push(rows);
+        }
+        assert_eq!(both[0].len(), 2);
+        assert_eq!(both[0], both[1]);
 
         // Two writers on the same albums, while a third reads.
         let write = async |song: &'static str, account: &'static str| -> anyhow::Result<()> {
