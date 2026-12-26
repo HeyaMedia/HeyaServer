@@ -848,10 +848,13 @@ async fn metadata(
         .execute(db)
         .await
         .unwrap();
-    assert_eq!(
-        admin.get("metadata?state=needs_selection").await[0]["candidates"][0]["candidate"],
-        json!(candidate)
-    );
+    // The list does not wait for candidates. They follow in a later answer.
+    let waiting = eventually("the candidates", async || {
+        let row = admin.get("metadata?state=needs_selection").await[0].take();
+        (row["candidates_pending"] == false).then_some(row)
+    })
+    .await;
+    assert_eq!(waiting["candidates"][0]["candidate"], json!(candidate));
     let select = format!("{target}/select");
     admin
         .send(
