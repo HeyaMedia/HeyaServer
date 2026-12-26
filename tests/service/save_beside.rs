@@ -387,11 +387,14 @@ async fn pictures_and_sheets_go_along_with_a_moved_video() {
     })
     .await;
     worker.stop().await;
-    let looked = async || -> bool {
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM saved_titles)")
-            .fetch_one(&db)
-            .await
-            .unwrap()
+    // Not by the row in `saved_titles`: new sheets take it away again.
+    let saved = async || -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM river_job WHERE kind='save_beside' AND state='completed')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
     };
     let save = async || {
         sqlx::raw_sql("DELETE FROM saved_titles; DELETE FROM river_job")
@@ -402,7 +405,7 @@ async fn pictures_and_sheets_go_along_with_a_moved_video() {
         // The limit of the test, with the worker's own words when it runs out.
         if tokio::time::timeout(
             std::time::Duration::from_secs(58),
-            eventually("the film is saved", async || looked().await.then_some(())),
+            eventually("the film is saved", async || saved().await.then_some(())),
         )
         .await
         .is_err()

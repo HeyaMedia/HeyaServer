@@ -10,6 +10,18 @@ use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// The title `$1`, its seasons or albums, and their episodes or songs. Three
+/// looks into an index: one condition with OR reads every title there is.
+macro_rules! parts {
+    () => {
+        "WITH parts AS (
+             SELECT id,changed_at FROM entities WHERE id=$1
+             UNION ALL SELECT id,changed_at FROM entities WHERE parent_id=$1
+             UNION ALL SELECT c.id,c.changed_at FROM entities s
+                 JOIN entities c ON c.parent_id=s.id WHERE s.parent_id=$1) "
+    };
+}
+
 mod queue;
 pub(crate) use queue::{Saver, look_again, look_again_at_file, maintain};
 
@@ -814,16 +826,17 @@ async fn plan(
     if write {
         crate::runtime::keeps_files()?;
     }
-    let files: Vec<Held> = sqlx::query_as(
+    let files: Vec<Held> = sqlx::query_as(concat!(
+        parts!(),
         "SELECT f.library_path_id,f.path,f.id AS file_id,f.content_stamp AS stamp,e.id AS entity_id,e.kind,e.parent_id,
                 p.kind AS parent_kind,p.parent_id AS top_id
-         FROM entities e LEFT JOIN entities p ON p.id=e.parent_id
+         FROM parts JOIN entities e ON e.id=parts.id LEFT JOIN entities p ON p.id=e.parent_id
          JOIN entity_files x ON x.entity_id=e.id JOIN library_files f ON f.id=x.file_id
-         WHERE e.library_id=$1 AND (e.id=$2 OR e.parent_id=$2 OR p.parent_id=$2)
-           AND f.class='primary' AND f.status<>'missing' ORDER BY f.path,x.part_number,e.id",
-    )
-    .bind(library)
+         WHERE e.library_id=$2 AND f.class='primary' AND f.status<>'missing'
+         ORDER BY f.path,x.part_number,e.id",
+    ))
     .bind(id)
+    .bind(library)
     .fetch_all(pool)
     .await?;
     ensure!(!files.is_empty(), "this library has no files of that title");

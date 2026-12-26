@@ -233,14 +233,14 @@ async fn move_sheets(
     sides: &std::collections::HashMap<Uuid, Side>,
     id: Uuid,
 ) -> Result<()> {
-    let rows: Vec<(Uuid, Uuid, String, i64, Vec<u8>, String)> = sqlx::query_as(
-        "SELECT s.id,s.library_path_id,s.path,s.size_bytes,s.sha256,f.path FROM saved_files s
+    let rows: Vec<(Uuid, Uuid, String, i64, Vec<u8>, String)> = sqlx::query_as(concat!(
+        parts!(),
+        "SELECT s.id,s.library_path_id,s.path,s.size_bytes,s.sha256,f.path FROM parts
+         JOIN saved_files s ON s.entity_id=parts.id
          JOIN library_files f ON f.id=s.file_id AND f.library_path_id=s.library_path_id
            AND f.status<>'missing'
-         JOIN entities e ON e.id=s.entity_id LEFT JOIN entities p ON p.id=e.parent_id
-         WHERE coalesce(p.parent_id,e.parent_id,e.id)=$1 AND s.kind='trickplay'
-           AND s.finished_at IS NOT NULL ORDER BY s.path",
-    )
+         WHERE s.kind='trickplay' AND s.finished_at IS NOT NULL ORDER BY s.path",
+    ))
     .bind(id)
     .fetch_all(pool)
     .await?;
@@ -315,12 +315,12 @@ async fn follow(
         .filter(|step| step.written || step.action == Action::Nothing && step.reason.is_none())
         .map(|step| (step.entity_id, step.kind, part(step.kind, &step.path)))
         .collect();
-    let old: Vec<Saved> = sqlx::query_as(
-        "SELECT s.id,s.library_path_id,s.path,s.kind,s.entity_id,s.size_bytes,s.sha256 FROM saved_files s
-         JOIN entities e ON e.id=s.entity_id LEFT JOIN entities p ON p.id=e.parent_id
-         WHERE coalesce(p.parent_id,e.parent_id,e.id)=$1 AND s.original_sha256 IS NULL
-           AND s.finished_at IS NOT NULL",
-    )
+    let old: Vec<Saved> = sqlx::query_as(concat!(
+        parts!(),
+        "SELECT s.id,s.library_path_id,s.path,s.kind,s.entity_id,s.size_bytes,s.sha256
+         FROM parts JOIN saved_files s ON s.entity_id=parts.id
+         WHERE s.original_sha256 IS NULL AND s.finished_at IS NOT NULL",
+    ))
     .bind(id)
     .fetch_all(pool)
     .await?;
@@ -428,14 +428,30 @@ async fn save(pool: &PgPool, args: &Save) -> Result<serde_json::Value> {
     } else {
         started
     };
-    sqlx::query(
-        "INSERT INTO saved_titles(entity_id,looked_at) VALUES($1,$2)
-         ON CONFLICT (entity_id) DO UPDATE SET looked_at=excluded.looked_at",
-    )
+    // An edit or new seek-bar pictures may have come after they were read here.
+    // Without a row the title is looked at again within a minute.
+    let stale: bool = sqlx::query_scalar(concat!(
+        parts!(),
+        "SELECT EXISTS(SELECT FROM parts WHERE changed_at>=$2)
+             OR EXISTS(SELECT FROM parts JOIN entity_files x ON x.entity_id=parts.id
+                 JOIN video_made m ON m.file_id=x.file_id AND m.kind='trickplay'
+                 WHERE m.outcome='made' AND m.at>=$2)",
+    ))
     .bind(args.item_id)
-    .bind(looked)
-    .execute(pool)
+    .bind(started)
+    .fetch_one(pool)
     .await?;
+    let note = if stale {
+        sqlx::query("DELETE FROM saved_titles WHERE entity_id=$1").bind(args.item_id)
+    } else {
+        sqlx::query(
+            "INSERT INTO saved_titles(entity_id,looked_at) VALUES($1,$2)
+             ON CONFLICT (entity_id) DO UPDATE SET looked_at=excluded.looked_at",
+        )
+        .bind(args.item_id)
+        .bind(looked)
+    };
+    note.execute(pool).await?;
     let written = steps.iter().filter(|step| step.written).count();
     let left = steps
         .iter()

@@ -8,9 +8,12 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Changed
 
 - A long list of songs with filters can show its first titles before it has counted them all. A client asks for this with `later=true` and reads the count, the letters and the options afterwards.
+- Titles matched before metadata 0.1.23 lose genres that are none, such as "interview" or the name of a chart. Heya reads only the genres again, once, in the background.
 
 ### Fixed
 
+- The queue keeps the place in a song until its last ten seconds. Before, it lost the place once the song counted as played.
+- Seek-bar pictures that get ready while Heya saves a title are saved beside the video a minute later. Before, they could wait a month.
 - Heya adds its lines to an NFO file again when another program has written the file anew, at most once a day. Radarr does this to most films every day.
 
 ## 0.1.7 - 2026-12-26
