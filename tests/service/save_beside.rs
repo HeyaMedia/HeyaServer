@@ -210,6 +210,61 @@ async fn a_library_that_asks_for_it_is_saved_beside_and_files_follow_their_video
     worker.stop().await;
     assert!(fs::read_to_string(&first).unwrap().contains("Quiet Hill"));
 
+    // Another program puts its own file there, and writes it anew each day.
+    let theirs = "<movie>\n  <title>Quiet Hill</title>\n  <own>stays</own>\n</movie>\n";
+    let again = theirs.replace("stays", "is newer");
+    fs::remove_file(&first).unwrap();
+    for text in [theirs, again.as_str()] {
+        fs::write(&first, text).unwrap();
+        scan().await;
+        ready().await;
+        sqlx::query("UPDATE saved_titles SET looked_at=now()-interval '2 days'")
+            .execute(&db)
+            .await
+            .unwrap();
+        if text == theirs {
+            // Only the second time is there an addition that can be lost.
+            sqlx::query("DELETE FROM saved_titles")
+                .execute(&db)
+                .await
+                .unwrap();
+        } else {
+            // Nothing else is new about the film.
+            sqlx::query("UPDATE entities SET changed_at=now()-interval '9 days'")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let worker = service.start("worker").await;
+        eventually("the lost lines are back", async || {
+            let now = fs::read_to_string(&first).unwrap();
+            (now.len() > text.len() && now.contains("<year>2021</year>")).then_some(())
+        })
+        .await;
+        worker.stop().await;
+        let now = fs::read_to_string(&first).unwrap();
+        assert!(
+            now.contains(if text == theirs { "stays" } else { "is newer" }),
+            "{now}"
+        );
+    }
+    fs::remove_file(&first).unwrap();
+    sqlx::query("DELETE FROM saved_files")
+        .execute(&db)
+        .await
+        .unwrap();
+    scan().await;
+    sqlx::query("DELETE FROM saved_titles")
+        .execute(&db)
+        .await
+        .unwrap();
+    let worker = service.start("worker").await;
+    eventually("the film has our file again", async || {
+        (looked().await == 1 && first.exists()).then_some(())
+    })
+    .await;
+    worker.stop().await;
+
     // Another program gives the video a new name.
     fs::rename(&old, folder.join("Quiet Hill (2021) [1080p].mkv")).unwrap();
     scan().await;

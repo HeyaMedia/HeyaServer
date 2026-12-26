@@ -126,6 +126,15 @@ async fn fill(pool: &PgPool, client: &Client, all: bool) -> Result<()> {
                    AND c.changed_at>now()-interval '3 days'
                    AND c.changed_at>t.looked_at AND t.looked_at<now()-interval '1 day'
                  UNION
+                 -- Radarr writes its files anew each day, without what Heya added.
+                 SELECT e.library_id,t.entity_id FROM saved_files s
+                 JOIN library_files f ON f.library_path_id=s.library_path_id AND f.path=s.path
+                   AND f.status<>'missing' AND f.size_bytes<>s.size_bytes
+                 JOIN entities e ON e.id=s.entity_id LEFT JOIN entities p ON p.id=e.parent_id
+                 JOIN saved_titles t ON t.entity_id=coalesce(p.parent_id,e.parent_id,e.id)
+                 WHERE s.original_sha256 IS NOT NULL AND s.finished_at IS NOT NULL
+                   AND e.library_id=ANY($1) AND t.looked_at<now()-interval '1 day'
+                 UNION
                  SELECT e.library_id,e.id FROM saved_titles t JOIN entities e ON e.id=t.entity_id
                  WHERE t.looked_at<now()-interval '30 days' AND e.available
                    AND e.library_id=ANY($1)) ",

@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Fixed
+
+- Heya adds its lines to an NFO file again when another program has written the file anew, at most once a day. Radarr does this to most films every day.
+
 ## 0.1.7 - 2026-12-26
 
 ### Added
