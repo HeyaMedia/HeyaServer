@@ -1011,6 +1011,24 @@ impl State {
         Some((best, Reservation(keys, None)))
     }
 
+    /// Whether this path failed within minutes, or two others of its card did.
+    /// One card has up to three, and nobody should wait for the last one then.
+    /// Only real failures count: a path that is left out is not marked, so the
+    /// card gets its turn again however many segments are asked meanwhile.
+    fn rests(&self, key: &str, m: &Measurement) -> bool {
+        let failed: Vec<_> = self
+            .failures
+            .iter()
+            .filter(|((workload, d, e), when)| workload == key && when.elapsed() < cooldown(d, e))
+            .map(|((_, d, e), _)| (d, e))
+            .collect();
+        failed.contains(&(&m.decoder, &m.encoder))
+            || cards(m).iter().any(|card| {
+                let of_card = failed.iter().filter(|(d, e)| *d == card || *e == card);
+                of_card.count() > 1
+            })
+    }
+
     /// The path to use, and whether it keeps up. Speed decides between equals.
     /// When nothing keeps up, the processor still gets the least work, but not
     /// from a path that takes more than twice as long as the fastest.
@@ -1023,15 +1041,7 @@ impl State {
     ) -> Option<(&'a Measurement, bool)> {
         let timed: Vec<_> = samples
             .iter()
-            .filter(|m| {
-                m.usable
-                    && !host.is_some_and(|h| h.cooling(key, m))
-                    && !self.failures.contains_key(&(
-                        key.into(),
-                        m.decoder.clone(),
-                        m.encoder.clone(),
-                    ))
-            })
+            .filter(|m| m.usable && !host.is_some_and(|h| h.cooling(key, m)) && !self.rests(key, m))
             .map(|m| {
                 let load = workload_resources(key, m)
                     .iter()
@@ -1419,7 +1429,7 @@ async fn measure(
             complete = false;
             break;
         };
-        if cooling || cards(&sample).iter().any(|card| at_fault(key, card)) {
+        if cooling || rests(key, &sample) {
             // Revisit a skipped path after expiry without recording a fake
             // failed probe or invalidating successful samples.
             complete = false;
@@ -1625,26 +1635,8 @@ fn cards(m: &Measurement) -> Vec<String> {
     cards
 }
 
-/// Whether two paths of this card failed within minutes. One card has up to
-/// three, and nobody should wait for the last one then. A failed sample counts
-/// like a failed segment.
-fn at_fault(key: &str, card: &str) -> bool {
-    let state = STATE.lock().unwrap();
-    let failed = state.failures.iter().filter(|((workload, d, e), when)| {
-        workload == key && (d == card || e == card) && when.elapsed() < cooldown(d, e)
-    });
-    failed.count() > 1
-}
-
-/// Let every path of such a card rest.
-async fn rest(key: &str, samples: &mut Vec<Measurement>) {
-    let (resting, others) = std::mem::take(samples)
-        .into_iter()
-        .partition::<Vec<_>, _>(|m| cards(m).iter().any(|card| at_fault(key, card)));
-    *samples = others;
-    for m in resting {
-        failed(key.to_owned(), m).await;
-    }
+fn rests(key: &str, m: &Measurement) -> bool {
+    STATE.lock().unwrap().rests(key, m)
 }
 
 /// `patience` is how long a graphics card may take for this work. It gets
@@ -1661,7 +1653,6 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
     let devices = devices().await;
     let mut tried = Vec::new();
     let mut samples = measure(key, encode, hardware_decode, &build, &tried, &devices).await;
-    rest(key, &mut samples).await;
     let preference = preference();
     samples.retain(|m| allowed(&preference, &m.decoder, &m.encoder));
     // A real short segment can succeed even when a longer CPU benchmark
@@ -1717,16 +1708,15 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
         } else {
             failed(key.to_owned(), selected.clone()).await;
         }
-        rest(key, &mut samples).await;
         // The others can be unmeasured, because this one was enough.
-        if retries == 0 && !samples.iter().any(|m| m.usable && hardware(m)) {
+        let left = |m: &Measurement| m.usable && hardware(m) && !rests(key, m);
+        if retries == 0 && !samples.iter().any(left) {
             let more = measure(key, encode, hardware_decode, &build, &tried, &devices).await;
             samples.extend(more.into_iter().filter(|m| {
                 hardware(m)
                     && allowed(&preference, &m.decoder, &m.encoder)
                     && !tried.contains(&path(m))
             }));
-            rest(key, &mut samples).await;
         }
     }
     bail!(NO_PIPELINE_LEFT)
@@ -2039,6 +2029,37 @@ mod tests {
         let left = [first, "cpu>mock:10", "cpu>cpu"];
         assert_eq!(measured(dead, 1, &two, &[]).await, left);
         assert_eq!(measured(dead, 1, &two, &[]).await, left);
+
+        // Asking again does not make the rest longer, and after it the card has
+        // its turn, also with the path that was never asked.
+        let paths = |ago: u64| {
+            let mut state = STATE.lock().unwrap();
+            let then = Instant::now() - Duration::from_secs(ago);
+            let own = state.failures.iter_mut().filter(|((w, ..), _)| w == dead);
+            own.map(|(_, when)| *when = then).count()
+        };
+        let third = candidate("mock:10", 1);
+        let third = Measurement {
+            encoder: "cpu".into(),
+            ..third
+        };
+        assert_eq!(paths(100), 2);
+        let before = STATE.lock().unwrap().failures.clone();
+        let (samples, processor) = (vec![third.clone(), candidate("cpu", 900)], "cpu");
+        for _ in 0..3 {
+            let chosen = STATE.lock().unwrap().choose(dead, &samples).unwrap();
+            assert_eq!(chosen.0.decoder, processor);
+            assert_eq!(measured(dead, 1, &two, &[]).await, left);
+        }
+        let after = STATE.lock().unwrap().failures.clone();
+        for (path, when) in before.iter().filter(|((w, ..), _)| w == dead) {
+            assert_eq!(after.get(path), Some(when), "{path:?}");
+        }
+        assert_eq!(after.keys().filter(|(w, ..)| w == dead).count(), 2);
+        assert_eq!(paths(181), 2);
+        let chosen = STATE.lock().unwrap().choose(dead, &samples).unwrap();
+        assert_eq!(chosen.0.decoder, "mock:10");
+        drop(chosen);
 
         // Too much to do on the first card: the second one is measured then.
         let busy = &key("busy");
