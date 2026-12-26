@@ -14,7 +14,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Changed
 
 - The music analysis takes the songs that somebody played or loves first, the latest before the others, so that mixes and similar songs are useful long before a large library is through.
-- Measuring the loudness of a song takes about a third less processor time. FFmpeg decodes, and Heya finds the true peak itself. It can differ by 0.1 or 0.2 dB from an earlier one.
+- Heya finds the true peak of a song itself, without the resampling to 192 kHz that FFmpeg does for it. The peak can differ by 0.1 or 0.2 dB from an earlier one.
 - Files that are gone no longer wait for a confirmation. A file that was replaced leaves no entry behind, and a title without a file is hidden at once. Heya asks only when much is gone at once or a folder shows nothing, because a disk may be away. Plays, marks and playlists stay and are there again when the file returns.
 
 ### Fixed
