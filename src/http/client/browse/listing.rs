@@ -147,6 +147,31 @@ pub(super) fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genres: &[Stri
     sql.push(")))))");
 }
 
+/// The same question asked of each song, for a list that something else has
+/// made short already.
+pub(super) fn song_has_genre(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
+    for (at, owner) in [
+        "entities_details d WHERE d.entity_id=b.id",
+        "entities_details d WHERE d.entity_id=b.parent_id",
+        "entities album JOIN entities_details d ON d.entity_id=album.parent_id
+            WHERE album.id=b.parent_id AND album.kind='album'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sql.push(if at == 0 { " AND (" } else { " OR " })
+            .push("EXISTS(SELECT FROM ")
+            .push(owner)
+            .push(
+                " AND d.key='genre' AND octet_length(d.value)<=2500
+                  AND d.value=ANY(ARRAY(SELECT heya_genre(v) FROM unnest(",
+            )
+            .push_bind(genres.to_vec())
+            .push("::text[]) v)))");
+    }
+    sql.push(")");
+}
+
 pub(super) fn parent_filter(sql: &mut QueryBuilder<Postgres>, ids: Vec<Uuid>) {
     sql.push(" AND b.parent_id IN (SELECT unnest(")
         .push_bind(ids.clone())

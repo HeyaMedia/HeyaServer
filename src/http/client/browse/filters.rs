@@ -296,8 +296,10 @@ impl LibraryFilters {
         self.played.is_some()
     }
 
-    /// The conditions on a row `b` of music of one kind. Each starts from the
-    /// few names, years or plays, not from every title.
+    /// The conditions on a row `b` of music of one kind. One of them leads: it
+    /// names its titles as a list, which the index follows. The others are asked
+    /// of each title, because PostgreSQL compares a title with a second list one
+    /// by one, and that took seconds for a genre or a codec with many songs.
     pub(super) fn apply_music(
         &self,
         sql: &mut QueryBuilder<Postgres>,
@@ -305,8 +307,16 @@ impl LibraryFilters {
         libs: &[Uuid],
         kind: &str,
     ) {
+        let years = !self.year.is_empty()
+            || !self.decade.is_empty()
+            || self.year_from.is_some()
+            || self.year_to.is_some();
+        // A few years have fewer songs than most genres; many years have more.
+        let years_lead = years && kind == "track" && self.few_years();
         if !self.genre.is_empty() {
-            if kind == "track" {
+            if years_lead {
+                song_has_genre(sql, &self.genre);
+            } else if kind == "track" {
                 song_genre_filter(sql, &self.genre);
             } else {
                 sql.push(" AND b.id=ANY(ARRAY(");
@@ -315,26 +325,31 @@ impl LibraryFilters {
             }
         }
         if !self.audio_codec.is_empty() {
-            sql.push(
-                " AND b.id=ANY(ARRAY(SELECT entity_id FROM item_audio_codecs WHERE codec=ANY(",
-            )
+            let leads = self.genre.is_empty() && !years && self.played != Some(true);
+            sql.push(if leads {
+                " AND b.id=ANY(ARRAY(SELECT entity_id FROM item_audio_codecs WHERE codec=ANY("
+            } else {
+                " AND EXISTS(SELECT FROM item_audio_codecs v WHERE v.entity_id=b.id AND v.codec=ANY("
+            })
             .push_bind(self.audio_codec.clone())
-            .push(")))");
+            .push(if leads { ")))" } else { "))" });
         }
-        let years = !self.year.is_empty()
-            || !self.decade.is_empty()
-            || self.year_from.is_some()
-            || self.year_to.is_some();
         if years && kind == "track" {
             // A song has the year of its album, which is `b` in here.
-            sql.push(
-                " AND b.parent_id=ANY(ARRAY(SELECT b.id FROM entities b
+            let leads = years_lead || self.genre.is_empty() && self.audio_codec.is_empty();
+            sql.push(if leads {
+                " AND b.parent_id=ANY(ARRAY("
+            } else {
+                " AND b.parent_id IN ("
+            })
+            .push(
+                "SELECT b.id FROM entities b
                     WHERE b.kind='album' AND b.available AND b.library_id=ANY(",
             )
             .push_bind(libs)
             .push(")");
             self.years(sql);
-            sql.push("))");
+            sql.push(if leads { "))" } else { ")" });
         } else if years {
             self.years(sql);
         }
@@ -363,6 +378,13 @@ impl LibraryFilters {
             .push_bind(user)
             .push(")");
         }
+    }
+
+    /// Whether the years asked for are at most twenty or so.
+    fn few_years(&self) -> bool {
+        !self.year.is_empty()
+            || (1..=2).contains(&self.decade.len())
+            || matches!((self.year_from,self.year_to),(Some(from),Some(to)) if to-from<20)
     }
 
     fn years(&self, sql: &mut QueryBuilder<Postgres>) {
