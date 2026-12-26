@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.8 - 2026-12-26
+
 ### Added
 
 - A library on a share can be watched for changes when its folder has a local path on the server. Heya then scans only the folders that changed.
