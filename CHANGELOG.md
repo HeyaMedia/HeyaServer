@@ -12,6 +12,7 @@ The first public version of the new Heya Server.
 - Movies, series, anime, music, books and comics, from local folders and SMB shares. Files are only read.
 - Scans that resume after a stop, optional folder watching, and NAS files that stay the same when names or times shift.
 - Local trailers, extras, NFO files and artwork beside movies and episodes.
+- A folder on an SMB share can also have a local path, and a folder belongs to one library.
 - Editing of details and artwork, files assigned by hand, and mixed-up seasons found and moved.
 
 ### Matching
@@ -19,6 +20,7 @@ The first public version of the new Heya Server.
 - Titles, seasons and episodes matched through Heya Metadata, including absolute anime numbering and double episodes.
 - Songs matched by tags, album track lists, store IDs and AcoustID fingerprints. Unsure matches wait for review.
 - Separate artists for shared names, joint credits split, and wrong tags corrected.
+- Viewing orders for series, and collections of related anime.
 
 ### Playback
 
@@ -31,12 +33,19 @@ The first public version of the new Heya Server.
 - Shared queues, playlists, smart lists, mixes, radio, moods and tempo, and search that forgives typos.
 - Sonic analysis for similar songs, journeys and search by description.
 - Play history, statistics, and ListenBrainz and Last.fm connections.
+- Imports of listening history from ListenBrainz and Last.fm, which go on after a restart.
+- Sign-in with Plex, linked Plex playlists, and an import of what was watched and heard there, with a preview and an undo.
 
 ### Installation
 
 - Container images for AMD64 and ARM64 with jellyfin-ffmpeg, plus NVIDIA CUDA and Intel OpenVINO variants.
 - The server serves the browser client from `HEYA_WEB_DIR`.
 
+### Apps of others
+
+- APIs for Jellyfin and Subsonic apps. Both are off until an administrator turns them on.
+
 ### Administration
 
+- Limits per account for age ratings, streaming quality, streams at once, downloads and editing.
 - Accounts with access per library, API tokens, work windows, job names, logs, storage and a support file.
