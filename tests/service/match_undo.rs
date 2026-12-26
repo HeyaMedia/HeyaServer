@@ -804,7 +804,8 @@ async fn an_nfo_with_the_id_of_the_record_asks_nothing() {
     };
 
     let page = review("attention").await;
-    assert_eq!(page["counts"]["pending"], 1, "{page}");
+    // The second film, and the third one, which waits for its lookup.
+    assert_eq!(page["counts"]["pending"], 2, "{page}");
     assert_eq!(page["counts"]["matched"], 1, "{page}");
     assert!(of(&page, films[0].0).is_none(), "{page}");
     let row = of(&page, films[1].0).unwrap();
