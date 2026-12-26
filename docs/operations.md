@@ -119,10 +119,11 @@ Pruning uses modification time, accepts only generated archive names and keeps a
 3. Configure the recovery role with permission to create databases on that cluster.
 4. Run `python3 scripts/database.py "$ARCHIVES" restore-new ARCHIVE_FILENAME`.
 5. Record the new `heya_restore_…` name. The command accepts no target database and never cleans an existing database.
-6. Point an isolated copy of the original binary at that database. Keep workers and the scheduler stopped.
-7. Run `heya ready`. Inspect accounts, grants, library definitions and representative progress privately.
-8. Revoke restored sign-ins before reconnecting clients. Review restored jobs, secrets, mount identities and schedules.
-9. Obtain separate cutover approval. Stop writers and reconcile changes since the backup before switching any service configuration.
+6. Run `vacuumdb --analyze --jobs 3` on the new database. Without it, long lists open slowly after a restore.
+7. Point an isolated copy of the original binary at that database. Keep workers and the scheduler stopped.
+8. Run `heya ready`. Inspect accounts, grants, library definitions and representative progress privately.
+9. Revoke restored sign-ins before reconnecting clients. Review restored jobs, secrets, mount identities and schedules.
+10. Obtain separate cutover approval. Stop writers and reconcile changes since the backup before switching any service configuration.
 
 A failed restore leaves its new database isolated for review. Repeat with a fresh name after correcting the cause.
 The archive omits role ownership and access-control lists. Reapply the intended database privileges separately.
