@@ -517,6 +517,16 @@ impl Client {
         }
         self.bulk_direct(request).await
     }
+    /// Only the genres of up to 500 items. An unknown ID is left out.
+    pub async fn genres(&self, ids: Vec<Uuid>) -> Result<Vec<ItemGenres>> {
+        get(
+            self,
+            self.http
+                .post(self.url("catalog/genres"))
+                .json(&GenreIds { ids }),
+        )
+        .await
+    }
     /// Read these records by themselves. For single changes of records that
     /// the caller has already: the document of an artist can hold thousands.
     pub async fn changed(&self, request: &CatalogBulk) -> Result<CatalogBulkPage> {

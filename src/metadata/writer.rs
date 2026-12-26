@@ -197,7 +197,7 @@ pub(super) fn keywords<'a>(
 
 /// MusicBrainz marks names such as "[unknown]" with a label that stands among
 /// the genres.
-fn is_genre(name: &str) -> bool {
+pub(super) fn is_genre(name: &str) -> bool {
     !["special purpose", "special purpose artist"]
         .iter()
         .any(|label| name.trim().eq_ignore_ascii_case(label))

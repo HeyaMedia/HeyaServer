@@ -554,6 +554,20 @@ impl CatalogBundle {
     }
 }
 
+/// Items whose genres alone are asked for.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GenreIds {
+    /// 1 to 500 canonical IDs.
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ItemGenres {
+    pub id: Uuid,
+    /// The same names in the same order as in the record of the item.
+    pub genres: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CatalogBulkPage {
     pub items: Vec<CatalogBundle>,

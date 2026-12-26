@@ -40,6 +40,8 @@ mod dashboard;
 mod edition_queue;
 #[path = "service/folder_albums.rs"]
 mod folder_albums;
+#[path = "service/genre_rule.rs"]
+mod genre_rule;
 #[cfg(target_os = "macos")]
 #[path = "service/videotoolbox.rs"]
 mod hardware;

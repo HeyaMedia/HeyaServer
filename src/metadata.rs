@@ -13,6 +13,7 @@ mod documents;
 mod edits;
 mod episodes;
 mod evidence;
+mod genres;
 mod hierarchy;
 mod items;
 mod joint_artists;
