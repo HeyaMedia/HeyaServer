@@ -196,6 +196,8 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
                 &["invalid_input", "admin_limit"]
             } else if id == "adminSetNetwork" {
                 &["invalid_input", "invalid_network", "too_many"]
+            } else if id == "adminTryPort" {
+                &["invalid_input", "invalid_port"]
             } else if id == "adminSetServerAddresses" {
                 &["invalid_input", "invalid_address", "too_many"]
             } else {
@@ -267,6 +269,7 @@ pub(super) fn admin<'a>(op: TransformOperation<'a>, id: &'static str) -> Transfo
             "library_folder_empty",
         ],
         "adminVacuumDatabase" => &["vacuum_running"],
+        "adminTryPort" => &["check_running", "offline"],
         "adminSetNetwork" | "adminSetServerAddresses" => &["changed_meanwhile"],
         "adminJobAction" => &["run_schedule_again", "not_retryable", "job_finalized"],
         _ => &[],

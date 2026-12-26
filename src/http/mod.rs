@@ -31,6 +31,7 @@ mod people;
 mod playback;
 mod players;
 mod profile;
+mod reach;
 mod rooms;
 pub(crate) mod say;
 mod server;
@@ -126,6 +127,7 @@ pub fn documented() -> (Router<PgPool>, OpenApi) {
         .merge(people::routes())
         .merge(rooms::routes())
         .merge(server::routes())
+        .merge(reach::routes())
         .layer(middleware::from_fn(|request: Request, next: Next| {
             // Confirming held files asks the storage for each one, which takes
             // longer than other changes on a slow share. A link of a list talks

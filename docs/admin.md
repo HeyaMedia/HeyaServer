@@ -89,6 +89,7 @@ Trust only addresses that a client cannot use itself. Whoever sends from one can
 - Clients get the list after they sign in, with the best address for where they are first.
 - In a container the server finds no address that others can use. `container` is then true. Add the address that you type in the client.
 - A client moves to another address only after the server there proves that it is the same one.
+- `POST /network/reach` with a `port` asks heya.media whether that port of your public address leads to this server. heya.media learns the address and the port, and stores neither.
 - The ID and the key of the server come from `keys` in `HEYA_DATA_DIR`. Back it up. With a new key, clients see another server.
 
 ### Restart

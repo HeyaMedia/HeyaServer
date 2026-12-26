@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- An administrator can try from outside whether a port leads to this server, under `/v1/admin/network/reach`. heya.media tells the public address and calls the port there. It stores neither.
+
 ## 0.1.12 - 2026-12-26
 
 ### Added

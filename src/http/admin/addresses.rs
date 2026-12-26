@@ -1,11 +1,24 @@
 //! The addresses of this server that an administrator adds.
 use super::{network::revision, *};
-use crate::http::server::{self, Address};
+use crate::http::{
+    reach::{self, Reach},
+    server::{self, Address},
+};
 
 const MOST: usize = 32;
 
 pub(super) fn routes() -> ApiRouter<PgPool> {
-    ApiRouter::new().api_route(
+    ApiRouter::new()
+        .api_route(
+            "/v1/admin/network/reach",
+            post_with(try_port, |op| {
+                admin(op, "adminTryPort")
+                    .summary("Try from outside whether a port leads to this server")
+                    .description("heya.media tells the public IPv4 address and calls the port there, for up to 8 seconds. It learns the address and the port and stores neither. `open` null means that it cannot tell: it asked from the same home and got no answer, or the port is 443, where most servers speak TLS only.")
+                    .response::<200, Json<Reach>>()
+            }),
+        )
+        .api_route(
         "/v1/admin/network/addresses",
         get_with(read, |op| {
             admin(op, "adminServerAddresses")
@@ -39,6 +52,17 @@ struct SetServerAddresses {
     /// At most 32.
     own: Vec<Address>,
     revision: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TryPort {
+    /// The public port at the router: 80, 443, or from 1024.
+    port: u16,
+}
+
+async fn try_port(_: Admin, Json(input): Json<TryPort>) -> Result<Json<Reach>> {
+    reach::check(input.port).await.map(Json)
 }
 
 fn number(own: &[Address]) -> u64 {

@@ -291,3 +291,77 @@ async fn a_client_can_tell_that_another_address_is_the_same_server() {
     assert_ne!(other["server_id"], list["server_id"]);
     assert_ne!(other["key"], list["key"]);
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn an_administrator_tries_a_port_from_outside() {
+    use sha2::{Digest, Sha256};
+    const TRY: &str = "/v1/admin/network/reach";
+    /// What heya.media does, but on this computer.
+    async fn knock(axum::Json(ask): axum::Json<Value>) -> axum::Json<Value> {
+        let challenge = "0f".repeat(32);
+        let port = ask["port"].as_u64().unwrap();
+        let url = format!("http://127.0.0.1:{port}/v1/server/reach?challenge={challenge}");
+        let mut open = false;
+        if let Ok(answer) = reqwest::get(url).await {
+            assert_eq!(answer.headers()["content-length"], "64");
+            let mut hash = Sha256::new();
+            hash.update(b"heya-reach-v1");
+            hash.update(hex::decode(ask["secret"].as_str().unwrap()).unwrap());
+            hash.update(hex::decode(challenge).unwrap());
+            open = answer.text().await.unwrap() == hex::encode(hash.finalize());
+        }
+        axum::Json(json!({"address":"203.0.113.7","open":open,"same_address":false}))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service_at = listener.local_addr().unwrap();
+    let outside = axum::Router::new().route("/v1/reach", axum::routing::post(knock));
+    tokio::spawn(async move { axum::serve(listener, outside).await.unwrap() });
+
+    let pg = Postgres::start().await;
+    let (url, _db) = pg.database("backend").await;
+    let mut service = Service::new(url);
+    service.setting(
+        "HEYA_TEST_REACH_URL",
+        format!("http://{service_at}/v1/reach"),
+    );
+    service.cli(&["migrate"]).await;
+    let owner = service.create_account("owner", true).await;
+    let viewer = service.create_account("viewer", false).await;
+    let server = service.start("serve").await;
+    let owner = Api::login(&service, &server, &owner).await;
+    let viewer = Api::login(&service, &server, &viewer).await;
+    let question = server.url(&format!("/v1/server/reach?challenge={}", "0f".repeat(32)));
+    let silent = async || reqwest::get(&question).await.unwrap().status().as_u16();
+    let port = reqwest::Url::parse(&server.url("/"))
+        .unwrap()
+        .port()
+        .unwrap();
+
+    assert_eq!(silent().await, 404);
+    viewer
+        .request(Method::POST, TRY, Some(&json!({"port":port})), 403)
+        .await;
+    let problem = owner
+        .request(Method::POST, TRY, Some(&json!({"port":22})), 400)
+        .await;
+    assert_eq!(problem["code"], "invalid_port");
+    let seen = owner
+        .request(Method::POST, TRY, Some(&json!({"port":port})), 200)
+        .await;
+    assert_eq!(
+        seen,
+        json!({"address":"203.0.113.7","open":true,"same_address":false})
+    );
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let seen = owner
+        .request(Method::POST, TRY, Some(&json!({"port":free})), 200)
+        .await;
+    assert_eq!(seen["open"], false);
+    // It answers nobody once the check is over.
+    assert_eq!(silent().await, 404);
+}
