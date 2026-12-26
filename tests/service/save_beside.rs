@@ -137,7 +137,10 @@ async fn details_beside_a_film_are_written_and_never_confirm_themselves() {
     assert!(text(own).contains("<title>Mine</title>"));
     let other = "<movie><title>Other</title><imdbid>tt9999999</imdbid></movie>";
     write(shared, other);
-    scan().await;
     assert_eq!(plan(&red, true).await, one(shared, "leave"));
+    // The scan reads the other ID, so the film is matched anew and nothing is
+    // saved until then.
+    scan().await;
+    assert_eq!(plan(&red, true).await, BTreeMap::new());
     assert_eq!(text(shared), other);
 }
