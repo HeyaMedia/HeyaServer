@@ -332,11 +332,14 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     "bt709",
                     "-color_trc",
                     "bt709",
-                    "-colorspace",
-                    "bt709",
                     "-color_range",
                     "tv",
                 ]);
+                // FFmpeg adds a software scaler for this option, which refuses
+                // VA-API frames. Their tone map sets the color space itself.
+                if native.is_none() || other.is_some() {
+                    cmd.args(["-colorspace", "bt709"]);
+                }
             }
             let prefix = if let Some(subtitle) = plan.subtitle.filter(|_| plan.burn_subtitle) {
                 if filters.is_empty() {
@@ -362,8 +365,14 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 None
             };
             if let Some((_, filter)) = native {
+                // H.264 encoders on a graphics card refuse 10-bit frames.
+                let eight_bit = if matches!(filter, "scale_vaapi" | "scale_cuda") {
+                    ":format=nv12"
+                } else {
+                    ""
+                };
                 filters.push(format!(
-                    "{filter}=w={}:h={}",
+                    "{filter}=w={}:h={}{eight_bit}",
                     rendition.width, rendition.height
                 ));
                 filters.push("setsar=1".into());
@@ -1318,6 +1327,57 @@ pub async fn preview(path: &MediaInput, at: u64, video: u32, key: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Either one makes FFmpeg fail, and the processor then converts the film.
+    #[test]
+    fn a_card_gets_no_option_that_its_frames_refuse() {
+        let arguments = |tone_map: bool| {
+            let plan: Plan = serde_json::from_value(serde_json::json!({
+                "action": "transcode", "reasons": [], "duration_ms": 8000,
+                "container": "mpegts", "video_codec": "h264", "audio_codec": "aac",
+                "copy_audio": false, "width": 1920, "height": 800, "kbps": 6000,
+                "channels": 2, "video": 0, "tone_map": tone_map, "deinterlace": false,
+                "workload": "video/hevc/yuv420p10le/1920x800/smpte2084/",
+            }))
+            .unwrap();
+            let work = Segment {
+                plan: &plan,
+                rendition: plan.rendition(),
+                start: 0,
+                end: 4000,
+                preroll: 0,
+                last: false,
+                cut: false,
+                filters: Filters {
+                    zscale: true,
+                    vaapi: true,
+                    scale_bitmap: true,
+                },
+            };
+            let route = Route::vaapi();
+            let command = segment(
+                &MediaInput::Path("film.mkv".into()),
+                work,
+                Some(&route),
+                true,
+            );
+            command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        for tone_map in [true, false] {
+            let arguments = arguments(tone_map);
+            assert!(!arguments.iter().any(|a| a == "-colorspace"));
+            let filters = arguments
+                .iter()
+                .find(|a| a.contains("scale_vaapi"))
+                .expect("the card scales");
+            assert!(filters.contains("scale_vaapi=w=1920:h=800:format=nv12"));
+            assert_eq!(filters.contains("tonemap_vaapi"), tone_map);
+        }
+    }
 
     #[tokio::test]
     async fn a_made_segment_does_not_wait_for_another() {

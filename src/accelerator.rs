@@ -76,6 +76,19 @@ impl Route {
             encode: None,
         }
     }
+    #[cfg(test)]
+    pub fn vaapi() -> Self {
+        let card = Device {
+            id: "render:128".into(),
+            engine: Engine::Vaapi,
+            index: 128,
+            ..Device::cpu()
+        };
+        Self {
+            decode: Some(card.clone()),
+            encode: Some(card),
+        }
+    }
     pub fn decoder(&self) -> &str {
         self.decode.as_ref().map_or("cpu", |d| &d.id)
     }
