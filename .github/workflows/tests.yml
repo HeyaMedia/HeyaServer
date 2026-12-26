@@ -10,7 +10,7 @@ on:
     inputs:
       postgres:
         description: Image of PostgreSQL to test with
-        default: postgres:18-alpine
+        default: postgres:19-alpine
 
 permissions:
   contents: read
@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  HEYA_TEST_POSTGRES: ${{ inputs.postgres || 'postgres:18-alpine' }}
+  HEYA_TEST_POSTGRES: ${{ inputs.postgres || 'postgres:19-alpine' }}
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0

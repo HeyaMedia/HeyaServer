@@ -37,7 +37,7 @@ impl Volume {
             &format!("{}:/sample", self.0),
             "--entrypoint",
             "sh",
-            "postgres:18-alpine",
+            "postgres:19-alpine",
             "-ec",
             &format!("cd /sample\n{script}"),
         ]);

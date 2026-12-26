@@ -37,7 +37,7 @@ x-heya: &heya
 
 services:
   db:
-    image: pgvector/pgvector:pg18-trixie
+    image: pgvector/pgvector:0.8.7-pg19-trixie
     restart: unless-stopped
     environment:
       POSTGRES_DB: heya
@@ -114,7 +114,24 @@ volumes:
 
 - Run `docker compose logs migrate heya` if the server does not start.
 - Back up the database before you upgrade. See [operations](operations.md).
-- To upgrade, run `docker compose pull` and `docker compose up -d`.
+- To upgrade Heya, run `docker compose pull` and `docker compose up -d`.
+
+### Move an installation from PostgreSQL 18 to 19
+
+New installations start with PostgreSQL 19. An installation on 18 keeps working, so leave its `image` line as it is until you move.
+PostgreSQL 19 does not read the files of 18. If you change only the image, it starts with an empty database beside the old one.
+
+1. Run `docker compose stop heya`.
+2. Run `docker compose exec -T db pg_dump -U heya -Fc heya > heya.dump`.
+3. Run `docker compose exec -T db pg_restore --list < heya.dump` and check that it lists the tables.
+4. Change the `db` image in `compose.yaml` to `pgvector/pgvector:0.8.7-pg19-trixie`.
+5. Run `docker compose up -d --wait db`.
+6. Run `docker compose exec -T db pg_restore -U heya -d heya --no-owner --exit-on-error < heya.dump`.
+7. Run `docker compose exec db vacuumdb -U heya -d heya --analyze-only`. Without it, long lists open slowly.
+8. Run `docker compose up -d` and sign in.
+
+The volume keeps the files of 18 in the folder `18/docker`. To go back, restore the old `image` line and run `docker compose up -d`.
+Going back loses what was added after the move. Delete the folder and `heya.dump` when you no longer need them.
 
 The image sets `HEYA_WEB_DIR` to the browser client. Set it to an empty value to serve the API only.
 Use HTTPS through a reverse proxy when you connect from another network.

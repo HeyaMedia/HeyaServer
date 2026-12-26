@@ -4,7 +4,7 @@
 set -euo pipefail
 
 image=${1:?usage: smoke-image IMAGE}
-postgres=pgvector/pgvector:pg18-trixie@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
+postgres=pgvector/pgvector:0.8.7-pg19-trixie@sha256:ace863afa68a13560603dc7366fad0adb4f5ddd0a21c8f06418195f32e03fa08
 name=heya-smoke-$$
 work=$(mktemp -d)
 cleanup() {

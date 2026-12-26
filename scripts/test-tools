@@ -12,5 +12,5 @@ sudo apt-get update -q
 sudo apt-get install -yq --no-install-recommends "$deb" libarchive-tools mpv
 sudo ln -sf /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/
 ffmpeg -version | head -n 1
-for _ in 1 2 3; do docker pull -q "${HEYA_TEST_POSTGRES:-postgres:18-alpine}" && exit; sleep 5; done
+for _ in 1 2 3; do docker pull -q "${HEYA_TEST_POSTGRES:-postgres:19-alpine}" && exit; sleep 5; done
 exit 1

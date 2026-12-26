@@ -38,7 +38,7 @@ def main():
     password = os.environ.get("HEYA_TEST_PASSWORD") or secrets.token_urlsafe(18)
     box = docker("run", "-d", "--rm", "--memory", "512m", "--label", "heya.compat=heya",
                  "-e", "POSTGRES_USER=heya", "-e", "POSTGRES_PASSWORD=heya", "-p", "127.0.0.1::5432",
-                 "--tmpfs", "/var/lib/postgresql", "pgvector/pgvector:pg18-trixie").strip()
+                 "--tmpfs", "/var/lib/postgresql", "pgvector/pgvector:0.8.7-pg19-trixie").strip()
     server = None
     with tempfile.TemporaryDirectory(prefix="heya-compat-") as folder:
         folder = pathlib.Path(folder)

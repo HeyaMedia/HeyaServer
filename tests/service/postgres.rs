@@ -89,7 +89,7 @@ impl Server {
         let name = format!("heya-rust-test-{}", Uuid::new_v4());
         // Another version can be tried with the same tests.
         let image =
-            std::env::var("HEYA_TEST_POSTGRES").unwrap_or_else(|_| "postgres:18-alpine".into());
+            std::env::var("HEYA_TEST_POSTGRES").unwrap_or_else(|_| "postgres:19-alpine".into());
         let container = Command::new("docker")
             .args([
                 "run",
