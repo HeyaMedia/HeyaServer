@@ -21,7 +21,7 @@ fn actions(plan: &Value) -> BTreeMap<String, String> {
 async fn read(db: &PgPool, path: &str) -> Vec<(String, String)> {
     sqlx::query_as(
         "SELECT d.key,d.value FROM library_files_details d JOIN library_files f ON f.id=d.file_id
-         WHERE f.path=$1 AND d.key IN ('nfo_imdb','nfo_tmdb') ORDER BY d.key",
+         WHERE f.path=$1 AND f.status<>'missing' AND d.key IN ('nfo_imdb','nfo_tmdb') ORDER BY d.key",
     )
     .bind(path)
     .fetch_all(db)
@@ -121,7 +121,7 @@ async fn details_beside_a_film_are_written_and_never_confirm_themselves() {
     let tmdb = vec![("nfo_tmdb".to_owned(), "22".to_owned())];
     assert_eq!(read(&db, shared).await, tmdb);
     let faulty: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM library_files WHERE class='sidecar' AND status<>'ok'",
+        "SELECT count(*) FROM library_files WHERE class='sidecar' AND status NOT IN ('ok','missing')",
     )
     .fetch_one(&db)
     .await

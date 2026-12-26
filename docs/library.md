@@ -420,7 +420,8 @@ Missing episode checks reopen eligible season scopes for local unmatched episode
 
 `heya library save-beside NAME ITEM_UUID` lists the NFO files, pictures and seek-bar pictures that Heya would write for one title. It changes nothing.
 The title can be a movie, series, season, album or artist. Seasons and episodes of a series, and albums of an artist, are included.
-Add `--write` to write the files. The server needs write access to the folder. For an SMB library, set its local folder first.
+Without `ITEM_UUID` it counts the files for the whole library instead.
+Add `--write` to write the files of one title. The server needs write access to the folder. For an SMB library, set its local folder first.
 
 | `action` | Meaning |
 | --- | --- |
@@ -430,6 +431,8 @@ Add `--write` to write the files. The server needs write access to the folder. F
 | `nothing` | The file is complete. |
 | `leave` | The file stays as it is. `reason` says why. |
 
+An NFO file holds the details, the IDs, the first 50 of the cast, the directors and the writers.
+A comment at its end names the fields that were edited in Heya and says whether a person confirmed the match.
 Heya writes a picture only where none of that kind exists, and replaces only its own.
 It uses originals that it has stored and downloads nothing for this command.
 Seek-bar pictures go beside a video in the form of Jellyfin, once Heya has made them.

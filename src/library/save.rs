@@ -1,6 +1,9 @@
 //! Writes what Heya knows about a title beside its media, one title at a time.
 //! The plan is made first, and a dry run ends there.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -11,7 +14,7 @@ use super::{
     nfo::{self, Nfo},
     parse, sidecar,
     volume::{
-        self, Root,
+        self, Purpose, Root, Storage, Volume,
         write::{self, Mark},
     },
 };
@@ -62,6 +65,40 @@ struct Step {
     /// The hash of the kept original, when Heya added to this file before.
     #[serde(skip)]
     original: Option<Vec<u8>>,
+}
+
+/// Where a plan looks at the files that are there.
+enum Side {
+    /// The folder on this computer, which can be written to.
+    Folder(PathBuf),
+    /// The share, for a plan only.
+    Share(Volume),
+}
+
+impl Side {
+    async fn read(&self, path: &str, most: u64) -> Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+        let volume = match self {
+            Self::Folder(root) => {
+                let (root, path) = (root.clone(), PathBuf::from(path));
+                let read = move || write::read(&root, &path, most);
+                return Ok(tokio::task::spawn_blocking(read).await??);
+            }
+            Self::Share(volume) => volume,
+        };
+        let path = Path::new(path);
+        let stat = match volume.stat(path).await {
+            Ok(stat) => stat,
+            Err(volume::Error::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let file = volume.checked(path, &volume.stamp(path, &stat)).await?;
+        ensure!(file.size() <= most, "the file is too large");
+        let mut data = Vec::new();
+        file.take(most + 1).read_to_end(&mut data).await?;
+        ensure!(data.len() as u64 <= most, "the file is too large");
+        Ok(Some(data))
+    }
 }
 
 /// A place for an NFO, and the titles that it is about.
@@ -283,12 +320,12 @@ async fn targets(
             _ => "album.nfo",
         };
         let Some(home) = folder(kind, &files) else {
-            refused.push(format!("the {kind} {id} has no folder of its own"));
+            refused.push(format!("a {kind} has no folder of its own: {id}"));
             continue;
         };
         if foreign(pool, path_id, &home, id).await? {
             refused.push(format!(
-                "other media lies in the folder of the {kind}: {home}"
+                "other media lies in the folder of a {kind}: {home}"
             ));
             continue;
         }
@@ -340,7 +377,10 @@ fn keep(folder: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn perform(pool: &PgPool, root: &Path, step: &Step) -> Result<()> {
+async fn perform(pool: &PgPool, side: &Side, step: &Step) -> Result<()> {
+    let Side::Folder(root) = side else {
+        anyhow::bail!("a share is written to only through its local folder");
+    };
     let mark = Mark::of(&step.data);
     let adds = step.action == Action::Add;
     // A second addition keeps the original of the first.
@@ -372,7 +412,7 @@ async fn perform(pool: &PgPool, root: &Path, step: &Step) -> Result<()> {
         .bind(finished)
     };
     let (root, home, path) = (
-        root.to_owned(),
+        root.clone(),
         PathBuf::from(&step.home),
         PathBuf::from(&step.path),
     );
@@ -434,7 +474,7 @@ fn picture(
 }
 
 /// The pictures that belong beside one NFO.
-async fn pictures(pool: &PgPool, root: &Path, path_id: Uuid, target: &Target) -> Result<Vec<Step>> {
+async fn pictures(pool: &PgPool, side: &Side, path_id: Uuid, target: &Target) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
     // The frame of a video with several episodes is that of the first.
     let id = target.about[0];
@@ -481,9 +521,9 @@ async fn pictures(pool: &PgPool, root: &Path, path_id: Uuid, target: &Target) ->
             step.action = Action::Nothing;
             step.reason = Some("a picture of this kind is there already".into());
         } else if let Some(ours) = ours {
-            step.reason = Some(format!("the new picture has another format than {ours}"));
+            step.reason = Some(format!("the new picture has another format: {ours}"));
         } else if let Some(data) = shown.data {
-            compare(pool, root, &mut step, data).await?;
+            compare(pool, side, &mut step, data).await?;
         } else {
             step.reason = Some("the original is not stored yet".into());
         }
@@ -523,7 +563,7 @@ async fn sheets(pool: &PgPool, file: &Held) -> Result<Vec<(String, PathBuf)>> {
 
 async fn sheet_step(
     pool: &PgPool,
-    root: &Path,
+    side: &Side,
     file: &Held,
     (path, from): (String, PathBuf),
 ) -> Result<Step> {
@@ -543,17 +583,15 @@ async fn sheet_step(
         original: None,
     };
     match tokio::fs::read(from).await {
-        Ok(data) => compare(pool, root, &mut step, data).await?,
+        Ok(data) => compare(pool, side, &mut step, data).await?,
         Err(error) => step.reason = Some(format!("the sheet cannot be read: {error}")),
     }
     Ok(step)
 }
 
 /// Decide about a file that is only written whole and never shared.
-async fn compare(pool: &PgPool, root: &Path, step: &mut Step, data: Vec<u8>) -> Result<()> {
-    let (at, name) = (root.to_owned(), PathBuf::from(&step.path));
-    let there = tokio::task::spawn_blocking(move || write::read(&at, &name, PICTURE_BYTES)).await?;
-    match there {
+async fn compare(pool: &PgPool, side: &Side, step: &mut Step, data: Vec<u8>) -> Result<()> {
+    match side.read(&step.path, PICTURE_BYTES).await {
         Ok(None) => (step.action, step.data) = (Action::Create, data),
         Ok(Some(there)) if there == data => step.action = Action::Nothing,
         Ok(Some(there)) => {
@@ -571,9 +609,9 @@ async fn compare(pool: &PgPool, root: &Path, step: &mut Step, data: Vec<u8>) -> 
 }
 
 /// Write the file if asked to, and let its content go: a series has gigabytes.
-async fn finish(pool: &PgPool, root: &Path, mut step: Step, write: bool) -> Step {
+async fn finish(pool: &PgPool, side: &Side, mut step: Step, write: bool) -> Step {
     if write && !step.data.is_empty() {
-        match perform(pool, root, &step).await {
+        match perform(pool, side, &step).await {
             Ok(()) => step.written = true,
             Err(error) => step.reason = Some(format!("{error:#}")),
         }
@@ -583,8 +621,135 @@ async fn finish(pool: &PgPool, root: &Path, mut step: Step, write: bool) -> Step
     step
 }
 
+/// Each folder of a library, or why nothing can go there, with what a plan
+/// has to say about it.
+async fn sides(
+    pool: &PgPool,
+    library: Uuid,
+    write: bool,
+    notes: &mut Vec<String>,
+) -> Result<HashMap<Uuid, Side>> {
+    let mut sides = HashMap::new();
+    for root in Root::for_library(pool, library).await? {
+        match volume::writable(pool, &root).await? {
+            Ok(local) => {
+                sides.insert(root.id, Side::Folder(local));
+            }
+            Err(reason) if !write && root.storage == Storage::Smb => {
+                notes.push(format!(
+                    "{}: {reason}; read through the share",
+                    root.root_path
+                ));
+                let volume = Volume::open(pool, &root, Purpose::Scan).await?;
+                sides.insert(root.id, Side::Share(volume));
+            }
+            Err(reason) => notes.push(format!("{}: {reason}", root.root_path)),
+        }
+    }
+    Ok(sides)
+}
+
 /// Plan the files of one title, and write them when asked to.
 pub(super) async fn title(pool: &PgPool, library: Uuid, id: Uuid, write: bool) -> Result<()> {
+    // The kept original of another program's file has to lie where the server
+    // that scans the library finds it.
+    if write {
+        crate::runtime::keeps_files()?;
+    }
+    let mut notes = Vec::new();
+    let sides = sides(pool, library, write, &mut notes).await?;
+    let (steps, refused) = plan(pool, &sides, library, id, write).await?;
+    crate::cli::json(&serde_json::json!({
+        "item_id": id, "dry_run": !write, "notes": notes, "files": steps, "left_out": refused,
+    }))
+}
+
+/// Files that a plan treats alike.
+#[derive(Default, Serialize)]
+struct Group {
+    files: usize,
+    bytes: usize,
+    examples: Vec<String>,
+}
+
+impl Group {
+    fn add(&mut self, path: String, bytes: usize) {
+        self.files += 1;
+        self.bytes += bytes;
+        if self.examples.len() < 5 {
+            self.examples.push(path);
+        }
+    }
+}
+
+/// What a sentence says, without the path or the title that it names.
+fn general(text: &str) -> &str {
+    text.split(": ").next().unwrap_or(text)
+}
+
+/// Count what would be written for a whole library. Changes nothing.
+pub(super) async fn library(pool: &PgPool, library: Uuid) -> Result<()> {
+    use futures_util::StreamExt;
+    let mut notes = Vec::new();
+    let sides = &sides(pool, library, false, &mut notes).await?;
+    let titles: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM entities WHERE library_id=$1 AND parent_id IS NULL AND available ORDER BY id",
+    )
+    .bind(library)
+    .fetch_all(pool)
+    .await?;
+    let count = titles.len();
+    let mut plans = futures_util::stream::iter(titles)
+        .map(|id| async move { (id, plan(pool, sides, library, id, false).await) })
+        .buffer_unordered(4);
+    let mut files: BTreeMap<String, Group> = BTreeMap::new();
+    let mut left_out: BTreeMap<String, Group> = BTreeMap::new();
+    let mut failed: BTreeMap<String, Group> = BTreeMap::new();
+    let mut done = 0;
+    while let Some((id, plan)) = plans.next().await {
+        done += 1;
+        if done % 100 == 0 {
+            eprintln!("{done} of {count} titles");
+        }
+        let (steps, refused) = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                // Without the storage every other title fails as well.
+                ensure!(!volume::unreachable(&error), "the storage does not answer");
+                failed
+                    .entry(general(&format!("{error:#}")).to_owned())
+                    .or_default()
+                    .add(id.to_string(), 0);
+                continue;
+            }
+        };
+        for step in steps {
+            let action = serde_json::to_value(step.action)?;
+            let mut name = format!("{} {}", step.kind, action.as_str().unwrap_or_default());
+            if let Some(reason) = &step.reason {
+                name = format!("{name}: {}", general(reason));
+            }
+            files.entry(name).or_default().add(step.path, step.bytes);
+        }
+        for text in refused {
+            let name = general(&text).to_owned();
+            left_out.entry(name).or_default().add(text, 0);
+        }
+    }
+    crate::cli::json(&serde_json::json!({
+        "titles": count, "dry_run": true, "notes": notes, "files": files,
+        "left_out": left_out, "failed": failed,
+    }))
+}
+
+/// Every file of one title, and what is left out.
+async fn plan(
+    pool: &PgPool,
+    sides: &HashMap<Uuid, Side>,
+    library: Uuid,
+    id: Uuid,
+    write: bool,
+) -> Result<(Vec<Step>, Vec<String>)> {
     // The kept original of another program's file has to lie where the server
     // that scans the library finds it.
     if write {
@@ -608,13 +773,8 @@ pub(super) async fn title(pool: &PgPool, library: Uuid, id: Uuid, write: bool) -
     paths.dedup();
     let (mut steps, mut refused) = (Vec::new(), Vec::new());
     for path_id in paths {
-        let root = Root::load(pool, path_id).await?;
-        let local = match volume::writable(pool, &root).await? {
-            Ok(local) => local,
-            Err(reason) => {
-                refused.push(reason);
-                continue;
-            }
+        let Some(side) = sides.get(&path_id) else {
+            continue;
         };
         let held: Vec<Held> = files
             .iter()
@@ -622,8 +782,8 @@ pub(super) async fn title(pool: &PgPool, library: Uuid, id: Uuid, write: bool) -
             .cloned()
             .collect();
         for target in targets(pool, path_id, &held, id, &mut refused).await? {
-            for step in pictures(pool, &local, path_id, &target).await? {
-                steps.push(finish(pool, &local, step, write).await);
+            for step in pictures(pool, side, path_id, &target).await? {
+                steps.push(finish(pool, side, step, write).await);
             }
             let mut parts = Vec::new();
             for about in &target.about {
@@ -634,18 +794,15 @@ pub(super) async fn title(pool: &PgPool, library: Uuid, id: Uuid, write: bool) -
                 refused.push(format!("no confirmed or safe match yet: {}", target.path));
                 continue;
             }
-            let (at, name) = (local.clone(), PathBuf::from(&target.path));
-            let there =
-                tokio::task::spawn_blocking(move || write::read(&at, &name, NFO_BYTES)).await?;
+            let there = side.read(&target.path, NFO_BYTES).await;
             let mut known = None;
             if let Ok(Some(there)) = &there {
                 let hash = Mark::of(there).sha256;
                 known = sidecar::written(pool, path_id, &target.path, &hash).await?;
             }
             let own = known == Some(None);
-            let decided = there
-                .map_err(anyhow::Error::from)
-                .and_then(|there| Ok((decide(there.as_deref(), own, &parts)?, there)));
+            let decided =
+                there.and_then(|there| Ok((decide(there.as_deref(), own, &parts)?, there)));
             let mut step = Step {
                 kind: "nfo",
                 source: None,
@@ -670,7 +827,7 @@ pub(super) async fn title(pool: &PgPool, library: Uuid, id: Uuid, write: bool) -
                 }
                 Err(error) => step.reason = Some(format!("{error:#}")),
             }
-            steps.push(finish(pool, &local, step, write).await);
+            steps.push(finish(pool, side, step, write).await);
         }
         let mut videos: Vec<Uuid> = Vec::new();
         for file in &held {
@@ -680,14 +837,12 @@ pub(super) async fn title(pool: &PgPool, library: Uuid, id: Uuid, write: bool) -
             }
             videos.push(file.file_id);
             for sheet in sheets(pool, file).await? {
-                let step = sheet_step(pool, &local, file, sheet).await?;
-                steps.push(finish(pool, &local, step, write).await);
+                let step = sheet_step(pool, side, file, sheet).await?;
+                steps.push(finish(pool, side, step, write).await);
             }
         }
     }
-    crate::cli::json(&serde_json::json!({
-        "item_id": id, "dry_run": !write, "files": steps, "left_out": refused,
-    }))
+    Ok((steps, refused))
 }
 
 #[cfg(test)]

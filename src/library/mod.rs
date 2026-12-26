@@ -23,7 +23,7 @@ pub(crate) mod trickplay;
 pub(crate) use catalog::{
     Credited, absolute_only, alike, arrange, artist_key, credited_songs, is_joint,
     join_artist_entries, join_songs, mend_album_artists, pieces, place_episodes, retry_aired,
-    tidy_credit_names, tidy_credits,
+    tidy_artists, tidy_credit_names, tidy_credits,
 };
 mod joint_split;
 pub(crate) use joint_split::{
@@ -261,13 +261,14 @@ pub enum Command {
     },
     /// Remove an empty path from a library with more than one path.
     RemovePath { name: String, path_id: Uuid },
-    /// List the details and pictures that Heya would write beside the media of one title.
+    /// List the details and pictures that Heya would write beside the media of one title,
+    /// or count them for the whole library.
     SaveBeside {
         name: String,
         /// A movie, series, season, album or artist.
-        item: Uuid,
-        /// Write the files. Without it, nothing is changed.
-        #[arg(long)]
+        item: Option<Uuid>,
+        /// Write the files of the title. Without it, nothing is changed.
+        #[arg(long, requires = "item")]
         write: bool,
     },
     /// Show registered libraries and the last successful scan for each.
@@ -605,7 +606,10 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
         #[cfg(unix)]
         Command::SaveBeside { name, item, write } => {
             let library = get(pool, &name).await?;
-            save::title(pool, library.id, item, write).await
+            match item {
+                Some(item) => save::title(pool, library.id, item, write).await,
+                None => save::library(pool, library.id).await,
+            }
         }
         #[cfg(not(unix))]
         Command::SaveBeside { .. } => bail!("writing beside the media needs a Unix server"),

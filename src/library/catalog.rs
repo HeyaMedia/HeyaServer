@@ -21,6 +21,7 @@ pub(crate) use joint::{Credited, alike, arrange, credited_songs, is_joint, piece
 pub(crate) use order::{absolute_only, place_episodes};
 pub(crate) use owners::mend as mend_album_artists;
 pub(crate) use plan::{artist_key, namesake_key};
+pub(crate) use project::tidy_artists;
 pub(crate) use song_join::run as join_songs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

@@ -198,6 +198,13 @@ async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
             if documents > 0 {
                 tracing::info!(documents, "removed unreferenced metadata documents");
             }
+            let artists = {
+                let mut conn = pool.acquire().await?;
+                crate::library::tidy_artists(&mut conn).await?
+            };
+            if artists > 0 {
+                tracing::info!(artists, "mended the marks of artists");
+            }
             let subtitles = crate::http::sweep_subtitles(pool).await?;
             if subtitles > 0 {
                 tracing::info!(subtitles, "removed unused subtitle files");

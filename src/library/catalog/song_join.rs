@@ -485,6 +485,15 @@ async fn apply(
         return Ok(false);
     }
     affected.push(album);
+    // The credits of a song that goes, go with it.
+    affected.extend(
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT DISTINCT artist_id FROM music_credits WHERE entity_id=ANY($1)",
+        )
+        .bind(&songs)
+        .fetch_all(&mut *tx)
+        .await?,
+    );
     let was = super::visible(&mut tx, library, &affected).await?;
     for (kept, gone) in joins {
         for old in gone {

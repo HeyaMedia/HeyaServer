@@ -425,13 +425,15 @@ fn episodes_in_file(entry: &Entry) -> usize {
     entry.episodes.len().max(entry.absolute.as_slice().len())
 }
 
-fn episode_hints(entry: &Entry, hints: &Hints) -> Result<(), &'static str> {
+/// `shows` are the accepted files of the series, which can spell it otherwise
+/// than the path.
+fn episode_hints(entry: &Entry, hints: &Hints, shows: &[&Hints]) -> Result<(), &'static str> {
     if hints.kind != "episodedetails"
         || dates_disagree(entry.season, hints.season)
-        || hints
-            .show_title
-            .as_ref()
-            .is_some_and(|title| !episode_series_matches(entry, title))
+        || hints.show_title.as_ref().is_some_and(|title| {
+            !episode_series_matches(entry, title)
+                && !shows.iter().any(|show| title_matches(show, title))
+        })
     {
         return Err(CONFLICT);
     }
@@ -468,7 +470,7 @@ fn sidecar_episode(path: &Path, sidecars: &Sidecars) -> Option<Entry> {
     let folder = path.parent().and_then(video::season_folder);
     (folder.is_none_or(|n| n == season)
         && entry.episodes.iter().all(|n| *n >= 0)
-        && episode_hints(&entry, hints).is_ok())
+        && episode_hints(&entry, hints, &[]).is_ok())
     .then_some(entry)
 }
 
@@ -480,6 +482,22 @@ fn apply_music(
 ) -> Result<(), &'static str> {
     if hints.kind != kind || ids_disagree(&entry.ids, hints) {
         return Err(CONFLICT);
+    }
+    // The tags name the same record, however the folder spells or dates it.
+    let own: &[&str] = if kind == "artist" {
+        &["musicbrainz_artist", "itunes_artist"]
+    } else {
+        &[
+            "musicbrainz_album",
+            "musicbrainz_release_group",
+            "itunes_album",
+        ]
+    };
+    if own.iter().any(|key| {
+        let id = hints.ids.get(*key);
+        id.is_some() && id == entry.ids.get(*key)
+    }) {
+        return Ok(());
     }
     let Some(path_entry) = path_entry else {
         return Err(WEAK);
@@ -666,6 +684,7 @@ pub fn identify(
                     (hints, allowed)
                 })
             });
+            let mut shows = Vec::new();
             for (hints, allowed) in checked.into_iter().flatten() {
                 // A second series file may list a different premiere year or
                 // omit the region. Ignore that file, including its extra IDs,
@@ -696,13 +715,16 @@ pub fn identify(
                 }
                 if allowed.is_ok() && !ids_disagree(&entry.ids, hints) {
                     apply_video(entry, hints);
+                    shows.push(hints);
                 } else {
                     review(allowed.and(Err(CONFLICT)));
                 }
             }
+            let mut placed = false;
             // A dated name has no number to compare an NFO against.
             if let Some(hints) = own.filter(|_| entry.aired.is_none()) {
-                let allowed = episode_hints(entry, hints);
+                let allowed = episode_hints(entry, hints, &shows);
+                placed = allowed.is_ok() && hints.season.is_some();
                 if allowed.is_ok() && episodes_in_file(entry) == 1 {
                     if hints.title.is_some() {
                         entry.episode_title.clone_from(&hints.title);
@@ -713,7 +735,10 @@ pub fn identify(
             }
             if let Some(hints) = nearby(sidecars, path, "season.nfo") {
                 if hints.kind != "season" || dates_disagree(entry.season, hints.season) {
-                    review(Err(CONFLICT));
+                    // The NFO of the episode names the same season as the path.
+                    if !placed {
+                        review(Err(CONFLICT));
+                    }
                 } else if let Some(folder) = path.parent()
                     // Jellyfin names the number <seasonnumber>, so take the
                     // text only from the folder of this season.
@@ -883,6 +908,44 @@ mod tests {
             assert_eq!(found, issue, "{xml}");
             assert_eq!((&entry.title[..], entry.year), (title, Some(year)), "{xml}");
         }
+    }
+
+    #[test]
+    fn an_accepted_series_file_names_the_show_for_its_episodes() {
+        let folder = "Red Mask (1995) {tvdb-77}";
+        let path = format!("{folder}/Season 02/Red Mask (1995) - S02E03.mkv");
+        let parse = |xml: &str| super::super::sidecar::parse(xml, false).unwrap();
+        let episode = "<episodedetails><title>Dawn</title><showtitle>Red Mask: The Animated Series</showtitle><season>2</season><episode>3</episode></episodedetails>";
+        let mut files = HashMap::from([
+            (
+                format!("{folder}/Season 02/red mask (1995) - s02e03.nfo"),
+                parse(episode),
+            ),
+            // It counts seasons in another way than the path and the episode.
+            (
+                format!("{folder}/Season 02/season.nfo"),
+                parse("<season><seasonnumber>5</seasonnumber></season>"),
+            ),
+        ]);
+        let files_with_keys = |files: &HashMap<String, Hints>| -> Sidecars {
+            files
+                .iter()
+                .map(|(path, hints)| (fold_name(path), hints.clone()))
+                .collect()
+        };
+        let issue = |files: &Sidecars| identify(Kind::Tv, &path, files, None).1;
+        assert_eq!(issue(&files_with_keys(&files)), Some(CONFLICT));
+        files.insert(
+            format!("{folder}/tvshow.nfo"),
+            parse(
+                "<tvshow><title>Red Mask: The Animated Series</title><tvdbid>77</tvdbid></tvshow>",
+            ),
+        );
+        let files = files_with_keys(&files);
+        assert_eq!(issue(&files), None);
+        let entry = identify(Kind::Tv, &path, &files, None).0.unwrap();
+        assert_eq!(entry.title, "Red Mask");
+        assert_eq!(entry.episode_title.as_deref(), Some("Dawn"));
     }
 
     #[test]

@@ -226,6 +226,7 @@ async fn pictures_beside_a_video_are_used_while_they_belong_to_it() {
         .await
         .unwrap();
     let owner = service.create_account("owner", true).await;
+    service.cli(&["user", "grant", "owner", "films"]).await;
     let server = service.start("serve").await;
     let admin = Api::login(&service, &server, &owner).await;
     let color = async |at: u32| {

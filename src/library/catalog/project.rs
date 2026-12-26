@@ -11,10 +11,44 @@ pub(super) async fn refresh(
         return Ok(());
     }
     refresh_files(conn, library_id, affected).await?;
-    for kinds in [["season", "album"], ["series", "artist"]] {
-        refresh_parents(conn, library_id, affected, &kinds).await?;
+    refresh_parents(conn, library_id, affected, &["season", "album"]).await?;
+    // An artist shows what its songs have, also those of other artists' albums
+    // that credit it. Callers need not know them.
+    let above: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT unnest($1::uuid[])
+         UNION SELECT c.artist_id FROM music_credits c WHERE c.entity_id=ANY($1)
+         UNION SELECT parent_id FROM entities
+             WHERE id=ANY($1) AND kind IN ('album','season') AND parent_id IS NOT NULL",
+    )
+    .bind(affected)
+    .fetch_all(&mut *conn)
+    .await?;
+    refresh_parents(conn, library_id, &above, &["series", "artist"]).await
+}
+
+/// Refresh the artists whose marks are not those of their songs, such as one
+/// whose last credit went to somebody else. Gives how many there were.
+pub(crate) async fn tidy_artists(conn: &mut PgConnection) -> Result<usize> {
+    let wrong: Vec<(Uuid, Vec<Uuid>)> = sqlx::query_as(
+        "WITH held AS (
+             SELECT parent_id AS artist,lossless FROM entities WHERE kind='album' AND available
+             UNION ALL
+             SELECT c.artist_id,t.lossless FROM music_credits c
+             JOIN entities t ON t.id=c.entity_id AND t.available
+         ), marks AS (
+             SELECT artist,bool_or(lossless) AS lossless FROM held GROUP BY artist
+         )
+         SELECT e.library_id,array_agg(e.id) FROM entities e LEFT JOIN marks m ON m.artist=e.id
+         WHERE e.kind='artist' AND (e.available,e.lossless)
+             IS DISTINCT FROM (m.artist IS NOT NULL,coalesce(m.lossless,false))
+         GROUP BY e.library_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (library, artists) in &wrong {
+        refresh_parents(conn, *library, artists, &["artist"]).await?;
     }
-    Ok(())
+    Ok(wrong.iter().map(|(_, artists)| artists.len()).sum())
 }
 
 /// Write what `heard` found for the entries of `scoped` to `item_audio_codecs`.

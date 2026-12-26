@@ -9,9 +9,12 @@ use uuid::Uuid;
 
 use super::sidecar;
 
-/// A file of ours ends with one comment: `<!-- heya:1 confirmed:no sha256:… -->`.
+/// A file of ours ends with one comment, such as
+/// `<!-- heya:1 confirmed:no edited:genre,tagline sha256:… -->`.
 /// The hash is that of everything before the comment.
 const COMMENT: &str = "<!-- heya:1 ";
+/// The first of the cast. A series can credit thousands.
+const CAST: usize = 50;
 
 /// One element of an NFO.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,22 +32,62 @@ pub(crate) struct Nfo {
     fields: Vec<Field>,
     /// The rating of IMDb and its number of votes.
     rating: Option<(String, Option<String>)>,
+    /// Name and role, in the order of the cast.
+    actors: Vec<(String, Option<String>)>,
     /// A person chose the match.
     confirmed: bool,
+    /// The fields that a person set in Heya.
+    edited: Vec<String>,
 }
 
-/// Whether a text is one that Heya wrote and nobody changed. The value says
-/// whether a person confirmed the match.
-pub(crate) fn ours(text: &str) -> Option<bool> {
+/// What the comment of a file of ours says.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Ours {
+    confirmed: bool,
+    edited: Vec<String>,
+}
+
+/// What the comment says when Heya wrote the text and nobody changed it.
+pub(crate) fn ours(text: &str) -> Option<Ours> {
     let (body, comment) = text.rsplit_once(COMMENT)?;
     let comment = comment.trim_end().strip_suffix(" -->")?;
-    let (confirmed, hash) = comment.split_once(' ')?;
-    let confirmed = match confirmed {
-        "confirmed:yes" => true,
-        "confirmed:no" => false,
-        _ => return None,
+    let (said, hash) = comment.rsplit_once(" sha256:")?;
+    let mut ours = Ours {
+        confirmed: false,
+        edited: Vec::new(),
     };
-    (hash.strip_prefix("sha256:")? == hex::encode(Sha256::digest(body))).then_some(confirmed)
+    for part in said.split(' ') {
+        match part.split_once(':')? {
+            ("confirmed", "yes") => ours.confirmed = true,
+            ("confirmed", "no") => {}
+            ("edited", names) => ours.edited = names.split(',').map(str::to_owned).collect(),
+            _ => return None,
+        }
+    }
+    // The hash is that of the text and of what the comment says about it.
+    (hash == sum(body, said)).then_some(ours)
+}
+
+fn sum(body: &str, said: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(body);
+    hash.update(said);
+    hex::encode(hash.finalize())
+}
+
+fn actors_xml(actors: &[(String, Option<String>)]) -> String {
+    let mut out = String::new();
+    for (order, (name, role)) in actors.iter().enumerate() {
+        let role = role.as_ref().map_or_else(String::new, |role| {
+            format!("    <role>{}</role>\n", escape(role))
+        });
+        let _ = write!(
+            out,
+            "  <actor>\n    <name>{}</name>\n{role}    <order>{order}</order>\n  </actor>\n",
+            escape(name)
+        );
+    }
+    out
 }
 
 /// Text that XML 1.0 can hold.
@@ -155,12 +198,22 @@ pub(crate) fn document(parts: &[Nfo]) -> String {
         if let Some(rating) = &nfo.rating {
             out.push_str(&rating_xml(rating));
         }
+        out.push_str(&actors_xml(&nfo.actors));
         let _ = writeln!(out, "</{}>", nfo.root);
     }
     let confirmed = parts.iter().all(|nfo| nfo.confirmed);
-    let hash = hex::encode(Sha256::digest(&out));
-    let confirmed = if confirmed { "yes" } else { "no" };
-    let _ = writeln!(out, "{COMMENT}confirmed:{confirmed} sha256:{hash} -->");
+    let mut said = format!("confirmed:{}", if confirmed { "yes" } else { "no" });
+    let mut edited: Vec<&str> = parts
+        .iter()
+        .flat_map(|nfo| nfo.edited.iter().map(String::as_str))
+        .collect();
+    edited.sort_unstable();
+    edited.dedup();
+    if !edited.is_empty() {
+        let _ = write!(said, " edited:{}", edited.join(","));
+    }
+    let hash = sum(&out, &said);
+    let _ = writeln!(out, "{COMMENT}{said} sha256:{hash} -->");
     out
 }
 
@@ -269,6 +322,9 @@ impl Nfo {
         {
             lines.push_str(&rating_xml(rating));
         }
+        if !root.children().any(|node| node.has_tag_name("actor")) {
+            lines.push_str(&actors_xml(&self.actors));
+        }
         if !lines.is_empty() {
             changes.push(append(text, root.range(), lines)?);
         }
@@ -314,7 +370,56 @@ impl Nfo {
         .bind(id)
         .fetch_all(pool)
         .await?;
-        Ok(row.nfo(&details))
+        let Some(mut nfo) = row.nfo(&details) else {
+            return Ok(None);
+        };
+        let people: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT p.name,c.role,c.character,c.job FROM credits c JOIN people p ON p.id=c.person_id
+             WHERE c.entity_id=$1 AND (c.role='cast' OR c.job IN ('Director','Writer','Screenplay'))
+             ORDER BY c.ordinal,p.name,p.id",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        nfo.people(people);
+        // Pictures are saved beside the file, and their choice with them.
+        nfo.edited = sqlx::query_scalar(
+            "SELECT key FROM entity_overrides WHERE entity_id=$1 AND NOT starts_with(key,'artwork_')
+             AND key~'^[a-z_]+$' ORDER BY key",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        Ok(Some(nfo))
+    }
+
+    fn people(&mut self, people: Vec<(String, String, Option<String>, Option<String>)>) {
+        // No album or artist has such fields.
+        if matches!(self.root, "artist" | "album") {
+            return;
+        }
+        for (name, role, character, job) in people {
+            let name = name.trim().to_owned();
+            if role == "cast" {
+                if self.actors.len() < CAST && !self.actors.iter().any(|(known, _)| *known == name)
+                {
+                    self.actors.push((name, character));
+                }
+                continue;
+            }
+            let field = Field {
+                name: if job.as_deref() == Some("Director") {
+                    "director"
+                } else {
+                    "credits"
+                },
+                id: None,
+                text: name,
+            };
+            if !self.fields.contains(&field) {
+                self.fields.push(field);
+            }
+        }
     }
 }
 
@@ -417,7 +522,9 @@ impl Row {
             rating: all("rating_imdb")
                 .next()
                 .map(|value| (value, all("rating_votes").next())),
+            actors: Vec::new(),
             confirmed: self.confirmed,
+            edited: Vec::new(),
         })
     }
 }
@@ -448,7 +555,7 @@ mod tests {
 
     #[test]
     fn what_is_written_is_read_back() {
-        let nfo = row("movie")
+        let mut nfo = row("movie")
             .nfo(&details(&[
                 ("genre", "Music"),
                 ("genre", "Drama"),
@@ -458,7 +565,7 @@ mod tests {
                 ("tmdb", "42"),
             ]))
             .unwrap();
-        let text = document(&[nfo]);
+        let text = document(std::slice::from_ref(&nfo));
         let hints = sidecar::parse(&text, false).unwrap();
         assert_eq!(hints.title.as_deref(), Some("Rock & Roll <3"));
         assert_eq!(hints.year, Some(2024));
@@ -470,9 +577,38 @@ mod tests {
             ("tt0000042", "42")
         );
 
-        assert_eq!(ours(&text), Some(false));
+        let said = |confirmed, edited: &[&str]| Ours {
+            confirmed,
+            edited: edited.iter().map(|&name| name.to_owned()).collect(),
+        };
+        assert_eq!(ours(&text), Some(said(false, &[])));
+        nfo.confirmed = true;
+        nfo.edited = vec!["genre".into(), "tagline".into()];
+        let person = |name: &str, role: &str, detail: &str| {
+            let (character, job) = if role == "cast" {
+                (Some(detail.to_owned()), None)
+            } else {
+                (None, Some(detail.to_owned()))
+            };
+            (name.to_owned(), role.to_owned(), character, job)
+        };
+        nfo.people(vec![
+            person("Ada Lane", "cast", "The <Captain>"),
+            person("Ada Lane", "crew", "Director"),
+            person("Bo Reed", "crew", "Writer"),
+            person("Bo Reed", "crew", "Screenplay"),
+        ]);
+        let text = document(std::slice::from_ref(&nfo));
+        assert_eq!(ours(&text), Some(said(true, &["genre", "tagline"])));
+        assert_eq!(ours(&text.replace("edited:genre,", "edited:")), None);
+        assert!(text.contains("<name>Ada Lane</name>\n    <role>The &lt;Captain&gt;</role>"));
+        assert!(text.contains("<director>Ada Lane</director>"));
+        assert_eq!(text.matches("<credits>Bo Reed</credits>").count(), 1);
+        // The names of people are not taken for that of the film.
+        let hints = sidecar::parse(&text, false).unwrap();
+        assert_eq!(hints.title.as_deref(), Some("Rock & Roll <3"));
         assert_eq!(ours(&text.replace("Drama", "Comedy")), None);
-        assert_eq!(ours(&text.replace("confirmed:no", "confirmed:maybe")), None);
+        assert_eq!(ours(&text.replace("confirmed:yes", "confirmed:no")), None);
         assert_eq!(ours("<movie/>"), None);
     }
 
@@ -486,7 +622,7 @@ mod tests {
         let text = document(&[part(4), part(5)]);
         let hints = sidecar::parse(&text, false).unwrap();
         assert_eq!((hints.season, hints.episodes), (Some(2), vec![4, 5]));
-        assert_eq!(ours(&text), Some(false));
+        assert!(ours(&text).is_some());
     }
 
     #[test]

@@ -211,6 +211,21 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
     list(&db, account, "playlist", &[gone, kept]).await;
     list(&db, account, "queue", &[gone]).await;
     let had = plays(&db, account).await;
+    // Two guests, whose marks are older than the files of these songs.
+    for (guest, song) in [("Guest of both", kept), ("Guest of one", gone)] {
+        sqlx::query(
+            "WITH guest AS (
+                 INSERT INTO entities(library_id,entity_key,kind,title,sort_title,display_title,available)
+                 SELECT library_id,$1,'artist',$1,$1,$1,true FROM entities WHERE id=$2 RETURNING id
+             ), artist AS (INSERT INTO music_artists(id) SELECT id FROM guest RETURNING id)
+             INSERT INTO music_credits(entity_id,artist_id,role) SELECT $2,id,'performer' FROM artist",
+        )
+        .bind(guest)
+        .bind(song)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
 
     let worker = service.start("worker").await;
     for _ in 0..300 {
@@ -231,6 +246,19 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
             ("Tide Song", "flac"),
             ("Tide Song", "mp3")
         ])
+    );
+    let guests: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT title,available,lossless FROM entities WHERE title LIKE 'Guest%' ORDER BY title",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        guests,
+        [
+            ("Guest of both".into(), true, true),
+            ("Guest of one".into(), false, false)
+        ]
     );
     assert_eq!(plays(&db, account).await, [(kept, 4)]);
     assert_eq!(listed(&db, "playlist").await, [kept]);

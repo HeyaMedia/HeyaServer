@@ -13,7 +13,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
-- An NFO file whose ID matches the ID in the file or folder name counts, even when its title is spelled differently or its year differs.
+- An NFO file whose ID matches the ID in the path or in the tags counts, even when its title is spelled differently or its year differs. An episode may name its series as the accepted `tvshow.nfo` does.
 - Work ahead on seek-bar pictures stops when the video cache is full. It no longer removes older ones.
 - The admin pages for matches and the overview answer sooner. They no longer wait for suggestions that are still being read; `candidates_pending` marks those, now also in `/v1/admin/metadata`.
 - The songs of a library can no longer be sorted by `bitrate`, which took longer than a request may. Films and shows keep it.
@@ -22,6 +22,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Fixed
 
+- An artist no longer keeps a wrong lossless mark after two copies of a song are joined, and one without any song left is no longer listed.
 - The review of matches no longer asks about titles whose NFO file and record have the same ID. A real contradiction shows both sides, and `keep` says that the match is right.
 
 ## 0.1.5 - 2026-12-26
