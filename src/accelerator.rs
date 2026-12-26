@@ -1495,6 +1495,18 @@ pub fn calibrated(key: &str) -> bool {
 /// say that the server could not try.
 pub(crate) const NO_PIPELINE_LEFT: &str = "media pipeline retry limit reached";
 
+/// The cards that a path uses, each once. Quick Sync and VA-API of one card
+/// count apart: the driver of one can fail while the other works.
+fn cards(m: &Measurement) -> Vec<String> {
+    let mut cards: Vec<_> = [&m.decoder, &m.encoder]
+        .into_iter()
+        .filter(|id| !matches!(id.as_str(), "cpu" | "none" | "copy"))
+        .cloned()
+        .collect();
+    cards.dedup();
+    cards
+}
+
 pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
     key: &str,
     encode: bool,
@@ -1518,6 +1530,7 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
         fallback.elapsed_ms = u64::MAX;
     }
     prefer(&preference, &mut samples);
+    let mut suspects: Vec<String> = Vec::new();
     // Reserve the last attempt for software on multi-adapter systems.
     for retries in 0..3 {
         if retries == 2 {
@@ -1554,6 +1567,20 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
         }
         failed(key.to_owned(), selected.clone()).await;
         samples.retain(|m| m.decoder != selected.decoder || m.encoder != selected.encoder);
+        // One card has up to three paths. When two of them fail, the card is
+        // at fault, and the next segment must not wait for the third.
+        for card in cards(&selected) {
+            if !suspects.contains(&card) {
+                suspects.push(card);
+                continue;
+            }
+            let (resting, others): (Vec<_>, Vec<_>) =
+                samples.into_iter().partition(|m| cards(m).contains(&card));
+            samples = others;
+            for m in resting {
+                failed(key.to_owned(), m).await;
+            }
+        }
     }
     bail!(NO_PIPELINE_LEFT)
 }
@@ -1561,6 +1588,9 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The limit of jobs and the busy cards belong to the whole process.
+    static WHOLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn candidate(id: &str, ms: u64) -> Measurement {
         Measurement {
             decoder: id.into(),
@@ -1597,6 +1627,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_job_limit_applies_to_waiting_jobs() {
+        let _whole = WHOLE.lock().await;
         configure(1, AUTO);
         let first = Permit::acquire().await;
         let second = tokio::time::timeout(Duration::from_millis(20), Permit::acquire());
@@ -1731,6 +1762,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn failing_device_retries_and_cools_down() {
+        let _whole = WHOLE.lock().await;
         // The cache of the user remembers failures for minutes, also after a test.
         let key = &format!("synthetic-failure/{}", uuid::Uuid::now_v7());
         let routes = [
@@ -1793,5 +1825,66 @@ mod tests {
         }
         assert_eq!(*calls.lock().unwrap(), ["mock:0", "mock:1", "cpu", "cpu"]);
         assert!(STATE.lock().unwrap().loads.values().all(|n| *n == 0));
+    }
+
+    #[tokio::test]
+    async fn a_card_rests_after_two_of_its_paths_failed() {
+        let _whole = WHOLE.lock().await;
+        let key = &format!("synthetic-card/{}", uuid::Uuid::now_v7());
+        let card = || Some(device("mock:2", Engine::Nvidia, 0));
+        let samples = [
+            (card(), card()),
+            (None, card()),
+            (card(), None),
+            (None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (decode, encode))| {
+            let route = Route { decode, encode };
+            Measurement {
+                decoder: route.decoder().into(),
+                encoder: route.encoder().into(),
+                elapsed_ms: 100,
+                usable: true,
+                processor_steps: i as u8,
+                chosen: None,
+                route: Some(route),
+            }
+        })
+        .collect();
+        STATE
+            .lock()
+            .unwrap()
+            .samples
+            .insert(key.clone(), (Instant::now(), samples, true));
+        let calls = std::sync::Mutex::new(Vec::new());
+        for _ in 0..2 {
+            let build = |route: &Route, _: bool| {
+                let path = format!("{}>{}", route.decoder(), route.encoder());
+                let program = if path == "cpu>cpu" { "true" } else { "false" };
+                calls.lock().unwrap().push(path);
+                Command::new(program)
+            };
+            let (_, selected) = run(key, true, true, 32, build, <[u8]>::is_empty)
+                .await
+                .unwrap();
+            assert_eq!(selected.encoder, "cpu");
+        }
+        // The second segment goes straight to the processor.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["mock:2>mock:2", "cpu>mock:2", "cpu>cpu", "cpu>cpu"]
+        );
+        assert_eq!(
+            STATE
+                .lock()
+                .unwrap()
+                .loads
+                .get("mock:2")
+                .copied()
+                .unwrap_or(0),
+            0
+        );
     }
 }

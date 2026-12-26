@@ -522,6 +522,7 @@ Between equals it prefers CUDA, then Quick Sync, then VA-API, then others, and o
 The sample must show that a path keeps up: two seconds of video in at most 1.5 seconds, multiplied by one plus the active work on its busiest device.
 A path that does not keep up gives way to the next one. When none does, the fastest is used.
 It tries up to three paths if conversion fails or produces invalid output. The last attempt favors software.
+After two failed paths of one card, its other paths rest too, so the next segment does not wait for them.
 It can try a software segment after a software benchmark times out.
 A failed hardware path enters a three-minute cooldown for that workload. A failed software conversion waits 15 seconds.
 Preview jobs measure decoding separately.

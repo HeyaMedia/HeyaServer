@@ -86,8 +86,9 @@ async fn videotoolbox_falls_back_after_device_failure() {
     let credentials = service.create_account("owner", true).await;
     service.cli(&["user", "grant", "owner", "movies"]).await;
 
-    // Hold the software candidate to the speed of playback during calibration. FFmpeg measures
-    // itself, so a pause before it would not count. Fail the device after the first real segment.
+    // Say what the calibration measured, so that the load of the machine does not decide: the
+    // device keeps up, also with one half of the work, and the processor does not. Fail the
+    // device after the first real segment.
     let wrapper = folder.join("ffmpeg");
     fs::write(
         &wrapper,
@@ -99,9 +100,12 @@ esac
 case " $* " in
     *" -f null "*)
         case " $* " in
-            *" -hwaccel videotoolbox "*" h264_videotoolbox "*) ;;
-            *) exec "$FFMPEG" -re "$@" ;;
-        esac ;;
+            *" -hwaccel videotoolbox "*|*" h264_videotoolbox "*) measured=0.200 ;;
+            *) measured=1.900 ;;
+        esac
+        "$FFMPEG" "$@" || exit 1
+        echo "bench: utime=0.000s stime=0.000s rtime=${measured}s" >&2
+        exit 0 ;;
 esac
 exec "$FFMPEG" "$@"
 "#,
