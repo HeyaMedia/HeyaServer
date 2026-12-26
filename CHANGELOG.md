@@ -13,6 +13,7 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Changed
 
+- The rows of recently added series and anime, the sidebar and the TV page open faster. Finding out what is new in each show compared every episode with every show.
 - The list of shows by last watched, and with only watched, begun or unwatched shows, opens faster again.
 - Films, TV and their recommendations open a little faster for an account with a long history.
 

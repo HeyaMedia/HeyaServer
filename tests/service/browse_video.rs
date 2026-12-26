@@ -123,6 +123,7 @@ async fn run(pg: Postgres, count: i32) {
         api: &api,
         id: films,
     };
+    arrivals(&db, &api).await;
     let first = browse.library(json!({"limit":6})).await;
     assert_eq!(first["total"], count);
     assert_eq!(rows(&first["items"]).len(), 6);
@@ -245,6 +246,72 @@ async fn run(pg: Postgres, count: i32) {
         sections(&service, &db, &browse, &ids).await;
     }
     server.stop().await;
+}
+
+/// What Home says is new in a show: all of it, a season, or an episode.
+async fn arrivals(db: &PgPool, api: &Api<'_>) {
+    let before: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("SELECT id,added_at FROM entities WHERE kind='episode'")
+            .fetch_all(db)
+            .await
+            .unwrap();
+    let arrived = async |first: &str, second: &str| {
+        for (key, day) in [("episode1", first), ("episode2", second)] {
+            sqlx::query("UPDATE entities SET added_at=$2::timestamptz WHERE entity_key=$1")
+                .bind(key)
+                .bind(day)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        let home = page(api, "?view=home&part=series").await;
+        let mut new = rows(&home["items"])[0]["recently_added"].clone();
+        new.as_object_mut().unwrap().remove("added_at");
+        new
+    };
+    let id = async |key: &str| {
+        sqlx::query_scalar::<_, String>("SELECT md5($1)::uuid::text")
+            .bind(key)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    };
+    let (old, new) = ("2026-01-01T10:00:00Z", "2026-02-01T10:00:00Z");
+    assert_eq!(
+        arrived(old, "2026-01-01T12:00:00Z").await,
+        json!({"kind":"series","episodes":2})
+    );
+    assert_eq!(
+        arrived(old, new).await,
+        json!({"kind":"episode","episodes":1,"season_id":id("season").await,
+               "season_number":1,"episode_id":id("episode2").await,
+               "episode_number":2,"episode_title":"Episode 2"})
+    );
+    // The second episode as a season of its own.
+    sqlx::raw_sql("INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id)
+        SELECT md5('season2')::uuid,library_id,'season2','Season 2','season 2','Season 2','season',id FROM entities WHERE entity_key='show';
+        INSERT INTO tv_seasons(id,season_number) VALUES(md5('season2')::uuid,2);
+        UPDATE entities SET parent_id=md5('season2')::uuid WHERE entity_key='episode2'")
+        .execute(db).await.unwrap();
+    assert_eq!(
+        arrived(old, new).await,
+        json!({"kind":"season","episodes":1,"season_id":id("season2").await,"season_number":2})
+    );
+    sqlx::raw_sql(
+        "UPDATE entities SET parent_id=md5('season')::uuid WHERE entity_key='episode2';
+        DELETE FROM entities WHERE entity_key='season2'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    for (id, at) in before {
+        sqlx::query("UPDATE entities SET added_at=$2 WHERE id=$1")
+            .bind(id)
+            .bind(at)
+            .execute(db)
+            .await
+            .unwrap();
+    }
 }
 
 async fn sections(

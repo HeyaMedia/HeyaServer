@@ -693,37 +693,42 @@ impl Page {
         // Episodes whose files are gone still count as history.
         let marked: Vec<Marked> = sqlx::query_as(
             "WITH eps AS MATERIALIZED (
-                SELECT s.parent_id AS series,s.id AS season,n.season_number,e.id,t.episode_number,
-                       e.display_title AS title,e.added_at,e.available
-                FROM entities s JOIN tv_seasons n ON n.id=s.id
-                JOIN entities e ON e.parent_id=s.id AND e.kind='episode'
+                SELECT s.series,s.season,e.id,t.episode_number,s.season_number,e.added_at,e.available
+                FROM (SELECT s.parent_id AS series,s.id AS season,n.season_number
+                      FROM entities s JOIN tv_seasons n ON n.id=s.id
+                      WHERE s.parent_id=ANY($1) AND s.kind='season' AND s.library_id=ANY($2)
+                      OFFSET 0) s
+                JOIN entities e ON e.parent_id=s.season AND e.kind='episode'
                 JOIN tv_episodes t ON t.id=e.id
-                WHERE s.parent_id=ANY($1) AND s.kind='season' AND s.library_id=ANY($2)
-             ), newest AS (
-                SELECT DISTINCT ON (series) * FROM eps WHERE available
-                ORDER BY series,added_at DESC,season_number DESC,episode_number DESC
-             ), gaps AS (
-                SELECT series,added_at,
+             ), placed AS (
+                -- Every episode knows the newest one of its show. Joined to it, each
+                -- episode was compared with every show.
+                SELECT series,season,added_at,available,
+                       max(added_at) FILTER(WHERE available) OVER (PARTITION BY series) AS newest,
+                       first_value(id) OVER latest AS newest_id,
+                       first_value(season) OVER latest AS newest_season,
+                       min(added_at) OVER (PARTITION BY series) AS first,
                        added_at-lag(added_at) OVER (PARTITION BY series ORDER BY added_at) AS gap
                 FROM eps
-             ), burst AS (
-                SELECT g.series,min(g.added_at) AS first,
-                       max(g.added_at) FILTER(WHERE (g.gap IS NULL OR g.gap>make_interval(hours=>$3))
-                           AND g.added_at<=n.added_at) AS since
-                FROM gaps g JOIN newest n USING(series) GROUP BY g.series
+                WINDOW latest AS (PARTITION BY series ORDER BY available DESC,added_at DESC,
+                                  season_number DESC,episode_number DESC)
+             ), bursts AS (
+                SELECT *,max(added_at) FILTER(WHERE (gap IS NULL OR gap>make_interval(hours=>$3))
+                           AND added_at<=newest) OVER (PARTITION BY series) AS since
+                FROM placed WHERE newest IS NOT NULL
              ), counted AS (
-                SELECT n.series,b.since=b.first AS whole,
-                       min(e.added_at) FILTER(WHERE e.season=n.season)>=b.since AS new_season,
-                       count(*) FILTER(WHERE e.available AND e.added_at>=b.since
-                           AND (b.since=b.first OR e.season=n.season)) AS episodes,
-                       n.added_at,n.season,n.season_number,n.id,n.episode_number,n.title
-                FROM newest n JOIN burst b USING(series) JOIN eps e USING(series)
-                GROUP BY n.series,b.since,b.first,n.added_at,n.season,n.season_number,n.id,
-                         n.episode_number,n.title
+                SELECT series,since=first AS whole,
+                       min(added_at) FILTER(WHERE season=newest_season)>=since AS new_season,
+                       count(*) FILTER(WHERE available AND added_at>=since
+                           AND (since=first OR season=newest_season)) AS episodes,
+                       newest AS added_at,newest_season AS season,newest_id AS id
+                FROM bursts GROUP BY series,since,first,newest,newest_season,newest_id
              ), named AS (
-                SELECT *,CASE WHEN whole THEN 'series' WHEN new_season THEN 'season'
-                              WHEN episodes>1 THEN 'episodes' ELSE 'episode' END AS kind
-                FROM counted
+                SELECT c.*,n.season_number,t.episode_number,e.display_title AS title,
+                       CASE WHEN whole THEN 'series' WHEN new_season THEN 'season'
+                            WHEN episodes>1 THEN 'episodes' ELSE 'episode' END AS kind
+                FROM counted c JOIN entities e ON e.id=c.id JOIN tv_episodes t ON t.id=c.id
+                JOIN tv_seasons n ON n.id=c.season
              )
              SELECT series,kind,added_at,episodes,
                     CASE WHEN kind<>'series' THEN season END AS season_id,
