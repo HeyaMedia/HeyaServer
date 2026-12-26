@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.6 - 2026-12-26
+
 ### Added
 
 - Heya can fix the open matches of a library as best it can. It first shows what it would do and why, with examples. An administrator then starts it, and can take the whole run back for 30 days.
