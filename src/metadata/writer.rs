@@ -78,6 +78,8 @@ async fn title(
             SELECT e.id, e.title, coalesce(o.value,
                    CASE WHEN e.kind='episode' AND $2::text ~* '^(episode|épisode|folge|episodio|エピソード|第)[[:space:]]*[0-9０-９]+[話集]?$'
                           AND e.title !~* '^episode [0-9]+$' AND btrim(e.title)<>''
+                        THEN e.title
+                        WHEN e.kind='season' AND heya_season_repeats($2,parent.display_title)
                         THEN e.title ELSE $2 END, e.title) AS display,
                    coalesce(creator.display_title,parent.display_title) AS creator,
                    extract(year FROM parent.release_date)::integer AS album_year,

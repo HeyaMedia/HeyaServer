@@ -13,6 +13,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 ### Changed
 
 - `X-Forwarded-Proto` counts only from a trusted proxy. If Jellyfin apps reach the server over https through a reverse proxy, name the proxy's address as trusted. Until then they are told an http address.
+- "Recently added" goes by the day on which a file came to the storage. Before, it was the day of the scan, so a whole library had the same day. Titles that are here already get their day with the next scan of their library.
+- A season whose name only repeats its series is called by its number, such as "Season 2".
 
 ## 0.1.10 - 2026-12-26
 

@@ -34,6 +34,8 @@ pub struct File {
     pub asset: Option<&'static str>,
     pub size_bytes: i64,
     pub modified_ns: i64,
+    /// When the storage made the file, where it says so.
+    pub created_ns: Option<i64>,
     pub stamp: String,
     pub object_key: Option<String>,
 }
@@ -305,6 +307,7 @@ fn observe_file(
         asset,
         size_bytes: stat.size.try_into()?,
         modified_ns: stat.modified_ns,
+        created_ns: stat.created_ns.filter(|&ns| ns > 0),
     })
 }
 

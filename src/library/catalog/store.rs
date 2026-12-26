@@ -417,7 +417,7 @@ pub(super) async fn replace_links(
         parts.push(*part);
         editions.push(edition.clone());
     }
-    Ok(sqlx::query_scalar(
+    let changed = sqlx::query_scalar(
         "WITH incoming AS MATERIALIZED (
              SELECT * FROM unnest($3::uuid[],$4::uuid[],$5::integer[],$6::text[])
              AS v(entity_id,file_id,part_number,edition_label)
@@ -447,6 +447,37 @@ pub(super) async fn replace_links(
     .bind(sources)
     .bind(parts)
     .bind(editions)
-    .fetch_one(conn)
-    .await?)
+    .fetch_one(&mut *conn)
+    .await?;
+    date_titles(conn, files).await?;
+    Ok(changed)
+}
+
+/// Give the titles of these files the day on which the first file came to the
+/// storage, instead of the day on which Heya found it. A date only goes back,
+/// so a better copy does not make an old title new.
+pub(in crate::library) async fn date_titles(
+    conn: &mut PgConnection,
+    files: &[Uuid],
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH came AS (
+             SELECT ef.entity_id AS id,min(f.created_at) AS at
+             FROM library_files f JOIN entity_files ef ON ef.file_id=f.id
+             WHERE f.id=ANY($1) AND f.class='primary' AND f.created_at IS NOT NULL GROUP BY 1
+         ), own AS (
+             UPDATE entities e SET added_at=c.at FROM came c WHERE e.id=c.id AND e.added_at>c.at
+             RETURNING e.parent_id,e.added_at
+         ), above AS (
+             UPDATE entities e SET added_at=c.at
+             FROM (SELECT parent_id AS id,min(added_at) AS at FROM own GROUP BY 1) c
+             WHERE e.id=c.id AND e.added_at>c.at RETURNING e.parent_id,e.added_at
+         ) UPDATE entities e SET added_at=c.at
+           FROM (SELECT parent_id AS id,min(added_at) AS at FROM above GROUP BY 1) c
+           WHERE e.id=c.id AND e.added_at>c.at",
+    )
+    .bind(files)
+    .execute(conn)
+    .await?;
+    Ok(())
 }

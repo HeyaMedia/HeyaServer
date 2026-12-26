@@ -382,6 +382,7 @@ struct Previous {
     rescan_needed: bool,
     inspection_pending: bool,
     probed: bool,
+    dated: bool,
     retry_count: i32,
 }
 
@@ -402,7 +403,7 @@ async fn previous(conn: &mut PgConnection, path_id: Uuid) -> Result<HashMap<Stri
         "DECLARE heya_inventory NO SCROLL CURSOR FOR
          SELECT f.id,f.path,f.class,f.content_stamp stamp,d.value object_key,
                 f.status,f.size_bytes,f.modified_at,f.rescan_needed,f.inspection_pending,
-                f.probed_at IS NOT NULL probed,f.retry_count
+                f.probed_at IS NOT NULL probed,f.created_at IS NOT NULL dated,f.retry_count
          FROM library_files f LEFT JOIN library_files_details d
            ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
          WHERE f.library_path_id=$1",
@@ -811,6 +812,7 @@ async fn scan_path(
     }
     ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
     tx.commit().await?;
+    date_files(conn, &plan.undated, run.cancelled).await?;
     folders::settle_missing(conn, library, root, volume, args.allow_empty, run, report).await
 }
 
@@ -863,6 +865,8 @@ struct Plan<'a> {
     /// Saved rows the listing did not show. Not marked here.
     missing: HashSet<Uuid>,
     index: companions::Index<'a>,
+    /// Files that stay as they are, from before their arrival was saved.
+    undated: Vec<(Uuid, DateTime<Utc>)>,
 }
 
 fn plan<'a>(
@@ -898,6 +902,7 @@ fn plan<'a>(
     let mut retire = moved_ids.clone();
     let mut changes = Vec::new();
     let mut detach = Vec::new();
+    let mut undated = Vec::new();
     let mut observed = HashSet::new();
     report.files += snapshot.files.len();
     report.skipped_names += snapshot.skipped.len();
@@ -967,6 +972,13 @@ fn plan<'a>(
                 && (row.inspection_pending || row.retry_count == 0)
             {
                 report.unchanged += usize::from(!already);
+                // A queued row is left alone, because its inspector watches it.
+                if !row.dated
+                    && !row.inspection_pending
+                    && let Some(ns) = file.created_ns
+                {
+                    undated.push((row.id, inventory::modified_at(ns)));
+                }
                 continue;
             }
             if !row.current() {
@@ -1004,7 +1016,34 @@ fn plan<'a>(
         detach,
         missing: missing.into_iter().collect(),
         index,
+        undated,
     }
+}
+
+/// Save the arrival of files that were read before Heya kept it. In short
+/// steps, because the first scan has every file here.
+async fn date_files(
+    conn: &mut PgConnection,
+    files: &[(Uuid, DateTime<Utc>)],
+    cancelled: &CancellationToken,
+) -> Result<()> {
+    for files in files.chunks(1_000) {
+        ensure!(!cancelled.is_cancelled(), "library scan cancelled");
+        let (ids, times): (Vec<Uuid>, Vec<DateTime<Utc>>) = files.iter().copied().unzip();
+        let mut tx = conn.begin().await?;
+        sqlx::query(
+            "UPDATE library_files f SET created_at=v.at
+             FROM unnest($1::uuid[],$2::timestamptz[]) v(id,at)
+             WHERE f.id=v.id AND f.created_at IS NULL",
+        )
+        .bind(&ids)
+        .bind(&times)
+        .execute(&mut *tx)
+        .await?;
+        catalog::date_titles(&mut tx, &ids).await?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 async fn retire(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
@@ -1068,7 +1107,7 @@ async fn apply(
 
 const ROWS: &str = "SELECT f.id,f.path,f.class,f.content_stamp stamp,d.value object_key,
         f.status,f.size_bytes,f.modified_at,f.rescan_needed,f.inspection_pending,
-        f.probed_at IS NOT NULL probed,f.retry_count
+        f.probed_at IS NOT NULL probed,f.created_at IS NOT NULL dated,f.retry_count
     FROM library_files f LEFT JOIN library_files_details d
       ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
     WHERE f.library_path_id=$1";
@@ -1222,7 +1261,7 @@ async fn write_changes(
         .map(|change| change.id)
         .collect();
     let mut query = QueryBuilder::<Postgres>::new("INSERT INTO library_files AS old
-        (id,library_id,library_path_id,path,size_bytes,modified_at,class,content_stamp,inspection_pending,verification_needed) ");
+        (id,library_id,library_path_id,path,size_bytes,modified_at,created_at,class,content_stamp,inspection_pending,verification_needed) ");
     query.push_values(changes, |mut row, change| {
         let f = change.file;
         row.push_bind(change.id)
@@ -1231,13 +1270,14 @@ async fn write_changes(
             .push_bind(&f.path)
             .push_bind(f.size_bytes)
             .push_bind(inventory::modified_at(f.modified_ns))
+            .push_bind(f.created_ns.map(inventory::modified_at))
             .push_bind(storage_class(f.class))
             .push_bind(&f.stamp)
             .push_bind(matches!(f.class, "primary" | "extra" | "nfo" | "plexmatch"))
             .push_bind(change.verify);
     });
     query.push(" ON CONFLICT(id) DO UPDATE SET path=excluded.path,size_bytes=excluded.size_bytes,
-        modified_at=excluded.modified_at,class=excluded.class,content_stamp=excluded.content_stamp,
+        modified_at=excluded.modified_at,created_at=coalesce(excluded.created_at,old.created_at),class=excluded.class,content_stamp=excluded.content_stamp,
         status=CASE WHEN old.status='missing' OR old.content_stamp<>excluded.content_stamp THEN 'ok' ELSE old.status END,
         inspection_pending=excluded.inspection_pending,
         verification_needed=excluded.verification_needed OR (excluded.class IN ('primary','extra') AND old.verification_needed),
@@ -1612,6 +1652,7 @@ mod tests {
             asset: None,
             size_bytes: 1,
             modified_ns: 1,
+            created_ns: None,
             stamp: "stamp".into(),
             object_key: None,
         }];

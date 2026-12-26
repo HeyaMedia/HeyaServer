@@ -320,7 +320,7 @@ impl Changes {
         let rows: Vec<ChangedRow> = sqlx::query_as(
             "SELECT i.* FROM unnest($1::uuid[]) AS scope(id) CROSS JOIN LATERAL (
                  SELECT e.id,e.library_id,e.parent_id,e.kind,e.available,e.xmin::text AS version,
-                        e.added_at,e.changed_at
+                        coalesce(uuid_extract_timestamp(e.id),e.added_at) AS made_at,e.changed_at
                  FROM entities e WHERE e.library_id=scope.id AND e.changed_at >= $2
                  ORDER BY e.changed_at DESC,e.id LIMIT $3
              ) i ORDER BY i.changed_at DESC,i.id LIMIT $3",
@@ -344,7 +344,9 @@ impl Changes {
                 parent_id: row.parent_id,
                 kind: row.kind,
             };
-            let before = (row.added_at < since).then(|| item.clone());
+            // `added_at` is the arrival of the file, and the ID holds when Heya
+            // made the row.
+            let before = (row.made_at < since).then(|| item.clone());
             let after = row.available.then_some(item);
             self.merge(row.library_id, (before, after));
         }
@@ -362,7 +364,7 @@ struct ChangedRow {
     kind: String,
     available: bool,
     version: String,
-    added_at: DateTime<Utc>,
+    made_at: DateTime<Utc>,
 }
 
 #[cfg(test)]

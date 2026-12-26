@@ -13,6 +13,7 @@ mod project;
 mod song_join;
 mod spellings;
 mod store;
+pub(super) use store::date_titles;
 
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
 pub(crate) use artist_join::run as join_artist_entries;

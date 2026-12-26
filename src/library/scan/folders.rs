@@ -523,6 +523,7 @@ async fn publish(
     }
     ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
     tx.commit().await?;
+    super::date_files(conn, &plan.undated, run.cancelled).await?;
     Ok(empty)
 }
 

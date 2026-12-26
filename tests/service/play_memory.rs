@@ -266,3 +266,53 @@ async fn a_choice_follows_the_show_by_every_way_in() {
     }
     running.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn a_title_arrives_with_its_file_and_a_season_has_a_number() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let season = folder.path().join("Aoi (2020)").join("Season 01");
+    fs::create_dir_all(&season).unwrap();
+    fs::write(season.join("Aoi (2020) - S01E01.mkv"), b"one").unwrap();
+    let root = folder.path().to_str().unwrap();
+    service.cli(&["library", "add", "tv", "tv", root]).await;
+    service.cli(&["library", "scan", "tv"]).await;
+
+    // Files and titles from before Heya kept the arrival get it with a scan.
+    let known: i64 = sqlx::query_scalar(
+        "WITH files AS (UPDATE library_files SET created_at=NULL RETURNING 1)
+         , titles AS (UPDATE entities SET added_at=now()+interval '1 day' RETURNING 1)
+         SELECT count(*) FROM titles",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(known, 3);
+    service.cli(&["library", "scan", "tv"]).await;
+    let (dated, late): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM library_files WHERE created_at<=now()),
+                (SELECT count(*) FROM entities WHERE added_at>now())",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((dated, late), (1, 0));
+
+    for (season, repeats) in [
+        ("86 Eighty-Six (2021)", true),
+        ("86 EIGHTY-SIX", true),
+        ("86 Eighty-Six 2", false),
+        ("Season 1", false),
+    ] {
+        let found: bool = sqlx::query_scalar("SELECT heya_season_repeats($1,'86 EIGHTY-SIX')")
+            .bind(season)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(found, repeats, "{season}");
+    }
+}
