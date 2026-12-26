@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.4 - 2026-12-26
+
 ### Changed
 
 - A film starts sooner. The server measures the graphics card's paths only until one keeps up, and holds the result for a day instead of half an hour.
