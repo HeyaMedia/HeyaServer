@@ -94,6 +94,8 @@ impl<'a> Recommend<'a> {
                 JOIN entities b ON b.id=p.entity_id AND b.available
                 LEFT JOIN entities season ON b.kind='episode' AND season.id=b.parent_id
                 WHERE p.account_id=$1 AND b.library_id=ANY($2) AND b.kind IN ('movie','episode')
+                  -- A long history is nearly all songs.
+                  AND NOT p.of_song
                   AND (p.finished OR p.position>0 OR p.play_count>0)
                 GROUP BY 1
              )

@@ -141,14 +141,18 @@ pub(super) async fn more_in_genre(
         "WITH played AS (
             SELECT * FROM unnest($1::uuid[],$2::float8[]) AS p(id,n)
          ), top AS (
-            SELECT g.value FROM played
-            -- The length lets the small index of genres answer alone.
-            JOIN entities_details g ON g.entity_id=played.id AND g.key='genre'
-                AND octet_length(g.value)<=2500
+            -- Sum first: the names are few, the albums that have them are many.
+            SELECT g.value FROM (
+                SELECT g.value,sum(played.n) AS n FROM played
+                -- The length lets the small index of genres answer alone.
+                JOIN entities_details g ON g.entity_id=played.id AND g.key='genre'
+                    AND octet_length(g.value)<=2500
+                GROUP BY g.value OFFSET 0
+            ) g
             -- Listeners also file years and decades as genres.
             WHERE g.value !~ '^[0-9]+s?$'
               AND g.value NOT IN ('unknown','misc','miscellaneous','other','seen live')
-            GROUP BY g.value ORDER BY sum(played.n) DESC,g.value LIMIT 5
+            ORDER BY g.n DESC,g.value LIMIT 5
          ) SELECT value FROM top ORDER BY hashtextextended(value,$3)",
     )
     .bind(ids)
