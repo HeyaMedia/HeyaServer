@@ -17,17 +17,19 @@ mod scan_summary;
 mod standstill;
 pub(crate) use scan::{
     Confirmation, Held, Refused, Unread, confirm as confirm_held, held as held_files,
-    sweep_reports, unread as unread_paths,
+    unread as unread_paths,
 };
 pub(crate) use scan_summary::SummaryCounts;
 pub(crate) mod short_songs;
 pub(crate) mod trickplay;
+pub(crate) mod unused;
 pub(crate) use catalog::{
     Credited, absolute_only, alike, arrange, artist_key, credited_songs, is_joint,
     join_artist_entries, join_songs, mend_album_artists, pieces, place_episodes, retry_aired,
     tidy_artists, tidy_credit_names, tidy_credits,
 };
 mod joint_split;
+pub(crate) mod missing;
 pub(crate) use joint_split::{
     republish_albums, republish_artist, split_credit_again, split_joint_artist,
 };

@@ -4,6 +4,7 @@ mod accounts;
 mod addresses;
 mod apps;
 mod cards;
+mod clean_up;
 mod dashboard;
 mod database;
 mod engine;
@@ -327,6 +328,7 @@ pub(super) fn routes() -> ApiRouter<PgPool> {
         .merge(libraries::routes())
         .merge(operations::routes())
         .merge(sample::routes())
+        .merge(clean_up::routes())
         .merge(short_songs::routes())
         .merge(subtitles::routes())
         .merge(support::routes())

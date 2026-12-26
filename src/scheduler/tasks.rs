@@ -37,7 +37,7 @@ impl Worker<Task> for Maintenance {
 
         let result = tokio::select! {
             _ = ctx.cancellation_token().cancelled() => None,
-            result = tokio::time::timeout(limit(name), execute(pool, name, requested)) => Some(result),
+            result = tokio::time::timeout(limit(name), execute(pool, name, requested, job.id())) => Some(result),
         };
         let (outcome, affected, delivery) = match result {
             Some(Ok(Ok(n))) => ("completed", Some(n), WorkOutcome::Complete),
@@ -85,7 +85,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn vacuum(pool: &PgPool) -> Result<i64> {
+pub(super) async fn vacuum(pool: &PgPool) -> Result<i64> {
     // VACUUM cannot run in a transaction. Keep it off the pool: the settings
     // and the lock end when this connection closes.
     let mut conn = pool.acquire().await?.detach();
@@ -113,9 +113,9 @@ async fn vacuum(pool: &PgPool) -> Result<i64> {
 
 /// `requested` says that a person started the task, and so waits for the work
 /// that it queues.
-async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
+async fn execute(pool: &PgPool, name: &str, requested: bool, job: i64) -> Result<i64> {
     match name {
-        VACUUM => vacuum(pool).await,
+        name if super::clean_up::is_part(name) => super::clean_up::run(pool, name, job).await,
         "metadata_refresh" => {
             let mut conn = pool.acquire().await?;
             crate::metadata::recheck(&mut conn, crate::metadata::Recheck::Scheduled)
@@ -208,10 +208,6 @@ async fn execute(pool: &PgPool, name: &str, requested: bool) -> Result<i64> {
             let subtitles = crate::http::sweep_subtitles(pool).await?;
             if subtitles > 0 {
                 tracing::info!(subtitles, "removed unused subtitle files");
-            }
-            let reports = crate::library::sweep_reports().await?;
-            if reports > 0 {
-                tracing::info!(reports, "removed old reports of held files");
             }
             let slots = crate::library::markers::sweep_cache(pool).await?;
             if slots > 0 {

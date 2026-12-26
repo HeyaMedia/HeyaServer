@@ -308,7 +308,7 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
 
     // Without the file it was named by, the song lives on from the others.
     fs::remove_file(album.join("01 Tide Song.flac")).unwrap();
-    service.confirm_missing("Music", 1).await;
+    service.cli(&["library", "scan", "Music"]).await;
     let alive: bool = sqlx::query_scalar("SELECT available FROM entities WHERE id=$1")
         .bind(kept)
         .fetch_one(&db)

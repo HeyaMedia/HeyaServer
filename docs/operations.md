@@ -100,6 +100,20 @@ Monitor PostgreSQL, temporary storage and archive space independently. The data 
 The hourly `cleanup` schedule needs a worker. It expires tickets and sessions and removes old administrative events and completed scans after 30 days.
 It also removes unused sonic profiles after 30 days and processes at most 5,000 old task records per run.
 Use `heya cron run cleanup` for an authorized additional run. Keep PostgreSQL autovacuum enabled. Review dead rows, long transactions, locks and write-ahead log growth.
+
+### Clean up
+
+The nightly `clean_up` schedule runs three parts, one after the other. An administrator can start each of them, or all, under `/v1/admin/clean-up`.
+
+| Part | What it does |
+| --- | --- |
+| `missing_files` | Removes the rows of files that are [gone](library.md#missing-files) for 30 days. Started alone, it also takes the younger ones. |
+| `unused_data` | Counts seek previews, loudness curves and converted subtitles of files that no library has. Only an administrator deletes them. |
+| `optimize_database` | Runs `VACUUM (ANALYZE)`. It waits up to two hours for scans and playback to end, and then for the next night. |
+
+No part touches a media file, a file beside the media or the trash.
+Use `heya cron run clean_up` at the server, and `heya cron set clean_up` for another time in UTC.
+
 Schedule ordinary `VACUUM (ANALYZE)` when needed. Reserve operations that rewrite tables for a maintenance window with enough free space.
 
 ### Back up the database

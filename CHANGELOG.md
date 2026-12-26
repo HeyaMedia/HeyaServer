@@ -5,6 +5,14 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- Heya cleans up every night. It removes the entries of files that are gone for 30 days, counts data that nothing needs and optimizes the database. An administrator sees what each part did last and can start it, under `/v1/admin/clean-up`.
+
+### Changed
+
+- Files that are gone no longer wait for a confirmation. A file that was replaced leaves no entry behind, and a title without a file is hidden at once. Heya asks only when much is gone at once or a folder shows nothing, because a disk may be away. Plays, marks and playlists stay and are there again when the file returns.
+
 ## 0.1.12 - 2026-12-27
 
 ### Added

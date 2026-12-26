@@ -531,7 +531,7 @@ async fn lyrics_sidecars_embedded_tags_and_privacy() {
     api.request(Method::GET, &lyric, None, 404).await;
     service.cli(&["user", "grant", "singer", "lyrics"]).await;
     fs::remove_file(&lrc).unwrap();
-    service.confirm_missing("lyrics", 1).await;
+    service.cli(&["library", "scan", "lyrics"]).await;
     api.request(Method::GET, &lyric, None, 404).await;
     assert_ne!(api.get(&item).await["item"]["has_lyrics"], true);
 

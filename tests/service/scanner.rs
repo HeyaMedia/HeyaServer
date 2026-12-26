@@ -343,11 +343,7 @@ impl Scanner<'_> {
         assert!(titles(&library(service, &["items", "screen"]).await).contains("A Change"));
         fs::remove_file(change).unwrap();
         fs::remove_file(movie.join(SIDECARS[0])).unwrap();
-        // A vanished file waits for an administrator before it counts as missing.
-        assert_eq!(
-            library(service, &["scan", "screen"]).await["missing_held"],
-            2
-        );
+        assert_eq!(library(service, &["scan", "screen"]).await["missing"], 2);
         let updated = library(service, &["files", "screen"]).await;
         let updated = rows(&updated)
             .iter()
@@ -630,11 +626,7 @@ impl Scanner<'_> {
         fs::remove_file(lyrics).unwrap();
         assert_eq!(api.get(&endpoint).await[0]["text"], "Embedded line");
         let scan = library(service, &["scan", "synthetic-tags"]).await;
-        assert_eq!(
-            (&scan["probes"], &scan["missing_held"]),
-            (&json!(0), &json!(1))
-        );
-        service.confirm_missing("synthetic-tags", 1).await;
+        assert_eq!((&scan["probes"], &scan["missing"]), (&json!(0), &json!(1)));
         assert_eq!(api.get(&endpoint).await[0]["text"], "Embedded line");
         running.stop().await;
     }

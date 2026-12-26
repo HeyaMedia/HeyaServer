@@ -153,29 +153,16 @@ async fn removing_missing_files_deletes_only_what_is_known_to_be_gone() {
     for name in FILMS.into_iter().filter(|name| *name != STAYING) {
         fs::remove_file(folder.join(name)).unwrap();
     }
-    // A scan marks nothing on its own: it holds what it did not find. One that
-    // was already on its way may answer for the request.
-    let held = format!("{missing}/held");
-    let seen = timeout(Duration::from_secs(60), async {
-        loop {
-            let seen = api.get(&held).await;
-            if seen["total"] == 4 {
-                break seen;
-            }
+    // The scan hides what is gone by itself. One that was already on its way
+    // may answer for the request.
+    timeout(Duration::from_secs(60), async {
+        while api.get(&missing).await["files"] != 4 {
             scan(&api, &db, &library).await;
             sleep(Duration::from_millis(500)).await;
         }
     })
     .await
-    .expect("files held");
-    api.request(
-        Method::POST,
-        &held,
-        Some(&json!({"as_of":seen["as_of"],"total":seen["total"]})),
-        200,
-    )
-    .await;
-    assert_eq!(api.get(&missing).await["files"], 4);
+    .expect("files hidden");
     let before = rows(&db).await;
 
     // The folder is unplugged and an empty one stands in its place.

@@ -1313,30 +1313,14 @@ async fn library_upkeep_jobs_database_and_own_password() {
     fs::remove_file(folder.join("Beta (2002).mkv")).unwrap();
     scan().await;
     let missing = format!("{base}/missing");
-    // A scan marks nothing on its own: an administrator confirms what it holds.
-    let held = format!("{missing}/held");
-    let seen = eventually("held files", async || {
-        let seen = api.get(&held).await;
-        if seen["total"] != 2 {
+    // The scan hides what is gone by itself.
+    eventually("hidden files", async || {
+        if api.get(&missing).await["files"] != 2 {
             scan().await;
             return None;
         }
-        Some(seen)
+        Some(())
     })
-    .await;
-    assert_eq!(api.get(&missing).await["files"], 0);
-    // Silent storage confirms nothing, and says why.
-    fs::rename(&folder, &away).unwrap();
-    let body = json!({"as_of":seen["as_of"],"total":seen["total"]});
-    let refused = api.request(Method::POST, &held, Some(&body), 503).await;
-    assert_eq!(refused["code"], "library_folder_unavailable");
-    fs::rename(&away, &folder).unwrap();
-    api.request(
-        Method::POST,
-        &held,
-        Some(&json!({"as_of":seen["as_of"],"total":seen["total"]})),
-        200,
-    )
     .await;
     let found = api.get(&missing).await;
     assert_eq!(found["files"], 2);

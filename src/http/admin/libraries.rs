@@ -1029,29 +1029,12 @@ async fn remove_missing(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
-    // A song's chosen file must not keep it: playback takes another file.
-    sqlx::query(
-        "UPDATE list_items i SET bookmark_file_id=NULL FROM entities e, library_files f
-         WHERE e.id=i.entity_id AND e.kind='track' AND f.id=i.bookmark_file_id
-           AND f.library_id=$1 AND f.status='missing'
-           AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-    // Deleting a bookmarked file or chapter would cascade into the account's list.
-    let removed_files = sqlx::query(
-        "DELETE FROM library_files f WHERE f.library_id=$1 AND f.status='missing'
-           -- What lies in the trash can still come back.
-           AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)
-           AND NOT EXISTS (SELECT FROM list_items i WHERE i.bookmark_file_id=f.id)
-           AND NOT EXISTS (SELECT FROM file_segments s JOIN list_items i
-                           ON i.bookmark_chapter_id=s.chapter_ref WHERE s.file_id=f.id)",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    tx.commit().await?;
+    let removed = library::missing::expire(&pool, id, library::missing::Rows::All)
+        .await
+        .map_err(ApiError::unavailable)?
+        .ok_or_else(|| conflict("scan_active"))?;
+    let mut tx = pool.begin().await?;
     let kept_files = sqlx::query_scalar(
         "SELECT count(*) FROM library_files f WHERE library_id=$1 AND status='missing'
            AND NOT EXISTS (SELECT FROM trashed_files t WHERE t.file_id=f.id)",
@@ -1059,43 +1042,14 @@ async fn remove_missing(
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
-    // Delete the titles first, then each parent that they leave without children.
-    let delete = "DELETE FROM entities e WHERE e.id=ANY($1)
-           AND NOT EXISTS (SELECT FROM entities c WHERE c.parent_id=e.id)
-           AND NOT EXISTS (SELECT FROM entity_files m WHERE m.entity_id=e.id)
-           AND NOT EXISTS (SELECT FROM entity_progress p WHERE p.entity_id=e.id)
-           AND NOT EXISTS (SELECT FROM list_items i WHERE i.entity_id=e.id)
-           AND NOT EXISTS (SELECT FROM entity_overrides o WHERE o.entity_id=e.id)
-           AND NOT EXISTS (SELECT FROM music_credits m WHERE m.artist_id=e.id)
-         RETURNING e.parent_id";
-    let mut parents: Vec<Option<Uuid>> = sqlx::query_scalar(delete)
-        .bind(&gone)
-        .fetch_all(&mut *tx)
-        .await?;
-    let removed_titles = parents.len() as u64;
-    let mut removed_groups = 0;
-    loop {
-        let mut next: Vec<Uuid> = parents.into_iter().flatten().collect();
-        next.sort_unstable();
-        next.dedup();
-        if next.is_empty() {
-            break;
-        }
-        parents = sqlx::query_scalar(delete)
-            .bind(&next)
-            .fetch_all(&mut *tx)
-            .await?;
-        removed_groups += parents.len() as u64;
-    }
-    crate::http::notify_catalog_reset(&mut tx, id).await?;
     audit(&mut tx, &actor, "library.missing_removed", id).await?;
     tx.commit().await?;
     Ok(Json(MissingRemoved {
-        removed_files,
+        removed_files: removed.files,
         kept_files,
-        removed_titles,
-        kept_titles: gone.len() as u64 - removed_titles,
-        removed_groups,
+        removed_titles: removed.titles,
+        kept_titles: (gone.len() as u64).saturating_sub(removed.titles),
+        removed_groups: removed.groups,
     }))
 }
 

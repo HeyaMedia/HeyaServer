@@ -97,11 +97,14 @@ impl<'name> Key<'name> {
         let kind = match (scope, name) {
             (
                 Server,
-                "scan_schedule" | "cleanup_schedule" | "metadata_schedule" | "sonic_schedule",
+                "scan_schedule" | "cleanup_schedule" | "clean_up_schedule" | "metadata_schedule"
+                | "sonic_schedule",
             ) => ScanSchedule,
-            (Server, "scan_enabled" | "cleanup_enabled" | "metadata_enabled" | "sonic_enabled") => {
-                Bool
-            }
+            (
+                Server,
+                "scan_enabled" | "cleanup_enabled" | "clean_up_enabled" | "metadata_enabled"
+                | "sonic_enabled",
+            ) => Bool,
             (Server, "video_cache_bytes") => VideoCacheBytes,
             (Server, "video_jobs") => VideoJobs,
             (Server, "video_engine") => VideoEngine,
@@ -109,9 +112,10 @@ impl<'name> Key<'name> {
             (Server, "video_prepare") => Choice(&["on_demand", "all"]),
             (Server, "online_markers" | "lan_announcement" | "lyrics_words_first") => Bool,
             (Server, "lyrics_sources" | "translators") => Text,
-            (Server, "translation_month" | "translation_day" | "subtitle_downloads_day") => {
-                NonnegativeInteger
-            }
+            (
+                Server,
+                "translation_month" | "translation_day" | "subtitle_downloads_day" | "missing_days",
+            ) => NonnegativeInteger,
             (Server, "sonic_tracks") => SonicTracks,
             (Server, name)
                 if let Some(queue) =

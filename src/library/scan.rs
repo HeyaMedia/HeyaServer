@@ -25,11 +25,8 @@ use super::{
 };
 
 mod folders;
-#[cfg(unix)]
-pub(super) use folders::mark as mark_missing;
-pub(crate) use folders::{
-    Confirmation, Held, Refused, Unread, confirm, held, sweep_reports, unread,
-};
+pub(crate) use folders::{Confirmation, Held, Refused, Unread, confirm, held, unread};
+pub(super) use folders::{gone as absent, mark as mark_missing, root_identity, same_root};
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "ScanReport")]
@@ -173,6 +170,10 @@ pub async fn run(
                 report.decode_checks = stats.verified;
                 report.processing_ms = Some(start.elapsed().as_millis() as u64);
             }
+            let settled = super::missing::settle(pool, &mut conn, library.id).await?;
+            add_counts(&mut conn, run_id, 0, 0, settled.hidden_files).await?;
+            report.missing += settled.hidden_files;
+            report.missing_held = folders::waiting(&mut *conn, library.id).await? as usize;
             // A queued scan keeps only what it has yet to process. The other
             // counts read every file, and only the command line shows them.
             if job_key.is_some() {
@@ -634,8 +635,7 @@ async fn scan_path(
             conn, pool, library, root, volume, options, args, run, report, &prior,
         )
         .await?;
-        return folders::settle_missing(conn, library, root, volume, args.allow_empty, run, report)
-            .await;
+        return Ok(());
     }
     let mut progressive =
         (!run.local && !args.reprobe && !args.verify && args.probe_limit.is_none()).then(|| {
@@ -770,7 +770,8 @@ async fn scan_path(
     let missing = plan.missing.iter().copied().collect::<Vec<_>>();
     sqlx::query(
         "DELETE FROM scan_missing
-         WHERE library_path_id=$1 AND file_id NOT IN (SELECT unnest($2::uuid[]))",
+         WHERE library_path_id=$1 AND file_id NOT IN (SELECT unnest($2::uuid[]))
+           AND NOT (reason='marked' AND found_at>now()-interval '1 day')",
     )
     .bind(root.id)
     .bind(&missing)
@@ -804,7 +805,7 @@ async fn scan_path(
     ensure!(!run.cancelled.is_cancelled(), "library scan cancelled");
     tx.commit().await?;
     date_files(conn, &plan.undated, run.cancelled).await?;
-    folders::settle_missing(conn, library, root, volume, args.allow_empty, run, report).await
+    Ok(())
 }
 
 async fn confirm_local(volume: &Volume, expected: &str) -> Result<()> {
@@ -1044,6 +1045,7 @@ async fn retire(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
     for ids in ids.chunks(512) {
         sqlx::query(
             "UPDATE library_files SET status='missing',inspection_pending=false,
+                     missing_since=CASE WHEN status='missing' THEN missing_since ELSE now() END,
                      verification_needed=false WHERE id=ANY($1)",
         )
         .bind(ids)

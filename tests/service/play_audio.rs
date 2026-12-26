@@ -1133,11 +1133,10 @@ async fn editions_play_their_own_files() {
     fs::remove_file(pressing(1)).unwrap();
     plays(&api, one, new[0], -5.0).await;
     service.cli(&["library", "scan", "music"]).await;
-    super::command_line::confirm_missing(&service, "music", 1).await;
     plays(&api, one, new[0], -5.0).await;
     plays(&api, two, old[1], -2.0).await;
 
-    // Missing-file cleanup removes the song file and keeps the track queued.
+    // The scan forgot the replaced file and keeps the track queued.
     let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='music'")
         .fetch_one(&db)
         .await
@@ -1150,7 +1149,7 @@ async fn editions_play_their_own_files() {
             200,
         )
         .await;
-    assert_eq!(removed["removed_files"], 1, "{removed}");
+    assert_eq!(removed["removed_files"], 0, "{removed}");
     assert_eq!(removed["kept_files"], 0);
     assert_eq!(chosen(&db).await, BTreeMap::from([(two, old[1])]));
     assert_eq!(
@@ -1163,7 +1162,6 @@ async fn editions_play_their_own_files() {
     // A queued chapter still keeps its missing file.
     fs::remove_file(root.path().join("spoken/Separately Spoken/Chapter 02.m4a")).unwrap();
     service.cli(&["library", "scan", "spoken"]).await;
-    super::command_line::confirm_missing(&service, "spoken", 1).await;
     let library: Uuid = sqlx::query_scalar("SELECT id FROM libraries WHERE name='spoken'")
         .fetch_one(&db)
         .await

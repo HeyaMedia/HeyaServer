@@ -4,8 +4,8 @@
 //! of the scan decides about them all.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    path::Path,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -17,15 +17,6 @@ use uuid::Uuid;
 use super::*;
 use crate::library::inventory::{BootstrapRoot, Snapshot};
 
-/// A scan settles folders and adds files but marks nothing missing: nothing is
-/// to be marked missing by itself, only by an administrator. What a scan would
-/// mark, it writes per top folder to the data directory. The limits and the
-/// marking below are kept for the day this changes.
-const HOLD_MISSING: bool = true;
-/// One scan marks no more than this, nor more than 5 % of the library, without
-/// an administrator. A small library may always lose a few.
-const MOST_MISSING: i64 = 500;
-const FEW_MISSING: i64 = 10;
 /// Listings of one folder before it is left as it was.
 const TRIES: usize = 4;
 const PARALLEL: usize = 4;
@@ -108,12 +99,12 @@ pub(super) async fn scan(
             HashSet::new()
         }
     };
-    // Markings count for the job that made them, over all its claims.
+    // What was hidden counts for a day with what this scan does not find.
     sqlx::query(
-        "DELETE FROM scan_missing WHERE library_path_id=$1 AND reason='marked' AND job_id<>$2",
+        "DELETE FROM scan_missing WHERE library_path_id=$1 AND reason='marked'
+           AND found_at<now()-interval '1 day'",
     )
     .bind(root.id)
-    .bind(folder.job)
     .execute(&mut *conn)
     .await?;
     let only: Option<HashSet<String>> =
@@ -584,7 +575,7 @@ async fn look(volume: &Volume, path: &str) -> Result<Option<volume::Stat>> {
 /// is gone too if what answers is not the version saved of it, and is the
 /// version saved of a file whose path differs only in capitals. A file that
 /// merely changed, and one of a pair that only cannot be opened, are not.
-async fn gone(
+pub(in crate::library) async fn gone(
     conn: &mut PgConnection,
     volume: &Volume,
     candidates: Vec<(Uuid, String)>,
@@ -642,106 +633,16 @@ thread_local! {
     static AFTER_LOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
 
-/// Decide about the candidates of this scan of one root.
-pub(super) async fn settle_missing(
-    conn: &mut PgConnection,
-    library: &Library,
-    root: &Root,
-    volume: &Volume,
-    allow_empty: bool,
-    run: &InventoryRun<'_>,
-    report: &mut Report,
-) -> Result<()> {
-    let job = run.job.unwrap_or(0);
-    let (all, files): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM scan_missing m JOIN library_files f ON f.id=m.file_id
-                 WHERE f.library_id=$1 AND m.job_id=$2 AND (f.status<>'missing' OR m.reason='marked')),
-                (SELECT count(*) FROM library_files WHERE library_id=$1 AND status<>'missing')",
-    )
-    .bind(library.id)
-    .bind(job)
-    .fetch_one(&mut *conn)
-    .await?;
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT f.id,f.path FROM scan_missing m JOIN library_files f ON f.id=m.file_id
-         WHERE m.library_path_id=$1 AND m.job_id=$2 AND m.reason='gone' AND f.status<>'missing'
-         ORDER BY f.path",
-    )
-    .bind(root.id)
-    .bind(job)
-    .fetch_all(&mut *conn)
-    .await?;
-    if HOLD_MISSING {
-        write_held(conn, library, job).await?;
-        sqlx::query("UPDATE scan_missing SET reason='held' WHERE library_path_id=$1 AND job_id=$2 AND reason='gone'")
-            .bind(root.id)
-            .bind(job)
-            .execute(&mut *conn)
-            .await?;
-        report.missing_held += rows.len();
-        return Ok(());
-    }
-    if all > MOST_MISSING.min((files / 20).max(FEW_MISSING)) {
-        sqlx::query(
-            "UPDATE scan_missing m SET reason='over_limit' FROM library_files f
-                     WHERE f.id=m.file_id AND f.library_id=$1 AND m.job_id=$2 AND m.reason='gone'",
-        )
-        .bind(library.id)
-        .bind(job)
-        .execute(&mut *conn)
-        .await?;
-        tracing::warn!(library_id=%library.id, files=all, "too many files would be marked missing, none marked");
-        report.missing_held += rows.len();
-        return Ok(());
-    }
-    mark_absent(conn, library, root, volume, allow_empty, rows, run, report).await
-}
-
-/// Mark those of the candidates that the storage still does not have.
-#[allow(clippy::too_many_arguments)]
-async fn mark_absent(
-    conn: &mut PgConnection,
-    library: &Library,
-    root: &Root,
-    volume: &Volume,
-    allow_empty: bool,
-    rows: Vec<(Uuid, String)>,
-    run: &InventoryRun<'_>,
-    report: &mut Report,
-) -> Result<()> {
-    // An empty mount point in place of the share would answer "not found" to
-    // everything, so the root must still be the saved one.
-    if !allow_empty {
-        same_root(conn, root.id, volume).await?;
-    }
-    // Ask the storage once more about each.
-    let (gone, _) = self::gone(conn, volume, rows, || run.cancelled.is_cancelled()).await?;
-    if gone.is_empty() {
-        return Ok(());
-    }
-    // Nothing is marked unless the root answers as the saved one after the
-    // looks that did not find the files.
-    let identity = match allow_empty {
-        true => None,
-        false => Some(root_identity(volume).await?),
-    };
-    let mut tx = conn.begin().await?;
-    mark(&mut tx, library.id, root.id, &gone).await?;
-    add_counts(&mut tx, run.id, 0, 0, gone.len()).await?;
-    if let Some(identity) = identity {
-        inventory::check_root_identity(&mut tx, root.id, &identity).await?;
-    }
-    tx.commit().await?;
-    report.missing += gone.len();
-    Ok(())
-}
-
 /// Asks the storage, so never call it inside a transaction that holds a lock.
-async fn root_identity(volume: &Volume) -> Result<String> {
+pub(in crate::library) async fn root_identity(volume: &Volume) -> Result<String> {
     Ok(volume::answered(volume.identity()).await??.stable)
 }
 
-async fn same_root(conn: &mut PgConnection, path_id: Uuid, volume: &Volume) -> Result<()> {
+pub(in crate::library) async fn same_root(
+    conn: &mut PgConnection,
+    path_id: Uuid,
+    volume: &Volume,
+) -> Result<()> {
     let identity = root_identity(volume).await?;
     inventory::check_root_identity(conn, path_id, &identity).await
 }
@@ -766,8 +667,8 @@ pub(in crate::library) async fn mark(
     .execute(&mut **tx)
     .await?;
     catalog::reconcile_availability(tx, library_id, &items).await?;
-    // Kept, so that the limit counts them for the rest of this job.
-    sqlx::query("UPDATE scan_missing SET reason='marked' WHERE file_id=ANY($1)")
+    // Kept for a day, so that many small losses count together.
+    sqlx::query("UPDATE scan_missing SET reason='marked',found_at=now() WHERE file_id=ANY($1)")
         .bind(ids)
         .execute(&mut **tx)
         .await?;
@@ -779,13 +680,26 @@ pub(in crate::library) async fn mark(
 #[schemars(rename = "HeldFile")]
 pub struct HeldFile {
     path: String,
-    /// `held` (marking is switched off), `over_limit` or `folder_empty`.
+    /// `over_limit`: many titles are gone at once. `folder_empty`: their folder is
+    /// there and shows nothing. `held`: an earlier version kept it.
     reason: String,
     found_at: crate::Timestamp,
 }
 
 const HELD: &str = "FROM scan_missing m JOIN library_files f ON f.id=m.file_id
     WHERE f.library_id=$1 AND m.reason IN ('held','over_limit','folder_empty') AND f.status<>'missing'";
+
+/// Files that were not found and are not hidden: they wait for an answer, for
+/// their folder, or until a new file beside them was read.
+pub(super) async fn waiting(db: impl sqlx::PgExecutor<'_>, library_id: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM scan_missing m JOIN library_files f ON f.id=m.file_id
+         WHERE f.library_id=$1 AND m.reason<>'marked' AND f.status<>'missing'",
+    )
+    .bind(library_id)
+    .fetch_one(db)
+    .await
+}
 
 #[derive(Serialize, schemars::JsonSchema, sqlx::FromRow)]
 #[schemars(rename = "HeldFolder")]
@@ -975,6 +889,11 @@ pub(crate) async fn confirm(
             .await?;
         if !gone.is_empty() {
             mark(&mut tx, library_id, root.id, &gone).await?;
+            // Answered, so these do not count towards the next question.
+            sqlx::query("DELETE FROM scan_missing WHERE file_id=ANY($1)")
+                .bind(&gone)
+                .execute(&mut *tx)
+                .await?;
         }
         inventory::check_root_identity(&mut tx, root.id, &identity).await?;
         tx.commit().await?;
@@ -985,85 +904,9 @@ pub(crate) async fn confirm(
     Ok(Ok(result))
 }
 
-/// What would be marked, per top folder, for someone to read.
-async fn write_held(conn: &mut PgConnection, library: &Library, job: i64) -> Result<()> {
-    let rows: Vec<(String, i64, String)> = sqlx::query_as(
-        "SELECT split_part(f.path,'/',1),count(*),m.reason
-         FROM scan_missing m JOIN library_files f ON f.id=m.file_id
-         WHERE f.library_id=$1 AND m.job_id=$2 AND f.status<>'missing'
-         GROUP BY 1,3 ORDER BY 2 DESC,1",
-    )
-    .bind(library.id)
-    .bind(job)
-    .fetch_all(conn)
-    .await?;
-    let total: i64 = rows.iter().map(|row| row.1).sum();
-    if total == 0 {
-        return Ok(());
-    }
-    let mut text = format!("total\t{total}\nfiles\treason\ttop folder\n");
-    for (folder, count, reason) in rows {
-        text.push_str(&format!("{count}\t{reason}\t{folder}\n"));
-    }
-    let directory = crate::storage::dir("scan-reports");
-    tokio::fs::create_dir_all(&directory).await?;
-    tokio::fs::write(
-        directory.join(format!("missing-{}-{job}.tsv", library.id)),
-        text,
-    )
-    .await?;
-    Ok(())
-}
-
-/// How long a report of held files stays when a newer one of its library exists.
-const REPORT_DAYS: u64 = 14;
-
-/// Remove old reports of held files. The newest of each library stays.
-pub(crate) async fn sweep_reports() -> Result<usize> {
-    sweep(&crate::storage::dir("scan-reports"), SystemTime::now()).await
-}
-
-async fn sweep(directory: &Path, now: SystemTime) -> Result<usize> {
-    let mut entries = match tokio::fs::read_dir(directory).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
-    };
-    let mut reports = HashMap::<Uuid, Vec<(SystemTime, PathBuf)>>::new();
-    while let Some(entry) = entries.next_entry().await? {
-        // Only files named as `write_held` names them.
-        let name = entry.file_name();
-        let Some(library) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("missing-")?.strip_suffix(".tsv"))
-            .and_then(|name| Uuid::try_parse(name.get(..36)?).ok())
-        else {
-            continue;
-        };
-        let written = entry.metadata().await?.modified()?;
-        reports
-            .entry(library)
-            .or_default()
-            .push((written, entry.path()));
-    }
-    let keep = Duration::from_secs(REPORT_DAYS * 24 * 60 * 60);
-    let mut removed = 0;
-    for mut files in reports.into_values() {
-        files.sort();
-        files.pop();
-        for (written, file) in files {
-            if now.duration_since(written).is_ok_and(|age| age > keep) {
-                tokio::fs::remove_file(file).await?;
-                removed += 1;
-            }
-        }
-    }
-    Ok(removed)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, time::SystemTime};
 
     use super::*;
     use crate::library::Kind;
@@ -1131,35 +974,6 @@ mod tests {
         ) -> futures_util::future::BoxFuture<'_, Result<volume::Identity, volume::Error>> {
             unreachable!()
         }
-    }
-
-    #[tokio::test]
-    async fn old_reports_of_held_files_are_removed() -> Result<()> {
-        let folder = tempfile::tempdir()?;
-        let now = SystemTime::now();
-        let day = Duration::from_secs(24 * 60 * 60);
-        let report = |library: u128, job: u32, days: u32| {
-            let file = folder
-                .path()
-                .join(format!("missing-{}-{job}.tsv", Uuid::from_u128(library)));
-            let handle = fs::File::create(&file).unwrap();
-            handle.set_modified(now - day * days).unwrap();
-            file
-        };
-        // The newest of a library stays however old it is.
-        let only = report(1, 1, 90);
-        let (old, recent, newest) = (report(2, 2, 30), report(2, 3, 5), report(2, 4, 1));
-        let other = folder.path().join("notes.tsv");
-        fs::write(&other, "kept")?;
-        assert_eq!(sweep(folder.path(), now).await?, 1);
-        assert!(!old.exists());
-        assert!(
-            [only, recent, newest, other]
-                .iter()
-                .all(|file| file.exists())
-        );
-        assert_eq!(sweep(&folder.path().join("none"), now).await?, 0);
-        Ok(())
     }
 
     #[tokio::test]
@@ -1290,7 +1104,6 @@ mod tests {
                 &prior,
             )
             .await?;
-            settle_missing(conn, &library, &root, &volume, false, &run, &mut report).await?;
             Ok(report)
         };
         let claim = async |conn: &mut PgConnection, job: i64| claim_of(conn, job, &args).await;
@@ -1346,7 +1159,7 @@ mod tests {
         let count: i64 = sqlx::query_scalar(missing).fetch_one(&mut *conn).await?;
         assert_eq!(count, 0);
         let kept: String = sqlx::query_scalar(held).fetch_one(&mut *conn).await?;
-        assert_eq!(kept, format!("{removed}:held,{emptied}:folder_empty"));
+        assert_eq!(kept, format!("{removed}:gone,{emptied}:folder_empty"));
 
         // A root that is replaced after the looks that did not find a file
         // marks nothing and forgets no candidate.
@@ -1362,40 +1175,7 @@ mod tests {
             fs::remove_dir(&root_path).unwrap();
             fs::rename(&aside, &root_path).unwrap();
         };
-        // What the end of a scan does with its candidates.
-        let rows: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT id,path FROM library_files WHERE path=$1")
-                .bind(&removed)
-                .fetch_all(&mut *conn)
-                .await?;
-        let run = InventoryRun {
-            id: Uuid::now_v7(),
-            job: Some(2),
-            cancelled: &cancelled,
-            bootstrap: None,
-            local: false,
-        };
-        let mut report = Report::default();
-        replace_after_the_next_look();
-        let refused = mark_absent(
-            &mut conn,
-            &library,
-            &root,
-            &volume,
-            false,
-            rows,
-            &run,
-            &mut report,
-        )
-        .await;
-        assert!(refused.is_err());
-        put_back();
-        let count: i64 = sqlx::query_scalar(missing).fetch_one(&mut *conn).await?;
-        assert_eq!(count, 0);
-        let after: String = sqlx::query_scalar(held).fetch_one(&mut *conn).await?;
-        assert_eq!(after, kept);
-
-        // The button in Administration. It opens the folder as the server does.
+        // What follows a scan opens the folder as the server does.
         let opened = Volume::open(&mut *conn, &root, volume::Purpose::Scan).await?;
         sqlx::query("DELETE FROM libraries_config WHERE library_id=$1 AND key<>'share_type'")
             .bind(library.id)
@@ -1408,6 +1188,26 @@ mod tests {
             &opened.identity().await?.stable,
         )
         .await?;
+        // Nothing is decided until the new files were read.
+        let settled = crate::library::missing::settle(&pool, &mut conn, library.id).await?;
+        assert_eq!(settled, Default::default());
+        sqlx::query("UPDATE library_files SET inspection_pending=false")
+            .execute(&mut *conn)
+            .await?;
+        replace_after_the_next_look();
+        let refused = crate::library::missing::settle(&pool, &mut conn, library.id).await;
+        assert!(refused.is_err());
+        put_back();
+        let count: i64 = sqlx::query_scalar(missing).fetch_one(&mut *conn).await?;
+        assert_eq!(count, 0);
+        let after: String = sqlx::query_scalar(held).fetch_one(&mut *conn).await?;
+        assert_eq!(after, kept);
+
+        // The button in Administration.
+        sqlx::query("UPDATE scan_missing SET reason='held' WHERE reason='gone'")
+            .execute(&mut *conn)
+            .await?;
+        let kept: String = sqlx::query_scalar(held).fetch_one(&mut *conn).await?;
         let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {HELD}")))
             .bind(library.id)
             .fetch_one(&mut *conn)
@@ -1549,16 +1349,6 @@ mod tests {
                 &run,
                 &mut report,
                 &prior,
-            )
-            .await?;
-            settle_missing(
-                &mut conn,
-                &library,
-                &root,
-                &volume,
-                false,
-                &run,
-                &mut report,
             )
             .await?;
             Ok((report.added, report.changed()))

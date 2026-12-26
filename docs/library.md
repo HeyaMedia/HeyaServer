@@ -190,11 +190,24 @@ During an outage, the scanner retries with backoff and waits up to one hour. The
 
 ### Missing files
 
-A scan notes the files it no longer finds and decides about them at its end.
-A directory that is still there but lists no files keeps its files.
-At present the scanner marks nothing missing by itself. When it holds files, it writes their counts per top folder to `scan-reports` in the data directory.
-The daily cleanup keeps the newest report of each library and removes the others after 14 days.
-An administrator lists these files and confirms them with `/v1/admin/libraries/{id}/missing/held`. When the storage does not answer, confirming marks nothing and the route answers 503 `library_folder_unavailable`.
+A scan notes the files that it does not find. Once the new files are read, Heya looks at the storage again and decides:
+
+| What happened | What Heya does |
+| --- | --- |
+| Another file has the same path, or another readable file has the same title | It removes the old row at once. |
+| The file is gone, and the rest of the library is there | It hides the title at once and removes the row after 30 days. |
+| Much is gone at once, or a folder shows nothing | It changes nothing and asks an administrator. |
+
+"Much" is more than 5 % of the titles of a library and more than 50, more than 500 in any library, or more than half of a small one. Losses of one day count together.
+Heya also asks about a folder that is there, shows nothing and held 10 titles or more.
+It counts titles that have no file left, so better versions of many episodes are never a question.
+
+Plays, marks, ratings and playlists belong to the title. They keep it, hidden, when its row is gone, and it has them again when a file with the same tags or name returns.
+A row stays as long as a bookmark points into its file.
+Days on which the folder did not answer do not count towards the 30. Set the number with `PATCH /v1/admin/clean-up`; 0 keeps the rows for ever.
+
+`GET /v1/admin/clean-up/questions` lists what waits for an answer. `look_again` starts a scan, and `gone` hides the titles after one more look.
+When the storage does not answer, nothing is hidden and the route answers 409 `library_folder_unavailable`.
 At the server, use the [commands](operations.md#work-at-the-server) instead.
 
 Confirm the root before you restart after a root replacement. The restart option discards the saved checkpoints and keeps the published inventory.

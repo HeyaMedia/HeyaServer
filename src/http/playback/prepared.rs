@@ -148,6 +148,33 @@ pub(crate) async fn preview_names() -> Result<HashSet<String>> {
     .await?
 }
 
+/// The seek indexes and previews that were made for no file that a library has.
+/// None while the name of a file is still to be worked out.
+pub(crate) async fn unused(pool: &PgPool) -> Result<Vec<PathBuf>> {
+    let files = spawn_blocking(|| entries(&crate::storage::dir("video"))).await??;
+    let waits: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM preview_names_due)")
+        .fetch_one(pool)
+        .await?;
+    if waits {
+        return Ok(Vec::new());
+    }
+    let mut keep = in_use(pool).await?;
+    let stems: Vec<&str> = files.iter().map(|file| file.stem.as_str()).collect();
+    let known: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM preview_names WHERE name=ANY($1)")
+            .bind(&stems)
+            .fetch_all(pool)
+            .await?;
+    keep.extend(known);
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    Ok(files
+        .into_iter()
+        .filter(|file| !keep.contains(&file.stem))
+        .filter(|file| file.modified.elapsed().is_ok_and(|age| age > day))
+        .map(|file| file.path)
+        .collect())
+}
+
 /// Remove the oldest files until the cache holds at most `target` bytes.
 /// Files in `keep`, and files the system refuses to remove, stay.
 fn evict(dir: &Path, target: u64, keep: &HashSet<String>) -> Result<Removed> {

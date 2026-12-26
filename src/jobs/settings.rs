@@ -76,7 +76,7 @@ macro_rules! limits {
 
 /// Loading a library has no total limit: a slow share is only slow. Reading a
 /// file ends only when it stands still.
-pub(crate) const LIMITS: [Limit; 15] = limits![
+pub(crate) const LIMITS: [Limit; 18] = limits![
     "library_scan": None,
     "library_identify": None,
     "library_process": None,
@@ -92,6 +92,10 @@ pub(crate) const LIMITS: [Limit; 15] = limits![
     "reindex": Some(6 * 3600),
     "cleanup": Some(15 * 60),
     "vacuum": Some(6 * 3600),
+    // It waits up to two hours for playback to end, and then does the rest.
+    "clean_up": Some(12 * 3600),
+    "missing_files": Some(3600),
+    "unused_data": Some(3600),
 ];
 
 /// The limits that a setting may set, in seconds.

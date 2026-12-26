@@ -1,4 +1,5 @@
 //! The scheduler publishes jobs to River. Workers can run in another process.
+pub(crate) mod clean_up;
 mod reindex;
 pub(crate) use reindex::{INDEXES, Reindex, Reindexer};
 mod tasks;
@@ -62,7 +63,8 @@ pub struct Schedule {
     pub affected: Option<i64>,
 }
 
-const TASKS: [(&str, &str, &str); 4] = [
+const TASKS: [(&str, &str, &str); 5] = [
+    (clean_up::ALL, "clean_up_schedule", "clean_up_enabled"),
     ("cleanup", "cleanup_schedule", "cleanup_enabled"),
     ("library_scan", "scan_schedule", "scan_enabled"),
     ("metadata_refresh", "metadata_schedule", "metadata_enabled"),
@@ -311,7 +313,12 @@ pub(crate) async fn tick_in(
                 .insert(Task { name: name.clone() })
                 .opts(
                     InsertOpts::default()
-                        .with_queue("maintenance")
+                        // The night takes long, and that queue has one worker.
+                        .with_queue(if name == clean_up::ALL {
+                            "default"
+                        } else {
+                            "maintenance"
+                        })
                         // A restart can cut it off, and it can start over.
                         .with_max_attempts(if name == "cleanup" { 3 } else { 1 }),
                 )

@@ -102,7 +102,9 @@ async fn scheduler_roles() {
 }
 
 async fn cleanup(service: &Service) -> Value {
-    service.json(&["cron", "list"]).await[0].take()
+    let schedules = service.json(&["cron", "list"]).await;
+    let mut rows = schedules.as_array().unwrap().iter();
+    rows.find(|row| row["name"] == "cleanup").unwrap().clone()
 }
 
 async fn history(service: &Service) -> Vec<Value> {

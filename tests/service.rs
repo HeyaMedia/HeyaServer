@@ -36,6 +36,8 @@ mod credit_names;
 #[path = "service/dashboard.rs"]
 mod dashboard;
 
+#[path = "service/clean_up.rs"]
+mod clean_up;
 #[path = "service/device_code.rs"]
 mod device_code;
 #[path = "service/edition_queue.rs"]

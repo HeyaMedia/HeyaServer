@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::super::command_line::confirm_missing;
 use super::super::play_tracks::ffmpeg;
 use super::super::scanner::{completed, processed, processing};
 use super::super::support::eventually;
@@ -104,7 +103,6 @@ async fn delayed_removal(service: &Service, db: &PgPool, folder: &Path) {
         .await;
     let worker = service.start("worker").await;
     completed(db, &queued["job_id"]).await;
-    confirm_missing(service, "cinema", 1).await;
     let published: bool = sqlx::query_scalar("SELECT available FROM entities WHERE id=$1")
         .bind(first)
         .fetch_one(db)

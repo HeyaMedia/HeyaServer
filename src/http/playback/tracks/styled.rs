@@ -236,8 +236,11 @@ fn folder(live: &Live) -> PathBuf {
 
 /// What was read from this version of a file. A new version has its own folder.
 fn place(file: Uuid, stamp: &str) -> PathBuf {
-    let key = format!("{file}:{stamp}");
-    crate::storage::dir("styled-subtitles").join(hex::encode(crate::account::digest(&key)))
+    crate::storage::dir("styled-subtitles").join(name(file, stamp))
+}
+
+pub(crate) fn name(file: Uuid, stamp: &str) -> String {
+    hex::encode(crate::account::digest(&format!("{file}:{stamp}")))
 }
 
 /// The finished text of a track, when it was read before.

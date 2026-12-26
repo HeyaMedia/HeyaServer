@@ -73,7 +73,7 @@ use error::{ApiError, Problem};
 pub(crate) use events::{
     CatalogEntity, notify_catalog_batch, notify_catalog_reset, notify_measured,
 };
-pub(crate) use playback::{prepared, sweep_subtitles};
+pub(crate) use playback::{prepared, styled_name, sweep_subtitles};
 pub(crate) use web::Web;
 
 pub fn documented() -> (Router<PgPool>, OpenApi) {

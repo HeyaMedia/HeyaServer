@@ -291,7 +291,7 @@ async fn lyrics_from_services_and_what_a_person_chooses() {
     set(json!(["lrclib", "unison"]), false, 204).await;
     assert_eq!(api.get(&sheet).await["source"]["key"], "file");
     fs::remove_file(song.with_extension("lrc")).unwrap();
-    service.confirm_missing("music", 1).await;
+    service.cli(&["library", "scan", "music"]).await;
     set(json!(["lrclib"]), true, 204).await;
     let shown = api.get(&sheet).await;
     assert_eq!(
