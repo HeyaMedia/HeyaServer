@@ -3,6 +3,7 @@
 //! section pages share an order. Load the roots and the history once, then rank
 //! in memory.
 use super::*;
+use futures_util::{StreamExt, stream};
 use sqlx::AssertSqlSafe;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +16,8 @@ const ROW: usize = 16;
 const SIMILAR: usize = 48;
 /// Recently finished titles that take turns as the seed of a row.
 const SEEDS: usize = 10;
+/// Seeds that are read at the same time.
+const SEEDS_AHEAD: usize = 3;
 /// The lowest primary rating of Top unwatched, 0 to 100.
 const HIGH_RATING: f32 = 70.0;
 
@@ -68,7 +71,7 @@ impl<'a> Recommend<'a> {
         copies: &'a copies::Copies,
         movies: bool,
     ) -> sqlx::Result<Recommend<'a>> {
-        let mut roots: Vec<Root> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let roots = sqlx::query_as::<_, Root>(sqlx::AssertSqlSafe(format!(
             "SELECT b.id,b.display_title AS title,b.rating,
                     coalesce(b.release_date<=current_date,false) AS released,
                     coalesce(s.anime,false) AS anime,
@@ -81,12 +84,9 @@ impl<'a> Recommend<'a> {
         )))
         .bind(libs)
         .bind(if movies { "movie" } else { "series" })
-        .fetch_all(pool)
-        .await?;
-        roots.retain(|root| copies.primary(root.id) == root.id);
-        let index = roots.iter().enumerate().map(|(n, r)| (r.id, n)).collect();
+        .fetch_all(pool);
         // Activity on any episode counts for its series.
-        let history: Vec<(Uuid, bool)> = sqlx::query_as(
+        let history = sqlx::query_as::<_, (Uuid, bool)>(
             "WITH activity AS (
                 SELECT CASE WHEN b.kind='episode' THEN season.parent_id ELSE b.id END AS id,
                        max(p.updated_at) FILTER(WHERE p.finished OR p.play_count>0) AS finished_at
@@ -106,8 +106,10 @@ impl<'a> Recommend<'a> {
         )
         .bind(user)
         .bind(libs)
-        .fetch_all(pool)
-        .await?;
+        .fetch_all(pool);
+        let (mut roots, history) = tokio::try_join!(roots, history)?;
+        roots.retain(|root| copies.primary(root.id) == root.id);
+        let index = roots.iter().enumerate().map(|(n, r)| (r.id, n)).collect();
         let mut this = Self {
             pool,
             libs,
@@ -328,13 +330,18 @@ impl<'a> Recommend<'a> {
             let turn = (day % seeds.len() as u64) as usize;
             seeds.rotate_left(turn);
         }
+        // A seed can leave too few titles for a row, so the next ones are read
+        // ahead. What a seed ranks does not depend on the rows before it.
+        let reads: Vec<_> = seeds
+            .into_iter()
+            .filter_map(|seed| Some((seed, self.root(seed)?)))
+            .map(|(seed, source)| async move { (seed, source, self.similar(seed).await) })
+            .collect();
+        let mut reads = stream::iter(reads).buffered(SEEDS_AHEAD);
         let mut because = 0;
-        for seed in seeds {
-            let Some(source) = self.root(seed) else {
-                continue;
-            };
+        while let Some((seed, source, ranked)) = reads.next().await {
             let title = format!("Because you watched {}", source.title);
-            let ranked = self.similar(seed).await?;
+            let ranked = ranked?;
             if Self::row(
                 &mut shown,
                 &mut rows,
@@ -348,6 +355,7 @@ impl<'a> Recommend<'a> {
                 }
             }
         }
+        drop(reads);
         if top {
             Self::row(
                 &mut shown,
@@ -362,11 +370,13 @@ impl<'a> Recommend<'a> {
         } else {
             ("created", "Created by")
         };
-        for (role, (key, label)) in [
-            (Role::Actor, ("starring", "Starring")),
-            (Role::Maker, maker),
+        let (actors, makers) =
+            tokio::try_join!(self.frequent(Role::Actor), self.frequent(Role::Maker))?;
+        for (role, people, (key, label)) in [
+            (Role::Actor, actors, ("starring", "Starring")),
+            (Role::Maker, makers, maker),
         ] {
-            for (person, name) in self.frequent(role).await? {
+            for (person, name) in people {
                 let ranked = self.person(role, person).await?;
                 if Self::row(
                     &mut shown,

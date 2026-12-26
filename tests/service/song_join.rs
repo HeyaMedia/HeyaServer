@@ -83,6 +83,45 @@ async fn listed(db: &PgPool, kind: &str) -> Vec<Uuid> {
     .unwrap()
 }
 
+/// The kept codecs are those of the files. Returns those of the songs.
+async fn codecs(db: &PgPool) -> Vec<(String, String)> {
+    let (kept, counted): (String, String) = sqlx::query_as(
+        "WITH songs AS (
+             SELECT DISTINCT e.id,e.parent_id,e.available,s.codec FROM entities e
+             JOIN entity_files x ON x.entity_id=e.id
+             JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
+             JOIN file_streams s ON s.file_id=f.id AND s.kind='audio' WHERE e.kind='track'
+         ), found AS (
+             SELECT id,codec FROM songs
+             UNION SELECT parent_id,codec FROM songs WHERE available
+             UNION SELECT a.parent_id,s.codec FROM songs s JOIN entities a ON a.id=s.parent_id
+                 WHERE s.available AND a.available
+             UNION SELECT c.artist_id,s.codec FROM songs s JOIN music_credits c ON c.entity_id=s.id
+                 WHERE s.available
+         )
+         SELECT (SELECT coalesce(string_agg(entity_id||codec,' ' ORDER BY entity_id,codec),'')
+                 FROM item_audio_codecs),
+                (SELECT coalesce(string_agg(id||codec,' ' ORDER BY id,codec),'') FROM found)",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(kept, counted);
+    sqlx::query_as(
+        "SELECT e.title,x.codec FROM item_audio_codecs x JOIN entities e ON e.id=x.entity_id
+         WHERE e.kind='track' ORDER BY 1,2",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(title, codec)| ((*title).to_owned(), (*codec).to_owned()))
+        .collect()
+}
+
 async fn list(db: &PgPool, account: Uuid, kind: &str, items: &[Uuid]) {
     let list: Uuid = sqlx::query_scalar(
         "INSERT INTO lists(account_id,type,name) VALUES($1,$2,'x') RETURNING id",
@@ -131,6 +170,10 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
     let names: Vec<&str> = before.iter().map(|s| s.0.as_str()).collect();
     assert_eq!(names, ["Other", "Tide", "Tide Song"]);
     let (gone, kept) = (before[1].1, before[2].1);
+    assert_eq!(
+        codecs(&db).await,
+        pairs(&[("Other", "mp3"), ("Tide", "mp3"), ("Tide Song", "flac")])
+    );
     // As matching would: both are one recording.
     sqlx::query(
         "INSERT INTO entity_metadata(entity_id,kind,match_state,provider_entity_key,refreshed_at)
@@ -181,6 +224,14 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
     let now =
         async || -> Vec<(Uuid, i64)> { songs(&db).await.into_iter().map(|s| (s.1, s.2)).collect() };
     assert_eq!(now().await, joined);
+    assert_eq!(
+        codecs(&db).await,
+        pairs(&[
+            ("Other", "mp3"),
+            ("Tide Song", "flac"),
+            ("Tide Song", "mp3")
+        ])
+    );
     assert_eq!(plays(&db, account).await, [(kept, 4)]);
     assert_eq!(listed(&db, "playlist").await, [kept]);
     assert_eq!(listed(&db, "queue").await, [kept]);
@@ -237,6 +288,18 @@ async fn two_rows_of_one_song_become_one_and_can_be_taken_apart() {
         .unwrap();
     assert!(alive);
     assert_eq!(songs(&db).await.len(), 2);
+    assert_eq!(
+        codecs(&db).await,
+        pairs(&[("Other", "mp3"), ("Tide Song", "mp3")])
+    );
+    // Another codec under the same name.
+    song(data.path(), "other.flac", "Other", "2").await;
+    fs::rename(data.path().join("other.flac"), album.join("02 Other.mp3")).unwrap();
+    service.cli(&["library", "scan", "Music"]).await;
+    assert_eq!(
+        codecs(&db).await,
+        pairs(&[("Other", "flac"), ("Tide Song", "mp3")])
+    );
 
     // The way back.
     let album_id: Uuid = sqlx::query_scalar("SELECT album_id FROM song_joins")
@@ -273,11 +336,14 @@ const GOES: &[&str] = &[
     "barcode_due.entity_id",
     "credits.entity_id",
     "entities.parent_id,library_id,parent_kind",
+    "entities_unlisted.entity_id",
     "entity_copies.entity_id",
     "entity_metadata.entity_id",
     // A song with an edit by hand is never joined away.
     "entity_overrides.entity_id",
     "entity_progress.undo_root_id",
+    // Read again from the files of the song that stays.
+    "item_audio_codecs.entity_id",
     "metadata_undo.entity_id",
     "metadata_undo.root_id",
     "music_albums.id,kind",
@@ -297,6 +363,8 @@ const GOES: &[&str] = &[
     // The progress of the two songs is put together, so it is no longer what
     // an import left, and its undo would pass the title by.
     "play_import_items.entity_id",
+    // The row stays without its title. A song never has one.
+    "saved_files.entity_id",
     "music_works.entity_id",
     "tv_episodes.id,kind",
     "tv_seasons.id,kind",

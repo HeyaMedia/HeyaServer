@@ -411,9 +411,8 @@ impl Dashboard {
         &mut self,
         page: &mut Page,
         pool: &PgPool,
-        user: Uuid,
-        libs: &[Uuid],
         f: &Browse,
+        recommend: recommend::Recommend<'_>,
         top: bool,
     ) -> Result<(), ApiError> {
         let above: Vec<Uuid> = page.shelves.values().flatten().copied().collect();
@@ -430,8 +429,6 @@ impl Dashboard {
             .chain(series)
             .map(|id| f.copies.primary(id))
             .collect();
-        let movies = self.group == DashboardGroup::Movies;
-        let recommend = recommend::Recommend::load(pool, user, libs, &f.copies, movies).await?;
         for row in recommend.rows(shown, top).await? {
             self.add(
                 page,
@@ -523,6 +520,36 @@ impl Page {
             self.dashboard = Some(dashboard);
             return Ok(());
         }
+        // Do not repeat the combined shelf when there is only one source.
+        let mut rows = Vec::new();
+        if f.library_id.is_none() {
+            for audio in [false, true] {
+                let sources: Vec<_> = self
+                    .libraries
+                    .iter()
+                    .filter(|l| l.roots > 0 && (l.kind == "audiobooks") == audio)
+                    .collect();
+                if sources.len() < 2 {
+                    continue;
+                }
+                for lib in sources.into_iter().take(24) {
+                    let name = if audio { "audiobooks" } else { group.name() };
+                    let mut row = DashboardSection::new(
+                        &format!("library-{}", lib.id),
+                        &lib.name,
+                        if audio {
+                            HomeLayout::Squares
+                        } else {
+                            HomeLayout::Posters
+                        },
+                        lib.roots,
+                    )
+                    .more("library", name, Some(lib.id));
+                    row.shelf = lib.id.to_string();
+                    rows.push((lib.id, row));
+                }
+            }
+        }
         // The parts that do not depend on each other are read together, and
         // added to the page in their order.
         let audiobooks = dashboard.summary.audiobooks > 0;
@@ -561,8 +588,40 @@ impl Page {
                 collection_shelf(pool, libs, group.roots(), 0, 16, &order, &f.copies).await?,
             )
         };
-        let ((totals, continuing), recommendations, shelves, (collection_total, collections)) =
-            tokio::try_join!(continuing, recommendations, shelves, collections)?;
+        let recommend = async {
+            Ok::<_, ApiError>(match group {
+                DashboardGroup::Books => None,
+                _ => {
+                    let movies = group == DashboardGroup::Movies;
+                    Some(recommend::Recommend::load(pool, user, libs, &f.copies, movies).await?)
+                }
+            })
+        };
+        let sources = async {
+            let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+            Ok::<_, ApiError>(if ids.is_empty() {
+                Vec::new()
+            } else if group == DashboardGroup::Tv {
+                home::recent_shows_by_library(pool, &ids, f.copies.hidden(), 0, 12).await?
+            } else {
+                library_shelves(pool, &ids, 0, 12, &f.copies).await?
+            })
+        };
+        let (
+            (totals, continuing),
+            recommendations,
+            shelves,
+            (collection_total, collections),
+            recommend,
+            sources,
+        ) = tokio::try_join!(
+            continuing,
+            recommendations,
+            shelves,
+            collections,
+            recommend,
+            sources
+        )?;
         self.totals.extend(totals);
         for (id, title, key, ids) in continuing {
             let total = self
@@ -634,54 +693,16 @@ impl Page {
                 items,
             );
         }
-        if group != DashboardGroup::Books {
+        if let Some(recommend) = recommend {
             // Without a genre match, the Top rated row already holds the
             // highest rated unstarted titles.
             dashboard
-                .recommendation_rows(self, pool, user, libs, f, recommendations.personalized)
+                .recommendation_rows(self, pool, f, recommend, recommendations.personalized)
                 .await?;
         }
         dashboard.collection_rows(self, collection_total, collections);
-        // Do not repeat the combined shelf when there is only one source.
-        let mut rows = Vec::new();
-        if f.library_id.is_none() {
-            for audio in [false, true] {
-                let sources: Vec<_> = self
-                    .libraries
-                    .iter()
-                    .filter(|l| l.roots > 0 && (l.kind == "audiobooks") == audio)
-                    .collect();
-                if sources.len() < 2 {
-                    continue;
-                }
-                for lib in sources.into_iter().take(24) {
-                    let name = if audio { "audiobooks" } else { group.name() };
-                    let mut row = DashboardSection::new(
-                        &format!("library-{}", lib.id),
-                        &lib.name,
-                        if audio {
-                            HomeLayout::Squares
-                        } else {
-                            HomeLayout::Posters
-                        },
-                        lib.roots,
-                    )
-                    .more("library", name, Some(lib.id));
-                    row.shelf = lib.id.to_string();
-                    rows.push((lib.id, row));
-                }
-            }
-        }
-        if !rows.is_empty() {
-            let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
-            let shelves = if group == DashboardGroup::Tv {
-                home::recent_shows_by_library(pool, &ids, f.copies.hidden(), 0, 12).await?
-            } else {
-                library_shelves(pool, &ids, 0, 12, &f.copies).await?
-            };
-            for ((_, row), items) in rows.into_iter().zip(shelves) {
-                dashboard.add(self, row, items);
-            }
+        for ((_, row), items) in rows.into_iter().zip(sources) {
+            dashboard.add(self, row, items);
         }
         self.dashboard = Some(dashboard);
         Ok(())

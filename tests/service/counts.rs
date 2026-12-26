@@ -176,3 +176,228 @@ async fn the_library_numbers_of_the_dashboard_are_kept_up_with_the_files() {
         .unwrap();
     assert_eq!(numbers().await, expected(15, 1, 1, 1, 1));
 }
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn titles_without_a_row_and_files_without_a_title_are_listed() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    let run = |sql: &'static str| {
+        let db = db.clone();
+        async move { sqlx::raw_sql(sql).execute(&db).await.unwrap() }
+    };
+    let listed = || async {
+        let titles: Vec<String> = sqlx::query_scalar(
+            "SELECT e.title FROM entities_unlisted u JOIN entities e ON e.id=u.entity_id ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        let files: Vec<String> = sqlx::query_scalar(
+            "SELECT f.path FROM library_files_untitled u JOIN library_files f ON f.id=u.file_id
+             ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        (titles.join(" "), files.join(" "))
+    };
+    let lists = |titles: &str, files: &str| (titles.to_owned(), files.to_owned());
+    run("INSERT INTO libraries(name,kind) VALUES('films','movies');
+         INSERT INTO library_paths(library_id,path) SELECT id,'/nowhere' FROM libraries;
+         INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,
+             class,status,content_stamp)
+           SELECT md5(f.path)::uuid,p.library_id,p.id,f.path,1,now(),f.class,'ok','s'
+           FROM library_paths p CROSS JOIN (VALUES
+               ('one','primary'),('two','primary'),('extra','extra')) AS f(path,class);
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+           SELECT md5(k)::uuid,id,k,k,k,k,'movie' FROM libraries
+           CROSS JOIN (VALUES ('a'),('b'),('c')) AS s(k);")
+    .await;
+    assert_eq!(listed().await, lists("a b c", "one two"));
+
+    // A title that gets a row and a file that gets a title are no longer named.
+    run("INSERT INTO entity_metadata(entity_id,match_state)
+           VALUES (md5('a')::uuid,'no_match'),(md5('b')::uuid,'no_match');
+         INSERT INTO entity_files(entity_id,file_id,library_id)
+           SELECT md5('a')::uuid,md5('one')::uuid,id FROM libraries;")
+    .await;
+    assert_eq!(listed().await, lists("c", "two"));
+
+    // Without them they are named again.
+    run("DELETE FROM entity_metadata WHERE entity_id=md5('b')::uuid;
+         DELETE FROM entity_files;
+         UPDATE library_files SET class='primary' WHERE path='extra';")
+    .await;
+    assert_eq!(listed().await, lists("b c", "extra one two"));
+
+    // What is gone is in no list.
+    run("DELETE FROM entities WHERE title IN ('a','b');
+         DELETE FROM library_files WHERE path='one';")
+    .await;
+    assert_eq!(listed().await, lists("c", "extra two"));
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_letters_of_a_list_come_from_the_kept_counts() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    sqlx::raw_sql(
+        "INSERT INTO libraries(name,kind) VALUES ('Records','music');
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+           SELECT md5(k)::uuid,l.id,k,k,k,k,'artist' FROM libraries l
+           CROSS JOIN (VALUES ('9lives'),('abba'),('air'),('blur'),('blue')) AS s(k);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let listener = service.account("listener", "Records").await;
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &listener).await;
+    let list = |order: &'static str| {
+        let api = &api;
+        async move {
+            let page = api
+                .get(&format!(
+                    "/v1/browse?view=library&group=music&row_type=artists&sort=title&order={order}"
+                ))
+                .await;
+            (page["total"].clone(), page["letters"].clone())
+        }
+    };
+    let forward =
+        json!([{"letter":"#","offset":0},{"letter":"A","offset":1},{"letter":"B","offset":3}]);
+    let back =
+        json!([{"letter":"B","offset":0},{"letter":"A","offset":2},{"letter":"#","offset":4}]);
+    assert_eq!(list("asc").await, (json!(5), forward.clone()));
+    assert_eq!(list("desc").await, (json!(5), back.clone()));
+
+    // A count that no title has shows where the answer comes from.
+    let extra = "INSERT INTO letter_counts(library_id,kind,first,items)
+                 SELECT id,'artist','c',2 FROM libraries";
+    sqlx::query(extra).execute(&db).await.unwrap();
+    assert_eq!(list("asc").await.0, json!(7));
+    // An account with an age limit is counted title by title.
+    sqlx::query("UPDATE accounts SET max_age=12 WHERE username='listener'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(list("asc").await, (json!(5), forward));
+    assert_eq!(list("desc").await, (json!(5), back));
+}
+
+/// What a scan and an import pay for the lists and counts of migration 0142:
+/// each step with and without them, in a transaction that is taken back.
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
+async fn the_kept_lists_cost_a_scan_little() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    const ROUNDS: usize = 11;
+    const BEFORE: &str = "ALTER TABLE library_files DISABLE TRIGGER library_files_untitled_new;
+         ALTER TABLE library_files DISABLE TRIGGER library_files_untitled_class;
+         ALTER TABLE entity_files DISABLE TRIGGER entity_files_titled;
+         ALTER TABLE entities DISABLE TRIGGER entities_unlisted_new;
+         ALTER TABLE entities DISABLE TRIGGER entities_letters_added;
+         ALTER TABLE entities DISABLE TRIGGER entities_letters_changed;
+         ALTER TABLE entity_metadata DISABLE TRIGGER entity_metadata_listed;
+         DROP INDEX library_files_primaries;";
+    // Each new file becomes a song, as in an import.
+    const STEPS: [(&str, &str); 5] = [
+        (
+            "512 new files",
+            "INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,
+                 class,status,content_stamp)
+             SELECT md5('new'||n)::uuid,p.library_id,p.id,'new'||n,1,now(),'primary','ok','s'
+             FROM library_paths p CROSS JOIN generate_series(1,512) n",
+        ),
+        (
+            "512 probes, one by one",
+            "DO $$ BEGIN FOR n IN 1..512 LOOP
+                 UPDATE library_files SET probed_at=now(),duration_ms=n,container='flac',status='ok'
+                 WHERE id=md5('new'||n)::uuid;
+             END LOOP; END $$",
+        ),
+        (
+            "512 titles, one by one",
+            "DO $$ BEGIN FOR n IN 1..512 LOOP
+                 INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind)
+                 SELECT md5('song'||n)::uuid,id,'song'||n,'song'||n,chr(97+n%26)||n,'song'||n,'track'
+                 FROM libraries;
+             END LOOP; END $$",
+        ),
+        (
+            "their files, one by one",
+            "DO $$ BEGIN FOR n IN 1..512 LOOP
+                 INSERT INTO entity_files(entity_id,file_id,library_id)
+                 SELECT md5('song'||n)::uuid,md5('new'||n)::uuid,id FROM libraries;
+             END LOOP; END $$",
+        ),
+        (
+            "their metadata, one by one",
+            "DO $$ BEGIN FOR n IN 1..512 LOOP
+                 INSERT INTO entity_metadata(entity_id,match_state)
+                 VALUES (md5('song'||n)::uuid,'no_match');
+             END LOOP; END $$",
+        ),
+    ];
+
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    sqlx::raw_sql(
+        "INSERT INTO libraries(name,kind) VALUES('Records','music');
+         INSERT INTO library_paths(library_id,path) SELECT id,'/nowhere' FROM libraries;
+         INSERT INTO library_files(id,library_id,library_path_id,path,size_bytes,modified_at,
+             class,status,content_stamp)
+         SELECT md5('old'||n)::uuid,p.library_id,p.id,'old'||n,1,now(),'primary','ok','s'
+         FROM library_paths p CROSS JOIN generate_series(1,20000) n;
+         ANALYZE;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let mut times = vec![[Vec::new(), Vec::new()]; STEPS.len()];
+    for round in 0..=ROUNDS {
+        for kept in [round % 2, 1 - round % 2] {
+            let mut tx = db.begin().await.unwrap();
+            if kept == 0 {
+                sqlx::raw_sql(BEFORE).execute(&mut *tx).await.unwrap();
+            }
+            for (step, (_, sql)) in STEPS.iter().enumerate() {
+                let started = Instant::now();
+                sqlx::raw_sql(*sql).execute(&mut *tx).await.unwrap();
+                // The first round only warms the server.
+                if round > 0 {
+                    times[step][kept].push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            tx.rollback().await.unwrap();
+        }
+    }
+    let median = |times: &mut Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    let (mut before, mut after) = (0.0, 0.0);
+    for ((name, _), [old, new]) in STEPS.iter().zip(&mut times) {
+        let (old, new) = (median(old), median(new));
+        // Past the capture of the test runner, so that the log has the figures.
+        writeln!(std::io::stderr(), "0142 {name}: {old:.1} -> {new:.1} ms").unwrap();
+        before += old;
+        after += new;
+    }
+    // Wide enough for a busy machine. A reader of the whole table fails it.
+    assert!(
+        after < before * 3.0 + 100.0,
+        "{before:.1} ms became {after:.1} ms"
+    );
+}

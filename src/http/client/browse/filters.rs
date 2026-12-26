@@ -48,6 +48,7 @@ const VIDEO_CODECS: &[(&str, &str)] = &[
 const AUDIO_CODECS: &[(&str, &str)] = &[
     ("aac", "AAC"),
     ("ac3", "Dolby Digital"),
+    ("alac", "ALAC"),
     ("atmos", "Dolby Atmos"),
     ("dts", "DTS"),
     ("dts_hd", "DTS-HD"),
@@ -61,7 +62,8 @@ const AUDIO_CODECS: &[(&str, &str)] = &[
     ("truehd", "TrueHD"),
     ("vorbis", "Vorbis"),
 ];
-const AUDIO_CODEC: &str = "CASE WHEN s.codec LIKE 'pcm%' THEN 'pcm' ELSE s.codec END";
+/// As `item_audio_codecs` names them.
+const AUDIO_CODEC: &str = "heya_audio_codec(s.codec)";
 /// The DTS extensions are probe profiles of the `dts` codec.
 const DTS_PROFILES: &[(&str, &str)] = &[("dts_hd", "DTS-HD%"), ("dts_x", "%DTS:X%")];
 
@@ -149,7 +151,7 @@ fn spellings(codes: &[String]) -> Vec<String> {
 }
 
 /// A field holds any of its values. An empty or absent field does not filter.
-#[derive(Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct LibraryFilters {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -206,6 +208,10 @@ pub(super) struct LibraryFilters {
     audio_language: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     subtitle_language: Vec<String>,
+    /// Music only: whether this account played it. An album or artist is played
+    /// when one of its songs is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    played: Option<bool>,
 }
 
 impl LibraryFilters {
@@ -265,6 +271,119 @@ impl LibraryFilters {
             *code = language(code);
         }
         Ok(f)
+    }
+
+    /// Whether music of this kind has every field that is set. A field that does
+    /// not count is refused, so that no filter is ignored in silence.
+    pub(super) fn fits_music(&self, kind: &str) -> bool {
+        let mut rest = Self {
+            genre: Vec::new(),
+            audio_codec: Vec::new(),
+            played: None,
+            ..self.clone()
+        };
+        // An artist has no year.
+        if kind != "artist" {
+            rest.year = Vec::new();
+            rest.decade = Vec::new();
+            rest.year_from = None;
+            rest.year_to = None;
+        }
+        rest == Self::default()
+    }
+
+    pub(super) fn asks_played(&self) -> bool {
+        self.played.is_some()
+    }
+
+    /// The conditions on a row `b` of music of one kind. Each starts from the
+    /// few names, years or plays, not from every title.
+    pub(super) fn apply_music(
+        &self,
+        sql: &mut QueryBuilder<Postgres>,
+        user: Uuid,
+        libs: &[Uuid],
+        kind: &str,
+    ) {
+        if !self.genre.is_empty() {
+            if kind == "track" {
+                song_genre_filter(sql, &self.genre);
+            } else {
+                sql.push(" AND b.id=ANY(ARRAY(");
+                tagged(sql, &self.genre);
+                sql.push("))");
+            }
+        }
+        if !self.audio_codec.is_empty() {
+            sql.push(
+                " AND b.id=ANY(ARRAY(SELECT entity_id FROM item_audio_codecs WHERE codec=ANY(",
+            )
+            .push_bind(self.audio_codec.clone())
+            .push(")))");
+        }
+        let years = !self.year.is_empty()
+            || !self.decade.is_empty()
+            || self.year_from.is_some()
+            || self.year_to.is_some();
+        if years && kind == "track" {
+            // A song has the year of its album, which is `b` in here.
+            sql.push(
+                " AND b.parent_id=ANY(ARRAY(SELECT b.id FROM entities b
+                    WHERE b.kind='album' AND b.available AND b.library_id=ANY(",
+            )
+            .push_bind(libs)
+            .push(")");
+            self.years(sql);
+            sql.push("))");
+        } else if years {
+            self.years(sql);
+        }
+        if let Some(played) = self.played {
+            let songs = match kind {
+                "track" => "SELECT p.entity_id FROM entity_progress p WHERE ",
+                "album" => {
+                    "SELECT t.parent_id FROM entity_progress p
+                     JOIN entities t ON t.id=p.entity_id AND t.kind='track' AND t.available
+                     WHERE t.parent_id IS NOT NULL AND "
+                }
+                _ => {
+                    "SELECT a.parent_id FROM entity_progress p
+                     JOIN entities t ON t.id=p.entity_id AND t.kind='track' AND t.available
+                     JOIN entities a ON a.id=t.parent_id AND a.kind='album' AND a.available
+                     WHERE a.parent_id IS NOT NULL AND "
+                }
+            };
+            sql.push(if played {
+                " AND b.id IN ("
+            } else {
+                " AND b.id NOT IN ("
+            })
+            .push(songs)
+            .push("p.play_count>0 AND p.account_id=")
+            .push_bind(user)
+            .push(")");
+        }
+    }
+
+    fn years(&self, sql: &mut QueryBuilder<Postgres>) {
+        for (column, values) in [(YEAR, &self.year), (DECADE, &self.decade)] {
+            if !values.is_empty() {
+                let values: Vec<i32> = values.iter().filter_map(|v| v.parse().ok()).collect();
+                sql.push(" AND ")
+                    .push(column)
+                    .push("=ANY(")
+                    .push_bind(values)
+                    .push(")");
+            }
+        }
+        for (comparison, year) in [(">=", self.year_from), ("<=", self.year_to)] {
+            if let Some(year) = year {
+                sql.push(" AND ")
+                    .push(YEAR)
+                    .push(comparison)
+                    .push_bind(year);
+            }
+        }
     }
 
     pub(super) fn needs_history(&self) -> bool {
@@ -449,24 +568,7 @@ impl LibraryFilters {
                 .push("))");
             }
         }
-        for (column, values) in [(YEAR, &self.year), (DECADE, &self.decade)] {
-            if !values.is_empty() {
-                let values: Vec<i32> = values.iter().filter_map(|v| v.parse().ok()).collect();
-                sql.push(" AND ")
-                    .push(column)
-                    .push("=ANY(")
-                    .push_bind(values)
-                    .push(")");
-            }
-        }
-        for (comparison, year) in [(">=", self.year_from), ("<=", self.year_to)] {
-            if let Some(year) = year {
-                sql.push(" AND ")
-                    .push(YEAR)
-                    .push(comparison)
-                    .push_bind(year);
-            }
-        }
+        self.years(sql);
         if let Some(rating) = self.min_rating {
             sql.push(" AND b.rating>=").push_bind(f32::from(rating));
         }
@@ -589,6 +691,15 @@ pub(super) fn scoped_files(sql: &mut QueryBuilder<Postgres>) {
             ) sources JOIN library_files f ON f.id=sources.file_id AND f.status='ok'
         ), ",
     );
+}
+
+/// The label of an audio codec in `column`.
+pub(super) fn audio_codec_label(column: &str) -> String {
+    let names: String = AUDIO_CODECS
+        .iter()
+        .map(|(id, label)| format!(" WHEN '{id}' THEN '{label}'"))
+        .collect();
+    format!("CASE {column}{names} ELSE {column} END")
 }
 
 /// Fields whose values come from the streams of a title's files.

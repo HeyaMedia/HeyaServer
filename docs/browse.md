@@ -865,8 +865,17 @@ Each list holds up to 50 values, and the parameter holds up to 8,192 characters.
 The first page returns the object in `filters`. A client can save it and send it again.
 The server does not store library filters.
 
-`view=library` accepts `filters` for movies, series and anime, not for music or books.
-Song views take [mood and tempo parameters](#song-lists) in its place.
+`view=library` accepts `filters` for movies, series, anime and music, not for books.
+For `group=music` (artists), `albums` and `songs` these fields count. Any other field returns `400`.
+
+| Field | For music |
+| --- | --- |
+| `genre` | As the single parameter: a song also has the genres of its album and artist |
+| `year`, `decade`, `year_from`, `year_to` | The year of the album, also for its songs. Artists have none. |
+| `audio_codec` | An album or artist matches when one of its songs has such a file |
+| `played` | `true` or `false`: whether this account played the song, or a song of the album or artist |
+
+Song views also take [mood and tempo parameters](#song-lists).
 `view=saved` accepts it for any group. A title without the property of a field does not match.
 Other views return `400`.
 
@@ -884,7 +893,7 @@ The server puts missing values last and breaks ties by item ID in the selected d
 | `rating`, `critic_rating`, `audience_rating` | Enrichment ratings on a common scale. IMDb takes precedence for the general rating. |
 | `content_rating` | The certification label |
 | `duration` | Probe duration or enrichment runtime |
-| `resolution`, `bitrate` | Highest available resolution and container bitrate from probes |
+| `resolution`, `bitrate` | Highest available resolution and container bitrate from probes. A library's songs have neither. |
 | `added` | The date when the server added the title to the browse index |
 | `progress`, `viewed` | The current account's completion fraction and latest progress timestamp |
 | `random` | A stable order for the integer `seed`. Reuse the seed across pages. |
@@ -906,6 +915,7 @@ Its `types` contains `{id, label}` entries for the available root view.
 
 Use `view=facets` with the same `group` and `library_id` to list values for a field.
 Use `field` with `genre`, `year`, `decade`, `content_rating`, `collection`, `director`, `actor`, `writer`, `producer`, `country`, `studio`, `network`, or `status`.
+For music, `audio_codec` works for artists, albums and songs.
 For movies, series and anime, also use `resolution`, `hdr`, `video_codec`, `audio_codec`, `audio_language`, or `subtitle_language`.
 Optional `q` narrows labels with case and accents folded.
 The response contains `values` with `{id, label, count}` entries and a `next_offset`.

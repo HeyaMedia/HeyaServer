@@ -120,25 +120,31 @@ pub(super) fn keyword_filter(sql: &mut QueryBuilder<Postgres>, keyword: &str) {
     .push("))");
 }
 
-pub(super) fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genre: &str) {
+/// The items that carry one of these genres.
+pub(super) fn tagged(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
+    sql.push(
+        "SELECT d.entity_id FROM entities_details d
+            WHERE d.key='genre' AND octet_length(d.value)<=2500
+              AND d.value=ANY(ARRAY(SELECT heya_genre(v) FROM unnest(",
+    )
+    .push_bind(genres.to_vec())
+    .push("::text[]) v))");
+}
+
+pub(super) fn song_genre_filter(sql: &mut QueryBuilder<Postgres>, genres: &[String]) {
     // From the genre to its songs: asking each song reads the whole library. A
-    // song has it itself, from its album or from the album's artist. A union of
-    // the three took twice as long for a large genre.
-    let tagged = |sql: &mut QueryBuilder<Postgres>| {
-        sql.push(
-            "SELECT d.entity_id FROM entities_details d
-                WHERE d.key='genre' AND octet_length(d.value)<=2500 AND d.value=heya_genre(",
-        )
-        .push_bind(genre.to_owned())
-        .push(")");
-    };
+    // song has it itself, from its album or from the album's artist. The albums
+    // are put together first, so that their songs are looked up once.
     sql.push(" AND (b.id=ANY(ARRAY(");
-    tagged(sql);
+    tagged(sql, genres);
     sql.push(")) OR b.parent_id=ANY(ARRAY(");
-    tagged(sql);
-    sql.push(")) OR b.parent_id=ANY(ARRAY(SELECT album.id FROM entities album WHERE album.parent_id IN (");
-    tagged(sql);
-    sql.push("))))");
+    tagged(sql, genres);
+    sql.push(
+        " UNION SELECT album.id FROM entities album
+            WHERE album.kind='album' AND album.parent_id=ANY(ARRAY(",
+    );
+    tagged(sql, genres);
+    sql.push(")))))");
 }
 
 pub(super) fn parent_filter(sql: &mut QueryBuilder<Postgres>, ids: Vec<Uuid>) {
@@ -168,6 +174,10 @@ pub(super) async fn whole_totals(
     copies: &copies::Copies,
     letters: Option<Direction>,
 ) -> Result<Totals, ApiError> {
+    // The kept counts know neither ages nor which series are anime.
+    if !copies.age_limited() && kinds.contains(&"tv") == kinds.contains(&"anime") {
+        return kept_totals(pool, libs, kinds, copies, letters).await;
+    }
     let mut sql = QueryBuilder::new(
         "WITH matches AS NOT MATERIALIZED (SELECT b.sort_title AS sort_key FROM entities b",
     );
@@ -188,6 +198,45 @@ pub(super) async fn whole_totals(
     Ok(sql.build_query_as().fetch_one(pool).await?)
 }
 
+/// The same from `letter_counts`, less the copies that the list leaves out.
+async fn kept_totals(
+    pool: &PgPool,
+    libs: &[Uuid],
+    kinds: &[&'static str],
+    copies: &copies::Copies,
+    letters: Option<Direction>,
+) -> Result<Totals, ApiError> {
+    // Titles sort by their bytes, so the first characters are in the order of
+    // the titles behind them.
+    let mut sql = QueryBuilder::new(
+        "WITH firsts AS (SELECT first,sum(items) AS n,first AS key FROM (
+            SELECT first,items FROM letter_counts WHERE library_id=ANY(",
+    );
+    sql.push_bind(libs)
+        .push(") AND kind=ANY(")
+        .push_bind(entity_kinds(kinds))
+        .push(")");
+    if !copies.hidden().is_empty() {
+        sql.push(
+            " UNION ALL SELECT left(b.sort_title,1),-1
+              FROM (SELECT DISTINCT unnest(",
+        )
+        .push_bind(copies.hidden())
+        .push("::uuid[]) AS entity_id) hidden ")
+        .push(title_of!("hidden"));
+        scope(&mut sql, libs, kinds, copies);
+    }
+    sql.push(") parts GROUP BY first HAVING sum(items)>0)");
+    if let Some(order) = letters {
+        initial_offsets(&mut sql, order);
+        sql.push(" SELECT ");
+        letter_totals(&mut sql, order);
+    } else {
+        sql.push(" SELECT coalesce(sum(n),0)::bigint,NULL::jsonb FROM firsts");
+    }
+    Ok(sql.build_query_as().fetch_one(pool).await?)
+}
+
 /// One row per letter gives the total and offsets without ranking or
 /// materializing each match. Digits and signs before the letters are all "#".
 pub(super) fn letter_offsets(sql: &mut QueryBuilder<Postgres>, order: Direction) {
@@ -200,8 +249,19 @@ pub(super) fn letter_offsets(sql: &mut QueryBuilder<Postgres>, order: Direction)
         ", firsts AS (SELECT left(sort_key,1) AS first,count(*) AS n,",
     )
     .push(pick)
-    .push(
-        "(sort_key) AS key FROM matches GROUP BY 1), initials AS (
+    .push("(sort_key) AS key FROM matches GROUP BY 1)");
+    initial_offsets(sql, order);
+}
+
+/// Where each letter starts, from `firsts`: a first character, how many titles
+/// have it and the key that says its place.
+fn initial_offsets(sql: &mut QueryBuilder<Postgres>, order: Direction) {
+    let pick = match order {
+        Direction::Asc => "min",
+        Direction::Desc => "max",
+    };
+    sql.push(
+        ", initials AS (
         SELECT CASE WHEN first COLLATE \"default\" ~ '^[[:alpha:]]'
                 THEN upper(first COLLATE \"default\")
             WHEN first<'a' THEN '#' END letter,
@@ -274,6 +334,10 @@ impl Page {
             } else {
                 "newest"
             });
+        // It would read the files of every song in the library.
+        if sort == "bitrate" && !saved && group == ["track"] {
+            return Err(invalid());
+        }
         let song_key = if !saved && group == ["track"] {
             song_sort(sort)
         } else {
@@ -333,13 +397,10 @@ impl Page {
                     .ok_or_else(invalid)
             })
             .transpose()?;
-        // Music and books keep their single filters.
+        // Books keep their single filters.
         if f.filters.is_some()
             && !saved
-            && matches!(
-                f.group.as_deref(),
-                Some("music" | "albums" | "songs" | "books" | "audiobooks")
-            )
+            && matches!(f.group.as_deref(), Some("books" | "audiobooks"))
         {
             return Err(invalid());
         }
@@ -349,6 +410,16 @@ impl Page {
             .map(filters::LibraryFilters::parse)
             .transpose()?
             .unwrap_or_default();
+        // A library of music has conditions of its own.
+        let music = match group.as_slice() {
+            [kind @ ("artist" | "album" | "track")] if !saved && f.filters.is_some() => Some(*kind),
+            _ => None,
+        };
+        if music.is_some_and(|kind| !combined.fits_music(kind))
+            || music.is_none() && combined.asks_played()
+        {
+            return Err(invalid());
+        }
         let words = search_words(pool, &f.q).await?.1;
         let limit = f.limit.unwrap_or(60).clamp(1, 100);
         let first = f.offset == 0 && f.after.is_none();
@@ -376,12 +447,12 @@ impl Page {
         if matches!(
             f.filter.as_deref(),
             Some("dolby_vision" | "hdr10_plus" | "atmos")
-        ) || combined.needs_flags()
+        ) || music.is_none() && combined.needs_flags()
         {
             media_flags(&mut sql, libs, false);
             sql.push(", ");
         }
-        if combined.needs_streams() {
+        if music.is_none() && combined.needs_streams() {
             combined.stream_matches(&mut sql, libs, roots, &f.copies);
         }
         if sort == "plays" {
@@ -517,7 +588,10 @@ impl Page {
                 .push(")");
         }
         library_filters(&mut sql, f, quick)?;
-        combined.apply(&mut sql);
+        match music {
+            Some(kind) => combined.apply_music(&mut sql, user, libs, kind),
+            None => combined.apply(&mut sql),
+        }
         if !merge_hits && !f.copies.hidden().is_empty() {
             sql.push(" AND b.id NOT IN (SELECT unnest(")
                 .push_bind(f.copies.hidden())
@@ -686,7 +760,7 @@ impl Page {
 pub(super) fn restrict(sql: &mut QueryBuilder<Postgres>, request: &Browse) {
     if let Some(genre) = &request.genre {
         if matches!(request.view, View::Shuffle) && request.group.as_deref() == Some("songs") {
-            song_genre_filter(sql, genre);
+            song_genre_filter(sql, std::slice::from_ref(genre));
         } else {
             detail_filter(sql, "genre", genre);
         }

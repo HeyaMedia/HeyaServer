@@ -298,7 +298,8 @@ pub(super) fn start_history(
     // A long listening history is nearly all songs, each of which would be
     // looked up only to be left out again.
     if !kinds.is_empty() && !kinds.contains(&"track") {
-        sql.push(" AND NOT p.of_song");
+        // Said as the index `entity_progress_watched` says it.
+        sql.push(" AND NOT p.of_song AND (p.finished OR p.position>0 OR p.reading_progression>0)");
     }
     sql.push("), ");
     if series {

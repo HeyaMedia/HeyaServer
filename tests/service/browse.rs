@@ -707,6 +707,149 @@ async fn the_picks_of_the_day_follow_the_taste_of_today() {
 
 #[tokio::test]
 #[ignore = "requires Docker and disposable PostgreSQL"]
+async fn music_takes_several_filters_at_once() {
+    let pg = Postgres::start().await;
+    let (url, db) = pg.database("backend").await;
+    let service = Service::new(url);
+    service.cli(&["migrate"]).await;
+    // Two artists with an album each. "Dawn" has two songs, "Dusk" one.
+    sqlx::raw_sql(
+        "INSERT INTO libraries(name,kind) VALUES ('Records','music');
+         INSERT INTO entities(id,library_id,entity_key,title,sort_title,display_title,kind,parent_id,year)
+           SELECT md5(k)::uuid,l.id,k,k,k,k,kind,md5(parent)::uuid,year FROM libraries l
+           CROSS JOIN (VALUES
+             ('Ann','artist',NULL,NULL::int),('Bob','artist',NULL,NULL),
+             ('Dawn','album','Ann',1994),('Dusk','album','Bob',2003),
+             ('one','track','Dawn',NULL),('two','track','Dawn',NULL),('three','track','Dusk',NULL)
+           ) AS s(k,kind,parent,year);
+         INSERT INTO entities_details(entity_id,key,ordinal,value) VALUES
+           (md5('Dawn')::uuid,'genre',0,'Zouk'),(md5('three')::uuid,'genre',0,'Ambient');
+         INSERT INTO item_audio_codecs(entity_id,codec) VALUES
+           (md5('one')::uuid,'flac'),(md5('two')::uuid,'mp3'),(md5('three')::uuid,'mp3'),
+           (md5('Dawn')::uuid,'flac'),(md5('Dawn')::uuid,'mp3'),(md5('Dusk')::uuid,'mp3'),
+           (md5('Ann')::uuid,'flac'),(md5('Ann')::uuid,'mp3'),(md5('Bob')::uuid,'mp3');",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let listener = service.account("listener", "Records").await;
+    sqlx::query(
+        "INSERT INTO entity_progress(account_id,entity_id,position_unit,play_count)
+         SELECT id,md5('one')::uuid,'ms',2 FROM accounts WHERE username='listener'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let server = service.start("serve").await;
+    let api = Api::login(&service, &server, &listener).await;
+    let path = |group: &str, filters: Value| {
+        let mut url = Url::parse("http://x/v1/browse?view=library&sort=title").unwrap();
+        url.query_pairs_mut()
+            .append_pair("group", group)
+            .append_pair("filters", &filters.to_string());
+        format!("{}?{}", url.path(), url.query().unwrap())
+    };
+    let titles = async |group: &str, filters: Value| -> Vec<String> {
+        let found = api.get(&path(group, filters)).await;
+        let names: Vec<String> = rows(&found["results"])
+            .iter()
+            .map(|id| {
+                let item = rows(&found["items"]).iter().find(|item| item["id"] == *id);
+                text(&item.unwrap()["title"]).to_owned()
+            })
+            .collect();
+        assert_eq!(found["total"], names.len());
+        names
+    };
+    for (group, filters, expected) in [
+        (
+            "songs",
+            json!({"genre":["Zouk","Ambient"]}),
+            vec!["one", "three", "two"],
+        ),
+        ("songs", json!({"genre":["Zouk"]}), vec!["one", "two"]),
+        ("albums", json!({"genre":["Zouk","Ambient"]}), vec!["Dawn"]),
+        (
+            "songs",
+            json!({"year_from":1990,"year_to":1999}),
+            vec!["one", "two"],
+        ),
+        ("albums", json!({"decade":["2000"]}), vec!["Dusk"]),
+        (
+            "songs",
+            json!({"audio_codec":["mp3"]}),
+            vec!["three", "two"],
+        ),
+        ("albums", json!({"audio_codec":["flac"]}), vec!["Dawn"]),
+        (
+            "music",
+            json!({"audio_codec":["flac","mp3"]}),
+            vec!["Ann", "Bob"],
+        ),
+        ("songs", json!({"played":true}), vec!["one"]),
+        ("songs", json!({"played":false}), vec!["three", "two"]),
+        ("albums", json!({"played":true}), vec!["Dawn"]),
+        ("music", json!({"played":false}), vec!["Bob"]),
+        (
+            "songs",
+            json!({"genre":["Zouk"],"year":["1994"],"audio_codec":["mp3"],"played":false}),
+            vec!["two"],
+        ),
+    ] {
+        assert_eq!(
+            titles(group, filters.clone()).await,
+            expected,
+            "{group} {filters}"
+        );
+    }
+    // What does not count for the group is refused, not ignored.
+    for (group, filters) in [
+        ("music", json!({"year":["1994"]})),
+        ("songs", json!({"resolution":["2160p"]})),
+        ("albums", json!({"watched":["watched"]})),
+        ("movies", json!({"played":true})),
+    ] {
+        api.request(Method::GET, &path(group, filters), None, 400)
+            .await;
+    }
+    let codecs = page(&api, "?view=facets&group=songs&field=audio_codec").await;
+    assert_eq!(
+        codecs["values"],
+        json!([{"id":"flac","label":"FLAC","count":1},{"id":"mp3","label":"MP3","count":2}])
+    );
+
+    // A song that an age limit hides is in no list and in no count.
+    sqlx::query("UPDATE entities SET min_age=17 WHERE id=md5('three')::uuid")
+        .execute(&db)
+        .await
+        .unwrap();
+    let account: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE username='listener'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let owner = service.create_account("owner", true).await;
+    Api::login(&service, &server, &owner)
+        .await
+        .request(
+            Method::PATCH,
+            &format!("/v1/admin/users/{account}"),
+            Some(&json!({"age":{"max_age":12,"show_unrated":true}})),
+            204,
+        )
+        .await;
+    assert_eq!(
+        titles("songs", json!({"audio_codec":["mp3"]})).await,
+        ["two"]
+    );
+    let codecs = page(&api, "?view=facets&group=songs&field=audio_codec").await;
+    assert_eq!(
+        codecs["values"],
+        json!([{"id":"flac","label":"FLAC","count":1},{"id":"mp3","label":"MP3","count":1}])
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Docker and disposable PostgreSQL"]
 async fn bounded_music_browse_and_private_catalog() {
     explore(600, Postgres::start().await).await;
 }

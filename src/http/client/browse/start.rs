@@ -364,8 +364,13 @@ pub(super) async fn read(
     };
     let copies = copies::Copies::load(pool, libs, &request).await?;
     let hidden = copies.hidden();
-    let (genres, countries, unwatched, not_heard, person, wide, artists) = tokio::try_join!(
-        genres(pool, libs, age),
+    let tiles = async {
+        let genres = genres(pool, libs, age).await?;
+        let faces = faces(pool, libs, age, &genres, seed).await?;
+        Ok::<_, sqlx::Error>((genres, faces))
+    };
+    let ((genres, faces), countries, unwatched, not_heard, person, wide, artists) = tokio::try_join!(
+        tiles,
         countries(pool),
         rated(pool, user, libs, age, hidden, seed, true),
         not_heard(pool, user, libs, age, hidden, seed),
@@ -373,7 +378,6 @@ pub(super) async fn read(
         rated(pool, user, libs, age, hidden, !seed, false),
         artists(pool, libs, age, hidden, !seed),
     )?;
-    let faces = faces(pool, libs, age, &genres, seed).await?;
 
     // Every card and picture comes from one hydration, as a browse page's do.
     let mut page = Page::default();

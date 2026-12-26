@@ -184,10 +184,20 @@ pub(super) async fn facet_page(
         let tempo = matches!(field, FacetField::Tempo);
         return sound::facets(pool, user, libs, tempo, f).await;
     }
-    if filters::stream_field(field) {
+    // The codecs of music are kept, so they are counted like genres.
+    let codecs = matches!(field, FacetField::AudioCodec)
+        && matches!(kinds.as_slice(), ["artist" | "album" | "track"]);
+    if filters::stream_field(field) && !codecs {
         return filters::stream_facets(pool, libs, &kinds, field, f).await;
     }
+    let codec_label = filters::audio_codec_label("v.codec");
     let (id, label, join, role) = match field {
+        FacetField::AudioCodec => (
+            "v.codec",
+            codec_label.as_str(),
+            " JOIN item_audio_codecs v ON v.entity_id=b.id",
+            None,
+        ),
         FacetField::Genre => (
             "v.value",
             "v.value",
@@ -266,7 +276,7 @@ pub(super) async fn facet_page(
         Some("count") => true,
         Some(_) => return Err(invalid()),
     };
-    let single = join.is_empty() || matches!(field, FacetField::Genre);
+    let single = join.is_empty() || matches!(field, FacetField::Genre | FacetField::AudioCodec);
     let mut sql = QueryBuilder::new("SELECT id,label,count,count(*) OVER () AS total FROM (");
     let tv = kinds.contains(&"tv");
     let anime = kinds.contains(&"anime");
@@ -290,7 +300,7 @@ pub(super) async fn facet_page(
         // Copies of one title count once, as the lists show them.
         let (mut copies, mut shown) = f.copies.pairs();
         if single {
-            // One row for each item (and genre, which no item lists twice), so only copies and the titles in their place
+            // One row for each item (and genre or codec, which no item lists twice), so only copies and the titles in their place
             // need a comparison. The rest are counted as they come.
             let titles: std::collections::BTreeSet<Uuid> = shown.iter().copied().collect();
             copies.extend(&titles);
@@ -605,8 +615,10 @@ pub(super) async fn library_options(
                 sql.push(
                     // Look up the few that wait, instead of reading every title.
                     "(SELECT count(*) FROM (SELECT entity_id FROM entity_metadata
-                        WHERE match_state IN ('needs_review','no_match') OFFSET 0) m ",
-                );
+                        WHERE match_state IN ('needs_review','no_match') AND kind=ANY(",
+                )
+                .push_bind(entity_kinds(kinds))
+                .push(") OFFSET 0) m ");
                 sql.push(title_of!("m"));
                 scope(&mut sql, libs, kinds, copies);
                 sql.push(")");
@@ -661,8 +673,8 @@ pub(super) async fn library_options(
     for (id, expression) in SORT_FIELDS {
         match *id {
             "resolution" | "bitrate" => {
-                // Only songs hold files in music, and none of it has a picture.
-                if music && (*id == "resolution" || !kinds.contains(&"track")) {
+                // Music has no picture, and a list of songs has no order by bitrate.
+                if music {
                     continue;
                 }
                 sql.push("CASE WHEN (SELECT ");
@@ -765,6 +777,9 @@ pub(super) async fn library_options(
         .any(|k| matches!(k.as_str(), "track" | "artist" | "album"))
     {
         sorts.push("plays".into());
+        if music {
+            fields.extend(["audio_codec", "played"].map(String::from));
+        }
     }
     let filters = QUICK_FILTERS
         .iter()
@@ -866,7 +881,7 @@ pub(super) fn library_filters(
                 return Err(invalid());
             }
             if key == "genre" && f.group.as_deref() == Some("songs") {
-                song_genre_filter(sql, value);
+                song_genre_filter(sql, std::slice::from_ref(value));
             } else {
                 detail_filter(sql, key, value);
             }

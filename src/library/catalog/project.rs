@@ -17,6 +17,54 @@ pub(super) async fn refresh(
     Ok(())
 }
 
+/// Write what `heard` found for the entries of `scoped` to `item_audio_codecs`.
+/// What stays the same is not written.
+macro_rules! write_codecs {
+    ($found:literal) => {
+        concat!(
+            "WITH ",
+            $found,
+            ", gone AS (
+                 DELETE FROM item_audio_codecs x USING scoped e WHERE x.entity_id=e.id
+                     AND NOT EXISTS (SELECT FROM heard h WHERE h.id=x.entity_id AND h.codec=x.codec)
+             )
+             INSERT INTO item_audio_codecs(entity_id,codec) SELECT id,codec FROM heard
+             ON CONFLICT DO NOTHING"
+        )
+    };
+}
+
+/// The codecs of the songs, from the files that `lossless` is read from.
+const SONG_CODECS: &str = write_codecs!(
+    "scoped AS MATERIALIZED (
+         SELECT id FROM entities WHERE library_id=$1 AND id=ANY($2) AND kind='track'
+     ), heard AS MATERIALIZED (
+         SELECT DISTINCT e.id,heya_audio_codec(s.codec) AS codec
+         FROM scoped e JOIN entity_files ef ON ef.entity_id=e.id
+         JOIN library_files f ON f.id=ef.file_id AND f.status='ok' AND f.class='primary'
+         JOIN file_streams s ON s.file_id=f.id AND s.kind='audio' AND s.codec IS NOT NULL
+     )"
+);
+
+/// Those of albums and artists, from what is under them and, for an artist,
+/// from the songs that credit it.
+const PARENT_CODECS: &str = write_codecs!(
+    "scoped AS MATERIALIZED (
+         SELECT id,kind FROM entities WHERE library_id=$1 AND id=ANY($2) AND kind=ANY($3)
+             AND kind IN ('album','artist')
+     ), heard AS MATERIALIZED (
+         SELECT p.id,x.codec FROM scoped p
+         JOIN entities c ON c.parent_id=p.id AND c.available
+         JOIN item_audio_codecs x ON x.entity_id=c.id
+         UNION
+         SELECT p.id,x.codec FROM scoped p
+         JOIN music_credits cr ON cr.artist_id=p.id
+         JOIN entities t ON t.id=cr.entity_id AND t.available
+         JOIN item_audio_codecs x ON x.entity_id=t.id
+         WHERE p.kind='artist'
+     )"
+);
+
 async fn refresh_files(conn: &mut PgConnection, library_id: Uuid, affected: &[Uuid]) -> Result<()> {
     sqlx::query(
         "WITH scoped AS MATERIALIZED (
@@ -67,8 +115,13 @@ async fn refresh_files(conn: &mut PgConnection, library_id: Uuid, affected: &[Uu
     )
     .bind(library_id)
     .bind(affected)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    sqlx::query(SONG_CODECS)
+        .bind(library_id)
+        .bind(affected)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -109,7 +162,13 @@ async fn refresh_parents(
     .bind(library_id)
     .bind(affected)
     .bind(kinds)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    sqlx::query(PARENT_CODECS)
+        .bind(library_id)
+        .bind(affected)
+        .bind(kinds)
+        .execute(conn)
+        .await?;
     Ok(())
 }
