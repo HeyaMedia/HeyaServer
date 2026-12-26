@@ -178,6 +178,50 @@ async fn songs_that_come_back_under_other_names_have_their_plays() {
     .unwrap();
     assert_eq!(plays, (dawn, 7));
 
+    // A server that stops does not lose a part: it runs again after the start.
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE libraries IN SHARE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let start = json!({"part":"optimize_database"});
+    api.request(Method::POST, page, Some(&start), 202).await;
+    let runs =
+        "SELECT count(*) FROM task_runs WHERE task='vacuum' AND manual AND finished_at IS NULL
+                AND (started_at IS NULL)=$1";
+    let waits = async |waiting: bool| {
+        for _ in 0..200 {
+            let found: i64 = sqlx::query_scalar(runs)
+                .bind(waiting)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            if found == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the run is not where it should be");
+    };
+    waits(false).await;
+    worker.stop().await;
+    waits(true).await;
+    held.rollback().await.unwrap();
+    let worker = workers.start("worker").await;
+    for _ in 0..200 {
+        let done = api.get(page).await;
+        if part(&done, "optimize_database")["running"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ended: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT outcome FROM task_runs WHERE task='vacuum' AND manual")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(ended, [Some("completed".to_owned())]);
+
     let days = json!({"missing_days":0});
     api.request(Method::PATCH, page, Some(&days), 204).await;
     assert_eq!(api.get(page).await["missing_days"], 0);

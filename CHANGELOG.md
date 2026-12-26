@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Fixed
+
+- A nightly task that a stop of the server interrupts goes on after the start. Before, it waited for the next night.
+
 ## 0.1.13 - 2026-12-27
 
 ### Added

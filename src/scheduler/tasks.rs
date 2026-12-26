@@ -41,6 +41,9 @@ impl Worker<Task> for Maintenance {
         };
         let (outcome, affected, delivery) = match result {
             Some(Ok(Ok(n))) => ("completed", Some(n), WorkOutcome::Complete),
+            None if wait_for_start(pool, job.id()).await? => {
+                return Ok(WorkOutcome::Snooze(Duration::from_secs(1)));
+            }
             None => ("cancelled", None, WorkOutcome::Cancel),
             _ => {
                 tracing::warn!(task = name, job_id = job.id(), "scheduled task failed");
@@ -58,6 +61,19 @@ impl Worker<Task> for Maintenance {
         .await?;
         Ok(delivery)
     }
+}
+
+/// A server that stops starts the task again: its run waits as before the
+/// start. False when a person cancelled the job.
+async fn wait_for_start(pool: &PgPool, job: i64) -> sqlx::Result<bool> {
+    let waiting = sqlx::query(
+        "UPDATE task_runs SET started_at=NULL WHERE job_key=$1 AND finished_at IS NULL
+           AND NOT EXISTS (SELECT FROM river_job WHERE id=$1 AND metadata ? 'cancel_attempted_at')",
+    )
+    .bind(job)
+    .execute(pool)
+    .await?;
+    Ok(waiting.rows_affected() > 0)
 }
 
 /// The one-off task behind the database vacuum action. It has no schedule.
