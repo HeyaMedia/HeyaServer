@@ -50,6 +50,27 @@ async fn of_artist(
     read(conn, files).await
 }
 
+/// Split a credit in another way, on all songs that show it.
+pub(crate) async fn split_credit_again(
+    pool: &PgPool,
+    library: Uuid,
+    songs: &[Uuid],
+    parts: &[Credited],
+) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let files: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT f.id,f.library_path_id,f.path FROM entity_files x
+         JOIN library_files f ON f.id=x.file_id AND f.status='ok' AND f.class='primary'
+           AND NOT f.inspection_pending AND NOT f.rescan_needed
+         WHERE x.entity_id=ANY($1) ORDER BY f.library_path_id,f.path",
+    )
+    .bind(songs)
+    .fetch_all(&mut *conn)
+    .await?;
+    let entries = read(&mut conn, files).await?;
+    catalog::split_again(&mut conn, library, songs, parts, &entries).await
+}
+
 /// Publish the songs of these albums again, after their artist changed.
 pub(crate) async fn republish_albums(pool: &PgPool, library: Uuid, albums: &[Uuid]) -> Result<()> {
     let mut conn = pool.acquire().await?;

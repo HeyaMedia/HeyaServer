@@ -71,6 +71,19 @@ pub(crate) fn is_joint(credit: &str) -> bool {
     !separators(credit, true).is_empty()
 }
 
+/// The credit is this name, or begins with it and then names others.
+pub(super) fn leads(credit: &str, name: &str) -> bool {
+    let (credit, name) = (alike(credit), alike(name));
+    !name.is_empty()
+        && credit.strip_prefix(&name).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(" and ")
+                || SEPARATORS
+                    .iter()
+                    .any(|separator| rest.starts_with(separator))
+        })
+}
+
 /// The separators of a credit as byte ranges.
 fn separators(credit: &str, words: bool) -> Vec<(usize, usize)> {
     let words = if words { &WORDS[..] } else { &[] };
@@ -271,23 +284,82 @@ pub(super) async fn record(
     .fetch_all(&mut *conn)
     .await?;
     for (entity, album) in entities {
-        for (ordinal, part) in parts.iter().enumerate() {
-            // Above the ordinals that file tags use.
-            sqlx::query(
-                "INSERT INTO music_contributors
-                     (entity_id,source,ordinal,role,label,name,join_phrase,musicbrainz_key)
-                 VALUES ($1,'local',$2,'performer',$3,$4,$5,$6)
-                 ON CONFLICT(entity_id,source,ordinal) DO NOTHING",
-            )
-            .bind(entity)
-            .bind(1_000_000 + ordinal as i32)
-            .bind(if album { ALBUM } else { TRACK })
-            .bind(&part.name)
-            .bind(&part.join)
-            .bind(part.mbid)
-            .execute(&mut *conn)
-            .await?;
-        }
+        write(conn, entity, if album { ALBUM } else { TRACK }, parts).await?;
+    }
+    Ok(())
+}
+
+/// The songs of a library that show this credit as a recorded split.
+pub(crate) async fn credited_songs(
+    conn: &mut PgConnection,
+    library: Uuid,
+    credit: &str,
+) -> Result<Vec<Uuid>> {
+    let credit = fold(credit);
+    let first: Vec<String> = separators(&credit, true)
+        .into_iter()
+        .map(|(from, _)| fold(&credit[..from]))
+        .collect();
+    Ok(sqlx::query_scalar(
+        "WITH found AS (
+             SELECT DISTINCT c.entity_id FROM music_contributors c
+             JOIN entities e ON e.id=c.entity_id AND e.library_id=$1 AND e.kind='track'
+             WHERE c.role='performer' AND lower(btrim(c.name))=ANY($2)
+               AND c.source='local' AND c.label=$3
+         )
+         SELECT c.entity_id FROM music_contributors c JOIN found f USING(entity_id)
+         WHERE c.source='local' AND c.label=$3 GROUP BY c.entity_id
+         HAVING lower(btrim(string_agg(c.name||coalesce(c.join_phrase,''),'' ORDER BY c.ordinal)))=$4",
+    )
+    .bind(library)
+    .bind(first)
+    .bind(TRACK)
+    .bind(credit)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Record another split of a credit on the songs that show it.
+pub(super) async fn replace(
+    conn: &mut PgConnection,
+    songs: &[Uuid],
+    parts: &[Credited],
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM music_contributors WHERE entity_id=ANY($1) AND source='local' AND label=$2",
+    )
+    .bind(songs)
+    .bind(TRACK)
+    .execute(&mut *conn)
+    .await?;
+    for &song in songs {
+        write(conn, song, TRACK, parts).await?;
+    }
+    Ok(())
+}
+
+async fn write(
+    conn: &mut PgConnection,
+    entity: Uuid,
+    label: &str,
+    parts: &[Credited],
+) -> Result<()> {
+    for (ordinal, part) in parts.iter().enumerate() {
+        // Above the ordinals that file tags use.
+        sqlx::query(
+            "INSERT INTO music_contributors
+                 (entity_id,source,ordinal,role,label,name,join_phrase,musicbrainz_key)
+             VALUES ($1,'local',$2,'performer',$3,$4,$5,$6)
+             ON CONFLICT(entity_id,source,ordinal) DO NOTHING",
+        )
+        .bind(entity)
+        .bind(1_000_000 + ordinal as i32)
+        .bind(label)
+        .bind(&part.name)
+        .bind(&part.join)
+        .bind(part.mbid)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }

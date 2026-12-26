@@ -7,6 +7,7 @@ mod credit_names;
 mod joint;
 mod namesakes;
 mod order;
+mod owners;
 mod plan;
 mod project;
 mod song_join;
@@ -16,8 +17,9 @@ mod store;
 pub(crate) use aired::{UNMATCHED, retry as retry_aired};
 pub(crate) use artist_join::run as join_artist_entries;
 pub(crate) use credit_names::{run as tidy_credit_names, tidy as tidy_credits};
-pub(crate) use joint::{Credited, alike, arrange, is_joint, pieces};
+pub(crate) use joint::{Credited, alike, arrange, credited_songs, is_joint, pieces};
 pub(crate) use order::{absolute_only, place_episodes};
+pub(crate) use owners::mend as mend_album_artists;
 pub(crate) use plan::{artist_key, namesake_key};
 pub(crate) use song_join::run as join_songs;
 
@@ -136,6 +138,21 @@ pub(super) async fn split_artist(
     Ok(())
 }
 
+/// Record another split of a credit on the songs that show it, and publish them.
+pub(super) async fn split_again(
+    conn: &mut PgConnection,
+    library_id: Uuid,
+    songs: &[Uuid],
+    parts: &[Credited],
+    entries: &[(Uuid, Option<Entry>)],
+) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    joint::replace(&mut tx, songs, parts).await?;
+    republish(&mut tx, library_id, entries).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Publish the files of albums that move to another artist, from their saved
 /// facts.
 pub(super) async fn republish(
@@ -170,8 +187,15 @@ async fn publish(
 ) -> Result<()> {
     let mut joined = albums::Joined::default();
     let mut namesakes = HashMap::new();
+    let settled;
+    let mut entries: BTreeMap<Uuid, Option<&Entry>> = entries.iter().copied().collect();
     if matches!(kind, Kind::Music) {
-        joined = albums::join(conn, library_id, entries).await?;
+        let given: Vec<_> = entries.iter().map(|(id, entry)| (*id, *entry)).collect();
+        let owners = owners::settle(conn, library_id, &given).await?;
+        settled = owners.entries(conn, &given).await?;
+        entries.extend(settled.iter().map(|(id, entry)| (*id, Some(entry))));
+        let entries: Vec<_> = entries.iter().map(|(id, entry)| (*id, *entry)).collect();
+        joined = albums::join(conn, library_id, &entries, &owners).await?;
         let names: Vec<String> = entries
             .iter()
             .filter_map(|(_, entry)| entry.and_then(|entry| entry.creator.as_deref()))
@@ -182,7 +206,7 @@ async fn publish(
         let incoming = entries.iter().map(|(id, _)| *id).collect();
         namesakes = namesakes::load(conn, library_id, &names, &incoming, &mut joined).await?;
     }
-    let mut pending: BTreeMap<Uuid, Option<&Entry>> = entries.iter().copied().collect();
+    let mut pending = entries;
     for (id, entry) in &joined.siblings {
         pending.insert(*id, Some(entry));
     }

@@ -10,6 +10,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::super::{Kind, deferred, inventory::facts, parse, parse::Entry, sidecar::Ids};
+use super::owners::Owners;
 
 const RELEASE_IDS: [&str; 4] = [
     "musicbrainz_release_group",
@@ -147,6 +148,7 @@ pub(super) async fn join(
     conn: &mut PgConnection,
     library_id: Uuid,
     entries: &[(Uuid, Option<&Entry>)],
+    owners: &Owners,
 ) -> Result<Joined> {
     let incoming: Vec<Uuid> = entries.iter().map(|(id, _)| *id).collect();
     let paths: HashMap<Uuid, (Uuid, String)> = sqlx::query_as::<_, (Uuid, Uuid, String)>(
@@ -161,10 +163,16 @@ pub(super) async fn join(
     .map(|(id, root, path)| (id, (root, path)))
     .collect();
     let mut albums: BTreeMap<Group, Vec<(Uuid, Entry)>> = BTreeMap::new();
+    // Albums that take their artist from the folder. Their songs can be in
+    // several albums today and must move together.
+    let mut owned = BTreeSet::new();
     for &(id, entry) in entries {
         if let (Some((root, path)), Some(entry)) = (paths.get(&id), entry)
             && let Some(group) = group(*root, path, entry)
         {
+            if owners.decides(*root, path, entry).is_some() {
+                owned.insert(group.clone());
+            }
             albums.entry(group).or_default().push((id, entry.clone()));
         }
     }
@@ -194,7 +202,8 @@ pub(super) async fn join(
     .fetch_all(&mut *conn)
     .await?;
     let mut added = BTreeSet::new();
-    for (root, id, path, entry) in saved(conn, others).await? {
+    for (root, id, path, mut entry) in saved(conn, others).await? {
+        owners.apply(root, &path, &mut entry);
         if let Some(group) = group(root, &path, &entry)
             && let Some(album) = albums.get_mut(&group)
         {
@@ -244,7 +253,7 @@ pub(super) async fn join(
     }
 
     let mut joined = Joined::default();
-    for files in albums.into_values() {
+    for (group, files) in albums {
         // The album that most songs of the folder are in.
         let mut counts = BTreeMap::<&String, usize>::new();
         for key in files.iter().filter_map(|(id, _)| existing.get(id)) {
@@ -275,7 +284,7 @@ pub(super) async fn join(
         let apart = conflict && !one_album(&files);
         let (artist, artists) = spelling(files.iter().map(|(_, entry)| entry.creator.as_deref()));
         let (album, titles) = spelling(files.iter().map(|(_, entry)| entry.album.as_deref()));
-        let several = keys.len() > 1 || artists || titles;
+        let several = keys.len() > 1 || artists || titles || owned.contains(&group);
         if apart || (!several && top.is_none()) {
             continue;
         }

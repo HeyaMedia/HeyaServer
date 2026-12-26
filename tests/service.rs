@@ -8,6 +8,8 @@ mod acoustic;
 mod admin;
 #[path = "service/ages.rs"]
 mod ages;
+#[path = "service/album_owner.rs"]
+mod album_owner;
 #[path = "service/analyze.rs"]
 mod analyze;
 #[path = "service/api_tokens.rs"]
@@ -27,6 +29,8 @@ mod item_pages;
 mod command_line;
 #[path = "service/counts.rs"]
 mod counts;
+#[path = "service/credit_guests.rs"]
+mod credit_guests;
 #[path = "service/credit_names.rs"]
 mod credit_names;
 #[path = "service/dashboard.rs"]

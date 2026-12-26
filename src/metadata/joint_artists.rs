@@ -4,7 +4,9 @@
 //! every part is a known artist. A known combined name always stays whole.
 
 use super::{checks, work::ACTIVE_LIBRARIES, wrong_artists};
-use crate::library::{Credited, alike, arrange, artist_key, is_joint, pieces};
+use crate::library::{
+    Credited, alike, arrange, artist_key, credited_songs, is_joint, pieces, split_credit_again,
+};
 use anyhow::Result;
 use futures_util::{StreamExt, stream};
 use heya_metadata_client::{
@@ -36,6 +38,8 @@ const RESULTS: i64 = 20;
 const AT_ONCE: usize = 8;
 /// Names of one run at most.
 const RUN: i64 = 150;
+/// Credits with unproven names that one run looks at again.
+const AGAIN: i64 = 25;
 /// Names searched ahead for one run, and searches at the same time.
 const AHEAD: usize = 400;
 const SEARCHES: usize = 64;
@@ -53,6 +57,8 @@ pub(super) struct Fill {
 }
 
 const JOB: &str = "joint_artists:2";
+/// The evidence of a credit whose other names can still be unproven.
+const LED: &str = "album artist";
 
 #[derive(sqlx::FromRow)]
 struct Candidate {
@@ -476,6 +482,168 @@ async fn featured(
     Ok(Some(result))
 }
 
+/// The credit is a list that begins with the artist of every album it is on.
+/// A comma can stand before writers too, and a name alone can mean a namesake.
+/// So a guest is linked only as a matched artist of this library whose name one
+/// single artist has. The others stay in the join phrase.
+async fn led(
+    pool: &PgPool,
+    client: &Client,
+    library: Uuid,
+    tracks: &[Uuid],
+    credit: &str,
+) -> Result<Option<Vec<Credited>>> {
+    let owners: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT p.title FROM entities t JOIN music_albums a ON a.id=t.parent_id
+         JOIN entities p ON p.id=a.primary_artist_id WHERE t.id=ANY($1)",
+    )
+    .bind(tracks)
+    .fetch_all(pool)
+    .await?;
+    let Some((name, rest)) = after_owner(credit, &owners) else {
+        return Ok(None);
+    };
+    let mut result = vec![Credited {
+        name: name.to_owned(),
+        join: ", ".to_owned(),
+        mbid: in_library(pool, library, name).await?.flatten(),
+    }];
+    for part in rest.split_inclusive(", ") {
+        let name = part.strip_suffix(", ").unwrap_or(part);
+        let join = &part[name.len()..];
+        let repeated = result.iter().any(|saved| fold(&saved.name) == fold(name));
+        if !repeated
+            && let Some(Some(here)) = in_library(pool, library, name).await?
+            && named(client, name).await?.as_slice() == [Some(here)]
+        {
+            result.push(Credited {
+                name: name.to_owned(),
+                join: join.to_owned(),
+                mbid: Some(here),
+            });
+        } else if let Some(last) = result.last_mut() {
+            last.join.push_str(part);
+        }
+    }
+    Ok(Some(result))
+}
+
+/// The names of a list that got no link.
+fn unproven(parts: &[Credited]) -> BTreeSet<String> {
+    parts
+        .iter()
+        .flat_map(|part| part.join.split(", "))
+        .map(fold)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Keep the names of this credit that wait for proof, and only those.
+async fn remember(pool: &PgPool, library: Uuid, credit: &str, parts: &[Credited]) -> Result<()> {
+    let credit = fold(credit);
+    let names: Vec<String> = unproven(parts)
+        .into_iter()
+        .filter(|name| name.len() + credit.len() <= 2_000)
+        .collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM credit_guests WHERE library_id=$1 AND credit=$2")
+        .bind(library)
+        .bind(&credit)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO credit_guests(library_id,credit,name,seen)
+         SELECT $1,$2,name,EXISTS (SELECT FROM entities e
+             JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
+             WHERE e.library_id=$1 AND e.kind='artist' AND lower(btrim(e.title))=name)
+         FROM unnest($3::text[]) AS name",
+    )
+    .bind(library)
+    .bind(&credit)
+    .bind(names)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Look again at credits with unproven names: an artist of such a name was
+/// matched since, or the last look is long ago.
+async fn look_again(pool: &PgPool, client: &Client) -> Result<()> {
+    let due: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT library_id,credit FROM (
+             SELECT g.library_id,g.credit FROM credit_guests g
+             WHERE NOT g.seen AND EXISTS (SELECT FROM entities e
+                 JOIN entity_metadata m ON m.entity_id=e.id AND m.match_state='ready'
+                 WHERE e.library_id=g.library_id AND e.kind='artist'
+                   AND lower(btrim(e.title))=g.name)
+             UNION
+             SELECT g.library_id,g.credit FROM credit_guests g
+             WHERE g.checked_at<now()-interval '90 days') d
+         LIMIT $1",
+    )
+    .bind(AGAIN)
+    .fetch_all(pool)
+    .await?;
+    for (library, credit) in due {
+        let songs = credited_songs(&mut *pool.acquire().await?, library, &credit).await?;
+        // The spelling of the songs, not the folded one.
+        let printed: Option<String> = sqlx::query_scalar(
+            "SELECT string_agg(name||coalesce(join_phrase,''),'' ORDER BY ordinal)
+             FROM music_contributors
+             WHERE entity_id=$1 AND source='local' AND label='joint_artist'",
+        )
+        .bind(songs.first())
+        .fetch_one(pool)
+        .await?;
+        let Some(printed) = printed else {
+            // No song shows the credit any more.
+            remember(pool, library, &credit, &[]).await?;
+            continue;
+        };
+        let parts = match credited(pool, client, &songs, printed.trim()).await? {
+            Some(parts) => Some(parts),
+            None => led(pool, client, library, &songs, printed.trim()).await?,
+        };
+        // Without a decision the split stays and the names wait on.
+        let Some(parts) = parts else {
+            sqlx::query(
+                "UPDATE credit_guests SET checked_at=now(),seen=true
+                 WHERE library_id=$1 AND credit=$2",
+            )
+            .bind(library)
+            .bind(&credit)
+            .execute(pool)
+            .await?;
+            continue;
+        };
+        let linked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM music_contributors
+             WHERE entity_id=$1 AND source='local' AND label='joint_artist'",
+        )
+        .bind(songs.first())
+        .fetch_one(pool)
+        .await?;
+        if parts.len() as i64 > linked {
+            tracing::info!(credit = %printed, "linking more artists of a credit");
+            split_credit_again(pool, library, &songs, &parts).await?;
+        }
+        remember(pool, library, &credit, &parts).await?;
+    }
+    Ok(())
+}
+
+/// The one album artist that begins this list, and what follows it.
+fn after_owner<'a>(credit: &'a str, owners: &[String]) -> Option<(&'a str, &'a str)> {
+    let [owner] = owners else {
+        return None;
+    };
+    credit
+        .match_indices(", ")
+        .map(|(at, comma)| (&credit[..at], &credit[at + comma.len()..]))
+        .find(|(name, _)| alike(name) == alike(owner))
+}
+
 async fn decide(
     pool: &PgPool,
     client: &Client,
@@ -535,6 +703,8 @@ async fn decide(
         (parts, "featured")
     } else if let Some(parts) = known(pool, client, artist.library_id, credit).await? {
         (parts, "known artists")
+    } else if let Some(parts) = led(pool, client, artist.library_id, &tracks, credit).await? {
+        (parts, LED)
     } else {
         return Ok(None);
     };
@@ -631,6 +801,8 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
                         .await
                 {
                     tracing::warn!(artist=%artist.title, %error, "could not split the artist");
+                } else if evidence == LED {
+                    remember(pool, artist.library_id, &artist.title, &parts).await?;
                 }
                 AGE
             }
@@ -646,6 +818,7 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
         checks::save(pool, JOB, &[(artist.id, String::new())], again).await?;
     }
     drop(decisions);
+    look_again(pool, client).await?;
     // Names are left when the time ran out, so the next run follows soon.
     let pause = if full || now.elapsed() > BUDGET {
         REST
@@ -654,4 +827,29 @@ pub(super) async fn pass(pool: &PgPool, client: &Client, state: &mut Fill) -> Re
     };
     state.next = Some(Instant::now() + pause);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_is_cut_behind_the_album_artist() {
+        let cut = |credit, owners: &[&str]| {
+            let owners: Vec<_> = owners.iter().map(|name| (*name).to_owned()).collect();
+            after_owner(credit, &owners)
+        };
+        assert_eq!(
+            cut("North, A. Writer", &["North"]),
+            Some(("North", "A. Writer"))
+        );
+        assert_eq!(cut("A & B, C, D", &["A and B"]), Some(("A & B", "C, D")));
+        assert_eq!(
+            cut("Earth, Wind, X", &["Earth, Wind"]),
+            Some(("Earth, Wind", "X"))
+        );
+        assert_eq!(cut("North & South", &["North"]), None);
+        assert_eq!(cut("North, South", &["North", "South"]), None);
+        assert_eq!(cut("North, South", &["South"]), None);
+    }
 }

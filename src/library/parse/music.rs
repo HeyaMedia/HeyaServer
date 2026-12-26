@@ -105,6 +105,7 @@ pub(super) fn embedded(probe: &Value) -> Option<Entry> {
     Some(Entry {
         title: hints.title?,
         year: hints.year,
+        owner_guessed: hints.album_artist.is_none(),
         creator: Some(hints.album_artist.or_else(|| hints.artist.clone())?),
         artist: hints.artist,
         album: Some(tags["album"].as_str()?.to_owned()),
@@ -194,8 +195,32 @@ pub(super) fn loose(path: &Path, probe: &Value) -> Option<Entry> {
     })
 }
 
+static DISC: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:disc|disk|cd)\s*([0-9]+)$"));
+
+/// Where a song lies: its album folder, the artist folder above it, and the
+/// artist that they name.
+pub(in crate::library) struct Folders {
+    pub album: String,
+    pub artist: String,
+    pub name: String,
+}
+
+pub(in crate::library) fn folders(path: &str) -> Option<Folders> {
+    let path = Path::new(path);
+    let mut album = path.parent()?;
+    if DISC.is_match(name(album)) {
+        album = album.parent()?;
+    }
+    let artist = album.parent()?.to_str().filter(|dir| !dir.is_empty())?;
+    let creator = track(path)?.creator?;
+    (!super::generic(&creator)).then(|| Folders {
+        album: album.to_string_lossy().into_owned(),
+        artist: artist.to_owned(),
+        name: creator.trim().to_owned(),
+    })
+}
+
 pub fn track(path: &Path) -> Option<Entry> {
-    static DISC: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:disc|disk|cd)\s*([0-9]+)$"));
     // Two folder habits that are common beyond one library: "Artist - type -
     // year - Title" of download managers, and the names of release groups.
     // Folders are read only when the tags do not name the song.

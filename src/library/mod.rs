@@ -20,11 +20,14 @@ pub(crate) use scan::{
 };
 pub(crate) mod short_songs;
 pub(crate) use catalog::{
-    Credited, absolute_only, alike, arrange, artist_key, is_joint, join_artist_entries, join_songs,
-    pieces, place_episodes, retry_aired, tidy_credit_names, tidy_credits,
+    Credited, absolute_only, alike, arrange, artist_key, credited_songs, is_joint,
+    join_artist_entries, join_songs, mend_album_artists, pieces, place_episodes, retry_aired,
+    tidy_credit_names, tidy_credits,
 };
 mod joint_split;
-pub(crate) use joint_split::{republish_albums, republish_artist, split_joint_artist};
+pub(crate) use joint_split::{
+    republish_albums, republish_artist, split_credit_again, split_joint_artist,
+};
 
 pub(crate) fn scan_lock(id: uuid::Uuid) -> sqlx::postgres::PgAdvisoryLock {
     sqlx::postgres::PgAdvisoryLock::new(format!("heya:library:{id}"))
@@ -215,6 +218,12 @@ pub enum Command {
     /// Give the artist credits of merged records the record that is kept.
     MergedArtists {
         /// Write the changes. Without it, only count them.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// List albums without an album artist tag that belong to their folder.
+    AlbumArtists {
+        /// Move the songs. Without it, only list the albums.
         #[arg(long)]
         apply: bool,
     },
@@ -451,6 +460,7 @@ pub async fn command(pool: &PgPool, action: Command) -> Result<()> {
     match action {
         Command::CreditNames { apply } => tidy_credit_names(pool, apply).await,
         Command::MergedArtists { apply } => crate::metadata::merged_artists(pool, apply).await,
+        Command::AlbumArtists { apply } => mend_album_artists(pool, apply).await,
         Command::Covers {
             apply,
             fronts,

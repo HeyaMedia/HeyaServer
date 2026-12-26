@@ -1,4 +1,5 @@
 mod music;
+pub(in crate::library) use music::folders;
 mod video;
 
 pub(in crate::library) use video::edition;
@@ -23,6 +24,9 @@ pub struct Entry {
     pub(in crate::library) creator: Option<String>,
     pub(in crate::library) album: Option<String>,
     pub(in crate::library) artist: Option<String>,
+    /// The file names no album artist, so `creator` is the artist of the song.
+    #[serde(skip)]
+    pub(in crate::library) owner_guessed: bool,
     pub(in crate::library) disc: Option<i32>,
     pub(in crate::library) track: Option<i32>,
     pub(in crate::library) part: Option<i32>,
@@ -536,6 +540,7 @@ fn apply_music(
     }
     if owner_differs {
         entry.creator = owner.map(str::to_owned);
+        entry.owner_guessed = false;
     }
     entry.year = entry.year.or(hints.year);
     entry.ids.extend(

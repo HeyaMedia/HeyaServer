@@ -5,6 +5,20 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Added
+
+- A client can ask for the main colors of up to 100 pictures in one request.
+- `heya library album-artists` lists albums that their folder and tags give to one artist, and `--apply` puts them together.
+
+### Changed
+
+- The main colors of a picture are kept, and no longer worked out for each request.
+
+### Fixed
+
+- An album whose songs name no album artist, only different guests, is one album of the artist that its folder and tags name.
+- A credit such as "Artist, Guest, Writer" on an album by that artist is no longer an artist of its own. A guest is linked when the name can only mean one artist, and an unproven name is looked at again later.
+
 ## 0.1.2 - 2026-12-26
 
 ### Added
