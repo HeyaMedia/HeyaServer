@@ -1348,6 +1348,13 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
         // As the real service answers: a show has places, not episodes.
         index.link(tv, "placement", id, json!({}));
     }
+    // A special without a number: only its season lists it.
+    let unplaced = index.edition(
+        "episode",
+        "Golf Unplaced",
+        json!({"series_id":"100","season":1,"episode":40}),
+    );
+    index.link(season, "episode", unplaced, json!({"position":40}));
     let metadata = Metadata::start(index).await;
     metadata.configure(&mut service, cache.path());
     let folder = root.path().join("Red Harbor/Season 01");
@@ -1418,9 +1425,14 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
     assert_eq!(episodes().await, expected);
 
     // Their own IDs and titles arrive, and they are read again. The fifth's
-    // title is its own, with its part. The sixth's is another episode's, so
-    // its ID was given by position: it stays refused.
-    for (number, id, title) in [(5, 25, "Echo: Part 1"), (6, 26, "Alpha")] {
+    // title is its own, with its part. The others name another episode, a
+    // placed one and one that only the season lists, so their IDs were given
+    // by position: they stay refused.
+    for (number, id, title) in [
+        (4, 24, "Alpha"),
+        (5, 25, "Echo: Part 1"),
+        (6, 26, "Golf Unplaced"),
+    ] {
         fs::write(
             folder.join(format!("Red Harbor - S01E0{number}.nfo")),
             format!(
@@ -1434,7 +1446,7 @@ async fn an_episode_id_outweighs_a_tmdb_slot() {
     scan(&service, "shows").await;
     sqlx::query(
         "UPDATE entity_metadata m SET next_retry_at=now(),attempts=0 FROM tv_episodes t
-         WHERE t.id=m.entity_id AND t.episode_number IN (5,6)",
+         WHERE t.id=m.entity_id AND t.episode_number IN (4,5,6)",
     )
     .execute(&db)
     .await

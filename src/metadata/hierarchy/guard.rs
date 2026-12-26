@@ -89,43 +89,47 @@ async fn titled_another(
     if titles.is_empty() {
         return Ok(false);
     }
-    let series: Option<Uuid> = sqlx::query_scalar(
-        "SELECT m.provider_entity_key FROM entities e
+    let (series, season): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT show.provider_entity_key,own.provider_entity_key FROM entities e
          JOIN entities season ON season.id=e.parent_id
-         JOIN entity_metadata m ON m.entity_id=season.parent_id
+         LEFT JOIN entity_metadata own ON own.entity_id=season.id
+         LEFT JOIN entity_metadata show ON show.entity_id=season.parent_id
          WHERE e.id=$1",
     )
     .bind(episode)
     .fetch_optional(pool)
     .await?
-    .flatten();
-    let Some(series) = series else {
-        return Ok(false);
-    };
-    for page in 0..MAX_PAGES {
-        let response = client
-            .links(
-                series,
-                &LinkQuery {
-                    language: Some(record.language.clone()),
-                    // A show lists its episodes as places; only a season lists episodes.
-                    relation: Some("placement".into()),
-                    offset: Some(page * PAGE_SIZE),
-                    limit: Some(PAGE_SIZE),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let another = response
-            .links
-            .iter()
-            .filter(|link| link.entity_id != Some(record.id))
-            .any(|link| titles.iter().any(|title| alike(title, &link.title)));
-        if another {
-            return Ok(true);
-        }
-        if response.next.is_none() {
-            break;
+    .unwrap_or_default();
+    // A show lists its episodes as places, which only numbered ones have; its
+    // season lists all of its own.
+    for (holder, relation) in [(series, "placement"), (season, "episode")] {
+        let Some(holder) = holder else {
+            continue;
+        };
+        for page in 0..MAX_PAGES {
+            let response = client
+                .links(
+                    holder,
+                    &LinkQuery {
+                        language: Some(record.language.clone()),
+                        relation: Some(relation.into()),
+                        offset: Some(page * PAGE_SIZE),
+                        limit: Some(PAGE_SIZE),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let another = response
+                .links
+                .iter()
+                .filter(|link| link.entity_id != Some(record.id))
+                .any(|link| titles.iter().any(|title| alike(title, &link.title)));
+            if another {
+                return Ok(true);
+            }
+            if response.next.is_none() {
+                break;
+            }
         }
     }
     Ok(false)
