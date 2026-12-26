@@ -253,7 +253,7 @@ impl MusicAlbumShelf {
             Self::MostPlayed => picks::most_played(pool, user, libs).await,
             Self::MoreBy => picks::more_by(pool, user, libs, copies).await,
             Self::MoreInGenre => picks::more_in_genre(pool, user, libs, copies).await,
-            Self::MoreFromLabel => picks::more_from_label(pool, user, libs).await,
+            Self::MoreFromLabel => picks::more_from_label(pool, user, libs, copies).await,
             _ => Ok(None),
         }
     }

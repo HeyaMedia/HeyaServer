@@ -215,17 +215,24 @@ pub(super) async fn more_from_label(
     pool: &PgPool,
     user: Uuid,
     libs: &[Uuid],
+    copies: &copies::Copies,
 ) -> sqlx::Result<Option<Pick>> {
-    fold_plays(pool, user).await?;
+    // The albums the history read found, so no album is looked up again.
+    let heard = listened(pool, user, libs, copies).await?;
+    let (played, taste): (Vec<Uuid>, Vec<f64>) = heard
+        .iter()
+        .filter(|heard| heard.plays > 0)
+        .map(|heard| (heard.album, heard.taste))
+        .unzip();
     sqlx::query("SELECT album_labels_fold()")
         .execute(pool)
         .await?;
     let row: Option<(String, Vec<Uuid>)> = sqlx::query_as(
         "WITH wanted AS (
-            SELECT l.label,sum(h.taste) AS n FROM account_album_plays h
-            JOIN entities album ON album.id=h.album_id AND album.library_id=ANY($2)
+            SELECT l.label,sum(h.taste) AS n
+            FROM unnest($1::uuid[],$6::float8[]) AS h(album_id,taste)
             JOIN album_labels l ON l.album_id=h.album_id AND l.main
-            WHERE h.account_id=$1 AND h.plays>0 AND l.label<>'[no label]'
+            WHERE l.label<>'[no label]'
             GROUP BY l.label ORDER BY n DESC,l.label LIMIT 40
          ), sized AS (
             -- The labels come in order, so the test ends with the tenth that
@@ -249,11 +256,12 @@ pub(super) async fn more_from_label(
             JOIN entities artist ON artist.id=album.parent_id AND artist.available
          ) own HAVING count(*)>=$4",
     )
-    .bind(user)
+    .bind(played)
     .bind(libs)
     .bind(today() as i64)
     .bind(HISTORY_MIN)
     .bind(MOST)
+    .bind(taste)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(name, ids)| Pick {
