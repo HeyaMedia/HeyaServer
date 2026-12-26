@@ -154,6 +154,9 @@ HTTP 404 means the playback session is unavailable to this login.
 Either response closes the player even if it already buffered the entire file.
 A network interruption alone does not close the player.
 
+A restart of the server does not end a session. The next server reads its plan from the database and goes on with the same ID, tickets and segments.
+An application keeps its session and asks again while the server is away.
+
 ### Preparing the next video
 
 The current ticket stays active during preparation. Preparation issues no ticket and writes no progress.

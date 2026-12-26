@@ -183,6 +183,27 @@ async fn video_intents_and_automatic_transitions() {
     .await;
     movie_transitions(&db, &viewer, &device, &guest, &running.url(""), movie).await;
     series_transitions(&db, &service, &viewer, &guest, series, &episodes).await;
+
+    // A new server goes on with an open playback and its sequence.
+    let open = start(&viewer, movie).await;
+    let token = viewer.session_token().to_owned();
+    running.stop().await;
+    let running = service.start("serve").await;
+    let viewer = Api::bearer(&service, &running, &token);
+    let guest = Api::public(&service, &running);
+    guest.media(text(&open["playback"]["url"])).await;
+    let second = next(&viewer, &open, false, 201).await;
+    assert_eq!(second["part_index"], 1);
+    assert_eq!(second["position_ms"], 120_000);
+    invalid_ticket(&guest, &open).await;
+    let id = |started: &Value| text(&started["playback"]["id"]).parse::<Uuid>().unwrap();
+    let kept: Vec<Uuid> =
+        sqlx::query_scalar("SELECT playback_id FROM playback_plans WHERE playback_id=ANY($1)")
+            .bind([id(&open), id(&second)])
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(kept, [id(&second)]);
     running.stop().await;
 
     service.setting("PATH", folder.path().to_str().unwrap());

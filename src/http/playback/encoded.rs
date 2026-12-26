@@ -69,7 +69,7 @@ fn version(file_id: Uuid, stamp: &str, stream: u32, kbps: u32) -> String {
     hex::encode(account::digest(&key))
 }
 
-fn folder_of(version: &str) -> PathBuf {
+pub(super) fn folder_of(version: &str) -> PathBuf {
     crate::storage::dir("music-quality").join(version)
 }
 
@@ -350,6 +350,7 @@ pub(super) async fn serve(
     .fetch_optional(&pool)
     .await?;
     let quiet = quiet.ok_or_else(hidden)?;
+    super::recall(&pool, id).await?;
     super::check_direct_state(id, None)?;
     if quiet && !crate::rights::resume_stream(&pool, id).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));

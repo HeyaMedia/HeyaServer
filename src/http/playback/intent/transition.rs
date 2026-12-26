@@ -113,6 +113,7 @@ pub(super) async fn active(pool: &PgPool, session: &Session, id: Uuid) -> Result
             _ => hidden(),
         });
     };
+    recall(pool, id).await?;
     let runtime = live::require(id)?;
     runtime.check_subtitle_stamp(subtitle_stamp.as_deref())?;
     let state = runtime.video.clone().ok_or_else(hidden)?;
@@ -485,6 +486,7 @@ async fn switch_tracks(
         sqlx::query("UPDATE playback_sessions SET audio_stream_id=$2,subtitle_stream_id=$3,subtitle_codec=$4,audio_codec=$5 WHERE id=$1")
             .bind(id).bind(selected.0).bind(selected.1).bind(selected.2).bind(&plan.audio_codec)
             .execute(&mut *tx).await?;
+        saved::revise(&mut tx, id, &plan, &pending.state, &snapshot.runtime.issued).await?;
         tx.commit().await?;
         live::revise(id, &snapshot.runtime, plan.clone(), pending.state);
         (pending.choices, None)

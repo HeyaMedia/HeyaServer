@@ -950,7 +950,7 @@ pub fn playlist_mp4(times: &[i64], ticket: &str) -> String {
 /// A master playlist that declares the codecs and range of copied video.
 pub fn master_mp4(plan: &Plan, times: &[i64], first: &Chunk, ticket: &str) -> Result<String> {
     let mut codecs = super::mp4::video_codec(&first.init).context("unknown video codec")?;
-    if let Some(audio) = plan.copy.audio_codec {
+    if let Some(audio) = &plan.copy.audio_codec {
         codecs.push(',');
         codecs.push_str(audio);
     }

@@ -847,7 +847,7 @@ async fn engine_controls_for_cache_conversions_and_previews() {
 #[ignore = "requires Docker, disposable PostgreSQL, FFmpeg and FFprobe"]
 async fn playback_hls_delivery_and_seeking() {
     let pg = Postgres::start().await;
-    let (url, _) = pg.database("backend").await;
+    let (url, db) = pg.database("backend").await;
     let service = Service::new(url);
     let directory = tempfile::tempdir().unwrap();
     let media = directory.path();
@@ -906,7 +906,24 @@ async fn playback_hls_delivery_and_seeking() {
     assert_eq!(fallback["plan"]["action"], "transcode");
     assert!(rows(&fallback["plan"]["reasons"]).contains(&json!("keyframe_spacing")));
     assert_eq!(rows(&fallback["plan"]["renditions"]).len(), 2);
+    // Another server goes on with the stream, for a player that knows only its
+    // address.
+    let stream = text(&fallback["url"]);
+    let next = service.start("serve").await;
+    let after = Player {
+        owner: Api::public(&service, &next),
+        guest: Api::public(&service, &next),
+        origin: next.url(""),
+    };
+    assert_eq!(after.playlist(stream).await, player.playlist(stream).await);
+    after.decode(stream, "0", "1", false).await;
+    next.stop().await;
     player.stop(&session(&fallback)).await;
+    let plans: i64 = sqlx::query_scalar("SELECT count(*) FROM playback_plans")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(plans, 0);
     if let Some(hdr) = files.get("HDR") {
         let path = format!("{hdr}/plan");
         assert_eq!(

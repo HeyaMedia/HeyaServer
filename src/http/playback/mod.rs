@@ -13,6 +13,9 @@ mod still;
 pub(in crate::http) use still::{StillError, still};
 mod progressive;
 mod render;
+mod saved;
+pub(in crate::http) use saved::recall;
+pub(crate) use saved::recall_all;
 mod tracks;
 pub(in crate::http) use tracks::opensubtitles;
 
@@ -516,6 +519,7 @@ pub(in crate::http) async fn plays_for_app(
     playback: Uuid,
     file: Uuid,
 ) -> Result<bool> {
+    recall(pool, playback).await?;
     if !lives(playback) {
         return Ok(false);
     }
@@ -829,20 +833,22 @@ impl Prepared {
             .bind(plan.subtitle.map(|index| index as i32)).bind(external.map(|selection| selection.file_id))
             .bind(external.map(|selection| selection.revision.as_str()))
             .fetch_optional(&mut *tx).await?.ok_or_else(playback_changed)?;
+        let issued = live::Issued {
+            account: session.user,
+            session: session.id,
+            copy_only,
+            app,
+            song,
+            ahead,
+        };
+        saved::write(&mut tx, playback, &plan, &boundaries, video, &issued).await?;
         tx.commit().await?;
         live::register(
             playback,
             plan.clone(),
             boundaries,
             video.cloned(),
-            live::Issued {
-                account: session.user,
-                session: session.id,
-                copy_only,
-                app,
-                song,
-                ahead,
-            },
+            issued,
             expires,
             slot,
         );
@@ -1052,6 +1058,7 @@ async fn load(pool: &PgPool, id: Uuid, key: &Key) -> Result<Live> {
         "AND p.id=$1 AND p.ticket_hash=$2 AND p.container IS NOT NULL"
     ))
     .bind(id).bind(account::digest(&key.ticket)).fetch_one(pool).await?;
+    recall(pool, id).await?;
     let runtime = live::full_file(id)?;
     if delivery.quiet && !crate::rights::resume_stream(pool, id).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "stream_limit"));
@@ -1360,6 +1367,7 @@ async fn check(
     .bind(&session.digest)
     .fetch_one(&pool)
     .await?;
+    recall(&pool, id).await?;
     check_direct_state(id, subtitle.as_deref())?;
     Ok(StatusCode::NO_CONTENT)
 }

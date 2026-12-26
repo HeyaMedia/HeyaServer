@@ -187,6 +187,7 @@ async fn video(pool: &PgPool, session: &Session, scope: Scope) -> Result<Video> 
     .fetch_one(pool)
     .await?;
     if let Scope::Playback(playback) = scope {
+        super::super::recall(pool, playback).await?;
         live::require(playback)?;
     }
     Ok(video)

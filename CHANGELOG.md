@@ -9,6 +9,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 - Home, the TV page and the list of series find the next episode of each show faster.
 
+### Fixed
+
+- A film, an episode or a song that plays goes on when the server is restarted or updated. Before, the player had to start it anew, and Jellyfin apps stopped.
+
 ## 0.1.8 - 2026-12-26
 
 ### Added

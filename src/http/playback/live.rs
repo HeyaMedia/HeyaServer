@@ -70,6 +70,20 @@ pub(super) fn reserve() -> Result<SemaphorePermit<'static>> {
         .map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy"))
 }
 
+/// The same for a saved playback, unless another request was faster.
+pub(super) fn restore(
+    id: Uuid,
+    plan: Plan,
+    boundaries: Vec<i64>,
+    video: Option<intent::StateData>,
+    issued: Issued,
+    expires: crate::Timestamp,
+    slot: SemaphorePermit<'static>,
+) {
+    let entry = runtime(plan, boundaries, video, issued, expires, slot);
+    PLANS.lock().unwrap().entry(id).or_insert(entry);
+}
+
 pub(super) fn register(
     id: Uuid,
     plan: Plan,
@@ -79,23 +93,32 @@ pub(super) fn register(
     expires: crate::Timestamp,
     slot: SemaphorePermit<'static>,
 ) {
-    PLANS.lock().unwrap().insert(
-        id,
-        Arc::new(Runtime {
-            plan,
-            boundaries,
-            video,
-            issued,
-            expires: Arc::new(Mutex::new(expires)),
-            stats: Arc::new(Mutex::new(Stats {
-                ahead: issued.ahead,
-                ..Stats::default()
-            })),
-            mutation: Arc::new(tokio::sync::Mutex::new(())),
-            revision: Uuid::now_v7(),
-            slot: Arc::new(slot),
-        }),
-    );
+    let entry = runtime(plan, boundaries, video, issued, expires, slot);
+    PLANS.lock().unwrap().insert(id, entry);
+}
+
+fn runtime(
+    plan: Plan,
+    boundaries: Vec<i64>,
+    video: Option<intent::StateData>,
+    issued: Issued,
+    expires: crate::Timestamp,
+    slot: SemaphorePermit<'static>,
+) -> Arc<Runtime> {
+    Arc::new(Runtime {
+        plan,
+        boundaries,
+        video,
+        issued,
+        expires: Arc::new(Mutex::new(expires)),
+        stats: Arc::new(Mutex::new(Stats {
+            ahead: issued.ahead,
+            ..Stats::default()
+        })),
+        mutation: Arc::new(tokio::sync::Mutex::new(())),
+        revision: Uuid::now_v7(),
+        slot: Arc::new(slot),
+    })
 }
 
 /// The clients that play. A client that tells what it plays counts once while

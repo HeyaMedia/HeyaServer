@@ -183,6 +183,7 @@ async fn run(
         // The server that owns the database does these. A second one would send
         // everybody out of the rooms and mix its load into the history.
         if !development {
+            http::recall_playbacks(pool).await;
             let announcement =
                 http::announce_on_network(pool.clone(), socket.local_addr()?, stop.clone());
             tasks.spawn(async move {

@@ -127,7 +127,7 @@ struct UpNext {
     requires_confirmation: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct StateData {
     pub item_id: Uuid,
     file_id: Uuid,
@@ -153,6 +153,16 @@ async fn autoplay(pool: &PgPool, user: Uuid) -> Result<bool> {
 }
 
 impl StateData {
+    /// The profile that a client sends does not carry this.
+    pub(super) fn quality_fallback(&self) -> bool {
+        self.profile.allow_quality_fallback
+    }
+
+    pub(super) fn with_quality_fallback(mut self, allowed: bool) -> Self {
+        self.profile.allow_quality_fallback = allowed;
+        self
+    }
+
     pub(super) fn issued(&self) -> (Option<i64>, Option<i64>, Option<Uuid>) {
         let part = &self.parts[self.part_index];
         (part.start_ms, part.duration_ms, self.transition().1)

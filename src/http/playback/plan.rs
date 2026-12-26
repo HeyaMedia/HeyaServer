@@ -100,12 +100,12 @@ pub(super) struct VideoLimit {
 }
 
 /// Delivery details that players do not see. The server derives them again for each plan.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct CopyHints {
     /// Remove Dolby Vision data and deliver the HDR10 base layer.
     pub(super) dolby_strip: bool,
     /// RFC 6381 name of the delivered audio.
-    pub(super) audio_codec: Option<&'static str>,
+    pub(super) audio_codec: Option<String>,
     /// Average source rate, when FFprobe reports it.
     pub(super) source_kbps: Option<u32>,
     /// Filter for converted video that names the colors the file leaves out.
@@ -1437,16 +1437,19 @@ fn decide_quality(
     let mut plan = Plan {
         copy: CopyHints {
             dolby_strip,
-            audio_codec: audio.map(|a| match (copy_audio, ac) {
-                (true, "mp3") => "mp4a.40.34",
-                (true, "ac3") => "ac-3",
-                (true, "eac3") => "ec-3",
-                (true, _) => match text(&a["profile"]) {
-                    "HE-AAC" => "mp4a.40.5",
-                    "HE-AACv2" => "mp4a.40.29",
-                    _ => "mp4a.40.2",
-                },
-                (false, _) => "mp4a.40.2",
+            audio_codec: audio.map(|a| {
+                let name = match (copy_audio, ac) {
+                    (true, "mp3") => "mp4a.40.34",
+                    (true, "ac3") => "ac-3",
+                    (true, "eac3") => "ec-3",
+                    (true, _) => match text(&a["profile"]) {
+                        "HE-AAC" => "mp4a.40.5",
+                        "HE-AACv2" => "mp4a.40.29",
+                        _ => "mp4a.40.2",
+                    },
+                    (false, _) => "mp4a.40.2",
+                };
+                name.to_owned()
             }),
             source_kbps: kbps,
             missing_colors: video.filter(|_| !hdr).and_then(missing_colors),

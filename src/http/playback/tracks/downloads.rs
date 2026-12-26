@@ -20,7 +20,7 @@ use sqlx::{PgConnection, PgPool};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
-use super::super::{ApiError, Result, Session, hidden, live, protected, render};
+use super::super::{ApiError, Result, Session, hidden, live, protected, render, saved};
 use super::{ExternalSubtitle, Track, external_track_id, label};
 
 /// The most downloads that one media file keeps.
@@ -347,6 +347,7 @@ async fn delete(
     .bind(subtitle)
     .execute(&mut *tx)
     .await?;
+    saved::drop_subtitle(&mut tx, subtitle).await?;
     sqlx::query("DELETE FROM file_streams WHERE id=$1")
         .bind(subtitle)
         .execute(&mut *tx)

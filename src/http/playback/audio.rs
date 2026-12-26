@@ -1053,6 +1053,7 @@ async fn issue(
         && let Some((_, ticket)) = playback.url.split_once("?ticket=")
     {
         playback.url = format!("/v1/playback/{}/audio.m4a?ticket={ticket}", playback.id);
+        saved::copy(pool, playback.id, &folder).await?;
         encoded::attach(playback.id, folder);
         gapless = loudness::Gapless::exact(info.delay_samples, info.padding_samples);
         quality.encoded(info, quality_kbps);

@@ -455,6 +455,7 @@ pub(super) async fn send(
         Some(bearer.rights.limits)
     };
     if let Some(playback) = playback_id.filter(|_| planned) {
+        super::playback::recall(&pool, playback).await?;
         super::playback::check_full_file(playback, subtitle_stamp.as_deref())?;
     }
     if let Some(playback) = playback_id.filter(|_| quiet)
