@@ -5,6 +5,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+## 0.1.3 - 2026-12-26
+
 ### Added
 
 - A client can ask for the main colors of up to 100 pictures in one request.
