@@ -11,6 +11,7 @@ use super::{
     made::{self, Made, MixKind},
     search,
 };
+use crate::http::say::Say;
 
 const RECENT_SAMPLES: i64 = 256;
 const TASTE_SAMPLES: usize = 32;
@@ -52,6 +53,10 @@ pub(super) struct MixOption {
     title: String,
     /// Why the mix is there.
     description: String,
+    /// The title and the description for other languages. Null when there is no
+    /// value inside, and for a mix that was made before they were kept.
+    title_say: Option<Say>,
+    description_say: Option<Say>,
     available: bool,
     /// Songs in a made mix.
     songs: Option<usize>,
@@ -389,6 +394,8 @@ pub(super) async fn options(
         },
         title: title.to_owned(),
         description: description.to_owned(),
+        title_say: None,
+        description_say: None,
         available,
         songs: None,
         expires_at: None,
@@ -463,12 +470,16 @@ pub(super) async fn made_options(
                     role: CoverRole::Cover,
                 })
                 .collect();
+            let (title_say, description_say) =
+                made::said(mix.kind, mix.about.as_deref(), mix.personal);
             Some(MixOption {
                 id: mix.id,
                 mix: Mix::Made,
                 kind: mix.kind,
                 title: mix.title,
                 description: mix.description,
+                title_say,
+                description_say,
                 available: true,
                 songs: Some(songs.len()),
                 expires_at: Some(mix.expires_at),
@@ -611,6 +622,8 @@ pub(super) async fn artist_of(
         kind,
         title: String::new(),
         description: String::new(),
+        title_say: None,
+        description_say: None,
         available: true,
         songs: None,
         expires_at: None,

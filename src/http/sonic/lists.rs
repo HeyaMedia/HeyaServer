@@ -22,6 +22,7 @@ use super::{
     search_slot, snapshot,
 };
 use crate::http::client::{Item, Session, hidden, listed_songs};
+use crate::http::say::Say;
 
 /// The mixes ranked from the account's own signals. Their IDs are fixed.
 const RANKED: [Mix; 4] = [Mix::Daily, Mix::Favorites, Mix::Rediscover, Mix::Discovery];
@@ -34,6 +35,8 @@ pub(super) struct List {
     pub(super) kind: String,
     pub(super) title: String,
     pub(super) description: String,
+    pub(super) about: Option<Vec<String>>,
+    pub(super) personal: Option<bool>,
     pub(super) made_at: DateTime<Utc>,
     pub(super) expires_at: DateTime<Utc>,
     pub(super) renew_at: DateTime<Utc>,
@@ -56,7 +59,7 @@ pub(super) fn ranked_ids() -> Vec<String> {
 macro_rules! read {
     ($filter:literal) => {
         concat!(
-            "SELECT l.mix,l.kind,l.title,l.description,l.made_at,l.expires_at,l.renew_at,
+            "SELECT l.mix,l.kind,l.title,l.description,l.about,l.personal,l.made_at,l.expires_at,l.renew_at,
                     l.revision,l.turn,l.libraries,
                     ARRAY(SELECT s.song_id FROM music_mix_songs s
                           WHERE s.account_id=l.account_id AND s.mix=l.mix
@@ -95,12 +98,14 @@ pub(super) async fn save(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO music_mix_lists
-             (account_id,mix,kind,title,description,made_at,expires_at,renew_at,turn,libraries,place)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             (account_id,mix,kind,title,description,made_at,expires_at,renew_at,turn,libraries,place,
+              about,personal)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT(account_id,mix) DO UPDATE SET kind=excluded.kind,title=excluded.title,
              description=excluded.description,made_at=excluded.made_at,
              expires_at=excluded.expires_at,renew_at=excluded.renew_at,turn=excluded.turn,
              libraries=excluded.libraries,place=excluded.place,
+             about=excluded.about,personal=excluded.personal,
              revision=music_mix_lists.revision+1",
     )
     .bind(user)
@@ -114,6 +119,8 @@ pub(super) async fn save(
     .bind(list.turn)
     .bind(&list.libraries)
     .bind(place)
+    .bind(&list.about)
+    .bind(list.personal)
     .execute(&mut *conn)
     .await?;
     sqlx::query("DELETE FROM music_mix_songs WHERE account_id=$1 AND mix=$2")
@@ -172,6 +179,9 @@ async fn ranked(pool: &PgPool, user: Uuid, mix: Mix) -> Result<Option<List>, Api
         kind,
         title,
         description,
+        // The ranked mixes have fixed titles and descriptions.
+        about: None,
+        personal: None,
         made_at: now,
         expires_at: ends,
         renew_at: ends,
@@ -222,6 +232,10 @@ pub(super) struct MixPage {
     title: String,
     /// Why the mix is there.
     description: String,
+    /// The title and the description for other languages. Null when there is no
+    /// value inside, and for a mix that was made before they were kept.
+    title_say: Option<Say>,
+    description_say: Option<Say>,
     artist: Option<MixArtist>,
     made_at: DateTime<Utc>,
     /// Songs on the page.
@@ -270,6 +284,7 @@ pub(super) async fn page(
         .collect();
     let artist = mixes::artist_of(&mut tx, session.user, kind, seeds).await?;
     tx.commit().await?;
+    let (title_say, description_say) = made::said(kind, list.about.as_deref(), list.personal);
     let listed = listed_songs(&pool, session.user, songs).await?;
     Ok(Json(MixPage {
         mix: ranked_mix(&list.mix).unwrap_or(Mix::Made),
@@ -277,6 +292,8 @@ pub(super) async fn page(
         kind,
         title: list.title,
         description: list.description,
+        title_say,
+        description_say,
         artist,
         made_at: list.made_at,
         total: listed.total,

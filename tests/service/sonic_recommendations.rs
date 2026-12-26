@@ -234,9 +234,9 @@ async fn mix_pages(
     let songs = ["seed", "secret", "nearest"].map(|name| tracks[name].item);
     sqlx::query(
         "INSERT INTO music_mix_lists(account_id,mix,kind,title,description,made_at,expires_at,
-                                     renew_at,libraries)
+                                     renew_at,about,personal,libraries)
          SELECT g.account_id,'genre-test','genre','Test','Made for the test',now(),
-                now()+interval '1 day',now()+interval '1 day',array_agg(g.library_id ORDER BY g.library_id)
+                now()+interval '1 day',now()+interval '1 day','{Trance}',true,array_agg(g.library_id ORDER BY g.library_id)
          FROM library_access g JOIN accounts a ON a.id=g.account_id
          WHERE a.username='viewer' GROUP BY g.account_id",
     )
@@ -256,6 +256,13 @@ async fn mix_pages(
     let made = viewer.get("/v1/music/mixes/genre-test").await;
     assert_eq!(page_songs(&made), [songs[0], songs[2]], "{made}");
     assert_eq!(made["mix"], "made");
+    assert_eq!(
+        (&made["title_say"], &made["description_say"]),
+        (
+            &json!({"code": "genre_mix", "values": {"genre": "Trance"}}),
+            &json!({"code": "genre_you_play", "values": {"genre": "Trance"}})
+        )
+    );
     // The page is what resolving its songs gives, with albums and artists.
     let resolved = viewer
         .request(

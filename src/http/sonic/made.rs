@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{ApiError, VERSION, lists, mixes, search, snapshot};
+use crate::http::say::{Say, SayValue};
 
 /// Songs in a full mix.
 const SIZE: usize = 50;
@@ -68,8 +69,76 @@ pub(super) struct Made {
     pub(super) kind: MixKind,
     pub(super) title: String,
     pub(super) description: String,
+    pub(super) about: Option<Vec<String>>,
+    pub(super) personal: Option<bool>,
     pub(super) expires_at: DateTime<Utc>,
     pub(super) songs: Vec<Uuid>,
+}
+
+/// The title and the description of a mix for other languages, from what is
+/// kept beside them.
+pub(super) fn said(
+    kind: MixKind,
+    about: Option<&[String]>,
+    personal: Option<bool>,
+) -> (Option<Say>, Option<Say>) {
+    let (Some(about), Some(personal)) = (about, personal) else {
+        return (None, None);
+    };
+    let pick = |played, here| if personal { played } else { here };
+    let both = |title, description, name, value: SayValue| {
+        (
+            Some(Say::one(title, name, value.clone())),
+            Some(Say::one(description, name, value)),
+        )
+    };
+    match (kind, about) {
+        (MixKind::Genre, [genre]) => both(
+            "genre_mix",
+            pick("genre_you_play", "genre_in_library"),
+            "genre",
+            genre.as_str().into(),
+        ),
+        (MixKind::Decade, [decade]) => match decade.parse::<i64>() {
+            Ok(decade) => both(
+                "decade_mix",
+                pick("decade_you_play", "decade_in_library"),
+                "decade",
+                decade.into(),
+            ),
+            Err(_) => (None, None),
+        },
+        (MixKind::Artist, [artist]) => both(
+            "artist_and_more",
+            pick("artist_you_play", "artist_in_library"),
+            "artist",
+            artist.as_str().into(),
+        ),
+        // The title of a mood is fixed.
+        (MixKind::Mood, [mood]) => (
+            None,
+            Some(Say::one(
+                pick("mood_you_play", "mood_in_library"),
+                "mood",
+                mood.as_str(),
+            )),
+        ),
+        (MixKind::Sound, [style, artists @ ..]) => (
+            Some(Say::one(
+                pick("your_style", "style_corner"),
+                "style",
+                style.as_str(),
+            )),
+            (!artists.is_empty()).then(|| Say {
+                code: pick("sounds_like_you_play", "sounds_like"),
+                values: ["artist", "second_artist"]
+                    .into_iter()
+                    .zip(artists.iter().map(|name| name.as_str().into()))
+                    .collect(),
+            }),
+        ),
+        _ => (None, None),
+    }
 }
 
 struct Stored {
@@ -177,6 +246,8 @@ async fn stored(pool: &PgPool, user: Uuid, libraries: &[Uuid]) -> sqlx::Result<O
                 id: row.mix,
                 title: row.title,
                 description: row.description,
+                about: row.about,
+                personal: row.personal,
                 expires_at: row.expires_at,
                 songs: row.songs,
             })
@@ -429,6 +500,8 @@ async fn make(
             kind: kind.as_str().unwrap_or_default().to_string(),
             title: mix.title.clone(),
             description: mix.description.clone(),
+            about: mix.about.clone(),
+            personal: mix.personal,
             made_at: now,
             expires_at: mix.expires_at,
             renew_at: until,
@@ -702,6 +775,10 @@ struct Draft {
     kind: MixKind,
     title: String,
     description: String,
+    /// What stands in the title and the description, and whether the account's
+    /// plays are the reason. See `said`.
+    about: Option<Vec<String>>,
+    personal: Option<bool>,
     pool: Vec<usize>,
     /// Songs one artist may hold.
     per_artist: usize,
@@ -715,10 +792,18 @@ impl Draft {
             kind,
             title,
             description,
+            about: None,
+            personal: None,
             pool: Vec::new(),
             per_artist: PER_ARTIST,
             min_artists: MIN_ARTISTS,
         }
+    }
+
+    fn about(mut self, personal: bool, about: Vec<String>) -> Self {
+        self.about = Some(about);
+        self.personal = Some(personal);
+        self
     }
 }
 
@@ -852,7 +937,8 @@ impl Maker<'_> {
                 } else {
                     format!("There is plenty of {spoken} in your library")
                 },
-            );
+            )
+            .about(self.often(affinity), vec![name.clone()]);
             let draft = self.of(draft, groups[&genre].iter().map(|&n| (n, 1.0)));
             // Two names for nearly the same songs make one mix.
             let songs: HashSet<usize> = draft.pool.iter().take(SIZE).copied().collect();
@@ -892,6 +978,10 @@ impl Maker<'_> {
                 } else {
                     format!("Songs that sound {word}")
                 },
+            )
+            .about(
+                self.often(affinity),
+                vec![tag.trim_start_matches("mood_").to_owned()],
             );
             let songs = groups[&mood].iter().map(|&n| {
                 let score = f64::from(self.library.moods[&n][mood]);
@@ -928,7 +1018,8 @@ impl Maker<'_> {
                     } else {
                         format!("Music from the {decade}s in your library")
                     },
-                );
+                )
+                .about(self.often(affinity), vec![decade.to_string()]);
                 self.of(draft, groups[&decade].iter().map(|&n| (n, 1.0)))
             })
             .collect()
@@ -1045,7 +1136,8 @@ impl Maker<'_> {
             } else {
                 format!("Built around {name} from your library")
             },
-        );
+        )
+        .about(played, vec![name.clone()]);
         let seed = self.seed(draft.kind, &draft.id);
         let own: Vec<usize> = (0..self.library.rows.len())
             .filter(|&n| self.library.rows[n].artist == artist)
@@ -1226,12 +1318,12 @@ async fn sounds(
         };
         let mut artists: Vec<_> = artists.into_iter().collect();
         artists.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let like = artists
+        let names: Vec<_> = artists
             .iter()
             .take(2)
             .map(|(artist, _)| maker.name(*artist))
-            .collect::<Vec<_>>()
-            .join(" and ");
+            .collect();
+        let like = names.join(" and ");
         let draft = Draft::new(
             format!("sound-{}", drafts.len() + 1),
             MixKind::Sound,
@@ -1245,6 +1337,12 @@ async fn sounds(
             } else {
                 format!("Songs from your library that sound like {like}")
             },
+        )
+        .about(
+            personal,
+            std::iter::once(style.to_string())
+                .chain(names.iter().map(|name| name.to_string()))
+                .collect(),
         );
         let mut close = HashMap::<usize, f64>::new();
         for row in search::neighbors(conn, user, &center).await? {
@@ -1416,6 +1514,8 @@ async fn build(
                 kind: draft.kind,
                 title: draft.title,
                 description: draft.description,
+                about: draft.about,
+                personal: draft.personal,
                 expires_at: if draft.kind.weekly() {
                     week_end
                 } else {
@@ -1495,4 +1595,44 @@ mod tests {
         assert_eq!(day.to_rfc3339(), "2026-12-23T00:00:00+00:00");
         assert_eq!(week.to_rfc3339(), "2026-12-28T00:00:00+00:00");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_mix_says_what_it_is_about() {
+    let about = |values: &[&str]| -> Vec<String> { values.iter().map(|v| v.to_string()).collect() };
+    let said = |kind, values: &[&str], personal| {
+        let (title, description) = said(kind, Some(&about(values)), Some(personal));
+        serde_json::json!([title, description])
+    };
+    assert_eq!(
+        said(MixKind::Decade, &["1990"], true),
+        serde_json::json!([
+            {"code": "decade_mix", "values": {"decade": 1990}},
+            {"code": "decade_you_play", "values": {"decade": 1990}}
+        ])
+    );
+    assert_eq!(
+        said(MixKind::Mood, &["sad"], false),
+        serde_json::json!([null, {"code": "mood_in_library", "values": {"mood": "sad"}}])
+    );
+    assert_eq!(
+        said(MixKind::Sound, &["Trance", "Armin"], false),
+        serde_json::json!([
+            {"code": "style_corner", "values": {"style": "Trance"}},
+            {"code": "sounds_like", "values": {"artist": "Armin"}}
+        ])
+    );
+    assert_eq!(
+        said(MixKind::Sound, &["Trance", "Armin", "Tiesto"], true)[1],
+        serde_json::json!({
+            "code": "sounds_like_you_play",
+            "values": {"artist": "Armin", "second_artist": "Tiesto"}
+        })
+    );
+    assert_eq!(
+        said(MixKind::Fresh, &[], true),
+        serde_json::json!([null, null])
+    );
+    assert_eq!(super::made::said(MixKind::Genre, None, None), (None, None));
 }
