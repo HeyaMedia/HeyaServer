@@ -224,6 +224,12 @@ pub(super) async fn sign_in(State(pool): State<PgPool>, body: Bytes) -> Answer {
     session::welcome(&pool, token).await
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub(in crate::http) struct Typed {
+    /// The six digits that the device shows.
+    code: String,
+}
+
 /// A device that waits to be allowed.
 #[derive(Serialize, JsonSchema)]
 pub(in crate::http) struct WaitingDevice {
@@ -242,7 +248,7 @@ pub(in crate::http) struct WaitingDevice {
 
 pub(in crate::http) async fn look(
     SignedIn(session): SignedIn,
-    Path(code): Path<String>,
+    Path(Typed { code }): Path<Typed>,
 ) -> Result<Json<WaitingDevice>, ApiError> {
     let mut codes = codes();
     let open = codes.typed(session.user, &code)?;
@@ -259,7 +265,7 @@ pub(in crate::http) async fn look(
 pub(in crate::http) async fn allow(
     SignedIn(session): SignedIn,
     State(pool): State<PgPool>,
-    Path(code): Path<String>,
+    Path(Typed { code }): Path<Typed>,
 ) -> Result<StatusCode, ApiError> {
     codes().typed(session.user, &code)?.allowed = Some(Allowed {
         account: session.user,

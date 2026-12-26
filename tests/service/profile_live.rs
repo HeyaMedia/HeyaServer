@@ -54,6 +54,24 @@ async fn an_open_socket_takes_reports_and_tells_what_changed() {
     let alice = Api::login(&service, &server, &owner).await;
     let reader = Api::login(&service, &server, &reader).await;
 
+    // The first socket starts the listener of the server. That tells the open
+    // sockets to read everything again, at a time that nobody knows.
+    let first = socket(&reader).await;
+    for _ in 0..100 {
+        let listens: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM pg_stat_activity
+             WHERE datname=current_database() AND state='idle' AND query LIKE 'LISTEN%heya_live%')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if listens {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    drop(first);
+
     let mut line = socket(&alice).await;
     let tells = event(&mut line, "resync").await["tells"].take();
     for name in ["look", "tell", "changed"] {
