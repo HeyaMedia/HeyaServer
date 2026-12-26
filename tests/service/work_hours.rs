@@ -22,7 +22,7 @@ async fn work_windows() {
     let api = Api::login(&service, &server, &credentials).await;
 
     let initial = api.get(ROUTE).await;
-    assert_eq!(initial["kinds"].as_array().unwrap().len(), 7);
+    assert_eq!(initial["kinds"].as_array().unwrap().len(), 8);
     let artwork = kind(&initial, "artwork");
     assert_eq!(artwork["window"], Value::Null);
     assert_eq!(artwork["open"], true);

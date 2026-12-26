@@ -399,7 +399,20 @@ async fn pictures_and_sheets_go_along_with_a_moved_video() {
             .await
             .unwrap();
         let worker = service.start("worker").await;
-        eventually("the film is saved", async || looked().await.then_some(())).await;
+        // The limit of the test, with the worker's own words when it runs out.
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(58),
+            eventually("the film is saved", async || looked().await.then_some(())),
+        )
+        .await
+        .is_err()
+        {
+            let jobs: Vec<String> = sqlx::query_scalar("SELECT to_jsonb(j)::text FROM river_job j")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+            panic!("the film was not saved: {jobs:#?}\n{}", worker.log());
+        }
         worker.stop().await;
     };
     save().await;
