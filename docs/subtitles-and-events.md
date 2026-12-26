@@ -111,11 +111,12 @@ Every connection starts with `resync` and reason `connected`. Administrators the
 A client sends these when `tells` in the first `resync` names them. The server ignores a message that it does not know. A message has at most 80 KiB.
 
 `{"type":"look","at":["/v1/admin/work","/v1/admin/jobs?limit=20"]}` names what the client shows now. It replaces the last list. Send an empty list when nothing is visible.
-The server answers each new address at once with a `state` message, and later when the answer differs. The value is the same as with `GET`. `total` is there when `GET` sends the header `X-Total-Count`.
+The server answers each new address at once with a `state` message, and later when the answer differs. The value is the same as with `GET`.
 At most 16 addresses count. A status of 401, 403 or 404 ends that address.
 
 | Address under `/v1/admin` | Read again |
 | --- | --- |
+| `scans` | After a change, at most every 2 seconds. Without a known change every 30 seconds. |
 | `work`, `queues`, `jobs`, `libraries`, `runs` | After a change, at most every 5 seconds. Without a known change every 30 seconds. |
 | `traffic`, `load`, `resources`, `conversions`, `playback`, `logs`, `logs/summary` | Every 5 seconds |
 | `overview`, `hardware`, `video-cache`, `sessions` | After a change, at most every 10 seconds. Without a known change every 30 seconds. |

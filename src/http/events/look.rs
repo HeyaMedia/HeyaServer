@@ -66,6 +66,8 @@ fn pace(address: &str) -> Option<Pace> {
         "traffic" | "load" | "resources" | "conversions" | "playback" | "logs" | "logs/summary" => {
             (5, 5)
         }
+        // The progress of a scan, which somebody watches.
+        "scans" => (2, 30),
         "work" | "queues" | "jobs" | "libraries" | "runs" => (5, 30),
         "overview" | "hardware" | "video-cache" | "sessions" => (10, 30),
         _ if of_library(path) => (10, 60),
@@ -100,8 +102,6 @@ fn reports(address: &str) -> bool {
 pub(super) struct Answer {
     started: Instant,
     status: StatusCode,
-    /// How many entries the whole list has, from the header of a list.
-    total: Option<i64>,
     /// The JSON text, when the answer has one.
     value: Option<String>,
 }
@@ -109,11 +109,7 @@ pub(super) struct Answer {
 impl Answer {
     /// The message with this answer. The value is JSON already.
     fn state(&self, of: &str) -> String {
-        let mut head = json!({"type": "state", "of": of, "status": self.status.as_u16()});
-        if let Some(total) = self.total {
-            head["total"] = total.into();
-        }
-        let head = head.to_string();
+        let head = json!({"type": "state", "of": of, "status": self.status.as_u16()}).to_string();
         match &self.value {
             Some(value) if self.status.is_success() => with_value(&head, value),
             _ => head,
@@ -178,7 +174,6 @@ impl Caller {
         let none = |status| Answer {
             started,
             status,
-            total: None,
             value: None,
         };
         let request = Request::builder()
@@ -199,10 +194,6 @@ impl Caller {
                 .get(header::CONTENT_TYPE)
                 .and_then(|kind| kind.to_str().ok())
                 .is_some_and(|kind| kind.contains("json"));
-            let total = response
-                .headers()
-                .get("x-total-count")
-                .and_then(|total| total.to_str().ok()?.parse().ok());
             let Ok(bytes) = to_bytes(response.into_body(), MAX_ANSWER).await else {
                 return none(StatusCode::INTERNAL_SERVER_ERROR);
             };
@@ -210,7 +201,6 @@ impl Caller {
             Answer {
                 started,
                 status,
-                total,
                 value: value.filter(|text| json && !text.is_empty()),
             }
         };
@@ -429,7 +419,6 @@ mod tests {
         Answer {
             started: Instant::now(),
             status: StatusCode::from_u16(status).unwrap(),
-            total: None,
             value: Some(value.into()),
         }
     }
@@ -437,6 +426,7 @@ mod tests {
     #[test]
     fn only_known_addresses_can_be_looked_at_and_reported_to() {
         assert!(pace("/v1/admin/jobs?limit=20").is_some());
+        assert!(pace("/v1/admin/scans?active=true").is_some());
         let missing = format!("/v1/admin/libraries/{}/missing", Uuid::nil());
         assert!(pace(&missing).is_some() && pace(&format!("{missing}/held?limit=20")).is_some());
         for other in [
@@ -471,10 +461,6 @@ mod tests {
             json!({"type":"state","of":of,"status":200,"value":{"a":1}})
         );
         assert!(looks.take(of, &answer(200, "{\"a\":1}")).is_none());
-        assert!(looks.take(of, &answer(200, "{\"a\":2}")).is_some());
-        let mut longer = answer(200, "{\"a\":2}");
-        longer.total = Some(7);
-        assert!(looks.take(of, &longer).unwrap().contains("\"total\":7"));
         assert!(looks.take(of, &answer(200, "{\"a\":2}")).is_some());
         // The same list again keeps what the client was told.
         looks.replace(vec![of.into()]);
