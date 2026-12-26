@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Before a push: does the web client of `web-client.ref` know the API of this
+# checkout? GitHub answers the same only after it has compiled the server.
+# Uses the program in target/debug, so build first. Usage: [CLIENT_REPOSITORY]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+client=${1:-../frontend}
+program=${HEYA:-}
+if [[ -z "$program" ]]; then
+    for program in target/debug/heya ../target/debug/heya; do
+        [[ -x "$program" ]] && break
+    done
+fi
+[[ -x "$program" ]] || { echo "No program at $program. Build it first." >&2; exit 1; }
+built=$(stat -c %Y "$program" 2>/dev/null || stat -f %m "$program")
+if ((built < $(git log -1 --format=%ct -- src))); then
+    echo "$program is older than the last commit to src. Build it first." >&2
+    exit 1
+fi
+ref=$(grep -vE '^[[:space:]]*(#|$)' web-client.ref | head -n 1)
+if ! git -C "$client" cat-file -e "$ref^{commit}" 2>/dev/null; then
+    echo "$client does not have $ref, the commit in web-client.ref." >&2
+    exit 1
+fi
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+git -C "$client" archive "$ref" | tar -x -C "$copy"
+libraries=$(cd "$(dirname "$program")" && pwd)
+export LD_LIBRARY_PATH="$libraries" DYLD_FALLBACK_LIBRARY_PATH="$libraries"
+if ! make -s -C "$copy" api-check HEYA="$libraries/$(basename "$program")"; then
+    echo "The client at $ref has other types. Commit them there and set web-client.ref." >&2
+    exit 1
+fi
+echo "The client at ${ref:0:12} has the types of this program."

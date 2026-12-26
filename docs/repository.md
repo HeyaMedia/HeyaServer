@@ -88,7 +88,7 @@ A push to `main` runs the checks and all tests. Pull requests run nothing.
 A numeric tag, such as `0.1.0`, builds and publishes the [container images](install.md) and a GitHub release.
 The tag must equal the version in `Cargo.toml`, lie on `main` and have a section in [CHANGELOG.md](../CHANGELOG.md).
 
-1. Set the client revision in `web-client.ref`.
+1. Set the client revision in `web-client.ref`. After a build, `scripts/check-client-types` says in seconds whether that client knows the API of this server.
 2. Move the Unreleased entries in `CHANGELOG.md` under the new version.
 3. Set the version in `Cargo.toml` and update both lockfiles.
 4. Commit and push to `main`.
