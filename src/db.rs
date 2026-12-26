@@ -50,7 +50,9 @@ async fn connect_up_to(most: u32, open: u32, statements: usize) -> Result<PgPool
     let options = url
         .parse::<PgConnectOptions>()
         .context("read HEYA_DATABASE_URL")?
-        .options([("jit", "off")])
+        // A server that was stopped waits for no answer. Without the check a
+        // long query goes on until its end.
+        .options([("jit", "off"), ("client_connection_check_interval", "10s")])
         // The pages use more statements than the 100 a connection keeps by
         // default, and a dropped one is planned anew: a third of a second for
         // Home. A plan takes about 120 KB in PostgreSQL, so only the

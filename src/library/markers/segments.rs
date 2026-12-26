@@ -83,7 +83,9 @@ pub(super) async fn pending(
              SELECT library.id AS library_id, season.id AS season_id,
                     md5(string_agg(file.id::text || file.content_stamp, ',' ORDER BY file.id)) AS files\n",
         eligible_episodes!(),
-        "season.id IN (SELECT id FROM changed)
+        // As an array the seasons are the start of the search. The database
+        // expects few of them and else reads the whole list for each episode.
+        "season.id = ANY(ARRAY(SELECT id FROM changed))
              GROUP BY library.id, season.id
              HAVING count(DISTINCT numbered.episode_number) >= 2
                 AND bool_or(file.markers_detected_stamp IS DISTINCT FROM file.content_stamp)

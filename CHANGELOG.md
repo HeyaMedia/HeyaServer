@@ -21,6 +21,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 - Series no longer have a joined genre beside its parts, such as "Action" and "Action & Adventure". Heya reads the genres of all series again once. This needs Heya Metadata 0.1.28.
 - When the metadata service restarts, the reading of new genres goes on after a minute instead of 15.
 - An ID in a details file of another program keeps its attributes when its value is right.
+- The search for seasons without intro marks takes seconds again. With thousands of new seasons it ran for a quarter of an hour and longer, on two processor cores.
+- A database query ends within ten seconds after the server that asked was stopped.
 
 ## 0.1.9 - 2026-12-26
 

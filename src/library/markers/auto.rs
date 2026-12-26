@@ -66,6 +66,10 @@ async fn fill(pool: &PgPool, client: &Client) -> Result<()> {
         .await?;
         let room = OUTSTANDING - outstanding;
         if room > 0 {
+            // This looks at every episode. The next pass can try again.
+            sqlx::query("SET LOCAL statement_timeout='60s'")
+                .execute(&mut *tx)
+                .await?;
             for (id, season, files) in segments::pending(&mut tx, &libraries, room).await? {
                 let job = Detect {
                     id,
