@@ -432,7 +432,11 @@ impl<'a> Api<'a> {
         status: u16,
     ) -> Response {
         let response = self.send(method, path, body, range).await;
-        assert_eq!(response.status().as_u16(), status, "{path}");
+        let got = response.status().as_u16();
+        if got != status {
+            let answer = response.text().await.unwrap_or_default();
+            panic!("{path}: {got} instead of {status}: {answer}");
+        }
         response
     }
 

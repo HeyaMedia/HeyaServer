@@ -344,7 +344,7 @@ The server sends the original file when:
 - The song is already lossy at or below that bitrate.
 - The profile asks for bit-perfect or exclusive output.
 - The item is an audiobook chapter.
-- The player needs a conversion for another reason.
+- The player needs a stream converted for another reason.
 - The copy is not ready within two seconds.
 
 The copy is the whole song as AAC-LC in M4A, with the `moov` box first and no
@@ -353,6 +353,28 @@ edit list. Mono stays mono; more than two channels become stereo. Rates above
 drop from the start and the end of the decoded file. `url` is
 `/v1/playback/{id}/audio.m4a`, which takes the same ticket checks as the
 original file and serves byte ranges. This route is not in the OpenAPI document.
+
+#### Songs that a browser cannot read
+
+A player gets such a copy instead of a refusal when its profile:
+
+- has `hls` false and no fragmented MP4,
+- names its `containers` and `audio_codecs`, with `mp4` and `aac` among them,
+- does not ask for bit-perfect or exclusive output.
+
+A file that the player reads itself comes first, unless the listener picked another. The copy has 320 kbps, or the next step within `max_kbps` and the account's music limit.
+Chapters get one too: the whole file is converted, and `file_position_ms` holds.
+`POST /v1/play/audio/prepare` follows the same rules.
+
+The reply waits until the copy is complete, so seeking works at once. These refusals can follow:
+
+| Code | Status | What the client does |
+| --- | --- | --- |
+| `busy` | 429 | Ask again. After 60 seconds the server stops waiting, but goes on converting. |
+| `too_long_to_convert` | 422 | Give up. The decoded sound would exceed 2 GiB: about 100 minutes in stereo at 48 kHz. |
+| `copy_failed` | 422 | Give up. The file could not be converted. |
+
+#### How copies are kept
 
 Each play also starts the copy of the song that follows. At most two copies are
 encoded at once, and each takes one of the conversion places. Copies are kept in

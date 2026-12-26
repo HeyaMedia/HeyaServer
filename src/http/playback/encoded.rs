@@ -81,6 +81,25 @@ impl Job {
     fn folder(&self) -> PathBuf {
         folder_of(&self.version())
     }
+
+    fn channels(&self) -> u32 {
+        self.channels.clamp(1, 2)
+    }
+
+    /// AAC-LC tops out at 96 kHz, and nothing above 48 kHz is audible.
+    fn rate(&self) -> u32 {
+        match self.sample_rate {
+            rate if rate <= 48_000 => rate,
+            rate if rate % 11_025 == 0 => 44_100,
+            _ => 48_000,
+        }
+    }
+
+    /// Whether the decoded sound would not fit.
+    pub(super) fn too_long(&self, duration_ms: u64) -> bool {
+        let second = u64::from(self.rate()) * u64::from(self.channels()) * 4;
+        duration_ms.saturating_mul(second) / 1000 >= MAX_PCM
+    }
 }
 
 /// A copy that is made and can be downloaded.
@@ -195,13 +214,8 @@ async fn encode(pool: &PgPool, job: &Job, folder: &FsPath) -> anyhow::Result<Inf
     let scratch = tempfile::tempdir_in(root)?;
     let pcm = scratch.path().join("audio.f32");
     let output = scratch.path().join("audio.m4a");
-    let channels = job.channels.clamp(1, 2);
-    // AAC-LC tops out at 96 kHz, and nothing above 48 kHz is audible.
-    let rate = match job.sample_rate {
-        rate if rate <= 48_000 => rate,
-        rate if rate % 11_025 == 0 => 44_100,
-        _ => 48_000,
-    };
+    let channels = job.channels();
+    let rate = job.rate();
     let input = files::input(pool, &job.file)
         .await
         .map_err(|_| anyhow::anyhow!("the source is not available"))?;

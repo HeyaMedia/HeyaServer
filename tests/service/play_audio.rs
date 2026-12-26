@@ -78,6 +78,109 @@ async fn play(api: &Api<'_>, item: &str, intent: &str, extra: Value, code: u16) 
 async fn start(api: &Api<'_>, item: &str, extra: Value) -> Value {
     play(api, item, "start", extra, 201).await
 }
+/// A browser names what it reads. What it does not gets converted.
+async fn browser(api: &Api<'_>, db: &PgPool, song: &str, book: &str) {
+    let profile = |container: &str, codec: &str, extra: Value| {
+        let mut profile = json!({"preset":"portable","hls":false,"max_channels":2,
+            "containers":["mp4","mp3",container],"audio_codecs":["aac","mp3",codec]});
+        let fields = extra.as_object().unwrap().clone();
+        profile.as_object_mut().unwrap().extend(fields);
+        json!({"profile":profile})
+    };
+    let original = start(api, song, profile("flac", "flac", json!({}))).await;
+    assert_eq!(original["quality"]["original_audio"], true);
+    assert!(!text(&original["playback"]["url"]).contains("/audio.m4a"));
+
+    for (most, bits) in [(None, 320_000), (Some(200), 192_000), (Some(64), 128_000)] {
+        let wish = json!({"max_kbps":most});
+        let copy = start(api, song, profile("wav", "opus", wish)).await;
+        let delivered = &copy["quality"]["delivered"];
+        assert_eq!(copy["quality"]["original_audio"], false);
+        assert_eq!(copy["quality"]["source"]["codec"], "flac");
+        assert_eq!(delivered["codec"], "aac");
+        assert_eq!(delivered["bit_rate"], bits);
+        assert_eq!(delivered["sample_rate"], 48_000);
+        let url = text(&copy["playback"]["url"]);
+        assert!(url.contains("/audio.m4a?ticket="), "{url}");
+        assert_eq!(api.range(url, "bytes=4-7").await, b"ftyp");
+        // The ticket opens the copy only.
+        let ticket = url.split_once("?ticket=").unwrap().1;
+        let file = text(&copy["file_id"]);
+        let content = format!("/v1/files/{file}/content?ticket={ticket}");
+        assert_eq!(api.send_status(Method::GET, &content, None).await, 404);
+        finish(api, &copy["playback"]).await;
+    }
+    // Who wants the original sound, or reads no AAC, is told so.
+    for extra in [
+        json!({"bit_perfect":true}),
+        json!({"exclusive":true}),
+        json!({"audio_codecs":["mp3"]}),
+        json!({"containers":["mp3"]}),
+        json!({"audio_codecs":null}),
+    ] {
+        let refused = play(api, song, "start", profile("wav", "opus", extra), 422).await;
+        assert_eq!(refused["code"], "no_compatible_output");
+    }
+
+    // A song to keep on the disk is converted too.
+    let mut keep = profile("wav", "opus", json!({}));
+    keep["items"] = json!([{"item_id":song}]);
+    let mut kept = Value::Null;
+    for _ in 0..60 {
+        let path = "/v1/play/audio/prepare";
+        let mut answer = api.request(Method::POST, path, Some(&keep), 200).await;
+        kept = answer["items"][0].take();
+        if kept["status"] != "preparing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(kept["status"], "ready", "{kept}");
+    assert_eq!(kept["kbps"], 320);
+    assert_eq!(api.range(text(&kept["url"]), "bytes=4-7").await, b"ftyp");
+
+    // A book in one file whose codec the browser does not read: the chapter
+    // keeps its place in the copy.
+    let change = async |statement: &'static str| {
+        let book = Uuid::parse_str(book).unwrap();
+        let changed = sqlx::query(statement).bind(book).execute(db).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    };
+    change(
+        "UPDATE file_streams SET codec='alac' WHERE kind='audio'
+         AND file_id=(SELECT file_id FROM entity_files WHERE entity_id=$1)",
+    )
+    .await;
+    let chapters = api
+        .get(&format!("/v1/items/{book}/chapters?offset=200"))
+        .await["items"]
+        .take();
+    let member = &chapters[1]["id"];
+    let mut request = profile("wav", "opus", json!({}));
+    request["member"] = member.clone();
+    let chapter = start(api, book, request.clone()).await;
+    assert_eq!(chapter["file_position_ms"], 201_000);
+    assert!(text(&chapter["playback"]["url"]).contains("/audio.m4a?ticket="));
+    finish(api, &chapter["playback"]).await;
+    change(
+        "UPDATE library_files SET duration_ms=40000000
+         WHERE id=(SELECT file_id FROM entity_files WHERE entity_id=$1)",
+    )
+    .await;
+    let refused = play(api, book, "start", request, 422).await;
+    assert_eq!(refused["code"], "too_long_to_convert");
+    change(
+        "UPDATE library_files SET duration_ms=213000
+         WHERE id=(SELECT file_id FROM entity_files WHERE entity_id=$1)",
+    )
+    .await;
+    change(
+        "UPDATE file_streams SET codec='aac' WHERE kind='audio'
+         AND file_id=(SELECT file_id FROM entity_files WHERE entity_id=$1)",
+    )
+    .await;
+}
+
 async fn finish(api: &Api<'_>, playback: &Value) {
     api.request(
         Method::DELETE,
@@ -212,6 +315,7 @@ async fn audio_sequences_and_private_play_counts() {
                 .all(|row| row["play_count"] == 0)
         );
     }
+    browser(&clients.player, &db, tracks[0], &books["Long Story"]).await;
     let ticket = start(&clients.player, &parent, json!({})).await["playback"]["url"].take();
     replace(&clients.player, &[tracks[0], &books["Long Story"]], None).await;
     service.cli(&["user", "revoke", "listener", "music"]).await;

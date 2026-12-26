@@ -137,6 +137,27 @@ async fn streaming_limits_are_enforced() {
         .fetch_one(&db)
         .await
         .unwrap();
+    // A song that a browser cannot read is no way around the limit, even when
+    // the original would be within it.
+    for bits in [900_000, 64_000] {
+        sqlx::query("UPDATE file_streams SET bitrate_bps=$2 WHERE file_id=$1 AND kind='audio'")
+            .bind(file)
+            .bind(bits)
+            .execute(&db)
+            .await
+            .unwrap();
+        let body = json!({"item":track,"intent":"start","profile":{"preset":"portable",
+            "hls":false,"containers":["mp4"],"audio_codecs":["aac"]}});
+        let play = phone
+            .request(Method::POST, "/v1/play/audio", Some(&body), 201)
+            .await;
+        assert_eq!(play["quality"]["delivered"]["bit_rate"], 128_000);
+    }
+    sqlx::query("UPDATE file_streams SET bitrate_bps=900000 WHERE file_id=$1 AND kind='audio'")
+        .bind(file)
+        .execute(&db)
+        .await
+        .unwrap();
     let body = json!({"item":track,"intent":"start","profile":{"preset":"native",
         "max_channels":32,"max_opus_channels":2,"hls":false,"exclusive":false}});
     let play = phone

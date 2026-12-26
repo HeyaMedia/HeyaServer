@@ -295,6 +295,43 @@ impl Profile {
         self.hls == Some(false) && !self.fragmented_mp4
     }
 
+    /// For a player of whole files that names what it reads, and AAC in MP4 is
+    /// among it: this profile as if it also read `probe`. Heya converts such a
+    /// song to the format that the player does read.
+    pub(super) fn with_copy(&self, probe: &Value, extension: &str) -> Option<Self> {
+        let names =
+            |list: &Option<Vec<String>>, value| list.is_some() && supports(list, &[], value);
+        if !self.seekable_files_only()
+            || self.bit_perfect
+            || self.exclusive
+            || !names(&self.containers, "mp4")
+            || !names(&self.audio_codecs, "aac")
+            || self.max_sample_rate.is_some_and(|rate| rate < 48_000)
+        {
+            return None;
+        }
+        let codecs = probe["streams"].as_array()?.iter();
+        Some(Self {
+            containers: Some(vec![container_name(probe, extension).to_owned()]),
+            audio_codecs: Some(
+                codecs
+                    .filter(|stream| stream["codec_type"] == "audio")
+                    .map(|stream| text(&stream["codec_name"]).to_owned())
+                    .collect(),
+            ),
+            max_channels: Some(32),
+            audio_stream: self.audio_stream,
+            ..Self::whole_files()
+        })
+    }
+
+    /// The bitrate of such a copy: the best one, within what the player asked.
+    pub(super) fn copy_kbps(&self) -> u32 {
+        let most = self.max_kbps.unwrap_or(320);
+        let rates = [320, 256, 192];
+        rates.into_iter().find(|kbps| *kbps <= most).unwrap_or(128)
+    }
+
     /// A player that reads whole files in any common format and tells no more.
     pub(super) fn whole_files() -> Self {
         Self {
@@ -672,6 +709,16 @@ impl Plan {
     }
 }
 
+fn container_name<'a>(probe: &'a Value, extension: &str) -> &'a str {
+    let names = text(&probe["format"]["format_name"]);
+    match names.split(',').next().unwrap_or("") {
+        "mov" => "mp4",
+        "matroska" if extension.eq_ignore_ascii_case("webm") => "webm",
+        "matroska" => "mkv",
+        name => name,
+    }
+}
+
 fn supports(list: &Option<Vec<String>>, defaults: &[&str], value: &str) -> bool {
     match list {
         Some(codecs) => codecs.iter().any(|e| e.eq_ignore_ascii_case(value)),
@@ -959,12 +1006,7 @@ fn decide_quality(
     let a = audio.unwrap_or(&Value::Null);
     let sub = subtitle(streams, p, a)?;
     let fmt = &probe["format"];
-    let container = match text(&fmt["format_name"]).split(',').next().unwrap_or("") {
-        "mov" => "mp4",
-        "matroska" if extension.eq_ignore_ascii_case("webm") => "webm",
-        "matroska" => "mkv",
-        c => c,
-    };
+    let container = container_name(probe, extension);
     let duration = text(&fmt["duration"]).parse::<f64>().unwrap_or_default();
     let kbps = rate(&fmt["bit_rate"]);
     let vc = text(&v["codec_name"]);

@@ -351,6 +351,9 @@ struct Candidate {
     pending: bool,
     /// Part of the edition that the album lists first.
     preferred: bool,
+    /// The player cannot read this file and gets a converted copy. The plan is
+    /// for a player like it that can.
+    converted: Option<Profile>,
 }
 
 impl Candidate {
@@ -365,10 +368,11 @@ impl Candidate {
         stream
     }
 
-    fn rank(&self, item: Uuid) -> (bool, bool, u32, u32, u32, bool, bool, bool) {
+    fn rank(&self, item: Uuid) -> (bool, bool, bool, u32, u32, u32, bool, bool, bool) {
         let stream = self.stream();
         let codec = self.plan.audio_codec.as_str();
         (
+            self.converted.is_none(),
             self.plan.copy_audio,
             matches!(codec, "flac" | "alac" | "wavpack" | "ape") || codec.starts_with("pcm_"),
             plan::bit_depth(stream).unwrap_or_default(),
@@ -400,7 +404,15 @@ async fn consider(
     if profile.seekable_files_only() {
         limits.max_music_kbps = None;
     }
-    let plan = match plan::decide(&source.probe, profile, extension, &limits) {
+    let mut converted = None;
+    let mut plan = plan::decide(&source.probe, profile, extension, &limits);
+    if matches!(plan, Err("no_compatible_output"))
+        && let Some(other) = profile.with_copy(&source.probe, extension)
+    {
+        plan = plan::decide(&source.probe, &other, extension, &limits);
+        converted = Some(other);
+    }
+    let plan = match plan {
         Ok(p) if p.audio.is_some() && p.video.is_none() => p,
         Ok(_) => return Ok(Err("not_playable")),
         Err("invalid_profile") => return Err(bad("invalid_profile")),
@@ -413,6 +425,7 @@ async fn consider(
         plan,
         pending,
         preferred: false,
+        converted,
     }))
 }
 
@@ -690,8 +703,12 @@ fn small_enough(probe: &Value, stream: &Value, codec: &str, kbps: u32) -> bool {
             .is_none_or(|bits| bits <= kbps * 1000)
 }
 
-/// The smaller copy a song needs at this bitrate, if it needs one.
+/// The copy a song needs at this bitrate, if it needs one. One that the player
+/// cannot read always does, also a chapter.
 fn smaller_copy(selection: &Selection, candidate: &Candidate, kbps: u32) -> Option<encoded::Job> {
+    if candidate.converted.is_some() {
+        return job(candidate, kbps);
+    }
     if selection.chapter.is_some() {
         return None;
     }
@@ -699,11 +716,17 @@ fn smaller_copy(selection: &Selection, candidate: &Candidate, kbps: u32) -> Opti
 }
 
 fn copy_of(candidate: &Candidate, kbps: u32) -> Option<encoded::Job> {
+    let codec = &candidate.plan.audio_codec;
+    if small_enough(&candidate.source.probe, candidate.stream(), codec, kbps) {
+        return None;
+    }
+    job(candidate, kbps)
+}
+
+fn job(candidate: &Candidate, kbps: u32) -> Option<encoded::Job> {
     let stream = candidate.stream();
     let plan = &candidate.plan;
-    if plan.action != Action::Direct
-        || small_enough(&candidate.source.probe, stream, &plan.audio_codec, kbps)
-    {
+    if plan.action != Action::Direct {
         return None;
     }
     Some(encoded::Job {
@@ -816,13 +839,38 @@ fn a_copy_is_never_above_the_wish_or_the_limit() {
     assert_eq!(rate(Some(320), Some(96), false), None);
 }
 
+/// Whether the player gets a copy or nothing, and the bitrate of the copy. That
+/// is so over the account's music limit, and for a file it cannot read.
+fn rate_for(
+    session: &Session,
+    profile: &Profile,
+    candidate: &Candidate,
+    asked: Option<u32>,
+    original_only: bool,
+) -> Result<(bool, Option<u32>)> {
+    let limits = session.rights.limits;
+    let converted = candidate.converted.is_some();
+    let asked = asked.or_else(|| converted.then(|| profile.copy_kbps()));
+    // A converted copy can be larger than an original within the limit.
+    if limits.allows_original(&candidate.source.probe)
+        && !(converted && limits.max_music_kbps.is_some())
+    {
+        return Ok((converted, asked));
+    }
+    let most = limits
+        .music_copy()
+        .filter(|_| !original_only)
+        .ok_or_else(|| super::refused("quality_not_allowed"))?;
+    Ok((true, Some(asked.map_or(most, |kbps| kbps.min(most)))))
+}
+
 /// Start on the song after this one, so that the change of song does not wait.
 fn prepare_next(
     pool: PgPool,
     session: Session,
     order: AudioOrderRequest,
     profile: Profile,
-    kbps: u32,
+    quality: Option<u32>,
 ) {
     tokio::spawn(async move {
         let Ok(selection) = select(&pool, session.user, &order).await else {
@@ -831,7 +879,10 @@ fn prepare_next(
         let Ok(candidate) = choose(&pool, &session, &selection, &profile).await else {
             return;
         };
-        if let Some(job) = smaller_copy(&selection, &candidate, kbps) {
+        if let Ok((_, Some(kbps))) = rate_for(&session, &profile, &candidate, quality, false)
+            && let Some(job) = smaller_copy(&selection, &candidate, kbps)
+            && !job.too_long(candidate.plan.duration_ms)
+        {
             encoded::start(&pool, job);
         }
     });
@@ -845,41 +896,52 @@ async fn issue(
     candidate: Candidate,
     quality: Option<u32>,
 ) -> Result<(StatusCode, Json<AudioPlay>)> {
-    // Over the account's music limit, the player gets the copy or nothing.
-    let limits = session.rights.limits;
-    let forced =
-        req.profile.seekable_files_only() && !limits.allows_original(&candidate.source.probe);
-    let quality = if forced {
-        let most = limits
-            .music_copy()
-            .filter(|_| !req.profile.bit_perfect && !req.profile.exclusive)
-            .ok_or_else(|| super::refused("quality_not_allowed"))?;
-        Some(quality.map_or(most, |asked| asked.min(most)))
+    let converted = candidate.converted.is_some();
+    let wished = quality;
+    let (forced, quality) = if req.profile.seekable_files_only() {
+        let original_only = req.profile.bit_perfect || req.profile.exclusive;
+        rate_for(session, &req.profile, &candidate, quality, original_only)?
     } else {
-        quality
+        (false, quality)
     };
     let quality_kbps = quality.unwrap_or_default();
-    let mut copy = quality
-        .and_then(|kbps| smaller_copy(&selection, &candidate, kbps))
-        .and_then(|job| encoded::start(pool, job));
+    let job = quality.and_then(|kbps| smaller_copy(&selection, &candidate, kbps));
+    if converted
+        && job
+            .as_ref()
+            .is_some_and(|job| job.too_long(candidate.plan.duration_ms))
+    {
+        return Err(bad("too_long_to_convert"));
+    }
+    let busy = || ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy");
+    let mut copy = job.and_then(|job| encoded::start(pool, job));
     let mut made = None;
     if forced {
-        let task = copy
-            .take()
-            .ok_or_else(|| super::refused("quality_not_allowed"))?;
+        let task = copy.take().ok_or_else(|| {
+            if converted {
+                busy()
+            } else {
+                super::refused("quality_not_allowed")
+            }
+        })?;
         made = match tokio::time::timeout(std::time::Duration::from_secs(60), task).await {
             Ok(Ok(Some(ready))) => Some(ready),
-            _ => return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy")),
+            // Asking again would fail again.
+            Ok(_) if converted => return Err(bad("copy_failed")),
+            // The work goes on, so the copy is there when the player asks again.
+            _ => return Err(busy()),
         };
     }
     let next = order_after(&selection, &req);
-    if let (Some(kbps), Some(next)) = (quality, next) {
+    if quality.is_some()
+        && let Some(next) = next
+    {
         prepare_next(
             pool.clone(),
             session.clone(),
             next,
             req.profile.clone(),
-            kbps,
+            wished,
         );
     }
     let song = selection.id;
@@ -932,7 +994,8 @@ async fn issue(
     if req.profile.seekable_files_only() {
         source.limits.max_music_kbps = None;
     }
-    let mut prepared = prepare(pool, file_id, source, &req.profile).await?;
+    let profile = candidate.converted.as_ref().unwrap_or(&req.profile);
+    let mut prepared = prepare(pool, file_id, source, profile).await?;
     // Known before the ticket exists: it opens the copy only.
     prepared.copy_only = forced;
     let audible = if chapter.is_none() && one_mix {

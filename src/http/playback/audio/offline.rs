@@ -234,22 +234,15 @@ async fn download(
         ..PreparedSong::default()
     };
     // Over the account's music limit, only a smaller copy may be kept.
-    let limits = session.rights.limits;
-    let forced = !limits.allows_original(&candidate.source.probe);
-    let quality = if forced {
-        let most = limits
-            .music_copy()
-            .filter(|_| !profile.bit_perfect)
-            .ok_or_else(|| super::super::refused("quality_not_allowed"))?;
-        Some(quality.map_or(most, |asked| asked.min(most)))
-    } else {
-        quality
-    };
+    let (forced, quality) = rate_for(session, profile, &candidate, quality, profile.bit_perfect)?;
     let job = quality.and_then(|kbps| smaller_copy(&selection, &candidate, kbps));
     if forced && job.is_none() {
         return Err(super::super::refused("quality_not_allowed"));
     }
     if let Some(job) = job {
+        if candidate.converted.is_some() && job.too_long(duration_ms) {
+            return Err(bad("too_long_to_convert"));
+        }
         let (stream, kbps) = (job.stream, job.kbps);
         download.kbps = Some(kbps);
         let Some(copy) = encoded::ready_or_start(pool, job).await? else {
