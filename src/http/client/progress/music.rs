@@ -101,6 +101,9 @@ pub(super) async fn save(
         crate::db::unsynced(&mut tx).await?;
     }
     tx.commit().await?;
+    if let Some(playback) = input.playback_id {
+        crate::http::playback::started(playback);
+    }
     if started {
         crate::scrobble::lastfm::now_playing(pool.clone(), session.user, item);
     }

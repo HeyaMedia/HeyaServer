@@ -616,6 +616,9 @@ enum PlayScope<'a> {
         start: Option<i64>,
         duration: Option<i64>,
         next: Option<Uuid>,
+        /// The song asked for. None for a chapter.
+        song: Option<Uuid>,
+        ahead: bool,
     },
 }
 
@@ -699,6 +702,12 @@ impl Prepared {
             copy_only,
             app,
         } = self;
+        let (song, ahead) = match scope {
+            PlayScope::Audio {
+                item, song, ahead, ..
+            } => (song.map(|song| [song, item]), ahead && song.is_some()),
+            _ => (None, false),
+        };
         let (video, item, stage, (part_start, part_duration, next)) = match scope {
             PlayScope::File => (None, None, None, (None, None, None)),
             PlayScope::App(item) => (None, Some(item), None, (None, None, None)),
@@ -714,6 +723,7 @@ impl Prepared {
                 start,
                 duration,
                 next,
+                ..
             } => (None, Some(item), None, (start, duration, next)),
         };
         let slot = live::reserve()?;
@@ -825,7 +835,14 @@ impl Prepared {
             plan.clone(),
             boundaries,
             video.cloned(),
-            (copy_only, app),
+            live::Issued {
+                account: session.user,
+                session: session.id,
+                copy_only,
+                app,
+                song,
+                ahead,
+            },
             expires,
             slot,
         );
@@ -931,10 +948,12 @@ pub(super) fn check_full_file(id: Uuid, subtitle_stamp: Option<&str>) -> Result<
     live::full_file(id)?.check_subtitle_stamp(subtitle_stamp)
 }
 
-/// Streams that clients are reading now.
+/// How many streams play now.
 pub(super) fn active() -> u32 {
     live::active()
 }
+
+pub(super) use live::{opened, started};
 
 /// A subtitle file of a video, for the apps of a compatible API.
 pub(super) async fn subtitle_file(
@@ -1424,7 +1443,7 @@ struct Playback {
     parent_title: Option<String>,
     /// The entity with the poster or cover: the series, the album or the title.
     art_id: Option<Uuid>,
-    /// Where the account last reported to be in the title.
+    /// Where the player is in the title, or where the account last reported to be.
     position_ms: Option<i64>,
     client_name: Option<String>,
     username: String,
@@ -1502,10 +1521,24 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<P
         .filter_map(|row| {
             let runtime = live::get(row.id)?;
             let stats = runtime.stats();
+            // The client loaded this song ahead and still plays another one.
+            if stats.ahead {
+                return None;
+            }
             let mut plan = runtime.plan.clone();
             if stats.pipeline_failover {
                 plan.reasons.push("pipeline_failover".into());
             }
+            let shown = |title: Uuid| {
+                row.entity_id == Some(title)
+                    || runtime
+                        .issued
+                        .song
+                        .is_some_and(|song| song.contains(&title))
+            };
+            let place = players::place(row.account_id, row.account_session_id)
+                .filter(|(title, _)| shown(*title))
+                .map(|(_, ms)| ms as i64);
             Some(Playback {
                 id: row.id,
                 file_id: row.file_id,
@@ -1514,7 +1547,7 @@ async fn list(session: Session, State(pool): State<PgPool>) -> Result<Json<Vec<P
                 entity_kind: row.entity_kind,
                 parent_title: row.parent_title,
                 art_id: row.art_id,
-                position_ms: row.position_ms,
+                position_ms: place.or(row.position_ms),
                 client_name: row.client_name,
                 username: row.username,
                 created_at: row.created_at,

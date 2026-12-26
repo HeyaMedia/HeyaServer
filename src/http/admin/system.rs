@@ -120,6 +120,7 @@ struct LoadSample {
     media_bytes_per_second: u64,
     /// HTTP requests answered since the previous sample.
     requests: u64,
+    /// Streams that play. Paused ones and songs loaded ahead do not count.
     streams: u32,
     video_jobs: i32,
 }

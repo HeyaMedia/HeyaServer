@@ -162,6 +162,17 @@ pub(super) fn open_item(account: Uuid, session: Uuid) -> Option<Uuid> {
     connected(account, session)?.item
 }
 
+/// That title and where its player is now, in milliseconds.
+pub(super) fn place(account: Uuid, session: Uuid) -> Option<(Uuid, u64)> {
+    let accounts = accounts();
+    let player = accounts
+        .get(&account)?
+        .get(&session)
+        .filter(|player| player.at.elapsed() < STALE)?;
+    let now = player.now();
+    Some((now.item?, now.position_ms))
+}
+
 /// Whether that title is paused. None when the player has nothing open.
 pub(super) fn paused(account: Uuid, session: Uuid) -> Option<bool> {
     let playing = connected(account, session)?;
@@ -321,6 +332,7 @@ async fn report(
             .fetch_one(&pool)
             .await?
     };
+    let opened = playing.item;
     let mut accounts = accounts();
     let players = &mut accounts.entry(session.user).or_default();
     let quiet = players.get(&session.id).is_some_and(|before| {
@@ -353,6 +365,9 @@ async fn report(
         },
     );
     drop(accounts);
+    if let Some(title) = opened {
+        super::playback::opened(session.id, title);
+    }
     for player in others {
         let _ = HUB.send.send(Signal::Command {
             player,

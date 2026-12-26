@@ -1037,6 +1037,8 @@ async fn issue(
         start: chapter.as_ref().map(|chapter| chapter.start_ms),
         duration: chapter.as_ref().and_then(|chapter| chapter.duration_ms),
         next: order.neighbors(req.order.repeat).1,
+        song: chapter.is_none().then_some(song),
+        ahead: req.preload,
     };
     let mut playback = prepared.issue(pool, session, scope, None).await?;
     // Past the wait, this song plays from the original and the copy is kept for later.

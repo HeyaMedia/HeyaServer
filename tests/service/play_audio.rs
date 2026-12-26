@@ -386,7 +386,7 @@ async fn music(
     assert_eq!(quality["delivered"], quality["source"]);
     assert_eq!(quality["original_audio"], true);
     assert_eq!(quality["source"]["sample_rate"], 96_000);
-    let preload = start(api, parent, json!({"member":two})).await;
+    let preload = start(api, parent, json!({"member":two,"preload":true})).await;
     assert_eq!(preload["index"], 1);
     assert_eq!(preload["previous_id"], one);
     assert_eq!(preload["next_id"], three);
@@ -400,7 +400,25 @@ async fn music(
             b"fLaC"
         );
     }
+    // A song that was loaded ahead plays once the player says so.
+    sqlx::query("UPDATE accounts SET may_see_activity=true WHERE username='listener'")
+        .execute(db)
+        .await
+        .unwrap();
+    let playing = async || {
+        let list = api.get("/v1/admin/playback").await;
+        let entries = list.as_array().unwrap().iter();
+        entries
+            .map(|p| (p["entity_id"].clone(), p["position_ms"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(playing().await, [(json!(one), Value::Null)]);
     finish(api, &first["playback"]).await;
+    assert!(playing().await.is_empty());
+    let player = json!({"item":two,"position_ms":61_000,"paused":true,"volume":1.0});
+    api.request(Method::PUT, "/v1/players/current", Some(&player), 204)
+        .await;
+    assert_eq!(playing().await, [(json!(two), json!(61_000))]);
     other
         .request(Method::GET, text(&first["playback"]["url"]), None, 404)
         .await;
