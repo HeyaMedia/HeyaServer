@@ -19,6 +19,7 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use super::{Entry, Error, Handle, Identity, Kind, Opened, Remote, Stat, local};
+use crate::http::say::Say;
 
 /// How long a proof or its failure stands for a reading outside a scan.
 const AGAIN: Duration = Duration::from_secs(300);
@@ -177,6 +178,7 @@ impl Saved {
             modified_ns: self.modified_ns,
             changed_ns: None,
             created_ns: (self.created_ns != 0).then_some(self.created_ns),
+            arrived_ns: None,
             file_id: Some(self.file_id),
             device: None,
         }
@@ -250,11 +252,60 @@ async fn on_disk<T: Send + 'static>(
     }
 }
 
+/// Why a local folder is not used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Refused {
+    Folder,
+    File,
+    Silent,
+    /// Too few of the saved files are the same.
+    Differs {
+        saved: usize,
+        same: usize,
+        different: usize,
+    },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Folder => f.write_str("The folder cannot be read."),
+            Self::File => f.write_str("A file cannot be read."),
+            Self::Silent => f.write_str("The folder does not answer."),
+            Self::Differs {
+                saved,
+                same,
+                different,
+            } => write!(
+                f,
+                "Of {saved} saved files {same} are there unchanged and {different} are different."
+            ),
+        }
+    }
+}
+
+impl Refused {
+    pub(crate) fn say(self) -> Say {
+        match self {
+            Self::Folder => Say::plain("folder_unreadable"),
+            Self::File => Say::plain("file_unreadable"),
+            Self::Silent => Say::plain("folder_silent"),
+            Self::Differs {
+                saved,
+                same,
+                different,
+            } => Say::one("files_differ", "saved", saved as i64)
+                .with("same", same as i64)
+                .with("different", different as i64),
+        }
+    }
+}
+
 /// Whether the local folder is the one that was scanned: the number of saved
 /// files found unchanged, or why it is not used. Another folder with the same
 /// names has none. Programs that write tags replace files, and each single
 /// file is compared again when it is read, so some may differ.
-pub(super) fn prove(folder: &Path, saved: &[Witness]) -> Result<Found, String> {
+pub(super) fn prove(folder: &Path, saved: &[Witness]) -> Result<Found, Refused> {
     let (mut same, mut different) = (0, 0);
     // How often the disk gives all numbers of the share, by its word.
     let (mut words, mut unlike) = (HashMap::<u64, usize>::new(), 0);
@@ -262,16 +313,21 @@ pub(super) fn prove(folder: &Path, saved: &[Witness]) -> Result<Found, String> {
         let meta = match fs::symlink_metadata(folder.join(&row.path)) {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return Err("The folder cannot be read.".into()),
+            Err(_) => return Err(Refused::Folder),
         };
-        let disk = local::stat(&meta).map_err(|_| "A file cannot be read.".to_owned())?;
+        let disk = local::stat(&meta).map_err(|_| Refused::File)?;
         let Some(file) = Saved::read(row) else {
             continue;
         };
         if file.unchanged(&disk) {
             same += 1;
             let word = file.file_id >> 32;
-            if as_share(&meta, word) == Some(file.stat()) {
+            // The disk knows the arrival, and a saved row does not hold it.
+            let shown = as_share(&meta, word).map(|stat| Stat {
+                arrived_ns: None,
+                ..stat
+            });
+            if shown == Some(file.stat()) {
                 *words.entry(word).or_default() += 1;
             } else {
                 unlike += 1;
@@ -284,10 +340,11 @@ pub(super) fn prove(folder: &Path, saved: &[Witness]) -> Result<Found, String> {
         }
     }
     if same < ENOUGH || same <= different {
-        return Err(format!(
-            "Of {} saved files {same} are there unchanged and {different} are different.",
-            saved.len()
-        ));
+        return Err(Refused::Differs {
+            saved: saved.len(),
+            same,
+            different,
+        });
     }
     let word = match words.into_iter().collect::<Vec<_>>()[..] {
         [(word, alike)] if alike >= ENOUGH && alike > unlike => Some(word),
@@ -314,7 +371,7 @@ pub(crate) struct Found {
 pub(crate) struct Proof {
     pub(crate) checked: crate::Timestamp,
     /// What was found, or why the share is read.
-    pub(crate) result: Result<Found, String>,
+    pub(crate) result: Result<Found, Refused>,
     at: Instant,
     folder: PathBuf,
 }
@@ -341,14 +398,14 @@ pub(super) async fn check(
     folder: &Path,
     saved: Arc<Vec<Witness>>,
     limit: Duration,
-) -> Result<Found, String> {
+) -> Result<Found, Refused> {
     let at = folder.to_owned();
     let result = on_disk(folder, limit, move || prove(&at, &saved))
         .await
-        .unwrap_or_else(|| Err("The folder does not answer.".into()));
+        .unwrap_or(Err(Refused::Silent));
     let proof = Proof {
         checked: chrono::Utc::now(),
-        result: result.clone(),
+        result,
         at: Instant::now(),
         folder: folder.to_owned(),
     };
@@ -563,7 +620,10 @@ impl Mirror {
     /// identity.
     fn told(&self, row: Option<&Witness>, disk: &Stat, translated: Option<Stat>) -> Option<Stat> {
         if let Some(stat) = row.and_then(|row| known(self.share.as_ref(), row, disk)) {
-            return Some(stat);
+            return Some(Stat {
+                arrived_ns: disk.arrived_ns,
+                ..stat
+            });
         }
         let mut stat = translated?;
         if let Some(saved) = row

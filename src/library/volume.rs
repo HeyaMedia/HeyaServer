@@ -208,7 +208,10 @@ pub(crate) struct Stat {
     pub(crate) size: u64,
     pub(crate) modified_ns: i64,
     pub(crate) changed_ns: Option<i64>,
+    /// Part of the identity of a file. A share may give any old time here.
     pub(crate) created_ns: Option<i64>,
+    /// When the file came to the storage, where that is known.
+    pub(crate) arrived_ns: Option<i64>,
     pub(crate) file_id: Option<u64>,
     pub(crate) device: Option<u64>,
 }
@@ -360,7 +363,9 @@ pub(crate) async fn near(
             mirror::check(root.id, folder, saved, mirror::limit(false)).await
         }
     };
-    Ok(result.map(|_| folder.to_owned()))
+    Ok(result
+        .map(|_| folder.to_owned())
+        .map_err(|reason| reason.to_string()))
 }
 
 /// Where on this computer the files of a library may be written. The local side
@@ -381,7 +386,7 @@ pub(crate) async fn writable(
             let saved = Arc::new(witnesses(&mut conn, root.id).await?);
             if let Err(reason) = mirror::check(root.id, &folder, saved, mirror::limit(false)).await
             {
-                return Ok(Err(reason));
+                return Ok(Err(reason.to_string()));
             }
             folder
         }

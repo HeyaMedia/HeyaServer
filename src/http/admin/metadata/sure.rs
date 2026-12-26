@@ -237,6 +237,7 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
             year_there: details.year,
             sure: true,
             why: Vec::new(),
+            why_say: Vec::new(),
             details_pending: false,
         }];
     }

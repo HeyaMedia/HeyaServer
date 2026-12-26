@@ -650,7 +650,8 @@ async fn local_side(pool: &PgPool, path: &mut paths::Registered) {
         in_use: proof.result.is_ok(),
         checked_at: proof.checked,
         files: proof.result.as_ref().ok().map(|found| found.same),
-        reason: proof.result.err(),
+        reason: proof.result.err().map(|reason| reason.to_string()),
+        reason_say: proof.result.err().map(|reason| reason.say()),
     });
 }
 
@@ -1277,6 +1278,9 @@ pub(super) struct Attempt {
     missing_count: i64,
     failed_count: i64,
     summary: Option<String>,
+    /// The numbers in `summary`. Null when it is a code or missing.
+    #[sqlx(rename = "summary", try_from = "Option<String>")]
+    summary_counts: crate::library::SummaryCounts,
     /// The scan has not finished and no live process holds it: it goes on by
     /// itself.
     waiting: bool,

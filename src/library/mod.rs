@@ -13,11 +13,13 @@ mod parse;
 pub(crate) mod probe;
 pub(crate) mod progress;
 mod scan;
+mod scan_summary;
 mod standstill;
 pub(crate) use scan::{
     Confirmation, Held, Refused, Unread, confirm as confirm_held, held as held_files,
     sweep_reports, unread as unread_paths,
 };
+pub(crate) use scan_summary::SummaryCounts;
 pub(crate) mod short_songs;
 pub(crate) mod trickplay;
 pub(crate) use catalog::{

@@ -676,8 +676,72 @@ struct Job {
     about: Option<String>,
     /// What the last failed attempt of a media job reported.
     reason: Option<String>,
+    /// The code of `reason` where it is one of the server's own. Null for what
+    /// a media tool wrote.
+    #[sqlx(rename = "reason", try_from = "Option<String>")]
+    #[schemars(with = "Option<String>", extend("enum" = ["file_changed","timed_out","no_video","not_playable","audio_unreadable","audio_too_short",null]))]
+    reason_code: OwnReason,
     #[schemars(extend("enum" = ["root_offline","empty_library","changed_during_scan","inspection_failed","database_error","io_error","scan_failed","source_unavailable","decode_failed","silent_audio","model_setup_failed","analysis_failed","job_failed",null]))]
     error_code: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(transparent)]
+struct OwnReason(Option<&'static str>);
+
+impl From<Option<String>> for OwnReason {
+    /// A reason is the job, " failed: " and the chain of causes, the deepest
+    /// last.
+    fn from(reason: Option<String>) -> Self {
+        let Some(reason) = reason else {
+            return Self(None);
+        };
+        let tool = reason.contains("media tool ") && !reason.contains("media tool timed out");
+        Self(if tool {
+            None
+        } else if reason.contains("timed out") {
+            Some("timed_out")
+        } else if reason.contains("audio decode failed") {
+            Some("audio_unreadable")
+        } else {
+            [
+                ("file changed", "file_changed"),
+                ("source changed", "file_changed"),
+                ("no video", "no_video"),
+                ("not_playable", "not_playable"),
+                ("need at least half a second of audio", "audio_too_short"),
+            ]
+            .into_iter()
+            .find(|(text, _)| reason.ends_with(text))
+            .map(|(_, code)| code)
+        })
+    }
+}
+
+#[test]
+fn own_reasons_of_jobs_have_codes() {
+    let code = |text: &str| OwnReason::from(Some(text.to_owned())).0;
+    for (text, wanted) in [
+        ("track_loudness failed: file changed", Some("file_changed")),
+        (
+            "track_fingerprint failed: audio decode failed",
+            Some("audio_unreadable"),
+        ),
+        (
+            "video_keyframes failed: the file cannot be prepared: no video",
+            Some("no_video"),
+        ),
+        (
+            "video_trickplay failed: media tool timed out after 60 s: deadline has elapsed",
+            Some("timed_out"),
+        ),
+        (
+            "video_trickplay failed: media tool exit status: 1: connection timed out",
+            None,
+        ),
+    ] {
+        assert_eq!(code(text), wanted, "{text}");
+    }
 }
 
 async fn jobs(

@@ -7,6 +7,8 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ### Added
 
+- The match review, season numbering, local folders of shares, scans, failed jobs and the watch orders of collections give the parts of their English sentences as codes and values, for clients in other languages.
+- The match review finds the files of its rows without reading the links of all files, about 0.2 seconds less.
 - An administrator can add the addresses of the server, under `/v1/admin/network/addresses`. Clients get the list after they sign in, and the server proves at each address that it is the same one.
 - A search for music by its sound says the parts of its reason one by one in `reason_say`, for clients in other languages.
 - The credit of lyrics, the name of a listening party and the playback summary say the name or number inside them on its own, for clients in other languages.

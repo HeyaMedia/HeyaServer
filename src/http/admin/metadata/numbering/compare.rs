@@ -17,6 +17,8 @@ use heya_metadata_client::{
     api::{Link, LinkQuery},
 };
 use regex::Regex;
+use schemars::JsonSchema;
+use serde::Serialize;
 use sqlx::PgPool;
 use tokio::time::Instant;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -184,7 +186,58 @@ fn episodes(season: i32, home: i32, numbers: &[i32]) -> String {
     }
 }
 
+/// What a disagreement says, for a client that writes the sentence itself.
+#[derive(Serialize, JsonSchema)]
+pub(super) struct Disagreement {
+    /// `both`, `video_title` or `id`.
+    evidence: &'static str,
+    season: i32,
+    /// The numbers of the episodes that the file is on.
+    episodes: Vec<i32>,
+    /// The title inside the video, when it decided.
+    video_title: Option<String>,
+    /// The episodes that the evidence names. Empty when it does not point to
+    /// one place.
+    named: Vec<NamedEpisode>,
+    /// What the ID says next to a title in the video: `current` for the episode
+    /// that the file is on, `unconfirmed`, or `unread`. Null when the ID itself
+    /// is the evidence.
+    id_says: Option<&'static str>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct NamedEpisode {
+    season: i32,
+    number: i32,
+    title: String,
+}
+
 impl Mismatch {
+    pub(super) fn say(&self) -> Disagreement {
+        Disagreement {
+            evidence: self.evidence.name(),
+            season: self.season,
+            episodes: self.numbers.clone(),
+            video_title: self.says.clone(),
+            named: self
+                .proposed
+                .iter()
+                .map(|target| NamedEpisode {
+                    season: target.season,
+                    number: target.number,
+                    title: target.title.clone(),
+                })
+                .collect(),
+            id_says: (self.evidence == Evidence::VideoTitle || self.proposed.is_empty()).then_some(
+                match self.id {
+                    IdSays::Nothing | IdSays::Other => "unconfirmed",
+                    IdSays::Current => "current",
+                    IdSays::Unread => "unread",
+                },
+            ),
+        }
+    }
+
     pub(super) fn sentence(&self) -> String {
         let current = episodes(self.season, self.season, &self.numbers);
         let named = self.proposed.first().map(|first| {
@@ -221,6 +274,52 @@ impl Mismatch {
             ),
         }
     }
+}
+
+#[test]
+fn a_disagreement_gives_the_parts_of_its_sentence() {
+    let target = |number| Target {
+        id: None,
+        record: None,
+        season: 2,
+        number,
+        title: format!("Part {number}"),
+    };
+    let mut file = Mismatch {
+        file_id: Uuid::nil(),
+        season: 1,
+        numbers: vec![4],
+        evidence: Evidence::Both,
+        says: Some("Part 5".into()),
+        proposed: vec![target(5), target(6)],
+        id: IdSays::Other,
+        series: Uuid::nil(),
+        tvdb: None,
+    };
+    let said = |file: &Mismatch| (file.sentence(), serde_json::json!(file.say()));
+    let (text, say) = said(&file);
+    assert_eq!(
+        text,
+        "The title in the video and the ID both say that episode 4 is season 2, episodes 5 and 6, \
+         \"Part 5\" and \"Part 6\"."
+    );
+    assert_eq!(
+        say,
+        serde_json::json!({"evidence":"both","season":1,"episodes":[4],"video_title":"Part 5",
+            "named":[{"season":2,"number":5,"title":"Part 5"},{"season":2,"number":6,"title":"Part 6"}],
+            "id_says":null})
+    );
+    file.evidence = Evidence::VideoTitle;
+    file.id = IdSays::Current;
+    let (text, say) = said(&file);
+    assert!(text.ends_with(" The ID says episode 4."), "{text}");
+    assert_eq!(say["id_says"], "current");
+    file.proposed.clear();
+    file.id = IdSays::Nothing;
+    let (text, say) = said(&file);
+    assert!(text.ends_with(" The ID does not confirm it."), "{text}");
+    assert_eq!(say["named"], serde_json::json!([]));
+    assert_eq!(say["id_says"], "unconfirmed");
 }
 
 /// The disagreements by season.

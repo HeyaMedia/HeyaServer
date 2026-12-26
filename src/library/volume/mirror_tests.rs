@@ -206,6 +206,7 @@ fn a_file_is_the_saved_one_by_inode_size_and_time() {
         changed_ns: Some(1),
         // Another creation time than the server keeps.
         created_ns: Some(123),
+        arrived_ns: Some(123),
         // The inode alone, without the word that the server puts above it.
         file_id: Some(7),
         device: Some(3),
@@ -233,7 +234,7 @@ fn only_the_scanned_folder_is_proven() {
     assert!(prove(folder().path(), &rows).is_err());
 
     let empty = tempfile::tempdir().unwrap();
-    let reason = prove(empty.path(), &rows).unwrap_err();
+    let reason = prove(empty.path(), &rows).unwrap_err().to_string();
     assert!(
         reason.starts_with("Of 4 saved files 0 are there"),
         "{reason}"
@@ -248,7 +249,7 @@ fn only_the_scanned_folder_is_proven() {
     // A file that was written again in place says nothing either way.
     std::thread::sleep(Duration::from_millis(5));
     fs::write(right.path().join("a/one.mkv"), "a new tag here").unwrap();
-    let reason = prove(right.path(), &rows).unwrap_err();
+    let reason = prove(right.path(), &rows).unwrap_err().to_string();
     assert!(reason.contains("2 are there unchanged"), "{reason}");
 
     // As many different files as unchanged ones refuse the folder.

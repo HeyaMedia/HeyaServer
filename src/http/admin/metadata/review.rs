@@ -12,6 +12,7 @@ use super::{
     cache::{self, Details, Key},
     *,
 };
+use crate::http::say::Say;
 use crate::library::{
     Kind,
     assigned::{Parsed, reason_text},
@@ -82,8 +83,20 @@ pub(super) struct Candidate {
     pub sure: bool,
     /// Why it is or is not a sure match, one fact per entry.
     pub why: Vec<String>,
+    /// The entries of `why`, for other languages.
+    pub why_say: Vec<Fact>,
     /// The record is still being read. Ask again for the rest.
     pub details_pending: bool,
+}
+
+/// One fact about a candidate, and whether it speaks for the match. Null when it
+/// says nothing either way.
+#[derive(Clone, Serialize, JsonSchema)]
+#[schemars(rename = "CandidateFact")]
+pub(super) struct Fact {
+    #[serde(flatten)]
+    pub say: Say,
+    pub agrees: Option<bool>,
 }
 
 /// The edition of a candidate that is nearest to the album here.
@@ -309,31 +322,55 @@ fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
         .into_iter()
         .filter_map(|(hit, (judged, title, artists, details))| {
             let minutes = details.as_ref().and_then(|d| d.runtime);
-            let mut why = vec![
-                if judged.title {
-                    "The title is the same."
-                } else {
-                    "The title differs."
-                }
-                .to_owned(),
-            ];
+            let (mut why, mut why_say) = (Vec::new(), Vec::new());
+            let mut tell = |text: String, say, agrees| {
+                why.push(text);
+                why_say.push(Fact { say, agrees });
+            };
+            let (text, code) = if judged.title {
+                ("The title is the same.", "title_same")
+            } else {
+                ("The title differs.", "title_differs")
+            };
+            tell(text.into(), Say::plain(code), Some(judged.title));
             match judged.artist {
-                Some(true) => why.push("The artist is the same.".into()),
-                Some(false) => why.push("The artist differs.".into()),
+                Some(true) => tell(
+                    "The artist is the same.".into(),
+                    Say::plain("artist_same"),
+                    Some(true),
+                ),
+                Some(false) => tell(
+                    "The artist differs.".into(),
+                    Say::plain("artist_differs"),
+                    Some(false),
+                ),
                 None => {}
             }
             let year_agrees = match (wanted.year, judged.year) {
                 _ if wanted.kind == "artist" => None,
                 (Some(ours), Some(theirs)) if ours == theirs => {
-                    why.push("The year is the same.".into());
+                    tell(
+                        "The year is the same.".into(),
+                        Say::plain("year_same"),
+                        Some(true),
+                    );
                     Some(true)
                 }
                 (Some(ours), Some(theirs)) => {
-                    why.push(format!("The year is {theirs}, not {ours}."));
+                    tell(
+                        format!("The year is {theirs}, not {ours}."),
+                        Say::one("year_differs", "theirs", i64::from(theirs))
+                            .with("ours", i64::from(ours)),
+                        Some(false),
+                    );
                     Some(false)
                 }
                 _ => {
-                    why.push("There is no year to compare.".into());
+                    tell(
+                        "There is no year to compare.".into(),
+                        Say::plain("year_unknown"),
+                        None,
+                    );
                     None
                 }
             };
@@ -341,21 +378,37 @@ fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
                 (Some(duration), Some(minutes)) => {
                     let agrees = same_runtime(duration, minutes);
                     let local = (duration + 30_000) / 60_000;
-                    why.push(if agrees {
-                        format!("The runtime agrees: {minutes} minutes.")
+                    let (text, say) = if agrees {
+                        (
+                            format!("The runtime agrees: {minutes} minutes."),
+                            Say::one("runtime_agrees", "minutes", i64::from(minutes)),
+                        )
                     } else {
-                        format!("The runtime is {minutes} minutes, the file is {local}.")
-                    });
+                        (
+                            format!("The runtime is {minutes} minutes, the file is {local}."),
+                            Say::one("runtime_differs", "theirs", i64::from(minutes))
+                                .with("ours", local),
+                        )
+                    };
+                    tell(text, say, Some(agrees));
                     Some(agrees)
                 }
                 _ if hit.kind == "movie" => {
-                    why.push("The runtime is not known yet.".into());
+                    tell(
+                        "The runtime is not known yet.".into(),
+                        Say::plain("runtime_unknown"),
+                        None,
+                    );
                     None
                 }
                 _ => None,
             };
             if judged.title && same > 1 {
-                why.push(format!("{same} candidates have this title."));
+                tell(
+                    format!("{same} candidates have this title."),
+                    Say::one("same_title", "count", same as i64),
+                    None,
+                );
             }
             Some(Candidate {
                 choice: hit.candidate.or(hit.id)?,
@@ -394,6 +447,7 @@ fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
                     && length_agrees != Some(false)
                     && [year_agrees, length_agrees, judged.artist].contains(&Some(true)),
                 why,
+                why_say,
                 details_pending: judged.unknown
                     || hit.id.is_some_and(|id| cache::record(id).is_none()),
             })
@@ -500,8 +554,12 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow], songs: bool)
          ), held AS (
              SELECT t.root,min(f.path) AS first,max(f.path) AS last,count(DISTINCT f.id) AS files,
                  (array_agg(f.id ORDER BY f.path))[1] AS file_id
-             FROM tree t JOIN entity_files ef ON ef.entity_id=t.id
-             JOIN library_files f ON f.id=ef.file_id AND f.status<>'missing'
+             FROM tree t
+             -- Item by item: the tree is short, and as a join this read the
+             -- links of all files.
+             CROSS JOIN LATERAL (
+                 SELECT f.id,f.path FROM entity_files ef JOIN library_files f ON f.id=ef.file_id
+                 WHERE ef.entity_id=t.id AND f.status<>'missing' OFFSET 0) f
              GROUP BY t.root
          )
          SELECT e.id,l.kind AS library_kind,h.first,h.last,h.file_id,coalesce(h.files,0) AS files,

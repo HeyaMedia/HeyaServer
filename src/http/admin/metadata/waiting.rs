@@ -4,6 +4,10 @@
 use std::collections::HashMap;
 
 use super::*;
+use crate::http::say::Say;
+
+/// A sentence in English and as a code.
+type Sentence = (String, Say);
 
 #[derive(sqlx::FromRow)]
 struct Facts {
@@ -28,80 +32,134 @@ fn count(n: i64, one: &str, many: &str) -> String {
 }
 
 /// What the candidates say, by the group that the review list sorts them in.
-fn suggestions(group: Option<&str>, kind: &str) -> Option<&'static str> {
-    Some(match group? {
-        "clear" => "One suggestion agrees. Confirm it.",
-        "one" => "There is one suggestion, and not everything about it agrees.",
-        "same_name" if kind == "artist" => {
-            "Several artists have this name. Choose the one whose albums you know."
-        }
-        "same_name" => "Several suggestions have this title.",
-        "several" => "None of the suggestions has exactly this title.",
-        "none" => "The search found nothing to choose from.",
+fn suggestions(group: Option<&str>, kind: &str) -> Option<Sentence> {
+    let (code, text) = match group? {
+        "clear" => ("suggestion_clear", "One suggestion agrees. Confirm it."),
+        "one" => (
+            "suggestion_one",
+            "There is one suggestion, and not everything about it agrees.",
+        ),
+        "same_name" if kind == "artist" => (
+            "suggestions_same_artist",
+            "Several artists have this name. Choose the one whose albums you know.",
+        ),
+        "same_name" => (
+            "suggestions_same_title",
+            "Several suggestions have this title.",
+        ),
+        "several" => (
+            "suggestions_other_titles",
+            "None of the suggestions has exactly this title.",
+        ),
+        "none" => (
+            "suggestions_none",
+            "The search found nothing to choose from.",
+        ),
+        _ => return None,
+    };
+    Some((text.to_owned(), Say::plain(code)))
+}
+
+fn song(facts: &Facts) -> Option<Sentence> {
+    let album = facts.album.as_deref().unwrap_or("its album");
+    // Without a name the value is missing, and the client says "its album".
+    let about = |code| match &facts.album {
+        Some(name) => Say::one(code, "album", name.as_str()),
+        None => Say::plain(code),
+    };
+    if let Some(reason) = &facts.listed {
+        return Some(match reason.as_str() {
+            "not on the list at this length" => (
+                format!("“{album}” is matched, but it lists no song with this title and length."),
+                about("song_not_listed"),
+            ),
+            "several fit" => (
+                format!("“{album}” lists several recordings with this title and length."),
+                about("song_listed_twice"),
+            ),
+            "another version" => (
+                format!("“{album}” lists it as another version, such as live or instrumental."),
+                about("song_other_version"),
+            ),
+            "refused or taken" => (
+                format!(
+                    "The recording on “{album}” belongs to another song here, or this song refused it before."
+                ),
+                about("song_refused_or_taken"),
+            ),
+            "album not borne out" => (
+                format!("Too few songs agree with “{album}” to trust its track list."),
+                about("song_album_doubtful"),
+            ),
+            "suggestions expired" => (
+                "The suggestions are too old. Look it up again.".to_owned(),
+                Say::plain("suggestions_expired"),
+            ),
+            "tagged" => (
+                "The MusicBrainz ID in the file names a recording that does not agree with it."
+                    .to_owned(),
+                Say::plain("song_tag_disagrees"),
+            ),
+            _ => return None,
+        });
+    }
+    Some(match facts.album_state.as_deref()? {
+        "queued" | "pending" => (
+            format!("Waits until “{album}” had its lookup."),
+            about("song_album_queued"),
+        ),
+        "needs_review" => (
+            format!("“{album}” waits for a match too. Settle it first."),
+            about("song_album_waits"),
+        ),
+        "no_match" => (
+            format!("No provider knows “{album}”, so its songs stand alone."),
+            about("song_album_unknown"),
+        ),
         _ => return None,
     })
 }
 
-fn song(facts: &Facts) -> Option<String> {
-    let album = facts.album.as_deref().unwrap_or("its album");
-    if let Some(reason) = &facts.listed {
-        return Some(match reason.as_str() {
-            "not on the list at this length" => {
-                format!("“{album}” is matched, but it lists no song with this title and length.")
-            }
-            "several fit" => {
-                format!("“{album}” lists several recordings with this title and length.")
-            }
-            "another version" => {
-                format!("“{album}” lists it as another version, such as live or instrumental.")
-            }
-            "refused or taken" => format!(
-                "The recording on “{album}” belongs to another song here, or this song refused it before."
-            ),
-            "album not borne out" => {
-                format!("Too few songs agree with “{album}” to trust its track list.")
-            }
-            "suggestions expired" => "The suggestions are too old. Look it up again.".to_owned(),
-            "tagged" => {
-                "The MusicBrainz ID in the file names a recording that does not agree with it."
-                    .to_owned()
-            }
-            _ => return None,
-        });
-    }
-    match facts.album_state.as_deref() {
-        Some("queued" | "pending") => Some(format!("Waits until “{album}” had its lookup.")),
-        Some("needs_review") => Some(format!("“{album}” waits for a match too. Settle it first.")),
-        Some("no_match") => Some(format!(
-            "No provider knows “{album}”, so its songs stand alone."
-        )),
-        _ => None,
-    }
+fn album(facts: &Facts) -> Option<Sentence> {
+    let (code, text) = match facts.error.as_deref()? {
+        "album_tracks_differ" => (
+            "album_songs_differ",
+            "The album found under this name does not hold these songs.",
+        ),
+        "store_artist_differs" => (
+            "album_store_artist_differs",
+            "The store's album is by another artist.",
+        ),
+        "store_title_differs" => (
+            "album_store_title_differs",
+            "The store's album has another title.",
+        ),
+        "binding_conflict" => (
+            "album_already_matched",
+            "Another album here is already matched to this record.",
+        ),
+        _ => return None,
+    };
+    Some((text.to_owned(), Say::plain(code)))
 }
 
-fn album(facts: &Facts) -> Option<String> {
-    Some(
-        match facts.error.as_deref()? {
-            "album_tracks_differ" => "The album found under this name does not hold these songs.",
-            "store_artist_differs" => "The store's album is by another artist.",
-            "store_title_differs" => "The store's album has another title.",
-            "binding_conflict" => "Another album here is already matched to this record.",
-            _ => return None,
-        }
-        .to_owned(),
-    )
-}
-
-fn artist(facts: &Facts, title: &str) -> Option<String> {
+fn artist(facts: &Facts, title: &str) -> Option<Sentence> {
     if facts.queued > 0 {
-        return Some(format!(
-            "{} of {} still to be looked up. Their credits can settle this artist.",
-            facts.queued,
-            count(facts.linked, "song or album is", "songs and albums are"),
+        return Some((
+            format!(
+                "{} of {} still to be looked up. Their credits can settle this artist.",
+                facts.queued,
+                count(facts.linked, "song or album is", "songs and albums are"),
+            ),
+            Say::one("artist_works_queued", "queued", facts.queued).with("count", facts.linked),
         ));
     }
     crate::library::is_joint(title).then(|| {
-        "The name holds several artists, and no tag or credit confirms each of them.".to_owned()
+        (
+            "The name holds several artists, and no tag or credit confirms each of them."
+                .to_owned(),
+            Say::plain("artist_several_names"),
+        )
     })
 }
 
@@ -130,12 +188,22 @@ async fn editions(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()> {
             row.reason_text = format!(
                 "{songs} songs here, {record} on the record: probably several singles in one album."
             );
+            row.reason_say = vec![
+                Say::one("album_of_singles", "ours", i64::from(*songs))
+                    .with("theirs", i64::from(record)),
+            ];
             continue;
         }
         row.reason_text = "No edition of this album has songs of these lengths.".to_owned();
+        row.reason_say = vec![Say::plain("no_edition_fits")];
         if let Some(title) = title {
             row.reason_text +=
                 &format!(" The closest is “{title}”, {fitting} of {songs} songs fit.");
+            row.reason_say.push(
+                Say::one("closest_edition", "title", title.as_str())
+                    .with("fitting", i64::from(*fitting))
+                    .with("count", i64::from(*songs)),
+            );
         }
     }
     Ok(())
@@ -185,16 +253,18 @@ pub(super) async fn explain(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()>
             _ => None,
         };
         let choice = suggestions(row.group.as_deref(), &facts.kind);
-        let text: Vec<String> = why.into_iter().chain(choice.map(str::to_owned)).collect();
+        let (text, say): (Vec<_>, Vec<_>) = why.into_iter().chain(choice).unzip();
         if !text.is_empty() {
             row.reason_text = text.join(" ");
+            row.reason_say = say;
         } else if let Some(best) = row.candidates.first() {
-            let against: Vec<&str> = best
+            let (against, facts): (Vec<&str>, Vec<Say>) = best
                 .why
                 .iter()
                 .map(String::as_str)
-                .filter(|fact| !fact.ends_with(" is the same."))
-                .collect();
+                .zip(best.why_say.iter().map(|fact| fact.say.clone()))
+                .filter(|(fact, _)| !fact.ends_with(" is the same."))
+                .unzip();
             if !against.is_empty() {
                 let artist = best.artist.as_ref();
                 row.reason_text = format!(
@@ -203,6 +273,11 @@ pub(super) async fn explain(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()>
                     artist.map_or_else(String::new, |name| format!(" by {name}")),
                     against.join(" ")
                 );
+                let mut say = Say::one("best_suggestion", "title", best.title.as_str());
+                if let Some(name) = artist {
+                    say = say.with("artist", name.as_str());
+                }
+                row.reason_say = std::iter::once(say).chain(facts).collect();
             }
         }
     }

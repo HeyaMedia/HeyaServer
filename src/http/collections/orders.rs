@@ -42,6 +42,9 @@ struct Entry {
     /// `movie`, `show` or `season`.
     kind: String,
     title: String,
+    /// The two parts of a season's `title`: the show and the number.
+    show_title: Option<String>,
+    season_number: Option<i32>,
     year: Option<i32>,
     /// Only these episodes of the season. No last episode means the rest of it.
     first_episode: Option<i32>,
@@ -135,7 +138,8 @@ pub(super) async fn orders(
             SELECT DISTINCT ON (order_id,position) * FROM held
             WHERE parts>0 ORDER BY order_id,position,watched DESC,parts DESC,id
          )
-         SELECT i.order_id,i.record,i.kind,i.title,i.year,i.first_episode,i.last_episode,
+         SELECT i.order_id,i.record,i.kind,i.title,s.part[1] AS show_title,
+                s.part[2]::integer AS season_number,i.year,i.first_episode,i.last_episode,
                 b.id AS item_id,b.title_id,b.play_id,
                 CASE WHEN i.kind='season' THEN (SELECT d.value FROM entities_details d
                     WHERE d.entity_id=b.id AND d.key='artwork_poster'
@@ -144,6 +148,8 @@ pub(super) async fn orders(
                 b.duration_ms
          FROM list_orders o JOIN list_order_items i ON i.order_id=o.id
          LEFT JOIN best b ON b.order_id=i.order_id AND b.position=i.position
+         LEFT JOIN LATERAL regexp_match(i.title,'^(.+): Season ([0-9]{1,6})$') s(part)
+             ON i.kind='season'
          WHERE o.list_id=$2
          ORDER BY o.position,i.position",
     ))

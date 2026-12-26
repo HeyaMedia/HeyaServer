@@ -298,6 +298,10 @@ struct ReviewRow {
     /// Why the item waits, in plain words to show to a person.
     #[sqlx(skip)]
     reason_text: String,
+    /// The sentences of `reason_text`, in its order, for other languages. Empty
+    /// where `reason` alone tells the text.
+    #[sqlx(skip)]
+    reason_say: Vec<crate::http::say::Say>,
     /// Filled while the item waits for a selection.
     #[sqlx(skip)]
     candidates: Vec<review::Candidate>,

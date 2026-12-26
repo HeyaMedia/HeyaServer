@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::{
     Library, bootstrap, catalog, companions, deferred, inventory,
     progress::{self, Phase, Progress, Task, Unit},
+    scan_summary::ScanCounts,
     volume::{self, Root, Volume},
 };
 
@@ -189,26 +190,16 @@ pub async fn run(
         }
         finish_task(&mut conn, run_id, "failed", Some(failure_code(error))).await?;
     } else {
-        let mut summary = format!(
-            "{} files observed, {} awaiting processing",
-            report.files, report.processing_pending
-        );
-        if report.folders_left > 0 {
-            summary += &format!(", {} folders left as they were", report.folders_left);
+        let summary = ScanCounts {
+            files: report.files as i64,
+            awaiting: report.processing_pending as i64,
+            folders_left: report.folders_left as i64,
+            missing_held: report.missing_held as i64,
+            // Counted from what is saved, so a scan that restarted tells the same.
+            unread: folders::unread_count(&mut *conn, library.id).await?,
+            absent_folders: folders::absent_count(&mut *conn, library.id).await?,
         }
-        if report.missing_held > 0 {
-            summary += &format!(", {} files not found and not marked", report.missing_held);
-        }
-        // Counted from what is saved, so a scan that restarted tells the same.
-        let unread = folders::unread_count(&mut *conn, library.id).await?;
-        if unread > 0 {
-            summary += &format!(", {unread} folders or files could not be read");
-        }
-        let absent = folders::absent_count(&mut *conn, library.id).await?;
-        if absent > 0 {
-            summary +=
-                &format!(", {absent} folders have media on the storage and none in the library");
-        }
+        .to_string();
         sqlx::query("UPDATE task_runs SET failed_count=$2 WHERE id=$1")
             .bind(run_id)
             .bind(report.processing_failed as i64)
@@ -403,7 +394,7 @@ async fn previous(conn: &mut PgConnection, path_id: Uuid) -> Result<HashMap<Stri
         "DECLARE heya_inventory NO SCROLL CURSOR FOR
          SELECT f.id,f.path,f.class,f.content_stamp stamp,d.value object_key,
                 f.status,f.size_bytes,f.modified_at,f.rescan_needed,f.inspection_pending,
-                f.probed_at IS NOT NULL probed,f.created_at IS NOT NULL dated,f.retry_count
+                f.probed_at IS NOT NULL probed,f.arrived_at IS NOT NULL dated,f.retry_count
          FROM library_files f LEFT JOIN library_files_details d
            ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
          WHERE f.library_path_id=$1",
@@ -975,7 +966,7 @@ fn plan<'a>(
                 // A queued row is left alone, because its inspector watches it.
                 if !row.dated
                     && !row.inspection_pending
-                    && let Some(ns) = file.created_ns
+                    && let Some(ns) = file.arrived_ns
                 {
                     undated.push((row.id, inventory::modified_at(ns)));
                 }
@@ -1032,15 +1023,15 @@ async fn date_files(
         let (ids, times): (Vec<Uuid>, Vec<DateTime<Utc>>) = files.iter().copied().unzip();
         let mut tx = conn.begin().await?;
         sqlx::query(
-            "UPDATE library_files f SET created_at=v.at
+            "UPDATE library_files f SET arrived_at=v.at
              FROM unnest($1::uuid[],$2::timestamptz[]) v(id,at)
-             WHERE f.id=v.id AND f.created_at IS NULL",
+             WHERE f.id=v.id AND f.arrived_at IS NULL",
         )
         .bind(&ids)
         .bind(&times)
         .execute(&mut *tx)
         .await?;
-        catalog::date_titles(&mut tx, &ids).await?;
+        catalog::date_titles(&mut tx, &ids, true).await?;
         tx.commit().await?;
     }
     Ok(())
@@ -1107,7 +1098,7 @@ async fn apply(
 
 const ROWS: &str = "SELECT f.id,f.path,f.class,f.content_stamp stamp,d.value object_key,
         f.status,f.size_bytes,f.modified_at,f.rescan_needed,f.inspection_pending,
-        f.probed_at IS NOT NULL probed,f.created_at IS NOT NULL dated,f.retry_count
+        f.probed_at IS NOT NULL probed,f.arrived_at IS NOT NULL dated,f.retry_count
     FROM library_files f LEFT JOIN library_files_details d
       ON d.file_id=f.id AND d.key='object_key' AND d.ordinal=0
     WHERE f.library_path_id=$1";
@@ -1261,7 +1252,7 @@ async fn write_changes(
         .map(|change| change.id)
         .collect();
     let mut query = QueryBuilder::<Postgres>::new("INSERT INTO library_files AS old
-        (id,library_id,library_path_id,path,size_bytes,modified_at,created_at,class,content_stamp,inspection_pending,verification_needed) ");
+        (id,library_id,library_path_id,path,size_bytes,modified_at,arrived_at,class,content_stamp,inspection_pending,verification_needed) ");
     query.push_values(changes, |mut row, change| {
         let f = change.file;
         row.push_bind(change.id)
@@ -1270,14 +1261,14 @@ async fn write_changes(
             .push_bind(&f.path)
             .push_bind(f.size_bytes)
             .push_bind(inventory::modified_at(f.modified_ns))
-            .push_bind(f.created_ns.map(inventory::modified_at))
+            .push_bind(f.arrived_ns.map(inventory::modified_at))
             .push_bind(storage_class(f.class))
             .push_bind(&f.stamp)
             .push_bind(matches!(f.class, "primary" | "extra" | "nfo" | "plexmatch"))
             .push_bind(change.verify);
     });
     query.push(" ON CONFLICT(id) DO UPDATE SET path=excluded.path,size_bytes=excluded.size_bytes,
-        modified_at=excluded.modified_at,created_at=coalesce(excluded.created_at,old.created_at),class=excluded.class,content_stamp=excluded.content_stamp,
+        modified_at=excluded.modified_at,arrived_at=coalesce(excluded.arrived_at,old.arrived_at),class=excluded.class,content_stamp=excluded.content_stamp,
         status=CASE WHEN old.status='missing' OR old.content_stamp<>excluded.content_stamp THEN 'ok' ELSE old.status END,
         inspection_pending=excluded.inspection_pending,
         verification_needed=excluded.verification_needed OR (excluded.class IN ('primary','extra') AND old.verification_needed),
@@ -1652,7 +1643,7 @@ mod tests {
             asset: None,
             size_bytes: 1,
             modified_ns: 1,
-            created_ns: None,
+            arrived_ns: None,
             stamp: "stamp".into(),
             object_key: None,
         }];

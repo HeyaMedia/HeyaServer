@@ -15,7 +15,9 @@ use tokio::time::Instant;
 
 mod compare;
 
-use self::compare::{Disagreements, Evidence, Mismatch, Target, mismatches, read_infos};
+use self::compare::{
+    Disagreement, Disagreements, Evidence, Mismatch, Target, mismatches, read_infos,
+};
 use super::*;
 use crate::{
     library::numbering::{self, Carried, Season, Slot},
@@ -100,6 +102,23 @@ fn reason(rows: &[Mismatch], files: i64) -> String {
         rows.len(),
         first.sentence()
     )
+}
+
+/// What `reason` says about a season, for other languages.
+#[derive(Serialize, JsonSchema)]
+struct SeasonReason {
+    disagreeing: usize,
+    files: i64,
+    /// The first file that disagrees. It is the whole reason when it is alone.
+    example: Disagreement,
+}
+
+fn reason_say(rows: &[Mismatch], files: i64) -> Option<SeasonReason> {
+    Some(SeasonReason {
+        disagreeing: rows.len(),
+        files,
+        example: rows.first()?.say(),
+    })
 }
 
 fn count(rows: &[Mismatch], evidence: Evidence) -> usize {
@@ -267,6 +286,7 @@ struct SeasonIssue {
     id_files: usize,
     files: i64,
     reason: String,
+    reason_say: Option<SeasonReason>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -361,6 +381,7 @@ async fn review(
                 id_files: count(wrong, Evidence::Id),
                 files: row.files,
                 reason: reason(wrong, row.files),
+                reason_say: reason_say(wrong, row.files),
             })
         })
         .collect();
@@ -397,6 +418,8 @@ struct NumberedFile {
     disagrees: bool,
     /// Why it disagrees.
     reason: Option<String>,
+    /// What `reason` says, for other languages.
+    reason_say: Option<Disagreement>,
     /// `both`, `video_title` or `id`. Only `both` is certain enough to select
     /// in advance.
     evidence: Option<&'static str>,
@@ -421,6 +444,7 @@ struct Numbering {
     #[serde(serialize_with = "crate::http::poster_address")]
     poster: Option<String>,
     reason: Option<String>,
+    reason_say: Option<SeasonReason>,
     /// The metadata service had not answered everything. Ask again.
     pending: bool,
     /// The numbering of all files was kept.
@@ -654,7 +678,7 @@ async fn read(
         let mut why = None;
         let mut evidence = None;
         if let Some(mismatch) = flagged.get(&file.file_id) {
-            why = Some(mismatch.sentence());
+            why = Some((mismatch.sentence(), mismatch.say()));
             evidence = Some(mismatch.evidence.name());
             proposed = mismatch
                 .proposed
@@ -729,28 +753,32 @@ async fn read(
     let files = numbered
         .into_iter()
         .map(
-            |(file, info, why, evidence, video_title, current, proposed)| NumberedFile {
-                file_id: file.file_id,
-                file_name: file
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&file.path)
-                    .to_owned(),
-                duration_ms: file.duration_ms,
-                assigned: file.assigned,
-                disagrees: why.is_some(),
-                reason: why,
-                evidence,
-                video_title,
-                nfo_title: info.title,
-                ids: info
-                    .ids
-                    .into_iter()
-                    .map(|(source, id)| (source.to_owned(), id))
-                    .collect(),
-                current: current.into_iter().map(|e| e.episode()).collect(),
-                proposed: proposed.into_iter().map(|p| p.1).collect(),
+            |(file, info, why, evidence, video_title, current, proposed)| {
+                let (reason, reason_say) = why.unzip();
+                NumberedFile {
+                    file_id: file.file_id,
+                    file_name: file
+                        .path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&file.path)
+                        .to_owned(),
+                    duration_ms: file.duration_ms,
+                    assigned: file.assigned,
+                    disagrees: reason.is_some(),
+                    reason,
+                    reason_say,
+                    evidence,
+                    video_title,
+                    nfo_title: info.title,
+                    ids: info
+                        .ids
+                        .into_iter()
+                        .map(|(source, id)| (source.to_owned(), id))
+                        .collect(),
+                    current: current.into_iter().map(|e| e.episode()).collect(),
+                    proposed: proposed.into_iter().map(|p| p.1).collect(),
+                }
             },
         )
         .collect();
@@ -770,6 +798,7 @@ async fn read(
             .as_ref()
             .filter(|_| !wrong.is_empty())
             .map(|row| reason(wrong, row.files)),
+        reason_say: row.as_ref().and_then(|row| reason_say(wrong, row.files)),
         kept: row
             .as_ref()
             .is_some_and(|r| r.files > 0 && r.kept == r.files),

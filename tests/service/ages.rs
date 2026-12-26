@@ -679,6 +679,28 @@ async fn an_age_limit_holds_while_playing() {
         [5_400_000, 5_400_000, 2_600_000, 5_400_000]
     );
 
+    // A season says its show and number apart, also when no library has it.
+    sqlx::query(
+        "INSERT INTO list_order_items(order_id,position,record,kind,title)
+         VALUES($1,99,gen_random_uuid(),'season','Lost: Found: Season 12')",
+    )
+    .bind(order)
+    .execute(&db)
+    .await
+    .unwrap();
+    let answer = viewer
+        .get(&format!("/v1/collections/{collection}/orders"))
+        .await;
+    let items = answer["orders"][0]["items"].as_array().unwrap();
+    assert_eq!(items[4]["show_title"], "Lost: Found");
+    assert_eq!(items[4]["season_number"], 12);
+    assert_eq!(items[0]["season_number"], Value::Null);
+    sqlx::query("DELETE FROM list_order_items WHERE order_id=$1 AND position=99")
+        .bind(order)
+        .execute(&db)
+        .await
+        .unwrap();
+
     // Without a limit the closed film comes next.
     let first = start(&viewer, young, in_order.clone()).await;
     assert_eq!(first["up_next"]["item"]["id"], json!(grown));

@@ -1241,6 +1241,10 @@ async fn a_run_fixes_what_the_songs_prove_and_is_taken_back_whole() {
         row["reason_text"],
         "3 songs here, 2 on the record: probably several singles in one album."
     );
+    assert_eq!(
+        row["reason_say"],
+        json!([{"code":"album_of_singles","values":{"ours":3,"theirs":2}}])
+    );
     sqlx::query("UPDATE album_editions SET record_songs=3")
         .execute(&db)
         .await

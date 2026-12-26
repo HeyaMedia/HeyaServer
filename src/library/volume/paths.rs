@@ -154,6 +154,8 @@ pub(crate) struct LocalSide {
     pub(crate) files: Option<u64>,
     /// Why it is not the same folder.
     pub(crate) reason: Option<String>,
+    /// What `reason` says, for other languages.
+    pub(crate) reason_say: Option<crate::http::say::Say>,
 }
 
 // PostgreSQL has no unsigned 16-bit integer. Decode the port as int4 then

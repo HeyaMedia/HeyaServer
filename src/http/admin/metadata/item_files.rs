@@ -70,6 +70,9 @@ struct ItemFile {
     last_error: Option<String>,
     #[sqlx(skip)]
     problem: Option<String>,
+    /// The code of `problem`, one of the reasons of a match review.
+    #[sqlx(skip)]
+    problem_code: Option<String>,
     #[sqlx(skip)]
     chapters: i64,
     edition: Option<String>,
@@ -316,6 +319,7 @@ fn describe(file: &mut ItemFile, streams: &[Stream], facts: &HashMap<(Uuid, i32,
         .last_error
         .as_deref()
         .map(|code| reason_text(code).to_owned());
+    file.problem_code.clone_from(&file.last_error);
     file.bit_rate = facts
         .get(&(id, 0, "probe_format_bit_rate"))
         .and_then(|rate| rate.parse().ok())

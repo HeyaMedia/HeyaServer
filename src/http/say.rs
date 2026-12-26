@@ -34,6 +34,20 @@ impl From<&str> for SayValue {
 }
 
 impl Say {
+    /// A sentence without a value.
+    pub(crate) fn plain(code: &'static str) -> Self {
+        Self {
+            code,
+            values: BTreeMap::new(),
+        }
+    }
+
+    /// The same sentence with one more value.
+    pub(crate) fn with(mut self, name: &'static str, value: impl Into<SayValue>) -> Self {
+        self.values.insert(name, value.into());
+        self
+    }
+
     /// A sentence with one value inside.
     pub(crate) fn one(code: &'static str, name: &'static str, value: impl Into<SayValue>) -> Self {
         Self {
