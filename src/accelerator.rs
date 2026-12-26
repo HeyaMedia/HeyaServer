@@ -244,10 +244,16 @@ async fn listing(binary: &str, args: &[&str]) -> String {
 /// Tone maps HDR frames of a VA-API card with OpenCL, without a copy to memory.
 /// The peak of 1,000 nits is what `tonemapx` takes. Without it, a film that names
 /// a higher one or none gets dark highlights.
-/// Of Dolby Vision it takes the HDR10 base layer, as the processor does. The
+/// Of Dolby Vision it takes the HDR10 base layer, as the processor does. Only
+/// profile 5 has none, so `reshape` applies the Dolby Vision data. The
 /// format at the end is needed: a filter that takes frames of any card would
 /// otherwise be given those of OpenCL, which the way back refuses.
-pub const OPENCL_TONE_MAP: &str = "hwmap=derive_device=opencl,tonemap_opencl=tonemap=bt2390:peak=10:format=nv12:p=bt709:t=bt709:m=bt709:r=tv:apply_dovi=0,hwmap=derive_device=vaapi:reverse=1,format=vaapi";
+pub fn opencl_tone_map(reshape: bool) -> String {
+    format!(
+        "hwmap=derive_device=opencl,tonemap_opencl=tonemap=bt2390:peak=10:format=nv12:p=bt709:t=bt709:m=bt709:r=tv:apply_dovi={},hwmap=derive_device=vaapi:reverse=1,format=vaapi",
+        u8::from(reshape)
+    )
+}
 
 /// Whether that works on this card: it needs the filter, the card's OpenCL
 /// driver and frames that both share. One small picture tells.
@@ -271,7 +277,7 @@ async fn tone_maps_with_opencl(node: u32) -> bool {
             "-i",
             "color=gray:s=256x256:r=1:d=1,format=p010,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
             "-vf",
-            &format!("hwupload,{OPENCL_TONE_MAP},hwdownload,format=nv12"),
+            &format!("hwupload,{},hwdownload,format=nv12", opencl_tone_map(false)),
             "-f",
             "framecrc",
             "-",
@@ -302,6 +308,15 @@ static RESHAPER: LazyLock<Mutex<(Option<Instant>, Option<Reshaper>)>> =
 /// The one found by [`find_reshaper`].
 pub fn reshaper() -> Option<Reshaper> {
     RESHAPER.lock().unwrap().1.clone()
+}
+
+/// For tests of profile 5: as if the common FFmpeg could reshape.
+#[cfg(test)]
+pub fn assume_reshaper() {
+    RESHAPER.lock().unwrap().1 = Some(Reshaper {
+        program: "ffmpeg".into(),
+        metal: false,
+    });
 }
 
 /// Look for an FFmpeg that can reshape. `HEYA_DOVI_FFMPEG` names one, which
@@ -683,6 +698,10 @@ fn processor_steps(route: &Route, encode: bool, command: &Command) -> u8 {
     u8::from(route.decode.is_none())
         + u8::from(!filtered)
         + u8::from(encode && route.encode.is_none())
+}
+
+fn keeps_up(sample: &Measurement) -> bool {
+    sample.usable && sample.elapsed_ms <= KEEPS_UP_MS
 }
 
 fn hardware(sample: &Measurement) -> bool {
@@ -1082,6 +1101,7 @@ impl State {
 pub struct Diagnostics {
     pub devices: Vec<Device>,
     /// Measured paths, the least work for the processor first. `chosen` marks the one in use.
+    /// Those behind the first that keeps up are only measured when it fails or is busy.
     pub benchmarks: BTreeMap<String, Vec<Measurement>>,
     /// Active reservations by physical device. QSV, AMF and VAAPI share render:<index>.
     pub active: HashMap<String, u32>,
@@ -1242,13 +1262,40 @@ async fn sample_time(mut command: Command) -> Option<u64> {
     ))
 }
 
+/// How long a path that keeps up is used without another sample. A new driver
+/// comes with a restart, another card clears the samples, and a path that fails
+/// rests by itself.
+const HOLDS: u64 = 24 * 60 * 60;
+
+type Path = (String, String);
+
+fn path(m: &Measurement) -> Path {
+    (m.decoder.clone(), m.encoder.clone())
+}
+
+/// Measure the paths, the least work for the processor first, until one keeps
+/// up: the others could not win any more. The rest is measured when that one
+/// fails, is in `tried`, or has too much to do.
 async fn measure(
     key: &str,
     encode: bool,
     hardware_decode: bool,
     build: &impl Fn(&Route, bool) -> Command,
+    tried: &[Path],
+    devices: &[Device],
 ) -> Vec<Measurement> {
-    let devices = devices().await;
+    let settled = |samples: &[Measurement]| {
+        let left: Vec<_> = samples
+            .iter()
+            .filter(|m| !tried.contains(&path(m)))
+            .cloned()
+            .collect();
+        STATE
+            .lock()
+            .unwrap()
+            .best(key, &left, None, true)
+            .is_some_and(|(_, keeps_up)| keeps_up)
+    };
     let cached = || {
         STATE
             .lock()
@@ -1256,9 +1303,12 @@ async fn measure(
             .samples
             .get(key)
             .filter(|(at, samples, done)| {
-                let ttl = if *done && !samples.iter().any(|m| m.usable) {
+                let sound = samples.iter().all(|m| m.usable);
+                let ttl = if samples.iter().any(keeps_up) {
+                    if sound { HOLDS } else { 1800 }
+                } else if *done && !samples.iter().any(|m| m.usable) {
                     30
-                } else if samples.iter().any(|m| !m.usable) {
+                } else if !sound {
                     180
                 } else {
                     1800
@@ -1266,16 +1316,18 @@ async fn measure(
                 at.elapsed() < Duration::from_secs(ttl)
             })
             .cloned()
+            .map(|(_, samples, done)| (samples, done))
     };
-    if let Some((_, v, true)) = cached() {
-        return v;
+    let enough = || cached().filter(|(samples, done)| *done || settled(samples));
+    if let Some((samples, _)) = enough() {
+        return samples;
     }
     // Do not block a working stream behind further benchmarking.
     let guard = match CALIBRATE.try_lock() {
         Ok(g) => g,
         Err(_) => {
-            if let Some((_, v, _)) = cached() {
-                return v;
+            if let Some((samples, _)) = cached() {
+                return samples;
             }
             let Ok(guard) = tokio::time::timeout(Duration::from_secs(2), CALIBRATE.lock()).await
             else {
@@ -1284,11 +1336,10 @@ async fn measure(
             guard
         }
     };
-    let mut samples = match cached() {
-        Some((_, v, true)) => return v,
-        Some((_, v, false)) => v,
-        None => Vec::new(),
-    };
+    if let Some((samples, _)) = enough() {
+        return samples;
+    }
+    let mut samples = cached().map_or_else(Vec::new, |(samples, _)| samples);
     let Ok(Ok(_process_guard)) = tokio::task::spawn_blocking(host::calibrator).await else {
         return if samples.is_empty() {
             vec![unmeasured_cpu(encode)]
@@ -1298,7 +1349,7 @@ async fn measure(
     };
     let budget = Instant::now();
     let mut complete = true;
-    let mut routes = candidates(&devices, encode, hardware_decode);
+    let mut routes = candidates(devices, encode, hardware_decode);
     #[cfg(target_os = "macos")]
     if hardware_decode && !videotoolbox_can_decode(key) {
         routes.retain(|route| {
@@ -1316,6 +1367,13 @@ async fn measure(
         .make_contiguous()
         .sort_by_cached_key(|route| effort(steps(route), route.decoder(), route.encoder()));
     let mut probes = 0;
+    let known = samples.len();
+    // A film that plays already waits for one more at most.
+    let most = if samples.iter().any(|m| m.usable) {
+        1
+    } else {
+        6
+    };
     while let Some(route) = routes.pop_front() {
         if samples
             .iter()
@@ -1324,7 +1382,8 @@ async fn measure(
             continue;
         }
         // Spread slow driver probes over later segments on multi-card hosts.
-        if probes >= 6 || (budget.elapsed() >= Duration::from_secs(3) && samples.len() >= 2) {
+        let slow = budget.elapsed() >= Duration::from_secs(3);
+        if probes >= most || slow && samples.iter().any(|m| m.usable) || settled(&samples) {
             complete = false;
             break;
         }
@@ -1393,23 +1452,23 @@ async fn measure(
     }
     if !samples.is_empty() {
         let mut state = STATE.lock().unwrap();
-        if complete {
+        if probes > 0 {
             // The workload names formats and sizes, never the file.
-            for m in state.mark(key, samples.clone(), &preference) {
+            let marked = state.mark(key, samples.clone(), &preference);
+            for m in marked.into_iter().skip(known) {
                 tracing::info!(workload = key, decoder = m.decoder, encoder = m.encoder,
                     ms = m.elapsed_ms, usable = m.usable, processor_steps = m.processor_steps,
                     chosen = ?m.chosen, "measured a video path");
             }
         }
-        if state.samples.len() >= 64 {
-            if let Some(oldest) = state
+        if state.samples.len() >= 64
+            && let Some(oldest) = state
                 .samples
                 .iter()
                 .min_by_key(|(_, v)| v.0)
                 .map(|(k, _)| k.clone())
-            {
-                state.samples.remove(&oldest);
-            }
+        {
+            state.samples.remove(&oldest);
         }
         state
             .samples
@@ -1577,7 +1636,9 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
     start: impl Fn(Command) -> F,
 ) -> Result<(T, Measurement, Lease)> {
     let permit = tokio::time::timeout(Duration::from_secs(3), Permit::acquire()).await?;
-    let mut samples = measure(key, encode, hardware_decode, &build).await;
+    let devices = devices().await;
+    let mut tried = Vec::new();
+    let mut samples = measure(key, encode, hardware_decode, &build, &tried, &devices).await;
     let preference = preference();
     samples.retain(|m| allowed(&preference, &m.decoder, &m.encoder));
     // A real short segment can succeed even when a longer CPU benchmark
@@ -1628,14 +1689,15 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
             ));
         }
         samples.retain(|m| m.decoder != selected.decoder || m.encoder != selected.encoder);
+        tried.push(path(&selected));
         if late {
             too_late(key, &selected).await;
-            continue;
+        } else {
+            failed(key.to_owned(), selected.clone()).await;
         }
-        failed(key.to_owned(), selected.clone()).await;
         // One card has up to three paths. When two of them fail, the card is
         // at fault, and the next segment must not wait for the third.
-        for card in cards(&selected) {
+        for card in cards(&selected).into_iter().filter(|_| !late) {
             if !suspects.contains(&card) {
                 suspects.push(card);
                 continue;
@@ -1646,6 +1708,15 @@ pub(crate) async fn launch<T, F: Future<Output = Option<T>>>(
             for m in resting {
                 failed(key.to_owned(), m).await;
             }
+        }
+        // The others can be unmeasured, because this one was enough.
+        if retries == 0 && !samples.iter().any(|m| m.usable && hardware(m)) {
+            let more = measure(key, encode, hardware_decode, &build, &tried, &devices).await;
+            samples.extend(more.into_iter().filter(|m| {
+                hardware(m)
+                    && allowed(&preference, &m.decoder, &m.encoder)
+                    && !tried.contains(&path(m))
+            }));
         }
     }
     bail!(NO_PIPELINE_LEFT)
@@ -1901,6 +1972,68 @@ mod tests {
         }
         assert_eq!(*calls.lock().unwrap(), ["mock:0", "mock:1", "cpu", "cpu"]);
         assert!(STATE.lock().unwrap().loads.values().all(|n| *n == 0));
+    }
+
+    /// Which paths FFmpeg ran for, with samples that end in no time or fail.
+    async fn measured(key: &str, cards: u32, broken: &[&str], tried: &[Path]) -> Vec<String> {
+        let mut devices = vec![Device::cpu()];
+        devices[0].encode = true;
+        devices.extend((0..cards).map(|n| device(&format!("mock:{}", n + 10), Engine::Nvidia, n)));
+        let build = |route: &Route, _: bool| {
+            let path = format!("{}>{}", route.decoder(), route.encoder());
+            let mut command = Command::new("sh");
+            let program = if broken.contains(&path.as_str()) {
+                "false"
+            } else {
+                "true"
+            };
+            command.args(["-c", program]);
+            command
+        };
+        let samples = measure(key, true, true, &build, tried, &devices).await;
+        samples
+            .iter()
+            .map(|m| format!("{}>{}", m.decoder, m.encoder))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn measuring_ends_with_the_first_path_that_keeps_up() {
+        let _whole = WHOLE.lock().await;
+        let key = |name: &str| format!("synthetic-{name}/{}", uuid::Uuid::now_v7());
+        let first = "mock:10>mock:10";
+
+        let good = &key("first");
+        assert_eq!(measured(good, 2, &[], &[]).await, [first]);
+        // Held for the next film, and not measured again.
+        assert_eq!(measured(good, 2, &[], &[]).await, [first]);
+        // A path that just failed a real segment leads to the next one.
+        let tried = [("mock:10".to_owned(), "mock:10".to_owned())];
+        assert_eq!(
+            measured(good, 2, &[], &tried).await,
+            [first, "mock:11>mock:11"]
+        );
+
+        // A path that cannot do it is no reason to stop.
+        let bad = &key("broken");
+        assert_eq!(
+            measured(bad, 2, &[first], &[]).await,
+            [first, "mock:11>mock:11"]
+        );
+
+        // Too much to do on the first card: the second one is measured then.
+        let busy = &key("busy");
+        assert_eq!(measured(busy, 2, &[], &[]).await, [first]);
+        let load = workload_resources(busy, &candidate("mock:10", 1));
+        for id in &load {
+            STATE.lock().unwrap().loads.insert(id.clone(), 1_000_000);
+        }
+        let both = measured(busy, 2, &[], &[]).await;
+        for id in &load {
+            STATE.lock().unwrap().loads.remove(id);
+        }
+        assert_eq!(both, [first, "mock:11>mock:11"]);
     }
 
     #[tokio::test]

@@ -266,11 +266,20 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
         .flatten();
     let hdr10 = plain_hdr10(plan);
     let metal = metal_hdr(plan);
+    // Only OpenCL can do that on a VA-API card. What it can was asked of the
+    // common FFmpeg.
+    let reshapes_on_card = reshaper
+        .as_ref()
+        .is_some_and(|reshaper| reshaper.program == Path::new("ffmpeg"))
+        && available.vaapi
+        && route.is_some_and(Route::opencl);
     let native = route
         .filter(|_| !plan.deinterlace && rendition.width > 0)
         .filter(|route| {
             !plan.burn_subtitle
-                || available.overlay_vaapi && reshaper.is_none() && route.native_vaapi().is_some()
+                || available.overlay_vaapi
+                    && (reshaper.is_none() || reshapes_on_card)
+                    && route.native_vaapi().is_some()
         })
         .and_then(|route| {
             let videotoolbox = || {
@@ -278,7 +287,9 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                     .native_scale()
                     .filter(|(format, _)| *format == "videotoolbox_vld")
             };
-            if let Some(reshaper) = &reshaper {
+            if reshapes_on_card {
+                route.native_vaapi()
+            } else if let Some(reshaper) = &reshaper {
                 videotoolbox().filter(|_| reshaper.metal)
             } else if !plan.tone_map {
                 route.native_scale()
@@ -339,15 +350,16 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 ));
             }
             if plan.tone_map {
-                let tone_map = if other.is_some() {
+                let on_opencl = accelerator::opencl_tone_map(plan.reshapes_dolby_vision());
+                let tone_map = if opencl {
+                    &on_opencl
+                } else if other.is_some() {
                     if native.is_some() {
                         // Scale first: the Metal tone map follows below.
                         ""
                     } else {
                         "tonemapx=tonemap=bt2390:t=bt709:m=bt709:p=bt709:r=tv:format=yuv420p"
                     }
-                } else if opencl {
-                    accelerator::OPENCL_TONE_MAP
                 } else if native.is_some() {
                     // This filter alone turns shadows black.
                     "procamp_vaapi=b=16:c=1,tonemap_vaapi=format=nv12:p=bt709:t=bt709:m=bt709"
@@ -372,7 +384,7 @@ fn segment(path: &MediaInput, work: Segment<'_>, route: Option<&Route>, sample: 
                 ]);
                 // FFmpeg adds a software scaler for this option, which refuses
                 // VA-API frames. Their tone map sets the color space itself.
-                if native.is_none() || other.is_some() {
+                if !on_card && (native.is_none() || other.is_some()) {
                     cmd.args(["-colorspace", "bt709"]);
                 }
             }
@@ -1433,11 +1445,10 @@ mod tests {
             .collect()
     }
 
-    /// The plan is the server's own, with the reasons that it gives.
-    #[test]
-    fn the_hdr10_layer_of_dolby_vision_stays_on_the_card() {
-        for profile in [7, 8] {
-            let probe = serde_json::json!({
+    /// What the probe says of a film in Dolby Vision. Only profile 5 names no
+    /// colors, because it has no other layer.
+    fn dolby_vision_film(profile: u8) -> serde_json::Value {
+        let mut probe = serde_json::json!({
                 "format":{"format_name":"matroska,webm","duration":"60","bit_rate":"40000000"},
                 "streams":[
                     {"index":0,"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p10le",
@@ -1447,6 +1458,57 @@ mod tests {
                         "dv_profile":profile,"dv_bl_signal_compatibility_id":1}]},
                     {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6},
                     {"index":2,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"}]});
+        if profile == 5 {
+            let video = &mut probe["streams"][0];
+            video["side_data_list"][0]["dv_bl_signal_compatibility_id"] = 0.into();
+            for name in ["color_transfer", "color_primaries", "color_space"] {
+                video[name] = "unknown".into();
+            }
+        }
+        probe
+    }
+
+    /// The plan is the server's own, with the reasons that it gives.
+    #[test]
+    fn dolby_vision_without_another_layer_is_reshaped_on_the_card() {
+        accelerator::assume_reshaper();
+        let probe = dolby_vision_film(5);
+        for subtitle in [None, Some(2)] {
+            let player: Profile =
+                serde_json::from_value(serde_json::json!({"subtitle_stream":subtitle})).unwrap();
+            let limits = crate::rights::Limits::NONE;
+            let plan = super::super::plan::decide(&probe, &player, "mkv", &limits).unwrap();
+            assert!(plan.reshapes_dolby_vision() && plan.tone_map);
+            assert_eq!(plan.burn_subtitle, subtitle.is_some());
+            for engine in [Engine::QuickSync, Engine::Vaapi] {
+                let arguments = command(&plan, 16_000, &Route::card(engine, true));
+                let all = arguments.join(" ");
+                assert!(all.contains("tonemap_opencl"), "{all}");
+                assert!(all.contains("apply_dovi=1"), "{all}");
+                assert!(all.contains("-hwaccel_output_format vaapi"), "{all}");
+                assert_eq!(all.contains("overlay_vaapi"), subtitle.is_some(), "{all}");
+                for refused in [
+                    "tonemapx",
+                    "tonemap_videotoolbox",
+                    "-colorspace",
+                    "hwdownload",
+                ] {
+                    assert!(!all.contains(refused), "{refused}: {all}");
+                }
+            }
+            // The other filter of the card cannot do it, so the processor does.
+            let plain = command(&plan, 0, &Route::card(Engine::Vaapi, false)).join(" ");
+            assert!(plain.contains("tonemapx"), "{plain}");
+            assert!(!plain.contains("apply_dovi=0"), "{plain}");
+            assert!(!plain.contains("tonemap_vaapi"), "{plain}");
+        }
+    }
+
+    /// The plan is the server's own, with the reasons that it gives.
+    #[test]
+    fn the_hdr10_layer_of_dolby_vision_stays_on_the_card() {
+        for profile in [7, 8] {
+            let probe = dolby_vision_film(profile);
             for subtitle in [None, Some(2)] {
                 let player: Profile =
                     serde_json::from_value(serde_json::json!({"subtitle_stream":subtitle}))
@@ -1465,6 +1527,7 @@ mod tests {
                     let arguments = command(&plan, 16_000, &Route::card(engine, true));
                     let all = arguments.join(" ");
                     assert!(all.contains("tonemap_opencl"), "{all}");
+                    assert!(all.contains("apply_dovi=0"), "{all}");
                     assert!(all.contains("-hwaccel_output_format vaapi"), "{all}");
                     assert!(!all.contains("tonemapx"), "{all}");
                 }
