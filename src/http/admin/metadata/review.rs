@@ -18,8 +18,8 @@ use crate::library::{
 };
 use crate::metadata::{local_evidence, same_runtime};
 
-// The list answers with what it has after this long.
-const LIST_WAIT: Duration = Duration::from_millis(600);
+// The list answers with what it has after this long. The client asks again.
+const LIST_WAIT: Duration = Duration::from_millis(100);
 // Approval needs the facts, and must end before the request times out.
 const APPROVE_WAIT: Duration = Duration::from_secs(7);
 

@@ -5,6 +5,10 @@ A release moves them under its version, and its GitHub release shows that sectio
 
 ## Unreleased
 
+### Changed
+
+- The admin pages for matches and the overview answer sooner. They no longer wait for suggestions that are still being read; `candidates_pending` marks those, now also in `/v1/admin/metadata`.
+
 ## 0.1.5 - 2026-12-26
 
 ### Changed

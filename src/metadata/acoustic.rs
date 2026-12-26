@@ -36,7 +36,10 @@ const WANTED: &str = "WITH unmatched AS MATERIALIZED (
     SELECT entity_id AS id FROM entity_metadata
     WHERE kind='track' AND match_state IN ('no_match','needs_review')
     UNION ALL
-    SELECT t.id FROM entities t WHERE t.kind='track' AND t.available
+    -- The titles without a row are a short list of their own.
+    SELECT t.id FROM entities_unlisted u
+    CROSS JOIN LATERAL (SELECT id,kind,available FROM entities WHERE id=u.entity_id OFFSET 0) t
+    WHERE t.kind='track' AND t.available
       AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id=t.id)
 ), wanted AS (
     -- A few thousand of all tracks: each is looked up by its key, not joined to all.

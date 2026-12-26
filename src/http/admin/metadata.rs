@@ -226,7 +226,7 @@ struct ReviewCounts {
     not_found: std::collections::BTreeMap<String, i64>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Deserialize)]
 struct Tally {
     status: String,
     local_kind: String,
@@ -302,7 +302,7 @@ struct ReviewPage {
 // Shared projection for both admin metadata lists. A row that only carries a
 // dismissal or season order remains an unmatched item without a lookup.
 const CATALOG: &str = r#"
-    WITH catalog AS (
+    WITH catalog AS NOT MATERIALIZED (
         SELECT e.id, e.library_id, e.kind AS local_kind, e.parent_id, e.title, e.display_title,
                e.year, e.entity_key, e.xmin::text AS entity_version, m.xmin::text AS metadata_version,
                CASE WHEN e.kind = 'series' THEN CASE WHEN coalesce(s.anime, l.kind = 'anime')
@@ -390,7 +390,10 @@ const REVIEW_OPEN: &str = r#",
         SELECT m.entity_id AS id FROM entity_metadata m
         WHERE NOT (m.match_state = 'ready' AND m.last_error IS NULL
                    AND m.dismissed_fingerprint IS NULL)
-        UNION SELECT e.id FROM entities e
+        -- One title at a time: the list is short, the titles are many.
+        UNION SELECT e.id FROM entities_unlisted u
+        CROSS JOIN LATERAL (SELECT id, library_id, available FROM entities
+                            WHERE id = u.entity_id OFFSET 0) e
         WHERE e.library_id = $1 AND e.available
           AND NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id = e.id)
         UNION SELECT link.entity_id FROM library_files f
@@ -507,9 +510,7 @@ async fn review_page(
         && accepted.is_none()
         && !matches!(name, "all" | "matched" | "duplicates" | "seasons");
     let selected = if open { REVIEW_OPEN } else { &searched };
-    // OFFSET 0 computes each status once. Folded into the counts, every
-    // filter would hash every row again. The page stays folded, so it can stop
-    // after the rows it shows.
+    // One pass finds the status of each item, for the counts and for the page.
     // An item that settles itself or was not found is counted there and in no
     // other place.
     let bucket = format!(
@@ -523,33 +524,62 @@ async fn review_page(
             "q.state='needs_selection'"
         )
     );
-    let buckets =
-        format!(", review_buckets AS (SELECT q.*, {bucket} AS bucket FROM review_queue q)");
+    let chooses = group.is_none() && matches!(name, "attention" | "ambiguous");
+    let of_group = match group {
+        Some("settles") => "q.bucket IN ('album','open_work','guest')",
+        Some("not_found") => "q.bucket IN ('not_found','album_not_found')",
+        Some(_) => "q.bucket IS NULL AND q.review_group = $8",
+        None if chooses => "q.bucket IS NULL",
+        None => "true",
+    };
     let summary = format!(
-        "{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}{buckets}
-        SELECT status, local_kind, CASE WHEN bucket IS NULL THEN review_group END AS review_group,
-               bucket, scoped, count(*) AS count
-        FROM (SELECT status, local_kind, review_group, bucket, coalesce(({scope}), false) AS scoped
-              FROM (SELECT * FROM review_buckets OFFSET 0) q) t
-        GROUP BY 1, 2, 3, 4, 5"
+        "{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}, buckets AS MATERIALIZED (
+            SELECT q.id, q.status, q.local_kind, q.review_group, {bucket} AS bucket,
+                   coalesce(({scope}), false) AS scoped
+            FROM review_queue q
+        ), tallies AS (
+            SELECT status, local_kind, CASE WHEN bucket IS NULL THEN review_group END AS review_group,
+                   bucket, scoped, count(*) AS count
+            FROM buckets GROUP BY 1, 2, 3, 4, 5
+        ), page AS (
+            SELECT q.id, q.bucket, row_number() OVER (ORDER BY {order}) AS place
+            FROM buckets q WHERE q.scoped
+                AND ($7::text IS NULL OR q.local_kind = $7)
+                AND ($8::text IS NULL OR true) AND ({of_group})
+            ORDER BY place LIMIT $5 OFFSET $6
+        )
+        SELECT (SELECT coalesce(jsonb_agg(t), '[]') FROM tallies t),
+               ARRAY(SELECT id FROM page ORDER BY place),
+               ARRAY(SELECT bucket FROM page ORDER BY place)"
     );
-    let tallies: Vec<Tally> = sqlx::query_as(sqlx::AssertSqlSafe(summary))
-        .bind(id)
-        .bind(item)
-        .bind(search)
-        .bind(&conflicts)
-        .fetch_all(&mut *tx)
-        .await?;
+    let (sqlx::types::Json(tallies), ids, buckets) = sqlx::query_as::<
+        _,
+        (
+            sqlx::types::Json<Vec<Tally>>,
+            Vec<Uuid>,
+            Vec<Option<String>>,
+        ),
+    >(sqlx::AssertSqlSafe(summary))
+    .bind(id)
+    .bind(item)
+    .bind(search)
+    .bind(&conflicts)
+    .bind(limit(filter.limit).min(50))
+    .bind(offset(filter.offset, None)?)
+    .bind(kind)
+    .bind(group)
+    .fetch_one(&mut *tx)
+    .await?;
     let mut counts = ReviewCounts::default();
     if open {
-        let items: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM entities WHERE library_id=$1 AND available")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let items: i64 = sqlx::query_scalar(
+            "SELECT coalesce(sum(items),0)::bigint FROM library_counts WHERE library_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
         counts.matched = items - tallies.iter().map(|tally| tally.count).sum::<i64>();
     }
-    let chooses = group.is_none() && matches!(name, "attention" | "ambiguous");
     for tally in tallies {
         if let Some(bucket) = tally.bucket.as_deref() {
             let unknown = matches!(bucket, "not_found" | "album_not_found");
@@ -601,19 +631,14 @@ async fn review_page(
 
     // Expand display evidence only for paged IDs. The sidecar fields are a
     // whitelist and the audit lookup shares one scan across the page.
-    let of_group = match group {
-        Some("settles") => "q.bucket IN ('album','open_work','guest')",
-        Some("not_found") => "q.bucket IN ('not_found','album_not_found')",
-        Some(_) => "q.bucket IS NULL AND q.review_group = $8",
-        None if chooses => "q.bucket IS NULL",
-        None => "true",
-    };
     let page = format!(
-        r#"{CATALOG}{selected}{REVIEW_QUEUE}{duplicates}{buckets}, page AS MATERIALIZED (
-            SELECT * FROM review_buckets q WHERE ({scope})
-                AND ($7::text IS NULL OR q.local_kind = $7)
-                AND ($8::text IS NULL OR true) AND ({of_group})
-            ORDER BY {order} LIMIT $5 OFFSET $6
+        r#"{CATALOG}, selected AS (
+            SELECT q.*, q.id = ANY($4::uuid[]) AS part_conflict FROM catalog q
+            WHERE q.id = ANY($3::uuid[])
+        ){REVIEW_QUEUE}, page AS MATERIALIZED (
+            SELECT q.*, chosen.bucket, chosen.place FROM review_queue q
+            JOIN unnest($3::uuid[], $5::text[]) WITH ORDINALITY AS chosen(item, bucket, place)
+                ON chosen.item = q.id
         ), duplicate_rows AS (
             SELECT q.id AS item, d.title, d.year, d.id,
                    row_number() OVER (PARTITION BY q.id ORDER BY d.id) AS position
@@ -669,17 +694,14 @@ async fn review_page(
                 WHERE entity_id = q.id AND ordinal < 10000 AND key IN ('tmdb', 'imdb', 'tvdb',
                     'tvmaze', 'anidb', 'musicbrainz', 'musicbrainz_release', 'apple', 'isbn', 'openlibrary', 'asin')
                 ORDER BY key, ordinal) d
-        ) ids ON true ORDER BY {order}"#
+        ) ids ON true ORDER BY q.place"#
     );
     let mut rows = sqlx::query_as::<_, ReviewRow>(sqlx::AssertSqlSafe(page))
         .bind(id)
         .bind(item)
-        .bind(search)
+        .bind(&ids)
         .bind(&conflicts)
-        .bind(limit(filter.limit).min(50))
-        .bind(offset(filter.offset, None)?)
-        .bind(kind)
-        .bind(group)
+        .bind(&buckets)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -995,6 +1017,9 @@ struct Lookup {
     #[schemars(with = "Vec<Hit>")]
     #[sqlx(skip)]
     candidates: Vec<Hit>,
+    /// The list answered before the candidates were read. Ask again.
+    #[sqlx(skip)]
+    candidates_pending: bool,
     /// How the candidates that hold recording details compare with the local file.
     #[sqlx(skip)]
     fingerprint_candidates: Vec<FingerprintCandidate>,
@@ -1009,7 +1034,8 @@ async fn lookups(
     Query(f): Query<Filter>,
 ) -> Result<List<Lookup>> {
     let total = if f.include_total == Some(true) {
-        let sql = format!("{CATALOG}{LOOKUP_ITEMS} SELECT count(*) FROM lookup_items");
+        let items = lookup_items(f.state.as_deref());
+        let sql = format!("{CATALOG}{items} SELECT count(*) FROM lookup_items");
         Some(
             sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(f.library_id)
@@ -1035,25 +1061,57 @@ async fn lookup(
         .map(Json)
         .ok_or_else(hidden)
 }
-// Page the local IDs before diagnosing ancestor matches or reading candidates.
-const LOOKUP_ITEMS: &str = r#",
-    lookup_items AS (
-        SELECT q.* FROM catalog q
-        WHERE ($3::text IS NULL OR coalesce(q.state, 'no_match') = $3
-               OR ($3 = 'blocked' AND q.state IS NULL))
-          -- The same rows as above say it, but an index answers this one, so that
-          -- the items of one state are not looked for among all.
-          AND ($3::text IS NULL OR $3 IN ('no_match', 'blocked') OR q.id IN (
-                  SELECT entity_id FROM entity_metadata
-                  WHERE match_state = CASE $3 WHEN 'needs_selection' THEN 'needs_review' ELSE $3 END))
-          AND (q.state IS NOT NULL OR q.kind <> 'season'
-               OR EXISTS (SELECT FROM tv_seasons s WHERE s.id = q.id))
-    )"#;
+/// The items of one state, or of every state. The items of a state are read from
+/// where few rows name them, and never looked for among all.
+fn lookup_items(state: Option<&str>) -> String {
+    let listed = "SELECT entity_id AS id FROM entity_metadata WHERE match_state =";
+    let (sought, among) = match state {
+        None => (String::new(), ""),
+        Some(state) => {
+            let ids = match state {
+                // An item without a lookup row counts as one without a match.
+                "no_match" | "blocked" => format!(
+                    "{listed} 'no_match' UNION ALL SELECT u.entity_id FROM entities_unlisted u
+                     WHERE NOT EXISTS (SELECT FROM entity_metadata m WHERE m.entity_id = u.entity_id)"
+                ),
+                "needs_selection" => format!("{listed} 'needs_review'"),
+                _ => format!("{listed} $3"),
+            };
+            (
+                format!(", sought AS MATERIALIZED ({ids})"),
+                "q.id IN (SELECT id FROM sought) AND",
+            )
+        }
+    };
+    format!(
+        "{sought}, lookup_items AS NOT MATERIALIZED (
+            SELECT q.* FROM catalog q
+            WHERE {among} ($3::text IS NULL OR coalesce(q.state, 'no_match') = $3
+                   OR ($3 = 'blocked' AND q.state IS NULL))
+              AND (q.state IS NOT NULL OR q.kind <> 'season'
+                   OR EXISTS (SELECT FROM tv_seasons s WHERE s.id = q.id))
+        )"
+    )
+}
+
+/// How long the list waits for candidates. It says which ones are missing.
+const CANDIDATES_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 async fn read(pool: PgPool, f: Filter, id: Option<Uuid>) -> Result<Vec<Lookup>> {
+    let items = lookup_items(f.state.as_deref());
+    // Few items wait for a time. Among all states the others come in the order
+    // of their IDs, so that part stops after the rows it needs.
+    let from = if f.state.is_none() && id.is_none() {
+        "((SELECT * FROM lookup_items WHERE next_retry_at IS NOT NULL)
+          UNION ALL (SELECT * FROM lookup_items WHERE next_retry_at IS NULL
+                     ORDER BY id LIMIT $4::bigint + $5::bigint)) i"
+    } else {
+        "lookup_items"
+    };
+    // Page the local IDs before diagnosing ancestor matches or reading candidates.
     let sql = format!(
-        r#"{CATALOG}{LOOKUP_ITEMS}, page AS MATERIALIZED (
-            SELECT * FROM lookup_items ORDER BY next_retry_at DESC NULLS LAST, id LIMIT $4 OFFSET $5
+        r#"{CATALOG}{items}, page AS MATERIALIZED (
+            SELECT * FROM {from} ORDER BY next_retry_at DESC NULLS LAST, id LIMIT $4 OFFSET $5
         )
         SELECT i.id, i.library_id, i.kind, i.title, i.enabled,
                coalesce(i.state, 'no_match') AS state,
@@ -1106,13 +1164,34 @@ async fn read(pool: PgPool, f: Filter, id: Option<Uuid>) -> Result<Vec<Lookup>> 
     // The chooser opens from either endpoint. Load live candidates only for
     // accessible rows awaiting a choice, with no transaction held during I/O.
     let pool = &pool;
-    stream::iter(
-        rows.iter_mut().filter(|row| {
-            row.enabled && row.state == "needs_selection" && row.request_id.is_some()
-        }),
-    )
+    let waits =
+        |row: &Lookup| row.enabled && row.state == "needs_selection" && row.request_id.is_some();
+    let listed = id.is_none();
+    if listed {
+        let keys: Vec<_> = rows
+            .iter()
+            .filter(|row| waits(row))
+            .filter_map(|row| Some(cache::Key::Hits(row.id, row.request_id?)))
+            .collect();
+        for key in &keys {
+            cache::want_alone(pool, key.clone());
+        }
+        cache::wait(&keys, tokio::time::Instant::now() + CANDIDATES_WAIT).await;
+    }
+    stream::iter(rows.iter_mut().filter(|row| waits(row)))
     .for_each_concurrent(8, |row| async move {
-        row.candidates = candidates(pool, row.id).await;
+        if listed {
+            match row.request_id.and_then(|receipt| cache::hits(row.id, receipt)) {
+                // A read that failed has no candidates to show.
+                Some(hits) => row.candidates = hits.map_or_else(Vec::new, |hits| hits.to_vec()),
+                None => {
+                    row.candidates_pending = true;
+                    return;
+                }
+            }
+        } else {
+            row.candidates = candidates(pool, row.id).await;
+        }
         match fingerprint_candidates(pool, row.id, &row.candidates).await {
             Ok(evidence) => row.fingerprint_candidates = evidence,
             Err(error) => {

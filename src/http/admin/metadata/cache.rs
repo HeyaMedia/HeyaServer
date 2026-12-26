@@ -99,10 +99,16 @@ pub(super) async fn unattended<F: Future>(work: F) -> F::Output {
 /// Start reading what is not known yet.
 pub(super) fn want(pool: &PgPool, key: Key) {
     let unattended = UNATTENDED.try_with(|v| *v).unwrap_or(false);
-    want_as(pool, key, unattended);
+    want_as(pool, key, unattended, true);
 }
 
-fn want_as(pool: &PgPool, key: Key, unattended: bool) {
+/// Read candidates without their records, for a list that shows no more than
+/// what the search said.
+pub(super) fn want_alone(pool: &PgPool, key: Key) {
+    want_as(pool, key, false, false);
+}
+
+fn want_as(pool: &PgPool, key: Key, unattended: bool, records: bool) {
     if get(&key).is_some() || !lock(&RUNNING).insert(key.clone()) {
         return;
     }
@@ -110,9 +116,12 @@ fn want_as(pool: &PgPool, key: Key, unattended: bool) {
     tokio::spawn(async move {
         let fetched = {
             let _slot = SLOTS.acquire().await;
-            tokio::time::timeout(Duration::from_secs(15), fetch(&pool, &key, unattended))
-                .await
-                .unwrap_or(Fetched::Failed)
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                fetch(&pool, &key, unattended, records),
+            )
+            .await
+            .unwrap_or(Fetched::Failed)
         };
         let value = match fetched {
             Fetched::Done(value) => Some(Some(value)),
@@ -167,12 +176,12 @@ pub(super) fn artist(name: &str) -> Option<Option<Arc<Vec<Vec<String>>>>> {
     })
 }
 
-async fn fetch(pool: &PgPool, key: &Key, unattended: bool) -> Fetched {
+async fn fetch(pool: &PgPool, key: &Key, unattended: bool, records: bool) -> Fetched {
     if let Key::Hits(item, _) = key {
         return match review_candidates(pool, *item).await {
             Ok(hits) => {
-                for id in hits.iter().filter_map(|hit| hit.id) {
-                    want_as(pool, Key::Record(id), unattended);
+                for id in hits.iter().filter_map(|hit| hit.id).filter(|_| records) {
+                    want_as(pool, Key::Record(id), unattended, true);
                 }
                 Fetched::Done(Value::Hits(Arc::new(hits)))
             }

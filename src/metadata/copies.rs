@@ -22,6 +22,9 @@ pub async fn follow(pool: PgPool, stop: CancellationToken) -> Result<()> {
         if let Err(error) = fold_genres(&pool).await {
             tracing::warn!(%error, "could not add up the genre counts");
         }
+        if let Err(error) = fold_letters(&pool).await {
+            tracing::warn!(%error, "could not add up the letter counts");
+        }
         if let Err(error) = name_genres(&pool).await {
             tracing::warn!(%error, "could not name new genres");
         }
@@ -89,6 +92,23 @@ async fn fold_genres(pool: &PgPool) -> sqlx::Result<()> {
              RETURNING library_id,kind,genre,items)
          INSERT INTO genre_counts(library_id,kind,genre,items)
          SELECT library_id,kind,genre,sum(items) FROM old GROUP BY library_id,kind,genre
+         HAVING sum(items)<>0",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Turn the changes in `letter_counts` into one row for each library, kind and
+/// first character.
+async fn fold_letters(pool: &PgPool) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH old AS (DELETE FROM letter_counts
+             WHERE (SELECT count(*) FROM letter_counts)>
+                   2*(SELECT count(*) FROM (SELECT DISTINCT library_id,kind,first FROM letter_counts) l)+500
+             RETURNING library_id,kind,first,items)
+         INSERT INTO letter_counts(library_id,kind,first,items)
+         SELECT library_id,kind,first,sum(items) FROM old GROUP BY library_id,kind,first
          HAVING sum(items)<>0",
     )
     .execute(pool)
@@ -179,4 +199,78 @@ async fn pass(pool: &PgPool) -> sqlx::Result<usize> {
         tx.commit().await?;
     }
     Ok(changed.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kept counts and those of the titles, as text.
+    async fn letters(pool: &PgPool) -> sqlx::Result<(Option<String>, Option<String>)> {
+        sqlx::query_as(
+            "SELECT (SELECT string_agg(concat_ws(':',library_id,kind,first,n),' ' ORDER BY library_id,kind,first)
+                     FROM (SELECT library_id,kind,first,sum(items) AS n FROM letter_counts
+                           GROUP BY 1,2,3 HAVING sum(items)<>0) kept),
+                    (SELECT string_agg(concat_ws(':',library_id,kind,first,n),' ' ORDER BY library_id,kind,first)
+                     FROM (SELECT library_id,kind,left(sort_title,1) AS first,count(*) AS n
+                           FROM entities WHERE available GROUP BY 1,2,3) counted)",
+        )
+        .fetch_one(pool)
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and disposable PostgreSQL"]
+    async fn letter_counts_follow_the_titles() -> anyhow::Result<()> {
+        let postgres = crate::test_postgres::Postgres::start().await;
+        let (_, pool) = postgres.database("letter_counts_test").await;
+        crate::db::migrate(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO libraries(id,name,kind)
+               VALUES (md5('one')::uuid,'one','music'),(md5('two')::uuid,'two','music');
+             -- Changes of every kind, some of them many times to one title.
+             DO $$
+             DECLARE
+                 letters text[] := ARRAY['a','B','é','9','#','z','日',''];
+                 pick uuid;
+             BEGIN
+                 PERFORM setseed(0.42);
+                 FOR step IN 1..1500 LOOP
+                     SELECT id INTO pick FROM entities ORDER BY random() LIMIT 1;
+                     CASE floor(random()*6)::int
+                     WHEN 0 THEN
+                         DELETE FROM entities WHERE id=pick;
+                     WHEN 1 THEN
+                         UPDATE entities SET available=NOT available WHERE id=pick;
+                     WHEN 2 THEN
+                         UPDATE entities SET sort_title=letters[1+floor(random()*8)::int]||step WHERE id=pick;
+                     ELSE
+                         INSERT INTO entities(library_id,entity_key,title,sort_title,display_title,kind,available)
+                         SELECT md5(CASE WHEN random()<0.5 THEN 'one' ELSE 'two' END)::uuid,
+                                step||'-'||n,'t',letters[1+floor(random()*8)::int]||n,'t',
+                                CASE WHEN random()<0.5 THEN 'album' ELSE 'artist' END,random()<0.8
+                         FROM generate_series(1,3) n;
+                     END CASE;
+                 END LOOP;
+             END $$;",
+        )
+        .execute(&pool)
+        .await?;
+        let rows = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM letter_counts");
+        let (kept, counted) = letters(&pool).await?;
+        assert!(counted.is_some());
+        assert_eq!(kept, counted);
+        let before = rows().fetch_one(&pool).await?;
+        fold_letters(&pool).await?;
+        assert!(rows().fetch_one(&pool).await? < before);
+        assert_eq!(letters(&pool).await?, (counted.clone(), counted));
+
+        // A library takes its counts with it.
+        sqlx::query("DELETE FROM libraries WHERE name='one'")
+            .execute(&pool)
+            .await?;
+        let (kept, counted) = letters(&pool).await?;
+        assert_eq!(kept, counted);
+        Ok(())
+    }
 }
