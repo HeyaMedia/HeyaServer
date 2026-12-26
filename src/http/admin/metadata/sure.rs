@@ -223,6 +223,10 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
             artist: (!details.artists.is_empty()).then(|| details.artists.join(", ")),
             note: details.note.clone(),
             poster: details.poster.clone(),
+            album: None,
+            duration_ms: None,
+            duration_here_ms: None,
+            edition: None,
             runtime_minutes: None,
             songs_here: Some(*here),
             songs_there: there.or(details.songs),
@@ -255,7 +259,7 @@ async fn releases(
 
 /// The record of the album's matched artist and those that the release names,
 /// when it is none of them: two artists of one name.
-async fn namesake(
+pub(super) async fn namesake(
     pool: &PgPool,
     client: &Client,
     album: Uuid,

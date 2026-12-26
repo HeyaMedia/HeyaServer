@@ -4,19 +4,21 @@ use super::{hierarchy::near, storefront::unguested};
 use heya_metadata_client::api::{EditionSong, versions::same_cut};
 use std::collections::HashSet;
 
-/// Whether every file has its own song on this release, by title and by length.
+/// Whether every file has its own song on this release.
+pub(crate) fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]) -> bool {
+    !ours.is_empty() && held(ours, release).len() == ours.len()
+}
+
+/// The songs of this release that a file here is, by title and by length.
 /// A version such as "(Extended Mix)" is part of the title, and a song without
 /// a length on either side proves nothing. A single song proves less, so its
 /// length has to be closer.
-pub(crate) fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]) -> bool {
+pub(crate) fn held(ours: &[(String, Option<i64>)], release: &[EditionSong]) -> HashSet<usize> {
     let mut used = HashSet::new();
-    !ours.is_empty()
-        && ours.iter().all(|(title, length)| {
-            let Some(length) = *length else {
-                return false;
-            };
+    for (title, length) in ours {
+        if let Some(length) = *length {
             let title = name(title);
-            release
+            let song = release
                 .iter()
                 .enumerate()
                 .filter(|(at, song)| !used.contains(at) && name(&song.title) == title)
@@ -26,8 +28,11 @@ pub(crate) fn on_release(ours: &[(String, Option<i64>)], release: &[EditionSong]
                     _ => near(length, *theirs),
                 })
                 .min_by_key(|(theirs, _)| theirs.abs_diff(length))
-                .is_some_and(|(_, at)| used.insert(at))
-        })
+                .map(|(_, at)| at);
+            used.extend(song);
+        }
+    }
+    used
 }
 
 /// A title without the names of its guests, however they are written. The words

@@ -178,6 +178,8 @@ struct ReviewFilter {
     /// `automatic`: only the albums that the server accepted by itself and
     /// that were not taken back, newest first. `scope` is then ignored.
     accepted: Option<String>,
+    /// Add the songs of each album candidate, with their lengths.
+    songs: Option<bool>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
@@ -707,7 +709,7 @@ async fn review_page(
         .await?;
     tx.commit().await?;
 
-    review::describe(&pool, &mut rows).await?;
+    review::describe(&pool, &mut rows, filter.songs == Some(true)).await?;
     waiting::explain(&pool, &mut rows).await?;
     notes::describe(&pool, &mut rows).await?;
     if accepted.is_some() {

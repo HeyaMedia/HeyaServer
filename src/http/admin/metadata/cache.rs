@@ -10,13 +10,13 @@ use std::{
 
 use heya_metadata_client::{
     Client, Read,
-    api::{Detail, Hit, LinkQuery, Record, Search},
+    api::{Detail, Hit, LinkQuery, Record, ReleaseEdition, Search},
 };
 use sqlx::PgPool;
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
-use crate::metadata::{review_candidates, review_client};
+use crate::metadata::{review_candidates, review_client, sure_album::held};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Key {
@@ -25,6 +25,8 @@ pub(super) enum Key {
     Record(Uuid),
     /// The names of the artists that answer to one name.
     Artist(String),
+    /// The edition of a record that is nearest to an album here.
+    Songs(Uuid, Uuid),
 }
 
 #[derive(Clone)]
@@ -32,6 +34,14 @@ enum Value {
     Hits(Arc<Vec<Hit>>),
     Record(Arc<Details>),
     Artist(Arc<Vec<Vec<String>>>),
+    /// `None` when no edition with songs is saved.
+    Songs(Option<Arc<Nearest>>),
+}
+
+/// One edition of a candidate, and which of its songs are here.
+pub(super) struct Nearest {
+    pub edition: ReleaseEdition,
+    pub held: HashSet<usize>,
 }
 
 /// The parts of a saved record that help a person choose.
@@ -40,7 +50,12 @@ pub(super) struct Details {
     /// The title, the original title and the other names.
     pub names: Vec<String>,
     pub year: Option<i32>,
+    /// Its picture, or the address of the front cover of a music record, which
+    /// the archive may not have.
     pub poster: Option<String>,
+    /// The first album that has this recording.
+    pub album: Option<String>,
+    pub duration_ms: Option<i64>,
     pub runtime: Option<i32>,
     /// The songs of one release. A release group lists none.
     pub songs: Option<i32>,
@@ -176,6 +191,36 @@ pub(super) fn artist(name: &str) -> Option<Option<Arc<Vec<Vec<String>>>>> {
     })
 }
 
+/// The outer `None` means unknown, the inner one that no songs are known.
+pub(super) fn songs(album: Uuid, record: Uuid) -> Option<Option<Arc<Nearest>>> {
+    get(&Key::Songs(album, record)).map(|value| match value {
+        Some(Value::Songs(found)) => found,
+        _ => None,
+    })
+}
+
+/// The edition that has most of our songs, and then the one whose number of
+/// songs is nearest.
+fn nearest(
+    ours: &[(String, Option<i64>)],
+    editions: Vec<ReleaseEdition>,
+    record: Uuid,
+) -> Option<Nearest> {
+    editions
+        .into_iter()
+        .filter(|e| (e.id == record || e.group == Some(record)) && !e.songs.is_empty())
+        .map(|edition| Nearest {
+            held: held(ours, &edition.songs),
+            edition,
+        })
+        // The first of equal ones: the service puts the best edition first.
+        .rev()
+        .max_by_key(|found| {
+            let more = found.edition.songs.len().abs_diff(ours.len());
+            (found.held.len(), std::cmp::Reverse(more))
+        })
+}
+
 async fn fetch(pool: &PgPool, key: &Key, unattended: bool, records: bool) -> Fetched {
     if let Key::Hits(item, _) = key {
         return match review_candidates(pool, *item).await {
@@ -225,8 +270,50 @@ async fn fetch(pool: &PgPool, key: &Key, unattended: bool, records: bool) -> Fet
             }
             Fetched::Done(Value::Artist(Arc::new(names)))
         }
+        Key::Songs(album, record) => {
+            let ours: Vec<(String, Option<i64>)> = match sqlx::query_as(
+                "SELECT title,duration_ms FROM entities
+                 WHERE parent_id=$1 AND kind='track' AND available",
+            )
+            .bind(album)
+            .fetch_all(pool)
+            .await
+            {
+                Ok(ours) => ours,
+                Err(_) => return Fetched::Failed,
+            };
+            match client.editions(*record, ours.len()).await {
+                Ok(found) => Fetched::Done(Value::Songs(
+                    nearest(&ours, found.editions, *record).map(Arc::new),
+                )),
+                Err(_) => Fetched::Failed,
+            }
+        }
         Key::Hits(..) => Fetched::Failed,
     }
+}
+
+/// The archive's front cover of a release or release group.
+pub(super) fn front_cover(kind: &str, id: Uuid) -> String {
+    format!("https://coverartarchive.org/{kind}/{id}/front-500")
+}
+
+/// The earliest release that a recording is on, with its title.
+async fn first_release(client: &Client, recording: Uuid) -> Option<(Uuid, String)> {
+    let query = LinkQuery {
+        relation: Some("release".into()),
+        limit: Some(100),
+        ..Default::default()
+    };
+    let page = client.links(recording, &query).await.ok()?;
+    page.links
+        .into_iter()
+        .filter_map(|link| {
+            let target = link.target.filter(|t| t.scheme == "musicbrainz")?;
+            Some((link.date, target.value.parse().ok()?, link.title))
+        })
+        .min_by_key(|(date, ..)| (date.is_none(), date.clone()))
+        .map(|(_, id, title)| (id, title))
 }
 
 fn all_names(record: &Record) -> Vec<String> {
@@ -288,13 +375,36 @@ async fn details(client: &Client, record: Record) -> Details {
             }
         }
     }
+    let musicbrainz = record
+        .ids
+        .get("musicbrainz")
+        .and_then(|id| id.parse::<Uuid>().ok());
+    let mut cover = None;
+    let mut album = None;
+    match (&record.detail, musicbrainz) {
+        (Detail::ReleaseGroup(_), Some(id)) => cover = Some(front_cover("release-group", id)),
+        (Detail::Release(_), Some(id)) => cover = Some(front_cover("release", id)),
+        (Detail::Recording(_), _) => {
+            if let Some((id, title)) = first_release(client, record.id).await {
+                cover = Some(front_cover("release", id));
+                album = Some(title);
+            }
+        }
+        _ => {}
+    }
     Details {
         title: record.title.clone(),
         names: all_names(&record),
         year: year(record.date.as_deref()),
         poster: serde_json::to_value(&record.artwork)
             .ok()
-            .and_then(|images| crate::http::choose_artwork(&images, "poster")),
+            .and_then(|images| crate::http::choose_artwork(&images, "poster"))
+            .or(cover),
+        album,
+        duration_ms: match &record.detail {
+            Detail::Recording(recording) => recording.duration_ms,
+            _ => None,
+        },
         runtime: match &record.detail {
             Detail::Movie(film) => film.runtime.filter(|minutes| *minutes > 0),
             _ => None,
@@ -311,5 +421,47 @@ async fn details(client: &Client, record: Record) -> Details {
         note: note(&record),
         artists,
         artist_names,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use heya_metadata_client::api::EditionSong;
+
+    use super::*;
+
+    fn edition(group: Uuid, title: &str, songs: &[(&str, i64)]) -> ReleaseEdition {
+        ReleaseEdition {
+            id: Uuid::now_v7(),
+            group: Some(group),
+            title: title.into(),
+            songs: songs
+                .iter()
+                .map(|(title, seconds)| EditionSong {
+                    title: (*title).into(),
+                    duration_ms: Some(seconds * 1000),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_edition_with_our_songs_is_the_nearest() {
+        let group = Uuid::now_v7();
+        let ours = [
+            ("One".to_owned(), Some(200_000)),
+            ("Two".to_owned(), Some(240_000)),
+        ];
+        let live = edition(group, "live", &[("One", 300), ("Two", 400)]);
+        let long = edition(group, "long", &[("One", 200), ("Two", 240), ("Three", 180)]);
+        let plain = edition(group, "plain", &[("One", 200), ("Two", 240)]);
+        let again = edition(group, "again", &[("One", 200), ("Two", 240)]);
+        let other = edition(Uuid::now_v7(), "other", &[("One", 200), ("Two", 240)]);
+        let found = nearest(&ours, vec![other, live, long, plain, again], group).unwrap();
+        assert_eq!(found.edition.title, "plain");
+        assert_eq!(found.held, HashSet::from([0, 1]));
+        assert!(nearest(&ours, vec![edition(group, "empty", &[])], group).is_none());
     }
 }

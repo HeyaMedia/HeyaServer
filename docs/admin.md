@@ -578,7 +578,10 @@ Each row also has these fields:
 Send `choice` to `POST /v1/admin/metadata/{id}/select`.
 Poster, year, runtime and `note` come from the record. `note` tells candidates of one name apart, such as the type, country and disambiguation. Artists have no year.
 The list does not wait for candidates that are still being read. A candidate with `details_pending` still misses details, and a row with `candidates_pending` misses its candidates. Ask again after a few seconds.
-Many music candidates have no picture.
+A song candidate has the first album that it is on as `album`, and `duration_ms` beside `duration_here_ms`.
+The `poster` of a music candidate is an address that answers 404 when nobody has the cover.
+With `songs=true`, an album candidate has an `edition`: the one nearest to the files here, with the title and length of each song. `here` marks a song that a file has with this title and length.
+Like the other details, the songs follow in a later answer.
 
 #### Approve in bulk
 

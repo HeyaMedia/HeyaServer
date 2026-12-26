@@ -51,8 +51,19 @@ pub(super) struct Candidate {
     pub artist: Option<String>,
     /// What tells records of one name apart, such as type, country or comment.
     pub note: Option<String>,
+    /// The cover of a music candidate can be missing at its address: then the
+    /// address answers 404.
     #[serde(serialize_with = "crate::http::poster_address")]
     pub poster: Option<String>,
+    /// For a song, the first album that has it.
+    pub album: Option<String>,
+    /// Length of a song that is a candidate.
+    pub duration_ms: Option<i64>,
+    /// Length of the file here, for a song.
+    pub duration_here_ms: Option<i64>,
+    /// The songs of an album candidate, of the edition that is nearest to the
+    /// files here. Only with `songs=true`.
+    pub edition: Option<CandidateEdition>,
     pub runtime_minutes: Option<i32>,
     /// Songs of the album here, for an album.
     pub songs_here: Option<i64>,
@@ -75,13 +86,59 @@ pub(super) struct Candidate {
     pub details_pending: bool,
 }
 
+/// The edition of a candidate that is nearest to the album here.
+#[derive(Clone, Serialize, JsonSchema)]
+pub(super) struct CandidateEdition {
+    title: String,
+    date: Option<String>,
+    country: Option<String>,
+    /// Medium of the first disc, such as "CD".
+    media: Option<String>,
+    songs: Vec<CandidateSong>,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+struct CandidateSong {
+    title: String,
+    disc: u32,
+    position: u32,
+    duration_ms: Option<i64>,
+    /// A file here has this title and this length.
+    here: bool,
+}
+
+impl From<&cache::Nearest> for CandidateEdition {
+    fn from(found: &cache::Nearest) -> Self {
+        let edition = &found.edition;
+        Self {
+            title: edition.title.clone(),
+            date: edition.date.clone(),
+            country: edition.country.clone(),
+            media: edition.media.clone(),
+            songs: edition
+                .songs
+                .iter()
+                .enumerate()
+                .map(|(at, song)| CandidateSong {
+                    title: song.title.clone(),
+                    disc: song.disc,
+                    position: song.position,
+                    duration_ms: song.duration_ms,
+                    here: found.held.contains(&at),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// What the local item says about itself.
 pub(super) struct Wanted {
-    kind: String,
+    pub(super) kind: String,
     title: String,
     artist: Option<String>,
     pub(super) year: Option<i32>,
     duration_ms: Option<i64>,
+    pub(super) song_ms: Option<i64>,
 }
 
 impl Wanted {
@@ -107,6 +164,7 @@ async fn wanted(pool: &PgPool, id: Uuid, kind: String, title: String) -> Result<
     };
     Ok(Wanted {
         duration_ms: duration.filter(|_| kind == "movie"),
+        song_ms: duration.filter(|_| kind == "track"),
         title: query.unwrap_or(title),
         artist: artist.filter(|_| matches!(kind.as_str(), "album" | "track")),
         year,
@@ -135,7 +193,7 @@ pub(super) async fn wanted_all(
 }
 
 pub(super) struct Judged {
-    title: bool,
+    pub(super) title: bool,
     pub(super) artist: Option<bool>,
     pub(super) year: Option<i32>,
     /// A read that could change the answer is not over.
@@ -144,8 +202,15 @@ pub(super) struct Judged {
     failed: bool,
 }
 
+impl Judged {
+    /// The candidate is not read to the end, so nothing is known for sure.
+    pub(super) fn open(&self) -> bool {
+        self.unknown || self.failed
+    }
+}
+
 /// Compare one candidate with the item, and name the reads that are missing.
-fn judge(
+pub(super) fn judge(
     wanted: &Wanted,
     hit: &Hit,
     missing: &mut Vec<Key>,
@@ -222,6 +287,17 @@ pub(super) fn year(date: Option<&str>) -> Option<i32> {
     date?.get(..4)?.parse().ok()
 }
 
+/// The length of a song that is a candidate, from what is known of it so far.
+pub(super) fn song_length(hit: &Hit) -> Option<i64> {
+    if hit.kind != "recording" {
+        return None;
+    }
+    hit.duration_ms
+        .or_else(|| hit.recording.as_ref()?.duration_ms)
+        .or_else(|| hit.store.as_ref()?.duration_ms)
+        .or_else(|| cache::record(hit.id?)??.duration_ms)
+}
+
 fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
     let mut missing = Vec::new();
     let judged: Vec<_> = hits
@@ -289,7 +365,19 @@ fn assess(hits: &[Hit], wanted: &Wanted) -> Vec<Candidate> {
                 year: judged.year,
                 artist: (!artists.is_empty()).then(|| artists.join(", ")),
                 note: details.as_ref().and_then(|d| d.note.clone()),
-                poster: details.as_ref().and_then(|d| d.poster.clone()),
+                poster: details.as_ref().and_then(|d| d.poster.clone()).or_else(|| {
+                    // A fingerprint names the albums of a recording.
+                    let group = hit.recording.as_ref()?.release_groups.first()?;
+                    Some(cache::front_cover("release-group", group.id))
+                }),
+                album: hit
+                    .recording
+                    .as_ref()
+                    .and_then(|r| Some(r.release_groups.first()?.title.clone()))
+                    .or_else(|| details.as_ref().and_then(|d| d.album.clone())),
+                duration_ms: song_length(hit),
+                duration_here_ms: wanted.song_ms,
+                edition: None,
                 runtime_minutes: minutes,
                 // The list adds what only its own rows know.
                 songs_here: None,
@@ -395,8 +483,9 @@ fn common_folder(first: &str, last: &str) -> String {
         .join("/")
 }
 
-/// Add the file, the parsed name, the reason and the candidates to each row.
-pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()> {
+/// Add the file, the parsed name, the reason and the candidates to each row,
+/// and with `songs` the songs of the album candidates.
+pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow], songs: bool) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -441,7 +530,7 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
         .filter(|row| row.kind == "album")
         .map(|row| row.id)
         .collect();
-    let songs: HashMap<Uuid, i64> = sqlx::query_as(
+    let counts: HashMap<Uuid, i64> = sqlx::query_as(
         "SELECT parent_id,count(*) FROM entities
          WHERE parent_id=ANY($1) AND kind='track' AND available GROUP BY parent_id",
     )
@@ -481,12 +570,20 @@ pub(super) async fn describe(pool: &PgPool, rows: &mut [ReviewRow]) -> Result<()
                     if row.kind != "album" {
                         break;
                     }
-                    candidate.songs_here = songs.get(&row.id).copied();
+                    candidate.songs_here = counts.get(&row.id).copied();
                     let known = candidate.provider_id.map(|record| (row.id, record));
                     // The edition it was matched to says more than the range.
                     if let Some(songs) = known.and_then(|key| editions.get(&key).copied()) {
                         candidate.songs_there = Some(songs);
                         candidate.songs_there_to = None;
+                    }
+                    // They follow with a later answer.
+                    if songs && let Some(record) = candidate.provider_id {
+                        cache::want(pool, Key::Songs(row.id, record));
+                        match cache::songs(row.id, record) {
+                            Some(found) => candidate.edition = found.as_deref().map(Into::into),
+                            None => candidate.details_pending = true,
+                        }
                     }
                 }
                 if let Some(first) = list.first() {
@@ -576,7 +673,7 @@ struct Approval {
     next: Option<Uuid>,
 }
 
-fn kind_fits(item: &str, hit: &str) -> bool {
+pub(super) fn kind_fits(item: &str, hit: &str) -> bool {
     match item {
         "series" => matches!(hit, "tv" | "anime"),
         "album" => matches!(hit, "release_group" | "release"),
